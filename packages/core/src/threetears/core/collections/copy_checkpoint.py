@@ -1456,7 +1456,7 @@ def _batches_schema_change(cursor: Any, table: str, rows: int) -> Any:
 
 def _batches_rolling_upgrade(cursor: Any, table: str, rows: int) -> Any:
     """a table's rows on a read's cursor, as :func:`_batches_cold_start` reads them, because the follower read it whole
-    for a writer older than 0.95.0 that recorded the whole table mid-roll (gone by 0.97.0).
+    for a writer older than 0.95.0 that recorded the whole table mid-roll (gone by 0.98.0).
 
     :return: the reader
     :rtype: pyarrow.RecordBatchReader
@@ -1465,8 +1465,8 @@ def _batches_rolling_upgrade(cursor: Any, table: str, rows: int) -> Any:
         cursor.execute(f"SELECT * FROM {quote_identifier(table)}").fetch_record_batch(rows),  # noqa: S608
         kind="rolling_upgrade",
         reason="a writer older than 0.95.0 recorded the whole table mid-roll: the checkpoint writes it whole again",
-        until="0.97.0",
-        ruling="Pace 2026-11-12: rolling_upgrade until 0.97.0 (moved from 0.96.0 by Pace 2026-11-30: 0.96.0 was an emergency minor for public API) (the older writers' whole record is read for one release)",
+        until="0.98.0",
+        ruling="Pace 2026-11-12: rolling_upgrade until 0.98.0 (moved from 0.96.0 to 0.97.0 by Pace 2026-11-30: 0.96.0 was an emergency minor for public API; to 0.98.0 by Pace 2026-12-02: a hub on 3tears older than 0.96.4 still records a migration this way mid-roll) (the older writers' whole record is read for one release)",
         proof="packages/core/tests/unit/collections/test_copy_checkpoint.py::test_a_whole_write_is_reached_only_at_a_cold_start_a_schema_change_or_a_whole_read",
         speed="packages/core/tests/integration/test_copy_follower_whole_reads_live.py::test_checkpoint_whole_write_speed_at_real_size",
     )

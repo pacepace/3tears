@@ -38,10 +38,12 @@ import pyarrow.compute as pc
 from threetears.core.frozen_state import EMPTY
 
 __all__ = [
+    "instant_seconds",
     "CANONICAL_CASTS",
     "canonical_texts",
     "decimal_texts",
     "distinct_keys",
+    "greatest_rows",
     "key_codes",
     "last_rows",
     "rows_named",
@@ -229,6 +231,35 @@ def last_rows(rows: pa.Table, key: Sequence[str]) -> np.ndarray:
     return kept
 
 
+def greatest_rows(rows: pa.Table, key: Sequence[str], values: pa.Array | pa.ChunkedArray) -> np.ndarray:
+    """the row numbers of the rows holding their key's greatest value, ties all: the rows of
+    ``group_by(key).aggregate([(value, "max")])`` joined back on the key and kept where the value is the max.
+
+    As Acero's ``max`` does, a null or NaN value is never the greatest (a key's greatest is its other values'), and
+    a key holding none but them has no row. The values are compared as float64 (seconds, for the copy's runs): an
+    integer past 2**53 may tie its neighbour.
+
+    :param rows: the rows
+    :ptype rows: pa.Table
+    :param key: the key's columns
+    :ptype key: Sequence[str]
+    :param values: a number a row, a row's at its row number
+    :ptype values: pa.Array | pa.ChunkedArray
+    :return: the row numbers, ascending
+    :rtype: np.ndarray
+    """
+    if not rows.num_rows:
+        return np.empty(0, dtype=np.int64)
+    (codes,) = key_codes([rows], key)
+    _, group = np.unique(codes, return_inverse=True)
+    # a null as NaN: ``fmax`` passes over a NaN (Acero's ``max`` skips both), and NaN equals nothing
+    numbers = np.asarray(pc.fill_null(pc.cast(values, pa.float64()), np.nan).to_numpy(zero_copy_only=False))
+    greatest = np.full(int(group.max()) + 1, np.nan)
+    np.fmax.at(greatest, group, numbers)
+    found: np.ndarray = np.flatnonzero(numbers == greatest[group]).astype(np.int64, copy=False)
+    return found
+
+
 # -- an instant in a key, in one spelling --------------------------------------------------------------------------
 
 #: ISO 8601's basic forms and Python's separators, rewritten in its extended form before an instant is read: each a
@@ -360,6 +391,34 @@ def zoned_instant_texts(values: pa.ChunkedArray | pa.Array) -> pa.ChunkedArray |
 
 #: Arrow's text of a decimal below ``1E-6`` (or a zero past six places): its unscaled digits in exponent form
 #: (``-1.5E-9``, ``0E-10``), the form :func:`decimal_texts` rewrites as plain digits
+#: an instant as :func:`~threetears.core.arrow_keys.stored_instants` spells it: zoned in UTC, or naive (read as UTC)
+_SECONDS_ZONED_RE2: Final = r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{6}\+00:00$"
+_SECONDS_NAIVE_RE2: Final = r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{6}$"
+
+
+def instant_seconds(values: pa.ChunkedArray | pa.Array) -> pa.Array:
+    """a column of instants as seconds since the epoch (float64): a timestamp (a naive one read as UTC), a number of
+    seconds, or text in any ISO spelling (``arrow_keys.stored_instants``; one with no offset read as UTC, one that is
+    no instant null). In Arrow's kernels, never a Python object a value."""
+    column = values.combine_chunks() if isinstance(values, pa.ChunkedArray) else values
+    kind = column.type
+    if pa.types.is_timestamp(kind):
+        stamps = pc.cast(column, pa.timestamp("us", tz=kind.tz))
+    elif pa.types.is_integer(kind) or pa.types.is_floating(kind) or pa.types.is_decimal(kind):
+        numbers: pa.Array = pc.cast(column, pa.float64())
+        return numbers
+    else:
+        text = stored_instants(column)
+        naive = pc.fill_null(pc.match_substring_regex(text, _SECONDS_NAIVE_RE2), False)
+        text = pc.if_else(naive, pc.binary_join_element_wise(text, "+00:00", ""), text)
+        zoned = pc.fill_null(pc.match_substring_regex(text, _SECONDS_ZONED_RE2), False)
+        text = pc.if_else(zoned, text, pa.nulls(len(text), pa.string()))
+        stamps = pc.cast(text, pa.timestamp("us", tz="UTC"))
+    micros = pc.cast(pc.cast(stamps, pa.timestamp("us")), pa.int64())
+    seconds: pa.Array = pc.divide(pc.cast(micros, pa.float64()), 1e6)
+    return seconds
+
+
 _DECIMAL_EXPONENT: Final = r"^(?P<sign>-?)(?P<lead>[0-9])(?:\.(?P<rest>[0-9]+))?E-[0-9]+$"
 
 

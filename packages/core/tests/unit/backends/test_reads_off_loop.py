@@ -28,7 +28,16 @@ from threetears.core.backends.nats_proxy import READ_ON_THREAD_BYTES, NatsProxyL
 from threetears.core.backends.protocol import L3AnswerCutError
 from threetears.core.exceptions import DataLayerUnavailableError
 from threetears.core.keyset import read_keyset_pages
-from threetears.core.testing.loop_lateness import HostTicker, Tick, added_lateness, latest, ticks_while, trusted
+from threetears.core.testing.host_factor import HostFactor, limit_for
+from threetears.core.testing.loop_lateness import (
+    CouldNotMeasure,
+    HostTicker,
+    Tick,
+    added_lateness,
+    latest,
+    ticks_while,
+    trusted,
+)
 
 #: the 11-03 state that held the loop: 33,786 rows
 _REAL = 33_786
@@ -313,13 +322,23 @@ class TestTheLoopRunsWhileARealSizeKeyedReadIsRead:
         one_pass, statements = await asyncio.to_thread(_read_steps, hub)
         # the old reads ran these steps on the loop, each reply's (up to 10 MB) in one stretch: held 190-215 ms (a
         # 10-core Apple host, 2026-11-16). Whatever a reply's size, the reads hold the loop no longer than a GIL switch
-        # interval, 5 ms
-        bound = 0.005
-        ticks, host = await trusted(lambda: _read_ticks(hub, kept), lambda measured: measured, host_may_be_late=bound)
+        # interval, 5 ms, on the reference host (host_factor's: an M4 reads 1.0-1.15 there). The hold is the CPU one
+        # stretch of the read's thread spends before it lets go of the interpreter lock, so a slower host stretches
+        # it: CI's fallback (serial on a shared 2-vCPU GitHub runner, where the same steps took 522.9 ms against
+        # 190-215 ms, ~2.5x) read 6.0 ms. So the bound is 5 ms x this host's factor (capped at 4x); on the reference
+        # host it stays 5 ms. The host's idle loop is still trusted only within the unscaled 5 ms
+        reference = 0.005
+        ticks, host = await trusted(
+            lambda: _read_ticks(hub, kept), lambda measured: measured, host_may_be_late=reference
+        )
+        bound = limit_for(reference, await asyncio.to_thread(HostFactor().reading))
         assert kept and all(len(read.rows) == _REAL for read in kept)
         worst = added_lateness(ticks, host, every=_TICK)
-        assert worst < bound, (
+        said = (
             f"the loop was held {worst * 1000:.1f} ms past the host's idle loop while {_REAL:,} rows were read in "
             f"{statements} statements ({latest(ticks, every=_TICK) * 1000:.1f} ms in all; the per-reply steps take "
-            f"{one_pass * 1000:.1f} ms here)"
+            f"{one_pass * 1000:.1f} ms here), against {bound.told()}"
         )
+        if worst >= bound.seconds and not bound.judgeable:
+            raise CouldNotMeasure(f"could not measure: this host is past the host factor's cap: {said}")
+        assert worst < bound.seconds, said

@@ -121,6 +121,8 @@ class _Spy(ThreadedDuckDB):
         #: what each statement's request would say on the rail (stamp_fields, read as the proxy reads it)
         self.fields: list[dict[str, Any]] = []
         self.after: Callable[[str], None] | None = None
+        #: each fetch's statement and the rows it answered
+        self.answers: list[tuple[str, list[dict[str, Any]]]] = []
 
     async def answers_from_yugabyte(self) -> bool:
         return False
@@ -133,6 +135,7 @@ class _Spy(ThreadedDuckDB):
 
     async def fetch(self, query: str, /, *params: Any) -> list[dict[str, Any]]:
         answered = await super().fetch(query, *params)
+        self.answers.append((query, answered))
         self._seen(query)
         return answered
 
@@ -349,12 +352,15 @@ async def test_a_gone_run_goes_row_by_row_and_then_its_marker(world: _World) -> 
 
 
 async def test_a_reset_marker_below_the_floor_is_removed_and_one_above_it_kept(world: _World) -> None:
-    """Flips if a table's reset marker (scope chr(30), empty prefix) below F is never removed (cleanup read real scope
-    values alone), one at or above F (a restore may still read it) is removed, a run marker is taken for one, or a round
-    whose floor has not moved reads the markers again."""
+    """Flips if a table's older reset marker (scope chr(30), empty prefix) below F is never removed (cleanup read real
+    scope values alone), its newest below F is removed (an aged-out reader asks it), one at or above F (a restore may
+    still read it) is removed, a run marker is taken for one, or a round whose floor has not moved reads the markers
+    again."""
     reset = f"INSERT INTO {RUN_MARKERS_TABLE} VALUES (?, chr(30), '', ?)"
+    world.conn.execute(reset, ["cl_results", _at(5)])
     world.conn.execute(reset, ["cl_results", _at(10)])
     world.conn.execute(reset, ["cl_results", _at(150)])
+    world.conn.execute(reset, ["cl_projections", _at(15)])
     world.conn.execute(reset, ["cl_projections", _at(20)])
     # a run marker above the floor: not a reset's, and not yet past F
     world.conn.execute(f"INSERT INTO {RUN_MARKERS_TABLE} VALUES ('cl_projections', 'NC', 'NC\x1f7', ?)", [_at(130)])
@@ -363,7 +369,12 @@ async def test_a_reset_marker_below_the_floor_is_removed_and_one_above_it_kept(w
     held = {
         tuple(row) for row in world.conn.execute(f"SELECT table_name, scope, epoch FROM {RUN_MARKERS_TABLE}").fetchall()
     }
-    assert held == {("cl_results", "\x1e", _at(150)), ("cl_projections", "NC", _at(130))}
+    assert held == {
+        ("cl_results", "\x1e", _at(10)),
+        ("cl_results", "\x1e", _at(150)),
+        ("cl_projections", "\x1e", _at(20)),
+        ("cl_projections", "NC", _at(130)),
+    }
     world.spy.statements.clear()
     again = await world.cleanup(_at(100)).clean()
     assert again.finished and again.removed == 0
@@ -395,7 +406,8 @@ async def test_every_version_below_a_reset_marker_under_the_floor_goes_and_then_
     assert swept.finished
     assert world.rows("cl_results") == {("o1", "a", _at(40), False)}
     assert world.rows("cl_projections") == {(7, "g1", _at(10), False)}
-    assert world.markers() == {("", _at(150))}
+    # cl_results's newest marker stays below F (an aged-out reader asks it), every version it hides gone
+    assert world.markers() == {("", _at(30)), ("", _at(150))}
 
 
 async def test_a_reset_marker_stays_until_every_version_it_hides_is_gone(world: _World) -> None:
@@ -419,7 +431,39 @@ async def test_a_reset_marker_stays_until_every_version_it_hides_is_gone(world: 
     world.epochs.change(writing=None)
     assert (await cleanup.clean()).finished
     assert world.rows("cl_results") == set()
-    assert world.markers() == set()
+    # the table's newest marker stays (an aged-out reader asks it); every version it hides is gone
+    assert world.markers() == {("", _at(30))}
+
+
+async def test_cleanup_keeps_a_tables_newest_reset_marker_reads_it_once_and_drops_it_for_a_newer(
+    world: _World,
+) -> None:
+    """Flips if quiet cleanup deletes a table's NEWEST reset marker below F (prod 2026-12-02: a reader whose change log
+    aged out asks the markers whether the table was emptied, and a deleted one answers "never" -- a real emptying
+    missed), keeps an older one, reads the kept marker again on a later round, or keeps it once a newer one is below
+    F too."""
+    _reset(world.conn, "cl_results", _at(10))
+    _reset(world.conn, "cl_results", _at(20))
+    swept = await world.cleanup(_at(100)).clean()
+    assert swept.finished and swept.removed == 1
+    assert world.markers() == {("", _at(20))}
+    # a later round, its floor moved: each table's one keyed read of its reset markers, [100, 110), finds none (the
+    # kept one is below the progress) and no statement deletes one
+    world.spy.statements.clear()
+    world.spy.answers.clear()
+    world.epochs.change(version=2)
+    assert (await world.cleanup(_at(110)).clean()).finished
+    read = [(query, rows) for query, rows in world.spy.answers if RUN_MARKERS_TABLE in query]
+    assert read and not any(rows for _, rows in read), read
+    deletes = [query for query in world.spy.statements if query.lstrip().upper().startswith("DELETE")]
+    assert not any(RUN_MARKERS_TABLE in query for query in deletes), deletes
+    assert world.markers() == {("", _at(20))}
+    # a newer reset, then F past it: the kept one goes, unread, and the newer stays
+    _reset(world.conn, "cl_results", _at(130))
+    world.epochs.change(version=3)
+    swept = await world.cleanup(_at(200)).clean()
+    assert swept.finished and swept.removed == 1
+    assert world.markers() == {("", _at(130))}
 
 
 # -- only while nothing loads -----------------------------------------------------------------------------------------

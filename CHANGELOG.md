@@ -4,6 +4,120 @@ All notable changes to the 3tears platform packages are recorded here.
 This project follows semantic versioning across all workspace
 packages (bumped in lock-step).
 
+## Unreleased
+
+## v0.96.4 -- 2026-12-02
+
+### core: the writer never sweeps a full's files a live copy is reading; a later record ends a load's intent wait before the cap counts
+
+**Fixed:** a copy's reload or start from the volume could read a full whose parts the writer's fold swept under it: the
+sweep (`volume_fulls.deletable_full_files`) kept only the current manifest and the one before it, and during a back fill
+a manifest lived 5-10 s while a reload of one table read its parts for ~25 s (cobalt prod 2026-12-02 10:50-10:52 UTC:
+three reloads of lsf_feed_why failed on `FileNotFoundError`). Now a copy (`CopyFollower`) names the manifest it reads in
+its beat (`CopyBeat.fulls`, `CopyBeats.pin_full` / `unpin_full`) and the fold keeps every file a pinned manifest names
+(`deletable_full_files(pinned=)`, read once a round through `CopyPositions.pinned_fulls`); a gone copy's pins go with
+its beat (the existing stale-beat recovery), never by a timer. A round whose read of the beats fails deletes no full file
+(`delta_fold_full_deletes_kept_total`). Bound: at most one full's bytes per pinned manifest. Rolling: a beat without
+`fulls` pins nothing and an older writer ignores it, so either side alone behaves as before.
+
+**Fixed:** a table waiting for a load's intent file counted the changes of the later record that applies that same file
+(and of the records after it) as held behind it, so the held cap tripped and states were reloaded whole though the wait
+was over (cobalt prod 2026-12-02 10:49:16: 510,720 held, 46 states of lsf_feed_why reloaded). The registry now tells a
+copy the file an epoch is applied from (`DerivedCacheRegistration.on_file_read`, `register_derived_cache(on_file_read=)`)
+before its keys, and the copy ends an earlier intent's wait there, as the writer's `superseded` does. The cap is unchanged:
+a wait that never ends still stops holding at it.
+
+**Fixed:** a copy's beat is renewed by the time since its last renewal (monotonic), not only when a whole interval
+passes with no change: a busy copy (a change more often than every 5 s, as through a back fill) renewed never, so with a
+pins-only beat a quieter replica's recovery removed its beat and pins after the stale time, and the busy copy never ran
+the recovery itself. Now one put and one recovery pass an interval, busy or quiet.
+
+**Hosts:** a fold that keeps its delta files (`retention="keep"`) must now be given the copies' beats too, and each copy a
+beat, for the pins to work: `CopyBeats(lease, copy_id=..., marks=False)` beats for pins alone (a put each interval and
+at each pin, never one a change). With no beats both sides behave as before.
+
+### core: quiet cleanup keeps each table's newest reset marker
+
+**Fixed:** quiet cleanup (`QuietCleanup._clear_resets`, versioned and stamped tables alike) deleted every reset marker
+below the floor F, the newest included, so a reader whose change log aged out (24 h retention: a freeze or an idle day)
+could not ask the markers whether a table was emptied since it last looked and took every such table for emptied (cobalt
+prod 2026-12-02 14:08 and 14:20 UTC: three AP race tables, seen :15492/:15507/:15524 and the log at :0, reloaded cold).
+Now each table's newest marker stays, one row per table ever reset: older ones go in one delete by the key
+`(table_name, scope)` bounded below the newest found, the kept one too once a newer marker is below F. The progress still
+moves to F, so no later round reads the kept marker again. It hides nothing more: every version older than it is gone,
+and reads already cut at the newest marker (`reset_cut`). Rolling: a cleanup older than 0.96.4 still deletes every
+marker below F while it runs.
+
+### core: a migration's announcement records a reset
+
+**Changed:** `generation.announce_unheard_writes` records a migration's write as a reset (`RESET_REASON`), the
+whole-table form every follower of 0.95.0 on reads as that table's cold start, not the whole-table record naming no
+reach that writers older than 0.95.0 wrote. No reset marker is written: the table keeps its rows. Rolling: a hub older
+than 0.96.4 still announces the old form mid-roll, so a copy's read of it (`legacy_whole_record`) stays until 0.98.0.
+
+### core: the empty probe of a versioned table neither sorts nor chooses every key's newest
+
+**Changed:** `keyed.empty_tables` probes a versioned L3 table by seeking, from the first version it reads, that key's
+newest live version (`LATERAL`, a seek of the stored key, `NOT EXISTS` a newer version), the run markers by a `LATERAL`
+seek of their key, and stops at the first key whose newest is live (`LIMIT 1`); the same answer as a row of
+`newest_relation`. It read the table through `newest_relation`'s `DISTINCT ON (key) ... ORDER BY key, epoch DESC` with
+nothing pinned, a sort of every version before its `LIMIT 1`: past the 5 s read deadline on a 1.08M-row table (reports,
+prod 2026-12-02, ten loads). Measured on 100,000 versions: 11 rows read on PostgreSQL, 7 on YugabyteDB. Consumers:
+nothing to change; the answer is the same.
+
+**Added:** `interfaces.keyed.keys.marker_seek` and `reset_cut`, the run-marker seek and reset cut the probe's statement
+is written with (each a keyed builder over the table it is handed); and the whole-read kind `probe`
+(`threetears.core.declared.whole_read(..., kind="probe")`, Pace 2026-12-02): a statement asking one row (`LIMIT 1`) that
+steps past gone rows, its proof a live plan test under `tests/integration/`. The gate lets only its `unknown-predicate`
+and `calls-whole-read` through, and the codebase holds the one, the empty-table probe's
+(`tests/enforcement/test_one_probe_declaration.py`).
+
+### core: the writer writes each full part as the copy's store holds it; the copy serves its bytes
+
+**Added:** `write_full_part(..., scope_column=)` writes a state's part already in the copy's store layout
+(layout `store-1`: one state, key order, column tokens stamped); its manifest entry carries `layout` and
+`part`. A copy's start takes such a file as its part as it is: one byte copy volume to store (`WriteStep.copy`, hashed as
+it passes), no read, no settle, no re-cut. Counted by `parts_adopted` on `copy applied a change`
+(`shared_copy.apply_job`'s outcome, `adopted`). Additive: a manifest part without `layout` loads as before, and a copy older than this ignores the new fields. `DeltaFolds` writes the layout
+for every scoped table.
+
+### core: a per-run table's full is written cut into run-range pieces, newest first; a copy serves them as cut
+
+**Added:** `FoldedTable.runs` (the table's `FollowedTable.runs`). With it the writer also writes each state's part cut
+into pieces (listed in `FullPart.pieces`): contiguous run-number ranges, highest first, each up
+to `piece_bytes` (the state's bytes over `copy_parts.TIER_TARGET`, at least `TIER_BYTES`), a run never split, each named
+as the copy's tier of its range and flagged when it holds a group's newest run. A copy's start plans from the manifest
+alone, loads the flagged pieces before readers come in and back fills the rest newest first, each adopted as the writer's
+bytes (`parts_adopted` the piece count); a later change lands in the piece whose range holds its run. Order is by run
+number, which equals time order except when upstream recomputes an older time under a new number (seen once in a replay
+capture: 2 of 203 adjacent pairs). Expand step: the whole state file is still written beside the pieces (older copies and
+the fold read it), so a per-run table's full writes twice its bytes until the contract step. Hosts opt in per table:
+`FoldedTable.of(schema, scope=..., runs=<the table's FollowedTable.runs>)`.
+
+### core: a per-run table's newest runs are judged per declared group, not the key alone
+
+**Added:** `FollowedTable.runs` takes columns after the time column: each value of them keeps its own newest run
+(`copy_parts.newest_runs`). A reader taking each model's newest run names the model column, so a start serves every
+model's newest run before readers come in, never one model's in the back fill. Additive: `(run, time)` judges by the key
+as before. `arrow_keys.instant_seconds` is the instant-to-seconds kernel the copy and the writer share.
+
+### core: the writer writes a state's part in exactly the columns the copy holds
+
+**Added:** `FoldedTable.store` (a `pa.Schema`: the table's columns as the copy holds them, its `SharedCopyBackend`
+schema) and `FoldedTable.computed` (the copy's own `ColumnHooks` by name, `"package.module:ATTRIBUTE"`: the same
+module-level object the copy is handed, resolved by `delta_fold.column_hooks` in the fold's worker process, which is
+handed plain data only; the store schema crosses as IPC bytes). With a store schema the writer
+also writes each state's rows in exactly that schema as the copy's part files (layout `pieces-1`, listed in
+`FullPart.pieces`): the L3 bookkeeping columns left out, each column cast whole (NUMERIC text to decimal), the
+computed columns computed by the hook over the state's rows whole. A per-run table's pieces are its run-range tiers,
+any other table's one piece the state's part. A cast that does not fit, or a row marked gone, fails the write. The
+part's own file, its fingerprint and the fold's column check stay the fold's columns. A copy takes each piece as its
+part byte for byte (`parts_adopted`), a table with computed columns too when every part carries them (else it
+converts and computes as before), and holds a pieced per-run table in tiers below the tier floor. Additive: no store
+schema writes and loads as before; an older copy reads the part's own file. `FoldedTable.as_stored(rows)` gives
+rows in the store schema as the writer writes them. A table with a store schema never names its delta file as its
+part. `SharedCopy` (testing) takes `schemas`, `declared` and `columns`.
+
 ## v0.96.3 -- 2026-12-01
 
 ### core: a copy's start tells its listeners once its whole settle ends

@@ -57,6 +57,8 @@ from threetears.core.collections.volume_fulls import (  # noqa: E402
     write_full_part,
 )
 from threetears.core.shared_arrow import SharedArrowStore, private_bytes, read_version  # noqa: E402
+from threetears.core.testing.host_factor import HostFactor, limit_for  # noqa: E402
+from threetears.core.testing.loop_lateness import CouldNotMeasure  # noqa: E402
 from threetears.core.testing.published_copy import SharedCopy  # noqa: E402
 
 _TABLE = "votes"
@@ -247,7 +249,11 @@ _SERVING_BOUND = 64 << 20
 #: the apply worker's peak private memory while it loads the table: its start (the fork server's copy-on-write pages,
 #: most of the 131 MiB) and about a part's scratch
 _WORKER_BOUND = 192 << 20
-#: the load's seconds at most: under 94b42fefc's 8.5 s with room for a busy pool (0.96.2 took 1.8-2.0 s)
+#: the load's seconds at most on the reference host (host_factor's): under 94b42fefc's 8.5 s with room for a busy pool
+#: (0.96.2 took 1.8-2.0 s; 0.96.3 and 0.96.4 1.7-1.8 s, three runs each on the pool, 2026-12-02). Held to this x the
+#: host's factor (capped at 4x), so a runner that spends more CPU on the same work gets as much more time: a CI pool
+#: run read 5.4 s on 0.96.4 code that reads 1.7-1.8 s on the pool otherwise, as 0.96.3 does. On the reference host the
+#: bound stays 5.0 s
 _SECONDS_BOUND = 5.0
 
 
@@ -347,6 +353,7 @@ async def test_a_nine_million_row_full_loads_with_about_a_part_of_private_memory
                 copy, manifest=manifest, apply_each=apply_each
             )
         took = time.monotonic() - began
+        bound = limit_for(_SECONDS_BOUND, await asyncio.to_thread(HostFactor().reading))
         worker = backend.worker_private_peak
         assert not isinstance(staged, volume_fulls.FullAbsent)
         current = store.current
@@ -356,12 +363,15 @@ async def test_a_nine_million_row_full_loads_with_about_a_part_of_private_memory
         grew = serving.peak - before
         said = (
             f"{_ROWS:,} rows: the load took {took:.1f} s; the serving process grew {grew / 2**20:.0f} MiB private "
-            f"(peak {serving.peak / 2**20:.0f} MiB), the apply worker peaked at {worker / 2**20:.0f} MiB private"
+            f"(peak {serving.peak / 2**20:.0f} MiB), the apply worker peaked at {worker / 2**20:.0f} MiB private; "
+            f"the load's bound is {bound.told()}"
         )
         print(said)
         assert held == _ROWS // _STATES * _STATES, said
         assert grew < _SERVING_BOUND, said
         assert worker < _WORKER_BOUND, said
-        assert took < _SECONDS_BOUND, said
+        if took >= bound.seconds and not bound.judgeable:
+            raise CouldNotMeasure(f"could not measure: this host is past the host factor's cap: {said}")
+        assert took < bound.seconds, said
     finally:
         await copy.close()

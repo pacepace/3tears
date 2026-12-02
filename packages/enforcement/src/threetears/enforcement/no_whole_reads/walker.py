@@ -151,6 +151,7 @@ from threetears.enforcement.no_whole_reads.sql import (
 
 __all__ = [
     "DECLARED_KINDS",
+    "PROBE_KINDS",
     "DECLARED_L1_DELETE_KINDS",
     "DECLARED_L1_KINDS",
     "DECLARED_OUTSIDE_KINDS",
@@ -735,7 +736,17 @@ DECLARED_KINDS: Final[dict[str, frozenset[str]]] = {
     # cold_start, schema_change and rolling_upgrade): one bare DELETE of a relation no declared L3 table is
     # (DECLARED_L1_DELETE_KINDS guards it)
     "recovery": frozenset({"whole-call", "calls-whole-read", "marks-whole", "whole-delete"}),
+    # (Pace 2026-12-02, "declare it": the empty-table probe is declared a probe, its proof the live plan test on
+    # PostgreSQL and YugabyteDB) a statement asking at most one row that steps past gone or superseded rows to the first
+    # live one: its predicate is no key the walk can tie (unknown-predicate), and a call into it. Never a whole select
+    # or anything else. Valid only for a statement ending ``LIMIT 1`` whose proof is a live plan test under
+    # tests/integration/ (both checked in no_whole_reads: PROBE_KINDS)
+    "probe": frozenset({"unknown-predicate", "calls-whole-read"}),
 }
+
+#: the kinds whose every statement asks at most one row (ends ``LIMIT 1``) and whose proof is a live plan test under
+#: ``tests/integration/``: a probe (Pace 2026-12-02)
+PROBE_KINDS: Final[frozenset[str]] = frozenset({"probe"})
 
 #: the kinds whose declaration names a speed test: they read our own tables at size. A ``backup_verification`` whose
 #: every statement is a bare ``count(*)`` or row checksum over one table (no join, filter or ordering) may omit it: the

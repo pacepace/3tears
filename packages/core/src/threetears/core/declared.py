@@ -4,8 +4,9 @@ The no-whole-reads rule (:mod:`threetears.enforcement.no_whole_reads`) names eve
 whole by what they answer, never by a load path's choice (Pace, 2026-11-12): the one cold start that fills an empty
 copy, a panel answering for every state, a backup's own count and checksum, a warehouse relation that holds no key to
 read by, a schema change, the drain of a process-local buffer, an operator's reset; and (coordinator, 2026-11-12) a
-read serving writers older than a rolling upgrade, until the release it names (``until=``). Each is declared on the
-exact statement, never on a whole function and never in a list::
+read serving writers older than a rolling upgrade, until the release it names (``until=``); and (Pace, 2026-12-02) a
+probe: the empty-table probe's one-row statement, bounded by its live plan test, the one ``probe`` declared. Each is
+declared on the exact statement, never on a whole function and never in a list::
 
     count = await whole_read(
         conn.fetchval(_COUNT_SQL),
@@ -60,6 +61,11 @@ WholeReadKind = Literal[
     # backstop recording a lost window's whole change again; each counted (collection_whole_reloads_total), said at
     # WARNING, and a replay fails on any
     "recovery",
+    # (Pace 2026-12-02, "declare it": the empty-table probe is declared a probe, its proof the live plan test on
+    # PostgreSQL and YugabyteDB) a statement asking at most one row (``LIMIT 1``) that steps past gone or superseded
+    # rows to the first live one, so no key it pins bounds it: its bound is the live plan test its proof names
+    # (under tests/integration/). One declaration in the codebase (tests/enforcement/test_one_probe_declaration.py)
+    "probe",
 ]
 
 #: the kinds, for the run-time check
@@ -75,6 +81,7 @@ _KINDS: Final[frozenset[str]] = frozenset(
         "rolling_upgrade",
         "l1_table_drop",
         "recovery",
+        "probe",
     }
 )
 

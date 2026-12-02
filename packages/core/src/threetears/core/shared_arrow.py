@@ -611,6 +611,56 @@ def _write_file(
     return os.stat(path)
 
 
+#: the bytes :func:`_copy_file` passes through at a time: a chunk's room asked before it is written, as a batch's is
+_COPY_CHUNK_BYTES: Final = 8 << 20
+
+
+def _copy_file(
+    path: Path,
+    body: Any,
+    room: Callable[[], int],
+    *,
+    what: str,
+    full: Callable[[Path, int, str], Path] | None = None,
+    seen: Callable[[memoryview], object] | None = None,
+) -> os.stat_result:
+    """write ``body``'s bytes to ``path`` as they are, a chunk at a time, refusing a chunk that would pass ``room`` as
+    :func:`_write_file` refuses a batch (``full`` moves the open file where there is more).
+
+    :param path: the file
+    :ptype path: Path
+    :param body: the bytes
+    :ptype body: pyarrow.Buffer
+    :param room: the bytes it may take, now
+    :ptype room: Callable[[], int]
+    :param what: what it holds, for an error
+    :ptype what: str
+    :param full: moves the open file to more room and returns its new path, or raises; None to refuse at once
+    :ptype full: Callable[[Path, int, str], Path] | None
+    :param seen: shown each chunk as it is written
+    :ptype seen: Callable[[memoryview], object] | None
+    :return: the file written, as ``os.stat`` reads it
+    :rtype: os.stat_result
+    :raises SharedArrowFullError: when it would take more than ``room``
+    """
+    view = memoryview(body)
+    size = len(view)
+    with open(path, "wb") as sink:
+        at = 0
+        while at < size:
+            chunk = view[at : at + _COPY_CHUNK_BYTES]
+            while at + len(chunk) > room():
+                if full is None:
+                    raise SharedArrowFullError(f"{what} would pass the bytes it may take")
+                # the open file moves (a rename keeps the descriptor writing it), the room then is its new place's
+                path = full(path, at + len(chunk), what)
+            sink.write(chunk)
+            if seen is not None:
+                seen(chunk)
+            at += len(chunk)
+    return os.stat(path)
+
+
 def _file_schema(path: Path) -> Any:
     """the columns of an Arrow IPC file.
 
@@ -726,6 +776,39 @@ class WriteStep:
         :rtype: bool
         """
         return bool(self._names)
+
+    def copy(self, name: str, body: Any, seen: Callable[[memoryview], object] | None = None) -> int:
+        """write ``body``, the bytes of an Arrow IPC file (an uncompressed one, a table's or a part's whole), as the
+        table ``name`` byte for byte: no row decoded or re-encoded, the bytes passed through a chunk at a time, each
+        chunk shown to ``seen`` (a hash, say) as it is written; refused, as a table's write is, past the place's room.
+
+        Why (Pace, 2026-12-02): a full's part the writer wrote as the store holds one part is that part; decoded and
+        written again, every start re-encoded every row of every table. Its bytes still cross once: the store is this
+        pod's memory, the part's file a network disk's, and a hard link cannot cross the two.
+
+        :param name: the table's name in the result
+        :ptype name: str
+        :param body: the file's bytes (a ``pyarrow.Buffer``, mapped)
+        :ptype body: pyarrow.Buffer
+        :param seen: called with each chunk as it is written; None for none
+        :ptype seen: Callable[[memoryview], object] | None
+        :return: the bytes written
+        :rtype: int
+        :raises SharedArrowFullError: when they would take more than the place's room
+        :raises ValueError: when the step wrote ``name`` already, or it is not a plain name
+        """
+        _valid_name(name, "table")
+        _once_each(self._names, {name: None})
+        stat = _copy_file(
+            self._place.file(f"{name}{_TABLE_SUFFIX}"),
+            body,
+            self._place.left,
+            what=f"table {name!r}",
+            full=self._place.full,
+            seen=seen,
+        )
+        self._place.wrote(stat.st_size)
+        return int(stat.st_size)
 
     def mapped(self, name: str) -> Any:
         """a table this step wrote whole, mapped read-only: call it right after the step that wrote it (a piece's
