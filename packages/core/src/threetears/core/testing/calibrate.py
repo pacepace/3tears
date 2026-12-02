@@ -23,11 +23,14 @@ from __future__ import annotations
 import asyncio
 import gc
 import hashlib
+import os
+import subprocess
 import threading
 import time
 import uuid
 from collections.abc import AsyncIterator, Awaitable, Callable, Mapping, Sequence
 from contextlib import asynccontextmanager
+from pathlib import Path
 from types import TracebackType
 from typing import Any, Self
 
@@ -37,9 +40,11 @@ __all__ = [
     "CpuStopwatch",
     "best_cpu_seconds",
     "best_seconds_interleaved",
+    "best_tree_cpu_interleaved",
     "budget_problem",
     "plain_keyed_delete_seconds",
     "thread_cpu_seconds",
+    "tree_cpu_seconds",
 ]
 
 #: how many times its calibrated baseline a path may take
@@ -82,6 +87,7 @@ async def best_seconds_interleaved(
     runs: int = _RUNS,
     host_may_be_late: float = HOST_MAY_BE_LATE,
     threads: int | None = None,
+    between: Callable[[], Awaitable[Any]] | None = None,
 ) -> tuple[float, float]:
     """the fastest of ``runs`` awaits of each side, the two run turn about: the bare, then the path, ``runs`` times.
 
@@ -107,6 +113,10 @@ async def best_seconds_interleaved(
         (:func:`~threetears.core.testing.loop_lateness.cpu_crowding`) -- a many-core host can be busy enough to
         stretch a multi-thread path while a 1 ms idle loop stays on time
     :ptype threads: int | None
+    :param between: makes an awaitable run untimed before each run of the pair: what both sides of that run are to
+        start from, made afresh (a result written just before both map it, so neither maps pages the host has had
+        time to set aside); None for nothing
+    :ptype between: Callable[[], Awaitable[Any]] | None
     :return: the bare's best seconds, and the path's
     :rtype: tuple[float, float]
     :raises CouldNotMeasure: when the host was too late over every measurement
@@ -117,6 +127,8 @@ async def best_seconds_interleaved(
         with HostTicker() as host:
             first = time.perf_counter()
             for _ in range(runs):
+                if between is not None:
+                    await between()
                 began = time.perf_counter()
                 await bare()
                 best_bare = min(best_bare, time.perf_counter() - began)
@@ -264,6 +276,178 @@ async def best_cpu_seconds(
         await operation()
         best = min(best, clock() - began)
     return best
+
+
+# -- the process tree's CPU clock: what a test of work spread over this process's own worker processes bounds
+#
+# The CPU clocks above see this process alone. Work a path hands to worker processes it started (a shared copy's
+# apply and query workers, forked from the multiprocessing fork server this process started) is spent there, and a
+# wall-clock bound on such a path bounds the host's load as much as the code: a start of a tiered copy read 1.28-2.0x
+# its whole-table baseline over 24 runs of one tree on markpace-mbp, and three more found no window to trust, the host
+# paging the process's pages out (2026-12-01). CPU seconds do not advance while a process waits for a core, or for a
+# page read back from the disk, so the tree's CPU is the work done, wherever the work ran. What a host's speed adds to
+# that work (a slower core, a smaller cache) it adds as CPU: a same-host bare run turn about with the path
+# (:func:`best_tree_cpu_interleaved`), or a host factor (:mod:`threetears.core.testing.host_factor`), scales it out.
+#
+# The tree is this process and every live process descended from it, each read with what its reaped children spent
+# (``cutime``/``cstime``): a worker that exits between two reads is counted by its live self in the first and in the
+# parent that reaped it in the second. A process this one did not start (a database, a broker) is not counted; a test
+# whose cost is there, or in waiting (a round trip, the disk), counts those on their own terms.
+
+
+def _clock_ticks() -> int:
+    """the kernel's clock ticks a second, the unit ``/proc/<pid>/stat`` counts CPU in.
+
+    :return: ticks a second
+    :rtype: int
+    """
+    return os.sysconf("SC_CLK_TCK")
+
+
+def _proc_cpu(stat: str) -> float:
+    """the CPU a process and its reaped children have spent, in seconds, from its ``/proc/<pid>/stat`` line.
+
+    :param stat: the line
+    :ptype stat: str
+    :return: seconds
+    :rtype: float
+    """
+    # the command name, field 2, is in parentheses and may hold spaces or parentheses itself; after it come the state
+    # (field 3), ... utime (14), stime (15), cutime (16), cstime (17)
+    fields = stat[stat.rindex(")") + 2 :].split()
+    return sum(int(value) for value in fields[11:15]) / _clock_ticks()
+
+
+def _proc_tree_cpu(proc: Path, root: int) -> float:
+    """the CPU ``root`` and every live process descended from it have spent, each with its reaped children's, read
+    from ``proc``: down each thread's ``children`` list, so only the tree is read, never the whole host's processes.
+
+    :param proc: the proc file system's root
+    :ptype proc: Path
+    :param root: the tree's root process
+    :ptype root: int
+    :return: CPU seconds
+    :rtype: float
+    """
+    total = 0.0
+    waiting = [root]
+    while waiting:
+        pid = waiting.pop()
+        try:
+            total += _proc_cpu((proc / str(pid) / "stat").read_text())
+            for task in (proc / str(pid) / "task").iterdir():
+                waiting.extend(int(child) for child in (task / "children").read_text().split())
+        except FileNotFoundError, ProcessLookupError:
+            # NOSILENT: the process (or a thread of it) exited while it was read: what it spent is its reaping
+            # parent's now, counted there
+            continue
+    return total
+
+
+def _ps_listing() -> str:
+    """every process ``ps`` lists, each its pid, its parent's and its CPU with its exited children's summed in (``-S``):
+    where there is no ``/proc`` (macOS).
+
+    :return: the listing, a process a line
+    :rtype: str
+    """
+    return subprocess.run(
+        ["ps", "-A", "-S", "-o", "pid=,ppid=,time="], capture_output=True, text=True, check=True
+    ).stdout
+
+
+def _ps_seconds(spent: str) -> float:
+    """``ps``'s ``time`` column in seconds: ``[[dd-]hh:]mm:ss[.cc]``.
+
+    :param spent: the column's text
+    :ptype spent: str
+    :return: seconds
+    :rtype: float
+    """
+    days, _, clock = spent.rpartition("-")
+    seconds = 0.0
+    for part in clock.split(":"):
+        seconds = seconds * 60 + float(part)
+    return seconds + (int(days) * 86_400 if days else 0)
+
+
+def tree_cpu_seconds(listing: Callable[[], str] | None = None) -> float:
+    """the CPU this process and every process descended from it have spent, the reaped ones included, in seconds.
+
+    Read down ``/proc``'s ``children`` lists where there are some (Linux: the tree alone is read, never the whole
+    host's processes), else from a listing of every process (macOS's ``ps -A -S``).
+
+    :param listing: a listing of the host's processes as ``ps -A -S -o pid=,ppid=,time=`` prints it, a process a line,
+        in place of the host's own (a test's); None for the host's
+    :ptype listing: Callable[[], str] | None
+    :return: CPU seconds since an arbitrary fixed point
+    :rtype: float
+    """
+    proc = Path("/proc")
+    if listing is None and (proc / "self" / "task" / str(threading.get_native_id()) / "children").exists():
+        return _proc_tree_cpu(proc, os.getpid())
+    spent: dict[int, float] = {}
+    children: dict[int, list[int]] = {}
+    for line in (_ps_listing() if listing is None else listing()).splitlines():
+        if not line.strip():
+            continue
+        process, parent, cpu = line.split()
+        spent[int(process)] = _ps_seconds(cpu)
+        children.setdefault(int(parent), []).append(int(process))
+    total = 0.0
+    waiting = [os.getpid()]
+    while waiting:
+        pid = waiting.pop()
+        total += spent.get(pid, 0.0)
+        waiting.extend(children.get(pid, []))
+    return total
+
+
+async def best_tree_cpu_interleaved(
+    bare: Callable[[], Awaitable[Any]],
+    path: Callable[[], Awaitable[Any]],
+    *,
+    runs: int = _RUNS,
+    clock: Callable[[], float] = tree_cpu_seconds,
+) -> tuple[float, float]:
+    """the least CPU the process tree (:func:`tree_cpu_seconds`) spent on each side over ``runs`` runs, the two run
+    turn about: the bare, then the path, ``runs`` times, each from a collected heap.
+
+    For a path whose work is spread over worker processes this process started, bounded against a bare that does the
+    same work its plainest way. Neither a host's queue for a core nor its paging adds CPU, so no idle loop judges the
+    host here (:func:`best_seconds_interleaved` does), and no measurement is untrusted: a shared core's caches and a
+    slower core still stretch a run, every run of both sides alike when they run turn about, and only ever add to it,
+    so each side's least is the closest it comes to its own cost.
+
+    :param bare: makes the baseline's awaitable, once a run
+    :ptype bare: Callable[[], Awaitable[Any]]
+    :param path: makes the path's awaitable, once a run
+    :ptype path: Callable[[], Awaitable[Any]]
+    :param runs: how many runs of each
+    :ptype runs: int
+    :param clock: the tree's CPU clock, unless a test scripts one
+    :ptype clock: Callable[[], float]
+    :return: the bare's least CPU seconds, and the path's
+    :rtype: tuple[float, float]
+    :raises ValueError: when ``runs`` is below one
+    """
+    if runs < 1:
+        raise ValueError(f"runs must be at least 1, got {runs}")
+    if clock is tree_cpu_seconds:
+        TimesApart.check("best_tree_cpu_interleaved()")
+    best_bare = best_path = float("inf")
+    for _ in range(runs):
+        for operation, side in ((bare, "bare"), (path, "path")):
+            gc.collect()
+            await asyncio.sleep(0)
+            began = clock()
+            await operation()
+            spent = clock() - began
+            if side == "bare":
+                best_bare = min(best_bare, spent)
+            else:
+                best_path = min(best_path, spent)
+    return best_bare, best_path
 
 
 def _plain_name() -> str:

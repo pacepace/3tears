@@ -16,12 +16,23 @@ way (markpace-mbp, 2026-11-17). So the test writes beside its claim: there it re
 the old ``mmap.mmap`` path (1166 and 2370 ms against 14.3 and 16.0 ms) and 1.11-1.21x on Arrow's (12.9-13.8 ms against
 10.9-12.1 ms), the budget twice. Linux (``/dev/shm`` in prod) flushes nothing on a
 map, so there the bound holds either way.
+
+Each run of the pair maps files written just before it, the claim a result written for it and the bare its own files
+of the same size, both written afresh in the same moment (``between=``), the last run's let go first. The claim's
+results were all written up front once (3 x 3 results of 200 files, 1.6 GB) and the bare's files after them, mapped in
+every run: on markpace-mbp's Linux VM, whose memory macOS compresses and pages behind the guest's back, the claims mapped
+pages untouched since they were written while the bare mapped the pages it had touched in the run before, and the claim
+read 2.4-8.8x the bare (22-86 ms against 9.3-16 ms, 7 of 36 runs, 2026-11-26 to 12-01; never on the pool's other
+runners, nor on Linux hosts alone). No fault the guest counts flagged it: a page the host had set aside is brought back
+by the hypervisor, unseen by the guest's own fault counts. Written in the same moment, the two sides' pages are as warm
+as each other, and the host holds one run's files at a time, never the whole measurement's.
 """
 
 from __future__ import annotations
 
 import asyncio
 import contextlib
+import shutil
 import subprocess
 import sys
 import textwrap
@@ -29,13 +40,13 @@ from collections.abc import Iterator
 from pathlib import Path
 from typing import Any
 
+import numpy as np
 import pyarrow as pa
 import pyarrow.ipc as ipc
 import pytest
 
 from threetears.core.shared_arrow import MappedSegment, SegmentSlot, SharedArrowStore
 from threetears.core.testing.calibrate import best_seconds_interleaved, budget_problem
-from threetears.core.testing.loop_lateness import MEASURE_ATTEMPTS
 
 #: the files of one result: enough that a cost paid per file is most of a claim
 FILES = 200
@@ -45,9 +56,6 @@ FILE_ROWS = 115_000
 
 #: runs of each side a measurement takes (:func:`best_seconds_interleaved`)
 RUNS = 3
-
-#: the results written before the timing starts: one a claim, for every run of every measurement it may take
-RESULTS = RUNS * MEASURE_ATTEMPTS
 
 
 #: what the writer beside the timed claims runs: 8 MB files rewritten in turn over 16 names, never synced, until killed
@@ -87,7 +95,7 @@ def _file(index: int) -> pa.Table:
     :return: the table
     :rtype: pa.Table
     """
-    return pa.table({"a": pa.array(range(index, index + FILE_ROWS), pa.int64())})
+    return pa.table({"a": pa.array(np.arange(index, index + FILE_ROWS, dtype=np.int64))})
 
 
 def _bare_files(directory: Path) -> list[str]:
@@ -168,17 +176,33 @@ def _writing_beside(directory: Path) -> Iterator[None]:
 @pytest.mark.loop_timing
 def test_a_claim_of_many_files_is_within_twice_mapping_them_bare(tmp_path: Path) -> None:
     """Flips if a claim pays a cost per file past mapping it (a drive flush per file on macOS before the fix)."""
-    store = SharedArrowStore(tmp_path / "shm", max_bytes=RESULTS * FILES * FILE_ROWS * 8 * 3)
-    results = [_result(store) for _ in range(RESULTS)]
-    bare_paths = _bare_files(tmp_path / "bare")
+    # room for the run's result and the next's, written before the last run's is let go
+    store = SharedArrowStore(tmp_path / "shm", max_bytes=2 * FILES * FILE_ROWS * 8 * 3)
     rows = FILES * FILE_ROWS
+    # what the next run maps: its result, to claim, and its bare files; and the last run's claim, until it is let go
+    results: list[SegmentSlot] = []
+    bare_paths: list[str] = []
+    segments: list[MappedSegment] = []
+    written = 0
+
+    def write() -> None:
+        nonlocal written
+        # a close removes the result's files, a cost of its own that mapping them bare never pays: untimed, here
+        while segments:
+            segments.pop().close()
+        if bare_paths:
+            shutil.rmtree(Path(bare_paths[0]).parent)
+        written += 1
+        results.append(_result(store))
+        bare_paths[:] = _bare_files(tmp_path / f"bare-{written}")
+
+    async def fresh() -> None:
+        # 400 files written: on a thread, never in one turn of the loop
+        await asyncio.to_thread(write)
 
     async def bare() -> None:
         tables = [ipc.open_file(pa.memory_map(path, "r")).read_all() for path in bare_paths]
         assert sum(table.num_rows for table in tables) == rows
-
-    # closed after the timing: a close removes the result's files, a cost of its own that mapping them bare never pays
-    segments: list[MappedSegment] = []
 
     async def claimed() -> None:
         segment = store.claim(results.pop())
@@ -188,7 +212,7 @@ def test_a_claim_of_many_files_is_within_twice_mapping_them_bare(tmp_path: Path)
 
     try:
         with _writing_beside(tmp_path / "beside"):
-            baseline, took = asyncio.run(best_seconds_interleaved(bare, claimed, runs=RUNS))
+            baseline, took = asyncio.run(best_seconds_interleaved(bare, claimed, runs=RUNS, between=fresh))
     finally:
         for segment in segments:
             segment.close()

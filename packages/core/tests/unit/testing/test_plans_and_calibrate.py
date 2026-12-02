@@ -132,3 +132,26 @@ async def test_the_two_sides_of_a_budget_run_turn_about(monkeypatch: pytest.Monk
     best_bare, best_path = await best_seconds_interleaved(bare, path, runs=3)
     assert order == ["bare", "path"] * 3
     assert best_path > best_bare
+
+
+async def test_what_both_sides_of_a_run_start_from_is_made_before_each_run_untimed(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Flips if ``between`` runs other than once before each run of the pair (a side then maps files written for
+    another run, or older than the other side's), or is timed into a side."""
+    monkeypatch.setattr(calibrate, "HostTicker", _QuietHost)
+    order: list[str] = []
+
+    async def between() -> None:
+        order.append("between")
+        await asyncio.sleep(0.02)
+
+    async def bare() -> None:
+        order.append("bare")
+
+    async def path() -> None:
+        order.append("path")
+
+    best_bare, best_path = await best_seconds_interleaved(bare, path, runs=3, between=between)
+    assert order == ["between", "bare", "path"] * 3
+    assert best_bare < 0.02 and best_path < 0.02
