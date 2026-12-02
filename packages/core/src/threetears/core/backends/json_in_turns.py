@@ -12,7 +12,9 @@ takes its turn after each piece and wherever ``object_hook`` takes one. No step 
 
 Its answer is ``json.loads``' answer, and its errors are ``json.loads``' errors: a document that is not one object,
 or that fails here for any reason, is decoded again by ``json.loads`` in one call, which returns or raises exactly
-as it always has. Only a reply that cannot be read pays for the second decode.
+as it always has. Only a reply that cannot be read pays for the second decode. A reply ``json.loads`` reads that this
+reader refused is a defect here, one that puts the whole-document hold back: it is recorded (``contain``) as it is
+answered.
 """
 
 from __future__ import annotations
@@ -24,6 +26,7 @@ from collections.abc import Callable
 from typing import Any, Final
 
 from threetears.core.loop_turns import LoopTurns
+from threetears.observe import contain, get_logger
 
 __all__ = ["loads_in_turns"]
 
@@ -38,6 +41,8 @@ _CUT_TOKEN_CHARACTERS: Final = 64
 
 #: JSON's whitespace, as ``json`` itself skips it
 _WHITESPACE: Final = re.compile(r"[ \t\n\r]*")
+
+_log = get_logger(__name__)
 
 
 class _NotRead(ValueError):
@@ -143,9 +148,20 @@ def loads_in_turns(
     try:
         return _object(_Window(document, turns, piece, object_hook), object_hook)
     except (
-        ValueError
-    ):  # NOSILENT: json.loads reads it again in one call, and returns or raises exactly as it always has
+        _NotRead
+    ):  # NOSILENT: not one object, so json.loads reads it in one call and returns or raises as it always has
         return json.loads(document, object_hook=object_hook)
+    except ValueError as refused:
+        # json.loads reads it again in one call, and returns or raises exactly as it always has; when it answers, this
+        # reader refused a document it should have read, and the whole-document hold it exists to end is back
+        answered = json.loads(document, object_hook=object_hook)
+        contain(
+            refused,
+            log=_log,
+            what="a JSON reply json.loads reads was refused by the piecewise reader: decoded whole, holding the loop",
+            extra={"document_bytes": len(document), "piece": piece},
+        )
+        return answered
 
 
 def _object(window: _Window, object_hook: Callable[[dict[str, Any]], Any] | None) -> Any:

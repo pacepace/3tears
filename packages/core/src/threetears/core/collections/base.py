@@ -2878,7 +2878,9 @@ class BaseCollection(ABC, Generic[EntityT]):
         loop: asyncio.AbstractEventLoop | None = None,
     ) -> list[ChangedRow]:
         """every key's :meth:`changed_row`, in order (:meth:`_changed_rows_off_loop`); on a thread, taking turns with
-        the caller's loop: 33,786 records made with none held it 35-45 ms on a Linux host (2026-12-02).
+        the caller's loop: 33,786 records made with none held it 11-18 ms on a Linux host with the collector held,
+        10-11 ms with them (2026-12-02). The collector's walk of the new records, 30-40 ms where it runs, is one C call
+        no turn shortens.
 
         :param entity_ids: pk values (single-pk) or tuples of pk values in declared order
         :ptype entity_ids: Sequence[Any]

@@ -4897,6 +4897,23 @@ def _run_job(
     return value, error, watch.peak(), os.getpid(), (after_hits - hits, after_misses - misses)
 
 
+def _process_exists(pid: int) -> bool:
+    """whether process ``pid`` is still there (running, or dead and not yet reaped): a signal 0 finds it.
+
+    :param pid: the process id
+    :ptype pid: int
+    :return: whether it is
+    :rtype: bool
+    """
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    return True
+
+
 def _spawned() -> int:
     """a fresh worker's first task, which makes the pool start it before any job: its process id.
 
@@ -5239,6 +5256,10 @@ class SharedArrowPool:
         #: job holds up no other pool's shutdown. never taken under ``_lock``. These four are held weakly and replaced
         #: whole under ``_reaping_lock``.
         self._shutdown_locks: FrozenWeakKeys[ProcessPoolExecutor, threading.Lock] = FrozenWeakKeys()
+        #: the current pool and its workers' process ids, as each worker's first task answered them
+        #: (:meth:`_worker_started`); replaced whole under ``_reaping_lock``. A worker whose process is gone is a death
+        #: the executor may not have heard yet (:meth:`_current`)
+        self._worker_pids: tuple[ProcessPoolExecutor | None, frozenset[int]] = (None, frozenset())
         self._reaping_lock = threading.Lock()
         self._jobs = 0
         self._replaced = 0
@@ -5322,7 +5343,8 @@ class SharedArrowPool:
         :raises ValueError: when both ``result_bytes`` and ``result_pieces`` are named
         :raises Exception: what the job raised; ``BrokenProcessPool`` when its worker died (the pool is replaced).
             A pool whose worker died before the job was given to it (idle between jobs, or killed by another's job)
-            refuses it: it is replaced then, and the job given to the fresh one
+            refuses it, or, its process gone before the executor heard of it, is found broken: it is replaced then,
+            and the job given to the fresh one
         """
         if result_bytes is not None and result_pieces is not None:
             raise ValueError("a job's result is one slot (result_bytes) or pieces (result_pieces), not both")
@@ -5489,6 +5511,13 @@ class SharedArrowPool:
             pool = self._pool
             with self._reaping_lock:
                 broken = pool in self._reaping
+                owner, pids = self._worker_pids
+            if not broken and owner is pool and not all(map(_process_exists, pids)):
+                # a worker died between jobs and its process is gone, but the executor hears a death on a thread of
+                # its own and may not have yet: a job submitted now would be failed with the worker it never reached.
+                # Its death is said here instead, and the job goes to a fresh pool
+                self._broken(pool)
+                broken = True
             if broken or self._stale:
                 if not broken:
                     try:
@@ -5510,10 +5539,30 @@ class SharedArrowPool:
             )
             with self._reaping_lock:
                 self._shutdown_locks = self._shutdown_locks.with_entry(self._pool, threading.Lock())
+                self._worker_pids = (self._pool, frozenset())
             self._stale = False
             for _ in range(self._workers):
-                self._pool.submit(_spawned)
+                self._pool.submit(_spawned).add_done_callback(functools.partial(self._worker_started, self._pool))
         return self._pool
+
+    def _worker_started(self, pool: ProcessPoolExecutor, future: Future[Any]) -> None:
+        """a worker's first task's callback: its process id, kept while ``pool`` is the current one (:meth:`_current`
+        asks whether each is still there).
+
+        :param pool: the pool the task was given to
+        :ptype pool: ProcessPoolExecutor
+        :param future: the task's future, done
+        :ptype future: Future[Any]
+        :return: nothing
+        :rtype: None
+        """
+        if future.cancelled() or future.exception() is not None:
+            return
+        pid = future.result()
+        with self._reaping_lock:
+            owner, pids = self._worker_pids
+            if owner is pool:
+                self._worker_pids = (pool, pids | {pid})
 
     def _reap_if_broken(self, pool: ProcessPoolExecutor, future: Future[Any]) -> None:
         """a job's (or a retiring pool's probe's) future's callback: when its worker died, say so, and sweep once

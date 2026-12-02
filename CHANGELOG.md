@@ -12,7 +12,10 @@ packages (bumped in lock-step).
 from it have spent, reaped ones included (`/proc` on Linux, `ps -A -S` elsewhere), and
 `best_tree_cpu_interleaved(bare, path, runs=)`, each side's least tree CPU over runs taken turn about, for a path whose
 work is spread over worker processes this process started. `best_seconds_interleaved` takes `between=`, an untimed
-awaitable run before each run of the pair.
+awaitable run before each run of the pair. `threetears.core.testing.loop_lateness.cpu_gaps_while(work, every=)`, the gaps
+between an event loop's ticks while `work()`'s awaitable runs, each as a `Gap` (its wall seconds and the process's
+CPU seconds over it), and `longest_hold(gaps)`, the gap the process spent the most CPU over: a loop hold that a host's
+load cannot lengthen.
 
 **Changed:** four core speed tests that failed by runner and moment now measure what their bound is about:
 
@@ -41,11 +44,20 @@ stretches the thread never handed it a turn in. Measured as the process's CPU wh
   thread let go of them last (26-30 ms with every core busy); they are now emptied off the loop with the rest of the
   settle. A key-led delete's per-column grouping is let go of a slice at a time
   (`threetears.core.loop_turns.emptied_in_turns`). 3.6 ms held now.
-- A settle's change records were made on a thread that took no turns (35-45 ms), and a shared advance's records were
-  freed on the loop as the settle returned (16-18 ms). The records are made taking turns, and let go of off the loop:
-  5 ms held now.
+- A settle's change records were made on a thread that took no turns (11-18 ms with the collector held), and a shared
+  advance's records were freed on the loop as the settle returned (16-18 ms). The records are made taking turns, and
+  let go of off the loop: 10-11 ms held now with the collector held (one instance advancing; 6-11 ms for two sharing
+  an advance). Taking turns does not shorten the garbage collector's walk of the new records, one C call: a process
+  that leaves its collector running through a settle of this size is held by that walk, 30-40 ms for two instances
+  sharing an advance with the transaction's rows frozen out of its reach and about 215 ms with nothing frozen, before
+  this change and after it (measured 2026-12-02).
 
 Rows, values, order and errors are unchanged. Part of #1374.
+
+**Fixed:** a `SharedArrowPool` job given to a pool whose worker had died between jobs could fail with
+`BrokenProcessPool` though it never reached a worker, when the executor had not yet heard the death on its own thread.
+The pool now keeps its workers' process ids, and a pool one of whose workers' process is gone is replaced before the
+job is given, as `run()` says. Part of #1374.
 
 ### web: @3tears/web-suggest, suggestions while typing (a pre-release)
 

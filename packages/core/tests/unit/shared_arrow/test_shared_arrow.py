@@ -974,8 +974,11 @@ class TestADeadWorkersPoolIsReplaced:
     async def test_a_worker_dead_between_jobs_has_its_pool_replaced_and_what_it_held_swept(
         self, store: SharedArrowStore, single: SharedArrowPool, caplog: pytest.LogCaptureFixture
     ) -> None:
-        # no job is pending when the worker dies, so no job's future fails: the executor refuses the next submission.
-        # It dies stopped, before it could move off v1 (``_frozen``), so v1 is what it held and what must be swept
+        # no job is pending when the worker dies, so no job's future fails: the next submission finds the pool broken,
+        # whether the executor has heard the death and refuses it or not yet (the worker's process is gone, which the
+        # pool asks first; before 2026-12-02 a job given then was failed with the worker it never reached, the race this
+        # test lost on a busy runner). It dies stopped, before it could move off v1 (``_frozen``), so v1 is what it held
+        # and what must be swept
         caplog.set_level(logging.WARNING)
         store.publish("v1", {TABLE: _table(1)})
         dead = (await single.run(jobs.process_id)).value

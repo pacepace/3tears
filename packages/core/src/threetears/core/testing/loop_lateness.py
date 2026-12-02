@@ -158,8 +158,9 @@ asyncio.run(main())
 
 class TimesApart:
     """the gate a measurement whose verdict rests on the host passes as it starts: :func:`turn_holds`,
-    :func:`cpu_gaps_while`, and :func:`~threetears.core.testing.calibrate.best_seconds` and
-    :func:`~threetears.core.testing.calibrate.best_cpu_seconds` on a real clock.
+    :func:`cpu_gaps_while`, and :func:`~threetears.core.testing.calibrate.best_seconds`,
+    :func:`~threetears.core.testing.calibrate.best_cpu_seconds` and
+    :func:`~threetears.core.testing.calibrate.best_tree_cpu_interleaved` on a real clock.
 
     Open by default, so a suite that does not run its timing tests apart times as it always has. A suite that does
     (3tears' ``tests/timing_suite.py``, which also refuses a :class:`HostTicker`) sets :attr:`refusal` for every test
