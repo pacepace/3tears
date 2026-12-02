@@ -7,7 +7,9 @@ The pod writes them on every data move from the rows its copy already staged, ne
 merges, the names on the volume and why each is so are in :mod:`~threetears.core.collections.file_set_files`, the
 worker's half; this is what a serving process calls.
 
-**What a caller says.** A set's name and a cut (the reports pod: a report, and a state's code or ``whole``), and each
+**What a caller says.** A set's name and a cut (the reports pod: ``<category>/<report_set>/<report>``, and a state's
+code or ``whole``; a name is one to four plain segments joined by ``/``, each set in its own directory,
+:func:`~threetears.core.collections.file_set_files.file_set_dir`), and each
 table's declared Arrow schema, key columns, merge kind (``newest`` or ``sequence``) and, for a sequence, its order
 column (:class:`FileSetTable`); the tiering (:class:`FileSetSpec`: fan-out, default 10; one or two bundle levels; a new
 full at 50% of the last one's bytes). Then, once, the cut's every row at its first version (:meth:`FileSetWriter.
@@ -105,7 +107,9 @@ class FileSetTable:
 class FileSetSpec:
     """one cut of one set, and how its files tier.
 
-    :ivar set_name: the set (reports: a report id); letters, digits, ``-``, ``_``
+    :ivar set_name: the set (reports: ``<category>/<report_set>/<report>``): one to four segments joined by ``/``,
+        each letters, digits, ``-``, ``_``; two names never share a directory (:func:`~threetears.core.collections.
+        file_set_files.file_set_dir`)
     :ivar cut: the cut (reports: a state's code, or ``whole``); the same characters
     :ivar tables: table -> its declaration
     :ivar fan_out: files a bundle merges
@@ -194,7 +198,8 @@ def live_files(live: Mapping[str, Any], url_prefix: str) -> dict[str, Any]:
 
     :param live: a record's live chain (:attr:`FileSetVersion.live`, or :meth:`FileSetWriter.live`)
     :ptype live: Mapping[str, Any]
-    :param url_prefix: where the cut's files are served, without a trailing ``/``
+    :param url_prefix: where the cut's files are served, without a trailing ``/``: the caller's, one per set and cut
+        (two sets of one report are served from two prefixes, as their files are two directories)
     :ptype url_prefix: str
     :return: the entry
     :rtype: dict[str, Any]
@@ -376,7 +381,7 @@ class FileSetWriter:
         """a version's record as written: the files it wrote and the live chain at it, or None when it has none. Every
         version's record is kept, so an older one still names the files it wrote.
 
-        :param set_name: the set
+        :param set_name: the set, one to four plain segments joined by ``/``
         :ptype set_name: str
         :param cut: the cut
         :ptype cut: str
@@ -384,6 +389,7 @@ class FileSetWriter:
         :ptype version: int
         :return: the record
         :rtype: FileSetVersion | None
+        :raises ValueError: when the set's name or the cut is not well formed
         """
         body = await asyncio.to_thread(read_version_record, self._root, set_name, cut, version)
         return None if body is None else FileSetVersion.decode(json.dumps(body))
@@ -391,12 +397,13 @@ class FileSetWriter:
     async def live(self, set_name: str, cut: str) -> Mapping[str, Any] | None:
         """the cut's live chain, or None before its first full: what :func:`live_files` shapes for the index.
 
-        :param set_name: the set
+        :param set_name: the set, one to four plain segments joined by ``/``
         :ptype set_name: str
         :param cut: the cut
         :ptype cut: str
         :return: ``{version, files}``
         :rtype: Mapping[str, Any] | None
+        :raises ValueError: when the set's name or the cut is not well formed
         """
         return await asyncio.to_thread(read_live_record, self._root, set_name, cut)
 
@@ -405,7 +412,7 @@ class FileSetWriter:
         it, or None when there is none. Reads the version records newest first until one fits, no index kept
         (:func:`~threetears.core.collections.file_set_files.read_record_at`, which says the cost).
 
-        :param set_name: the set
+        :param set_name: the set, one to four plain segments joined by ``/``
         :ptype set_name: str
         :param cut: the cut
         :ptype cut: str
@@ -413,7 +420,7 @@ class FileSetWriter:
         :ptype at: datetime
         :return: the record, its first view in it when one was written
         :rtype: FileSetVersion | None
-        :raises ValueError: when ``at`` is naive
+        :raises ValueError: when ``at`` is naive, or the set's name or the cut is not well formed
         """
         file_set_time(at)
         body = await asyncio.to_thread(read_record_at, self._root, set_name, cut, at)
