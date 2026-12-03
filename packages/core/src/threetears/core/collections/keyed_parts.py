@@ -31,8 +31,15 @@ table's, and each part it maps by its first row (its scope value names that part
 one held part's first row read when no asked key's part is held (:attr:`KeyedCounts.sampled`). Any mismatch raises
 :class:`MisshapenTableError`.
 
-**Blocking and CPU**: run it in a worker process (``shared_copy.keyed_rows_job``), never on an event loop or a
-thread. Rows and keys are Arrow throughout; Python objects here are one a part, never one a key or a row.
+**Every row of a group** (:func:`keyed_prefix_rows`, 2026-12-02). A stage computing over groups (every row whose key
+starts with given values for the key's first columns) filtered whole views, as nothing else could answer it. A part
+in key order holds a group's rows as one run, so the same parts are found the same way and each is searched at both
+ends of the run (``arrow_keys.rows_at_prefixes``), the run taken as a zero-copy slice. A prefix without the scope
+column (nor the locator) names no part: every part is searched by binary search, never read.
+
+**Blocking and CPU**: run it in a worker process (``shared_copy.keyed_rows_job``,
+``shared_copy.keyed_prefix_rows_job``), never on an event loop or a thread. Rows and keys are Arrow throughout; Python
+objects here are one a part (a run, for a group), never one a key or a row.
 """
 
 from __future__ import annotations
@@ -46,7 +53,15 @@ import pyarrow as pa
 import pyarrow.compute as pc
 import pyarrow.ipc as ipc
 
-from threetears.core.arrow_keys import KeysAt, rows_at_keys, rows_taken
+from threetears.core.arrow_keys import (
+    KeysAt,
+    PrefixesAt,
+    checked_prefixes,
+    prefix_rows,
+    rows_at_keys,
+    rows_at_prefixes,
+    rows_taken,
+)
 from threetears.core.collections.copy_parts import (
     Locator,
     PartRule,
@@ -58,7 +73,16 @@ from threetears.core.collections.copy_parts import (
 )
 from threetears.core.frozen_state import EMPTY
 
-__all__ = ["KeyedCounts", "KeyedRows", "LocatedValues", "MisshapenTableError", "keyed_rows", "located_values"]
+__all__ = [
+    "KeyedCounts",
+    "KeyedRows",
+    "LocatedValues",
+    "MisshapenTableError",
+    "PrefixRows",
+    "keyed_prefix_rows",
+    "keyed_rows",
+    "located_values",
+]
 
 
 @dataclass(frozen=True, slots=True)
@@ -317,29 +341,14 @@ def keyed_rows(
     :raises ValueError: for a table keyed without its scope column and no locator
     """
     key = list(rule.key)
-    shape = shape_mismatch(rule, parts)
-    if shape is not None:
-        raise MisshapenTableError(rule, shape)
-    ruled = {*key, *(column for column in (rule.scope_column, rule.run_column, rule.locator) if column is not None)}
-    lacking = sorted(ruled - set(schema.names))
-    if lacking:
-        raise MisshapenTableError(rule, f"columns {schema.names}, without the rule's {lacking}")
+    answered = _answered(rule, parts, schema, columns)
     missing = sorted(set(key) - set(keys.column_names))
     if missing:
         raise KeyError(f"{rule.table}: the asked keys lack key columns {missing}")
-    answered = list(schema.names if columns is None else columns)
-    stray = sorted(set(answered) - set(schema.names))
-    if stray:
-        raise KeyError(f"{rule.table}: asked for columns it does not hold: {stray}")
     asked = keys.select(key)
     at = np.full(asked.num_rows, -1, dtype=np.int64)
-    valid = np.ones(asked.num_rows, dtype=bool)
-    for column in key:
-        values = asked.column(column)
-        if values.null_count:
-            valid &= np.asarray(pc.is_valid(values).to_numpy(zero_copy_only=False), dtype=bool)
     # a key with a null names no part (a part's key holds none): absent, and kept out of the part's naming
-    searched = np.flatnonzero(valid)
+    searched = _searched(asked)
     named = asked if len(searched) == asked.num_rows else asked.take(pa.array(searched, pa.int64()))
     by_locator = rule.scope_column is not None and rule.scope_column not in named.column_names
     located_compared = 0
@@ -351,10 +360,76 @@ def keyed_rows(
         names, located_compared = by_value.names, by_value.compared
     else:
         names = parts_of_keys(rule, named)
-    names = _routed(names.combine_chunks() if isinstance(names, pa.ChunkedArray) else names, packs)
+    wanted, unheld = _wanted(rule, parts, _routed(_one_array(names), packs), named, searched, indexed=through_locator)
+    sampled = _sampled(rule, parts, packs, unheld=unheld and not wanted)
+    found: list[pa.Table] = []
+    compared = 0
+    for part in sorted(wanted):
+        rows = wanted[part]
+        held_rows = _proven(rule, parts, part, packs)
+        hit: KeysAt = rows_at_keys(held_rows, asked.take(pa.array(rows, pa.int64())), key, casts)
+        compared += hit.compared
+        at[rows] = hit.at
+        if len(hit.rows):
+            found.append(rows_taken(held_rows, hit.rows, answered))
+    taken = _joined(found, schema, answered)
+    absent = asked.take(pa.array(np.flatnonzero(at < 0), pa.int64()))
+    return KeyedRows(taken, absent, KeyedCounts(len(wanted), compared, taken.num_rows, located_compared, sampled))
+
+
+def _answered(rule: PartRule, parts: Mapping[str, Path], schema: pa.Schema, columns: Sequence[str] | None) -> list[str]:
+    """the columns a read answers, once the table is proven in its rule's shape by its parts' names and its columns.
+
+    :raises MisshapenTableError: for parts or columns not the rule's shape
+    :raises KeyError: for a column asked that the table does not hold
+    """
+    shape = shape_mismatch(rule, parts)
+    if shape is not None:
+        raise MisshapenTableError(rule, shape)
+    ruled = {
+        *rule.key,
+        *(column for column in (rule.scope_column, rule.run_column, rule.locator) if column is not None),
+    }
+    lacking = sorted(ruled - set(schema.names))
+    if lacking:
+        raise MisshapenTableError(rule, f"columns {schema.names}, without the rule's {lacking}")
+    answered = list(schema.names if columns is None else columns)
+    stray = sorted(set(answered) - set(schema.names))
+    if stray:
+        raise KeyError(f"{rule.table}: asked for columns it does not hold: {stray}")
+    return answered
+
+
+def _searched(asked: pa.Table) -> np.ndarray:
+    """the asked rows with no null in any column: a null names no part and matches no row (a part's key holds none)."""
+    valid = np.ones(asked.num_rows, dtype=bool)
+    for values in asked.columns:
+        if values.null_count:
+            valid &= np.asarray(pc.is_valid(values).to_numpy(zero_copy_only=False), dtype=bool)
+    return np.flatnonzero(valid)
+
+
+def _one_array(values: pa.Array | pa.ChunkedArray) -> pa.Array:
+    """a column as one array."""
+    return values.combine_chunks() if isinstance(values, pa.ChunkedArray) else values
+
+
+def _wanted(
+    rule: PartRule, parts: Mapping[str, Path], names: pa.Array, named: pa.Table, searched: np.ndarray, *, indexed: bool
+) -> tuple[dict[str, np.ndarray], bool]:
+    """each held part an asked row's part name names, with the asked rows (their numbers among all asked) it is
+    searched for, and whether some asked row's part is not held. A scope cut by run names its tier whose runs hold the
+    asked run when ``named`` holds the run column, else every tier of the scope (a group of runs may lie in each); a
+    run no tier holds names none.
+
+    :param names: each of ``named``'s part name (null for none)
+    :param named: the asked rows searched (``searched``'s)
+    :param indexed: whether ``names`` came from the version's own index (its locator): a name it does not hold is then
+        a misshapen table, never an absent row
+    :raises MisshapenTableError: for an index (a locator, a packs index) naming a part the table does not hold
+    """
     tiers = _tiers(parts) if rule.run_column is not None else {}
     wanted: dict[str, np.ndarray] = {}
-    # a key whose part is not held: absent only once the table is proven in its rule's shape
     unheld = False
     for name in pc.unique(names.drop_null()).to_pylist():
         picked = _picked(names, str(name))
@@ -363,12 +438,16 @@ def keyed_rows(
             continue
         held = tiers.get(str(name))
         if held is None or rule.run_column is None:
-            if through_locator or is_pack(str(name)):
+            if indexed or is_pack(str(name)):
                 # the version's own index (its locator, its packs index) names a part it does not hold
                 raise MisshapenTableError(rule, f"its index naming part {name!r}, which it does not hold")
             unheld = True
             continue
         firsts, lasts, tier_names = held
+        if rule.run_column not in named.column_names:
+            for tier_name in tier_names:
+                wanted[tier_name] = searched[picked]
+            continue
         runs = np.asarray(
             pc.cast(named.column(rule.run_column).take(pa.array(picked, pa.int64())), pa.int64()).to_numpy(
                 zero_copy_only=False
@@ -379,27 +458,180 @@ def keyed_rows(
         inside = (tier >= 0) & (runs <= lasts[np.clip(tier, 0, None)])
         for index in np.unique(tier[inside]):
             wanted[tier_names[int(index)]] = searched[picked[inside & (tier == index)]]
-    sampled = 0
-    if unheld and not wanted and parts:
-        first = min(parts)
-        misfit = _misfit(rule, first, _mapped(parts[first]), packs)
-        sampled = 1
-        if misfit is not None:
-            raise MisshapenTableError(rule, misfit)
+    return wanted, unheld
+
+
+def _sampled(rule: PartRule, parts: Mapping[str, Path], packs: pa.Table | None, *, unheld: bool) -> int:
+    """with no asked row's part held, one held part's first row read to prove the table is cut as its rule says before
+    its rows are answered absent; the parts so read (one at most).
+
+    :raises MisshapenTableError: for a first row naming another part
+    """
+    if not unheld or not parts:
+        return 0
+    first = min(parts)
+    misfit = _misfit(rule, first, _mapped(parts[first]), packs)
+    if misfit is not None:
+        raise MisshapenTableError(rule, misfit)
+    return 1
+
+
+def _proven(rule: PartRule, parts: Mapping[str, Path], part: str, packs: pa.Table | None) -> pa.Table:
+    """a part mapped, its first row proving it is the part its name names.
+
+    :raises MisshapenTableError: for a first row naming another part
+    """
+    held_rows = _mapped(parts[part])
+    misfit = _misfit(rule, part, held_rows, packs)
+    if misfit is not None:
+        raise MisshapenTableError(rule, misfit)
+    return held_rows
+
+
+def _joined(found: Sequence[pa.Table], schema: pa.Schema, answered: Sequence[str]) -> pa.Table:
+    """the rows found over the parts, one after another, of the answered columns' fields."""
+    projected = pa.schema([schema.field(column) for column in answered])
+    return pa.concat_tables([table.cast(projected) for table in found]) if found else projected.empty_table()
+
+
+# -- every row of a group: a keyed range read over a table's parts --------------------------------------------------
+
+
+@dataclass(frozen=True, slots=True)
+class PrefixRows:
+    """a keyed range read's answer (:func:`keyed_prefix_rows`).
+
+    :ivar rows: every row of each group found, of the columns asked: a part's runs in its key order, parts in name
+        order; each run a zero-copy slice of its part's file
+    :ivar runs: which asked prefix each run of ``rows`` answers, a run a row, in ``rows``' order: ``prefix`` (the
+        prefix's row number among those asked; a prefix asked twice, its first asking), ``offset`` (the run's first
+        row in ``rows``) and ``rows`` (its row count), each int64. A group lying in several parts is a run a part
+    :ivar absent: the asked prefixes no searched part holds a row of (the prefix's columns, as asked), each asking:
+        every part that could hold the group (named by the rule over a table proven in its shape) searched without
+        finding it, or none held, or a prefix with a null
+    :ivar counts: what the read cost (:class:`KeyedCounts`: ``taken`` the groups' rows)
+    """
+
+    rows: pa.Table
+    runs: pa.Table
+    absent: pa.Table
+    counts: KeyedCounts
+
+
+#: the columns of :attr:`PrefixRows.runs`
+_RUNS = pa.schema([pa.field("prefix", pa.int64()), pa.field("offset", pa.int64()), pa.field("rows", pa.int64())])
+
+
+def keyed_prefix_rows(
+    parts: Mapping[str, Path],
+    rule: PartRule,
+    prefixes: pa.Table,
+    schema: pa.Schema,
+    *,
+    columns: Sequence[str] | None = None,
+    located: Sequence[pa.Table] | None = None,
+    packs: pa.Table | None = None,
+    casts: Mapping[str, str] = EMPTY,
+) -> PrefixRows:
+    """every row of a copied table whose key starts with an asked prefix (values for the key's first ``k`` columns,
+    ``k`` from one to the whole key): each group read from the parts that can hold it alone, each searched at both
+    ends of the group's run (``arrow_keys.rows_at_prefixes``), the run taken as a zero-copy slice of ``columns``.
+
+    **The parts a prefix is searched in**, found as the exact read finds a key's:
+
+    - a table held whole: its one part;
+    - the scope column among the prefix's columns: the scope's part (its pack's, ``packs``, for a packed scope); for
+      a table cut by run, the tier whose runs hold the prefix's run when the run column is among them too, else every
+      tier of the scope (a group of runs may lie in each);
+    - the scope column not among them but the locator is (a key column naming one scope value): the locator's parts
+      searched by value (``located_values``, at most ``prefixes * sum(ceil(log2(rows + 1)) + 1)`` values over the
+      locator's parts, :attr:`KeyedCounts.located`), naming the one part that holds the group;
+    - neither: a group may lie in any part, so every part is searched for every prefix, each by binary search (at
+      most ``k * (2 * ceil(log2(rows + 1)) + 1)`` values a prefix a part), never read whole. Measured (2026-12-02,
+      1,000,000 rows over 51 parts of ~19,608, 5 prefixes of a three-column key's first column, 40 rows each over 40
+      parts): 51 parts mapped, 6,236 key values compared (the bound 7,905), 200 rows taken. With the scope in the
+      prefix, 4 parts and 278 values; through the locator, 5 parts, 320 locator values and 138 key values.
+
+    Every part mapped is proven by its first row (``_misfit``), as the exact read's are, and with no candidate part
+    held one part's first row is read before the prefixes are answered absent. A part is never read whole.
+
+    :param parts: the table's parts: part name -> its file; hold the version while they are read
+    :ptype parts: Mapping[str, Path]
+    :param rule: the table's rule
+    :ptype rule: PartRule
+    :param prefixes: the asked prefixes: the key's first ``k`` columns, no other (``arrow_keys.checked_prefixes``)
+    :ptype prefixes: pa.Table
+    :param schema: the table's columns: the answer's when no part is read
+    :ptype schema: pa.Schema
+    :param columns: the columns answered, in order; None for every column of ``schema``
+    :ptype columns: Sequence[str] | None
+    :param located: the table's locator parts, mapped, for a table keyed without its scope column whose prefix holds
+        its locator column
+    :ptype located: Sequence[pa.Table] | None
+    :param packs: the table's packs index; None for none
+    :ptype packs: pa.Table | None
+    :param casts: as :func:`keyed_rows`
+    :ptype casts: Mapping[str, str]
+    :return: the groups' rows, which prefix each run answers, the prefixes matching nothing, and what the read cost
+    :rtype: PrefixRows
+    :raises arrow_keys.KeyPrefixError: for a prefix that is no leading slice of the key, or a value that does not
+        cast to the table's column
+    :raises KeyError: for a column asked that the table does not hold
+    :raises arrow_keys.PartNotInKeyOrderError: for a part searched, or a locator part, that does not say it is in order
+    :raises MisshapenTableError: for a table not in the shape ``rule`` names; never an absent answer
+    :raises ValueError: for a prefix holding the locator column but not the scope column, and no locator
+    """
+    key = list(rule.key)
+    answered = _answered(rule, parts, schema, columns)
+    width = checked_prefixes(prefixes, key, schema, casts).num_columns
+    asked = prefixes.select(key[:width])
+    searched = _searched(asked)
+    named = asked if len(searched) == asked.num_rows else asked.take(pa.array(searched, pa.int64()))
+    located_compared = 0
+    if rule.split and rule.scope_column not in named.column_names and rule.locator not in named.column_names:
+        # a group may lie in any part: each is searched for every prefix
+        wanted, unheld = {part: searched for part in parts}, not parts
+    else:
+        through_locator = rule.split and rule.scope_column not in named.column_names and located is not None
+        if through_locator and located is not None:
+            if parts and not located:
+                raise MisshapenTableError(rule, f"no locator part, where it holds {len(parts)} parts")
+            by_value = located_values(rule, named, located)
+            names, located_compared = by_value.names, by_value.compared
+        else:
+            names = parts_of_keys(rule, named)
+        wanted, unheld = _wanted(
+            rule, parts, _routed(_one_array(names), packs), named, searched, indexed=through_locator
+        )
+    sampled = _sampled(rule, parts, packs, unheld=unheld and not wanted)
+    matched = np.zeros(asked.num_rows, dtype=bool)
     found: list[pa.Table] = []
+    prefix_ids: list[np.ndarray] = []
+    lengths: list[np.ndarray] = []
     compared = 0
     for part in sorted(wanted):
         rows = wanted[part]
-        held_rows = _mapped(parts[part])
-        misfit = _misfit(rule, part, held_rows, packs)
-        if misfit is not None:
-            raise MisshapenTableError(rule, misfit)
-        hit: KeysAt = rows_at_keys(held_rows, asked.take(pa.array(rows, pa.int64())), key, casts)
+        held_rows = _proven(rule, parts, part, packs)
+        hit: PrefixesAt = rows_at_prefixes(held_rows, asked.take(pa.array(rows, pa.int64())), key, casts)
         compared += hit.compared
-        at[rows] = hit.at
-        if len(hit.rows):
-            found.append(rows_taken(held_rows, hit.rows, answered))
-    projected = pa.schema([schema.field(column) for column in answered])
-    taken = pa.concat_tables([table.cast(projected) for table in found]) if found else projected.empty_table()
-    absent = asked.take(pa.array(np.flatnonzero(at < 0), pa.int64()))
-    return KeyedRows(taken, absent, KeyedCounts(len(wanted), compared, taken.num_rows, located_compared, sampled))
+        matched[rows[hit.stop > hit.start]] = True
+        runs = hit.runs
+        if len(runs):
+            found.append(prefix_rows(held_rows, hit, answered))
+            prefix_ids.append(rows[runs])
+            lengths.append(hit.stop[runs] - hit.start[runs])
+    taken = _joined(found, schema, answered)
+    sizes = np.concatenate(lengths) if lengths else np.zeros(0, dtype=np.int64)
+    offsets = np.concatenate([[0], np.cumsum(sizes)[:-1]]).astype(np.int64) if len(sizes) else sizes
+    runs_table = pa.Table.from_arrays(
+        [
+            pa.array(np.concatenate(prefix_ids) if prefix_ids else sizes, pa.int64()),
+            pa.array(offsets, pa.int64()),
+            pa.array(sizes, pa.int64()),
+        ],
+        schema=_RUNS,
+    )
+    absent = asked.take(pa.array(np.flatnonzero(~matched), pa.int64()))
+    return PrefixRows(
+        taken, runs_table, absent, KeyedCounts(len(wanted), compared, taken.num_rows, located_compared, sampled)
+    )

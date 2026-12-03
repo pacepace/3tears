@@ -6,6 +6,36 @@ packages (bumped in lock-step).
 
 ## Unreleased
 
+### core: every row of a group, read by key from a copy's parts
+
+**New:** `arrow_keys.rows_at_prefixes(held, prefixes, key, casts=...)` finds every row whose key starts with an asked
+prefix (values for the key's first `k` columns, `k` from one to the whole key) in a part in key order, by binary
+search at both ends of the group's run: at most `k * (2 * ceil(log2(rows + 1)) + 1)` key values compared a prefix,
+`k * (ceil(log2(rows + 1)) + 1)` for one the part does not hold (`PrefixesAt`: each prefix's `start`/`stop`,
+`compared`, `runs`, `absent`, `taken`). `arrow_keys.prefix_rows` takes the runs as zero-copy slices of the part, a run
+once (a prefix asked twice takes its group once). With `k` the whole key it agrees with `rows_at_keys`. A prefix with a
+null matches no row, as a key with one does. `arrow_keys.checked_prefixes` refuses a prefix that is no leading slice
+of the key (no column, a column not the key's, a column past a gap, more columns than the key) or whose values do not
+cast to the held column (`KeyPrefixError`); a part without the order mark is refused (`PartNotInKeyOrderError`). 5
+groups of 40 rows over a 1,000,000-row part: 186 values compared, 200 rows taken.
+
+**New:** `keyed_parts.keyed_prefix_rows(parts, rule, prefixes, schema, columns=..., located=..., packs=...)` reads
+each group from the parts that can hold it, found as the exact read finds a key's: the one part of a table held whole;
+the scope's part (its pack, or for a table cut by run the tier holding the prefix's run, every tier of the scope
+without it) when the prefix holds the scope column; through the locator's parts searched by value when it holds the
+locator column but not the scope; else every part, each by binary search, never read whole. It answers `PrefixRows`:
+the rows, `runs` (which asked prefix each run of rows answers: `prefix`, `offset`, `rows`; a group over several parts
+is a run a part), the prefixes matching nothing, and `KeyedCounts`. Every part mapped is proven by its first row and a
+table not in its rule's shape is refused (`MisshapenTableError`), never answered absent. Measured at 1,000,000 rows
+over 51 parts, 5 groups of 40 rows: without the scope in the prefix, 51 parts mapped and 6,236 key values compared
+(bound 7,905); with it, 4 parts and 278; through the locator, 5 parts, 320 locator values and 138 key values.
+`shared_copy.keyed_version_prefix_rows` reads it over a published version and `shared_copy.keyed_prefix_rows_job` in
+a pool's worker (prefixes handed and rows, runs and absent prefixes answered as shared Arrow under
+`shared_copy.KEYED_PREFIX_TABLES`).
+
+**Consumers:** additive. The reports pod's calculated-tables stage (`src/aibots_reports/pod/`) is the planned caller,
+in place of filtering whole views.
+
 ### core: every part a copy writes is in key order and says so; a part found without the mark is repaired alone
 
 **Changed:** a tier merge (a merge policy's, and the merge bringing a scope back under the tier bound) writes its
