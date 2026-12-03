@@ -19,6 +19,7 @@ from __future__ import annotations
 import asyncio
 
 from collections.abc import AsyncIterator, Callable, Sequence
+from contextlib import asynccontextmanager
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, Final
@@ -45,9 +46,23 @@ from threetears.core.collections.epoch_change import (
     EpochWalk,
     LogRestoring,
 )
-from threetears.core.collections.schema_backed import BIGINT_TYPE, STRING_TYPE, Column, rail_arrow_types
+from threetears.core.collections import WRITE_GENERATION, CollectionRegistry
+from threetears.core.collections.caller_transaction import CallerTransaction
+from threetears.core.collections.schema_backed import (
+    BIGINT_TYPE,
+    STRING_TYPE,
+    Column,
+    TableSchema,
+    collection_for_schema,
+    rail_arrow_types,
+)
+from threetears.core.config import DefaultCoreConfig
+from threetears.core.entities.base import BaseEntity
+from threetears.core.testing.l1_tables import TEST_L1_TABLE
 from threetears.core.process_workers import ProcessWorkers
 from threetears.core.shared_arrow import SharedArrowPool, SharedArrowStore
+
+from packages.core.tests.durable_support import ConnOnlyPool
 
 from threetears.core.collections.moved_keys import (
     CUT_COLUMN,
@@ -593,6 +608,116 @@ async def test_a_race_cleared_with_nothing_written_back_lands_in_its_scopes_cut_
         assert _cuts_taking(unplaced) == [*_SCOPES, _UNSCOPED], "52 cuts: every scope's and the unscoped one"
     finally:
         _close(unplaced)
+
+
+class _CopyDropSource:
+    """a direct pool's generation source: keeps each advance's record as it writes it."""
+
+    def __init__(self) -> None:
+        self.records: list[dict[str, Any]] = []
+
+    async def current(self, table_name: str) -> str:
+        return f"{_INC}:{len(self.records)}"
+
+    async def advance(self, table_name: str) -> str:
+        return f"{_INC}:{len(self.records) + 1}"
+
+    async def advance_with_change(
+        self,
+        table_name: str,
+        rows: Sequence[ChangedRow] | None,
+        *,
+        keys_unknown: bool = False,
+        prefixes: Sequence[dict[str, str]] | None = None,
+        delta_file: str | None = None,
+        copy_prefixes: Sequence[dict[str, str]] | None = None,
+    ) -> str:
+        self.records.append(
+            {
+                "whole_table": rows is None and not keys_unknown,
+                "rows": list(rows or ()),
+                "prefixes": [dict(prefix) for prefix in prefixes] if prefixes else None,
+                "delta_file": delta_file,
+                "copy_prefixes": [dict(prefix) for prefix in copy_prefixes] if copy_prefixes else None,
+            }
+        )
+        return f"{_INC}:{len(self.records)}"
+
+
+class _StatementsConn:
+    """a caller's connection that keeps every statement it is sent; its commit lands."""
+
+    def __init__(self) -> None:
+        self.statements: list[str] = []
+
+    @asynccontextmanager
+    async def _transaction(self) -> AsyncIterator[None]:
+        yield
+
+    def transaction(self, **options: Any) -> Any:
+        return self._transaction()
+
+    async def execute(self, sql: str, *params: Any) -> str:
+        self.statements.append(sql)
+        return "INSERT 0 1"
+
+
+async def test_a_race_dropped_from_the_copy_only_beside_five_keys_reads_the_change_alone_at_night_size(
+    pool: SharedArrowPool,
+    lists: ProcessWorkers,
+    race_night: tuple[_Log, Path],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Flips if a race dropped from the copy only (``CallerTransaction.record_copy_only_prefixes``, L3 keeping its
+    rows) beside five keys written, by the writer's own commit, costs more than the change to read or file: at night
+    size (a million rows across 51 scopes), the commit sends L3 one statement (its rows: nothing for the drop), its one
+    file of 5 key rows is read from one list block, the drop is carried as the clear in its scope's one cut, and no
+    other cut takes it. The record's reach is the five keys' races; its copy prefix is named apart."""
+    log, root = race_night
+    monkeypatch.setenv("THREETEARS_DELTA_FILES_DIR", str(root))
+    schema = TableSchema(
+        name=_RACES,
+        primary_key=("item_key",),
+        columns=list(_RACE_COLUMNS),
+        l1_eviction=TEST_L1_TABLE,
+        delta_files=True,
+        delta_scope=_SCOPE,
+    )
+
+    class _Race(BaseEntity):
+        primary_key_field = "item_key"
+
+    source, registry = _CopyDropSource(), CollectionRegistry()
+    registry.set_generation_source(source)
+    base = collection_for_schema(schema, entity_class=_Race)
+    races = type("_Races", (base,), {"write_generation": WRITE_GENERATION})(registry, DefaultCoreConfig(), None)
+    races.l3_pool = ConnOnlyPool()
+    located = MovedSource(table=_RACES, key=("item_key",), scope_column=_SCOPE, locator="item_key", cuts=_RULE)
+    log.fold(root)
+    start = log.at(log.head())
+    conn = _StatementsConn()
+    async with CallerTransaction(conn) as transaction:
+        transaction.record_copy_only_prefixes(races, [{"item_key": _GONE_RACE}], scope=_GONE_SCOPE)
+        await races.save_rows([{"item_key": race, _SCOPE: "VA", "amount": 1} for race in _WRITTEN_RACES], conn=conn)
+    assert len(conn.statements) == 1, "the five rows' one statement; nothing sent for the copy's drop"
+    (record,) = source.records
+    assert record["copy_prefixes"] == [{"item_key": _GONE_RACE}]
+    assert record["prefixes"] == [{"item_key": race} for race in _WRITTEN_RACES]
+    assert record["delta_file"] == transaction.delta_files[_RACES]
+    log.add(_RACES, **{**record, "part": (0, 1)})
+    moved = await _moved(pool, lists, log, root, [located], {_RACES: start})
+    try:
+        table = moved.tables[_RACES]
+        assert table.verdict is KeysVerdict.KNOWN
+        assert moved.files_read == 1, "the commit in range, not the night's"
+        assert moved.key_rows_read == 5, "the five keys written; the drop is no key row, its scope in the file"
+        assert moved.list_blocks_read == 1
+        assert _keys(moved, _RACES, "VA") == sorted((race,) for race in _WRITTEN_RACES)
+        assert _said(table.prefixes) == ({"item_key": _GONE_RACE},)
+        assert table.prefix_cuts is not None and table.prefix_cuts.to_pylist() == [_GONE_SCOPE]
+        assert _cuts_taking(moved) == [_GONE_SCOPE], "exactly one cut's file takes the drop"
+    finally:
+        _close(moved)
 
 
 async def test_unscoped_rows_and_a_shared_table_land_in_their_own_cuts_only(

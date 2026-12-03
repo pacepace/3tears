@@ -510,7 +510,11 @@ def _reach_kw(reach: WholeReach | None) -> dict[str, Any]:
     """
     if reach is None:
         return {}
-    return {"prefixes": [dict(prefix) for prefix in reach.prefixes] or None, "reason": reach.reason}
+    named: dict[str, Any] = {"prefixes": [dict(prefix) for prefix in reach.prefixes] or None, "reason": reach.reason}
+    if reach.copy_prefixes:
+        # only when named: the record's key prefixes dropped from the copy only (EpochChange.copy_prefixes)
+        named["copy_prefixes"] = [dict(prefix) for prefix in reach.copy_prefixes]
+    return named
 
 
 def _unadvanced_absence_error(table_name: str) -> GenerationUnavailableError:

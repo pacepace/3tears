@@ -1170,6 +1170,7 @@ async def advance_for_write(
     s_max: int | None = None,
     owed_delta_file: str | None = None,
     owed_kind: OwedKind | None = None,
+    copy_prefixes: Sequence[Mapping[str, str]] | None = None,
 ) -> str | None:
     """advance ``table_name`` after a write that ran in ``schema``, each record under the tenant its table declares.
 
@@ -1246,6 +1247,10 @@ async def advance_for_write(
     :ptype owed_delta_file: str | None
     :param owed_kind: what the owed file holds, ``cleared`` or ``keys``
     :ptype owed_kind: OwedKind | None
+    :param copy_prefixes: for a whole-table change of key prefixes naming its delta file, the key prefixes the commit
+        dropped from the copy only (``EpochChange.copy_prefixes``): the broker passes the ones its commit request named
+        (``COPY_PREFIXES_FIELD``'s ``copy``); a direct pool's settle passes its own. None names none
+    :ptype copy_prefixes: Sequence[Mapping[str, str]] | None
     :return: the token the advance wrote, as :func:`~threetears.core.collections.epoch_change.advance_recording`
     :rtype: str | None
     :raises SchemaTenantUnknownError: when the table is declared per schema, the source records changes itself,
@@ -1313,6 +1318,7 @@ async def advance_for_write(
         s_max=highest,
         owed_delta_file=owed_delta_file,
         owed_kind=owed_kind,
+        copy_prefixes=copy_prefixes if rows is None else None,
     )
     if isinstance(token, str) and token:
         # a commit settling in this context collects it: a writer folds its delta files by the generation it wrote

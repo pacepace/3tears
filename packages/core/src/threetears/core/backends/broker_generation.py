@@ -69,7 +69,7 @@ from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from contextvars import ContextVar, Token
 from dataclasses import dataclass
-from typing import Any, Final, Protocol, runtime_checkable
+from typing import Any, Final, Protocol, TypedDict, runtime_checkable
 
 from threetears.core.ddl.row_epoch import UntouchedScopesError
 from threetears.core.exceptions import GenerationNotCommittedError, GenerationUnavailableError
@@ -83,6 +83,7 @@ __all__ = [
     "COMMIT_SCOPES_FIELD",
     "COMMIT_S_MAX_FIELD",
     "COMMIT_S_MIN_FIELD",
+    "COPY_PREFIXES_FIELD",
     "DELTA_FILES_FIELD",
     "LOAD_LANE_FIELD",
     "LOAD_WRITE_VERSION_FIELD",
@@ -94,6 +95,7 @@ __all__ = [
     "STAMPS_EPOCH_FIELD",
     "STAMP_S_MIN_FIELD",
     "BrokerGenerationSource",
+    "CopyPrefixesEntry",
     "GenerationReader",
     "collecting_advanced_generations",
     "collecting_load_answers",
@@ -104,6 +106,7 @@ __all__ = [
     "named_commit_s_max",
     "named_commit_s_min",
     "named_commit_scopes",
+    "named_copy_prefixes",
     "named_delta_files",
     "named_unconfirmed_delta_files",
     "naming_changed_rows",
@@ -111,6 +114,7 @@ __all__ = [
     "naming_commit_s_max",
     "naming_commit_s_min",
     "naming_commit_scopes",
+    "naming_copy_prefixes",
     "naming_delta_files",
     "naming_unconfirmed_delta_files",
     "note_load_answer",
@@ -125,6 +129,7 @@ __all__ = [
     "note_sent_request",
     "releasing_sent_requests",
     "note_statement_stamp",
+    "read_copy_prefixes",
     "record_reply_generations",
     "reply_generations_since",
     "StampedScopes",
@@ -209,6 +214,112 @@ def named_delta_files() -> dict[str, str]:
     :rtype: dict[str, str]
     """
     return dict(_DELTA_FILES.get())
+
+
+#: the request field naming, for each table a commit dropped key prefixes of from the COPY only, those prefixes and the
+#: prefixes the commit's own writes of the table reach: ``{table: {"copy": [prefix, ...], "reach": [prefix, ...]}}``,
+#: each prefix the key's leading columns and their values as text (``{"state": "PA", "run_id": "7"}``). Sent on
+#: ``l3.tx.commit`` beside :data:`DELTA_FILES_FIELD`; the commit ran no statement for the ``copy`` prefixes, and L3
+#: keeps every row under them (``CallerTransaction.record_copy_only_prefixes``; the owner's ruling of 2026-12-03 on the
+#: rows the copy's settle lets go). The broker records each such table as ONE whole-table record: its ``prefixes`` the
+#: key prefixes the session's ``l3.tx.delete_prefixes`` deleted of the table, then each of ``reach`` not already named
+#: (never empty: a commit names copy prefixes only of a table it also wrote), its ``copy_prefixes`` exactly ``copy``
+#: (``EpochChange.copy_prefixes``), and the commit's delta file of the table, as for any commit. Keyed writes of the
+#: table in the same session are admitted beside them: nothing was deleted. A table named here is never recorded by
+#: its rows. The hub imports this name, and reads the field with :func:`read_copy_prefixes`.
+COPY_PREFIXES_FIELD: Final = "copy_prefixes"
+
+
+class CopyPrefixesEntry(TypedDict):
+    """one table's entry of :data:`COPY_PREFIXES_FIELD`.
+
+    :ivar copy: the prefixes dropped from the copy only, as text, each once, at least one
+    :ivar reach: the prefixes the commit's own writes of the table reach, as text, each once, at least one
+    """
+
+    copy: list[dict[str, str]]
+    reach: list[dict[str, str]]
+
+
+def _entry_prefixes(table: str, part: str, given: Any) -> list[dict[str, str]]:
+    """one part of a :data:`COPY_PREFIXES_FIELD` entry, checked: at least one prefix, each columns as text, each once.
+
+    :param table: the table, for the error
+    :ptype table: str
+    :param part: ``copy`` or ``reach``, for the error
+    :ptype part: str
+    :param given: the part as the request carried it
+    :ptype given: Any
+    :return: the prefixes
+    :rtype: list[dict[str, str]]
+    :raises ValueError: when it is not that shape
+    """
+    if not isinstance(given, list) or not given:
+        raise ValueError(f"{COPY_PREFIXES_FIELD}: {table!r} names no {part} prefix")
+    named: list[dict[str, str]] = []
+    for prefix in given:
+        if (
+            not isinstance(prefix, dict)
+            or not prefix
+            or not all(isinstance(column, str) and isinstance(value, str) for column, value in prefix.items())
+        ):
+            raise ValueError(f"{COPY_PREFIXES_FIELD}: {table!r}'s {part} prefix {prefix!r} is not columns as text")
+        if prefix not in named:
+            named.append(dict(prefix))
+    return named
+
+
+def read_copy_prefixes(value: Any) -> dict[str, CopyPrefixesEntry]:
+    """:data:`COPY_PREFIXES_FIELD` as a request carried it, checked: what the broker reads before it records anything.
+
+    :param value: the field's value
+    :ptype value: Any
+    :return: table -> its entry
+    :rtype: dict[str, CopyPrefixesEntry]
+    :raises ValueError: when it is not that shape: a table named with no copy prefix or no reach, a prefix that names
+        no column, or a value that is not text
+    """
+    if not isinstance(value, dict):
+        raise ValueError(f"{COPY_PREFIXES_FIELD}: not a map of tables")
+    read: dict[str, CopyPrefixesEntry] = {}
+    for table, entry in value.items():
+        if not isinstance(table, str) or not isinstance(entry, dict) or set(entry) != {"copy", "reach"}:
+            raise ValueError(f"{COPY_PREFIXES_FIELD}: {table!r}'s entry names exactly copy and reach")
+        read[table] = CopyPrefixesEntry(
+            copy=_entry_prefixes(table, "copy", entry["copy"]), reach=_entry_prefixes(table, "reach", entry["reach"])
+        )
+    return read
+
+
+#: the copy prefixes of the commit being made in this context, by table (:func:`naming_copy_prefixes`)
+_COPY_PREFIXES: ContextVar[Mapping[str, CopyPrefixesEntry]] = ContextVar("threetears_commit_copy_prefixes", default={})
+
+
+@contextmanager
+def naming_copy_prefixes(entries: Mapping[str, CopyPrefixesEntry]) -> Iterator[None]:
+    """name the copy prefixes of the commit made inside this block, by table: its ``l3.tx.commit`` carries them
+    (:data:`COPY_PREFIXES_FIELD`). Replaces, never adds to, what an enclosing block named.
+
+    :param entries: table -> its entry; empty names none
+    :ptype entries: Mapping[str, CopyPrefixesEntry]
+    :return: a context in which the commit names them
+    :rtype: Iterator[None]
+    """
+    token = _COPY_PREFIXES.set(dict(entries))
+    try:
+        yield
+    finally:
+        _COPY_PREFIXES.reset(token)
+
+
+def named_copy_prefixes() -> dict[str, CopyPrefixesEntry]:
+    """the copy prefixes of the commit being made in this context, by table, as :data:`COPY_PREFIXES_FIELD` carries
+    them.
+
+    :return: table -> its entry; empty when the commit names none
+    :rtype: dict[str, CopyPrefixesEntry]
+    """
+    return dict(_COPY_PREFIXES.get())
 
 
 #: the tokens the broker's reply to the commit being settled in this context named, by table

@@ -1453,6 +1453,11 @@ class CollectionRegistry:
         the file names and applying the file's rows, so no pod reads the load's rows back from L3
         (``docs/design-pod-delta-files.md``, decisions 17 and 23).
 
+        A record naming copy prefixes (``EpochChange.copy_prefixes``, a commit that dropped rows from the copy only) is
+        applied here too, and needs nothing of its own: its file's clears include them, so every copy is told them with
+        the rest, while this process's L1, a cache of L3, drops only the record's own prefixes (L3 still holds every row
+        under a copy prefix).
+
         :param change: a whole-table record naming its key prefixes and its delta file
         :ptype change: EpochChange
         :param known: the file's reach, already read; None reads it
@@ -1781,8 +1786,9 @@ class CollectionRegistry:
             # (c)); a record not marked complete may name a strict subset, so it names none here and the copy reloads
             # the table whole. A tuple, so every copy told it holds it as is
             scopes=complete_scopes(change.scopes),
-            # a load's or a clear's reach, so a copy holds only the states it names (read-only, as told)
-            prefixes=tuple(frozen(prefix) for prefix in change.prefixes or ()),
+            # a load's or a clear's reach, so a copy holds only the states it names (read-only, as told); with the
+            # prefixes the file drops from the copy only (EpochChange.copy_prefixes): their states wait on it too
+            prefixes=tuple(frozen(prefix) for prefix in (*(change.prefixes or ()), *(change.copy_prefixes or ()))),
         )
         log.warning(
             "an epoch's delta file cannot be had: each copy of the table waits for the writer to recreate it, reading "

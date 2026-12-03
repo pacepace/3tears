@@ -5072,6 +5072,7 @@ class SchemaBackedCollection(BaseCollection[EntityT], Generic[EntityT]):
                     prefixes=[dict(prefix) for prefix in reach.prefixes] or None,
                     reason=reach.reason,
                     delta_file=delta_file,
+                    copy_prefixes=[dict(prefix) for prefix in reach.copy_prefixes] or None,
                 )
             )
         elif reach.reason == RESET_REASON:
@@ -5230,19 +5231,29 @@ class SchemaBackedCollection(BaseCollection[EntityT], Generic[EntityT]):
         )
         return deleted
 
-    async def settle_prefixes(self, prefixes: Sequence[Mapping[str, str]]) -> None:
+    async def settle_prefixes(
+        self, prefixes: Sequence[Mapping[str, str]], *, copy_prefixes: Sequence[Mapping[str, str]] = ()
+    ) -> None:
         """settle the caches of the key prefixes a caller's transaction deleted (:meth:`delete_prefixes`), once it has
         ended: as :meth:`load_files` settles a load's prefixes (:meth:`_drop_and_advance`).
 
         :param prefixes: each prefix, the key's leading columns and their values as text
         :ptype prefixes: Sequence[Mapping[str, str]]
+        :param copy_prefixes: the key prefixes the transaction dropped from the copy only
+            (:meth:`CallerTransaction.record_copy_only_prefixes`), as text: the epoch's record names them apart
+            (``EpochChange.copy_prefixes``); empty for none
+        :ptype copy_prefixes: Sequence[Mapping[str, str]]
         :return: nothing
         :rtype: None
         :raises GenerationUnavailableError: when the table's write generation had to advance and could not; this
             process's caches were dropped
         """
         await self._drop_and_advance(
-            "key prefixes deleted", reach=WholeReach(prefixes=tuple(dict(prefix) for prefix in prefixes))
+            "key prefixes deleted" if not copy_prefixes else "key prefixes written beside prefixes dropped from copies",
+            reach=WholeReach(
+                prefixes=tuple(dict(prefix) for prefix in prefixes),
+                copy_prefixes=tuple(dict(prefix) for prefix in copy_prefixes),
+            ),
         )
 
     async def reset_table(self, *, conn: Any) -> int:

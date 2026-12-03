@@ -128,7 +128,7 @@ from dataclasses import dataclass
 
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, model_validator
 
-from threetears.core.backends.broker_generation import cleanup_delete_floor
+from threetears.core.backends.broker_generation import cleanup_delete_floor, named_delta_files
 from threetears.core.cache.base import stored_instant
 from threetears.core.exceptions import GenerationNotCommittedError, GenerationUnavailableError
 from threetears.core.utils.write_ledger import process_write_ledger
@@ -247,10 +247,13 @@ class WholeReach:
 
     :ivar prefixes: each prefix, the leading key columns and their values as text
     :ivar reason: :data:`RESET_REASON`, or None
+    :ivar copy_prefixes: key prefixes the change dropped from the copy only, as text (:attr:`EpochChange.copy_prefixes`):
+        L3 keeps their rows, so nothing reads them; empty for none
     """
 
     prefixes: tuple[Mapping[str, str], ...] = ()
     reason: str | None = None
+    copy_prefixes: tuple[Mapping[str, str], ...] = ()
 
 
 #: how long a change record is kept, wherever it is kept: long enough for a partitioned pod to catch
@@ -452,6 +455,12 @@ class EpochChange(BaseModel):
     :ivar delta_file_owed: the file is owed by the table's owning writer, of this kind (stored as ``owed_delta_file``
         and ``owed_kind``, module docstring): :attr:`delta_file` names it, :attr:`delta_file_unconfirmed` is set, so
         every reader waits until the owner writes it marked confirmed. ``None`` on every other record
+    :ivar copy_prefixes: on a whole-table record of a commit that names its delta file, the key prefixes the commit
+        dropped from the COPY only (module docstring, "Copy prefixes"): its file clears them, every copy, the fold and
+        every reader of the file apply them as clears, and L3 keeps every row under them, so nothing reads them from
+        L3 (a lost file is written again with their clear and no row under them). Kept apart from :attr:`prefixes`,
+        which name what L3 changed; never beside a reset, an unconfirmed or keys-only file, or a record naming no
+        :attr:`prefixes`. ``None`` on every other record
     """
 
     table: str
@@ -475,6 +484,7 @@ class EpochChange(BaseModel):
     s_max: int | None = None
     delta_file_keys_only: bool = False
     delta_file_owed: OwedKind | None = None
+    copy_prefixes: list[dict[str, str]] | None = None
 
     @model_validator(mode="after")
     def _names_its_reach(self) -> EpochChange:
@@ -495,6 +505,12 @@ class EpochChange(BaseModel):
                 f"and names at least one column"
             )
         check_whole_reach(self.prefixes, self.reason, whole_table=self.whole_table)
+        _check_copy_prefixes(
+            self.copy_prefixes,
+            self.prefixes,
+            delta_file=self.delta_file,
+            plain_file=not self.delta_file_unconfirmed and not self.delta_file_keys_only,
+        )
         _check_noted_between(self.noted_between, keys_unknown=self.keys_unknown)
         _check_delta_file(self.delta_file)
         _check_scopes(self.scopes, keys_unknown=self.keys_unknown)
@@ -945,6 +961,43 @@ def check_whole_reach(prefixes: Sequence[Mapping[str, str]] | None, reason: str 
         raise ValueError(f"a whole-table change's reason is {RESET_REASON!r} or none, not {reason!r}")
     if reason is not None and prefixes is not None:
         raise ValueError("a reset names the whole table, never key prefixes")
+
+
+def _check_copy_prefixes(
+    copy_prefixes: Sequence[Mapping[str, str]] | None,
+    prefixes: Sequence[Mapping[str, str]] | None,
+    *,
+    delta_file: str | None,
+    plain_file: bool = True,
+) -> None:
+    """refuse copy prefixes (:attr:`EpochChange.copy_prefixes`) on a record that is not a whole-table record of key
+    prefixes naming its commit's own delta file, or an empty one.
+
+    WHY each condition: a copy hears a file's clears only from a record of key prefixes naming the file
+    (``CollectionRegistry._apply_file_prefixes``); a record naming no prefix reads as the whole table to every reader
+    that knows only :attr:`EpochChange.prefixes` (a reset in the durable list, a dropped table); and a copy prefix is
+    the file's own clear, so an unconfirmed or keys-only file, which is not the commit's own, cannot carry one.
+
+    :param copy_prefixes: the record's copy prefixes, or None
+    :ptype copy_prefixes: Sequence[Mapping[str, str]] | None
+    :param prefixes: the record's key prefixes, or None
+    :ptype prefixes: Sequence[Mapping[str, str]] | None
+    :param delta_file: the record's delta file, or None
+    :ptype delta_file: str | None
+    :param plain_file: the file is the commit's own, confirmed and holding its rows
+    :ptype plain_file: bool
+    :return: nothing
+    :rtype: None
+    :raises ValueError: when it is refused
+    """
+    if copy_prefixes is None:
+        return
+    if not copy_prefixes or not all(copy_prefixes):
+        raise ValueError("a change's copy prefixes are at least one, each naming at least one column")
+    if not prefixes:
+        raise ValueError("a change names copy prefixes only beside the key prefixes its writes reached")
+    if delta_file is None or not plain_file:
+        raise ValueError("a change names copy prefixes only beside its own delta file, which clears them")
 
 
 def _check_noted_between(noted_between: tuple[datetime, datetime] | None, *, keys_unknown: bool) -> None:
@@ -1530,6 +1583,7 @@ async def advance_recording(
     keys_delta_file: str | None = None,
     owed_delta_file: str | None = None,
     owed_kind: OwedKind | None = None,
+    copy_prefixes: Sequence[Mapping[str, str]] | None = None,
 ) -> str | None:
     """advance ``table_name``'s generation through ``source``, storing the change when the source records changes.
 
@@ -1601,10 +1655,16 @@ async def advance_recording(
     :ptype owed_delta_file: str | None
     :param owed_kind: what the owed file holds, one of :data:`_OWED_KINDS`
     :ptype owed_kind: OwedKind | None
+    :param copy_prefixes: a whole-table change's key prefixes dropped from the copy only
+        (:attr:`EpochChange.copy_prefixes`), beside its ``prefixes`` and ``delta_file``. Handed to every source that
+        records changes, never dropped: a source that cannot take them fails the advance rather than record a change
+        whose copies keep rows it let go
+    :ptype copy_prefixes: Sequence[Mapping[str, str]] | None
     :return: the token the advance wrote, as :meth:`GenerationSource.advance`
     :rtype: str | None
     :raises GenerationUnavailableError: when the advance, or the record of its change, failed
-    :raises ValueError: when ``keys_unknown`` is set with rows, before anything is advanced
+    :raises ValueError: when ``keys_unknown`` is set with rows, or copy prefixes are named where a record cannot carry
+        them, before anything is advanced
     """
     check_change_form(rows, keys_unknown=keys_unknown)
     _check_keys_file(keys_delta_file, delta_file, unconfirmed_delta_file)
@@ -1621,6 +1681,8 @@ async def advance_recording(
     _check_s_min(s_min)
     _check_s_max(s_max, s_min)
     _check_delta_file(delta_file)
+    copied = [dict(prefix) for prefix in copy_prefixes] if copy_prefixes else None
+    _check_copy_prefixes(copied, prefixes if rows is None and not keys_unknown else None, delta_file=delta_file)
     named_scopes = list(scopes) if scopes and keys_unknown else None
     _check_scopes(named_scopes, keys_unknown=keys_unknown)
     if unconfirmed_delta_file is not None:
@@ -1652,6 +1714,7 @@ async def advance_recording(
             keys_delta_file=keys_delta_file,
             owed_delta_file=owed_delta_file,
             owed_kind=owed_kind,
+            copy_prefixes=copied,
         )
     kept_rows = None if rows is None else list(rows)
 
@@ -1676,6 +1739,7 @@ async def advance_recording(
             keys_delta_file=keys_delta_file,
             owed_delta_file=owed_delta_file,
             owed_kind=owed_kind,
+            copy_prefixes=copied,
         )
 
     try:
@@ -1709,6 +1773,7 @@ async def _advance_recording_once(
     keys_delta_file: str | None = None,
     owed_delta_file: str | None = None,
     owed_kind: OwedKind | None = None,
+    copy_prefixes: list[dict[str, str]] | None = None,
 ) -> str | None:
     """one try of :func:`advance_recording`, its change already checked.
 
@@ -1750,6 +1815,8 @@ async def _advance_recording_once(
     :ptype owed_delta_file: str | None
     :param owed_kind: what it holds
     :ptype owed_kind: OwedKind | None
+    :param copy_prefixes: a whole-table change's key prefixes dropped from the copy only
+    :ptype copy_prefixes: list[dict[str, str]] | None
     :return: the token the advance wrote
     :rtype: str | None
     :raises GenerationUnavailableError: when the advance, or the record of its change, failed
@@ -1796,6 +1863,10 @@ async def _advance_recording_once(
         if cleanup_floor is not None and _takes(source, "cleanup_floor"):
             # a source built before it records cleanup's delete as any write's: a change-log gate then hears it
             extra["cleanup_floor"] = cleanup_floor
+        if copy_prefixes:
+            # handed whatever the source takes: one that cannot record them fails here, never a record that lets every
+            # copy keep the rows the commit let go
+            extra["copy_prefixes"] = copy_prefixes
         return await source.advance_with_change(table_name, rows, keys_unknown=keys_unknown, **extra)
     return await source.advance(table_name)
 
@@ -1900,6 +1971,7 @@ def epoch_change_record(
     """
     check_change_form(rows, keys_unknown=keys_unknown)
     prefixes = [dict(prefix) for prefix in reach.prefixes] if reach is not None and reach.prefixes else None
+    copied = [dict(prefix) for prefix in reach.copy_prefixes] if reach is not None and reach.copy_prefixes else None
     record = EpochChange(
         table=table_name,
         token=token,
@@ -1909,6 +1981,9 @@ def epoch_change_record(
         partition=prefixes[0] if prefixes is not None and len(prefixes) == 1 else None,
         prefixes=prefixes,
         reason=reach.reason if reach is not None else None,
+        # the record names the commit's delta file of the table (named_delta_files): a copy prefix is that file's clear
+        delta_file=named_delta_files().get(table_name) if copied else None,
+        copy_prefixes=copied,
     )
     return _within_bound(record.model_dump_json().encode("utf-8"), table_name)
 
@@ -1985,6 +2060,9 @@ class _EpochBody(BaseModel):
     #: last; a reader built before them ignores both and reads the record as naming no file
     owed_delta_file: str | None = None
     owed_kind: OwedKind | None = None
+    #: key prefixes the commit dropped from the copy only (:attr:`EpochChange.copy_prefixes`), on a whole-table record
+    #: naming its delta file; before part_from, which stays last
+    copy_prefixes: list[dict[str, str]] | None = None
     #: last of all: a later part's first record's sequence (:attr:`EpochChange.part_from`), added to a body already
     #: made once that record is appended (:func:`epoch_body_from`)
     part_from: int | None = None
@@ -2011,6 +2089,7 @@ def epoch_change_body(
     keys_delta_file: str | None = None,
     owed_delta_file: str | None = None,
     owed_kind: OwedKind | None = None,
+    copy_prefixes: Sequence[Mapping[str, str]] | None = None,
 ) -> bytes:
     """the stored form of a change for a log whose sequence is the epoch, so the record carries no token.
 
@@ -2065,6 +2144,9 @@ def epoch_change_body(
     :ptype owed_delta_file: str | None
     :param owed_kind: what the owed file holds, one of :data:`_OWED_KINDS`
     :ptype owed_kind: OwedKind | None
+    :param copy_prefixes: key prefixes the commit dropped from the copy only (:attr:`EpochChange.copy_prefixes`);
+        only beside ``prefixes`` and ``delta_file``. ``None`` names none
+    :ptype copy_prefixes: Sequence[Mapping[str, str]] | None
     :return: the stored body
     :rtype: bytes
     :raises ValueError: when ``keys_unknown`` is set with rows, a partition with either, or a delta file name that is
@@ -2078,6 +2160,8 @@ def epoch_change_body(
     _check_noted_between(noted_between, keys_unknown=keys_unknown)
     _check_scopes(scopes, keys_unknown=keys_unknown)
     check_whole_reach(prefixes, reason, whole_table=rows is None and not keys_unknown)
+    copied = [dict(prefix) for prefix in copy_prefixes] if copy_prefixes is not None else None
+    _check_copy_prefixes(copied, prefixes, delta_file=delta_file)
     if unconfirmed_delta_file is not None:
         _check_unconfirmed(
             unconfirmed_delta_file, delta_file, whole_table=rows is None and not keys_unknown, prefixes=prefixes
@@ -2126,6 +2210,7 @@ def epoch_change_body(
         keys_delta_file=keys_delta_file,
         owed_delta_file=owed_delta_file,
         owed_kind=owed_kind,
+        copy_prefixes=copied,
     )
     stored = body.model_dump_json(exclude_none=True).encode("utf-8")
     carries_values = rows is not None and any(row.value is not None for row in rows)
@@ -2265,6 +2350,7 @@ def read_epoch_change_body(raw: bytes, table_name: str, token: str) -> EpochChan
             s_max=body.s_max,
             delta_file_keys_only=body.keys_delta_file is not None or body.owed_kind == OWED_KEYS,
             delta_file_owed=body.owed_kind if body.owed_delta_file is not None else None,
+            copy_prefixes=body.copy_prefixes,
         )
         if body.unconfirmed_delta_file is not None and body.delta_file is not None:
             raise ValueError("a record names a delta file confirmed or unconfirmed, never both")
