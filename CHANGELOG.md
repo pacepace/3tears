@@ -43,6 +43,20 @@ Worker to run too.
 did. Item routes are served once the cache Worker and every hub replica are upgraded (either first); then pods
 register item routes; then pages move to the item addresses.
 
+### core: a change to a located table finds its locator values by key
+
+**New:** `keyed_parts.located_values(rule, keys, located)` answers each locator value's part, its locator part and row
+there, and the values compared (`LocatedValues`); the keyed read and the copy's apply share it. `Applied.located`
+counts the locator values a change's apply compared (a locator hashed whole, for a whole change, a reload's or one held
+as one part, counts each value it holds).
+
+**Changed:** a change to a split table keyed without its scope column no longer maps its locator together and hashes
+it: its keys' parts, its touched scopes, its column hooks' held rows and a let-go's parts are found by binary search
+over the locator parts (a value the change writes searched first in the scope it writes it in), and only the locator
+parts its moved values leave or land in are rewritten, each its held values minus those that left plus those that
+arrived. The files written are byte for byte the same. 5 keys at 1,000,000 rows (51 parts): 893 locator values
+compared, where 12,000,007 went through whole-locator lookups; 674 at 200,000 rows.
+
 ### core: a copy's rows of a few keys read by binary search over its parts in key order
 
 **New:** `arrow_keys.rows_at_keys(held, keys, key, casts=...)` finds each asked key's row in a part in key order by

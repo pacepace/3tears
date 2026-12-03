@@ -162,7 +162,13 @@ from threetears.core.collections.copy_parts import (
     tier_of,
     tier_part,
 )
-from threetears.core.collections.keyed_parts import KeyedCounts, KeyedRows, keyed_rows
+from threetears.core.collections.keyed_parts import (
+    KeyedCounts,
+    KeyedRows,
+    LocatedValues,
+    keyed_rows,
+    located_values,
+)
 from threetears.core.collections.delta_files import ORDERED_METADATA, checked_volume_body, in_key_order, part_rows_of
 from threetears.core.declared import whole_read
 from threetears.core.frozen_state import EMPTY, frozen
@@ -720,6 +726,11 @@ class Applied:
     #: the tables whose rule the copy's declaration changed after this publish (a per-run table crossing
     #: ``copy_parts.TIER_FLOOR_BYTES``): the next change to each cuts it in its new shape
     rules_changed: frozenset[str] = frozenset()
+    #: the locator values the apply compared finding the parts of the change's keys, of tables keyed without their
+    #: scope column (``keyed_parts.located_values``: about ``log2`` of a locator part's values a key a part searched,
+    #: never the table's); a locator hashed whole (a whole change, a reload's, one held as one part) counts each value
+    #: it holds. Counted, never timed: a change's cost is asserted by it
+    located: int = 0
 
 
 @dataclass(frozen=True, slots=True)
@@ -863,6 +874,8 @@ class _Outcome:
     #: part files of a full this job put in key order as it loaded them (an older writer's, a delta named as the part:
     #: :func:`_loaded_as_is`); none for a full the writer wrote in key order
     resorted: int = 0
+    #: locator values compared finding the change's keys' parts (:attr:`Applied.located`)
+    located: int = 0
 
 
 @dataclass(frozen=True, slots=True)
@@ -1644,13 +1657,17 @@ def _row_parts(
 
 
 def _key_parts(
-    rule: PartRule, keys: pa.Table, held: Collection[str], locator: Locator, index: pa.Table | None = None
+    rule: PartRule,
+    keys: pa.Table,
+    held: Collection[str],
+    located: pa.Array | None,
+    index: pa.Table | None = None,
 ) -> pa.Array:
-    """each key's held part: by its scope column, or its locator value's part as the version held it, a packed scope's
-    in its pack (``index``); null for none."""
+    """each key's held part: by its scope column, or its locator value's part as the version held it (``located``,
+    each key's, as :meth:`_Located.found` found it), a packed scope's in its pack (``index``); null for none."""
     if not rule.split:
         return pa.repeat(pa.scalar(WHOLE_PART, pa.string()), keys.num_rows)
-    scopes = parts_of_keys(rule, keys, locator)
+    scopes = parts_of_keys(rule, keys) if located is None else located
     names = scopes
     if rule.run_column is not None:
         names = _run_parts(scopes, keys[rule.run_column].combine_chunks(), held)
@@ -2026,6 +2043,8 @@ class _Result:
     held: int = 0
     #: part files of a full put in key order as they loaded (:func:`_loaded_as_is`)
     resorted: int = 0
+    #: locator values compared finding the change's keys' parts (:attr:`Applied.located`)
+    located: int = 0
 
     def write(self, table: str, part: str, rows: pa.Table) -> pa.Table:
         """write one part's rows into the result, stamped against the version's same part.
@@ -2086,17 +2105,79 @@ class _TableApplied:
     touched: frozenset[str]
 
 
-def _touched(rule: PartRule, rows: pa.Table, keys: pa.Table | None, locator: Locator) -> frozenset[str]:
-    """the scope part names a split table's change writes (``rows``) or names (``keys``); none for a table held as one
-    part. One unique of each, never a Python object a row."""
+def _touched(rule: PartRule, rows: pa.Table, keys: pa.Table | None, located: pa.Array | None) -> frozenset[str]:
+    """the scope part names a split table's change writes (``rows``) or names (``keys``; a table keyed without its
+    scope column by each key's part through its locator, ``located``); none for a table held as one part. One unique
+    of each, never a Python object a row."""
     if not rule.split:
         return frozenset()
     found: set[str] = set()
     if rows.num_rows:
         found.update(pc.unique(parts_of_keys(rule, rows).drop_null()).to_pylist())
     if keys is not None and keys.num_rows:
-        found.update(pc.unique(parts_of_keys(rule, keys, locator).drop_null()).to_pylist())
+        names = parts_of_keys(rule, keys) if located is None else located
+        found.update(pc.unique(names.drop_null()).to_pylist())
     return frozenset(found)
+
+
+def _by_locator(rule: PartRule, keys: pa.Table | None) -> bool:
+    """whether ``keys`` find their part through the table's locator: a split table keyed without its scope column."""
+    return keys is not None and rule.split and rule.locator is not None and rule.scope_column not in keys.column_names
+
+
+def _whole_key_names(rule: PartRule, keys: pa.Table | None, located: _Located, result: _Result) -> pa.Array | None:
+    """each key's scope part name through the whole locator, hashed (:meth:`_Located.whole`), for a change that reads
+    the whole table anyway (a whole change, a table re-cut to its rule's shape), each value it holds counted in
+    ``result``; None where the keys name their part themselves."""
+    if keys is None or not _by_locator(rule, keys):
+        return None
+    whole = located.whole()
+    result.located += whole.located.num_rows
+    return parts_of_keys(rule, keys, whole)
+
+
+def _locator_texts(rule: PartRule, rows: pa.Table) -> pa.Array:
+    """rows' locator values as text, the locator's own spelling (``copy_parts.Locator``)."""
+    if rule.locator is None:
+        raise ValueError(f"{rule.table}: only a split table keyed without its scope column is located")
+    texts: pa.Array = pc.cast(rows[rule.locator].combine_chunks(), pa.string())
+    return texts
+
+
+@dataclass(frozen=True, slots=True)
+class _ChangeLocated:
+    """a change's locator values found in the version's locator (:meth:`_Located.found`), each distinct value once:
+    the keys it names and the rows it writes alike.
+
+    :ivar values: the distinct values searched, as text
+    :ivar found: where each is
+    """
+
+    values: pa.Array
+    found: LocatedValues
+
+    def names_of(self, rule: PartRule, keys: pa.Table) -> pa.Array:
+        """each key's part, its value's as found; one hash of the change's own values."""
+        at = pc.index_in(_locator_texts(rule, keys), value_set=self.values)
+        names: pa.Array = self.found.names.take(at)
+        return names
+
+
+def _change_located(rule: PartRule, change: _Settled, located: _Located, result: _Result) -> _ChangeLocated:
+    """the change's locator values (its named keys' and its rows') found once in the version's locator, the values
+    compared counted in ``result``."""
+    if rule.locator is None:
+        raise ValueError(f"{rule.table}: only a split table keyed without its scope column is located")
+    pieces = [_locator_texts(rule, part) for part in (change.named, change.rows) if part.num_rows]
+    values: pa.Array = pc.unique(pa.concat_arrays(pieces)) if pieces else pa.array([], pa.string())
+    # a value the change writes is likely held in the scope it writes it in: searched there first
+    likely = None
+    if change.rows.num_rows:
+        written = pc.index_in(values, value_set=_locator_texts(rule, change.rows))
+        likely = parts_of_keys(rule, change.rows).take(written)
+    found = located.found(rule, pa.table({rule.locator: values}), likely)
+    result.located += found.compared
+    return _ChangeLocated(values, found)
 
 
 def _deleted_of(held: pa.Table, deleted: pa.Table, key: Sequence[str]) -> pa.Table | None:
@@ -2129,7 +2210,10 @@ def _apply_table(
     written = change.rows if change.rows.num_rows else None
     after: dict[str, pa.Table] = {}
     gone: list[pa.Table] = []
-    touched = _touched(rule, change.rows, named, locator)
+    afresh = table in tables.whole or _misshapen(rule, held)
+    if afresh:
+        # the whole table is read (or written) anyway: its keys' parts by the whole locator, hashed
+        touched = _touched(rule, change.rows, named, _whole_key_names(rule, named, locator, result))
     if table in tables.whole and rule.split:
         # a whole change of a split table: cut and written a scope value at a time (_whole_by_scope)
         cut_whole, fresh_index = _whole_by_scope(tables, table, change.rows, result)
@@ -2139,7 +2223,7 @@ def _apply_table(
         fresh = Locator() if rule.locator is None else Locator().extended(rule, change.rows)
         _write_locator(result, table, located, Locator(), fresh, whole=True)
         return _TableApplied(cut_whole, _concat(schema, gone), touched)
-    if table in tables.whole or _misshapen(rule, held):
+    if afresh:
         # the table in its rule's shape now: its rows (the change's alone, for a whole change) cut afresh, every part
         # held before dropped or rewritten
         before = None
@@ -2164,6 +2248,11 @@ def _apply_table(
         fresh = Locator() if located_rows is None else Locator().extended(rule, located_rows)
         _write_locator(result, table, located, Locator(), fresh, whole=True)
         return _TableApplied(frozen(after), _concat(schema, gone), touched)
+    # a change of a table keyed without its scope column finds its values in the locator by key, each once: the
+    # parts its keys name, and the locator parts its moved values leave and land in
+    by_value = _change_located(rule, change, locator, result) if _by_locator(rule, change.named) else None
+    named_names = None if by_value is None or named is None else by_value.names_of(rule, named)
+    touched = _touched(rule, change.rows, named, named_names)
     # a held tier the change's new runs land in past copy_parts.TIER_LIMIT is renamed to cover them: its rows are
     # read under its held name, written under its new one, and the held name dropped
     by_part, renamed = _placed(rule, change.rows, held, index)
@@ -2175,7 +2264,7 @@ def _apply_table(
             recut.append(fresh)
     targets = set(by_part)
     if named is not None:
-        named_parts = _key_parts(rule, named, held, locator, index)
+        named_parts = _key_parts(rule, named, held, named_names, index)
         moved = {was: now for now, was in renamed.items()}
         targets |= {moved.get(part, part) for part in set(pc.unique(named_parts.drop_null()).to_pylist()) & set(held)}
     #: the packs this change emptied or cut again
@@ -2213,7 +2302,12 @@ def _apply_table(
         kept = index.filter(pc.invert(pc.is_in(index[_INDEX_PACK], value_set=pa.array(repacked, pa.string()))))
         _write_index(result, packed, pa.concat_tables([kept, *recut]))
     if rule.locator is not None and rule.split and written is not None:
-        _write_locator(result, table, located, locator, locator.extended(rule, change.rows))
+        if by_value is None or locator.reloaded is not None or WHOLE_PART in located:
+            # a reload's locator in memory, or a locator held as one part: placed whole, as it was
+            whole = locator.whole()
+            _write_locator(result, table, located, whole, whole.extended(rule, change.rows))
+        else:
+            _write_moved(result, table, rule, locator, change.rows, by_value)
     return _TableApplied(frozen(after), _concat(schema, gone), touched)
 
 
@@ -2487,7 +2581,7 @@ def _apply_pages(
         if table not in as_is
     )
     if tables.columns is not None:
-        settled = _computing(tables, tables.columns, files, settled, locators, root, version)
+        settled = _computing(tables, tables.columns, files, settled, locators, root, version, result)
     scans = frozen((table, _scanned(tables, table, by_table[table])) for table in sorted(as_is))
     routes = _routes_whole_runs(tables, files, settled) or any(tables.rules[table].run_column for table in as_is)
     if tables.run_times is not None and tables.times is None and routes:
@@ -2819,15 +2913,122 @@ def _landed_table(
     return change, _TableApplied(frozen(after), schema.empty_table(), touched)
 
 
-def _locator_of(files: Mapping[str, Any], table: str, locators: Mapping[str, Locator] = EMPTY) -> Locator:
-    """a table's locator: ``locators``' (a per-scope reload's), else the version's locator parts mapped together (each
-    a scope's values, so no value is in two; their pages the store's, never copied), else none."""
+@dataclass(frozen=True, slots=True)
+class _Located:
+    """a split table's locator as a change finds its values in it: the version's locator parts, each mapped (its
+    pages the store's, never copied) and searched by value (``keyed_parts.located_values``), or a reload's locator
+    held in memory (``reloaded``), hashed as it was.
+
+    **Why searched** (2026-12-02): mapped together and hashed, the locator cost a 5-key change every value the copy
+    holds, 12 a value through ``index_in``, ``is_in`` and filters (12,000,007 at 1,000,000 rows keyed by a unique
+    locator value); searched, about ``log2`` of a part's values a key a part (:attr:`Applied.located`).
+
+    :ivar names: the locator parts held, in name order
+    :ivar parts: each mapped, in the same order, its order mark kept
+    :ivar reloaded: a reload's locator, in place of the parts; None for the version's
+    """
+
+    names: tuple[str, ...] = ()
+    parts: tuple[pa.Table, ...] = ()
+    reloaded: Locator | None = None
+
+    def found(self, rule: PartRule, keys: pa.Table, likely: pa.Array | None = None) -> LocatedValues:
+        """each key's locator value's part, each distinct value searched once (a locator column of a change's keys
+        names a value many times); null for a value the locator does not hold. A value with a ``likely`` part (the
+        scope a change's row writes it in: held where it was, for most) is searched there first, and in every other
+        part only when not found there: at most what a search of every part costs, and for a value written where it
+        was held, one part's.
+
+        :param likely: each key's likely part name, at its row number; null (or None for all) for none
+        """
+        if self.reloaded is not None or WHOLE_PART in self.names:
+            # a reload's locator in memory, or one held as one part (a version written before the locator was a part
+            # a scope): hashed whole, as it was
+            whole = self.whole()
+            names = parts_of_keys(rule, keys, whole)
+            none = np.full(keys.num_rows, -1, dtype=np.int64)
+            return LocatedValues(names, none, none, whole.located.num_rows)
+        if rule.locator is None:
+            raise ValueError(f"{rule.table}: a key without {rule.scope_column} is found through its locator")
+        values = pc.cast(keys[rule.locator].combine_chunks(), pa.string())
+        distinct = pc.unique(values)
+        if len(distinct) == len(values):
+            return self._searched(rule, values, likely)
+        first = pc.index_in(distinct, value_set=values)
+        once = self._searched(rule, distinct, None if likely is None else likely.take(first))
+        at = pc.index_in(values, value_set=distinct)
+        rows = np.asarray(pc.fill_null(at, -1).to_numpy(zero_copy_only=False), dtype=np.int64)
+        valid = rows >= 0
+        taken = np.where(valid, rows, 0)
+        return LocatedValues(
+            once.names.take(at),
+            np.where(valid, once.parts[taken], -1),
+            np.where(valid, once.rows[taken], -1),
+            once.compared,
+        )
+
+    def _searched(self, rule: PartRule, values: pa.Array, likely: pa.Array | None) -> LocatedValues:
+        """distinct values found by ``keyed_parts.located_values``: each with a likely part held in that part
+        first, the rest (and those not found there) in every other part; one search a part, never one a value."""
+        column = rule.locator or ""
+        count = len(values)
+        parts = np.full(count, -1, dtype=np.int64)
+        rows = np.full(count, -1, dtype=np.int64)
+        pieces: list[pa.Array] = []
+        name_at = np.full(count, -1, dtype=np.int64)
+        compared = 0
+        taken = 0
+
+        def search(asked: np.ndarray, among: Sequence[int]) -> np.ndarray:
+            nonlocal compared, taken
+            found = located_values(
+                rule, pa.table({column: values.take(pa.array(asked, pa.int64()))}), [self.parts[at] for at in among]
+            )
+            compared += found.compared
+            got = found.parts >= 0
+            hits = asked[got]
+            parts[hits] = np.asarray(among, dtype=np.int64)[found.parts[got]]
+            rows[hits] = found.rows[got]
+            pieces.append(found.names.filter(pa.array(got)))
+            name_at[hits] = taken + np.arange(len(hits), dtype=np.int64)
+            taken += len(hits)
+            missed: np.ndarray = asked[~got]
+            return missed
+
+        everywhere = range(len(self.parts))
+        hinted = np.full(count, -1, dtype=np.int64)
+        if likely is not None and count:
+            at = pc.index_in(likely, value_set=pa.array(self.names, pa.string()))
+            hinted = np.asarray(pc.fill_null(at, -1).to_numpy(zero_copy_only=False), dtype=np.int64)
+        for index in np.unique(hinted[hinted >= 0]).tolist():
+            missed = search(np.flatnonzero(hinted == index), [index])
+            if len(missed):
+                search(missed, [at for at in everywhere if at != index])
+        rest = np.flatnonzero(hinted < 0)
+        if len(rest):
+            search(rest, everywhere)
+        joined = pa.concat_arrays(pieces) if pieces else pa.array([], pa.string())
+        names: pa.Array = joined.take(pa.array(name_at, pa.int64(), mask=name_at < 0))
+        return LocatedValues(names, parts, rows, compared)
+
+    def whole(self) -> Locator:
+        """the whole locator, for a change that reads the whole table anyway (a whole change, a table re-cut to its
+        rule's shape) and for a locator held as one part: the parts mapped together."""
+        if self.reloaded is not None:
+            return self.reloaded
+        if not self.parts:
+            return Locator()
+        return Locator(pa.concat_tables([part.replace_schema_metadata(None) for part in self.parts]))
+
+
+def _locator_of(files: Mapping[str, Any], table: str, locators: Mapping[str, Locator] = EMPTY) -> _Located:
+    """a table's locator: ``locators``' (a per-scope reload's), else the version's locator parts, each mapped (each a
+    scope's values in value order, so no value is in two; their pages the store's, never copied), else none."""
     if table in locators:
-        return locators[table]
+        return _Located(reloaded=locators[table])
     located = _parts_of(files, f"{_LOCATED_PREFIX}{table}")
-    if not located:
-        return Locator()
-    return Locator(pa.concat_tables([_map(path, _INDEX) for _, path in sorted(located.items())]))
+    names = tuple(sorted(located))
+    return _Located(names, tuple(_map(located[name]) for name in names))
 
 
 def _write_locator(
@@ -2874,20 +3075,86 @@ def _write_locator(
             result.drop(name, part)
 
 
-def _held_named(tables: _Tables, table: str, keys: pa.Table, files: Mapping[str, Any], locator: Locator) -> pa.Table:
-    """the rows the version holds of ``keys``: only the parts the keys' parts name mapped, each matched by one hash
-    match (:func:`_deleted_of`); empty for none."""
+def _write_moved(
+    result: _Result, table: str, rule: PartRule, located: _Located, rows: pa.Table, change: _ChangeLocated
+) -> None:
+    """the locator parts a change's rows move values between, each as :func:`_write_locator` writes it: a value new,
+    or placed in another scope than the version's locator placed it, rewrites its new scope's part and its old one,
+    each its held values but those that left, and those that arrived, in value order (dropped when none is left).
+    Each value's old place is where the change's search found it (``change``), so no part but those is read, and the
+    held part's values that stay are never compared again. The files are those :func:`_write_locator` writes from the
+    whole locator extended by the rows (``copy_parts.Locator.extended``).
+
+    :raises ValueError: for rows holding no locator value, or naming one locator value in two scope values
+    """
+    if not rows.num_rows:
+        return
+    if rule.locator is None or rule.scope_column is None:
+        raise ValueError(f"{rule.table}: only a split table keyed without its scope column is located")
+    values = rows[rule.locator].combine_chunks()
+    if values.null_count:
+        raise ValueError(f"{rule.table}: {values.null_count} rows hold no {rule.locator}, so locate nothing")
+    texts = _locator_texts(rule, rows)
+    parts = parts_of_keys(rule, rows)
+    # each value once with the part of a row naming it, then every row's part held to its value's (as
+    # ``Locator.extended``): the change's own rows, hashed
+    named: pa.Array = pc.unique(texts)
+    placed: pa.Array = parts.take(pc.index_in(named, value_set=texts))
+    if not pc.all(pc.equal(placed.take(pc.index_in(texts, value_set=named)), parts)).as_py():
+        raise ValueError(f"{rule.table}: rows name one {rule.locator} in two {rule.scope_column} values")
+    at = pc.index_in(named, value_set=change.values)
+    if at.null_count:
+        raise ValueError(f"{rule.table}: a change's rows hold {rule.locator} values its search did not ask")
+    where = np.asarray(at.to_numpy(zero_copy_only=False), dtype=np.int64)
+    was: pa.Array = change.found.names.take(at)
+    was_part = change.found.parts[where]
+    was_row = change.found.rows[where]
+    moved = np.asarray(pc.fill_null(pc.not_equal(was, placed), True).to_numpy(zero_copy_only=False), dtype=bool)
+    if not moved.any():
+        return
+    moving = pa.array(moved)
+    arriving = pa.Table.from_arrays([named.filter(moving), placed.filter(moving)], schema=_INDEX)
+    left = was.filter(moving).drop_null()
+    affected = frozenset(pc.unique(arriving[_INDEX_PACK]).to_pylist()) | frozenset(pc.unique(left).to_pylist())
+    name = f"{_LOCATED_PREFIX}{table}"
+    for part in sorted(affected):
+        pieces: list[pa.Table] = []
+        if part in located.names:
+            index = located.names.index(part)
+            held = located.parts[index].replace_schema_metadata(None)
+            leaving = was_row[moved & (was_part == index)]
+            pieces.append(_without(held, leaving) if len(leaving) else held)
+        pieces.append(arriving.filter(pc.equal(arriving[_INDEX_PACK], part)))
+        # in value order, as ``_write_locator`` writes a part: a keyed read searches it by value (``_LOCATED_KEY``)
+        kept = pa.concat_tables(pieces).sort_by(_INDEX_SCOPE)
+        if kept.num_rows:
+            result.write(name, part, kept.combine_chunks())
+        else:
+            result.drop(name, part)
+
+
+def _held_named(
+    tables: _Tables, table: str, keys: pa.Table, files: Mapping[str, Any], located: _Located, result: _Result
+) -> pa.Table:
+    """the rows the version holds of ``keys``: only the parts the keys' parts name mapped (a table keyed without its
+    scope column finds them in its locator by key, the values compared counted in ``result``), each matched by one
+    hash match (:func:`_deleted_of`); empty for none."""
     rule, schema = tables.rules[table], tables.schemas[table]
     held = _parts_of(files, table)
     if not keys.num_rows or not held:
         return schema.empty_table()
     index = _index_of(files, table) if rule.split else _INDEX.empty_table()
-    named = _key_parts(rule, keys, held, locator, index)
-    found: list[pa.Table] = []
+    names = None
+    if _by_locator(rule, keys):
+        found = located.found(rule, keys)
+        result.located += found.compared
+        names = found.names
+    named = _key_parts(rule, keys, held, names, index)
+    found_rows: list[pa.Table] = []
     for part in sorted(set(pc.unique(named.drop_null()).to_pylist()) & set(held)):
         if (rows := _deleted_of(_map(held[part], schema), keys, rule.key)) is not None:
-            found.append(rows)
-    return _concat(schema, found)
+            found_rows.append(rows)
+    return _concat(schema, found_rows)
 
 
 def _computing(
@@ -2898,6 +3165,7 @@ def _computing(
     locators: Mapping[str, Locator],
     root: str,
     version: str | None,
+    result: _Result,
 ) -> Mapping[str, _Settled]:
     """each settled change to a table the hooks compute columns of, with them computed (:class:`ColumnHooks`): the
     change's rows as the hooks give them back, and the held rows whose value moved upserted with them."""
@@ -2911,7 +3179,16 @@ def _computing(
         whole = table in tables.whole
         locator = _locator_of(files, table, locators)
         named = change.named if change.named.num_rows else None
-        gone = schema.empty_table() if whole else _held_named(tables, table, change.deleted, files, locator)
+        gone = schema.empty_table() if whole else _held_named(tables, table, change.deleted, files, locator, result)
+        if whole:
+            # a whole change reads the whole table anyway: its keys' parts by the whole locator, hashed
+            named_names = _whole_key_names(rule, named, locator, result)
+        elif _by_locator(rule, named) and named is not None:
+            found = locator.found(rule, named)
+            result.located += found.compared
+            named_names = found.names
+        else:
+            named_names = None
         view = AppliedTables(
             root=root,
             version=version,
@@ -2920,7 +3197,7 @@ def _computing(
             parts=EMPTY,
             deleted_rows=frozen([(table, gone)] if gone.num_rows else []),
             whole=frozenset([table]) if whole else frozenset(),
-            touched=_touched(rule, change.rows, named, locator),
+            touched=_touched(rule, change.rows, named, named_names),
             files=files,
             rules=tables.rules,
             schemas=tables.schemas,
@@ -3118,7 +3395,8 @@ def _let_go_split_parts(
     if rule.scope_column in columns:
         scopes = parts_of_keys(rule, gone)
     elif rule.locator is not None and rule.locator in columns:
-        scopes = parts_of_keys(rule, gone.select([rule.locator]), _locator_of(files, table))
+        # found in the locator by key, each distinct value once (``keyed_parts.located_values``)
+        scopes = _locator_of(files, table).found(rule, gone.select([rule.locator])).names
     if scopes is None:
         return frozenset(held)
     index = _index_of(files, table)
@@ -3300,6 +3578,7 @@ def _settle_whole_job(context: JobContext, plan: ApplyPlan) -> _Outcome:
         worker=os.getpid(),
         pack_due=due,
         lost=lost,
+        located=result.located,
     )
 
 
@@ -3402,6 +3681,7 @@ def apply_job(context: JobContext, plan: ApplyPlan) -> _Outcome:
         pack_due=due,
         let_go=let_go,
         resorted=result.resorted,
+        located=result.located,
     )
 
 
@@ -3598,7 +3878,7 @@ def _reloaded(tables: _Tables, files: Mapping[str, Any], reloads: Sequence[Reloa
                 _write_locator(result, table, held_located, Locator(), staged_locator, whole=True)
             locators.append((table, staged_locator))
         elif reload.located is not None:
-            now = _locator_of(files, table)
+            now = _locator_of(files, table).whole()
             merged = now.overlaid(staged_locator)
             _write_locator(result, table, held_located, now, merged)
             locators.append((table, merged))
@@ -4386,6 +4666,7 @@ class SharedCopyBackend:
             merge_due=outcome.pack_due or over or bool(changed),
             let_go=let_gone,
             rules_changed=changed,
+            located=outcome.located,
         )
 
     async def _land_by_state(
@@ -4649,6 +4930,7 @@ class SharedCopyBackend:
             merge_due=outcome.pack_due or over or bool(changed),
             let_go=let_gone,
             rules_changed=changed,
+            located=outcome.located,
         )
 
     def _held_largest(self, base: str | None, pages: Sequence[ChangePage]) -> Mapping[str, int]:

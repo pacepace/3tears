@@ -6,6 +6,7 @@ no Python object a row."""
 from __future__ import annotations
 
 import asyncio
+import math
 import os
 import sys
 import threading
@@ -25,7 +26,8 @@ from prometheus_client import REGISTRY
 
 from packages.core.tests.unit.collections import copy_hooks
 from threetears.core import arrow_keys
-from threetears.core.collections.copy_parts import WHOLE_PART, PartRule, part_name, scope_of_part, tier_part
+from threetears.core.collections.copy_parts import WHOLE_PART, Locator, PartRule, part_name, scope_of_part, tier_part
+from threetears.core.collections.delta_files import ORDERED_METADATA
 from threetears.core.collections.shared_copy import (
     KEYS,
     ByCount,
@@ -722,3 +724,180 @@ class TestAWholeChangeInArrow:
         assert len(outcome[0].parts) == 5 * 13
         assert peak < 14 << 20, f"{peak} bytes of Python objects for a whole change of {count} rows"
         assert pages[0].rows.num_rows == count
+
+
+#: a table keyed without its scope column, its locator its item: each item names one scope
+_ITEMS = pa.schema([pa.field("scope", pa.string()), pa.field("item", pa.int64()), pa.field("n", pa.int64())])
+_BY_ITEM = PartRule("items", ("item",), scope_column="scope", locator="item")
+_SCOPES = 51
+
+
+def _items(items: np.ndarray, scopes: Sequence[str]) -> pa.Table:
+    return pa.table(
+        {
+            "scope": pa.array(scopes, pa.string()),
+            "item": pa.array(items, pa.int64()),
+            "n": pa.array(np.asarray(items) + 1, pa.int64()),
+        },
+        schema=_ITEMS,
+    )
+
+
+def _scope_names(items: np.ndarray, per: int) -> list[str]:
+    return [f"P{index:02d}" for index in (np.asarray(items) // per).tolist()]
+
+
+class TestAChangeFindsItsLocatorValuesByKey:
+    """A change to a table keyed without its scope column finds its keys' parts in the locator by key, never by a
+    hash of every locator value (2026-12-02: 12,000,007 locator values pushed through whole-locator lookups for a
+    5-key change at 1,000,000 rows), and rewrites the locator parts of the values that moved alone."""
+
+    @pytest.mark.parametrize("count", [200_000, 1_000_000], ids=["200k", "1m"])
+    async def test_five_keys_compare_a_few_values_a_locator_part_at_any_size(
+        self, store: SharedArrowStore, count: int
+    ) -> None:
+        """Flips if the apply hashes the whole locator again (``Applied.located`` would count every held value), or
+        rewrites a locator part no value moved in or out of."""
+        backend = await _backend(store, ("items", _ITEMS, _BY_ITEM))
+        per = -(-count // _SCOPES)
+        try:
+            everything = np.arange(count)
+            await backend.apply(
+                [ChangePage(ROWS, "items", _items(everything, _scope_names(everything, per)))], whole={"items"}
+            )
+            current = store.current
+            assert current is not None
+            located = held_parts(store.root, current.name, f"{_LOCATED}items")
+            assert len(located) == _SCOPES
+            bound = 0
+            for path in located.values():
+                with pa.memory_map(str(path)) as source:
+                    held = pa.ipc.open_file(source).read_all().num_rows
+                bound += math.ceil(math.log2(held + 1)) + 1
+            # three held items written again where they are, one new, one moved to another scope
+            same = np.array([7, count // 2, count - 1])
+            change = pa.concat_tables(
+                [
+                    _items(same, _scope_names(same, per)),
+                    _items(np.array([count + 5]), ["P10"]),
+                    _items(np.array([12]), ["P30"]),
+                ]
+            )
+            applied = await backend.apply([ChangePage(ROWS, "items", change)])
+            # each of the 5 values searched in a locator part at most once, ``log2`` of its values and one probe more
+            assert 0 < applied.located <= change.num_rows * bound, (applied.located, change.num_rows * bound)
+            # item 12 left P00 for P30, the new item landed in P10: those parts' locator alone
+            assert applied.parts[f"{_LOCATED}items"] == {"P00": True, "P10": True, "P30": True}
+            assert _version_rows(store, "items", _ITEMS).num_rows == count + 1
+        finally:
+            await backend.close()
+
+
+def _content(path: Path) -> tuple[bytes, bool]:
+    """a locator part file's rows as Arrow IPC bytes, its column tokens and order mark aside, and whether it says it
+    is in value order."""
+    with pa.memory_map(str(path)) as source:
+        rows = pa.ipc.open_file(source).read_all()
+    metadata = dict(rows.schema.metadata or {})
+    marked = ORDERED_METADATA in metadata
+    rows = rows.replace_schema_metadata(None)
+    sink = pa.BufferOutputStream()
+    with pa.ipc.new_stream(sink, rows.schema) as writer:
+        writer.write_table(rows)
+    return sink.getvalue().to_pybytes(), marked
+
+
+def _expected(locator: Locator) -> dict[str, bytes]:
+    """each part of a whole locator as the copy wrote it before it searched by key (``_write_locator`` from the
+    locator extended by every change): its values in value order."""
+    parts = locator.located["part"].combine_chunks()
+    found: dict[str, bytes] = {}
+    for part in pc.unique(parts).to_pylist():
+        rows = locator.located.filter(pc.equal(parts, part)).sort_by("value").combine_chunks()
+        sink = pa.BufferOutputStream()
+        with pa.ipc.new_stream(sink, rows.schema) as writer:
+            writer.write_table(rows)
+        found[str(part)] = sink.getvalue().to_pybytes()
+    return found
+
+
+def _moved_parts(before: Locator, after: Locator) -> set[str]:
+    """the parts the whole-locator writer rewrote: each value new or placed elsewhere, its new part and its old."""
+    was = dict(zip(before.located["value"].to_pylist(), before.located["part"].to_pylist(), strict=True))
+    moved: set[str] = set()
+    for value, part in zip(after.located["value"].to_pylist(), after.located["part"].to_pylist(), strict=True):
+        if was.get(value) != part:
+            moved.add(part)
+            if value in was:
+                moved.add(was[value])
+    return moved
+
+
+class TestTheLocatorPartsWrittenAreTheWholeWritersOwn:
+    """Byte for byte, every locator part a sequence of changes leaves is the part the whole-locator writer wrote for
+    the same changes (``copy_parts.Locator.extended`` over every change's rows, each part's values in value order),
+    and each change rewrites the same parts it did."""
+
+    async def test_a_sequence_of_changes_writes_the_same_locator_parts(self, store: SharedArrowStore) -> None:
+        schema = pa.schema([pa.field("scope", pa.string()), pa.field("item", pa.string()), pa.field("n", pa.int64())])
+        rule = PartRule("items", ("item", "n"), scope_column="scope", locator="item")
+
+        def rows(items: Sequence[str], scopes: Sequence[str], ns: Sequence[int]) -> pa.Table:
+            return pa.table(
+                {
+                    "scope": pa.array(scopes, pa.string()),
+                    "item": pa.array(items, pa.string()),
+                    "n": pa.array(ns, pa.int64()),
+                },
+                schema=schema,
+            )
+
+        def keys(items: Sequence[str], ns: Sequence[int]) -> pa.Table:
+            return pa.table({"item": pa.array(items, pa.string()), "n": pa.array(ns, pa.int64())})
+
+        first = [f"i{index:04d}" for index in range(600) for _ in (0, 1)]
+        scopes = ["A", "B", "C", "D", "E x"]
+        held = rows(first, [scopes[index % 5] for index in range(600) for _ in (0, 1)], [0, 1] * 600)
+        steps: list[tuple[list[ChangePage], pa.Table]] = [
+            # in place; a new item in a new scope; an item moving scope; deletes; a scope's one item leaving it;
+            # an item moving and a new one beside a delete; one row of an item moving
+            (
+                [ChangePage(ROWS, "items", rows(["i0007", "i0300"], ["C", "A"], [0, 1]))],
+                rows(["i0007", "i0300"], ["C", "A"], [0, 1]),
+            ),
+            (
+                [ChangePage(ROWS, "items", rows(["i9001", "i9002"], ["B", "F"], [0, 0]))],
+                rows(["i9001", "i9002"], ["B", "F"], [0, 0]),
+            ),
+            (
+                [ChangePage(ROWS, "items", rows(["i0012", "i0012"], ["A", "A"], [0, 1]))],
+                rows(["i0012", "i0012"], ["A", "A"], [0, 1]),
+            ),
+            ([ChangePage(KEYS, "items", keys(["i0013", "i0013"], [0, 1]))], schema.empty_table()),
+            ([ChangePage(ROWS, "items", rows(["i9002"], ["B"], [0]))], rows(["i9002"], ["B"], [0])),
+            (
+                [
+                    ChangePage(ROWS, "items", rows(["i0001", "i0002", "i9003"], ["A", "B", "E x"], [0, 5, 0])),
+                    ChangePage(KEYS, "items", keys(["i0004"], [1])),
+                ],
+                rows(["i0001", "i0002", "i9003"], ["A", "B", "E x"], [0, 5, 0]),
+            ),
+            ([ChangePage(ROWS, "items", rows(["i0016"], ["D"], [0]))], rows(["i0016"], ["D"], [0])),
+        ]
+        backend = await _backend(store, ("items", schema, rule))
+        try:
+            await backend.apply([ChangePage(ROWS, "items", held)], whole={"items"})
+            locator = Locator().extended(rule, held)
+            for step, (pages, written) in enumerate(steps):
+                applied = await backend.apply(pages)
+                after = locator.extended(rule, written)
+                current = store.current
+                assert current is not None
+                files = held_parts(store.root, current.name, f"{_LOCATED}items")
+                contents = {part: _content(path) for part, path in files.items()}
+                assert all(marked for _, marked in contents.values()), step
+                assert {part: body for part, (body, _) in contents.items()} == _expected(after), step
+                assert set(applied.parts.get(f"{_LOCATED}items", {})) == _moved_parts(locator, after), step
+                locator = after
+        finally:
+            await backend.close()

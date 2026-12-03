@@ -58,7 +58,7 @@ from threetears.core.collections.copy_parts import (
 )
 from threetears.core.frozen_state import EMPTY
 
-__all__ = ["KeyedCounts", "KeyedRows", "MisshapenTableError", "keyed_rows"]
+__all__ = ["KeyedCounts", "KeyedRows", "LocatedValues", "MisshapenTableError", "keyed_rows", "located_values"]
 
 
 @dataclass(frozen=True, slots=True)
@@ -154,11 +154,40 @@ def _tiers(parts: Mapping[str, Path]) -> dict[str, tuple[np.ndarray, np.ndarray,
 _VALUE, _PART = Locator().located.schema.names
 
 
-def _located_names(rule: PartRule, keys: pa.Table, located: Sequence[pa.Table]) -> tuple[pa.Array, int]:
-    """each key's part through the table's locator parts (each a scope's values, in value order and saying so), by
-    binary search over each part in turn, a value no longer asked once found (a value is in one part at most); null
-    for a value no part holds. The locator values compared are counted.
+@dataclass(frozen=True, slots=True)
+class LocatedValues:
+    """where asked locator values are among a table's locator parts (:func:`located_values`), and what finding them
+    cost.
 
+    :ivar names: each asked value's part name (the locator part's :data:`_PART`), at its row number; null for a value
+        no locator part holds
+    :ivar parts: each asked value's locator part, as its index among the parts searched; -1 for none
+    :ivar rows: each asked value's row in that locator part; -1 for none
+    :ivar compared: the locator values compared (``arrow_keys.KeysAt.compared``, over every locator part searched)
+    """
+
+    names: pa.Array
+    parts: np.ndarray
+    rows: np.ndarray
+    compared: int
+
+
+def located_values(rule: PartRule, keys: pa.Table, located: Sequence[pa.Table]) -> LocatedValues:
+    """each key's locator value found among a table's locator parts (each a scope's values, in value order and saying
+    so), by binary search over each part in turn, a value no longer asked once found (a value is in one part at most):
+    at most ``keys * (ceil(log2(rows + 1)) + 1)`` values compared a locator part searched, never a hash of every value
+    the parts hold. The keyed read (:func:`keyed_rows`) and the copy's apply (``shared_copy``: a change's keys' parts,
+    the locator parts its moved values leave and land in) find a value's part by it, the one search of a locator.
+
+    :param rule: the table's rule, split and keyed without its scope column
+    :ptype rule: PartRule
+    :param keys: the keys (their :attr:`PartRule.locator` column; others are not read)
+    :ptype keys: pa.Table
+    :param located: the table's locator parts, mapped, in part-name order
+    :ptype located: Sequence[pa.Table]
+    :return: each key's part, its place in the locator, and the values compared
+    :rtype: LocatedValues
+    :raises ValueError: for a rule with no locator
     :raises arrow_keys.PartNotInKeyOrderError: for a locator part that does not say it is in value order
     """
     if rule.locator is None:
@@ -169,8 +198,10 @@ def _located_names(rule: PartRule, keys: pa.Table, located: Sequence[pa.Table]) 
     open_ = np.arange(asked.num_rows, dtype=np.int64)
     found: list[pa.Array] = []
     where: list[np.ndarray] = []
+    in_part = np.full(asked.num_rows, -1, dtype=np.int64)
+    in_row = np.full(asked.num_rows, -1, dtype=np.int64)
     compared = 0
-    for part in located:
+    for index, part in enumerate(located):
         if not len(open_):
             break
         hit = rows_at_keys(part, asked.take(pa.array(open_, pa.int64())), [_VALUE])
@@ -179,13 +210,15 @@ def _located_names(rule: PartRule, keys: pa.Table, located: Sequence[pa.Table]) 
         if got.any():
             found.append(rows_taken(part, hit.at[got], [_PART]).column(0).combine_chunks())
             where.append(open_[got])
+            in_part[open_[got]] = index
+            in_row[open_[got]] = hit.at[got]
         open_ = open_[~got]
     at = np.full(asked.num_rows, -1, dtype=np.int64)
     if where:
         at[np.concatenate(where)] = np.arange(sum(len(each) for each in where), dtype=np.int64)
     joined = pa.concat_arrays(found) if found else pa.array([], pa.string())
     names: pa.Array = joined.take(pa.array(at, pa.int64(), mask=at < 0))
-    return names, compared
+    return LocatedValues(names, in_part, in_row, compared)
 
 
 def _first_value(rows: pa.Table, column: str) -> pa.Scalar:
@@ -314,7 +347,8 @@ def keyed_rows(
     if through_locator and located is not None:
         if parts and not located:
             raise MisshapenTableError(rule, f"no locator part, where it holds {len(parts)} parts")
-        names, located_compared = _located_names(rule, named, located)
+        by_value = located_values(rule, named, located)
+        names, located_compared = by_value.names, by_value.compared
     else:
         names = parts_of_keys(rule, named)
     names = _routed(names.combine_chunks() if isinstance(names, pa.ChunkedArray) else names, packs)
