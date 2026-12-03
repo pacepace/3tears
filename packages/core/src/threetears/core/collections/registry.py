@@ -97,6 +97,15 @@ def _unconfirmed_files_waited() -> Any:
     )
 
 
+def _unconfirmed_files_landed_nothing() -> Any:
+    return counter(
+        "collection_unconfirmed_delta_files_landed_nothing_total",
+        description="a failed load request's epochs, naming their file unconfirmed, whose outcome says nothing of the "
+        "load landed: applied as no change, with no wait and no ask of the writer (sweep rows H2 and F1)",
+        label_names=("table",),
+    )
+
+
 #: how a copy is told to wait for a load's unconfirmed file (``WantedFile.why``): the wait whose file, though it reads,
 #: is read only once the writer has answered for it (``CopyFollower._await_files``), so the copy never applies the
 #: request's own file, only the one the writer wrote again from L3; or none at all, when a later record supersedes it
@@ -1396,14 +1405,33 @@ class CollectionRegistry:
         The wait is told as :data:`UNCONFIRMED_FILE_WAIT`: a file that reads is read again only once the writer has
         answered for it, so the copy never applies the request's own file.
 
+        A record whose outcome says nothing of the load landed (:attr:`~threetears.core.collections.epoch_change.
+        EpochChange.load_outcome`: none committed, no COMMIT in doubt; sweep rows H2 and F1, 2026-12-03) changed no row:
+        nothing is applied, nothing dropped, nothing waited for and the writer is not asked; the volume is not read.
+        A copy still waiting for the same file under the load's intent record is told it is read here
+        (``on_file_read``), so that wait ends too, with no ask. Why: every copy held the load's states and asked the
+        writer every few seconds until it confirmed the file, for a load that wrote nothing (cobalt prod 2026-12-03).
+        An outcome absent, not read whole, naming rows committed or a COMMIT in doubt: as above.
+
         :param change: a whole-table record of key prefixes naming its file unconfirmed
         :ptype change: EpochChange
-        :return: ``True`` once applied from the confirmed file, or once each copy waiting for files is told to wait;
-            ``False`` when no copy here waits for files, for this process's own caches to drop the prefixes
+        :return: ``True`` once applied from the confirmed file, once each copy waiting for files is told to wait, or
+            when nothing landed; ``False`` when no copy here waits for files, for this process's own caches to drop the
+            prefixes
         :rtype: bool
         :raises OSError: when the volume itself fails the read (an errno): the pass fails and is tried again
         """
         assert change.delta_file is not None and change.prefixes  # noqa: S101 -- the caller's condition
+        outcome = change.load_outcome
+        if outcome is not None and outcome.nothing_landed:
+            self._tell_file_read(change)
+            _unconfirmed_files_landed_nothing().labels(table=change.table).inc()
+            log.warning(
+                "a failed load request's epoch says nothing of it landed: nothing is applied and nothing waits for "
+                "the writer",
+                extra={"extra_data": {"table": change.table, "epoch": change.token, "file": change.delta_file}},
+            )
+            return True
         reach = await self._file_reach(change)
         if not isinstance(reach, str) and reach.confirmed:
             return await self._apply_file_prefixes(change, known=reach)

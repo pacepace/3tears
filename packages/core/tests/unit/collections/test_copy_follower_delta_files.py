@@ -2287,6 +2287,10 @@ _NOTHING_LANDED = {
 }
 
 
+def _waited() -> float:
+    return REGISTRY.get_sample_value("collection_unconfirmed_delta_files_waited_total", {"table": _TABLE}) or 0.0
+
+
 @pytest.mark.parametrize("file_kept", [True, False], ids=["file_on_volume", "file_swept"])
 async def test_a_stopped_load_that_landed_nothing_is_confirmed_empty_with_no_l3_read(
     _volume: Path, monkeypatch: pytest.MonkeyPatch, file_kept: bool
@@ -2294,11 +2298,12 @@ async def test_a_stopped_load_that_landed_nothing_is_confirmed_empty_with_no_l3_
     """Flips if the writer confirms a stopped load whose record says nothing landed (0 committed, no COMMIT in doubt) by
     reading the request's keys from L3 (cobalt prod 2026-12-03: every key of the request read back for 0 rows), if a
     swept file sends the table to a recovery by key, or if the copy applies the request's own rows (L3 never took them).
-    The writer writes the file again empty and confirmed, reading nothing from L3, and tells its fold; the copy is
-    current, having read nothing from L3."""
+    The copy applies nothing, waits for nothing and asks nothing (sweep row H2: every copy held the load's states and
+    asked the writer every few seconds); asked anyway (a copy built before the rule), the writer writes the file again
+    empty and confirmed, reading nothing from L3, and tells its fold."""
     monkeypatch.setattr(copy_follower, "FILE_POLL_SECONDS", 0.01, raising=False)
     answers, folds = list[str](), _Confirmed()
-    world, writer_l3, _ = _intent_world(None, answers, folds)
+    world, writer_l3, recreator = _intent_world(None, answers, folds)
     l3, log, lock, backend, follower = world
     await _warmed(world)
     held = _copy(backend)
@@ -2309,17 +2314,87 @@ async def test_a_stopped_load_that_landed_nothing_is_confirmed_empty_with_no_l3_
         _TABLE, None, prefixes=[{"state": "VA"}], unconfirmed_delta_file=file, unconfirmed_outcome=_NOTHING_LANDED
     )
     lock.commit("state:VA")
+    waited = _waited()
+
+    assert await follower.catch_up(), "current at once: nothing of the request landed"
+    assert not follower.status().waiting_for_file, "nothing waited for"
+    await asyncio.sleep(0.05)  # a few of the copy's poll intervals
+    assert answers == [], "the writer is never asked"
+    assert _waited() == waited
+
+    assert writer_l3.statements == 0, "the writer read nothing from L3: nothing of the request landed"
+    assert l3.statements == 0, "a copy never reads a failed load request's rows from L3"
+    assert _copy(backend) == held and await _same_now(backend, l3), "nothing of the request's file applied"
+    # a copy built before the rule still asks: the writer confirms it empty, reading nothing from L3
+    answers.append(await recreator[0].recreate(_TABLE, file, stopped))
+    assert writer_l3.statements == 0
+    assert read_delta_file_keys(_volume / file).confirmed
+    assert read_delta_file(_volume / file).changes == []
+    assert answers[-1] == "recreated" and folds.told == [(_TABLE, file, stopped)]
+
+
+async def test_a_stopped_load_that_landed_nothing_ends_the_wait_for_its_intent_with_no_ask(
+    _volume: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Flips if a copy already waiting for a load's intent record (the hub alive, loading) keeps waiting, or asks the
+    writer to confirm the file, once the hub's own record says the load stopped with nothing landed (sweep row H2,
+    cobalt prod 2026-12-03): the record ends the intent's wait as a later record naming the file does, and changes no
+    row; the copy applies none of the request's rows and reads nothing from L3."""
+    monkeypatch.setattr(copy_follower, "FILE_POLL_SECONDS", 0.01, raising=False)
+    beats, answers, folds = _Beats(_HUB), list[str](), _Confirmed()
+    world, writer_l3, _ = _intent_world(beats, answers, folds)
+    l3, log, lock, backend, follower = world
+    await _warmed(world)
+    held = _copy(backend)
+    file = _load_file(_volume, "intent_nothing", [_row("VA", 100, 1, "new", _LATER)])
+    await log.advance_with_change(
+        _TABLE, None, prefixes=[{"state": "VA"}], unconfirmed_delta_file=file, unconfirmed_writer=_HUB
+    )
+    await follower.catch_up()
+    await asyncio.wait_for(_until(lambda: "pending" in answers), timeout=5)
+    waited = _waited()
+    await log.advance_with_change(
+        _TABLE, None, prefixes=[{"state": "VA"}], unconfirmed_delta_file=file, unconfirmed_outcome=_NOTHING_LANDED
+    )
+    lock.commit("state:VA")
 
     await follower.catch_up()
     await asyncio.wait_for(_until(lambda: not follower.status().waiting_for_file), timeout=5)
     assert await follower.catch_up()
 
-    assert writer_l3.statements == 0, "the writer read nothing from L3: nothing of the request landed"
-    assert l3.statements == 0, "a copy never reads a failed load request's rows from L3"
+    assert _waited() == waited, "the stopped record is never waited for"
+    assert "recreated" not in answers and not read_delta_file_keys(_volume / file).confirmed, "never confirmed"
+    assert folds.told == [] and writer_l3.statements == 0 and l3.statements == 0
     assert _copy(backend) == held and await _same_now(backend, l3), "nothing of the request's file applied"
-    assert read_delta_file_keys(_volume / file).confirmed
-    assert read_delta_file(_volume / file).changes == []
-    assert answers[-1] == "recreated" and folds.told == [(_TABLE, file, stopped)]
+
+
+@pytest.mark.parametrize("landed", ["nothing", "in_doubt", "no_outcome"])
+async def test_a_process_with_no_copy_drops_nothing_for_a_stopped_load_that_landed_nothing(
+    monkeypatch: pytest.MonkeyPatch, landed: str
+) -> None:
+    """Flips if a process with no copy (the hub, another pod: sweep row R4) drops a stopped load's key prefixes from its
+    caches when the record says nothing of the load landed, so each key under them is read through from L3 again for a
+    load that changed no row; or if it stops dropping them for an outcome naming a COMMIT in doubt, or for none."""
+    registry = CollectionRegistry()
+    dropped: list[Sequence[Mapping[str, str]]] = []
+
+    async def drop_partitions(table: str, prefixes: Sequence[Mapping[str, str]], *, reason: str) -> None:
+        dropped.append(prefixes)
+
+    monkeypatch.setattr(registry, "drop_partitions", drop_partitions)
+    outcome = {"nothing": _NOTHING_LANDED, "in_doubt": {**_NOTHING_LANDED, "rows_in_doubt": 2}, "no_outcome": None}
+    await registry.apply_epoch_change(
+        EpochChange(
+            table=_TABLE,
+            token="inc:2",
+            whole_table=True,
+            prefixes=[{"state": "VA"}],
+            delta_file=f"{_TABLE}/stopped.arrow",
+            delta_file_unconfirmed=True,
+            unconfirmed_outcome=outcome[landed],
+        )
+    )
+    assert dropped == ([] if landed == "nothing" else [[{"state": "VA"}]])
 
 
 async def test_a_stopped_load_with_a_commit_in_doubt_is_still_confirmed_from_l3(
