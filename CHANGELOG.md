@@ -38,7 +38,8 @@ as copy-only drops (step 3, not in this entry).
   the scopes the change wrote. A whole settle derives it from the copy (`derives_whole` is now true for a copy with
   held-units tables and no hooks). A hook letting rows of such a table go, or writing its held-units table, is
   refused: the rule lets its rows go. `Applied.held_rows_read`, `Applied.held_parts_read` and
-  `Applied.held_rows_written` count the upkeep.
+  `Applied.held_rows_written` count the upkeep. `ApplyPlan` gains `keeps` (each table and its rule; empty while a
+  whole settle is due), defaulting to none: a caller building an `ApplyPlan` by hand changes nothing.
 
 Measured at night size (999,600 rows in 51 scopes; LSF county projections' rule, a 5-row change of one run of one
 race): 49 rows read (the unit's, by its key prefix), 1 part mapped, 2 held-units rows written, parts published of
