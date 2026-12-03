@@ -128,7 +128,7 @@ hub before this never answers it; a pod before this raises it as a refused load.
 **Fixed:** three failed fold rounds in a row handed every queued table to a recovery by key, an L3 read of every change
 since the full, for a fault of the volume or the worker that the same round gets past once it clears. A failed round now
 keeps its files and is tried again, the same round from the volume, after a wait of 1 s doubling to 60 s (the copy
-follower's `RETRY_WAITS`), or at once on the next commit. Only a file the volume no longer has is handed to a recovery,
+follower's `RETRY_WAITS`; `DeltaFolds(retry_waits=)` sets it), or at once on the next commit. Only a file the volume no longer has is handed to a recovery,
 as a lost file, and the round of the rest is tried again without it. The `delta_fold_queue_capped_total` counter and
 the `rounds_failed` why of `delta_fold_recoveries_total` are gone.
 

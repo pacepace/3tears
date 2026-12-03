@@ -2942,7 +2942,6 @@ async def test_straight_failed_rounds_keep_their_queue_and_fold_it_once_the_volu
     recovery runs, and once the volume takes parts again the same volume-only round folds them all into the full L3
     holds, no publish of a rebuild or recovery."""
     _no_whole_read(monkeypatch)
-    monkeypatch.setattr(delta_fold, "_ROUND_RETRY_WAITS", (30.0, 60.0))  # no retry inside the test: commits retry
     schema = _votes_schema()
     _first_full(tmp_path, "votes")
     # two states a commit: no delta can be named as a part, so each round must write one
@@ -2958,7 +2957,12 @@ async def test_straight_failed_rounds_keep_their_queue_and_fold_it_once_the_volu
     l3 = _KeyedL3(list(held.values()))
     generations = _Generations({"votes": "inc:0"})
     folds = DeltaFolds(
-        tmp_path, [FoldedTable.of(schema, scope=_SCOPE)], retention="delete", copies=NO_COPIES, workers=workers
+        tmp_path,
+        [FoldedTable.of(schema, scope=_SCOPE)],
+        retention="delete",
+        copies=NO_COPIES,
+        workers=workers,
+        retry_waits=(30.0, 60.0),  # no retry inside the test: commits retry
     )
     assert await folds.start(l3, generations, changes=_Log(), version=6) == ()
     writer = _Writer(tmp_path, schema, folds)
@@ -2999,7 +3003,6 @@ async def test_a_failed_round_is_tried_again_after_a_doubling_wait_with_no_commi
     told, the same round fails again and again, each counted, its files kept; once the volume takes parts it folds
     them, no recovery by key."""
     _no_whole_read(monkeypatch)
-    monkeypatch.setattr(delta_fold, "_ROUND_RETRY_WAITS", (0.05, 0.2))
     schema = _votes_schema()
     _first_full(tmp_path, "votes")
     rows = [
@@ -3012,7 +3015,12 @@ async def test_a_failed_round_is_tried_again_after_a_doubling_wait_with_no_commi
     l3 = _KeyedL3(list(held.values()))
     generations = _Generations({"votes": "inc:0"})
     folds = DeltaFolds(
-        tmp_path, [FoldedTable.of(schema, scope=_SCOPE)], retention="delete", copies=NO_COPIES, workers=workers
+        tmp_path,
+        [FoldedTable.of(schema, scope=_SCOPE)],
+        retention="delete",
+        copies=NO_COPIES,
+        workers=workers,
+        retry_waits=(0.05, 0.2),
     )
     assert await folds.start(l3, generations, changes=_Log(), version=6) == ()
     writer = _Writer(tmp_path, schema, folds)
@@ -3049,7 +3057,6 @@ async def test_a_failed_round_s_file_gone_from_the_volume_is_recovered_by_key_an
     can never answer it, and every table's fold stops behind it), or loses that file's change: the gone file is
     handed to a recovery by key as a lost file, its record's state read from L3 by state, after one failed round."""
     _no_whole_read(monkeypatch)
-    monkeypatch.setattr(delta_fold, "_ROUND_RETRY_WAITS", (30.0, 60.0))
     schema = _votes_schema()
     _first_full(tmp_path, "votes")
     tx, ga = _votes("TX", range(3), 1), _votes("GA", range(3), 1)
@@ -3057,7 +3064,12 @@ async def test_a_failed_round_s_file_gone_from_the_volume_is_recovered_by_key_an
     generations = _Generations({"votes": "inc:0"})
     log = _Log()
     folds = DeltaFolds(
-        tmp_path, [FoldedTable.of(schema, scope=_SCOPE)], retention="delete", copies=NO_COPIES, workers=workers
+        tmp_path,
+        [FoldedTable.of(schema, scope=_SCOPE)],
+        retention="delete",
+        copies=NO_COPIES,
+        workers=workers,
+        retry_waits=(30.0, 60.0),
     )
     assert await folds.start(l3, generations, changes=log, version=6) == ()
     writer = _Writer(tmp_path, schema, folds)

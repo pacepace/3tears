@@ -841,6 +841,9 @@ class DeltaFolds:
     :ptype copies: CopyPositionsReader | None
     :param rebuild: how much of L3 a rebuild of missing fulls reads at once (:class:`RebuildConcurrency`)
     :ptype rebuild: RebuildConcurrency
+    :param retry_waits: after a failed fold round, the first wait before the same round is tried again and the longest
+        it doubles to (seconds); a commit told meanwhile tries at once
+    :ptype retry_waits: tuple[float, float]
     :raises ValueError: when ``retention`` is neither, or ``"delete"`` comes with no ``copies``
     """
 
@@ -853,6 +856,7 @@ class DeltaFolds:
         workers: ProcessWorkers | None = None,
         copies: CopyPositionsReader | None = None,
         rebuild: RebuildConcurrency = _REBUILD_CONCURRENCY,
+        retry_waits: tuple[float, float] = _ROUND_RETRY_WAITS,
     ) -> None:
         if retention not in DELTA_RETENTIONS:
             raise ValueError(f"a fold's retention is one of {DELTA_RETENTIONS}, not {retention!r}")
@@ -895,8 +899,9 @@ class DeltaFolds:
         #: (decision 54). A read-only snapshot replaced whole, of the doomed files alone
         self._doomed_epochs: Mapping[str, str] = MappingProxyType({})
         self._round: asyncio.Task[None] | None = None
-        #: fold rounds failed in a row: each is tried again after a wait doubling with it (:data:`_ROUND_RETRY_WAITS`)
+        #: fold rounds failed in a row: each is tried again after a wait doubling with it (``retry_waits``)
         self._failed_rounds = 0
+        self._retry_waits = retry_waits
         #: the wait that tries a failed round again (:meth:`_retry_after`); None while no round failed last
         self._retry_task: asyncio.Task[None] | None = None
         #: the term the running round folds at: a start of a newer term never waits on it (:meth:`start`)
@@ -2020,7 +2025,7 @@ class DeltaFolds:
                 _ROUNDS.labels(outcome="failed").inc()
                 _ROUND_SECONDS.labels(outcome="failed").observe(time.monotonic() - began)
                 self._failed_rounds += 1
-                first, longest = _ROUND_RETRY_WAITS
+                first, longest = self._retry_waits
                 wait = min(longest, first * 2 ** min(self._failed_rounds - 1, 32))
                 log.error(
                     "a delta fold round failed; its files are kept and the same round is tried again after a wait, or "
