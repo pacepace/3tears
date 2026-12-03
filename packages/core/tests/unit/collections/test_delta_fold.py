@@ -1232,13 +1232,14 @@ _VOTES_ROWS = _votes("TX", range(5), 3) + _votes("GA", range(2), 4)
 _RUNS_ROWS = _runs("TX", "pres", range(1, 4)) + _runs("GA", "sen", range(1, 3))
 
 
-def _folds(root: Path, workers: ProcessWorkers) -> DeltaFolds:
+def _folds(root: Path, workers: ProcessWorkers, *, retry_sleep: Any = asyncio.sleep) -> DeltaFolds:
     return DeltaFolds(
         root,
         [FoldedTable.of(_votes_schema(), scope=_SCOPE), FoldedTable.of(_runs_schema(_NewestRun), scope=_SCOPE)],
         retention="delete",
         copies=NO_COPIES,
         workers=workers,
+        retry_sleep=retry_sleep,
     )
 
 
@@ -1424,14 +1425,17 @@ async def test_a_failed_rebuild_keeps_each_table_it_read_whole_and_reads_only_th
     tmp_path: Path, workers: ProcessWorkers
 ) -> None:
     """Flips if a rebuild that fails reading one table throws away another table it had read whole: the
-    next try reads that table from L3 again. Starts in the failure state: runs read, votes' read cut. The next try (the
-    start's own, as its round ends) reads votes alone, publishes both, and leaves no file of the rebuild behind."""
-    l3, folds = _l3(), _folds(tmp_path, workers)
+    next try reads that table from L3 again. Starts in the failure state: runs read, votes' read cut. The next try (once
+    the fold's wait after the failure ends) reads votes alone, publishes both, and leaves no file of the rebuild
+    behind."""
+    clock = _RetryClock()
+    l3, folds = _l3(), _folds(tmp_path, workers, retry_sleep=clock.sleep)
     _fails(l3, "votes", 1)
-    assert await folds.start(l3, _Generations({"votes": "inc:7", "runs": "inc:3"}), changes=_Log(), version=12) == (
-        "runs",
-        "votes",
-    )
+    assert await folds.start(l3, _Generations({"votes": "inc:7", "runs": "inc:3"}), changes=_Log(), version=12) == ()
+    assert l3.statements == Counter({"runs": 1, "votes": 1}) and clock.waits == [1.0]
+    clock.end()
+    await _until(lambda: current_full_manifest(tmp_path) is not None, "the rebuild tried once its wait ended")
+    await folds.wait()
     assert l3.statements == Counter({"runs": 1, "votes": 2}), "a table read whole before the failure was read again"
     assert _held(tmp_path, "votes") == _sorted(_VOTES_ROWS)
     assert _held(tmp_path, "runs") == _sorted(_runs("TX", "pres", range(3, 4)) + _runs("GA", "sen", range(2, 3)))
@@ -1446,15 +1450,21 @@ async def test_a_kept_rebuild_read_is_read_again_once_its_table_is_asked_for_aft
 ) -> None:
     """Flips if a table's read a failed rebuild kept is published though the table was reset after its generation was
     read: the kept rows could hold rows the reset removed, so the table is read from L3 again. Starts in the failure
-    state: runs read and kept, votes' reads cut through the start."""
-    l3, folds = _l3(), _folds(tmp_path, workers)
+    state: runs read and kept, votes' reads cut through the start's try and the try after its wait."""
+    clock = _RetryClock()
+    l3, folds = _l3(), _folds(tmp_path, workers, retry_sleep=clock.sleep)
     _fails(l3, "votes", 2)
     assert await folds.start(l3, _Generations({"votes": "inc:7", "runs": "inc:3"}), changes=_Log(), version=12) == ()
-    assert l3.statements == Counter({"runs": 1, "votes": 2}), "runs' finished read is kept through the start's tries"
+    clock.end()
+    await _until(lambda: clock.waits == [1.0, 2.0], "the rebuild tried again once its wait ended, and failed")
+    assert l3.statements == Counter({"runs": 1, "votes": 2}), "runs' finished read is kept through the tries"
     assert current_full_manifest(tmp_path) is None
     assert any((tmp_path / ".fulls" / "rebuild" / "runs").glob("*.arrow")), "runs' finished read is kept"
     l3.tables["runs"] = _runs("OH", "gov", range(1, 2))
     folds.start_fresh("runs", why="reset")
+    await folds.wait()
+    clock.end()
+    await _until(lambda: current_full_manifest(tmp_path) is not None, "the rebuild tried once its wait ended")
     await folds.wait()
     assert l3.statements == Counter({"runs": 2, "votes": 3})
     assert _held(tmp_path, "runs") == _sorted(_runs("OH", "gov", range(1, 2)))
@@ -3267,6 +3277,88 @@ async def test_a_failed_round_waits_its_backoff_however_many_commits_come_and_lo
         await folds.wait()
     assert _failed_rounds() == failed + 2
     assert _held(tmp_path, "votes") == _sorted(held)
+    await folds.close()
+
+
+def _failed_recoveries() -> float:
+    return sum(
+        REGISTRY.get_sample_value("delta_fold_recoveries_total", {"table": "votes", "why": why, "outcome": "failed"})
+        or 0.0
+        for why in ("log_lost", "new_incarnation", "file_lost")
+    )
+
+
+async def test_a_failed_recovery_waits_its_backoff_however_many_commits_come_and_logs_once_a_wait(
+    tmp_path: Path, workers: ProcessWorkers, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """Flips if a recovery by key that fails (the volume answering EIO for the table's directory as its leftover files
+    are listed) is tried again at a commit's poke: the failed-round wait gated fold rounds only, so under a steady
+    flow of commits the recovery was tried again at once, commit after commit, each an ERROR with its traceback. Here
+    five commits come inside the first wait: no recovery is tried and no line logged; each wait's end tries it once,
+    the wait doubling; once the volume answers, it recovers and every commit is folded."""
+    _no_whole_read(monkeypatch)
+    writer = _writer(tmp_path, _votes_schema(), workers)
+    held: dict[tuple[str, int], dict[str, Any]] = {}
+    chunk = _votes("TX", range(40), 1) + _votes("GA", range(30), 1)
+    await writer.commit(chunk)
+    held.update({(row["state"], row["geo_id"]): row for row in chunk})
+    leftover = _votes("TX", range(10, 15), 7)
+    writer.save(leftover)  # left on the volume, never told: its log is lost, so it is recovered by key
+    held.update({(row["state"], row["geo_id"]): row for row in leftover})
+    await writer.folds.close()
+    clock = _RetryClock()
+    folds = DeltaFolds(
+        tmp_path,
+        [FoldedTable.of(_votes_schema(), scope=_SCOPE)],
+        retention="delete",
+        copies=NO_COPIES,
+        workers=workers,
+        retry_waits=(1.0, 60.0),
+        retry_sleep=clock.sleep,
+    )
+    writer.folds = folds
+    outage = [True]
+    looked_up = delta_fold.directory_on_volume
+
+    def directory(path: Path) -> bool:
+        if outage[0] and path == tmp_path / "votes":
+            raise OSError(errno.EIO, "Input/output error", os.fspath(path))
+        return looked_up(path)
+
+    monkeypatch.setattr(delta_fold, "directory_on_volume", directory)
+    reader = _KeyedL3(list(held.values()))
+    generations = _Generations({"votes": f"inc:{len(writer.files)}"})
+    failed, recovered = _failed_recoveries(), _any_recovery()
+
+    def failures() -> int:
+        return sum(1 for record in caplog.records if record.getMessage().startswith("a recovery of a table's full"))
+
+    with caplog.at_level(logging.ERROR, logger=delta_fold.__name__):
+        assert await folds.start(reader, generations, changes=_Log(), version=6) == ()
+        assert _failed_recoveries() == failed + 1 and failures() == 1 and clock.waits == [1.0]
+        for count in range(5):
+            rows = _votes("NC", range(count, count + 1), 9)
+            for row in rows:  # the commit lands in L3, then its file is told
+                reader.db.execute(
+                    "INSERT OR REPLACE INTO votes VALUES (?, ?, ?, ?)",
+                    [row["state"], row["geo_id"], row["votes"], row["note"]],
+                )
+            generations.tokens["votes"] = f"inc:{len(writer.files) + 1}"
+            await writer.commit(rows)
+        assert _failed_recoveries() == failed + 1, "a commit inside the wait never tries the recovery"
+        assert failures() == 1, "one line for the wait, not one a commit"
+        clock.end()
+        await _until(lambda: _failed_recoveries() == failed + 2, "the recovery tried once its wait ended")
+        await folds.wait()
+        assert _failed_recoveries() == failed + 2 and failures() == 2, "one try a wait"
+        assert clock.waits == [1.0, 2.0], "the wait doubles"
+        outage[0] = False
+        clock.end()
+        await _until(lambda: _any_recovery() == recovered + 1, "the recovery once the volume answers")
+        await folds.wait()
+    assert _failed_recoveries() == failed + 2
+    assert not folds.unfolded, "every commit told during the waits folded once the recovery published"
+    assert _held(tmp_path, "votes") == reader.held()
     await folds.close()
 
 

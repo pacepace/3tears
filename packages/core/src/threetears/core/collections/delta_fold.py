@@ -65,7 +65,8 @@ off the commit; each round runs in a worker process (:class:`~threetears.core.pr
 reading, merging and writing parts is CPU, and hands back only names, versions and counts. A round that fails is
 logged and counted (``delta_fold_rounds_total{outcome="failed"}``) and its files are kept for the same round, tried
 again after a doubling wait that commits told meanwhile join, never end; the write it followed has committed already
-and never fails for it.
+and never fails for it. A failed rebuild or recovery waits the same wait, behind the same gate: neither is tried again
+at a commit's poke.
 
 **The rebuild from L3** (decisions 12, 14 and 15). A table the current full does not hold is never folded: a full made
 from deltas alone would lack every row written before them. The writer rebuilds it instead, once: :meth:`DeltaFolds.
@@ -273,8 +274,8 @@ _STATES = counter(
 
 #: rebuilds of a table's full from L3, by table, why (``cold_start``: no full holds it; ``reset``; ``schema_change``)
 #: and outcome: ``rebuilt`` (published), ``stale`` (a later writer's term is current: nothing read or published),
-#: ``no_generation`` (the table has none yet: rebuilt before its first commit's round), ``failed`` (retried before
-#: the next round)
+#: ``no_generation`` (the table has none yet: rebuilt before its first commit's round), ``failed`` (retried after
+#: the fold's doubling wait)
 _REBUILDS = counter(
     "delta_fold_rebuilds_total",
     description="writer rebuilds of a table's full from L3 (its one whole read), by table, why and outcome",
@@ -321,7 +322,7 @@ _RELEARNED = counter(
 #: table, why (``log_lost``: a record of the epoch log is missing; ``new_incarnation``: the log was replaced, its
 #: generation of a new incarnation) and outcome: ``recovered`` (published), ``stale`` (a later writer's term is
 #: current), ``no_generation`` (none to version it by yet: tried again before the next round), ``failed`` (tried again
-#: before the next round)
+#: after the fold's doubling wait)
 _RECOVERIES = counter(
     "delta_fold_recoveries_total",
     description="writer recoveries of a table's full after its epoch log was lost: the keys its leftover delta files "
@@ -902,10 +903,11 @@ class DeltaFolds:
     :ptype copies: CopyPositionsReader | None
     :param rebuild: how much of L3 a rebuild of missing fulls reads at once (:class:`RebuildConcurrency`)
     :ptype rebuild: RebuildConcurrency
-    :param retry_waits: after a failed fold round, the first wait before the same round is tried again and the longest
-        it doubles to (seconds); a commit told meanwhile joins the round tried after the wait
+    :param retry_waits: after a failed fold round, rebuild or recovery, the first wait before it is tried again and the
+        longest it doubles to (seconds); a commit told meanwhile joins the round tried after the wait
     :ptype retry_waits: tuple[float, float]
-    :param retry_sleep: how a failed round's wait is slept (``asyncio.sleep``); a test hands in a clock it ends
+    :param retry_sleep: how a failed round's, rebuild's or recovery's wait is slept (``asyncio.sleep``); a test hands
+        in a clock it ends
     :ptype retry_sleep: Callable[[float], Awaitable[None]]
     :raises ValueError: when ``retention`` is neither, or ``"delete"`` comes with no ``copies``
     """
@@ -965,12 +967,16 @@ class DeltaFolds:
         self._round: asyncio.Task[None] | None = None
         #: fold rounds failed in a row: each is tried again after a wait doubling with it (``retry_waits``)
         self._failed_rounds = 0
+        #: rebuilds or recoveries (the recheck before a round) failed in a row: tried again after a wait doubling with
+        #: it, the same wait as a round's (:meth:`_retry`); a recheck that fails nothing sets it back to none
+        self._failed_rechecks = 0
         self._retry_waits = retry_waits
         self._retry_sleep = retry_sleep
         #: the wait that tries a failed round again (:meth:`_retry_after`); None while no round failed last
         self._retry_task: asyncio.Task[None] | None = None
-        #: whether a failed round's wait is running: no fold round is tried until it ends, however often a commit or an
-        #: ask pokes the rounds (a rebuild, a recovery or a start's walk still runs). The owner's, set by :meth:`_retry`
+        #: whether a failed round's, rebuild's or recovery's wait is running: no fold round, rebuild or recovery is
+        #: tried until it ends, however often a commit or an ask pokes the rounds (a start's walk still runs). The
+        #: owner's, set by :meth:`_retry`
         self._backing_off = False
         #: the term the running round folds at: a start of a newer term never waits on it (:meth:`start`)
         self._round_term: int | None = None
@@ -1256,7 +1262,7 @@ class DeltaFolds:
         :ptype notes: NotedKeysReader | None
         :return: the tables rebuilt or recovered and published, in order; empty when the full held every one and every
             log was whole (or this writer's term is no longer the highest, or a read failed: logged and counted,
-            retried before the next round)
+            retried after the fold's doubling wait)
         :rtype: tuple[str, ...]
         :raises ValueError: when ``page_size`` is under one, or a table names no column types (``FoldedTable.of``)
         :raises GenerationUnavailableError: when the epoch log cannot be read: a fold without the deltas it would
@@ -2063,17 +2069,21 @@ class DeltaFolds:
                         return
                 continue
             self._round_term = self._term
-            if self._reader is not None and self._recheck:
+            # a failed rebuild or recovery waits as a failed round does, behind the same wait (_retry). Why: it was
+            # tried again at every commit's poke, each try an ERROR with its traceback, and a rebuild's each a whole
+            # read of its tables from L3
+            if self._reader is not None and self._recheck and not self._backing_off:
                 self._recheck = False
                 self._marked = False
-                await self._fresh_fulls(self._reader)
-                await self._recoveries(self._reader)
+                rebuild_failed = await self._fresh_fulls(self._reader)
+                recovery_failed = await self._recoveries(self._reader)
                 await self._delete_covered()
+                self._rechecked(failed=rebuild_failed or recovery_failed)
                 self._drain()
                 if self._relearning:
                     continue
             if not self._queued and not (self._forced and self._term is not None):
-                if self._marked and self._reader is not None:
+                if self._marked and self._reader is not None and not self._backing_off:
                     continue  # a table marked fresh during that rebuild is rebuilt now, not at the next commit
                 if self._quiet_due and self._reader is not None:
                     # once a burst of rounds ends, never between two of them: one manifest for the burst
@@ -2124,8 +2134,7 @@ class DeltaFolds:
                 _ROUNDS.labels(outcome="failed").inc()
                 _ROUND_SECONDS.labels(outcome="failed").observe(time.monotonic() - began)
                 self._failed_rounds += 1
-                first, longest = self._retry_waits
-                wait = min(longest, first * 2 ** min(self._failed_rounds - 1, 32))
+                wait = self._wait_after(self._failed_rounds)
                 gone = await self._hand_lost_to_recovery(
                     taken, pending, unreadable=error.file if isinstance(error, _RoundFileUnreadableError) else None
                 )
@@ -2438,10 +2447,42 @@ class DeltaFolds:
             )
         return tuple(sorted(lost))
 
+    def _wait_after(self, failures: int) -> float:
+        """the wait before a step failed ``failures`` times in a row is tried again: ``retry_waits``' first, doubled each
+        failure after it, up to its longest.
+
+        :param failures: the failures in a row, at least one
+        :ptype failures: int
+        :return: the seconds
+        :rtype: float
+        """
+        first, longest = self._retry_waits
+        return min(longest, first * 2 ** min(failures - 1, 32))
+
+    def _rechecked(self, *, failed: bool) -> None:
+        """after the recheck's rebuilds and recoveries: one that failed (each logged and counted where it failed) owes
+        the fold's wait, doubled each recheck failed in a row (:meth:`_retry`); none failed sets the count back.
+
+        :param failed: whether a rebuild or a recovery failed
+        :ptype failed: bool
+        :return: nothing
+        :rtype: None
+        """
+        if not failed:
+            self._failed_rechecks = 0
+            return
+        self._failed_rechecks += 1
+        wait = self._wait_after(self._failed_rechecks)
+        self._retry(wait)
+        log.warning(
+            "a rebuild or recovery failed: it is tried again after a wait, however many commits come meanwhile",
+            extra={"extra_data": {"failed_in_a_row": self._failed_rechecks, "retry_seconds": wait}},
+        )
+
     def _retry(self, wait: float | None) -> None:
-        """try a failed round again after ``wait`` seconds (:meth:`_retry_after`), no fold round tried before it ends;
-        or, with None, drop the wait owed: a round folded, or what failed it was handed to a recovery. A wait owed
-        before is replaced.
+        """try what failed (a round, a rebuild, a recovery) again after ``wait`` seconds (:meth:`_retry_after`), none
+        of them tried before it ends; or, with None, drop the wait owed: a round folded, or what failed it was handed to
+        a recovery. A wait owed before is replaced.
 
         :param wait: the seconds, or None
         :ptype wait: float | None
@@ -2457,7 +2498,8 @@ class DeltaFolds:
 
     async def _retry_after(self, wait: float) -> None:
         """start the rounds after ``wait`` seconds: the files a failed round kept queued are folded by the same round,
-        from the volume. A round running then (a commit's) carries them already.
+        from the volume, and a rebuild or recovery still owed runs first. A round running then (a commit's) carries
+        them already.
 
         :param wait: the seconds
         :ptype wait: float
@@ -2512,15 +2554,15 @@ class DeltaFolds:
                 },
             )
 
-    async def _fresh_fulls(self, reader: _Reader) -> None:
+    async def _fresh_fulls(self, reader: _Reader) -> bool:
         """rebuild each table owed one (no full holds it, or :meth:`start_fresh` marked it), then drop what the
         rebuild covers from the folds' queue. Never raises but on cancellation: a failure is logged, counted and
-        retried before the next round.
+        retried after the fold's wait (:meth:`_rechecked`).
 
         :param reader: how L3 is read
         :ptype reader: _Reader
-        :return: nothing
-        :rtype: None
+        :return: whether the rebuild failed
+        :rtype: bool
         """
         term = self._term
         assert term is not None  # noqa: S101 -- set by start() before any round looks
@@ -2530,7 +2572,7 @@ class DeltaFolds:
         }
         owed.update(self._fresh)
         if not owed:
-            return
+            return False
         if current is not None and current.term > term:
             self._kept_reads = MappingProxyType({})
             await asyncio.to_thread(_cleared, self.root / _REBUILD_DIR)
@@ -2540,7 +2582,7 @@ class DeltaFolds:
                 "a later writer's full is current: this writer's lease was taken, so it rebuilds nothing",
                 extra={"extra_data": {"term": term, "manifest": current.name, "tables": sorted(owed)}},
             )
-            return
+            return False
         staged: tuple[tuple[str, tuple[str, ...], str, int], ...] = ()
         #: each table's files told before its generation was read: covered by its rebuild whatever their incarnation
         known: dict[str, frozenset[str]] = {}
@@ -2639,7 +2681,7 @@ class DeltaFolds:
             staged = (*empties, *sorted((*reused, *staged)))
             if not staged:
                 self._rebuilding = None
-                return
+                return False
             self._rebuilding = f"publishing the rebuilt full ({len(staged)} tables)"
             # every ask posted while the rows were read applied first: a file told meanwhile is open, never claimed
             self._drain()
@@ -2657,7 +2699,7 @@ class DeltaFolds:
                 self.retention,
                 await self._pinned_fulls(),
             )
-        except BaseException as error:  # prawduct:allow prawduct/broad-except -- a rebuild never fails a write: logged, counted, retried before the next round
+        except BaseException as error:  # prawduct:allow prawduct/broad-except -- a rebuild never fails a write: logged, counted, retried after the fold's wait
             self._rebuilding = None
             self._recheck = True
             if handed or isinstance(error, asyncio.CancelledError):
@@ -2676,11 +2718,11 @@ class DeltaFolds:
             for name, why in owed.items():
                 _REBUILDS.labels(table=name, why=why, outcome="failed").inc()
             log.error(
-                "a rebuild of the full from L3 failed; it is tried again before the next round",
+                "a rebuild of the full from L3 failed; it is tried again after a wait",
                 extra={"extra_data": {"tables": sorted(owed), "error": repr(error)}},
                 exc_info=error,
             )
-            return
+            return True
         self._rebuilding = None
         # the worker unlinked every staged file, kept ones too: published, or stale under a later writer
         self._kept_reads = MappingProxyType({})
@@ -2723,6 +2765,7 @@ class DeltaFolds:
                 "a later writer's full is current: this writer's rebuild publishes nothing",
                 extra={"extra_data": {"term": term, "manifest": manifest}},
             )
+        return False
 
     async def _read_tables(
         self,
@@ -2975,18 +3018,19 @@ class DeltaFolds:
         await asyncio.to_thread(sink.close)
         return file, sink.rows
 
-    async def _recoveries(self, reader: _Reader) -> None:
+    async def _recoveries(self, reader: _Reader) -> bool:
         """recover each table owed one (its epoch log lost, decision 28) from the keys its leftover delta files name,
         read from L3 by key; a table the current full lacks is the rebuild's, read whole (decision 14). Never raises but
-        on cancellation: a failure is logged, counted and retried before the next round.
+        on cancellation: a failure is logged, counted and retried after the fold's wait (:meth:`_rechecked`).
 
         :param reader: how L3 is read
         :ptype reader: _Reader
-        :return: nothing
-        :rtype: None
+        :return: whether a table's recovery failed
+        :rtype: bool
         """
+        failed = False
         if not self._recover:
-            return
+            return failed
         term = self._term
         assert term is not None  # noqa: S101 -- set by start() before any round looks
         for name, why in sorted(self._recover.items()):
@@ -3004,19 +3048,21 @@ class DeltaFolds:
                     "a later writer's full is current: this writer's lease was taken, so it recovers nothing",
                     extra={"extra_data": {"term": term, "manifest": current.name, "table": name}},
                 )
-                return
+                return failed
             try:
                 await self._recover_table(reader, name, why, term)
-            except BaseException as error:  # prawduct:allow prawduct/broad-except -- a recovery never fails a write: logged, counted, retried before the next round
+            except BaseException as error:  # prawduct:allow prawduct/broad-except -- a recovery never fails a write: logged, counted, retried after the fold's wait
                 self._recheck = True
                 if isinstance(error, asyncio.CancelledError):
                     raise
+                failed = True
                 _RECOVERIES.labels(table=name, why=why, outcome="failed").inc()
                 log.error(
-                    "a recovery of a table's full by key failed; it is tried again before the next round",
+                    "a recovery of a table's full by key failed; it is tried again after a wait",
                     extra={"extra_data": {"table": name, "why": why, "error": repr(error)}},
                     exc_info=error,
                 )
+        return failed
 
     async def _recover_table(self, reader: _Reader, name: str, why: _RecoveryWhy, term: int) -> None:
         """one table's recovery (decision 28): its generation read first, then the keys and prefixes its leftover delta
