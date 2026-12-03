@@ -201,7 +201,7 @@ from threetears.core.collections.complete_copy import DEFAULT_PAGE_SIZE
 from threetears.core.collections.delta_copy_beats import CopyPositionsReader
 from threetears.core.collections.copy_follower import typed_text
 from threetears.core.collections.retry_waits import RETRY_WAITS
-from threetears.core.collections.volume_lookup import files_on_volume
+from threetears.core.collections.volume_lookup import directory_on_volume, file_on_volume, files_on_volume
 from threetears.core.collections.copy_parts import PartRule
 from threetears.core.collections.shared_copy import AppliedTables, ColumnHooks
 from threetears.core.ddl.row_epoch import GONE_COLUMN
@@ -4145,7 +4145,9 @@ def rebuild_round(
     finally:
         _unlink_all(base, [file for _, files, _, _ in staged for file in files])
     named = published.files() | set(kept)
-    if published.previous is not None and (base / ".fulls" / "manifests" / published.previous).is_file():
+    # the previous full's manifest looked up by the volume's answer alone (volume_lookup): a volume error read as gone
+    # left its files out of ``named``, so the old delta files it still names were handed back to be deleted
+    if published.previous is not None and file_on_volume(base / ".fulls" / "manifests" / published.previous):
         named |= FullManifest.decode((base / ".fulls" / "manifests" / published.previous).read_bytes()).files()
     old: list[str] = []
     # kept (decision 51): only the fulls' own old manifests and parts go, never a delta file
@@ -4193,21 +4195,23 @@ def _leftover_delta_files(root: Path, table: str, told: Collection[str]) -> tupl
     :rtype: tuple[list[str], int]
     """
     directory = root / table
-    if not directory.is_dir():
+    # by the volume's answer alone (volume_lookup): a volume error read as no directory recovered from no file at all
+    if not directory_on_volume(directory):
         return [], 0
     current = current_full_manifest(root)
     named = current.files() if current is not None else set()
     if current is not None and current.previous is not None:
         previous = root / ".fulls" / "manifests" / current.previous
-        if previous.is_file():
+        if file_on_volume(previous):
             named |= FullManifest.decode(previous.read_bytes()).files()
     entry = current.tables.get(table) if current is not None else None
     found: list[str] = []
     covered = 0
     for path in sorted(directory.iterdir()):
         file = f"{table}/{path.name}"
-        # a name starting with a dot is a file being written (``.partial``), never a delta a commit named
-        if not path.is_file() or path.suffix != ".arrow" or path.name.startswith(".") or file in named:
+        # a name starting with a dot is a file being written (``.partial``), never a delta a commit named. Looked up by
+        # the volume's answer alone (volume_lookup): a volume error read as no file left its rows out of the recovery
+        if path.suffix != ".arrow" or path.name.startswith(".") or file in named or not file_on_volume(path):
             continue
         if entry is not None and entry.covers(file) and file not in told:
             covered += 1

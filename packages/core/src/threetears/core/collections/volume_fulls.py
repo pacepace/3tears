@@ -103,6 +103,7 @@ from threetears.core.collections.delta_files import (
 )
 from threetears.core.collections.generation import split_generation_token
 from threetears.core.collections.schema_backed import rail_arrow_types
+from threetears.core.collections.volume_lookup import directory_on_volume, file_on_volume, on_volume
 from threetears.core.keyed import InlineDuckDB, read_state_arrow, run_inline
 
 if TYPE_CHECKING:
@@ -831,7 +832,8 @@ def _write_renamed(final: Path, write: Any) -> None:
     :raises FileExistsError: when ``final`` exists
     """
     final.parent.mkdir(parents=True, exist_ok=True)
-    if final.exists():
+    # by the volume's answer alone (volume_lookup): a volume error read as nothing there renamed over the file
+    if on_volume(final):
         raise FileExistsError(f"{final} exists; a full's files are never overwritten")
     partial = final.parent / f".{final.name}.{uuid.uuid7().hex}{_PARTIAL_SUFFIX}"
     renamed = False
@@ -1116,7 +1118,9 @@ def read_full_part(root: Path, part: FullPart) -> Any:
 def _listed_manifests(root: Path) -> list[tuple[int, int, str]]:
     """every published manifest under ``root``, as (term, seq, name), oldest first; a temporary one is not listed."""
     directory = _manifests_dir(root)
-    if not directory.is_dir():
+    # by the volume's answer alone (volume_lookup): a volume error read as no manifest at all, so a copy saw no full
+    # and a writer published one naming no previous, past a higher term's
+    if not directory_on_volume(directory):
         return []
     listed = []
     for path in directory.iterdir():
@@ -1228,11 +1232,36 @@ def deletable_full_files(
     :param pinned: the manifests live copies read now, kept with every file each names; None when they could not be
         read, which lists nothing
     :ptype pinned: Collection[str] | None
-    :return: the files, relative to ``root``
+    :return: the files, relative to ``root``; none when the volume fails a lookup (when in doubt, keep)
     :rtype: list[str]
     """
     if pinned is None:
         return []
+    try:
+        return _deletable_full_files(root, covered_deltas, pinned)
+    except OSError as error:
+        # NOSILENT: logged; nothing is listed this round (when in doubt, keep), and the next round lists again. Why
+        # not raised: every caller lists after its own publish, and a round failed past its publish is tried whole
+        log.warning(
+            "the fulls' files to delete could not be listed: the volume failed a lookup, so none is deleted this round",
+            extra={"extra_data": {"root": str(root), "error": repr(error)}},
+        )
+        return []
+
+
+def _deletable_full_files(root: Path, covered_deltas: Collection[str], pinned: Collection[str]) -> list[str]:
+    """:func:`deletable_full_files`' listing; blocking.
+
+    :param root: the delta files' root
+    :ptype root: Path
+    :param covered_deltas: as :func:`deletable_full_files`
+    :ptype covered_deltas: Collection[str]
+    :param pinned: as :func:`deletable_full_files`, read
+    :ptype pinned: Collection[str]
+    :return: the files, relative to ``root``
+    :rtype: list[str]
+    :raises OSError: when the volume fails a lookup with anything but "not there"
+    """
     current = current_full_manifest(root)
     if current is None:
         return []
@@ -1243,7 +1272,8 @@ def deletable_full_files(
     if current.previous is not None:
         held.add(current.previous)
     for name in sorted(held):
-        if (_manifests_dir(root) / name).is_file():
+        # by the volume's answer alone (volume_lookup): a volume error read as gone listed the parts a live copy reads
+        if file_on_volume(_manifests_dir(root) / name):
             kept_manifests.add(name)
             kept_files |= _read_manifest(root, name).files()
     deletable: list[str] = []
