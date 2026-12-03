@@ -77,6 +77,7 @@ __all__ = [
     "UPDATE_COLUMNS_FIELD",
     "WRITE_ARROW_FIELD",
     "ArrowCopyRows",
+    "ArrowWriteDoorClosedError",
     "arrow_copy_available",
     "arrow_python_columns",
     "arrow_python_rows",
@@ -136,6 +137,19 @@ JSON_COLUMNS_FIELD: Final = "json_columns"
 _LENGTH: Final = struct.Struct(">I")
 
 _NONE: Final = type(None)
+
+
+class ArrowWriteDoorClosedError(ValueError):
+    """the rows were not sent through the hub's Arrow write door, and nothing was sent: the hub holding the transaction
+    announced no door (:data:`WRITE_ARROW_FIELD`), this process has no pyarrow, or the rows' Arrow does not fit one
+    request. The caller writes them another way (an upsert's ``INSERT``); a ``ValueError``, as the refusal it replaces.
+
+    :ivar reason: why, short, for the caller's slow-path count
+    """
+
+    def __init__(self, message: str, *, reason: str) -> None:
+        super().__init__(message)
+        self.reason = reason
 
 
 def arrow_copy_available() -> bool:

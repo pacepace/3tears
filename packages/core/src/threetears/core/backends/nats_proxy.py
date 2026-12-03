@@ -46,6 +46,7 @@ from threetears.core.backends.arrow_copy import (
     UPDATE_COLUMNS_FIELD,
     WRITE_ARROW_FIELD,
     ArrowCopyRows,
+    ArrowWriteDoorClosedError,
     arrow_copy_available,
     copy_rows_arrow,
     first_request_rows,
@@ -2948,15 +2949,33 @@ class _ProxyConnection:
         :return: the rows, or None to send them as JSON
         :rtype: ArrowCopyRows | None
         """
+        rows = self._fitting_arrow_rows(columns, records, loop)
+        if rows is None:
+            slow_path("nats_proxy.copy_json", len(records), "the arrow rows are past the request budget")
+        return rows
+
+    def _fitting_arrow_rows(
+        self, columns: Sequence[str], records: Sequence[Sequence[Any]], loop: asyncio.AbstractEventLoop
+    ) -> ArrowCopyRows | None:
+        """the rows as Arrow (:func:`~threetears.core.backends.arrow_copy.copy_rows_arrow`) when they fit one request:
+        within its budget (:meth:`copy_budget_bytes`, or the ceiling and the server's ``max_payload`` when the hub
+        announced none) with room for the envelope; None, uncounted, when they do not. Blocking: the copy build thread.
+
+        :param columns: the columns each row supplies, in order
+        :ptype columns: Sequence[str]
+        :param records: the rows' values
+        :ptype records: Sequence[Sequence[Any]]
+        :param loop: the caller's event loop, handed the build's turns
+        :ptype loop: asyncio.AbstractEventLoop
+        :return: the rows, or None
+        :rtype: ArrowCopyRows | None
+        """
         rows = copy_rows_arrow(columns, records, loop=loop)
         budget = self.copy_budget_bytes() or _copy_request_budget(
             _COPY_REQUEST_CEILING_BYTES, self._backend.broker_max_payload
         )
         fits = budget is None or len(rows.ipc) + _COPY_ENVELOPE_ALLOWANCE_BYTES <= budget
-        if not fits:
-            slow_path("nats_proxy.copy_json", len(records), "the arrow rows are past the request budget")
-            return None
-        return rows
+        return rows if fits else None
 
     def copy_budget_bytes(self) -> int | None:
         """the bytes one ``l3.tx.copy`` request is sized to: the hub's announced request cap, or its reply cap when
@@ -3007,6 +3026,8 @@ class _ProxyConnection:
         schema_name: str | None = None,
         timeout: float | None = None,
         append: bool = False,
+        conflict_columns: Sequence[str] = (),
+        update_columns: Sequence[str] = (),
     ) -> str:
         """bulk-insert ``records`` into ``table_name`` with ``COPY``, in the open transaction.
 
@@ -3014,6 +3035,15 @@ class _ProxyConnection:
         transaction's pinned connection (the ``l3.tx.copy`` request). insert-only: a key already
         held fails the copy, and so the transaction. only inside a transaction, where the broker
         holds a connection to copy on; the table is resolved in the namespace bound at ``tx.begin``.
+
+        **An upsert** (``conflict_columns``, the table's key): the rows go only through the hub's Arrow write door
+        (:data:`~threetears.core.backends.arrow_copy.WRITE_ARROW_FIELD`), the envelope saying ``on_conflict:
+        "update"`` with the key and ``update_columns`` (none makes it ``DO NOTHING``), so the hub stages them and merges
+        them in one ``INSERT ... ON CONFLICT`` statement, the one :meth:`write_arrow_rows` sends for an Arrow table. A
+        JSON request never carries those fields (the hub refuses them there). When the hub announced no door, this
+        process has no pyarrow, or the rows' Arrow is past one request's budget, nothing is sent and
+        :class:`~threetears.core.backends.arrow_copy.ArrowWriteDoorClosedError` says so: the caller writes the rows
+        another way.
 
         :param table_name: the table copied into
         :ptype table_name: str
@@ -3028,9 +3058,16 @@ class _ProxyConnection:
         :param append: the rows are a versioned table's new versions (:data:`APPEND_FIELD`): the broker notes them a row
             each, never marking the transaction whole
         :ptype append: bool
-        :return: the asyncpg-shape status tag, ``"COPY <rows>"``
+        :param conflict_columns: an upsert's conflict target, the table's primary key; empty for new rows
+        :ptype conflict_columns: Sequence[str]
+        :param update_columns: the columns an upsert's ``DO UPDATE`` sets; empty for ``DO NOTHING``
+        :ptype update_columns: Sequence[str]
+        :return: the asyncpg-shape status tag, ``"COPY <rows>"``: the rows the hub's statement counted (an upsert's
+            inserted and updated, a held row it left alone not among them), else the rows sent
         :rtype: str
-        :raises ValueError: when no transaction is open, or ``schema_name`` is given
+        :raises ValueError: when no transaction is open, ``schema_name`` is given, or ``update_columns`` or ``append``
+            is given beside no conflict target or beside one
+        :raises ArrowWriteDoorClosedError: for an upsert the hub's door does not take, nothing sent
         :raises DataLayerUnavailableError: on broker error
         """
         del timeout
@@ -3044,6 +3081,12 @@ class _ProxyConnection:
                 "schema_name= is not allowed on the L3 rail; the namespace is declared at "
                 "conn.transaction(namespace=...) and bound on the broker for the session"
             )
+        if update_columns and not conflict_columns:
+            raise ValueError(f"{table_name}: update_columns are an upsert's, which names its conflict_columns")
+        if conflict_columns:
+            if append:
+                raise ValueError(f"{table_name}: an append is no upsert")
+            return await self._upsert_records(table_name, records, columns, conflict_columns, update_columns)
         # a page of rows: its values converted and the request encoded on a thread, never the loop; as Arrow to a
         # hub that reads it (laid out by Arrow, its rows never JSON), else as JSON
         rows = (
@@ -3070,6 +3113,69 @@ class _ProxyConnection:
         row_count = response.get("row_count")
         copied = row_count if isinstance(row_count, int) and not isinstance(row_count, bool) else len(records)
         return f"COPY {copied}"
+
+    async def _upsert_records(
+        self,
+        table_name: str,
+        records: Sequence[Sequence[Any]],
+        columns: Sequence[str],
+        conflict_columns: Sequence[str],
+        update_columns: Sequence[str],
+    ) -> str:
+        """:meth:`copy_records_to_table`'s upsert: one Arrow ``l3.tx.copy`` through the write door, or nothing sent.
+
+        Why the door and not a multi-row ``INSERT``: an ``INSERT`` of a thousand rows binds up to 32,000 parameters,
+        and the hub's database driver prepares and encodes each value on its event loop, about 20 ms held a statement.
+        Through the door a worker process encodes the rows; the hub's loop reads a small envelope. The staged write is
+        2-3 statements at the hub against one, even with the ``INSERT`` or faster from 64 rows up on both engines.
+
+        The rows are Python values here, converted to Arrow once, on the copy build thread taking turns with the loop
+        (:func:`~threetears.core.backends.arrow_copy.copy_rows_arrow`), never on the loop.
+
+        :param table_name: the table
+        :ptype table_name: str
+        :param records: the rows' values, each in the order of ``columns``, sent in this order (the hub locks them so)
+        :ptype records: Sequence[Sequence[Any]]
+        :param columns: the columns each row supplies
+        :ptype columns: Sequence[str]
+        :param conflict_columns: the conflict target, the table's primary key
+        :ptype conflict_columns: Sequence[str]
+        :param update_columns: the columns the ``DO UPDATE`` sets; empty for ``DO NOTHING``
+        :ptype update_columns: Sequence[str]
+        :return: ``"COPY <rows>"``, the rows the hub's statement counted
+        :rtype: str
+        :raises ArrowWriteDoorClosedError: when the hub announced no door, pyarrow is missing, or the rows' Arrow is
+            past one request's budget; nothing is sent
+        :raises DataLayerUnavailableError: on broker error
+        """
+        if not self.write_arrow:
+            raise ArrowWriteDoorClosedError(
+                f"{table_name}: the hub holding this transaction announced no Arrow write door (write_arrow)",
+                reason="the hub announced no arrow write door",
+            )
+        if not arrow_copy_available():
+            raise ArrowWriteDoorClosedError(
+                f"{table_name}: an upsert through the Arrow write door needs pyarrow", reason="pyarrow is not installed"
+            )
+        rows = await _on_copy_thread(self._fitting_arrow_rows, columns, records, asyncio.get_running_loop())
+        if rows is None:
+            raise ArrowWriteDoorClosedError(
+                f"{table_name}: the rows' Arrow is past one copy request's budget",
+                reason="the arrow rows are past the request budget",
+            )
+        envelope = {
+            **self._copy_envelope(table_name, columns, rows),
+            ON_CONFLICT_FIELD: "update",
+            CONFLICT_COLUMNS_FIELD: list(conflict_columns),
+            UPDATE_COLUMNS_FIELD: list(update_columns),
+        }
+        subject = Subjects.l3_tx("copy", namespace=self._backend.ns).path
+        response = await self.tx_request(subject, envelope, offload_encode="copy", rows_ipc=rows.ipc)
+        if not response.get("success", False):
+            self._backend.raise_for_failed_reply(response, "tx.copy")
+        row_count = response.get("row_count")
+        counted = row_count if isinstance(row_count, int) and not isinstance(row_count, bool) else len(records)
+        return f"COPY {counted}"
 
     async def write_arrow_rows(
         self,
@@ -3116,8 +3222,8 @@ class _ProxyConnection:
         :ptype append: bool
         :return: the rows the hub's statements counted: inserted, upserted or deleted
         :rtype: int
-        :raises ValueError: when no transaction is open, the hub announced no write door, one row alone is past the
-            budget, or ``max_rows`` is under one
+        :raises ValueError: when no transaction is open, one row alone is past the budget, or ``max_rows`` is under one
+        :raises ArrowWriteDoorClosedError: when the hub announced no write door (a ``ValueError``)
         :raises DataLayerUnavailableError: on broker error
         """
         if self.tx_id is None:
@@ -3125,8 +3231,9 @@ class _ProxyConnection:
         if max_rows is not None and max_rows < 1:
             raise ValueError(f"{table_name}: max_rows must be at least 1, got {max_rows}")
         if not self.write_arrow:
-            raise ValueError(
-                "the hub holding this transaction announced no Arrow write door (write_arrow): it would insert the rows"
+            raise ArrowWriteDoorClosedError(
+                "the hub holding this transaction announced no Arrow write door (write_arrow): it would insert the rows",
+                reason="the hub announced no arrow write door",
             )
         if append and (delete or conflict_columns):
             raise ValueError(f"{table_name}: an append is neither an upsert nor a delete")
