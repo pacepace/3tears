@@ -1,0 +1,58 @@
+{
+  "about": "The shared contract for a cache route granted per item as well as per scope, and for the every-scope part, as data: 3tears (threetears.core.http_cache) runs every case here, and the hub (Python) and the edge Worker (TypeScript) are to run the same file. A route is granted per item when its template spells the item placeholder reserved, '~{name}' (item_placeholder); a plain '{name}' is never an item, whatever it is named. old_matcher_cases: what TODAY's route matchers do with that spelling (see old_matcher). item_cases: whether a token's 'items' claim admits the item a path names (item_admitted, which reads the item placeholder from the template); a case with no 'claim' key is a token without the claim. claim_cases: the claim the hub mints (items_claim). grant_cases: whether a reader of 'scopes' is granted the every-scope part, given 'every' scope beneath the node (every_scope_granted). scope_cases: the existing edge scope check, unchanged, shown enforcing the every-scope part.",
+  "items_claim": "items",
+  "every_scope_part": "~~all",
+  "old_matcher": "Today's matchers, before the reserved spelling. Cache Worker, cache/worker/src/token.ts:82-88 matchesRoute: a template part is a placeholder when part.startsWith('{') && part.endsWith('}') && part.length > 2, else it must equal the URL segment; segments come from url.pathname, nothing decoded (handler.ts:41, 254-258), and the URL parser percent-encodes '{' and '}' in a path. Hub, src/aibots/hub/faces/rest_routes.py:318-331 _placeholder_name (len > 2, starts '{', ends '}', no brace inside) and :604-623 _match_segments (a placeholder binds the segment, a literal must equal it). Both read '~{item}' as a literal: it never binds an item, so neither can serve one.",
+  "old_matcher_cases": [
+    {"about": "the reserved spelling is a literal to today's matchers: a real item never matches", "template": "/app/{customer}/{scope}/~{item}/rows", "path": "/app/c1/p1/a-1/rows", "matches": false, "bound": null},
+    {"about": "nor does the item written after the mark", "template": "/app/{customer}/{scope}/~{item}/rows", "path": "/app/c1/p1/~a-1/rows", "matches": false, "bound": null},
+    {"about": "the edge reads the path undecoded, so the literal's braces arrive percent-encoded and never match", "template": "/app/{customer}/{scope}/~{item}/rows", "path": "/app/c1/p1/~%7Bitem%7D/rows", "matches": false, "bound": null},
+    {"about": "a path spelling the literal itself (the hub decodes its path) matches as a literal and binds no item: the tool is never handed one", "template": "/app/{customer}/{scope}/~{item}/rows", "path": "/app/c1/p1/~{item}/rows", "matches": true, "bound": {"customer": "c1", "scope": "p1"}},
+    {"about": "a plain placeholder binds as it always has", "template": "/app/{customer}/{scope}/{item}/rows", "path": "/app/c1/p1/a-1/rows", "matches": true, "bound": {"customer": "c1", "scope": "p1", "item": "a-1"}}
+  ],
+  "item_cases": [
+    {"about": "an item id carrying '-' is admitted whole", "template": "/app/{customer}/{scope}/~{item}/rows", "path": "/app/c1/~A-p1/a-1/rows", "claim": ["a-1", "b-2"], "admitted": true},
+    {"about": "an item the claim does not name", "template": "/app/{customer}/{scope}/~{item}/rows", "path": "/app/c1/~A-p1/a-1/rows", "claim": ["b-2"], "admitted": false},
+    {"about": "a part of a granted id is not the id", "template": "/app/{customer}/{scope}/~{item}/rows", "path": "/app/c1/~A-p1/a/rows", "claim": ["a-1"], "admitted": false},
+    {"about": "a route without an item is admitted without looking at the claim", "template": "/app/{customer}/{scope}/index", "path": "/app/c1/p1/index", "admitted": true},
+    {"about": "a route without an item ignores an empty claim too", "template": "/app/{customer}/{scope}/index", "path": "/app/c1/p1/index", "claim": [], "admitted": true},
+    {"about": "a plain placeholder named like the item is not an item route: the claim is never read", "template": "/app/{customer}/{scope}/{item}/rows", "path": "/app/c1/p1/a-1/rows", "admitted": true},
+    {"about": "a plain placeholder named like the item ignores a claim that does not name it", "template": "/app/{customer}/{scope}/{item}/rows", "path": "/app/c1/p1/a-1/rows", "claim": ["b-2"], "admitted": true},
+    {"about": "a token without the claim (minted before the hub upgrade) opens no item route", "template": "/app/{customer}/{scope}/~{item}/rows", "path": "/app/c1/p1/a-1/rows", "admitted": false},
+    {"about": "a null claim is no claim", "template": "/app/{customer}/{scope}/~{item}/rows", "path": "/app/c1/p1/a-1/rows", "claim": null, "admitted": false},
+    {"about": "a claim that is not a list is no claim", "template": "/app/{customer}/{scope}/~{item}/rows", "path": "/app/c1/p1/a-1/rows", "claim": "a-1", "admitted": false},
+    {"about": "an empty claim admits no item", "template": "/app/{customer}/{scope}/~{item}/rows", "path": "/app/c1/p1/a-1/rows", "claim": [], "admitted": false},
+    {"about": "the every-scope cut of a granted item", "template": "/app/{customer}/{scope}/~{item}/rows", "path": "/app/c1/~A-~~all/a-1/rows", "claim": ["a-1"], "admitted": true},
+    {"about": "the item is compared raw: a percent-encoded segment is not the id", "template": "/app/{customer}/{scope}/~{item}/rows", "path": "/app/c1/p1/a%2D1/rows", "claim": ["a-1"], "admitted": false},
+    {"about": "a path of another shape is refused", "template": "/app/{customer}/{scope}/~{item}/rows", "path": "/app/c1/p1/a-1", "claim": ["a-1"], "admitted": false},
+    {"about": "a literal segment must match", "template": "/app/{customer}/{scope}/~{item}/rows", "path": "/app/c1/p1/a-1/spec", "claim": ["a-1"], "admitted": false},
+    {"about": "empty segments are dropped, as the route matchers drop them", "template": "/app/{customer}/{scope}/~{item}/rows", "path": "app/c1/p1/a-1/rows/", "claim": ["a-1"], "admitted": true},
+    {"about": "a non-string entry grants nothing", "template": "/app/{customer}/{scope}/~{item}/rows", "path": "/app/c1/p1/7/rows", "claim": [7], "admitted": false},
+    {"about": "the item placeholder may be named anything", "template": "/app/{customer}/{scope}/~{entry}/rows", "path": "/app/c1/p1/a-1/rows", "claim": ["a-1"], "admitted": true}
+  ],
+  "claim_cases": [
+    {"granted": ["b-2", "a-1", "b-2"], "claim": ["a-1", "b-2"]},
+    {"granted": [], "claim": []},
+    {"granted": ["a_1-2"], "claim": ["a_1-2"]}
+  ],
+  "claim_refusals": ["", "a.b", "a/b", "a b", "a~b", "a%2Db"],
+  "grant_cases": [
+    {"about": "a reader of every scope", "scopes": ["p1", "p2", "p3"], "every": ["p1", "p2", "p3"], "granted": true},
+    {"about": "a reader of more than the registered scopes still covers them", "scopes": ["p1", "p2", "p3", "p4"], "every": ["p1", "p2", "p3"], "granted": true},
+    {"about": "a reader of some scopes", "scopes": ["p1", "p3"], "every": ["p1", "p2", "p3"], "granted": false},
+    {"about": "a reader of no scope", "scopes": [], "every": ["p1", "p2", "p3"], "granted": false},
+    {"about": "a node with no scope yet grants nothing", "scopes": ["p1"], "every": [], "granted": false},
+    {"about": "a qualified scope is not the scope", "scopes": ["p1.3f9a1c2b7e04", "p3.3f9a1c2b7e04"], "every": ["p1", "p3"], "granted": false}
+  ],
+  "scope_cases": [
+    {"about": "a reader granted the every-scope part reads the every-scope cut", "scopes": ["p1", "p2", "p3", "~A", "~~all"], "scope": "~A-~~all", "admitted": true},
+    {"about": "a reader of some scopes asking for the every-scope part", "scopes": ["p1", "p3", "~A"], "scope": "~A-~~all", "admitted": false},
+    {"about": "the every-scope part without the grant, ungated", "scopes": ["p1", "p3"], "scope": "~~all", "admitted": false},
+    {"about": "the every-scope part with the grant, ungated", "scopes": ["p1", "p3", "~~all"], "scope": "~~all", "admitted": true},
+    {"about": "the grant does not open another set", "scopes": ["~A", "~~all"], "scope": "~B-~~all", "admitted": false},
+    {"about": "a token of every scope admits it, as it admits any", "scopes": ["*"], "scope": "~A-~~all", "admitted": true},
+    {"about": "the every-scope part does not stand in for a scope", "scopes": ["~A", "~~all"], "scope": "~A-p1", "admitted": false},
+    {"about": "a gate named 'all' is not the every-scope part", "scopes": ["~all", "~A"], "scope": "~A-~~all", "admitted": false},
+    {"about": "the name 'all' is not the every-scope part", "scopes": ["all", "~A"], "scope": "~A-~~all", "admitted": false}
+  ]
+}

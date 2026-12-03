@@ -467,3 +467,35 @@ class TestScopeGateNode:
         declaration = RegistrationManifest.model_validate_json(wire).tools[0].face_rest
         assert declaration is not None
         assert declaration.scope_gate_node == "tools.app.gate"
+
+
+class TestItem:
+    """a route's item placeholder and node ride the manifest to the hub, which lists the node's children into the
+    edge token's ``items`` claim; the template carries the reserved spelling."""
+
+    async def test_it_round_trips_through_the_manifest(self) -> None:
+        class _ItemTool(_StubTool):
+            """a short-lived read granted per item as well as per scope."""
+
+            face_rest = RestAffordance(
+                method="GET",
+                path_template="/surveys/{survey_id}",
+                cache=CacheClass.AUTHENTICATED,
+                cache_max_age=5,
+                scope_node="tools.app.scope",
+                item_param="survey_id",
+                item_node="tools.app.item",
+            )
+
+            def __init__(self) -> None:
+                super().__init__(name="test.rest_item", properties=_SURVEY_PROPERTIES)
+
+        mock_nc = AsyncMock()
+        server = _server(mock_nc)
+        server.register(_ItemTool())
+        await server.publish_registration()
+        wire = mock_nc.publish.await_args.kwargs["message"].model_dump_json()
+        declaration = RegistrationManifest.model_validate_json(wire).tools[0].face_rest
+        assert declaration is not None
+        assert (declaration.item_param, declaration.item_node) == ("survey_id", "tools.app.item")
+        assert declaration.path_template == "/surveys/~{survey_id}"

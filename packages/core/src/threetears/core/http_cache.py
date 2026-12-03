@@ -46,16 +46,23 @@ from typing import Final
 from threetears.observe import get_logger
 
 __all__ = [
+    "EVERY_SCOPE_PART",
+    "ITEMS_CLAIM",
     "SCOPE_GATE_MARKER",
     "SCOPE_PART_SEPARATOR",
     "SCOPE_QUALIFIER_SEPARATOR",
     "CacheClass",
+    "every_scope_granted",
     "gate_part",
     "gated_scope",
+    "item_admitted",
+    "item_placeholder",
+    "items_claim",
     "narrow_cache_class",
     "qualified_scope",
     "scope_qualifier",
     "split_gated_scope",
+    "template_item_param",
 ]
 
 #: what joins a URL's scope parts (``tn-va``). The edge admits a URL only when every part is one of
@@ -79,6 +86,45 @@ _GATE_CHILD: Final = re.compile(r"[A-Za-z0-9_]+")
 
 #: hex characters of the qualifier's digest: 48 bits, far past any count of distinct child sets
 _QUALIFIER_HEX: Final = 12
+
+#: the scope part standing for EVERY child of a route's ``scope_node``: the every-scope cut's address part
+#: (``~A-~~all``). The hub grants it only to a reader whose scopes cover every child
+#: (:func:`every_scope_granted`). Why this spelling is safe with no change to the edge's scope check (every
+#: ``-``-joined part of a URL's scope must be one of the token's scopes, ``*`` admitting any):
+#:
+#: - it is one part: no :data:`SCOPE_PART_SEPARATOR`, so the edge looks it up whole, and only a token that
+#:   holds it (or ``*``, which a reader of every scope already holds) admits it;
+#: - no scope part can be it: it leads with :data:`SCOPE_GATE_MARKER`, which no scope part carries (the
+#:   hub's ``scopes_under`` drops a namespace child that starts with it, and :func:`gated_scope` refuses one);
+#:   a qualified part (``va.<hex>``) leads with its scope;
+#: - no gate part can be it: a gate part is the marker then ``[A-Za-z0-9_]+`` (:func:`gate_part`), and its
+#:   second character is the marker again;
+#: - it is not ``all``, the name every token but ``*`` already refuses: a namespace child could be named
+#:   ``all``, and the hub would then grant it as an ordinary scope;
+#: - every character is unreserved in a URL (RFC 3986), so it reaches the edge as written, never
+#:   percent-encoded.
+EVERY_SCOPE_PART: Final = f"{SCOPE_GATE_MARKER}{SCOPE_GATE_MARKER}all"
+
+#: the edge token claim naming the items a reader is granted, so a route can be granted per item as well as
+#: per scope: a sorted JSON list of item ids, each as the hub's discovery lists it beneath a route's
+#: ``item_node`` (:func:`items_claim`). A claim of its own, never scope parts, because item ids may carry
+#: ``-`` (``a-1``), the very :data:`SCOPE_PART_SEPARATOR` the edge splits a scope on
+ITEMS_CLAIM: Final = "items"
+
+#: what an item id may be spelled with: one URL segment, every character unreserved (RFC 3986), so the
+#: segment the edge reads is the id as granted, never a percent-encoding of it. ``-`` is allowed, unlike in
+#: a scope part, because an item is compared whole, never split
+_ITEM_ID: Final = re.compile(r"[A-Za-z0-9_-]+")
+
+#: what leads the item placeholder's reserved spelling in a route template: ``~{item}``. Today's matchers
+#: (the hub's ``rest_routes._placeholder_name`` and the cache Worker's ``matchesRoute``) take a segment as a
+#: placeholder only when it starts with ``{`` and ends with ``}``, so to them this segment is a literal
+#: and binds no item; and a literal holding ``{`` never equals a segment of a URL the edge reads, which
+#: percent-encodes ``{`` (WHATWG URL path percent-encode set)
+_ITEM_MARK: Final = "~"
+
+#: one template segment in the reserved spelling, capturing the placeholder's name
+_ITEM_SEGMENT: Final = re.compile(re.escape(_ITEM_MARK) + r"\{([^{}]+)\}")
 
 
 def scope_qualifier(children: Iterable[str]) -> str:
@@ -137,7 +183,8 @@ def gated_scope(gate: str | None, parts: Iterable[str]) -> str:
 
     ``gated_scope("s1", ["tn", "va.3f9a1c2b7e04"])`` is ``~s1-tn-va.3f9a1c2b7e04``;
     ``gated_scope(None, ["tn", "va"])`` is ``tn-va``, the scope as spelled before gates.
-    :func:`split_gated_scope` reads it back.
+    :func:`split_gated_scope` reads it back. The every-scope cut's one part is :data:`EVERY_SCOPE_PART`:
+    ``gated_scope("s1", [EVERY_SCOPE_PART])`` is ``~s1-~~all``.
 
     :param gate: the gate child (``s1``), or ``None`` for an ungated scope
     :ptype gate: str | None
@@ -146,12 +193,18 @@ def gated_scope(gate: str | None, parts: Iterable[str]) -> str:
     :return: the scope
     :rtype: str
     :raises ValueError: when ``gate`` names no gate (:func:`gate_part`), a state part is empty, carries
-        :data:`SCOPE_PART_SEPARATOR` or :data:`SCOPE_GATE_MARKER`, or the scope names nothing
+        :data:`SCOPE_PART_SEPARATOR` or :data:`SCOPE_GATE_MARKER` (other than :data:`EVERY_SCOPE_PART`), the
+        every-scope part is not the only part after the gate, or the scope names nothing
     """
     spelled = [] if gate is None else [gate_part(gate)]
-    for part in parts:
+    listed = list(parts)
+    for part in listed:
+        if part == EVERY_SCOPE_PART:
+            # the every-scope cut: one part standing for every scope, never beside a scope it already covers
+            if len(listed) != 1:
+                raise ValueError(f"{EVERY_SCOPE_PART!r} stands for every scope, so it is the only part after the gate")
         # a marker anywhere in a state part would let it pass for, or hide, a gate part
-        if not part or SCOPE_PART_SEPARATOR in part or SCOPE_GATE_MARKER in part:
+        elif not part or SCOPE_PART_SEPARATOR in part or SCOPE_GATE_MARKER in part:
             raise ValueError(
                 f"{part!r} is no state part a scope can carry: empty, or carrying {SCOPE_PART_SEPARATOR!r} "
                 f"or {SCOPE_GATE_MARKER!r}"
@@ -166,7 +219,8 @@ def split_gated_scope(scope: str) -> tuple[str | None, tuple[str, ...]]:
     """a URL's scope read back into its gate child and its state parts: :func:`gated_scope` undone.
 
     Only the first part may be a gate part, so a scope names at most one gate. ``~s1-tn-va`` is
-    ``("s1", ("tn", "va"))``; ``tn-va`` is ``(None, ("tn", "va"))``.
+    ``("s1", ("tn", "va"))``; ``tn-va`` is ``(None, ("tn", "va"))``; the every-scope cut ``~s1-~~all`` is
+    ``("s1", ("~~all",))`` and ``~~all`` alone is ``(None, ("~~all",))`` (:data:`EVERY_SCOPE_PART`).
 
     :param scope: the scope a URL names
     :ptype scope: str
@@ -177,7 +231,7 @@ def split_gated_scope(scope: str) -> tuple[str | None, tuple[str, ...]]:
     """
     pieces = scope.split(SCOPE_PART_SEPARATOR)
     gate: str | None = None
-    if pieces[0].startswith(SCOPE_GATE_MARKER):
+    if pieces[0].startswith(SCOPE_GATE_MARKER) and pieces[0] != EVERY_SCOPE_PART:
         gate = pieces[0][len(SCOPE_GATE_MARKER) :]
         pieces = pieces[1:]
     parts = tuple(pieces)
@@ -185,6 +239,147 @@ def split_gated_scope(scope: str) -> tuple[str | None, tuple[str, ...]]:
     # two never disagree on what a well-spelled scope is; it raises on any part that rule refuses
     gated_scope(gate, parts)
     return gate, parts
+
+
+def every_scope_granted(scopes: Iterable[str], every: Iterable[str]) -> bool:
+    """whether a reader of ``scopes`` is granted :data:`EVERY_SCOPE_PART`: it holds every child of the scope node.
+
+    The hub decides the grant by it when it fills an edge token, from the same discovery that names the
+    reader's scopes: ``scopes`` the children it lists for the reader, ``every`` the children registered
+    beneath the route's ``scope_node``. A node with no child yet grants nothing, so the every-scope cut is
+    never opened by an empty comparison.
+
+    :param scopes: the scope parts the reader holds (``va``, ``tn``)
+    :ptype scopes: Iterable[str]
+    :param every: every scope part beneath the node
+    :ptype every: Iterable[str]
+    :return: whether the reader holds every one of them
+    :rtype: bool
+    :raises ValueError: when ``every`` names a part that leads with :data:`SCOPE_GATE_MARKER` (a gate part,
+        or the every-scope part itself): no scope is spelled so, and the full set must be scopes alone
+    """
+    full = frozenset(every)
+    stray = sorted(part for part in full if part.startswith(SCOPE_GATE_MARKER))
+    if stray:
+        raise ValueError(
+            f"{stray!r} are no scopes: a scope part never leads with {SCOPE_GATE_MARKER!r}, which gate parts "
+            f"and {EVERY_SCOPE_PART!r} do"
+        )
+    return bool(full) and full <= frozenset(scopes)
+
+
+def item_placeholder(param: str) -> str:
+    """the reserved spelling of an item placeholder in a route template: ``~{item}`` for ``item``.
+
+    :class:`~threetears.core.tool_wire.rest.RestAffordance` writes it from its ``item_param``, so a route is
+    granted per item exactly when its template says so, whichever hub minted the token that reads it.
+
+    :param param: the placeholder's name
+    :ptype param: str
+    :return: the segment
+    :rtype: str
+    """
+    return f"{_ITEM_MARK}{{{param}}}"
+
+
+def template_item_param(path_template: str) -> str | None:
+    """the item placeholder a route template declares in the reserved spelling, or ``None``.
+
+    ``/x/{customer}/{scope}/~{item}/rows`` declares ``item``; ``/x/{customer}/{scope}/{item}/rows`` declares
+    none: a plain placeholder is never an item, whatever it is named.
+
+    :param path_template: the route's template
+    :ptype path_template: str
+    :return: the placeholder's name, or ``None``
+    :rtype: str | None
+    :raises ValueError: when the template spells more than one item segment
+    """
+    names = [found[1] for part in path_template.split("/") if (found := _ITEM_SEGMENT.fullmatch(part))]
+    if len(names) > 1:
+        raise ValueError(f"{path_template!r} spells {len(names)} item segments; a route names at most one item")
+    return names[0] if names else None
+
+
+def items_claim(item_ids: Iterable[str]) -> list[str]:
+    """the value of a reader's :data:`ITEMS_CLAIM`: the item ids it is granted, sorted, each once.
+
+    The contract the hub (minting) and the edge (checking, :func:`item_admitted`) share:
+
+    - the claim is a JSON list of strings, sorted, without repeats, so one reader's grant spells one
+      claim whatever order discovery listed it in;
+    - each id is a child segment beneath a route's ``item_node`` as granted, compared whole with the URL's
+      item segment, raw (not percent-decoded); an id is letters, digits, ``_`` and ``-`` only, so the raw
+      segment and the id agree;
+    - ids may carry ``-``, which is why they ride in a claim of their own and never as scope parts: the
+      edge splits a scope on ``-``;
+    - an empty list is a reader granted no item: every item route refuses it. A token without the claim
+      at all (one minted before the hub learned to write it) is refused by every item route too.
+
+    :param item_ids: the items the reader may read
+    :ptype item_ids: Iterable[str]
+    :return: the claim's value
+    :rtype: list[str]
+    :raises ValueError: when an id is empty or carries a character outside letters, digits, ``_`` and
+        ``-``; the hub skips such a child as it skips a gate that cannot ride in a URL
+    """
+    ids = sorted(set(item_ids))
+    for item in ids:
+        if not _ITEM_ID.fullmatch(item):
+            raise ValueError(
+                f"{item!r} names no item an address can carry: an item id is letters, digits, '_' and '-' only"
+            )
+    return ids
+
+
+def item_admitted(path_template: str, path: str, claim: object) -> bool:
+    """whether a token's :data:`ITEMS_CLAIM` admits the item a request path names, read from the template alone.
+
+    The edge runs it on every request, a cache hit included, and the hub again on a miss, so the two
+    agree by construction. The route says it is granted per item by its own template
+    (:func:`item_placeholder`, ``~{item}``), so nothing depends on which hub minted the token:
+
+    - a template without the reserved spelling never reads the claim: admitted, exactly the check before
+      items existed (a plain ``{item}`` is an ordinary placeholder, whatever it is named);
+    - otherwise the claim must be a list (a token without the claim, minted before the hub upgrade, is
+      REFUSED: it never opens an item route), the path must match the template segment for segment
+      (``{name}`` and ``~{name}`` match any one non-empty segment, a literal only itself; empty segments
+      are dropped, as the route matchers drop them), and the segment at the item placeholder must be one
+      of the claim's strings, compared raw;
+    - an empty claim admits no item.
+
+    Upgrade order. A matcher that predates the reserved spelling reads ``~{item}`` as a literal, so an
+    un-upgraded Worker or hub never matches an item route and refuses it (fails closed), in any order. Item
+    routes are served once the cache Worker (this check, and the reserved spelling in its matcher) AND
+    every hub replica (the claim minted, the reserved spelling matched and bound) are upgraded, in either
+    order between them; then pods register item routes (an older pod registers none); then pages move to
+    the item addresses. Existing routes, tokens and addresses are unchanged throughout.
+
+    :param path_template: the route's template as declared (``/x/{customer}/{scope}/~{item}/rows``)
+    :ptype path_template: str
+    :param path: the request path, below any prefix the face is served under
+    :ptype path: str
+    :param claim: the token's ``items`` claim as decoded, or ``None`` when the token has none
+    :ptype claim: object
+    :return: whether the read is admitted
+    :rtype: bool
+    :raises ValueError: when the template spells more than one item segment (:func:`template_item_param`)
+    """
+    param = template_item_param(path_template)
+    if param is None:
+        return True
+    template = [part for part in path_template.split("/") if part]
+    segments = [part for part in path.split("/") if part]
+    admitted = False
+    if isinstance(claim, list) and len(segments) == len(template):
+        matches = all(
+            part == segment
+            or (len(part) > 2 and part.startswith("{") and part.endswith("}"))
+            or _ITEM_SEGMENT.fullmatch(part) is not None
+            for part, segment in zip(template, segments, strict=True)
+        )
+        item = segments[template.index(item_placeholder(param))]
+        admitted = matches and any(isinstance(granted, str) and granted == item for granted in claim)
+    return admitted
 
 
 log = get_logger(__name__)

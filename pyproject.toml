@@ -773,6 +773,7 @@ module = [
     "packages.core.tests.unit.collections.test_delta_fold",
     "packages.core.tests.unit.collections.test_file_sets",
     "packages.core.tests.unit.collections.test_file_sets_lent",
+    "packages.core.tests.unit.collections.test_file_sets_cancel",
     "packages.core.tests.unit.collections.test_file_set_positions",
     "packages.core.tests.unit.shared_arrow.test_shared_arrow_version_parts",
     "packages.core.tests.unit.collections.test_save_arrow",

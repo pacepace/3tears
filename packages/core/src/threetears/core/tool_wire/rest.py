@@ -87,7 +87,7 @@ from dataclasses import dataclass, field
 from enum import StrEnum
 from typing import Any
 
-from threetears.core.http_cache import CacheClass, narrow_cache_class
+from threetears.core.http_cache import CacheClass, item_placeholder, narrow_cache_class, template_item_param
 
 __all__ = [
     "CACHEABLE_METHODS",
@@ -279,6 +279,20 @@ class RestAffordance(PathTemplateBinding):
         URL's scope, ``~s1-va`` (:func:`threetears.core.http_cache.gated_scope`), so the edge admits the
         URL only to a reader of that gate. ``None``: no gate. A dotted namespace name, no empty segment,
         neither of the other two nodes; only with ``scope_node``
+    :ivar item_param: with ``item_node``, the path placeholder carrying the item a URL reads, so a route
+        can be granted per item as well as per scope. Written ``{item}`` in the template as authored; the
+        declaration spells that segment ``~{item}`` (:func:`threetears.core.http_cache.item_placeholder`), the
+        reserved spelling that marks the route as granted per item wherever its template is read, and which
+        a matcher that predates it reads as a literal, never a placeholder, so it serves no item. The edge
+        admits the URL only when the reader's token names the item in its ``items`` claim
+        (:func:`threetears.core.http_cache.item_admitted`): one address serves every reader of the item and
+        nothing of the reader rides in it. One whole segment, not ``cache_version_param``. ``None`` (with
+        ``item_node``): no item, exactly as before the field existed; the reserved spelling is then refused
+    :ivar item_node: with ``item_param``, the namespace node whose child tool nodes are the items a reader
+        may be granted (``tools.app.item``: a reader who can see ``tools.app.item.a-1.1-0`` is granted
+        ``a-1``); the hub lists them into the token's claim (:func:`threetears.core.http_cache.items_claim`).
+        A dotted namespace name, no empty segment, none of the scope nodes; declared with ``item_param`` or
+        not at all
     """
 
     cache: CacheClass = CacheClass.INHERIT
@@ -287,6 +301,8 @@ class RestAffordance(PathTemplateBinding):
     scope_node: str | None = None
     scope_qualifier_node: str | None = None
     scope_gate_node: str | None = None
+    item_param: str | None = None
+    item_node: str | None = None
 
     def __post_init__(self) -> None:
         """normalize the method, then check everything knowable without a schema.
@@ -303,6 +319,8 @@ class RestAffordance(PathTemplateBinding):
             ``cache_version_param`` names something absent from the path
         """
         object.__setattr__(self, "method", self.method.upper())
+        # before the placeholders are derived: the item segment is spelled reserved first
+        self._spell_item()
         super().__post_init__()
         if self.method not in {member.value for member in HttpMethod}:
             msg = (
@@ -326,6 +344,72 @@ class RestAffordance(PathTemplateBinding):
             raise RestAffordanceError(msg)
         self._check_max_age()
         self._check_scope_nodes()
+        self._check_item()
+
+    def _spell_item(self) -> None:
+        """write the item placeholder in its reserved spelling, ``~{item}``, and refuse it anywhere else.
+
+        The spelling is built here from ``item_param``, never trusted from the template alone: a route
+        declaring ``item_node`` therefore always carries it, and a template carrying it always declares
+        ``item_param``. Idempotent, so a declaration read back from its own manifest spells the same.
+
+        :return: nothing
+        :rtype: None
+        :raises RestAffordanceError: when only one of ``item_param`` and ``item_node`` is declared, the
+            placeholder is not exactly one whole segment of the template, or the template carries the
+            reserved spelling for anything but ``item_param``
+        """
+        param, node = self.item_param, self.item_node
+        try:
+            spelled = template_item_param(self.path_template)
+        except ValueError as exc:
+            raise RestAffordanceError(f"REST affordance on {self.path_template!r}: {exc}") from exc
+        problem: str | None = None
+        if (param is None) != (node is None):
+            problem = (
+                "item_param and item_node are declared together or not at all: the placeholder says where the "
+                "item rides in the URL, the node which items a reader may be granted"
+            )
+        elif spelled is not None and spelled != param:
+            problem = (
+                f"the template spells {item_placeholder(spelled)!r}, which only a declared item_param may be; "
+                f"item_param is {param!r}"
+            )
+        elif param is not None:
+            segments = self.path_template.split("/")
+            whole = {f"{{{param}}}", item_placeholder(param)}
+            if sum(segment in whole for segment in segments) != 1 or self.path_template.count(f"{{{param}}}") != 1:
+                problem = (
+                    f"item_param {param!r} is not one whole segment of the path template; the edge reads the "
+                    "item from the URL, so it rides in exactly one segment of it"
+                )
+            else:
+                spelled_template = "/".join(item_placeholder(param) if part in whole else part for part in segments)
+                object.__setattr__(self, "path_template", spelled_template)
+        if problem is not None:
+            raise RestAffordanceError(f"REST affordance on {self.path_template!r}: {problem}")
+
+    def _check_item(self) -> None:
+        """refuse an item declaration that repeats the version placeholder or a scope node.
+
+        :return: nothing
+        :rtype: None
+        :raises RestAffordanceError: when the placeholder is the version placeholder, or the node is no
+            namespace name or repeats a scope node
+        """
+        param, node = self.item_param, self.item_node
+        problem: str | None = None
+        if param is None or node is None:
+            problem = None
+        elif param == self.cache_version_param:
+            problem = f"item_param {param!r} is already the cache_version_param; an item is not a version"
+        elif not node or any(not part or part != part.strip() for part in node.split(".")):
+            problem = f"item_node {node!r} is not a namespace name (dotted segments, none empty or padded)"
+        elif node in (self.scope_node, self.scope_qualifier_node, self.scope_gate_node):
+            # one node in two roles would make each child both an item and a scope part (or a gate)
+            problem = f"item_node {node!r} is already declared as a scope node; an item node is a node of its own"
+        if problem is not None:
+            raise RestAffordanceError(f"REST affordance on {self.path_template!r}: {problem}")
 
     def _check_scope_nodes(self) -> None:
         """refuse a scope, qualifier or gate node that is no namespace name or lacks the scope node it needs.
