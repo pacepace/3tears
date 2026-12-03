@@ -13,8 +13,10 @@ import pytest
 
 from threetears.core.frozen_state import (
     EMPTY,
+    HashedMap,
     SortedMap,
     frozen,
+    hashed_map,
     logged,
     sorted_map,
     with_chunk,
@@ -260,3 +262,126 @@ def test_a_sorted_map_built_whole_matches_one_built_a_key_at_a_time() -> None:
     empty: SortedMap[int, float] = sorted_map()
     assert dict(empty) == {} and len(empty) == 0 and list(empty.items_from(3)) == []
     assert sorted_map({1: "a"}).unset(1) == {}
+
+
+#: keys whose hashes are all equal (an int's hash is taken modulo 2**61 - 1): a hashed map holds them in one leaf once
+#: no bits are left to tell them apart, as a dict holds keys of equal hashes
+_COLLIDING = [each * (2**61 - 1) for each in range(1, 90)]
+
+
+def _hashed_nodes(node: Any) -> Iterator[Any]:  # noqa: ANN401 -- a hashed map's node: a tuple, or a leaf mapping
+    """every node of a hashed map's trie under ``node``, the node first."""
+    yield node
+    if type(node) is tuple:
+        for child in node[:32]:
+            yield from _hashed_nodes(child)
+
+
+def _hashed_made(before: HashedMap[Any, Any], after: HashedMap[Any, Any]) -> int:
+    """the keys and slots held by the nodes ``after`` made anew (not shared with ``before``): what a change copied."""
+    shared = {id(node) for node in _hashed_nodes(before.root)}
+    return sum(len(node) for node in _hashed_nodes(after.root) if id(node) not in shared)
+
+
+def _hashed_stored(held: HashedMap[Any, Any]) -> int:
+    """every key and slot a hashed map's trie holds: what it keeps in memory, besides the keys and values themselves."""
+    return sum(len(node) for node in _hashed_nodes(held.root))
+
+
+def _hashed_depth(node: Any) -> int:  # noqa: ANN401 -- a hashed map's node
+    """the most inner nodes on any path from ``node`` to a leaf."""
+    return 1 + max(_hashed_depth(child) for child in node[:32]) if type(node) is tuple else 0
+
+
+def test_a_hashed_map_reads_as_a_dict_changed_the_same_way_and_its_snapshots_stay() -> None:
+    """Flips if a hashed map (:func:`hashed_map`), built in one pass and then set and unset a key at a time over a few
+    thousand generated changes (enough keys to split leaves and gather them again, and keys whose hashes are equal),
+    reads otherwise than a dict changed alike (keys, values, size, membership, a missing key), or a snapshot taken
+    before a change sees the change."""
+    for seed in range(12):
+        draw = random.Random(seed)
+        pool: list[Any] = [*range(400), *(("t", each) for each in range(200)), *_COLLIDING]
+        start = {draw.choice(pool): draw.random() for _ in range(draw.choice([0, 1, 300]))}
+        expected = dict(start)
+        held: Mapping[Any, float] = hashed_map(start)
+        kept: list[tuple[Mapping[Any, float], dict[Any, float]]] = []
+        for step in range(3000):
+            key = draw.choice(pool)
+            if draw.random() < 0.45:
+                expected.pop(key, None)
+                held = without_entry(held, key)
+            else:
+                value = draw.random()
+                expected[key] = value
+                held = with_entry(held, key, value)
+            assert isinstance(held, HashedMap)
+            assert len(held) == len(expected) and (key in held) == (key in expected)
+            assert held.get(key) == expected.get(key)
+            if step % 250 == 0:
+                kept.append((held, dict(expected)))
+                assert held == expected and sorted(map(repr, held)) == sorted(map(repr, expected))
+                assert sorted(held.values()) == sorted(expected.values())
+                assert "absent" not in held and held.get("absent", 7) == 7
+        for snapshot, then in kept:
+            assert dict(snapshot.items()) == then and len(list(snapshot)) == len(then), (
+                "a later change reached a snapshot"
+            )
+    with pytest.raises(KeyError):
+        hashed_map({1: "a"})[2]
+    with pytest.raises(TypeError):
+        [] in hashed_map({1: "a"})  # noqa: B015 -- an unhashable key is refused, as a dict refuses it
+
+
+def test_a_hashed_map_change_copies_its_path_not_the_map() -> None:
+    """Flips if one set (a new key, a replaced one) or unset of a hashed map of 100,000 keys makes anew more than its
+    leaf (at most 64 keys, 65 split 32 ways) and one 33-slot tuple a level above it (a map replaced whole copies all
+    100,000), or changes the map before."""
+    size = 100_000
+    bound = 2 * 64 + 33 * (math.ceil(math.log(size, 32)) + 1)
+    held = hashed_map((key * 2, key) for key in range(size))
+    draw = random.Random(7)
+    worst = 0
+    for step in range(400):
+        key = draw.randrange(4 * size)
+        changed = held.unset(key) if step % 2 else held.set(key, -step)
+        worst = max(worst, _hashed_made(held, changed))
+        held = changed
+    added = held.set(-1, 0)
+    assert -1 not in held and -1 in added
+    assert worst <= bound, f"one change made {worst} keys and slots anew at {size} keys; bound {bound}"
+    assert held.unset(-5) is held, "unsetting a key not held is no change"
+
+
+def test_a_hashed_map_keeps_only_its_live_keys_however_long_it_changes() -> None:
+    """Flips if 200,000 random sets and unsets over a map of 100,000 keys leave it storing more than twice its live
+    keys, or a lookup's depth grows with the changes. The log-structured map before it (``logged``) failed this at the
+    0.96.6 base: the same changes left it 50 chunks and 272,420 stored slots for 125,581 live keys (2.17x), growing for
+    as long as it changed; this map stores 160,462 (1.28x, 2026-12-03)."""
+    size = 100_000
+    held = hashed_map(((key,), key) for key in range(size))
+    depth = _hashed_depth(held.root)
+    draw = random.Random(11)
+    for step in range(200_000):
+        key = (draw.randrange(2 * size),)
+        held = held.unset(key) if draw.random() < 0.3 else held.set(key, step)
+    assert _hashed_stored(held) <= 2 * len(held), f"{_hashed_stored(held)} stored for {len(held)} live keys"
+    assert _hashed_depth(held.root) <= depth + 1
+
+
+def test_a_hashed_map_built_whole_matches_one_built_a_key_at_a_time() -> None:
+    """Flips if the one-pass build (:func:`hashed_map` of many entries) holds otherwise than the same entries set one at
+    a time (the same trie, node for node, since only sets made it), keeps a key given twice other than at its last
+    value, or leaves the empty map anything but empty."""
+    draw = random.Random(5)
+    pairs: list[tuple[Any, float]] = [(draw.randrange(5000), draw.random()) for _ in range(4000)]
+    pairs += [(key, draw.random()) for key in _COLLIDING]
+    whole = hashed_map(pairs)
+    one_at_a_time: HashedMap[Any, float] = hashed_map()
+    for key, value in pairs:
+        one_at_a_time = one_at_a_time.set(key, value)
+    assert dict(whole) == dict(one_at_a_time) == dict(pairs)
+    assert whole.root == one_at_a_time.root
+    assert len(whole) == len(one_at_a_time) == len(dict(pairs))
+    empty: HashedMap[int, float] = hashed_map()
+    assert dict(empty) == {} and len(empty) == 0 and 3 not in empty
+    assert hashed_map({1: "a"}).unset(1) == {}

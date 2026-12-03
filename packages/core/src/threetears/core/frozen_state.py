@@ -26,8 +26,10 @@ from typing import Any, Final
 
 __all__ = [
     "EMPTY",
+    "HashedMap",
     "SortedMap",
     "frozen",
+    "hashed_map",
     "logged",
     "sorted_map",
     "with_chunk",
@@ -67,7 +69,7 @@ def with_entry[K, V](mapping: Mapping[K, V], key: K, value: V) -> Mapping[K, V]:
     :return: the new snapshot
     :rtype: Mapping
     """
-    if isinstance(mapping, (_LoggedMap, SortedMap)):
+    if isinstance(mapping, (_LoggedMap, SortedMap, HashedMap)):
         return mapping.set(key, value)
     return MappingProxyType({**mapping, key: value})
 
@@ -145,7 +147,7 @@ def without_entry[K, V](mapping: Mapping[K, V], key: K) -> Mapping[K, V]:
     """
     if key not in mapping:
         return mapping
-    if isinstance(mapping, (_LoggedMap, SortedMap)):
+    if isinstance(mapping, (_LoggedMap, SortedMap, HashedMap)):
         return mapping.unset(key)
     return MappingProxyType({held: value for held, value in mapping.items() if held != key})
 
@@ -621,3 +623,248 @@ def logged[K, V](entries: Mapping[K, V] | Iterable[tuple[K, V]] = ()) -> _Logged
     return _LoggedMap(
         (MappingProxyType({key: _Slot(value, False, False) for key, value in whole.items()}),), len(whole)
     )
+
+
+#: the bits of a key's hash one level of a :class:`HashedMap` reads: each inner node has 32 children
+_HASH_BITS: Final = 5
+
+#: one level's bits of a key's hash (``_HASH_BITS`` of them), as a mask
+_HASH_MASK: Final = (1 << _HASH_BITS) - 1
+
+#: where an inner node of a :class:`HashedMap` keeps how many keys are under it: after its 32 children
+_HASH_COUNT: Final = 1 << _HASH_BITS
+
+#: the most keys one leaf of a :class:`HashedMap` holds: one that would hold more is split 32 ways by the next bits of
+#: its keys' hashes. A change copies its leaf (a dict, at most this many keys, copied in C) and one 33-slot tuple a level
+_LEAF_MAX: Final = 64
+
+#: the fewest keys an inner node of a :class:`HashedMap` keeps after a removal: one left with this many or fewer is
+#: gathered back into one leaf, so every inner node stands over more than this many keys and the trie holds its live keys
+#: and a bounded share of tuples over them, however long it changes. A quarter of :data:`_LEAF_MAX`, not just under it:
+#: a node that split at 65 keys is not gathered again by the next removal, and split by the next set
+_LEAF_MIN: Final = _LEAF_MAX // 4
+
+#: the deepest level a :class:`HashedMap` splits a leaf at: past it a 64-bit hash has no bits left to tell keys apart,
+#: and the leaf (a dict) holds them all, as a dict holds keys whose hashes are equal
+_HASH_DEPTH_MAX: Final = -(-64 // _HASH_BITS)
+
+
+def _hashed_built(entries: list[tuple[int, Any, Any]], depth: int) -> Any:  # noqa: ANN401 -- a leaf or inner node
+    """the node holding ``entries`` (each ``(hash, key, value)``, keys distinct) at ``depth``: one leaf when they are
+    at most :data:`_LEAF_MAX` (or no bits are left to split them), else an inner node over 32 parts of them."""
+    made: Any = EMPTY
+    if len(entries) > _LEAF_MAX and depth < _HASH_DEPTH_MAX:
+        shift = _HASH_BITS * depth
+        parts: list[list[tuple[int, Any, Any]]] = [[] for _ in range(_HASH_COUNT)]
+        for entry in entries:
+            parts[(entry[0] >> shift) & _HASH_MASK].append(entry)
+        made = (*(_hashed_built(part, depth + 1) for part in parts), len(entries))
+    elif entries:
+        made = {key: value for _, key, value in entries}
+    return made
+
+
+def _hashed_gathered(node: Any, into: dict[Any, Any]) -> None:  # noqa: ANN401 -- a leaf or inner node
+    """every entry under ``node`` added to ``into`` (the caller's own dict)."""
+    if type(node) is tuple:
+        for child in node[:_HASH_COUNT]:
+            _hashed_gathered(child, into)
+    else:
+        into.update(node)
+
+
+def _hashed_set(node: Any, key: object, value: object, code: int, depth: int) -> tuple[Any, bool]:  # noqa: ANN401
+    """``node`` (at ``depth``; ``code`` the key's hash shifted to this level) with ``key`` set: made anew along the
+    key's path, and whether the key is new under it. A leaf grown past :data:`_LEAF_MAX` comes back split."""
+    if type(node) is tuple:
+        at = code & _HASH_MASK
+        child, added = _hashed_set(node[at], key, value, code >> _HASH_BITS, depth + 1)
+        made: Any = (*node[:at], child, *node[at + 1 : _HASH_COUNT], node[_HASH_COUNT] + added)
+    else:
+        added = key not in node
+        made = {**node, key: value}
+        if added and len(made) > _LEAF_MAX and depth < _HASH_DEPTH_MAX:
+            made = _hashed_built([(hash(held), held, was) for held, was in made.items()], depth)
+    return made, added
+
+
+def _hashed_unset(node: Any, key: object, code: int) -> Any:  # noqa: ANN401 -- a leaf or inner node
+    """``node`` without ``key``, which it holds (``code`` the key's hash shifted to this level): made anew along the
+    key's path, an inner node left with :data:`_LEAF_MIN` keys or fewer gathered into one leaf."""
+    if type(node) is tuple:
+        at = code & _HASH_MASK
+        made: Any = (
+            *node[:at],
+            _hashed_unset(node[at], key, code >> _HASH_BITS),
+            *node[at + 1 : _HASH_COUNT],
+            node[_HASH_COUNT] - 1,
+        )
+        if made[_HASH_COUNT] <= _LEAF_MIN:
+            gathered: dict[Any, Any] = {}
+            _hashed_gathered(made, gathered)
+            made = gathered or EMPTY
+    else:
+        left = dict(node)
+        del left[key]
+        made = left or EMPTY
+    return made
+
+
+def _hashed_leaves(node: Any) -> Iterator[Mapping[Any, Any]]:  # noqa: ANN401 -- a leaf or inner node
+    """the leaves under ``node``."""
+    if type(node) is tuple:
+        for child in node[:_HASH_COUNT]:
+            yield from _hashed_leaves(child)
+    else:
+        yield node
+
+
+class _HashedItems[K, V](ItemsView[K, V]):
+    """a :class:`HashedMap`'s entries, walked leaf by leaf (not a lookup a key)."""
+
+    def __init__(self, held: HashedMap[K, V]) -> None:
+        super().__init__(held)
+        self.held = held
+
+    def __iter__(self) -> Iterator[tuple[K, V]]:
+        return chain.from_iterable(leaf.items() for leaf in _hashed_leaves(self.held.root))
+
+
+class _HashedValues[K, V](ValuesView[V]):
+    """a :class:`HashedMap`'s values, walked leaf by leaf."""
+
+    def __init__(self, held: HashedMap[K, V]) -> None:
+        super().__init__(held)
+        self.held = held
+
+    def __iter__(self) -> Iterator[V]:
+        return chain.from_iterable(leaf.values() for leaf in _hashed_leaves(self.held.root))
+
+
+@dataclass(frozen=True, slots=True, eq=False)
+class HashedMap[K, V](Mapping[K, V]):
+    """a read-only snapshot of a map that grows with rows or keys, read a key at a time: a persistent hash trie. Each
+    inner node is a tuple of 32 children (and how many keys are under it), chosen by five bits of a key's hash a level;
+    each leaf is a dict of at most :data:`_LEAF_MAX` keys, never changed once made. A change makes anew only its key's
+    leaf and the tuples above it (log32(n) of them) and shares every other node with the snapshot before, so a reader
+    holding that snapshot never sees it change, and a change costs log n whatever the map's size or how long it has been
+    changing. What it stores is its live keys and the tuples over them: nothing it let go is kept.
+
+    Its keys are any hashable keys, as a dict's (a key of another type is simply absent). Its order is the trie's,
+    which is no order to rely on (a string's hash differs from process to process): a reader wanting one sorts.
+    :func:`with_entry` and :func:`without_entry` keep one a ``HashedMap``; :func:`hashed_map` builds one in one pass.
+    A map read by range is a :class:`SortedMap`.
+
+    Why, and why this shape (2026-12-03; CPU time, median of 7, on a host shared with other builders, load ~13 on 10
+    cores; 20,000 grants of the MCP grant cache, keys a UUID and a (UUID, str)): the log-structured map before it
+    (``_LoggedMap``, a stack of dict chunks merged while no larger, each at most 4,096 keys) never merged its chunks of
+    4,096 again: over 100,000 keys, 200,000 random sets and unsets left it 50 chunks and 272,420 stored slots for
+    125,581 live keys, growing for as long as it changed (this trie: 160,462, depth 3). Its ``in`` was a dict lookup a
+    chunk, 0.21 us in one chunk. A :class:`SortedMap` holds memory bounded but bisects a node a level in Python: an
+    ``in`` 2.75 us, 13x, too slow for the check the grant cache runs on every request. A classic bitmap trie (one key a
+    leaf, a popcount a level) read one in 0.95 us and built 20,000 in 181 ms. This trie, its leaves dicts: an ``in``
+    0.28 us (a hash, a tuple index a level, a dict lookup in C), a change the same as the logged map's (a grant moved
+    across two maps 11.4 us), 20,000 built in 34 ms for the two maps (the logged map: 21 ms), and the fake KV bucket's
+    33,786-write refill in 235 ms (logged 407, sorted 410). Leaves of 16 to 1,024 keys measured alike but at the ends
+    (16: an ``in`` 0.39 us; 1,024: a change 4x), so 64.
+    """
+
+    root: Any = EMPTY
+    _size: int = 0
+
+    def _leaf_of(self, key: object) -> Mapping[Any, Any]:
+        """the leaf ``key`` belongs in."""
+        node = self.root
+        code = hash(key)
+        while type(node) is tuple:
+            node = node[code & _HASH_MASK]
+            code >>= _HASH_BITS
+        leaf: Mapping[Any, Any] = node
+        return leaf
+
+    def __getitem__(self, key: K) -> V:
+        value: V = self._leaf_of(key)[key]
+        return value
+
+    def __contains__(self, key: object) -> bool:
+        # the walk written out, not a call of _leaf_of: this is the check an MCP grant runs on every request
+        node = self.root
+        code = hash(key)
+        while type(node) is tuple:
+            node = node[code & _HASH_MASK]
+            code >>= _HASH_BITS
+        held: bool = key in node
+        return held
+
+    def get(self, key: K, default: Any = None) -> Any:
+        """``key``'s value, or ``default`` when it is not held: one walk, no exception.
+
+        :param key: the key
+        :ptype key: Any
+        :param default: what to answer when it is not held
+        :ptype default: Any
+        :return: the value, or ``default``
+        :rtype: Any
+        """
+        return self._leaf_of(key).get(key, default)
+
+    def __iter__(self) -> Iterator[K]:
+        return chain.from_iterable(_hashed_leaves(self.root))
+
+    def __len__(self) -> int:
+        return self._size
+
+    def items(self) -> ItemsView[K, V]:
+        """the entries, in the trie's order.
+
+        :return: a view of them
+        :rtype: ItemsView
+        """
+        return _HashedItems(self)
+
+    def values(self) -> ValuesView[V]:
+        """the values, in their keys' order.
+
+        :return: a view of them
+        :rtype: ValuesView
+        """
+        return _HashedValues(self)
+
+    def set(self, key: K, value: V) -> HashedMap[K, V]:
+        """this map with ``key`` set to ``value``.
+
+        :param key: the key
+        :ptype key: Any
+        :param value: its value
+        :ptype value: Any
+        :return: the new snapshot
+        :rtype: HashedMap
+        """
+        root, added = _hashed_set(self.root, key, value, hash(key), 0)
+        return HashedMap(root, self._size + 1 if added else self._size)
+
+    def unset(self, key: K) -> HashedMap[K, V]:
+        """this map without ``key`` (the same one when it holds no ``key``).
+
+        :param key: the key
+        :ptype key: Any
+        :return: the new snapshot
+        :rtype: HashedMap
+        """
+        made = self
+        if key in self:
+            made = HashedMap(_hashed_unset(self.root, key, hash(key)), self._size - 1)
+        return made
+
+
+def hashed_map[K, V](entries: Mapping[K, V] | Iterable[tuple[K, V]] = ()) -> HashedMap[K, V]:
+    """a :class:`HashedMap` of ``entries`` (a key given twice keeps its last value, as a dict does), built in one pass:
+    each key hashed once and every node made once, not one change a key.
+
+    :param entries: a mapping, or its (key, value) pairs
+    :ptype entries: Mapping | Iterable[tuple]
+    :return: the snapshot
+    :rtype: HashedMap
+    """
+    whole = dict(entries)
+    return HashedMap(_hashed_built([(hash(key), key, value) for key, value in whole.items()], 0), len(whole))
