@@ -27,7 +27,8 @@ from threetears.core.collections import delta_fold  # noqa: E402
 from threetears.core.collections.copy_follower import FollowedTable  # noqa: E402
 from threetears.core.collections.delta_files import TableDelta, versioned_write_id, write_delta_file  # noqa: E402
 from threetears.core.collections.delta_fold import DeltaFolds, FoldedTable, fold_round  # noqa: E402
-from threetears.core.collections.delta_recreate import DeltaRecreator, _Request  # noqa: E402
+from threetears.core.collections.delta_recreate import DeltaRecreateRequester, DeltaRecreator  # noqa: E402
+from threetears.nats.errors import RequestError  # noqa: E402
 from threetears.core.collections.schema_backed import (  # noqa: E402
     BIGINT_TYPE,
     DATETIMETZ_TYPE,
@@ -234,11 +235,22 @@ async def test_the_writer_answers_the_ask_through_its_recreator_and_an_older_wri
     """Flips if the ask's body is not one a 0.96.5 writer reads as an ask for the table's full (``want: full``, no
     states, no file: it answers ``present``, which tells the copy the ask is not known), or if a 0.96.6 writer ever
     answers it ``present`` rather than through its fold."""
-    body = _Request(table=_TABLE, file="", epoch="", full=True, ranged=_STATE).encode()
-    shape = json.loads(body)
-    assert shape == {"table": _TABLE, "want": "full", "range": _STATE}, "a 0.96.5 writer decodes this as a full's ask"
-    decoded = _Request.decode(body)
-    assert decoded.full and decoded.ranged == _STATE and not decoded.states
+
+    class _Sent:
+        """the copy's transport: keeps the body it sends, and answers as no transport would (the copy hears failed)."""
+
+        def __init__(self) -> None:
+            self.bodies: list[bytes] = []
+
+        async def request_raw(self, *, subject: Any, payload: bytes, timeout: Any = None) -> bytes:
+            self.bodies.append(payload)
+            raise RequestError("kept, not sent")
+
+    sent = _Sent()
+    assert await DeltaRecreateRequester(sent, "deployment").ranged_part(_TABLE, _STATE) == "failed"
+    [body] = sent.bodies
+    # what a 0.96.5 writer decodes as an ask for the table's full: want full, no states, no file (it ignores range)
+    assert json.loads(body) == {"table": _TABLE, "want": "full", "range": _STATE}
 
     class _Folds:
         def __init__(self) -> None:
