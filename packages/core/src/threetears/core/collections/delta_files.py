@@ -2362,7 +2362,8 @@ class _OwnDeltaSaves:
         """hand a fold each (file, epoch) of :meth:`wrote_landed_nothing` of ``tables``, oldest first, and forget them
         here: the fold dooms each (decision 54), deleting it only once the current and the previous full both cover it
         by its name and every copy's beat, read right before the delete, is past the epoch. A fold that keeps its files
-        (``"keep"``) takes them too, and deletes nothing.
+        (``"keep"``) deletes them the same way (Pace's ruling, 2026-12-03: no row of them landed, so they are no
+        history; ``DeltaFolds._doom``), and every other file it keeps.
 
         :param tables: the tables the fold folds
         :ptype tables: Collection[str]

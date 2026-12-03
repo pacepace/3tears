@@ -135,9 +135,19 @@ in every full until the log's retention passed the table's states.
 
 **Fixed:** a file of a load that landed nothing that a restarted writer skips, at its start's walk or once its
 registry hears the record later, was never deleted: the orphan sweep is ruled out for it, and nothing else took it. It
-is now doomed at that record's epoch (the newest heard past the walk's, else the walk's own) and deleted, in delete
-mode, exactly as such a file heard in steady state: once both fulls cover it by name and every copy is past the
-record. Kept (retention `keep`), nothing is deleted.
+is now doomed at that record's epoch (the newest heard past the walk's, else the walk's own) and deleted exactly as
+such a file heard in steady state: once both fulls cover it by name and every copy is past the record.
+
+**Changed:** a fold that keeps its delta files (retention `keep`, the reports pod's) now deletes the file of a failed
+load whose record says nothing of it landed (the pod's file kept for that record, and the writer's empty confirm of
+it), by the same rule delete mode uses: both fulls cover it by name, nothing in use names it, it is not in flight, and
+every live copy's beat, read right before the delete, is past the record's epoch. No row of such a file reached L3, so
+it is no history; kept, each failed load's file stayed on the volume for ever, as large as every row its request sent
+(Pace's ruling, 2026-12-03; design decision 51's exception). Everything else `keep` kept it still keeps: every file
+whose rows landed, and every orphan whose commit's reply was lost. A fold given no copies' positions (`copies=None`)
+deletes nothing. A delete the volume fails keeps the file for the next round, counted by
+`delta_fold_deltas_kept_total{why="volume_error"}` (in delete mode it used to raise out of the round). Each such
+delete is counted by `delta_fold_landed_nothing_deleted_total{table,retention}`.
 
 **Fixed:** a process holds four capped lists of its own saves (orphans, files awaiting their record, records saying a
 load landed nothing, files of loads that landed nothing held for the fold), each letting its oldest names go past its

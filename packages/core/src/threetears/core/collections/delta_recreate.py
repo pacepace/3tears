@@ -47,7 +47,7 @@ rule then applies it, which changes nothing. A copy of 0.96.6 applies such a rec
 never waits on (``CopyFollower``: the rolling upgrade's migrate step, so a 0.96.5 writer holding the file waiting to
 be confirmed hears of it). The fold is not told: the file holds nothing to fold, and the writer's fold never waits for
 such a file (``DeltaFolds``). The file is handed to the fold's deletes instead
-(``OWN_DELTA_SAVES.wrote_landed_nothing``): deleted, where the fold deletes, only once every copy's position is past
+(``OWN_DELTA_SAVES.wrote_landed_nothing``): deleted, whatever the fold's retention (``"keep"`` too: ``DeltaFolds._doom``), only once every copy's position is past
 the record's epoch (decision 54), never by the orphan sweep, which took it with no regard for a copy built before the
 rule still waiting to read it. Why (2026-12-03): told to the fold, the file raced the sweep of
 the request's own file, and a round that took a swept file would fail every retry. Before it every stopped load's

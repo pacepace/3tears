@@ -260,8 +260,8 @@ the browser.
     confirmed, to be removed once no 0.96.5 writer can run (open question 4). The writer, asked, writes the file again
     empty under its name, marked confirmed, reading nothing from L3 or from the file; its fold never folds such a file,
     never waits for it, and lists it open in no full. The pod that saved the file keeps it while any record may name it
-    (rows committed, a COMMIT in doubt, or a file begun); such a file is deleted only in delete mode and only once every
-    copy's beat is past the record's epoch (decision 54), never by the orphan sweep, since a copy older than 0.96.6 may
+    (rows committed, a COMMIT in doubt, or a file begun); such a file is deleted, in keep mode too (decision 51's
+    exception, 2026-12-03), only once every copy's beat is past the record's epoch (decision 54), never by the orphan sweep, since a copy older than 0.96.6 may
     still be waiting to read it. A record whose outcome is absent or names rows that may have landed is read as before:
     the writer reads the request's keys from L3 by key once and confirms the file. A load the hub answers
     `LOAD_FILES_BUSY` ran nothing and has no record: the pod raises it (`LoadFilesBusyError`) and its file is an orphan
@@ -271,8 +271,8 @@ the browser.
     file's newest), or lets it go once its registry hears that record later; neither path used to doom it, and the
     orphan sweep is ruled out for it, so in delete mode it stayed on the volume for ever. Either way it is now doomed at
     that record's epoch (the newest heard past the walk's, else the walk's own) and deleted exactly as such a file heard
-    in steady state: once both fulls cover it by its name and every copy's beat is past the record. Kept mode deletes
-    nothing. The confirm path is otherwise unchanged. Each of the process's capped holds of its own saves (orphans,
+    in steady state: once both fulls cover it by its name and every copy's beat is past the record, in keep mode too
+    (decision 51's exception, 2026-12-03). The confirm path is otherwise unchanged. Each of the process's capped holds of its own saves (orphans,
     files awaiting their record, records saying a load landed nothing, files of such loads held for the fold) logs at
     WARNING and counts (`delta_files_own_saves_let_go_total{held}`) every name it lets go past its bound.
 44. **A bulk load writes its intent before its first commit** (Pace, 2026-11-23). The hub writes the unconfirmed
@@ -339,6 +339,19 @@ the browser.
     time travel; a later plan moves old ones to cold storage. Kept, the fold deletes only its own scratch: manifests
     and parts no manifest in use names, temporary files of writes that died, and its rebuild's and recovery's work
     files. `"delete"` deletes a covered file only once no copy can need it (decision 54).
+    **Amended 2026-12-03 (Pace's ruling, 0.96.6): keep mode deletes the files of failed loads that landed nothing.** A
+    failed load's file whose record says nothing of it landed (none committed, no COMMIT in doubt: the pod's file kept
+    for that record, and the writer's empty confirm of it) is deleted in keep mode too, once no copy needs it: by
+    decision 54's rule exactly (both fulls cover it by its name, nothing in use names it, it is not in flight, and every
+    live copy's beat, read right before the delete, is past the record's epoch). Why keep still keeps everything else:
+    keep exists so a lagging copy finds the file its next epoch names and so the files are the history of what landed.
+    Such a file holds no row that reached L3, so it is no history, and once every copy is past its record no copy reads
+    it; kept, each failed load's file stayed on the volume for ever, as large as every row its request sent. Every
+    other file stays in keep mode: a file whose rows landed (history), and an orphan whose commit's reply was lost (it
+    may have landed, and a record naming it must find it). A fold given no copies' positions deletes nothing, and a
+    delete the volume fails (any error but "not there") keeps the file for the next round
+    (`delta_fold_deltas_kept_total{why="volume_error"}`); each such delete is counted
+    (`delta_fold_landed_nothing_deleted_total{table,retention}`).
 
 52. **A whole-table reload never stalls another table's copy** (Pace, 2026-11-24). On a local burst replay (one
     reports pod) writer commit to copy publish was a median 0.5 s with no reload between and a median 9.4 s, up to
@@ -403,7 +416,8 @@ taken from the notes) is no longer needed once this lands, since nothing expires
     incarnation. A beat behind keeps that file only. (c) A copy that finds a file gone asks the writer as before; the
     writer answers `covered` (no L3 read, nothing written) when the current full covers it, and the copy, on that
     answer, stops asking and waits for a full at or past the file's epoch, never reading L3. Keep mode is unchanged: no
-    delta file is ever deleted. **The fallback loads only the touched states** (Pace, 2026-11-25; 3tears
+    delta file is ever deleted, but a failed load's file whose record says nothing of it landed, by this same rule
+    (decision 51's exception, 2026-12-03). **The fallback loads only the touched states** (Pace, 2026-11-25; 3tears
     `work/0950-covered-load`). On `covered`, or a lost file of a commit too big to list, the copy waits for a full
     holding the file's epoch and loads from it only the parts of the states the commit wrote, never the whole table and
     never L3: the copy's rows of those states leave and the parts' rows go in, in one change staged beside the passes

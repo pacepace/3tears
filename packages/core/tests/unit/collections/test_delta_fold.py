@@ -1965,32 +1965,25 @@ async def test_a_restarted_writer_never_holds_open_a_stopped_load_that_landed_no
     await writer.folds.close()
 
 
-@pytest.mark.parametrize("retention", ["delete", "keep"])
-@pytest.mark.parametrize("held_by", ["pod_kept", "writer_confirmed_empty"])
-async def test_a_file_of_a_load_that_landed_nothing_is_deleted_only_once_every_copy_is_past_its_record(
-    tmp_path: Path, workers: ProcessWorkers, held_by: str, retention: DeltaRetention
-) -> None:
-    """Flips if a stopped load's file whose record says nothing landed (the pod's file kept for that record, or the
-    writer's empty confirm of it) is deleted while a copy is not yet past the record's epoch. 0.96.6 beside 0.96.5: an
-    old copy ignores the outcome, waits for the file and asks; answered ``recreated`` after the empty confirm, it reads
-    the file next, and a fold round's orphan sweep in between left it missing, never asked again (it was answered), and
-    holding the load's states until it restarted. Flips too if, deleting, the file is never deleted once every copy is
-    past the record (decision 54's rule as it stands), or if a fold that keeps its files (decision 51) deletes it."""
+async def _landed_nothing_load(
+    root: Path, workers: ProcessWorkers, held_by: str, retention: DeltaRetention, copies: SetCopies
+) -> tuple[_Writer, str, str]:
+    """a writer with one commit folded, then a stopped load's file whose record says nothing of it landed, held as
+    ``held_by`` says: the pod's file kept for that record, heard by this process's registry, or the writer's empty
+    confirm of it answering a 0.96.5 copy's ask. Returns the writer, the file and the record's epoch."""
     schema = _votes_schema()
-    copies = SetCopies({"old": {"votes": "inc:1"}})  # a 0.96.5 copy, still waiting on the record's file
-    _first_full(tmp_path, "votes")
+    _first_full(root, "votes")
     writer = _Writer(
-        tmp_path,
+        root,
         schema,
-        DeltaFolds(
-            tmp_path, [FoldedTable.of(schema, scope=_SCOPE)], retention=retention, workers=workers, copies=copies
-        ),
+        DeltaFolds(root, [FoldedTable.of(schema, scope=_SCOPE)], retention=retention, workers=workers, copies=copies),
     )
     writer.write_open = False
     await _one_write_each(writer, 1)
     writer.version += 1
     loaded = writer.save(_votes("TX", range(1000, 1008), 2))  # the stopped load's file: no commit of it landed
-    stop = f"inc:{len(writer.files)}"
+    writer.files.remove(loaded)
+    stop = f"inc:{writer.count}"
     if held_by == "pod_kept":
         # kept for the hub's record, which this process's registry then hears saying nothing landed
         OWN_DELTA_SAVES.settled([loaded], landed=True, nothing_landed=True)
@@ -2009,16 +2002,79 @@ async def test_a_file_of_a_load_that_landed_nothing_is_deleted_only_once_every_c
         followed = FollowedTable(
             name="votes", key=tuple(schema.pk_columns), columns=tuple(schema.columns), delta_files=True
         )
-        recreator = DeltaRecreator([followed], _L3({"votes": []}, {"votes": ("state", "geo_id")}), log, root=tmp_path)
+        recreator = DeltaRecreator([followed], _L3({"votes": []}, {"votes": ("state", "geo_id")}), log, root=root)
         assert await recreator.recreate("votes", loaded, stop) == "recreated", "the old copy's ask"
+    return writer, loaded, stop
+
+
+def _landed_nothing_deleted(retention: DeltaRetention) -> float:
+    return (
+        REGISTRY.get_sample_value("delta_fold_landed_nothing_deleted_total", {"table": "votes", "retention": retention})
+        or 0.0
+    )
+
+
+@pytest.mark.parametrize("retention", ["delete", "keep"])
+@pytest.mark.parametrize("held_by", ["pod_kept", "writer_confirmed_empty"])
+async def test_a_file_of_a_load_that_landed_nothing_is_deleted_only_once_every_copy_is_past_its_record(
+    tmp_path: Path, workers: ProcessWorkers, held_by: str, retention: DeltaRetention
+) -> None:
+    """Flips if a stopped load's file whose record says nothing landed (the pod's file kept for that record, or the
+    writer's empty confirm of it) is deleted while a copy is not yet past the record's epoch. 0.96.6 beside 0.96.5: an
+    old copy ignores the outcome, waits for the file and asks; answered ``recreated`` after the empty confirm, it reads
+    the file next, and a fold round's orphan sweep in between left it missing, never asked again (it was answered), and
+    holding the load's states until it restarted. Flips too if the file is never deleted once every copy is past the
+    record (decision 54's rule as it stands), whatever the retention: under ``"keep"`` too (Pace's ruling, 2026-12-03:
+    no row of it landed, so it is no history; kept, every failed load's file stayed on the volume for ever). And flips
+    if, keeping, the fold deletes anything else: an orphan whose commit's reply was lost (it may have landed) beside
+    it, or any file whose rows landed (decision 51's history)."""
+    copies = SetCopies({"old": {"votes": "inc:1"}})  # a 0.96.5 copy, still waiting on the record's file
+    writer, loaded, stop = await _landed_nothing_load(tmp_path, workers, held_by, retention, copies)
+    # a commit whose reply was lost: it may have landed, so a record naming its file must find it
+    lost = writer.save(_votes("TX", range(5), 5))
+    writer.files.remove(lost)
+    OWN_DELTA_SAVES.settled([lost], landed=False)
+    deleted = _landed_nothing_deleted(retention)
 
     # fold rounds while the old copy is still behind the record: both fulls come to cover the file by its name
     await _one_write_each(writer, 3)
     assert (tmp_path / loaded).exists(), "a copy not past the record still finds the file it was answered for"
     copies.set({"old": {"votes": "inc:99"}})
     await _one_write_each(writer, 1)
-    assert (tmp_path / loaded).exists() is (retention == "keep"), "deleted once every copy is past it, when deleting"
+    assert not (tmp_path / loaded).exists(), "deleted once every copy is past it, kept or not"
+    assert _landed_nothing_deleted(retention) == deleted + 1
     assert (loaded, stop) not in OWN_DELTA_SAVES.landed_nothing, "taken by the fold"
+    if retention == "keep":
+        assert (tmp_path / lost).exists(), "an orphan whose commit may have landed is kept"
+        assert all((tmp_path / file).exists() for file in writer.files), "every file whose rows landed is kept"
+    await writer.folds.close()
+
+
+async def test_a_volume_error_on_the_delete_of_a_file_of_a_load_that_landed_nothing_keeps_it_for_the_next_round(
+    tmp_path: Path, workers: ProcessWorkers, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Flips if a delete the volume fails (EIO, not "not there") is read as the file gone: the fold would forget it and
+    it would stay on the volume for ever, the leak a fold that keeps its files (Pace's ruling, 2026-12-03) now ends; or
+    if the failure ends the fold's rounds. The file is kept and deleted at a later round once the volume answers."""
+    copies = SetCopies({"old": {"votes": "inc:99"}})
+    writer, loaded, _ = await _landed_nothing_load(tmp_path, workers, "pod_kept", "keep", copies)
+    unlink = Path.unlink
+
+    def failing_unlink(path: Path, missing_ok: bool = False) -> None:
+        if path == tmp_path / loaded:
+            raise OSError(errno.EIO, "Input/output error", str(path))
+        unlink(path, missing_ok=missing_ok)
+
+    monkeypatch.setattr(Path, "unlink", failing_unlink)
+    kept = REGISTRY.get_sample_value("delta_fold_deltas_kept_total", {"table": "votes", "why": "volume_error"}) or 0.0
+    await _one_write_each(writer, 3)
+    assert (tmp_path / loaded).exists(), "a delete the volume failed is no file gone"
+    assert (
+        REGISTRY.get_sample_value("delta_fold_deltas_kept_total", {"table": "votes", "why": "volume_error"}) or 0.0
+    ) > kept
+    monkeypatch.setattr(Path, "unlink", unlink)
+    await _one_write_each(writer, 1)
+    assert not (tmp_path / loaded).exists(), "the next round's delete, the volume answering again"
     await writer.folds.close()
 
 
@@ -2128,12 +2184,13 @@ def _ahead(token: str) -> str:
 async def test_a_stopped_load_s_file_a_restarted_writer_leaves_out_is_deleted_once_every_copy_is_past_its_record(
     tmp_path: Path, workers: ProcessWorkers, monkeypatch: pytest.MonkeyPatch, path: str, retention: DeltaRetention
 ) -> None:
-    """Flips if, deleting, the file of a stopped load whose record says nothing of it landed is never deleted when a
+    """Flips if the file of a stopped load whose record says nothing of it landed is never deleted, whatever the
+    retention (``"keep"`` too: Pace's ruling, 2026-12-03, no row of it landed so it is no history), when a
     restarted writer left it out (its start's walk read the stop record, or its registry heard it first) or let it go
     after the walk (heard after): no path doomed such a file, the orphan sweep is ruled out on purpose (a copy older
     than 0.96.6 may still read it), so every writer restart during a stopped load left its file on the volume for
     ever. Doomed at the stop record's epoch, it is kept while a copy is behind that record and deleted once every copy
-    is past it, as a file heard so in steady state is; a fold that keeps its files (decision 51) deletes nothing."""
+    is past it, as a file heard so in steady state is."""
     bus = FakeNatsClient()
     source, reader = EpochGenerationSource(bus), EpochGenerationReader(bus)
     await source.advance_with_change("votes", [ChangedRow(ids=["TX", "0"])])
@@ -2208,7 +2265,7 @@ async def test_a_stopped_load_s_file_a_restarted_writer_leaves_out_is_deleted_on
     assert loaded not in folds.unfolded, "never folded: its rows never reached L3"
     copies.set({"old": {"votes": _ahead(stop), "runs": _ahead(runs_head)}})
     await commit(18)
-    assert (tmp_path / loaded).exists() is (retention == "keep"), "deleted once every copy is past it, when deleting"
+    assert not (tmp_path / loaded).exists(), "deleted once every copy is past it, kept or not"
     assert not {row["geo_id"] for row in _held(tmp_path, "votes")} & set(range(1000, 1008))
     await folds.close()
 

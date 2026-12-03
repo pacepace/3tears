@@ -53,7 +53,9 @@ files, every part and manifest no current or previous manifest names (a reader h
 written only for the next manifest of the one writer of the term) and a temporary file a write that died left, and the
 rebuild's and recovery's work files beside the fulls. With ``"keep"`` (the reports pod's) nothing else: no delta file
 is deleted by the fold, its rebuild or its recovery, so a copy that lags its writer always finds the file its next
-epoch names, and the files stay as history. With ``"delete"``, also each delta the new full covers (every state it
+epoch names, and the files stay as history. One exception (Pace's ruling, 2026-12-03): the file of a failed load
+whose record says nothing of it landed is deleted under ``"keep"`` too, by decision 54's rule as delete mode deletes
+(:meth:`DeltaFolds._doom`'s ``landed_nothing``). With ``"delete"``, also each delta the new full covers (every state it
 held is folded past it) and every orphan delta file this process saved for a commit that did not land (:data:`~threetears.core.collections.delta_files.OWN_DELTA_SAVES`,
 :func:`~threetears.core.collections.delta_files.sweep_orphan_delta_files`), opened by its name: no directory is listed
 and no file's time compared with the writer's clock, so a file of work in flight, this writer's or another's, is never
@@ -293,13 +295,15 @@ _REBUILD_VOLUME_ERRORS = counter(
 #: covered delta files deleted once every copy was past them (decision 54), by table
 _DELETED = counter(
     "delta_fold_deltas_deleted_total",
-    description="covered delta files the fold deleted (retention delete), by table: each covered by the current and "
-    "the previous full, and every live copy past it, its beats read right before",
+    description="covered delta files the fold deleted (retention delete; under keep only failed loads' files whose "
+    "records say nothing landed), by table: each covered by the current and the previous full, and every live copy "
+    "past it, its beats read right before",
     label_names=("table",),
 )
 
 #: covered delta files kept at a delete's look, by table and why: ``behind`` (a copy lags it: that file kept),
-#: ``starting``, ``unreadable``, ``read_failed``, ``missing_table``, ``other_incarnation`` (every file kept that round)
+#: ``starting``, ``unreadable``, ``read_failed``, ``missing_table``, ``other_incarnation``, ``volume_error`` (every file
+#: kept that round)
 _FULL_DELETES_KEPT = counter(
     "delta_fold_full_deletes_kept_total",
     description="rounds that deleted no file of the fulls because the copies' beats (their pins on fulls being read) "
@@ -307,9 +311,19 @@ _FULL_DELETES_KEPT = counter(
 )
 _DELETES_KEPT = counter(
     "delta_fold_deltas_kept_total",
-    description="covered delta files the fold kept at a delete's look (retention delete), by table and why: behind "
-    "keeps the file; starting, unreadable, read_failed, missing_table, other_incarnation keep every file that round",
+    description="covered delta files the fold kept at a delete's look, by table and why: behind keeps the file; "
+    "starting, unreadable, read_failed, missing_table, other_incarnation, volume_error keep every file that round",
     label_names=("table", "why"),
+)
+
+#: files of failed loads whose records say nothing of them landed, deleted once every copy was past the record
+#: (decision 54's rule), by table and the fold's retention: under ``"keep"`` the only delta files it deletes
+_LANDED_NOTHING_DELETED = counter(
+    "delta_fold_landed_nothing_deleted_total",
+    description="files of failed loads whose records say nothing of them landed, deleted by the fold once both fulls "
+    "covered them and every live copy was past the record, by table and retention (under keep, the only delta files "
+    "deleted)",
+    label_names=("table", "retention"),
 )
 
 #: delta files a restarted writer re-learned from the epoch log (:meth:`DeltaFolds.start`), by table
@@ -966,6 +980,11 @@ class DeltaFolds:
         #: each doomed file's epoch, where the fold heard it (a commit told): what every copy must be past before it goes
         #: (decision 54). A read-only snapshot replaced whole, of the doomed files alone
         self._doomed_epochs: Mapping[str, str] = MappingProxyType({})
+        #: each file of a failed load whose record says nothing of it landed, doomed (:meth:`_doom`'s
+        #: ``landed_nothing``), and that record's epoch: deleted by decision 54's rule whatever the retention, the only
+        #: delta files deleted under ``"keep"``. Held apart from the doomed files, which a keeping round answers empty.
+        #: A read-only snapshot replaced whole
+        self._doomed_landed_nothing: Mapping[str, str] = MappingProxyType({})
         self._round: asyncio.Task[None] | None = None
         #: fold rounds failed in a row: each is tried again after a wait doubling with it (``retry_waits``)
         self._failed_rounds = 0
@@ -1418,8 +1437,8 @@ class DeltaFolds:
                 # record's epoch (_doom_landed_nothing; delta_recreate's "A stopped load known to have landed nothing")
                 # or whose record saying so this process heard already, past the generation the walk read (a writer
                 # restarted while the load still ran; its registry heard the hub's record of the stop meanwhile).
-                # Doomed at that record's epoch, as a file heard so in steady state is: deleted, when the fold deletes,
-                # only once every copy is past the record (decision 54). Why: left out and never doomed, no path ever
+                # Doomed at that record's epoch, as a file heard so in steady state is: deleted, whatever the retention
+                # (the ruling in _doom), only once every copy is past the record (decision 54). Why: left out and never doomed, no path ever
                 # deleted it (the orphan sweep is ruled out, as _doom_landed_nothing says), so each writer restart
                 # during a stopped load left its file on the volume for ever
                 heard = OWN_DELTA_SAVES.records_landed_nothing
@@ -1432,11 +1451,11 @@ class DeltaFolds:
                         stopped[file] = said
                 landed_nothing = [file for file in waiting if file in stopped]
                 if landed_nothing:
-                    self._doom(tuple(sorted(landed_nothing)), stopped)
+                    self._doom(tuple(sorted(landed_nothing)), stopped, landed_nothing=True)
                     log.warning(
                         "a restarted writer left out stopped load requests' files whose records say nothing of them "
-                        "landed: nothing of them is folded and nothing waits for them; each is deleted (retention "
-                        "delete) once every copy is past its record",
+                        "landed: nothing of them is folded and nothing waits for them; each is deleted once every "
+                        "copy is past its record",
                         extra={
                             "extra_data": {
                                 "table": name,
@@ -1877,12 +1896,12 @@ class DeltaFolds:
         if not gone:
             return
         self._unconfirmed = tuple(item for item in self._unconfirmed if item.file not in gone)
-        # doomed at the record that says so, as at the start's walk: deleted (retention delete) once every copy is past
-        # it, never left on the volume for ever
-        self._doom(tuple(sorted(gone)), gone)
+        # doomed at the record that says so, as at the start's walk: deleted, whatever the retention (the ruling in
+        # _doom), once every copy is past it, never left on the volume for ever
+        self._doom(tuple(sorted(gone)), gone, landed_nothing=True)
         log.warning(
             "a writer let go of failed load requests' files it held waiting to be confirmed: a newer record says "
-            "nothing of each landed; each is deleted (retention delete) once every copy is past that record",
+            "nothing of each landed; each is deleted once every copy is past that record",
             extra={
                 "extra_data": {"files": sorted(gone)[:20], "count": len(gone), "retention": self.retention},
             },
@@ -1891,10 +1910,10 @@ class DeltaFolds:
     def _doom_landed_nothing(self) -> None:
         """take each file of a load that landed nothing this process kept for its record or wrote empty as the
         writer's confirm (:meth:`~threetears.core.collections.delta_files._OwnDeltaSaves.take_landed_nothing`), of the
-        tables this fold folds, and doom it at its record's epoch (:meth:`_doom`): deleted, when the fold deletes, only
-        by decision 54's rule as it stands (both fulls cover it by its name, nothing in use names it, it is not in
-        flight, and every copy's beat, read right before, is past the epoch). Kept (``"keep"``), nothing is deleted.
-        The owner's, at the end of each round.
+        tables this fold folds, and doom it at its record's epoch (:meth:`_doom`): deleted, whatever the retention
+        (``"keep"`` too: the ruling in :meth:`_doom`), only by decision 54's rule as it stands (both fulls cover it by
+        its name, nothing in use names it, it is not in flight, and every copy's beat, read right before, is past the
+        epoch). The owner's, at the end of each round.
 
         Why not the orphan sweep (0.96.6 rolling upgrade): the sweep deletes with no regard for copies. A copy older
         than 0.96.6 ignores the record's outcome, waits for the file and asks the writer, which writes it empty and
@@ -1908,7 +1927,9 @@ class DeltaFolds:
         taken = OWN_DELTA_SAVES.take_landed_nothing(self.tables)
         if not taken:
             return
-        self._doom(tuple(sorted({file for file, _ in taken})), {file: epoch for file, epoch in taken})
+        self._doom(
+            tuple(sorted({file for file, _ in taken})), {file: epoch for file, epoch in taken}, landed_nothing=True
+        )
         log.info(
             "files of loads that landed nothing are deleted only once every copy is past their records",
             extra={
@@ -3521,24 +3542,42 @@ class DeltaFolds:
                     count += keys.num_rows
         return count
 
-    def _doom(self, files: Sequence[str], tokens: Mapping[str, str]) -> None:
+    def _doom(self, files: Sequence[str], tokens: Mapping[str, str], *, landed_nothing: bool = False) -> None:
         """remember ``files`` as covered delta files to delete once every copy is past them (decision 54), and each
-        doomed or reused file's epoch where ``tokens`` names it. Kept (``retention="keep"``), nothing is remembered.
+        doomed or reused file's epoch where ``tokens`` names it. Kept (``retention="keep"``), nothing is remembered,
+        but the files of ``landed_nothing``.
+
+        **The one exception to "keep"** (Pace's ruling, 2026-12-03; ``docs/design-pod-delta-files.md`` decision 51).
+        With ``landed_nothing`` each of ``files`` is a failed load's file whose record (its epoch in ``tokens``) says
+        nothing of it landed: none committed, no COMMIT in doubt. It is remembered whatever the retention and deleted
+        by the same rule as any covered file (:meth:`_delete_covered`: both fulls cover it by name, nothing in use
+        names it, not in flight, every copy's beat past the record's epoch), so a copy older than 0.96.6 still waiting
+        to read it keeps it. Why "keep" lets it go: "keep" keeps a delta file so a lagging copy finds the file its next
+        epoch names and as the history of what landed. Such a file holds no row that reached L3, so it is no history,
+        and once every copy is past its record no copy needs it; kept, each failed load's file stayed on the volume for
+        ever, as large as every row its request sent. Every other file under "keep" stays: a file whose rows landed is
+        history, and an orphan whose commit's reply was lost may have landed (``sweep_orphan_delta_files``).
 
         :param files: the files newly covered
         :ptype files: Sequence[str]
-        :param tokens: file -> the epoch its commit was told at, where known
+        :param tokens: file -> the epoch its commit was told at, where known (with ``landed_nothing``, its record's)
         :ptype tokens: Mapping[str, str]
+        :param landed_nothing: whether ``files`` are failed loads' files whose records say nothing of them landed
+        :ptype landed_nothing: bool
         :return: nothing
         :rtype: None
         """
+        if landed_nothing and files:
+            held = dict(self._doomed_landed_nothing)
+            held.update({file: tokens[file] for file in files if file in tokens})
+            self._doomed_landed_nothing = MappingProxyType(held)
         if self.retention != "delete":
             return
         if files:
             self._doomed = tuple(sorted(set(self._doomed) | set(files)))
-        held = set(self._doomed) | set(self._reused)
-        epochs = {file: epoch for file, epoch in self._doomed_epochs.items() if file in held}
-        epochs.update({file: tokens[file] for file in held if file not in epochs and file in tokens})
+        held_files = set(self._doomed) | set(self._reused)
+        epochs = {file: epoch for file, epoch in self._doomed_epochs.items() if file in held_files}
+        epochs.update({file: tokens[file] for file in held_files if file not in epochs and file in tokens})
         self._doomed_epochs = MappingProxyType(epochs)
 
     async def _pinned_fulls(self) -> tuple[str, ...] | None:
@@ -3565,14 +3604,20 @@ class DeltaFolds:
         same incarnation (its told epoch; else the previous full's version of the table, which is at or past it). A copy
         behind keeps that file; a copy starting, a beat unreadable, lacking the table or of another incarnation, or a
         read that fails keeps every file this round. Idempotent (a file gone already is no error) and logged per file
-        with the beats that allowed it.
+        with the beats that allowed it. A delete the volume fails (any error but "not there") keeps that file and every
+        file this round: never read as gone, it is tried again at the next round's delete.
+
+        Kept (``retention="keep"``), only the failed loads' files whose records say nothing of them landed
+        (:meth:`_doom`'s ``landed_nothing``, the ruling that lets them go) are candidates, by the same rule; with no
+        copies' positions (a fold given none) nothing is deleted.
 
         :return: nothing
         :rtype: None
         """
-        if self.retention != "delete" or self._copies is None:
+        if self._copies is None:
             return
-        candidates = tuple(sorted(set(self._doomed) | set(self._reused)))
+        doomed = set(self._doomed) | set(self._reused) if self.retention == "delete" else set()
+        candidates = tuple(sorted(doomed | set(self._doomed_landed_nothing)))
         if not candidates:
             return
         current, previous = await asyncio.to_thread(_current_and_previous, self.root)
@@ -3592,7 +3637,7 @@ class DeltaFolds:
                 or not (now.covers(file) and before.covers(file))
             ):
                 continue
-            epoch = self._doomed_epochs.get(file, before.version)
+            epoch = self._doomed_landed_nothing.get(file) or self._doomed_epochs.get(file, before.version)
             # read again right before each delete, never once a round: a copy that started meanwhile keeps it
             positions = await self._copies.positions()
             verdict = positions.judge(table, epoch)
@@ -3608,9 +3653,20 @@ class DeltaFolds:
                     },
                 )
                 break
-            await asyncio.to_thread(_unlink_all, self.root, [file])
+            try:
+                # unlink's "not there" alone is gone (volume_lookup's rule); any other error is the volume's
+                await asyncio.to_thread(_unlink_all, self.root, [file])
+            except OSError as error:
+                _DELETES_KEPT.labels(table=table, why="volume_error").inc()
+                log.warning(
+                    "the volume failed a delta file's delete: it is kept, and the fold deletes no more this round",
+                    extra={"extra_data": {"table": table, "file": file, "error": repr(error)}},
+                )
+                break
             gone.add(file)
             _DELETED.labels(table=table).inc()
+            if file in self._doomed_landed_nothing:
+                _LANDED_NOTHING_DELETED.labels(table=table, retention=self.retention).inc()
             log.info(
                 "a covered delta file deleted: every copy is past it",
                 extra={"extra_data": {"table": table, "file": file, "epoch": epoch, "beats": positions.said(table)}},
@@ -3620,6 +3676,9 @@ class DeltaFolds:
             self._reused = tuple(file for file in self._reused if file not in gone)
             self._doomed_epochs = MappingProxyType(
                 {file: epoch for file, epoch in self._doomed_epochs.items() if file not in gone}
+            )
+            self._doomed_landed_nothing = MappingProxyType(
+                {file: epoch for file, epoch in self._doomed_landed_nothing.items() if file not in gone}
             )
 
     def _drop_covered(self, table: str, token: str, known: frozenset[str]) -> None:
