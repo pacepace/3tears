@@ -1614,6 +1614,44 @@ async def test_a_reset_record_naming_no_file_fails_a_restarted_writer_s_start_an
     assert _held(tmp_path, "votes") == before, "nothing folded past the reset"
 
 
+async def test_a_reset_record_naming_no_file_heard_by_a_running_writer_fails_its_fold_and_other_tables_fold_on(
+    tmp_path: Path, workers: ProcessWorkers
+) -> None:
+    """Flips if a running writer whose delta list's walk of the log meets a whole-table reset record naming no file
+    only lists it: the error must reach whoever awaits the fold (FilelessResetError naming the table and the record's
+    position, as the start's does), counted once, a later commit of the table never folded past the reset and nothing
+    read from L3, while the writer's other tables keep folding."""
+    # runs is rebuilt at inc:0, so its writer's commits (inc:1, inc:2) land past its full
+    l3, generations, log = _l3(), _Generations({"votes": "inc:7", "runs": "inc:0"}), _Log()
+    folds = _folds(tmp_path, workers)
+    await folds.start(l3, generations, changes=log, version=5)
+    runs = _Writer(tmp_path, _runs_schema(_NewestRun), folds)
+    votes = _Writer(tmp_path, _votes_schema(), folds)
+    read_before, before = Counter(l3.statements), _held(tmp_path, "votes")
+    met = _fileless_resets("votes")
+    # an operator's reset of votes, its record naming no file, lands in the log while the writer runs
+    log.records[("votes", "inc:8")] = EpochChange(table="votes", token="inc:8", whole_table=True, reason=RESET_REASON)
+    generations.tokens["votes"] = "inc:8"
+    # a commit of runs ends a round; the list walk after it hears the reset
+    first = _runs("NC", "gov", range(1, 2))
+    runs.tell(runs.save(first))
+    with pytest.raises(FilelessResetError, match=r"'votes'.*inc:8.*names no file.*since this release") as raised:
+        await folds.wait()
+    assert (raised.value.table, raised.value.position) == ("votes", "inc:8")
+    assert _fileless_resets("votes") == met + 1
+    # a commit of votes told after is not folded past the reset; runs folds on, and the error is raised once
+    votes.tell(votes.save(_votes("OH", range(1), 9)))
+    second = _runs("OH", "sen", range(1, 2))
+    runs.tell(runs.save(second))
+    await folds.wait()
+    await folds.close()
+    assert _fileless_resets("votes") == met + 1, "counted once, not at every list round"
+    assert _held(tmp_path, "votes") == before, "nothing folded past the reset"
+    held_runs = _held(tmp_path, "runs")
+    assert all(row in held_runs for row in _sorted(first + second)), "the other table keeps folding"
+    assert l3.statements == read_before, "nothing read from L3"
+
+
 async def test_a_reset_naming_its_file_is_folded_from_it_never_published_empty_or_read(
     tmp_path: Path, workers: ProcessWorkers
 ) -> None:

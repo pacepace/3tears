@@ -336,12 +336,14 @@ _RELEARNED = counter(
     label_names=("table",),
 )
 
-#: whole-table reset records naming no file met by a writer's start, by table: each fails the start with
-#: :class:`~threetears.core.exceptions.FilelessResetError`, nothing rebuilt or read from L3 (owner, 2026-12-03)
+#: whole-table reset records naming no file met by a writer, at its start or by a running writer's list walk, by table:
+#: each raises :class:`~threetears.core.exceptions.FilelessResetError` to whoever awaits the fold, nothing rebuilt or
+#: read from L3 (owner, 2026-12-03)
 _FILELESS_RESETS = counter(
     "delta_fold_fileless_resets_total",
-    description="whole-table reset records naming no file (neither a change file nor an owed one) a writer's start "
-    "met, by table: each fails the start, nothing folded past it and nothing read from L3",
+    description="whole-table reset records naming no file (neither a change file nor an owed one) a writer met, at "
+    "its start or while running, by table: each fails whoever awaits the fold, nothing folded past it and nothing "
+    "read from L3",
     label_names=("table",),
 )
 
@@ -988,6 +990,9 @@ class DeltaFolds:
         #: the tables whose log holds a whole-table reset naming no file (:class:`FilelessResetError`): no commit of
         #: one is queued or folded past it in this process; a later start walks the log again
         self._fileless: frozenset[str] = frozenset()
+        #: the errors a running writer met (:meth:`_advance_list`) not yet raised by :meth:`wait`, in order: each is
+        #: raised once, to whoever waits for the fold next
+        self._fileless_heard: tuple[FilelessResetError, ...] = ()
         #: the starts applied whose answer is the tables published once the rounds end
         self._answers: tuple[asyncio.Future[tuple[str, ...]], ...] = ()
         #: whether the round moves each quiet table's full to the log's head before it ends (:meth:`_advance_quiet`):
@@ -1352,29 +1357,13 @@ class DeltaFolds:
                 # start's rounds end with (_advance_quiet), never left for a copy to wait on
                 continue
             walk = await changes.changes_after(name, f"{held[0]}:{low}", now)
-            fileless = next(
-                (
-                    change.token
-                    for change in walk.changes
-                    if change.whole_table and change.reason == RESET_REASON and change.delta_file is None
-                ),
-                None,
-            )
+            fileless = _fileless_reset(walk.changes)
             if fileless is not None:
                 # a reset naming neither its change file nor an owed one: every reset names its file since this release,
                 # so this one cannot be folded. Its old answer, a rebuild from L3, is deleted (owner, 2026-12-03): the
                 # start fails, nothing folded past the record, nothing read. A reset naming its file (the clear, then
                 # its rows; or the hub's owed clear) is re-learned below as any commit's and folded over the old parts
-                _FILELESS_RESETS.labels(table=name).inc()
-                self._fileless = self._fileless | {name}
-                self._queued = tuple(entry for entry in self._queued if entry[0] != name)
-                raise FilelessResetError(
-                    f"table {name!r}: the epoch log's whole-table reset record at {fileless} names no file; every "
-                    "reset names its file (a change file or an owed one) since this release, so the writer folds "
-                    "nothing past it and rebuilds nothing from L3",
-                    table=name,
-                    position=fileless,
-                )
+                raise self._met_fileless(name, fileless)
             unnamed = [change.token for change in walk.changes if change.delta_file is None]
             if not walk.complete or unnamed:
                 self._owe_recovery(
@@ -1451,6 +1440,51 @@ class DeltaFolds:
                     }
                 },
             )
+
+    def _met_fileless(self, name: str, position: str) -> FilelessResetError:
+        """a whole-table reset record naming no file met in ``name``'s log at ``position``: counted, the table held
+        fileless (no commit of it queued or folded past it in this process) and its queued files let go. The start
+        raises the error answered (:meth:`_relearn`); a running writer hands it on (:meth:`_hand_on_fileless`).
+
+        :param name: the table
+        :ptype name: str
+        :param position: the record's generation token
+        :ptype position: str
+        :return: the error to raise or hand on
+        :rtype: FilelessResetError
+        """
+        _FILELESS_RESETS.labels(table=name).inc()
+        self._fileless = self._fileless | {name}
+        self._queued = tuple(entry for entry in self._queued if entry[0] != name)
+        return FilelessResetError(
+            f"table {name!r}: the epoch log's whole-table reset record at {position} names no file; every "
+            "reset names its file (a change file or an owed one) since this release, so the writer folds "
+            "nothing past it and rebuilds nothing from L3",
+            table=name,
+            position=position,
+        )
+
+    def _hand_on_fileless(self, error: FilelessResetError) -> None:
+        """a running writer's part of a reset naming no file (:meth:`_advance_list`): handed on as the start's is
+        (:meth:`_relearned`), to each start waiting, which raises it; and kept for :meth:`wait`, which raises it once to
+        whoever waits for the fold next (:meth:`fold_open`). The rounds go on: other tables keep folding.
+
+        :param error: the error :meth:`_met_fileless` answered
+        :ptype error: FilelessResetError
+        :return: nothing
+        :rtype: None
+        """
+        log.error(
+            "a running writer met a whole-table reset record naming no file: nothing of the table is folded past it",
+            extra={"extra_data": {"table": error.table, "position": error.position}},
+        )
+        answers, self._answers = self._answers, ()
+        if answers:
+            self._starting = None
+        for answer in answers:
+            if not answer.done():
+                answer.set_exception(error)
+        self._fileless_heard = (*self._fileless_heard, error)
 
     def start_fresh(self, table: str, *, why: _FreshWhy, at: str | None = None) -> None:
         """start ``table`` fresh: it was reset (``SchemaBackedCollection.reset``) or dropped and recreated by a
@@ -1689,6 +1723,7 @@ class DeltaFolds:
         :ptype within: float | None
         :return: whether the round ended within the bound (False too when no commit was told: nothing to fold)
         :rtype: bool
+        :raises FilelessResetError: when the running writer met a whole-table reset record naming no file (:meth:`wait`)
         """
         if self._term is None and not any(isinstance(command, _Told) for command in self._inbox):
             return False
@@ -1804,6 +1839,13 @@ class DeltaFolds:
         if table not in self.tables:
             log.warning(
                 "a confirmed load request's file is of a table the writer does not fold; it is never folded",
+                extra={"extra_data": {"table": table, "file": file}},
+            )
+            return
+        if table in self._fileless:
+            log.error(
+                "a confirmed file of a table whose epoch log holds a reset naming no file is not folded: nothing is "
+                "folded past that reset",
                 extra={"extra_data": {"table": table, "file": file}},
             )
             return
@@ -1939,6 +1981,19 @@ class DeltaFolds:
             self._starting = (*self._starting, table)
 
     async def wait(self) -> None:
+        """wait for the round in progress, and any it starts, to end; then raise the first reset naming no file a
+        running writer met since the last wait (:meth:`_hand_on_fileless`), once.
+
+        :return: nothing
+        :rtype: None
+        :raises FilelessResetError: when a running writer met a whole-table reset record naming no file
+        """
+        await self._rounds_ended()
+        if self._fileless_heard:
+            error, self._fileless_heard = self._fileless_heard[0], self._fileless_heard[1:]
+            raise error
+
+    async def _rounds_ended(self) -> None:
         """wait for the round in progress, and any it starts, to end.
 
         :return: nothing
@@ -1967,10 +2022,10 @@ class DeltaFolds:
             await asyncio.wait({quiet})
         cut = False
         if within is None:
-            await self.wait()
+            await self._rounds_ended()
         else:
             try:
-                await asyncio.wait_for(self.wait(), timeout=max(within, 0.0))
+                await asyncio.wait_for(self._rounds_ended(), timeout=max(within, 0.0))
             except TimeoutError:
                 cut = await self._cut("stop", within=within)
         if self._owns_workers:
@@ -2208,7 +2263,14 @@ class DeltaFolds:
         changes, term = self._changes, self._term
         if term is None or not isinstance(changes, EpochLogNewest):
             return
-        judged = tuple(sorted(name for name in self.tables if name not in self._fresh and name not in self._recover))
+        # a table held fileless is never moved past its reset (the full would claim to hold it)
+        judged = tuple(
+            sorted(
+                name
+                for name in self.tables
+                if name not in self._fresh and name not in self._recover and name not in self._fileless
+            )
+        )
         if not judged:
             return
         try:
@@ -2226,7 +2288,11 @@ class DeltaFolds:
         # every command posted while the log was read applied first: a table owed meanwhile is left to its rebuild or
         # recovery, and a commit told meanwhile makes its table open
         self._drain()
-        judged = tuple(name for name in judged if name not in self._fresh and name not in self._recover)
+        judged = tuple(
+            name
+            for name in judged
+            if name not in self._fresh and name not in self._recover and name not in self._fileless
+        )
         busy = tuple(name for name in judged if self._unfolded_or_in_flight(name))
         try:
             outcome, manifest, moved, aged, stale = await self._workers.run(
@@ -2365,6 +2431,12 @@ class DeltaFolds:
         entries: list[tuple[Any, ...]] = []
         if split_generation_token(through) is not None and newest > int(through.rpartition(":")[2]):
             walk = await changes.changes_after(name, through, now)
+            fileless = _fileless_reset(walk.changes) if walk.complete and name not in self._fileless else None
+            if fileless is not None:
+                # met by a running writer as by a start (:meth:`_relearn`): counted, nothing of the table folded past
+                # it, the error handed to whoever awaits the fold. The record is still listed below: the list follows
+                # the log, and a reader reaching it is told what the log holds
+                self._hand_on_fileless(self._met_fileless(name, fileless))
             if walk.complete:
                 # the owner hears an owed file as its list follows its tables' records by key (no other read): written
                 # before the list moves past it, so a failed write is met again by the next round's walk
@@ -3583,6 +3655,25 @@ class _LostReach:
     detail: str = ""
     fallback: tuple[str, ...] = ()
     fallback_every: bool = False
+
+
+def _fileless_reset(changes: Sequence[EpochChange]) -> str | None:
+    """the position of the first whole-table reset record of ``changes`` naming no file (neither a change file nor an
+    owed one): :class:`~threetears.core.exceptions.FilelessResetError`'s.
+
+    :param changes: a table's records, as a walk of the log read them by key
+    :ptype changes: Sequence[EpochChange]
+    :return: its generation token, or None when every reset names its file
+    :rtype: str | None
+    """
+    return next(
+        (
+            change.token
+            for change in changes
+            if change.whole_table and change.reason == RESET_REASON and change.delta_file is None
+        ),
+        None,
+    )
 
 
 def _lacking(current: FullManifest | None, tables: Mapping[str, FoldedTable]) -> tuple[str, ...]:

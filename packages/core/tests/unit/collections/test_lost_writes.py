@@ -19,7 +19,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -460,10 +460,25 @@ class _RowsAndRunPool(_RunDeletedPool):
         self.version("CA", "run9", "c1", (int(_START * 1000) + 5) << 15)
 
 
-@pytest.mark.parametrize("owners", [None, lambda relation: False])
-async def test_a_window_of_an_owner_that_writes_no_owed_files_is_recorded_as_today(owners: Any) -> None:
+class _Gate:
+    """the owners' gate as the hub answers it (awaited: one keyed read a relation), each relation it was asked about
+    kept in order."""
+
+    def __init__(self, answer: Callable[[RestoredTable], bool]) -> None:
+        self._answer = answer
+        self.asked: list[RestoredTable] = []
+
+    async def __call__(self, relation: RestoredTable) -> bool:
+        self.asked.append(relation)
+        await asyncio.sleep(0)
+        return self._answer(relation)
+
+
+@pytest.mark.parametrize("owners", [None, "no"])
+async def test_a_window_of_an_owner_that_writes_no_owed_files_is_recorded_as_today(owners: str | None) -> None:
     """Flips if a window of a table whose owner declared no owed files names one (an older owner would never write it,
     and every reader would wait on it for ever)."""
+    gate = None if owners is None else _Gate(lambda relation: False)
     source = await _logged()
     done = await announce_window(
         _RowsAndRunPool(),
@@ -472,9 +487,10 @@ async def test_a_window_of_an_owner_that_writes_no_owed_files_is_recorded_as_tod
         since=_at(_START - 1),
         until=_at(_START + 1),
         why="recovery",
-        owners_write_owed=owners,
+        owners_write_owed=gate,
     )
     assert done.advanced == (VERSIONED,)
+    assert gate is None or len(gate.asked) == 1, "the gate is awaited once for the one relation"
     records = await _recorded(source, VERSIONED)
     assert records and all(record.delta_file is None and record.delta_file_owed is None for record in records)
     assert [record.whole_table for record in records] == [False, True], "rows then the run, as recorded today"
@@ -496,7 +512,7 @@ async def test_a_window_of_an_owner_that_writes_owed_files_names_one_each_advanc
         since=_at(_START - 1),
         until=_at(_START + 1),
         why="recovery",
-        owners_write_owed=lambda relation: relation.table == VERSIONED,
+        owners_write_owed=_Gate(lambda relation: relation.table == VERSIONED),
     )
     assert done.advanced == (VERSIONED,)
     run, rows = await _recorded(source, VERSIONED)
@@ -516,6 +532,7 @@ async def test_a_window_of_too_many_rows_owes_a_keys_file_of_its_bracket_never_k
     pool.bulk_versions("CA", "run1", 10_001, (int(_START * 1000) + 5) << 15)
     source = await _logged()
     since, until = _at(_START - 1), _at(_START + 1)
+    gate = _Gate(lambda relation: True)
     await announce_window(
         pool,
         generation_source=source,
@@ -523,8 +540,9 @@ async def test_a_window_of_too_many_rows_owes_a_keys_file_of_its_bracket_never_k
         since=since,
         until=until,
         why="recovery",
-        owners_write_owed=lambda relation: True,
+        owners_write_owed=gate,
     )
+    assert [relation.table for relation in gate.asked] == [VERSIONED], "awaited once for the relation, never a row"
     records = await _recorded(source, VERSIONED)
     assert records and all(record.delta_file_owed == "keys" and record.delta_file_keys_only for record in records)
     assert {(record.s_min, record.s_max) for record in records} == {epoch_range((since, until))}
@@ -552,7 +570,7 @@ _OWNER_A: Final = "owner_a"
 _OWNER_B: Final = "owner_b"
 
 
-def _a_declares(relation: RestoredTable) -> bool:
+async def _a_declares(relation: RestoredTable) -> bool:
     """owner A declared it writes owed files; owner B did not."""
     return relation.schema == _OWNER_A
 
@@ -628,7 +646,10 @@ async def test_two_owners_both_declaring_each_owe_a_file_of_their_own_never_one_
     """Flips if two owners' same-named tables are recorded as one advance: their rows' records then name one owed
     file, its parts counted across both owners' keys, so neither owner (each reading its own key) ever finds the
     whole change, and its readers wait on a file never written whole."""
-    a, b = await _announced_by_relation(None, "recovery", lambda relation: True)
+    gate = _Gate(lambda relation: True)
+    a, b = await _announced_by_relation(None, "recovery", gate)
+    schemas = [relation.schema for relation in gate.asked]
+    assert len(schemas) == len(set(schemas)) and {_OWNER_A, _OWNER_B} <= set(schemas), "awaited once a relation"
     files_a = {record["owed_delta_file"] for record in a}
     files_b = {record["owed_delta_file"] for record in b}
     assert len(files_a) == 2 and len(files_b) == 2 and not files_a & files_b, "each owner's files its own"
@@ -770,7 +791,7 @@ async def test_an_undeclared_pod_tables_bracket_is_one_record_under_the_owner_s_
             since=since,
             until=until,
             why="recovery",
-            owners_write_owed=lambda relation: relation.schema == _POD,
+            owners_write_owed=_Gate(lambda relation: relation.schema == _POD),
         )
     assert [r for r in caplog.records if VERSIONED in r.getMessage()] == []
     assert _undeclared_count(VERSIONED) == before, "no registry asked about the table"
@@ -806,7 +827,7 @@ async def test_an_undeclared_pod_tables_named_rows_go_under_the_owner_s_key_and_
         since=_at(_START - 1),
         until=_at(_START + 1),
         why="recovery",
-        owners_write_owed=lambda relation: relation.schema == _POD,
+        owners_write_owed=_Gate(lambda relation: relation.schema == _POD),
     )
     assert await _by_key(bus, schema_tenant(_POD)) == [], "nothing under the schema's key: its owner never reads it"
     (record,) = await _by_key(bus, None)
@@ -834,7 +855,7 @@ async def test_a_by_schema_tables_named_rows_stay_under_its_schema_s_key() -> No
         since=_at(_START - 1),
         until=_at(_START + 1),
         why="recovery",
-        owners_write_owed=lambda relation: relation.schema == _POD,
+        owners_write_owed=_Gate(lambda relation: relation.schema == _POD),
     )
     (record,) = await _by_key(bus, schema_tenant(_POD))
     assert [tuple(row.ids) for row in record.rows or ()] == [("CA", "run1", "c1")] and record.delta_file_owed == "keys"
@@ -881,7 +902,7 @@ async def test_a_by_schema_tables_bracket_still_names_its_owed_file_under_its_sc
         since=_at(_START - 1),
         until=_at(_START + 1),
         why="recovery",
-        owners_write_owed=lambda relation: relation.schema == _POD,
+        owners_write_owed=_Gate(lambda relation: relation.schema == _POD),
     )
     pods, everyone = await _by_key(bus, schema_tenant(_POD)), await _by_key(bus, None)
     assert [(record.keys_unknown, record.delta_file_owed) for record in pods] == [(True, "keys")]
