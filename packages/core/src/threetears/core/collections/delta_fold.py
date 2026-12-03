@@ -1401,11 +1401,11 @@ class DeltaFolds:
                 heard = OWN_DELTA_SAVES.records_landed_nothing
                 stopped: dict[str, str] = {}
                 for file in waiting:
-                    at = _heard_landed_nothing_at(heard, file, newest[file].token)
-                    if at is None and _landed_nothing(newest[file]):
-                        at = newest[file].token
-                    if at is not None:
-                        stopped[file] = at
+                    said = _heard_landed_nothing_at(heard, file, newest[file].token)
+                    if said is None and _landed_nothing(newest[file]):
+                        said = newest[file].token
+                    if said is not None:
+                        stopped[file] = said
                 landed_nothing = [file for file in waiting if file in stopped]
                 if landed_nothing:
                     self._doom(tuple(sorted(landed_nothing)), stopped)
