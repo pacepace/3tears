@@ -47,7 +47,7 @@ from threetears.core.collections.epoch_change import advance_recording, records_
 from threetears.core.collections.undeclared_tables import report_undeclared_table
 from threetears.core.frozen_state import frozen, logged, with_entry, without_entry
 from threetears.observe import FrozenWeakSet
-from threetears.core.tenancy import TENANCY_UNDECLARED, Tenancy, rows_with_tenants, schema_tenant
+from threetears.core.tenancy import TENANCY_UNDECLARED, Tenancy, owner_reads, rows_with_tenants, schema_tenant
 from threetears.core.exceptions import GenerationUnavailableError, SchemaTenantUnknownError
 
 if TYPE_CHECKING:
@@ -1216,7 +1216,8 @@ async def advance_for_write(
     :ptype s_max: int | None
     :param owed_delta_file: a file the table's owning writer owes (``EpochChange.delta_file_owed``): for a writer that
         cannot write the table's file itself (the hub resetting a table, lost-write recovery), named only for an owner
-        that declared it confirms owed files. Never beside another file: a commit naming its own file names no owed one
+        that declared it confirms owed files. Never beside another file: a commit naming its own file names no owed one.
+        Named only where every record goes under the key the owner reads (:func:`~threetears.core.tenancy.owner_reads`)
     :ptype owed_delta_file: str | None
     :param owed_kind: what the owed file holds, ``cleared`` or ``keys``
     :ptype owed_kind: OwedKind | None
@@ -1225,7 +1226,8 @@ async def advance_for_write(
     :raises SchemaTenantUnknownError: when the table is declared per schema, the source records changes itself,
         and the write names no schema: never put on ``_all``, where none of its pods read it
     :raises GenerationUnavailableError: when the advance, or the record of its change, failed
-    :raises ValueError: when ``keys_unknown`` is set with rows, before anything is advanced
+    :raises ValueError: when ``keys_unknown`` is set with rows, or an owed file would be named under a key its owner
+        does not read (a column table's rows under a customer's), before anything is advanced
     """
     tenancy = tenancy if tenancy is not None else tenancy_of_table(table_name)
     owner = schema_tenant(schema) if tenancy.kind == "schema" and schema else None
@@ -1237,6 +1239,16 @@ async def advance_for_write(
                 f"{table_name!r} is declared per schema and its write names no schema: its record would go on "
                 f"_all, where none of its pods read it. Name the writer's schema "
                 f"(CollectionRegistry.set_l3_schema, or the broker's schema=)"
+            )
+    if owed_delta_file is not None:
+        # the owner writes an owed file only from a record its own reader finds (owner_reads): every record of this
+        # advance goes under the owner's key, or none names the file. Refused, not dropped: the caller named it
+        keys = {owner} if not named else {row.tenant or owner for row in named}
+        stray = sorted(str(key) for key in keys if not owner_reads(schema, tenancy, key))
+        if stray:
+            raise ValueError(
+                f"{table_name!r}'s owed file would be named under {stray}, a key its owner (schema {schema!r}) never "
+                f"reads: an owed file is named only on the owner's key"
             )
     # an owed file is the record's only file: the context's commit names none for a write it did not make
     file = delta_file if delta_file is not None or owed_delta_file is not None else named_delta_files().get(table_name)

@@ -60,6 +60,7 @@ __all__ = [
     "epoch_change_filter",
     "epoch_change_key",
     "no_tenant",
+    "owner_reads",
     "rows_with_tenants",
     "schema_tenant",
     "tenant_column",
@@ -233,6 +234,31 @@ class PodTenants:
         if tenancy.kind == "column" and self.customer is not None:
             return (value_tenant(self.customer), ALL_TENANTS)
         return (ALL_TENANTS,)
+
+
+def owner_reads(schema: str | None, tenancy: Tenancy, tenant: str | None) -> bool:
+    """whether the owner of a table of ``tenancy`` kept in ``schema`` reads its change records under ``tenant``: the
+    one key rule for an owed delta file (``EpochChange.delta_file_owed``), which only the table's owner writes, and only
+    from a record its own reader finds. A record naming one under any other key names a file nobody writes, and every
+    platform reader of ``*.{table}.e`` would wait on it for ever.
+
+    The owner is the pod that owns the schema, read as ``PodTenants(schema=schema)`` (an agent's owner stack, a tool
+    pod's own space), so this is that reader's own :meth:`PodTenants.keys_for`: ``s-{schema}`` for a schema table,
+    ``_all`` for every other (a column table's owner names no customer). A schema table with no schema named has no
+    owner's key.
+
+    :param schema: the schema the table is kept in (the owner's space)
+    :ptype schema: str | None
+    :param tenancy: the table's declaration
+    :ptype tenancy: Tenancy
+    :param tenant: the record's tenant, ``None`` for ``_all``
+    :ptype tenant: str | None
+    :return: whether the owner's reader reads that key
+    :rtype: bool
+    """
+    if tenancy.kind == "schema" and schema is None:
+        return False
+    return (tenant or ALL_TENANTS) in PodTenants(schema=schema).keys_for(tenancy)
 
 
 def _row_tenant(tenancy: Tenancy, columns: Mapping[str, str | None] | None) -> str | None:

@@ -39,6 +39,7 @@ from threetears.core.collections.epoch_change import (  # noqa: E402
     read_epoch_change_body,
 )
 from threetears.core.collections.generation import advance_for_write  # noqa: E402
+from threetears.core.tenancy import PodTenants, tenant_column, value_tenant  # noqa: E402
 from threetears.core.testing.kv import FakeNatsClient  # noqa: E402
 from threetears.epoch import EPOCH_CHANGES_BUCKET, EpochGenerationReader, EpochGenerationSource  # noqa: E402
 
@@ -123,6 +124,46 @@ async def test_advance_for_write_names_the_owed_file_on_every_record_of_its_keys
     reset = await advance_recording(source, _TABLE, None, reason="reset", owed_delta_file=_OWED, owed_kind="cleared")
     raw = (await bus.change_log(EPOCH_CHANGES_BUCKET).at(int(str(reset).rpartition(":")[2]))).value  # type: ignore[union-attr]
     assert json.loads(raw)["owed_kind"] == "cleared"
+
+
+async def test_an_owed_file_is_never_named_under_a_key_its_owner_does_not_read() -> None:
+    """Flips if one owed file is named on records under two keys (rows of two tenants), or under a key the table's
+    owner never reads (a column table's rows under a customer's key: its owner, ``PodTenants(schema=...)``, reads such
+    a table under ``_all``). The owner writes the file only from a record its own reader finds, so a record elsewhere
+    names a file nobody writes, and every platform reader of ``*.<table>.e`` waits on it for ever. Refused before
+    anything is appended: the caller named the file."""
+    bus = FakeNatsClient()
+    source = EpochGenerationSource(bus, database="platform")
+    await source.start_log()
+    two = [ChangedRow(ids=["a"], tenant=value_tenant("c1")), ChangedRow(ids=["b"])]
+    with pytest.raises(ValueError, match="one key"):
+        await source.advance_with_change(_TABLE, two, owed_delta_file=_OWED, owed_kind="keys")
+    customer = [ChangedRow(ids=["a"], columns={"customer_id": "c1"})]
+    with pytest.raises(ValueError, match="never reads"):
+        await advance_for_write(
+            source,
+            _TABLE,
+            customer,
+            schema="agent_owner",
+            tenancy=tenant_column("customer_id"),
+            owed_delta_file=_OWED,
+            owed_kind="keys",
+        )
+    assert (await source.log_state()).last_seq == 0, "nothing appended"  # type: ignore[union-attr]
+    everyone = [ChangedRow(ids=["a"], columns={"customer_id": None})]
+    token = await advance_for_write(
+        source,
+        _TABLE,
+        everyone,
+        schema="agent_owner",
+        tenancy=tenant_column("customer_id"),
+        owed_delta_file=_OWED,
+        owed_kind="keys",
+    )
+    assert token is not None
+    owner = EpochGenerationReader(bus, tenants=PodTenants(schema="agent_owner"))
+    record = await owner.change(_TABLE, token)
+    assert record is not None and record.delta_file == _OWED, "under _all: the owner's own reader finds it"
 
 
 async def test_a_source_built_before_owed_files_records_the_change_naming_none() -> None:
