@@ -564,6 +564,20 @@ float32's range, keeps today's text exactly, so the database refuses it as it do
 per 1,000 vectors of 1,024 float32 (CPU, median of 7, back to back at load 9-12, Apple M4, CPython 3.14, pyarrow 25):
 124-130 ms, from 660 ms; 61 ms at load 3. Nothing for a consumer to change.
 
+### core: `copy_keyed_batch` copies the rows a key batch names as COPY text, its Arrow keys one text a statement
+
+**Added:** `threetears.core.keyed.copy_keyed_batch(conn, table, *, keys, columns, by=None, where=(), force_quote=(),
+batch=None, with_gone=False) -> bytes`: `read_keyed`'s statements for a `KeyBatch`, each run as an asyncpg
+`copy_from_query` (CSV, no header) and their text joined, rows in no promised order. A key column handed as an Arrow
+array binds as `read_keyed` binds one: ONE text a column a statement, split back in SQL, its distinct keys found by
+Arrow's kernels (in the keyed worker process from 10,000 keys), never a Python object a key. `batch` defaults to
+`key_batch_for(conn)` (10,000 on asyncpg). A versioned table read live is refused (`read_keyed_arrow` reads its newest
+versions); `with_gone=True` reads it as stored. For the hub's connection fence, whose cold pass reads tens of thousands
+of principals and pod-sessions by key and hands the text to a worker (design-connection-fence-off-the-loop, O1).
+`copy_keyed(by={"id": AnyOf(arrow_ids)})` does not do this: a set filter binds `list(values)`, so an Arrow array there is
+a list of Arrow scalars, a Python object a key, unchunked and not a value asyncpg encodes. The no-whole-reads rule
+judges a call as the `read_keyed` it sends. Nothing for a consumer to change; existing callers are untouched.
+
 ### core: a jsonb value's bytes, datetimes, UUIDs and Decimals are stored in one form at every depth
 
 **Fixed:** `encode_jsonb` (and so `normalize_write_value` of a jsonb column) gives a dict or list value's platform
