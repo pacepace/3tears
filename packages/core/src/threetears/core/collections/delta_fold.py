@@ -1744,13 +1744,21 @@ class DeltaFolds:
         :ptype table: str
         :param scope: the state, as a scope
         :ptype scope: str
-        :return: ``ranged``, ``ranging`` or ``unranged``
+        :return: ``ranged``, ``ranging`` or ``unranged`` (also for a fold not started: no round of it could publish)
         :rtype: str
         :raises OSError: when the volume fails the manifest's read (the copy hears ``failed`` and asks after its wait)
         """
         held = self.tables.get(table)
         asked = (table, scope)
-        if held is None or held.runs is None or held.scope is None or asked in self._unrangeable:
+        # a fold neither started nor told a commit has no term, so no round of it could publish the cut: answered
+        # unranged (the copy loads the part whole, as before), never left asking for a rewrite no round runs
+        if (
+            held is None
+            or held.runs is None
+            or held.scope is None
+            or asked in self._unrangeable
+            or (self._term is None and not any(isinstance(command, _Told | _Started) for command in self._inbox))
+        ):
             _RANGE_ASKS.labels(table=table, outcome="unranged").inc()
             return "unranged"
         if self._range_set(asked):

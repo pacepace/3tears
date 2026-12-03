@@ -157,6 +157,7 @@ async def test_several_copies_asking_for_one_part_share_one_rewrite_cut_by_run_i
     in the fold's round, and every ask after it is answered ``ranged`` with no other rewrite."""
     old = await asyncio.to_thread(_unranged_full, tmp_path)
     folds = _folds(tmp_path, workers)
+    assert await folds.range_part(_TABLE, _STATE) == "unranged", "a fold with no term runs no round to cut it"
     await _commit_other_state(tmp_path, folds)
     rewrites, asked, shared = _rewrites(), _asks("rewrite"), _asks("shared")
 
@@ -209,7 +210,7 @@ def test_a_rewrite_holding_fewer_rows_than_the_part_is_never_published_and_answe
     old = _unranged_full(tmp_path)
     before = current_full_manifest(tmp_path)
     assert before is not None
-    real = delta_fold.write_full_part
+    real = write_full_part
     written: list[FullPart] = []
 
     def short(root: Path, table: str, scope: str | None, rows: Any, version: str, **kwargs: Any) -> FullPart:
