@@ -1913,7 +1913,8 @@ class CollectionRegistry:
         restored = token.rpartition(":")[0]
         lineage = await extent.continues(restored)
         recorded = marks.recorded(table_name)
-        if lineage is None or recorded is None or recorded.rpartition(":")[0] != lineage[0]:
+        # a log still being restored (LogRestoring) continues nothing yet: replaced, as before, until its label lands
+        if not isinstance(lineage, tuple) or recorded is None or recorded.rpartition(":")[0] != lineage[0]:
             return GenerationVerdict.REPLACED
         lost, covered = lineage
         if marks.continue_under(table_name, lost, restored, covered):

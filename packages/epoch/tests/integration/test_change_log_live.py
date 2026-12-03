@@ -26,7 +26,7 @@ import pytest
 from threetears.core.collections.change_notes import NotedChange
 from threetears.agent.knowledge.collections import ConceptCollection
 from threetears.core.tenancy import PodTenants, value_tenant
-from threetears.core.collections.epoch_change import ChangedRow
+from threetears.core.collections.epoch_change import ChangedRow, LogRestoring
 from threetears.core.exceptions import RestoreTooLargeError, GenerationUnavailableError, L2LostError
 from threetears.epoch import (
     EPOCH_CHANGES_BUCKET,
@@ -167,7 +167,9 @@ async def test_a_restoring_log_continues_nothing_until_its_last_append_and_is_si
         assert restoring is not None
         state = await reader.log_state()
         assert state is not None and state.restoring == lost and state.continues is None
-        assert await reader.continues(restoring) is None, "a follower is not carried over to it yet"
+        assert await reader.continues(restoring) == LogRestoring(lost=lost), (
+            "a follower is not carried over to it yet: the log says it is being restored, a wait"
+        )
         # a write meanwhile appends to the declared log at once
         await source.advance_with_change(_TABLE, [ChangedRow(ids=["meanwhile"])])
 

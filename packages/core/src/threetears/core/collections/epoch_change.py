@@ -156,6 +156,8 @@ __all__ = [
     "EpochChangeReader",
     "EpochLogExtent",
     "EpochLogNewest",
+    "LOG_RESTORING",
+    "LogRestoring",
     "EpochQuiet",
     "EpochWalk",
     "epoch_change_body",
@@ -198,6 +200,23 @@ OWED_CLEARED: Final = "cleared"
 OWED_KEYS: Final = "keys"
 #: every owed kind a record may name
 _OWED_KINDS: Final[frozenset[str]] = frozenset({OWED_CLEARED, OWED_KEYS})
+
+#: the reason a range read across a log's incarnations answers while the new log is still being restored from the
+#: reader's (:class:`LogRestoring`): a wait, never final. When the keeper's restore is whole its label lands, and the same
+#: read then carries the reader onto the new log (``delta_list.delta_file_ranges_at``) or says why it cannot
+LOG_RESTORING: Final = "log_restoring"
+
+
+@dataclass(frozen=True, slots=True)
+class LogRestoring:
+    """:meth:`EpochLogExtent.continues`'s answer for a log the keeper is still restoring from a lost one: declared,
+    its records being appended, not labelled yet. Neither "continues nothing" (it will continue ``lost``) nor a lineage
+    (its ``covered_from`` is not known until the label): a reader of the lost log waits.
+
+    :ivar lost: the incarnation of the lost log being put back
+    """
+
+    lost: str
 
 
 @dataclass(frozen=True, slots=True)
@@ -1227,9 +1246,11 @@ class DeltaRangeKeys:
 
     :ivar outcome: ``known``: every key the range moved is in its files' rows and prefixes, so a change sized to them
         is the whole change; ``unknown``: some are not (the reader starts again from a full of the table); ``wait``: a
-        record names its file unconfirmed and nothing has confirmed or superseded it yet, so no reader may pass it
+        record names its file unconfirmed and nothing has confirmed or superseded it yet, so no reader may pass it; or
+        the reader's log is still being restored (:data:`LOG_RESTORING`)
     :ivar why: what decided it (``aged_out``, ``incomplete``, ``reset``, ``no_file``, ``file_unread``,
-        ``recreated_partial``, ``unnamed_reach``, ``unconfirmed``, ``owed``); None when known. ``recreated`` is no longer
+        ``recreated_partial``, ``unnamed_reach``, ``unconfirmed``, ``owed``, ``log_restoring``); None when known.
+        ``recreated`` is no longer
         answered (plan T8): a recreated file names its commit's keys
     :ivar token: the epoch whose record decided it; None when known, or when the range itself did
     """
@@ -1246,7 +1267,10 @@ def delta_range_keys(span: DeltaFileRange, reads: Mapping[str, DeltaKeyRows]) ->
 
     The records are taken oldest first and the first that is not known decides:
 
-    - the range is not ``complete`` (``aged_out``, ``incomplete``): unknown, a record may be missing;
+    - the range is ``incomplete`` because the reader's log is still being restored under a new incarnation
+      (:data:`LOG_RESTORING`): wait, why ``log_restoring``; the read carries the reader over once the restore's label
+      lands;
+    - the range is otherwise not ``complete`` (``aged_out``, ``incomplete``): unknown, a record may be missing;
     - a record superseded within the range (a load's intent, :attr:`DeltaFileRecord.superseded`) is skipped: the later
       record naming its file carries it; quiet-time cleanup's (:attr:`DeltaFileRecord.cleanup`) is skipped: it moves
       no key a reader sees;
@@ -1289,6 +1313,10 @@ def delta_range_keys(span: DeltaFileRange, reads: Mapping[str, DeltaKeyRows]) ->
     :rtype: DeltaRangeKeys
     """
     if span.outcome != "complete":
+        if span.reason == LOG_RESTORING:
+            # the reader's log is being put back under a new incarnation: once labelled, the same range read carries
+            # the reader onto it (delta_list), so this is a wait, never unknown
+            return DeltaRangeKeys(outcome="wait", why=LOG_RESTORING, token=span.first_missing)
         return DeltaRangeKeys(outcome="unknown", why=span.outcome)
     for record in span.records:
         if record.superseded or record.cleanup:
@@ -1354,7 +1382,7 @@ class EpochLogNewest(Protocol):
 class EpochLogExtent(Protocol):
     """what a change log can say about its own reach: the lost log a restore continues, and quiet stretches."""
 
-    async def continues(self, incarnation: str) -> tuple[str, int | None] | None:
+    async def continues(self, incarnation: str) -> tuple[str, int | None] | LogRestoring | None:
         """the lost log's incarnation the log ``incarnation`` continues, and the sequence its notes cover it from.
 
         A follower whose mark under the lost incarnation is at or past that sequence missed nothing the
@@ -1364,8 +1392,10 @@ class EpochLogExtent(Protocol):
         :param incarnation: the log's incarnation, as a generation read names it
         :ptype incarnation: str
         :return: ``(lost incarnation, covered from)``, the second ``None`` when the notes cover none of the
-            lost log; ``None`` when the log continues none, or is not ``incarnation`` (any more)
-        :rtype: tuple[str, int | None] | None
+            lost log; :class:`LogRestoring` while ``incarnation`` is still being restored (declared, not labelled
+            yet: a reader of the lost log waits); ``None`` when the log continues none, or is not ``incarnation``
+            (any more)
+        :rtype: tuple[str, int | None] | LogRestoring | None
         :raises GenerationUnavailableError: when the log cannot be read
         """
         ...

@@ -62,6 +62,17 @@ record the log still holds (the log's front): every record the log holds is back
 Records older than that have no record anywhere: a delta file carries no token, so no listing of the volume could put
 one in order among the tokens. A range starting before a list's ``starts_after`` is answered ``before_list``; a table
 with no list yet, ``no_list``. Both typed, neither ``aged_out``.
+
+**Across a restore** (study of unknown keys, 2026-12-02, cause 5). A log NATS lost is put back under a new incarnation,
+and each table's list of it is a new list (its own directory). A reader holding ``lost:seq`` whose copy position is of
+the new incarnation is carried over by the restore's own label (``EpochLogExtent.continues``, one read of the log's
+state): once it names the reader's incarnation and a ``covered_from`` at or before ``seq``, the reader stands just
+before the new list's first entry (``{new}:0``, position 0) and reads on as any reader does, every restored record
+naming its owed keys file. While the log is still being restored from the reader's
+(:class:`~threetears.core.collections.epoch_change.LogRestoring`), the range is a wait
+(:data:`~threetears.core.collections.epoch_change.LOG_RESTORING`), never unknown. A mark older than ``covered_from``,
+another log's restore, or a log that names no lineage is ``incarnation``, final. Nothing is written for the bridge: the
+label is the log's own, read when asked, so a list written before this (or by an older writer) is read the same way.
 """
 
 from __future__ import annotations
@@ -75,11 +86,14 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any, Final
 
 from threetears.core.collections.epoch_change import (
+    LOG_RESTORING,
     RESET_REASON,
     DeltaFileRange,
     DeltaFileRecord,
     EpochChange,
     EpochChangeReader,
+    EpochLogExtent,
+    LogRestoring,
 )
 from threetears.core.collections.generation import split_generation_token
 from threetears.core.utils.atomic_write import atomic_write_sync
@@ -152,8 +166,8 @@ class DeltaListRange:
 
     :ivar span: the range as :func:`~threetears.core.collections.epoch_change.delta_file_ranges` answers it, each record
         with its list :attr:`~threetears.core.collections.epoch_change.DeltaFileRecord.position`; ``incomplete`` with a
-        list reason (``no_list``, ``before_list``, ``list_gap``, ``thinned``, ``list_behind_log``, ``incarnation``)
-        where the list cannot give it, never ``aged_out``
+        list reason (``no_list``, ``before_list``, ``list_gap``, ``thinned``, ``list_behind_log``, ``incarnation``,
+        and ``log_restoring``, a wait) where the list cannot give it, never ``aged_out``
     :ivar reached: where the consumer stands once it has handled :attr:`span`: ``(upto, position of the last record at or
         before upto)``; None unless the span is complete
     :ivar blocks_read: the list blocks opened (an absent one tried counts)
@@ -799,18 +813,63 @@ def _incomplete(
     return DeltaListRange(span=span, reached=None, blocks_read=opened)
 
 
+async def _bridged(
+    reader: EpochChangeReader, table: str, after: DeltaListPosition, upto: str, lost: tuple[str, int], restored: str
+) -> DeltaListPosition | DeltaListRange:
+    """a reader's position under a lost log, carried onto the log restored from it (module docstring, "Across a
+    restore"): just before the new list's first entry, ``{restored}:0`` at position 0, when the restored log's label
+    vouches for the reader's mark (it continues the reader's incarnation, and ``covered_from`` is at or before its
+    sequence). A wait (:data:`~threetears.core.collections.epoch_change.LOG_RESTORING`) while it is still being restored
+    from the reader's; else ``incarnation``, final. One read of the log's state, no record and no list block.
+
+    :param reader: the epoch change log
+    :ptype reader: EpochChangeReader
+    :param table: the table
+    :ptype table: str
+    :param after: the reader's position, under the lost log
+    :ptype after: DeltaListPosition
+    :param upto: the reader's copy position, under the restored log
+    :ptype upto: str
+    :param lost: the reader's token, parsed: (incarnation, sequence)
+    :ptype lost: tuple[str, int]
+    :param restored: ``upto``'s incarnation
+    :ptype restored: str
+    :return: the carried position, or the range's answer when there is none
+    :rtype: DeltaListPosition | DeltaListRange
+    :raises GenerationUnavailableError: when the log cannot be read
+    """
+    lineage = await reader.continues(restored) if isinstance(reader, EpochLogExtent) else None
+    if isinstance(lineage, LogRestoring) and lineage.lost == lost[0]:
+        return _incomplete(table, after, upto, LOG_RESTORING, 0)
+    if not isinstance(lineage, tuple) or lineage[0] != lost[0] or lineage[1] is None or lost[1] < lineage[1]:
+        # another log's restore, one whose notes vouch for none of the lost log, or a mark older than they reach: an
+        # epoch the reader missed may be one no restored record names
+        return _incomplete(table, after, upto, "incarnation", 0)
+    return DeltaListPosition(token=f"{restored}:0", position=0)
+
+
 async def _range_at(
     reader: EpochChangeReader, root: Path, table: str, after: DeltaListPosition, upto: str, workers: ProcessWorkers
 ) -> DeltaListRange:
     low, high = split_generation_token(after.token), split_generation_token(upto)
-    if low is None or high is None or low[0] != high[0]:
+    if low is None or high is None:
         return _incomplete(table, after, upto, "incarnation", 0)
+    bridged = False
+    if low[0] != high[0]:
+        carried = await _bridged(reader, table, after, upto, low, high[0])
+        if isinstance(carried, DeltaListRange):
+            return carried
+        after, low, bridged = carried, (high[0], 0), True
     if low[1] >= high[1]:
         span = DeltaFileRange(table=table, after=after.token, upto=upto, outcome="complete")
         return DeltaListRange(span=span, reached=after, blocks_read=0)
     status, entries, opened, ended, gap_after = await workers.run(
         _read_list_job, str(root), table, low[0], after.token, after.position, upto
     )
+    if bridged and status == "no_list":
+        # the writer has not started the restored log's list yet: what it has not reached comes from the log, by key,
+        # from the restored log's start, exactly as for any list not reached yet
+        status, ended = "ok", True
     if status == "list_gap":
         missing = f"{low[0]}:{_seq(gap_after) + 1}" if gap_after is not None else None
         return _incomplete(table, after, upto, "list_gap", opened, missing)
@@ -846,7 +905,8 @@ async def delta_file_ranges_at(
     the list holds.
 
     Cost: ``ceil(R / 128) + 1`` list blocks for R records the list holds, by name, in a worker; one walk of the log by
-    key for the records past the list's newest entry, if any.
+    key for the records past the list's newest entry, if any. A position under a log since restored (module docstring,
+    "Across a restore") adds one read of the log's state and opens nothing of the lost log's list.
 
     :param reader: the epoch change log
     :ptype reader: EpochChangeReader

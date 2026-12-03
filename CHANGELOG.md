@@ -6,6 +6,41 @@ packages (bumped in lock-step).
 
 ## Unreleased
 
+### core, epoch: a reader of a lost log is carried onto the restored log's delta list; while it is restored it waits
+
+**New:** `EpochLogExtent.continues` has a third answer, `LogRestoring(lost=...)` (typed, in `epoch_change`): the log
+is still being restored from `lost` (declared, its label not landed). It answered `None` there, the same as for a log
+that continues nothing, so a reader could not tell a wait from a log that will never bridge it (study of unknown keys,
+2026-12-02, cause 5). Read from the state's `restoring` field the keeper already writes; one `STREAM.INFO`, no record.
+
+**New:** the durable list's range read (`delta_list.delta_file_ranges_at`) carries a reader across a restore. A reader
+at `lost:seq` whose copy position is under the restored log, with the label naming `lost` and `covered_from` at or
+before `seq`, stands just before the new list's first entry (`{new}:0`, position 0) and reads on as any reader:
+every restored record, each naming its owed keys file. It was `incomplete`, reason `incarnation`, and every reader
+reloaded the table. While the log is being restored from the reader's, the answer is `incomplete` with reason
+`LOG_RESTORING` (`"log_restoring"`), and `delta_range_keys` answers it `wait` (why `log_restoring`), never unknown. A
+mark older than `covered_from`, another log's restore, or a label vouching for none is still `incarnation`, final. A
+restored log whose list the writer has not started yet is read from the log by key, from its start, as any list not
+reached yet. Cost: one read of the log's state; nothing of the lost log's list is opened (counted at a lost position of
+1,000,000 with five restored records: five records read, one block of the new list or one walk of the log by key).
+
+- `CollectionRegistry` treats `LogRestoring` as it treated `None` there: the follower is `replaced` until the label
+  lands, as before.
+- Consumers: a caller of `continues` that tested `is None` for "not carried over" now also gets `LogRestoring` there;
+  test `isinstance(answer, tuple)` for a lineage. A reader of `delta_file_ranges_at` that treats only `record_missing`
+  as passing (reports' `update_files`) should treat `LOG_RESTORING` as a wait too; until it does, it reads the range as
+  final, which is what it read before (`incarnation`).
+
+**Upgrade (expand only, nothing written):** the bridge is the log's own label, read when asked; no list entry, block or
+record changes, so a list written by an older writer, and a log restored by an older keeper (the same `restoring`,
+`continues` and `covered_from` metadata), read the same way. An older reader keeps answering `incarnation` across a
+restore, as before. Migrate: readers adopt the new answer as they take this release; there is no contract step.
+
+Not built, a design choice open: holding quiet-time cleanup's floor below the oldest unconfirmed owed bracket, which
+would make an owed `keys` file's `recreated_partial` unreachable. Open: where the set of unconfirmed owed brackets is
+kept so the floor's owner (the hub's keeper and broker) reads its oldest by key, and how an owner's confirmation, made
+in its own pod, releases it.
+
 ### core, epoch: a record may name a file its table's owner owes; the owner writes it by key, every reader waits then applies
 
 **New:** a record may name an OWED delta file: one its table's owning writer still has to write, with a declared kind

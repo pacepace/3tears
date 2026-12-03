@@ -50,6 +50,7 @@ from threetears.core.collections.epoch_change import (
     ChangedRow,
     EpochChange,
     EpochWalk,
+    LogRestoring,
     advance_recording,
     changed_row_runs,
     walk_by_count,
@@ -757,6 +758,24 @@ class TestALostLogWaitsForItsRestore:
         assert restored is not None, "the restore ran first: the waiting write started no log"
         assert written.rpartition(":")[0] == restored
         assert await source.continues(restored) == (incarnation, 0)
+
+    async def test_a_log_still_being_restored_answers_restoring_never_none(self, bus: _Lossy) -> None:
+        """Flips if a log declared for a restore and not yet labelled answers ``continues`` as a log that continues
+        nothing (``None``): a reader of the lost log could not tell a wait from a log that will never bridge it (study of
+        unknown keys 2026-12-02, cause 5). Typed, never a sentinel string; the label then answers the lineage, and a
+        log never restored, or not the one asked about, still answers ``None``."""
+        source = EpochGenerationSource(bus)
+        incarnation = await source.start_log()
+        reader = EpochGenerationReader(bus)
+        assert await reader.continues(incarnation) is None, "a log never restored continues nothing"
+        _log(bus).vanish()
+        restoring = await source.begin_restore(incarnation)
+        assert restoring is not None
+        assert await reader.continues(restoring) == LogRestoring(lost=incarnation)
+        assert await source.continues(restoring) == LogRestoring(lost=incarnation)
+        assert await reader.continues(incarnation) is None, "the lost log is not the log any more"
+        await source.finish_restore((), incarnation=restoring, lost=incarnation, covered_from=3)
+        assert await reader.continues(restoring) == (incarnation, 3), "labelled: the lineage"
 
 
 class TestTheQuietPass:

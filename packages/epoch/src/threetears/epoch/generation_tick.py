@@ -45,6 +45,7 @@ from threetears.core.collections.epoch_change import (
     EpochLogNewest,
     EpochQuiet,
     EpochWalk,
+    LogRestoring,
     quiet_pass_interval,
     read_changes,
 )
@@ -339,7 +340,7 @@ class _QuietSnapshot:
         """the table's epochs after a mark, through the reader."""
         return await self._reader.changes_after(table_name, after, upto)
 
-    async def continues(self, incarnation: str) -> tuple[str, int | None] | None:
+    async def continues(self, incarnation: str) -> tuple[str, int | None] | LogRestoring | None:
         """the lost log a restored one continues, through the reader when it can say."""
         if isinstance(self._reader, EpochLogExtent):
             return await self._reader.continues(incarnation)

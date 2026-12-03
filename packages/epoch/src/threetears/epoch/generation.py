@@ -62,6 +62,7 @@ from threetears.core.collections.epoch_change import (
     EpochChange,
     EpochQuiet,
     EpochWalk,
+    LogRestoring,
     OWED_CLEARED,
     OWED_KEYS,
     RESET_REASON,
@@ -776,19 +777,27 @@ class _ChangeLogReading:
         first_missing = None if complete else _token(state.incarnation, low[1] + 1)
         return EpochWalk(changes=tuple(changes), complete=complete, first_missing=first_missing, reason=reason)
 
-    async def continues(self, incarnation: str) -> tuple[str, int | None] | None:
+    async def continues(self, incarnation: str) -> tuple[str, int | None] | LogRestoring | None:
         """the lost log's incarnation the log ``incarnation`` continues, and the sequence its notes cover it from.
+
+        One read of the log's state (``STREAM.INFO``: its metadata), no record.
 
         :param incarnation: the log's incarnation, as a generation read names it
         :ptype incarnation: str
         :return: ``(lost incarnation, covered from)``; the second is ``None`` when the notes vouched for none
-            of the lost log. ``None`` when the log was not restored, or is no longer ``incarnation``
-        :rtype: tuple[str, int | None] | None
+            of the lost log. :class:`~threetears.core.collections.epoch_change.LogRestoring` while the keeper is
+            still restoring ``incarnation`` (marked ``restoring``, not labelled yet). ``None`` when the log was not
+            restored, or is no longer ``incarnation``
+        :rtype: tuple[str, int | None] | LogRestoring | None
         :raises GenerationUnavailableError: when the log cannot be read
         """
         state = await self._state()
-        if state is None or state.incarnation != incarnation or state.continues is None:
+        if state is None or state.incarnation != incarnation:
             return None
+        if state.continues is None:
+            # WHY a third answer (study of unknown keys 2026-12-02, cause 5): "being restored" and "continues nothing"
+            # were both None, so a reader of the lost log could not tell a wait from a log that will never bridge
+            return None if state.restoring is None else LogRestoring(lost=state.restoring)
         return state.continues, state.covered_from
 
     async def quiet_after(self, table_name: str, mark: str) -> EpochQuiet:
