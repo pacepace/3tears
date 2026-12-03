@@ -108,6 +108,7 @@ __all__ = [
     "DeltaFileRefusedError",
     "DeltaFileUnreadableError",
     "DELTA_RETENTIONS",
+    "DeltaKeyRows",
     "DeltaKeys",
     "DeltaRetention",
     "DeltaTable",
@@ -129,6 +130,7 @@ __all__ = [
     "packed_entity_keys",
     "part_rows_of",
     "read_delta_file_keys",
+    "read_delta_key_rows",
     "read_delta_table",
     "read_volume_file",
     "text_key_batch",
@@ -1199,6 +1201,100 @@ def read_delta_file_keys(path: Path, *, table: str | None = None) -> DeltaKeys:
         texts = key_text_table(keys, key)
         confirmed = metadata.get(_CONFIRMED_METADATA) == _CONFIRMED_FROM_L3
     return DeltaKeys(key=key, keys=_first_written(texts, key), prefixes=prefixes, table=named, confirmed=confirmed)
+
+
+@dataclass(frozen=True, slots=True)
+class DeltaKeyRows:
+    """what a delta file moved, as typed Arrow and nothing else: per row and delete marker of the file, its key
+    columns, its state, and whether the write deleted the key; and the key prefixes it clears. Never a Python object a
+    row, never a payload column: what :func:`read_delta_key_rows` answers.
+
+    Why a sibling of :class:`DeltaKeys` and not it: that answer is each key once, as text, which a copy waiting for a
+    file matches against the keys it heard. A reader making a change from the file (the reports' browser delta,
+    ``design-frontend-full-and-delta-loads.md``, "Rework") needs a key's last word (written or deleted) and the state it
+    files the key under, typed as the copy holds them, so it can read the moved keys' rows from its copy by key.
+
+    :ivar table: the table the file holds rows of
+    :ivar write: the write's unique id (the file's name without its suffix)
+    :ivar key: the table's key columns, in key order
+    :ivar state_column: the column of :attr:`rows` that names a row's state: a key column for a table keyed with it,
+        else the table's ``delta_scope`` column (decision 27); None when the caller asked for none
+    :ivar rows: one row per row and delete marker of the file, in the file's order (key order from 0.96.2, a key's in
+        the order written; so a key's last row is its last word): the key columns and :attr:`state_column` typed as the
+        file holds them, then :data:`_DELETED_COLUMN`; zero-copy off the file's mapped pages where it is uncompressed
+    :ivar prefixes: the key prefixes the write cleared before its rows, as text (:func:`_prefix_text`); every row the
+        reader holds under one is gone, and the file lists none of them
+    :ivar confirmed: the writer wrote it again from L3 for a failed load request's keys (:data:`_CONFIRMED_METADATA`).
+        A file the writer recreated for a lost or damaged one (``delta_recreate``) carries no mark: nothing tells it
+        from the original (``test_delta_recreate``, the recreated file's keys)
+    """
+
+    table: str
+    write: str
+    key: tuple[str, ...]
+    state_column: str | None
+    rows: Any
+    prefixes: tuple[dict[str, str], ...]
+    confirmed: bool = False
+
+
+def read_delta_key_rows(path: Path, *, state_column: str | None, table: str | None = None) -> DeltaKeyRows:
+    """the keys a delta file moved, its states and its delete flags, as typed Arrow: only the key columns,
+    ``state_column`` and :data:`_DELETED_COLUMN` are decoded (an IPC column projection), validated in full; every other
+    column is never materialised. The checksum is verified over the whole file first, as every reader verifies it
+    (:func:`_checked_ipc`), which reads its mapped pages once and allocates nothing. Blocking, and needs no event loop:
+    run it in a worker process (or a thread for a small file). Its answer pickles, and :attr:`DeltaKeyRows.rows` is a
+    plain Arrow table a worker hands on as shared Arrow.
+
+    Why (the reports' browser delta, ``design-frontend-full-and-delta-loads.md``, "Rework: how the browser files are
+    made"): a browser delta is sized to the change, so its maker reads from each pipeline file only which keys moved, in
+    which state, deleted or not, and the prefixes cleared; the values come from its copy, by key, since a file's row
+    carries only the columns its write set. An LSF table's file holds 179 columns; decoding them all to learn its keys
+    would make the work the file's size, not the keys'.
+
+    :param path: the file
+    :ptype path: Path
+    :param state_column: the column naming a row's state: a key column, or the table's ``delta_scope`` for a table
+        keyed without it (its delete markers carry the state there, decision 27); None reads none
+    :ptype state_column: str | None
+    :param table: the table whose file it must be; None checks none
+    :ptype table: str | None
+    :return: its keys, states, delete flags and prefixes
+    :rtype: DeltaKeyRows
+    :raises FileNotFoundError: when it is not there
+    :raises DeltaFileUnreadableError: when it is there but not a delta file of this format, of ``table`` and of the
+        write its name says, its checksum does not hold, it has no ``state_column``, or a projected column does not
+        decode
+    :raises OSError: when the volume cannot read it (an errno)
+    :raises ImportError: without pyarrow
+    """
+    if not _PYARROW:
+        raise ImportError("a delta file needs pyarrow: install 3tears[snapshot]")
+    with _decoding(path):
+        body = _checked_ipc(path)
+        schema = pa_ipc.open_file(pa.BufferReader(body)).schema
+        metadata = schema.metadata or {}
+        named, write = _checked_metadata(path, metadata, table)
+        key = tuple(json.loads(metadata[_KEY_METADATA]))
+        prefixes = tuple(dict(prefix) for prefix in json.loads(metadata[_PREFIXES_METADATA]))
+        wanted = [*key, *(() if state_column is None or state_column in key else (state_column,)), _DELETED_COLUMN]
+        missing = [column for column in wanted if schema.get_field_index(column) < 0]
+        if missing:
+            raise KeyError(f"the file has no column {missing[0]!r}")
+        # in the file's own column order (IPC reads included fields so), then put in the order asked
+        options = pa_ipc.IpcReadOptions(included_fields=sorted(schema.get_field_index(column) for column in wanted))
+        rows = pa_ipc.open_file(pa.BufferReader(body), options=options).read_all().select(wanted)
+        rows.validate(full=True)
+        confirmed = metadata.get(_CONFIRMED_METADATA) == _CONFIRMED_FROM_L3
+    return DeltaKeyRows(
+        table=named,
+        write=write,
+        key=key,
+        state_column=state_column,
+        rows=rows.replace_schema_metadata(None),
+        prefixes=prefixes,
+        confirmed=confirmed,
+    )
 
 
 def key_text_table(rows: Any, key: Sequence[str], instants: Collection[str] = ()) -> Any:
