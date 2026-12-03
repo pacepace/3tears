@@ -12,7 +12,7 @@ from __future__ import annotations
 
 from typing import Any
 
-import pyarrow as pa
+import pyarrow as pa  # type: ignore[import-untyped]
 import pytest
 
 from threetears.core.keyed import (
@@ -36,7 +36,7 @@ _POD = Pin.expr("metadata->>'tool_pod_id'")
 _PARTITION = {"namespace_type": "tool_provider", "row_scope": "platform"}
 
 #: what the hub reads of each node, the key among it under its own name (to group the rows by pod)
-_COLUMNS = ["namespace_id", "name", Selected("metadata->>'tool_pod_id'", "tool_pod_id")]
+_COLUMNS: list[str | Selected] = ["namespace_id", "name", Selected("metadata->>'tool_pod_id'", "tool_pod_id")]
 
 #: the select list :data:`_COLUMNS` renders
 _SELECTED = 'SELECT t."namespace_id", t."name", metadata->>\'tool_pod_id\' AS "tool_pod_id" FROM "namespaces" AS t'
