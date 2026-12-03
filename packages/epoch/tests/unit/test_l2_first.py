@@ -497,7 +497,7 @@ class TestL2Lost:
         assert head is not None
         restored = head.rpartition(":")[0]
         lineage = await fleet.writer.source.continues(restored)
-        assert lineage is not None and lineage[0] == incarnation, "the restored log continues the lost one"
+        assert isinstance(lineage, tuple) and lineage[0] == incarnation, "the restored log continues the lost one"
         await fleet.follower.tick()
         assert not fleet.follower.registry.behind_on(_TABLE)
         assert await _votes(fleet.reading, "precinct-1") == "11"

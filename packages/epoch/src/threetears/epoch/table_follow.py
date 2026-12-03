@@ -36,6 +36,7 @@ from threetears.core.collections.epoch_change import (
     EpochLogExtent,
     EpochQuiet,
     EpochWalk,
+    LogRestoring,
     read_changes,
     walk_by_count,
 )
@@ -179,13 +180,14 @@ class _ObservedWatcher:
             return await self._inner.changes_after(table_name, after, upto)
         return EpochWalk(changes=(), complete=False, first_missing=upto)
 
-    async def continues(self, incarnation: str) -> tuple[str, int | None] | None:
+    async def continues(self, incarnation: str) -> tuple[str, int | None] | LogRestoring | None:
         """the lost log a restored one continues, read through the watcher this wraps when it can say.
 
         :param incarnation: the log's incarnation
         :ptype incarnation: str
-        :return: the lost incarnation and the sequence its notes cover it from; ``None`` when none or unknown
-        :rtype: tuple[str, int | None] | None
+        :return: the lost incarnation and the sequence its notes cover it from; :class:`LogRestoring` while it is
+            still being restored; ``None`` when none or unknown
+        :rtype: tuple[str, int | None] | LogRestoring | None
         """
         if isinstance(self._inner, EpochLogExtent):
             return await self._inner.continues(incarnation)

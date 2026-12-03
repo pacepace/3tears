@@ -50,11 +50,17 @@ from threetears.core.collections.delta_list import (  # noqa: E402
     thin_delta_list_job,
 )
 from threetears.core.collections.epoch_change import (  # noqa: E402
+    LOG_RESTORING,
     ChangedRow,
     EpochChange,
+    EpochLogExtent,
+    EpochQuiet,
     EpochWalk,
+    LogRestoring,
     delta_file_ranges,
     delta_range_keys,
+    epoch_change_body,
+    owed_delta_file_name,
     read_epoch_change_body,
 )
 from threetears.core.collections.schema_backed import (  # noqa: E402
@@ -278,6 +284,152 @@ async def test_a_range_the_list_cannot_give_is_a_typed_reason_and_a_wrong_positi
     assert gap.span.first_missing == f"{_INC}:{int(gap_after.rpartition(':')[2]) + 1}"
     past = await _at(log, tmp_path, workers, DeltaListPosition(later[1], 3), later[2])
     assert [r.token for r in past.span.records] == [later[2]]
+
+
+# --- across a restore of the log -------------------------------------------------------------------------------------
+
+#: the incarnation NATS put back after it lost ``_INC``
+_NEW = "inc2"
+
+
+class _RestoredLog(_Log):
+    """the epoch log after NATS lost ``_INC``: a new incarnation, its records appended under it; ``label`` is the
+    restore's label once it lands (``continues`` answers it), ``restoring`` the lost log while it is being restored.
+    Counts its state reads (``states``): ``continues`` is one."""
+
+    def __init__(self, *, label: tuple[str, int | None] | None = None, restoring: str | None = None) -> None:
+        super().__init__()
+        self.label = label
+        self.restoring = restoring
+        self.states = 0
+
+    def add(self, table: str, **fields: Any) -> str:
+        self.seq += 1
+        token = f"{_NEW}:{self.seq}"
+        self.records[self.seq] = EpochChange(table=table, token=token, **fields)
+        return token
+
+    async def continues(self, incarnation: str) -> tuple[str, int | None] | LogRestoring | None:
+        self.states += 1
+        if incarnation != _NEW:
+            return None
+        if self.label is None:
+            return None if self.restoring is None else LogRestoring(lost=self.restoring)
+        return self.label
+
+    async def quiet_after(self, table_name: str, mark: str) -> EpochQuiet:
+        return EpochQuiet(through=None)
+
+
+def _restored(log: _RestoredLog, count: int) -> list[str]:
+    """``count`` restored records of the table, each naming its owed keys file, another table's between them."""
+    tokens = []
+    for n in range(count):
+        log.seq += 1
+        tokens.append(f"{_NEW}:{log.seq}")
+        body = epoch_change_body(
+            _T, [ChangedRow(ids=["TX", str(n)])], owed_delta_file=owed_delta_file_name(_T), owed_kind="keys"
+        )
+        log.records[log.seq] = read_epoch_change_body(body, _T, tokens[-1])
+        log.commit(_OTHER, f"{_OTHER}/v1-r{n}.arrow")
+    return tokens
+
+
+def _write_new(root: Path, log: _Log, starts_after: str = f"{_NEW}:0") -> None:
+    append_delta_list_job(str(root), _T, _NEW, starts_after, tuple(_listed(log)))
+
+
+async def test_a_reader_of_a_lost_log_is_carried_onto_the_restored_list_once_its_label_vouches_for_it(
+    tmp_path: Path, workers: ProcessWorkers
+) -> None:
+    """Flips if a reader at ``lost:seq`` with seq at or past the restore's ``covered_from`` is answered anything but
+    every record of the restored log from its start, numbered by the new list from 1 and standing at its copy position
+    after (study of unknown keys 2026-12-02, cause 5: it was ``incarnation``, a whole reload); or if a mark older than
+    ``covered_from``, another log's restore, or a label vouching for none is carried over (an epoch it missed may be one
+    no restored record names: ``incarnation``, final); or a restored log whose list the writer has not started is
+    anything but read from the log by key; or a list started past the log's start is read as if it held every record."""
+    log = _RestoredLog(label=(_INC, 40))
+    tokens = _restored(log, 5)
+    _write_new(tmp_path, log)
+    carried = await _at(log, tmp_path, workers, DeltaListPosition(f"{_INC}:40", 17), tokens[-1])
+    assert carried.span.outcome == "complete", carried.span
+    assert [(r.token, r.position, r.owed) for r in carried.span.records] == [
+        (t, k, "keys") for k, t in enumerate(tokens, 1)
+    ]
+    assert carried.reached == DeltaListPosition(tokens[-1], 5)
+    assert log.walks == 0 and log.states == 1, "one read of the log's state, the rest from the new list"
+    assert delta_range_keys(carried.span, {}).why == "owed", "the restored records' owed files are waited on"
+
+    older = await _at(log, tmp_path, workers, DeltaListPosition(f"{_INC}:39", 16), tokens[-1])
+    assert (older.span.outcome, older.span.reason, older.reached) == ("incomplete", "incarnation", None)
+    for label in ((f"{_INC}x", 0), (_INC, None)):
+        log.label = label
+        other = await _at(log, tmp_path, workers, DeltaListPosition(f"{_INC}:40", 17), tokens[-1])
+        assert (other.span.outcome, other.span.reason) == ("incomplete", "incarnation"), label
+
+    log.label = (_INC, 40)
+    unstarted = tmp_path / "unstarted"
+    from_log = await _at(log, unstarted, workers, DeltaListPosition(f"{_INC}:41", 3), tokens[-1])
+    assert [(r.token, r.position) for r in from_log.span.records] == [(t, k) for k, t in enumerate(tokens, 1)]
+    assert from_log.reached == DeltaListPosition(tokens[-1], 5) and log.walks == 1
+
+    late = tmp_path / "late"
+    append_delta_list_job(str(late), _T, _NEW, tokens[1], ())
+    started_late = await _at(log, late, workers, DeltaListPosition(f"{_INC}:41", 3), tokens[-1])
+    assert (started_late.span.outcome, started_late.span.reason) == ("incomplete", "before_list")
+
+
+async def test_a_reader_of_a_log_still_being_restored_waits_never_unknown(
+    tmp_path: Path, workers: ProcessWorkers
+) -> None:
+    """Flips if a range from ``lost:seq`` into a log still being restored from ``lost`` (declared, its label not landed)
+    is answered unknown: it is a typed wait (``log_restoring``), and :func:`delta_range_keys` says wait, so no reader
+    reloads; or if a restore of another log is waited on (it will never carry this reader: ``incarnation``); or the same
+    read does not carry the reader over once the label lands."""
+    log = _RestoredLog(restoring=_INC)
+    tokens = _restored(log, 3)
+    _write_new(tmp_path, log)
+    waiting = await _at(log, tmp_path, workers, DeltaListPosition(f"{_INC}:40", 17), tokens[-1])
+    assert (waiting.span.outcome, waiting.span.reason, waiting.reached) == ("incomplete", LOG_RESTORING, None)
+    assert waiting.blocks_read == 0 and log.walks == 0, "nothing read but the log's state"
+    keys = delta_range_keys(waiting.span, {})
+    assert (keys.outcome, keys.why) == ("wait", "log_restoring")
+
+    log.restoring = f"{_INC}x"
+    other = await _at(log, tmp_path, workers, DeltaListPosition(f"{_INC}:40", 17), tokens[-1])
+    assert other.span.reason == "incarnation" and delta_range_keys(other.span, {}).outcome == "unknown"
+
+    log.restoring, log.label = None, (_INC, 40)
+    landed = await _at(log, tmp_path, workers, DeltaListPosition(f"{_INC}:40", 17), tokens[-1])
+    assert landed.span.outcome == "complete" and landed.reached == DeltaListPosition(tokens[-1], 3)
+
+
+async def test_a_carried_reader_reads_the_restored_change_alone_whatever_the_lost_log_held(
+    tmp_path: Path, workers: ProcessWorkers
+) -> None:
+    """Flips if carrying a reader over a restore reads anything of the lost log's list, or more than the restored
+    change: a reader at position 1,000,000 of the lost log, five records restored, reads exactly those five records,
+    one block of the new list (or one walk of the log by key before it is written) and one read of the log's state.
+    The lost list's blocks are unreadable on disk, so any open of one fails the read. Counted, never timed."""
+    lost_position, changed = 1_000_000, 5
+    lost_dir = tmp_path / _T / "records" / _INC
+    lost_dir.mkdir(parents=True)
+    for block in (0, lost_position // _BLOCK, lost_position // _BLOCK + 1):
+        (lost_dir / f"{block}.json").write_bytes(b"not a block: opened only by a read of the lost list")
+    log = _RestoredLog(label=(_INC, 2 * lost_position))
+    tokens = _restored(log, changed)
+    reader = DeltaListPosition(f"{_INC}:{2 * lost_position}", lost_position)
+
+    by_log = await _at(log, tmp_path, workers, reader, tokens[-1])
+    assert len(by_log.span.records) == changed, "rows read equal rows changed"
+    assert (log.walks, log.states) == (1, 1), "the new list not written yet: one walk of the log by key"
+
+    _write_new(tmp_path, log)
+    by_list = await _at(log, tmp_path, workers, reader, tokens[-1])
+    assert len(by_list.span.records) == changed, "rows read equal rows changed"
+    assert by_list.blocks_read == math.ceil(changed / _BLOCK), by_list.blocks_read
+    assert (log.walks, log.states) == (1, 2), "the list held it: no walk"
+    assert isinstance(log, EpochLogExtent)
 
 
 async def test_superseded_and_confirmed_are_derived_as_the_log_s_read_derives_them(
