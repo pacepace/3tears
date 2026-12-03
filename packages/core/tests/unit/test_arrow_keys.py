@@ -3,6 +3,8 @@ Acero plan: the same rows a semi join, an anti join and a ``group_by`` gave, hel
 
 from __future__ import annotations
 
+import json
+import math
 import tracemalloc
 from datetime import UTC, datetime, timedelta
 
@@ -12,9 +14,12 @@ import pyarrow.compute as pc
 import pytest
 
 from threetears.core.arrow_keys import (
+    KEY_ORDER_MARK,
+    PartNotInKeyOrderError,
     distinct_keys,
     key_codes,
     last_rows,
+    merged_order,
     rows_named,
     rows_not_named,
     stored_instants,
@@ -201,3 +206,118 @@ def test_stored_instants_make_no_python_object_a_value() -> None:
     finally:
         tracemalloc.stop()
     assert peak < 256 << 10, f"{peak} bytes of Python objects for 50k instants"
+
+
+# -- a k-way merge of parts each in key order (``merged_order``) ------------------------------------------------------
+
+#: a key whose run is not its first column: tiers of one scope cut by run interleave in it
+_MERGE_KEY = ("item", "run")
+
+
+def _part(items: np.ndarray, run: int) -> pa.Table:
+    """one run's rows of ``items``, in key order and saying so, as a copy's writer leaves a tier."""
+    rows = pa.table(
+        {
+            "item": pc.cast(pa.array(np.sort(items)), pa.string()),
+            "run": pa.array(np.full(len(items), run), pa.int64()),
+            "votes": pa.array(np.arange(len(items)), pa.int64()),
+        }
+    )
+    ordered = rows.sort_by([(column, "ascending") for column in _MERGE_KEY]).combine_chunks()
+    return ordered.replace_schema_metadata({KEY_ORDER_MARK: json.dumps(list(_MERGE_KEY)).encode()})
+
+
+def _merged(parts: list[pa.Table], order: np.ndarray) -> pa.Table:
+    return pa.concat_tables([part.replace_schema_metadata(None) for part in parts]).take(pa.array(order))
+
+
+def _pair_bound(shorter: int, longer: int, columns: int) -> int:
+    """``merged_order``'s bound for one merge: the shorter run's rows, each ``ceil(log2(longer + 1))`` probes and one
+    more, every key column, plus the four end compares."""
+    return (shorter * (math.ceil(math.log2(longer + 1)) + 1) + 4) * columns
+
+
+class TestAMergeOfPartsInKeyOrder:
+    """The order a copy's tier merge writes its tiers in (2026-12-02: a merge of tiers whose keys interleave wrote
+    them one after another and said nothing, and the keyed read and the apply refused the version). Counted, never
+    timed: the merge compares the short runs' rows times ``log2`` of the long ones, never sorts them together."""
+
+    def test_interleaved_parts_merge_into_the_order_a_sort_gives(self) -> None:
+        rng = np.random.default_rng(11)
+        parts = [_part(rng.choice(5_000, size=size, replace=False), run) for run, size in enumerate((900, 40, 300, 7))]
+        found = merged_order(parts, _MERGE_KEY)
+        merged = _merged(parts, found.order)
+        expected = pa.concat_tables([part.replace_schema_metadata(None) for part in parts]).sort_by(
+            [(column, "ascending") for column in _MERGE_KEY]
+        )
+        assert merged.equals(expected)
+        assert found.strict
+        assert sorted(found.order.tolist()) == list(range(merged.num_rows))
+
+    def test_a_big_part_and_small_ones_cost_the_small_ones_rows(self) -> None:
+        """Flips if the merge sorts the parts together: 100,000 rows and three of 100 interleaved through them are
+        merged in at most the small parts' rows times ``log2`` of the growing run, never the big part's rows."""
+        rng = np.random.default_rng(12)
+        big = _part(np.arange(0, 200_000, 2), 1)
+        small = [_part(rng.choice(np.arange(1, 200_000, 2), size=100, replace=False), run) for run in (2, 3, 4)]
+        found = merged_order([big, *small], _MERGE_KEY)
+        # the two smallest first: 100 into 100, then 100 into 200, then 300 into 100,000
+        bound = sum(
+            _pair_bound(shorter, longer, len(_MERGE_KEY))
+            for shorter, longer in ((100, 100), (100, 200), (300, 100_000))
+        )
+        assert 0 < found.compared <= bound, (found.compared, bound)
+        assert found.compared < big.num_rows
+        assert _merged([big, *small], found.order).equals(
+            pa.concat_tables([part.replace_schema_metadata(None) for part in (big, *small)]).sort_by(
+                [(column, "ascending") for column in _MERGE_KEY]
+            )
+        )
+
+    def test_runs_of_one_size_cost_a_few_compares_a_row(self) -> None:
+        """Flips if each row is searched over the whole longer run again (``log2`` of it a row, more than a sort):
+        each row is searched between its placed neighbours, so two runs of one size cost a few compares a row."""
+        rng = np.random.default_rng(13)
+        parts = [_part(rng.choice(400_000, size=40_000, replace=False), run) for run in range(10)]
+        found = merged_order(parts, _MERGE_KEY)
+        runs, bound = [40_000] * 10, 0
+        while len(runs) > 1:
+            runs.sort()
+            shorter, longer = runs[0], runs[1]
+            bound += (shorter * (math.ceil(math.log2(longer / shorter + 1)) + 3) + 4) * len(_MERGE_KEY)
+            runs = [shorter + longer, *runs[2:]]
+        rows = 400_000
+        assert 0 < found.compared <= bound, (found.compared, bound)
+        assert found.compared < rows * math.log2(rows) * len(_MERGE_KEY) / 2
+        assert _merged(parts, found.order).equals(
+            pa.concat_tables([part.replace_schema_metadata(None) for part in parts]).sort_by(
+                [(column, "ascending") for column in _MERGE_KEY]
+            )
+        )
+
+    def test_parts_whose_keys_ascend_cost_their_ends_alone(self) -> None:
+        """tiers of a key leading with its run, each wholly after the one before: four end compares a merge at most."""
+        widened = [
+            pa.table(
+                {
+                    "item": pa.array([f"{run:02d}{at:04d}" for at in range(100)], pa.string()),
+                    "run": pa.array(np.full(100, run), pa.int64()),
+                }
+            ).replace_schema_metadata({KEY_ORDER_MARK: json.dumps(list(_MERGE_KEY)).encode()})
+            for run in range(1, 9)
+        ]
+        found = merged_order(widened, _MERGE_KEY)
+        assert found.compared <= (len(widened) - 1) * 4 * len(_MERGE_KEY)
+        assert found.order.tolist() == list(range(800))
+
+    def test_a_key_in_two_parts_is_merged_and_said_not_strict(self) -> None:
+        one, two = _part(np.array([1, 3, 5]), 1), _part(np.array([3, 4]), 1)
+        found = merged_order([one, two], _MERGE_KEY)
+        assert not found.strict
+        assert _merged([one, two], found.order)["item"].to_pylist() == ["1", "3", "3", "4", "5"]
+
+    def test_a_part_that_does_not_say_it_is_in_key_order_is_refused(self) -> None:
+        with pytest.raises(PartNotInKeyOrderError):
+            merged_order(
+                [_part(np.array([1, 2]), 1), _part(np.array([3]), 2).replace_schema_metadata(None)], _MERGE_KEY
+            )
