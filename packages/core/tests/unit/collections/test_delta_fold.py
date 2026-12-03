@@ -3436,6 +3436,81 @@ async def test_a_failed_round_s_wait_never_holds_back_a_reset_s_rebuild(
     await folds.close()
 
 
+class _HeldRoundWorkers:
+    """the fold's worker processes, the first fold round held until the test lets it go, then failed or run."""
+
+    def __init__(self, inner: ProcessWorkers) -> None:
+        self.inner = inner
+        self.entered = asyncio.Event()
+        self.release: asyncio.Future[bool] = asyncio.get_running_loop().create_future()
+        self.rounds = 0
+
+    async def run(self, job: Any, *args: Any, inline: bool = False) -> Any:
+        if job is delta_fold.fold_round:
+            self.rounds += 1
+            if self.rounds == 1:
+                self.entered.set()
+                if await self.release:
+                    raise RuntimeError("the worker died mid-round")
+        return await self.inner.run(job, *args, inline=inline)
+
+    async def close(self, *, wait: bool = True) -> None:
+        await self.inner.close(wait=wait)
+
+
+async def test_a_rebuild_whose_wait_ends_during_a_round_that_then_fails_runs_at_once(
+    tmp_path: Path, workers: ProcessWorkers
+) -> None:
+    """Flips if a rebuild owed waits behind a failed round's wait when its own wait ended while that round ran: the
+    wait's end only pokes the rounds, a no-op while one runs, and the round that then failed returned, so the rebuild
+    waited up to a minute, or for the next commit. Runs' rebuild failed and its wait runs; votes' round is in the worker
+    when that wait ends, then fails: runs is rebuilt at once, once, the round's wait untouched, and votes' round is
+    tried after its own wait."""
+    _first_full(tmp_path, "votes", "runs")
+    clock = _RetryClock()
+    held = _HeldRoundWorkers(workers)
+    l3 = _l3()
+    folds = DeltaFolds(
+        tmp_path,
+        [FoldedTable.of(_votes_schema(), scope=_SCOPE), FoldedTable.of(_runs_schema(_NewestRun), scope=_SCOPE)],
+        retention="delete",
+        copies=NO_COPIES,
+        workers=held,  # type: ignore[arg-type]
+        retry_sleep=clock.sleep,
+    )
+    assert await folds.start(l3, _Generations({"votes": "inc:0", "runs": "inc:0"}), changes=_Log(), version=6) == ()
+    assert not l3.statements, "the full holds both tables: nothing read"
+    published = folds.published
+    _fails(l3, "runs", 1)
+    l3.tables["runs"] = _runs("OH", "gov", range(1, 2))
+    folds.start_fresh("runs", why="reset")
+    await folds.wait()
+    await _until(lambda: clock.waits == [1.0], "the failed rebuild's wait")
+    assert l3.statements == Counter({"runs": 1}) and folds.published == published
+    writer = _Writer(tmp_path, _votes_schema(), folds)
+    writer.version = 6
+    rows = _votes("TX", range(3), 1) + _votes("GA", range(3), 1)
+    writer.tell(writer.save(rows))
+    await asyncio.wait_for(held.entered.wait(), 10.0)
+    clock.end()  # the rebuild's wait ends while votes' round is in the worker
+    await asyncio.sleep(0.05)
+    assert l3.statements == Counter({"runs": 1}), "no rebuild while the round runs"
+    failed = _failed_rounds()
+    held.release.set_result(True)
+    await folds.wait()
+    assert _failed_rounds() == failed + 1 and clock.waits == [1.0, 1.0], "the round failed, its wait runs"
+    assert l3.statements == Counter({"runs": 2}), "the rebuild ran at once, not after the round's wait"
+    assert folds.published == published + 1
+    assert _held(tmp_path, "runs") == _sorted(_runs("OH", "gov", range(1, 2)))
+    assert folds.unfolded and held.rounds == 1, "votes' round waits for its own wait"
+    clock.end()
+    await _until(lambda: not folds.unfolded, "the round tried once its wait ended folds votes' commit")
+    await folds.wait()
+    assert held.rounds == 2 and l3.statements == Counter({"runs": 2}), "the rebuild ran once"
+    assert _held(tmp_path, "votes") == _sorted(rows)
+    await folds.close()
+
+
 async def test_a_quiet_fold_asked_during_a_failed_round_s_wait_answers_not_folded_and_folds_once_the_wait_ends(
     tmp_path: Path, workers: ProcessWorkers
 ) -> None:

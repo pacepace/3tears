@@ -1590,7 +1590,8 @@ class DeltaFolds:
         self._lost = with_entry(self._lost, table, with_entry(self._lost.get(table, MappingProxyType({})), file, epoch))
         self._asked = with_entry(self._asked, table, self._asked.get(table, 0) + 1)
         if self._recover.get(table) is not None:
-            # owed already (perhaps failed on this very file): tried again now, without reading it
+            # owed already (perhaps failed on this very file): tried again now, without reading it, unless the
+            # recheck's own wait runs: then when it ends
             self._recheck = True
             self._marked = True
             return
@@ -2168,7 +2169,14 @@ class DeltaFolds:
                 self._measure()
                 if self._relearning or gone:
                     # a start posted meanwhile walks its log and folds now, as it always did; a table whose file is
-                    # gone is recovered now, and the round of the rest tried at once
+                    # gone is recovered now (unless the recheck's own wait runs: then when it ends), and the round of
+                    # the rest tried at once
+                    continue
+                if self._reader is not None and self._recheck and not self._recheck_waiting:
+                    # a rebuild or recovery owed whose own wait is not running (it may have ended while this round
+                    # ran, its poke then a no-op) runs now, never after this round's wait or the next commit. It
+                    # cannot spin: the recheck clears _recheck or starts its own wait, _marked continues at most once
+                    # more, and the round's files are queued again, so the loop returns at the _backing_off gate
                     continue
                 return
             self._failed_rounds = 0
