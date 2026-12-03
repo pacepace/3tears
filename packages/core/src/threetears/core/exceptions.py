@@ -27,6 +27,7 @@ __all__ = [
     "L2ScopeError",
     "L2ScopeNotConfiguredError",
     "SchemaTenantUnknownError",
+    "SplitTenancyError",
 ]
 
 
@@ -98,6 +99,19 @@ class SchemaTenantUnknownError(GenerationUnavailableError):
     table's pods read it under. A record with no schema would go on ``_all``, where none of them reads, so the
     write's followers would never hear of it; the record is refused instead. A process that writes L3 itself names
     its schema with ``CollectionRegistry.set_l3_schema``; a pod's writes go through the broker, which names it.
+    """
+
+
+class SplitTenancyError(TypeError):
+    """Raised at class definition when a collection class's tenancy and its ``TableSchema``'s would key one table's
+    changes two ways.
+
+    The class's tenancy is what its pod's reader picks the table's keys by (``PodTenants.keys_for``) and what its live
+    writes are keyed by. The schema's is what its DDL writes into the table's restore declaration, which the log
+    restore and lost-write recovery key the table's changes by (``table_restore``). The class takes the schema's when
+    it declares none; a class that declares one the schema contradicts, or that declares one alone over a table
+    carrying an epoch whose restored records its own reader would never read (``TENANT_BY_SCHEMA`` over a schema
+    declaring none: restored on ``_all``, read under ``s-<schema>``), is refused here, before anything is keyed.
     """
 
 

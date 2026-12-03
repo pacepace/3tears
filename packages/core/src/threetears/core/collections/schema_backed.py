@@ -1557,7 +1557,8 @@ class TableSchema:
     # and the collection class reads its switch from it.
     write_generation: WriteGenerationDeclaration = WRITE_GENERATION_UNDECLARED
     # which tenant the table's change records belong to (threetears.core.tenancy); the
-    # collection class reads it from here, as it reads write_generation
+    # collection class reads it from here, as it reads write_generation. A table carrying an epoch records it in its
+    # restore declaration, so a class naming another is refused (SplitTenancyError): declare it here, once
     tenancy: Tenancy = TENANCY_UNDECLARED
     # the table's eviction policy in a process's SQLite L1 (threetears.core.eviction: EVICTABLE, a cache of reads a
     # miss refills; KEEP, what a reader treats as complete or a write needs), with why. No default: the L1 refuses
