@@ -98,9 +98,9 @@ def _reaching(modules: dict[str, ast.Module], seed: tuple[str, str]) -> set[tupl
     grew = True
     while grew:
         grew = False
-        for function, targets in edges.items():
-            if function not in found and targets & found:
-                found.add(function)
+        for caller, callees in edges.items():
+            if caller not in found and callees & found:
+                found.add(caller)
                 grew = True
     return found
 

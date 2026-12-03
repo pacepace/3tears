@@ -60,6 +60,7 @@ cache key for every suite. The sources:
 - 01: `test.sh` runs the release suite after the unit suite only where the selection holds a marked file (the shared mark reader, `--release-tags`); beside `--area` it says the suite did not run, since the suite has no areas.
 - 01: the release suite declares its two git reader sites `uncacheable`: reading this checkout's tags is those tests' subject (test-determinism, "Declaring a test uncacheable on purpose").
 - 01: the guard computes the readers (functions reaching `public_surface._git`, or `release_tags` called with this checkout's root) rather than listing them; it errs wide, so a test that stubs git out still counts.
+- 01: origin/develop merged in (c5e588068): at the plan's base two release-suite tests failed on the v0.96.5 tag, whose MIGRATIONS.toml section develop already carries (no pre-existing exception; the fix was upstream).
 
 **Level:** High. Each cause is named with its site, and testament's guide gives the tags syntax.
 
