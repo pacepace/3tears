@@ -29,6 +29,7 @@ from dataclasses import dataclass
 from datetime import datetime
 from typing import TYPE_CHECKING, Any, Final, Literal, Protocol, runtime_checkable
 from uuid import UUID
+from threetears.interfaces.errors import PicklesWhole
 
 if TYPE_CHECKING:
     from threetears.core.collections.schema_backed import TableSchema
@@ -142,7 +143,7 @@ class L3Page:
     reply_cap: int | None = None
 
 
-class L3AnswerCutError(RuntimeError):
+class L3AnswerCutError(PicklesWhole, RuntimeError):
     """the L3 rail answered a statement with fewer rows than it matched: the broker cut the answer at its row cap
     (:data:`L3_RAIL_ROW_CAP`) and said so (``truncated``).
 

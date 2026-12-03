@@ -6,7 +6,11 @@ from typing import Any
 
 from threetears.nats.errors import KvError
 
+# re-exported: a package whose dependency pin names core but not interfaces (3tears-scrape) mixes it in from here
+from threetears.interfaces.errors import PicklesWhole
+
 __all__ = [
+    "PicklesWhole",
     "ChangeLogKeyRefusedError",
     "ConcurrentModificationError",
     "RestoreTooLargeError",
@@ -35,7 +39,7 @@ class GenerationUnavailableError(Exception):
     """
 
 
-class ChangeLogKeyRefusedError(GenerationUnavailableError):
+class ChangeLogKeyRefusedError(PicklesWhole, GenerationUnavailableError):
     """Raised when a pod's tenants cannot read a table's change-log keys: a wiring error, not an outage.
 
     The pod's reader names no key for the table (a pod of no schema asked for a schema table), or the broker
@@ -116,7 +120,7 @@ class L2WriteRefusedError(KvError):
     """
 
 
-class ConcurrentModificationError(Exception):
+class ConcurrentModificationError(PicklesWhole, Exception):
     """Raised when optimistic locking detects a concurrent modification."""
 
     def __init__(self, table_name: str, entity_id: Any, expected_timestamp: Any) -> None:
@@ -164,7 +168,7 @@ class DataVersionNotReadyError(DataLayerUnavailableError):
     """
 
 
-class L2EpochRegressedError(RuntimeError):
+class L2EpochRegressedError(PicklesWhole, RuntimeError):
     """Raised when L3 holds a row ordered after anything the current L2 bucket can write.
 
     A compare-and-swap write is stored in L3 with the creation time of the L2 stream it won in,
@@ -227,7 +231,7 @@ class InvalidL2ScopeError(L2ScopeError):
     """
 
 
-class CorruptCacheEntry(Exception):
+class CorruptCacheEntry(PicklesWhole, Exception):
     """Raised when an L2 value cannot be decoded back into the types it claims to hold.
 
     Deliberately NOT a data-layer outage and not a caller error. L2 is a cache: an entry that

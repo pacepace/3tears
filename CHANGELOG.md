@@ -38,6 +38,40 @@ values compared) and `arrow_keys.spliced_order(held, written, dropped, key)` (`S
 
 **Consumers:** none required.
 
+### core, interfaces: a pool job's typed error reaches its caller as itself; ProcessWorkers takes an initializer; adopting a list position says the blocks it read
+
+**Fixed:** an error whose `__init__` takes its facts and builds its message (`keyed_parts.MisshapenTableError(rule,
+found)`, 61 classes in all) could not be rebuilt where a worker sent it: Python rebuilds an exception as
+`type(*args)`, and its `args` held only the message. Raised in a pool's worker, the serving process's result thread
+failed, the pool was broken (`BrokenProcessPool`) and replaced, and the caller never saw the refusal. Each now mixes in
+**new** `threetears.interfaces.errors.PicklesWhole`, which pickles it as its type, `args` and attributes and rebuilds it
+without calling `__init__` again, so its type, text and attributes all cross. **New:**
+`threetears.interfaces.errors.sendable_error(error)` is the one check both pools make of what a worker sends back: the
+error itself when it survives a pickle round trip as its own type, else a `RuntimeError` holding its text with its type
+named. It replaces `shared_arrow`'s own check, which proved `dumps` but never `loads`, and `ProcessWorkers` now makes it
+too (it made none). An inline job's error is raised as it is. The workspace gate
+`tests/enforcement/test_errors_cross_a_process.py` builds every exception class of core and of each package whose code
+runs pool jobs (core, geo, interfaces, langgraph, scrape, search: 173 classes), by its own `__init__`, and holds each to
+a round trip with equal type, text and `args`. `threetears.core.exceptions` re-exports `PicklesWhole`, for a
+package whose dependency pin names core but not interfaces (3tears-scrape).
+
+**New:** `ProcessWorkers(..., initializer=, initargs=)`: run once in each worker as it starts, after the worker's own
+start (priority, thread bounds, name), in the form `SharedArrowPool` takes it; its arguments are plain data, checked when
+the pool is made. For test rigs and consumers that prepare a pool's workers. Why not one pool type for the durable
+list's reads instead: `delta_list` runs plain jobs (`job(*args)`, plain data in and out, `ProcessWorkers.run`), and
+`SharedArrowPool.run` calls `job(context, *args)`, needs a store, leases a version unless told not to, and answers a
+`JobResult`; no protocol both satisfy without an adapter at every call, so the list read keeps `ProcessWorkers`.
+
+**New:** `delta_list.DeltaListAt.blocks_read`: the list blocks `delta_list_position` opened to adopt a position (the
+newest block's, and each its halving opened), counted as `DeltaListRange.blocks_read` counts them. A field with a
+default, so every caller keeps working. Over a list of 100,000 records (782 blocks), at most `1 + ceil(log2(782)) + 1`
+= 12.
+
+**Consumers:** additive. A consumer's own error class that builds its message from its facts mixes in `PicklesWhole`
+to cross a pool as itself; one that does not now arrives as a `RuntimeError` naming its type, where it broke the pool.
+The reports pod's worker-pool stages (`src/aibots_reports/pod/`) are the planned callers of `ProcessWorkers`'
+initializer and `DeltaListAt.blocks_read`.
+
 ### core: every row of a group, read by key from a copy's parts
 
 **New:** `arrow_keys.rows_at_prefixes(held, prefixes, key, casts=...)` finds every row whose key starts with an asked

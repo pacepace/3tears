@@ -134,6 +134,7 @@ from threetears.observe import BuildOnce, contain, get_logger, set_span_attribut
 from threetears.observe.metrics import counter
 from threetears.core.eviction import HITS, MISSES, Declared, Policy, Tier, policies_declared
 from threetears.core.cache.l1_lru import L1_EVICTION_INFO
+from threetears.interfaces.errors import PicklesWhole
 
 if TYPE_CHECKING:
     # annotation-only: importing these eagerly would load the NATS client into
@@ -219,7 +220,7 @@ def _warn_undeclared_tenancy(table: str) -> bool:
 _REFUSED_CHANGE_LOG_SAID: BuildOnce[str, bool] = BuildOnce()
 
 
-class PrefixNotLeadingError(ValueError):
+class PrefixNotLeadingError(PicklesWhole, ValueError):
     """a slice clear named a key prefix that does not lead the table's key (an older writer's partition): refused,
     never walked (decision 34 of ``docs/design-pod-delta-files.md``: old and new versions never run side by side, so no
     writer names one). L1 has no index to read such a prefix by; walking every key it holds was a whole read.

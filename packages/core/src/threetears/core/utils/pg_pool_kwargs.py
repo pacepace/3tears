@@ -129,6 +129,7 @@ from threetears.core.config import (
 from threetears.core.utils._asyncpg_internals import raised_while_parsing_connect_parameters
 from threetears.observe import get_logger
 from threetears.observe.resilience import retry_bounded
+from threetears.interfaces.errors import PicklesWhole
 
 log = get_logger(__name__)
 
@@ -350,7 +351,7 @@ def log_pool_created(
     )
 
 
-class PoolStartupTimeoutError(Exception):
+class PoolStartupTimeoutError(PicklesWhole, Exception):
     """raised when ``create_pool_with_startup_timeout`` cannot start the pool.
 
     either the startup budget was spent on attempts the database never completed (a refused or
@@ -749,7 +750,7 @@ def _is_connection_parameter_error(error: ValueError) -> bool:
     return result
 
 
-class _ClientSideFailure(Exception):
+class _ClientSideFailure(PicklesWhole, Exception):
     """carries a connection-parameter error out of a pool attempt, so the wrapper can re-raise it without its text.
 
     raised by the attempt's connect hook for what :func:`_is_connection_parameter_error` accepts:

@@ -46,6 +46,7 @@ from typing import Any
 from pydantic import BaseModel
 from threetears.models import LlmPurpose, create_chat_model
 from threetears.observe import contain, get_logger
+from threetears.core.exceptions import PicklesWhole
 
 __all__ = [
     "StructuredCallExhaustedError",
@@ -58,7 +59,7 @@ __all__ = [
 log = get_logger(__name__)
 
 
-class StructuredCallFailedError(RuntimeError):
+class StructuredCallFailedError(PicklesWhole, RuntimeError):
     """A structured-output model call did not produce an answer.
 
     The one thing a caller that must not record "nothing" in place of an answer catches.

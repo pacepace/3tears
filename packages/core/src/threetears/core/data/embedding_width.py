@@ -48,6 +48,7 @@ from threetears.core.collections.schema_backed import VECTOR_TYPE, IndexDef, Tab
 from threetears.core.data.store import DataStore
 from threetears.core.declared import whole_read
 from threetears.observe import get_logger
+from threetears.interfaces.errors import PicklesWhole
 
 __all__ = [
     "DEFAULT_EMBEDDING_DIM",
@@ -150,7 +151,7 @@ class EmbeddingWidthStore(Protocol):
         ...
 
 
-class EmbeddingWidthMismatch(Exception):
+class EmbeddingWidthMismatch(PicklesWhole, Exception):
     """an embedding column in the database is not the width the deployment is configured for.
 
     raised by :func:`verify_embedding_columns`. a schema's width is fixed by the migration that

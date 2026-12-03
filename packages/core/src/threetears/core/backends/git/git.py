@@ -32,6 +32,7 @@ from typing import Final, Literal, overload
 
 from pydantic import SecretStr
 from threetears.observe import get_logger, remove_tree
+from threetears.interfaces.errors import PicklesWhole
 
 __all__ = [
     "Author",
@@ -49,7 +50,7 @@ _FIELD: Final[str] = "\x1f"
 _RECORD: Final[str] = "\x1e"
 
 
-class GitError(Exception):
+class GitError(PicklesWhole, Exception):
     """a ``git`` call failed.
 
     :ivar git_args: the arguments after ``git``

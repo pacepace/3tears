@@ -74,6 +74,7 @@ from threetears.core.collections.copy_parts import (
     tier_of,
 )
 from threetears.core.frozen_state import EMPTY
+from threetears.interfaces.errors import PicklesWhole
 
 __all__ = [
     "KeyedCounts",
@@ -107,7 +108,7 @@ class KeyedCounts:
     sampled: int = 0
 
 
-class MisshapenTableError(ValueError):
+class MisshapenTableError(PicklesWhole, ValueError):
     """a keyed read asked of a table whose parts are not the shape its rule names (a rule change the copy has not
     re-cut it to, say): its keys cannot be answered, and are never answered absent.
 

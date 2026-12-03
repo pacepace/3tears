@@ -35,6 +35,7 @@ from typing import TYPE_CHECKING, Protocol, runtime_checkable
 import httpx
 from threetears.core.config import DEFAULT_HTTP_TIMEOUT_SECONDS
 from threetears.observe import get_logger, retry_with_backoff, set_span_attribute, traced
+from threetears.interfaces.errors import PicklesWhole
 
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator, Callable, Mapping
@@ -94,7 +95,7 @@ class CircuitBreakerLike(Protocol):
         ...
 
 
-class UpstreamHttpError(RuntimeError):
+class UpstreamHttpError(PicklesWhole, RuntimeError):
     """raised when an upstream request fails after all retries are exhausted.
 
     carries the last upstream HTTP status + response body so callers can

@@ -221,6 +221,7 @@ from threetears.core.keyed import KeyBatch, WholeReads, read_keyed_arrow
 from threetears.core.keyset import keyset_arrow_pages
 from threetears.core.process_workers import ProcessWorkers
 from threetears.core.sql_fragments import quote_identifier
+from threetears.interfaces.errors import PicklesWhole
 
 if TYPE_CHECKING:
     from threetears.core.collections.copy_queries import CopyQueries
@@ -571,7 +572,7 @@ _PIN_TRIES: Final = 3
 _STAMPS_KEPT: Final = 256
 
 
-class HubCapabilityMissingError(RuntimeError):
+class HubCapabilityMissingError(PicklesWhole, RuntimeError):
     """the hub's broker lacks a capability a copy follower needs: the copy would be silently stale, so it never serves.
 
     :ivar capability: the capability's name
@@ -1378,7 +1379,7 @@ class _HeardScopes:
 _NO_HEARD_SCOPES: Final = _HeardScopes(tables=frozen())
 
 
-class _FileWaitError(RuntimeError):
+class _FileWaitError(PicklesWhole, RuntimeError):
     """a pass found a key's epoch file missing or unreadable: the table waits for it, its keys held (decision 29).
 
     Not a ``LookupError``: a pass reads that as its stages lost with the apply worker.

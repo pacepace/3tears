@@ -37,6 +37,7 @@ from threetears.core.egress import EgressDriver
 from threetears.observe import get_logger
 
 from ..driver import NavStep, NetworkCall, RenderedPage, ScrapeDriver, egress_name
+from threetears.core.exceptions import PicklesWhole
 
 __all__ = ["CamoufoxDriver", "CamoufoxDriverError"]
 
@@ -90,7 +91,7 @@ def _decode_captured_body(raw: bytes) -> str | None:
     return None
 
 
-class CamoufoxDriverError(Exception):
+class CamoufoxDriverError(PicklesWhole, Exception):
     """Raised when a Camoufox render fails.
 
     Mirrors ``NodriverSidecarError``'s ``code``/``message`` shape so

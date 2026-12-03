@@ -30,6 +30,7 @@ from pydantic import AwareDatetime
 
 from threetears.search.contracts._base import ContractModel
 from threetears.search.contracts.spend import Spend
+from threetears.interfaces.errors import PicklesWhole
 
 __all__ = [
     "FAILURE_CLASSES",
@@ -45,7 +46,7 @@ __all__ = [
 ]
 
 
-class SearchFailure(Exception):
+class SearchFailure(PicklesWhole, Exception):
     """Base of the typed search failure taxonomy.
 
     Never raised directly -- one of the seven subclasses names the failure

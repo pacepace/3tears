@@ -36,6 +36,7 @@ from langchain_core.messages import (
 from langchain_core.runnables import RunnableConfig
 
 from threetears.observe import get_logger
+from threetears.interfaces.errors import PicklesWhole
 
 __all__ = ["DEFAULT_SUMMARIZATION_PROMPT", "SummarizationFailedError", "summarize_older_messages"]
 
@@ -93,7 +94,7 @@ def _format_transcript(messages: Sequence[BaseMessage]) -> str:
     return "\n\n".join(lines)
 
 
-class SummarizationFailedError(RuntimeError):
+class SummarizationFailedError(PicklesWhole, RuntimeError):
     """the summary model call failed, ran out of time, or answered with nothing.
 
     raised in place of a summary, so a failure never reaches a caller as the

@@ -382,6 +382,24 @@ async def test_adding_a_record_writes_one_bounded_block_and_a_range_opens_ceil_r
     assert log.walks == 0
 
 
+async def test_adopting_a_position_says_the_blocks_it_opened_one_and_a_halving_whatever_the_history(
+    tmp_path: Path, workers: ProcessWorkers, _history: tuple[tuple[Any, ...], int]
+) -> None:
+    """Flips if adopting a token-only position over a list of 100,000 records does not say how many list blocks it
+    opened, or opens more than the newest block and a halving over the blocks: ``1 + ceil(log2(blocks)) + 1``. A token
+    past the list's newest entry opens the newest block alone; no list, the one block tried. Counted, never timed."""
+    _, files = _history
+    log = _Log()
+    bound = 1 + math.ceil(math.log2(files)) + 1
+    for k in (1, 127, 128, 50_000, _HISTORY):
+        at = await delta_list_position(log, tmp_path, _T, f"{_INC}:{2 * k}", workers=workers)
+        assert at.position == DeltaListPosition(f"{_INC}:{2 * k}", k)
+        assert 2 <= at.blocks_read <= bound, (k, at.blocks_read, bound)
+    assert log.walks == 0
+    none = await delta_list_position(log, tmp_path / "none", _T, f"{_INC}:1", workers=workers)
+    assert (none.reason, none.blocks_read) == ("no_list", 1)
+
+
 # --- adopting a position ---------------------------------------------------------------------------------------------
 
 

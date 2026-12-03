@@ -159,6 +159,7 @@ from threetears.search.contracts import (
     TransportResponse,
     media_type_accepted,
 )
+from threetears.interfaces.errors import PicklesWhole
 
 __all__ = [
     "CONTENT_TYPE_SCOPE",
@@ -1361,7 +1362,7 @@ def _upstream(url: str) -> str:
     return f"{host}:{parsed.port}" if parsed.port is not None else host
 
 
-class _Exhausted(Exception):
+class _Exhausted(PicklesWhole, Exception):
     """Carries an exhausted call's failure from the attempt loop to the breaker that judges it."""
 
     def __init__(self, failure: SearchFailure, *, attempts: int, upstream_fault: bool) -> None:

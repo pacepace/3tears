@@ -11,6 +11,7 @@ taken or not being given back.
 """
 
 from __future__ import annotations
+from threetears.interfaces.errors import PicklesWhole
 
 __all__ = [
     "DdlLockError",
@@ -123,7 +124,7 @@ class DdlLockError(MigrationError):
     """
 
 
-class DdlLockTimeoutError(DdlLockError):
+class DdlLockTimeoutError(PicklesWhole, DdlLockError):
     """
     raised when the database-wide DDL lock stayed held past the caller's ``max_wait``.
 
@@ -158,7 +159,7 @@ class DdlLockTimeoutError(DdlLockError):
         super().__init__(msg)
 
 
-class DdlLockReleaseError(DdlLockError):
+class DdlLockReleaseError(PicklesWhole, DdlLockError):
     """
     raised when the database-wide DDL lock could not be given back.
 

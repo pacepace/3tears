@@ -164,10 +164,14 @@ class DeltaListAt:
     :ivar position: the position; None when :attr:`reason` says why not
     :ivar reason: ``no_list``, ``before_list``, ``list_gap``, ``thinned``, ``list_behind_log``, ``incarnation`` or a
         log walk's reason; None when found
+    :ivar blocks_read: the list blocks opened to find it, as :attr:`DeltaListRange.blocks_read` counts them (an absent
+        one tried counts): the newest block's, and each the halving opened; the existence checks that found the newest
+        block by name are not block reads
     """
 
     position: DeltaListPosition | None
     reason: str | None = None
+    blocks_read: int = 0
 
 
 def _incarnation_dir(incarnation: str) -> str:
@@ -509,12 +513,16 @@ def _read_list_job(
         block += 1
 
 
-def _search_job(root: str, table: str, incarnation: str, seq: int, low: int, high: int) -> tuple[str, int]:
+def _search_job(root: str, table: str, incarnation: str, seq: int, low: int, high: int) -> tuple[str, int, int]:
     """the position of the table's last record at or before ``seq``, by halving on blocks ``low..high`` (each holding
-    entries in token order); (status, position): ``ok``, ``list_gap`` (``seq`` falls in a gap). Blocking."""
+    entries in token order); (status, position, blocks read): ``ok``, ``list_gap`` (``seq`` falls in a gap).
+    Blocking."""
     base = Path(root)
+    opened = 0
 
     def first_seq(block: int) -> tuple[int, list[_Entry]]:
+        nonlocal opened
+        opened += 1
         held = _read_block(_block_path(base, table, incarnation, block), block)
         if held is None or not held[0]:
             raise DeltaListMismatchError(f"{table}: block {block} of the list is absent or empty below its newest")
@@ -531,10 +539,10 @@ def _search_job(root: str, table: str, incarnation: str, seq: int, low: int, hig
     for entry in entries:
         if _seq(entry[1]) > seq:
             if entry[11] is not None and _seq(entry[11]) < seq:
-                return "list_gap", 0
+                return "list_gap", 0, opened
             break
         position = entry[0]
-    return "ok", position
+    return "ok", position, opened
 
 
 async def delta_list_position(
@@ -557,7 +565,7 @@ async def delta_list_position(
     :ptype token: str
     :param workers: the worker processes the list's blocks are read in
     :ptype workers: ProcessWorkers
-    :return: the position, or why there is none
+    :return: the position, or why there is none, with the list blocks opened (:attr:`DeltaListAt.blocks_read`)
     :rtype: DeltaListAt
     :raises GenerationUnavailableError: when the log cannot be read
     :raises DeltaListMismatchError: when the list's blocks are not in order
@@ -567,23 +575,28 @@ async def delta_list_position(
         raise ValueError(f"not a generation token: {token!r}")
     incarnation, seq = parsed
     head = await workers.run(delta_list_head_job, str(root), table, incarnation)
+    # the head job opens one block: the newest, or the floor's, tried and found absent
+    opened = 1
     if head is None:
-        return DeltaListAt(None, "no_list")
+        return DeltaListAt(None, "no_list", opened)
     head_position, head_token, starts_after, head_block = head
     if starts_after is not None and seq < _seq(starts_after):
-        return DeltaListAt(None, "before_list")
+        return DeltaListAt(None, "before_list", opened)
     if seq <= _seq(head_token):
         floor = await workers.run(_floor_job, str(root), table, incarnation)
-        status, position = await workers.run(_search_job, str(root), table, incarnation, seq, floor, head_block)
+        status, position, searched = await workers.run(
+            _search_job, str(root), table, incarnation, seq, floor, head_block
+        )
+        opened += searched
         if status != "ok":
-            return DeltaListAt(None, status)
+            return DeltaListAt(None, status, opened)
         if floor > 0 and position < floor * _BLOCK:
-            return DeltaListAt(None, "thinned")
-        return DeltaListAt(DeltaListPosition(token=token, position=position))
+            return DeltaListAt(None, "thinned", opened)
+        return DeltaListAt(DeltaListPosition(token=token, position=position), blocks_read=opened)
     walk = await reader.changes_after(table, head_token, token)
     if not walk.complete:
-        return DeltaListAt(None, "list_behind_log" if walk.reason == "aged_out" else walk.reason)
-    return DeltaListAt(DeltaListPosition(token=token, position=head_position + len(walk.changes)))
+        return DeltaListAt(None, "list_behind_log" if walk.reason == "aged_out" else walk.reason, opened)
+    return DeltaListAt(DeltaListPosition(token=token, position=head_position + len(walk.changes)), blocks_read=opened)
 
 
 def _floor_job(root: str, table: str, incarnation: str) -> int:
@@ -649,7 +662,7 @@ def _entry_job(root: str, table: str, incarnation: str, seq: int) -> tuple[str, 
     if head_position == 0 or seq > _seq(head_token):
         return "not_listed_yet", None
     floor = _floor(_list_dir(base, table, incarnation))
-    status, position = _search_job(root, table, incarnation, seq, floor, head_block)
+    status, position, _ = _search_job(root, table, incarnation, seq, floor, head_block)
     if status != "ok":
         return status, None
     if position < max(floor * _BLOCK, 1):
