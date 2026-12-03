@@ -60,8 +60,9 @@ _SEQUENCES: Final = ("tuple[str, ...]", "Sequence[str]", "Iterable[str]", "list[
 def _search_failure(name: str) -> Callable[[], BaseException]:
     def build() -> BaseException:
         errors = importlib.import_module("threetears.search.contracts.errors")
-        kind: type[BaseException] = getattr(errors, name)
-        return kind("a refusal", spend=errors.Spend())
+        kind: Any = getattr(errors, name)
+        built: BaseException = kind("a refusal", spend=errors.Spend())
+        return built
 
     return build
 

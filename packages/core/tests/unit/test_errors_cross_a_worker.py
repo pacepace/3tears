@@ -15,7 +15,8 @@ from pathlib import Path
 import pytest
 
 from threetears.core.arrow_keys import PartNotInKeyOrderError
-from threetears.core.collections.keyed_parts import MisshapenTableError, PartRule
+from threetears.core.collections.copy_parts import PartRule
+from threetears.core.collections.keyed_parts import MisshapenTableError
 from threetears.core.process_workers import ProcessWorkers
 from threetears.core.shared_arrow import JobContext, SharedArrowPool, SharedArrowStore
 
