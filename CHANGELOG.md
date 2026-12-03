@@ -20,6 +20,11 @@ Four names a consumer calls changed inside; none changed its signature, so a 0.9
   prefix's delete epoch.
 - `apply_job` (no caller outside 3tears yet): one INFO line timing a change's derived pages after its settle hooks.
 
+One answer is new to a caller of `l3.load_files` (reports' `pod/refresh/parts.py`): `LoadFilesBusyError` (below). On it
+nothing ran: no file fetched, no row committed, no record written. The caller sends the same request again after a wait
+of its own; the client never does. A caller that already treats `DataLayerUnavailableError` as "try again later" needs
+no change: `LoadFilesBusyError` is one.
+
 ### datasources: the Redshift driver bounds a statement's wait for a connection, ends a statement its caller left, and labels every statement
 
 **Fixed:** a statement waited for one of the driver's own connections (its semaphore, sized to
@@ -335,8 +340,17 @@ stage of every table whose file could not be looked up, and read its change agai
 delete dropped a pinned or previous manifest and listed the parts a live copy reads; the manifests directory read as no
 full published; a recovery's listing of leftover delta files left a file or a table's directory out. Only "no such
 file" (`FileNotFoundError`, `NotADirectoryError`) is gone now (`threetears.core.collections.volume_lookup`). Any other
-error raises: the copy's pass and the fold's round take their doubling wait with plan and stages kept, the recovery is
-tried again, and the list of fulls' files to delete is empty that round, logged at WARNING.
+error raises: the copy's pass and the fold's round take their doubling wait with plan and stages kept, the recovery
+takes the same wait, and the list of fulls' files to delete is empty that round, logged at WARNING. Three places count
+the error and carry on instead of raising: a copy's start meeting it at its look at the full looks again at the volume's
+pace, keeping the tables it applied and asking the writer for nothing; a rebuild meeting it after its publish (listing
+the old delta files it covers, sizing its parts) stands, hands back no old delta file that round, and logs at WARNING
+(`delta_fold_rebuild_volume_errors_total`); a later rebuild of the table lists those files again.
+
+**Changed:** a failed rebuild or recovery takes the fold's doubling wait (1 s to 60 s), the same wait and gate as a
+failed round: no round, rebuild or recovery runs until it ends, however many commits come meanwhile. It was tried again
+at every commit, each an ERROR with its traceback, a rebuild's each a whole read of its tables from L3. A start whose
+rebuild or recovery fails answers without it, as before, and its retry runs once the wait ends.
 
 ### ci: pull requests into `release/0.96.x` run the checks
 
