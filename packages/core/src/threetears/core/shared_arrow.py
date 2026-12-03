@@ -5636,7 +5636,6 @@ class SharedArrowPool:
                     job,
                     args,
                     run.handed,
-                    self._private_bytes,
                 )
                 pool, future = self._given(given)
             except BaseException:
@@ -5659,7 +5658,7 @@ class SharedArrowPool:
         """
         self._turns.give_back()
 
-    def _given(self, given: Callable[[], Any]) -> tuple[ProcessPoolExecutor, Future[Any]]:
+    def _given(self, given: Callable[..., Any]) -> tuple[ProcessPoolExecutor, Future[Any]]:
         """submit ``given`` to the current generation; with none usable (none yet, or its worker died), wait for the
         one starting (begun now if none is). On a thread.
 
@@ -5669,8 +5668,8 @@ class SharedArrowPool:
         future with ``BrokenProcessPool`` and terminates its other workers), so a job then waits for the replacement,
         begun as the death was heard (:meth:`_watch`, :meth:`_reap`), for what is left of its start.
 
-        :param given: the job, bound to its arguments
-        :ptype given: Callable[[], Any]
+        :param given: the job (:func:`_run_job`), bound to every argument but its ``private_limit``
+        :ptype given: Callable[..., Any]
         :return: the generation it was given to, and its future
         :rtype: tuple[ProcessPoolExecutor, Future[Any]]
         :raises BrokenProcessPool: when a fresh generation refused it too
@@ -5685,8 +5684,13 @@ class SharedArrowPool:
                     raise RuntimeError(f"the shared Arrow pool {self._name!r} is closed")
                 pool = self._pool
                 if pool is not None and not self._retired(pool):
+                    # a worker of a generation being replaced is judged no more: it goes once its replacement is up,
+                    # what it holds with it. Judging it meant a release after every job (_release_private's full
+                    # collection): 71 ms median a job (max 186) on such a worker on an M4 laptop, against 0.6 ms on a
+                    # worker under its bound and 12 ms median for a job that waited for a fresh worker (2026-12-03)
+                    limit = None if pool is self._condemned else self._private_bytes
                     try:
-                        future = pool.submit(given)
+                        future = pool.submit(given, private_limit=limit)
                     except BrokenProcessPool:
                         # a worker died with none of our jobs pending on it -- idle between jobs, or killed by
                         # another's job before its future failed -- and the executor refuses every submission from
