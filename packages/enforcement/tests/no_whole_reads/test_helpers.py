@@ -615,6 +615,40 @@ def test_a_pinned_expression_is_judged_against_the_expression_index_holding_it(s
 
 
 @pytest.mark.parametrize(
+    "code",
+    [
+        # a batch of pods, by the index on the expression alone
+        'read_keyed(c, "nodes", keys=KeyBatch((Pin.expr("metadata->>\'pod\'"),), ks), columns=cols)',
+        # ... its leading column pinned ahead of it, or batched beside it; its row written t."metadata"
+        'read_keyed_arrow(c, "nodes", keys=KeyBatch((Pin.expr("metadata->>\'pod\'"),), ks), by={"kind": k}, types=t)',
+        'copy_keyed_batch(c, "nodes", keys=KeyBatch(("kind", Pin.expr("metadata->>\'pod\'")), ks), columns=cols)',
+        'read_keyed(c, "nodes", keys=KeyBatch((Pin.expr("t.\\"metadata\\"->>\'pod\'"),), ks), columns=cols)',
+    ],
+)
+def test_a_batch_keyed_by_an_expression_is_judged_against_the_expression_index(
+    code: str, schema: SchemaCatalog
+) -> None:
+    """Flips if a keyed batch by an expression (KeyBatch(Pin.expr(...))) is not keyed by the purposed index holding
+    that expression, or is unseen."""
+    assert _judged(code, schema) == [[]]
+
+
+def test_a_batch_keyed_by_an_expression_no_index_holds_or_outside_its_purpose_is_named(schema: SchemaCatalog) -> None:
+    """Flips if a keyed batch by an expression passes outside the read its index's purpose names, or by an expression
+    no index holds."""
+    by_pod = 'read_keyed(c, "nodes", keys=KeyBatch((Pin.expr("metadata->>\'pod\'"),), ks), columns=cols)'
+    assert _judged(by_pod, schema, "src/app.py::elsewhere") == [[("non-key-where", "nodes")]]
+    by_lower = 'read_keyed(c, "nodes", keys=KeyBatch((Pin.expr("lower(kind)"),), ks), columns=cols)'
+    assert _judged(by_lower, schema) == [[("non-key-where", "nodes")]]
+
+
+def test_a_write_keyed_by_an_expression_is_unseen() -> None:
+    """Flips if a keyed write by an expression (refused where it runs) is judged on a guess, not named unseen."""
+    statements = list(helper_statements(_call('delete_keyed(c, "nodes", keys=KeyBatch((Pin.expr("a->>\'b\'"),), ks))')))
+    assert [(statement.sql, statement.unseen) for statement in statements] == [(UNSEEN, "keys")]
+
+
+@pytest.mark.parametrize(
     ("builder", "runner"),
     [
         (
