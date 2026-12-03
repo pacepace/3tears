@@ -314,12 +314,10 @@ async def test_a_write_outside_a_transaction_is_the_insert_counted() -> None:
     assert _slow(SLOW_UPSERT_STATEMENT) == before + 1
 
 
-async def test_a_batch_whose_arrow_is_past_the_budget_goes_as_the_insert_counted(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    # the rail connection's budget, as small as no row's Arrow fits
-    monkeypatch.setattr("threetears.core.backends.nats_proxy._ProxyConnection.copy_budget_bytes", lambda _self: 64)
+async def test_a_batch_whose_arrow_is_past_the_budget_goes_as_the_insert_counted() -> None:
     hub = _Hub()
+    # a hub whose announced request cap leaves no room for any row's Arrow beside the envelope
+    hub.begin["max_request_bytes"] = 1024
     before = _slow(SLOW_UPSERT_STATEMENT)
     assert await _upserted(hub, "kept", [{"id": "a", "n": 1}, {"id": "b", "n": 2}]) == 2
     assert hub.copies() == []
