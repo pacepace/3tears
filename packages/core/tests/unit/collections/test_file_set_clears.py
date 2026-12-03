@@ -529,6 +529,32 @@ async def test_a_clear_that_is_no_leading_slice_or_holds_a_null_is_refused_and_n
     assert not list((file_set_dir(root, "refused", "whole")).glob("md/*"))
 
 
+def _batches_per_stream(data: bytes) -> list[tuple[str, int, int]]:
+    reader = pa.BufferReader(data)
+    found = []
+    while reader.tell() < len(data):
+        stream = pa_ipc.open_stream(reader)
+        batches = list(stream)
+        found.append((stream.schema.metadata[b"table"].decode(), len(batches), sum(b.num_rows for b in batches)))
+    return found
+
+
+async def test_every_stream_holds_a_batch_even_with_no_row(writer: FileSetWriter, root: Path) -> None:
+    """a full's empty table (first in name order, before a table with rows), a clear-only delta's empty rows stream and
+    the empty prefix's stream each hold one batch of no row: a stream with none is read by Arrow JS (17) on into the
+    stream after it, so the browser took the next table's rows under it."""
+    case = _CASES[0]
+    spec = _spec(case, "batches")
+    directory = file_set_dir(root, "batches", "whole")
+    rows = {"rows": _arrow(case["full"]["rows"], case["tables"]["rows"])}
+    full = await writer.write_full(spec, 0, rows, data_time=_at(0))
+    assert _batches_per_stream((directory / full.written[0]["name"]).read_bytes()) == [("other", 1, 0), ("rows", 1, 6)]
+    reset = {"rows": [pa.table({})]}
+    record = await writer.write_version(spec, 1, {}, {}, data_time=_at(1), cleared=reset)
+    found = _batches_per_stream((directory / record.written[0]["name"]).read_bytes())
+    assert found == [("rows", 1, 0), ("rows", 1, 0)]
+
+
 def _stream_bytes(metadata: Mapping[str, str], table: pa.Table) -> int:
     sink = pa.BufferOutputStream()
     schema = table.schema.with_metadata(dict(metadata))

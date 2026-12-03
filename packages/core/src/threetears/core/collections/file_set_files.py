@@ -237,9 +237,7 @@ _KINDS: Final = FILE_SET_KINDS
 _CLEARS_METADATA: Final = "clears"
 _CLEARS_VALUE: Final = "true"
 #: the value it carries on the empty prefix's stream (the key's columns, no row): every row of the table is cleared.
-#: Its own word, and never a stream of no column: Arrow JS (17) reads a zero-column stream laid before another as part
-#: of the next stream, one reader for both (found 2026-12-02 on the shared vectors), so the browser lost the table's
-#: rows stream behind it. A stream of no row is read whole (a clear-only delta's empty rows stream is one)
+#: Its own word, so a reader never infers "every row" from a stream's shape
 _CLEARS_ALL: Final = "all"
 #: a time block's kind and directory: ``times/<first>-<last>.json`` (:func:`_saved_times`)
 _TIMES: Final = "times"
@@ -672,12 +670,26 @@ def _encoded(tables: Mapping[str, Any]) -> Any:
 
 
 def _encoded_streams(streams: Sequence[tuple[Mapping[str, str], Any]]) -> Any:
-    """plain IPC streams laid end to end, each with its schema metadata exactly ``metadata``. Blocking."""
+    """plain IPC streams laid end to end, each with its schema metadata exactly ``metadata``, each holding at least one
+    record batch. Blocking.
+
+    **Why a stream of no row still holds a batch** (found 2026-12-02 on the shared vectors). ``write_table`` of a table
+    of no row writes no batch, only the schema and the end; Arrow JS (17) reading such a stream answers a placeholder
+    batch and then reads on into the next stream's messages as if they were its own, so the browser took the next
+    table's rows (an empty table of a full, a clear-only delta's empty rows stream, the empty prefix's stream) under
+    the wrong stream. One batch of no row ends the stream where the browser looks for its end. Every stream written
+    from this version on holds one; a file written before may not (the SDK's reader splits such streams itself).
+    """
     sink = pa.BufferOutputStream()
     for metadata, rows in streams:
         schema = rows.schema.with_metadata(dict(metadata))
         with pa_ipc.new_stream(sink, schema, options=pa_ipc.IpcWriteOptions(compression=None)) as writer:
-            writer.write_table(rows.replace_schema_metadata(schema.metadata))
+            if rows.num_rows:
+                writer.write_table(rows.replace_schema_metadata(schema.metadata))
+            else:
+                writer.write_batch(
+                    pa.RecordBatch.from_arrays([pa.array([], type=field.type) for field in schema], schema=schema)
+                )
     return sink.getvalue()
 
 
