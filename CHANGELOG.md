@@ -6,6 +6,23 @@ packages (bumped in lock-step).
 
 ## Unreleased
 
+### core: the names a consumer calls that the entries below did not spell out
+
+**Added (named here; built by the entries below):** `threetears.core.collections.file_sets.FileSetSpec` (one cut of
+one set and how its files tier) and `FileSetTable` (one table of a set: declared schema, key, `newest` or
+`sequence`). `threetears.core.collections.epoch_change.delta_file_ranges` (several tables' delta file ranges, each
+its own positions, read together) and `DeltaRangeKeys` (whether a table's changed keys over a range can be taken
+from its delta files: `known`, `unknown` or `wait`). `threetears.core.shared_arrow.TableParts`, `table_parts`,
+`version_parts` and `parts_apart` (a table's files in a version read from the version's own names, and the files
+two versions do not share). `threetears.core.collections.copy_parts.parts_by_scope` (a table's parts split by the
+scope value each holds).
+
+**Changed:** these errors mix in `PicklesWhole`, so each crosses a worker process with its type, text, `args` and
+attributes: `HubCapabilityMissingError`, `IndexDuplicateKeysError`, `UniqueIndexBuildFailedError`,
+`DeltaFilesDirectoryError`, `RestrictedDeleteError`, `LiveUniqueRefusedError`.
+
+**Consumers:** additive. Nothing to do for the errors: each is raised, caught and read as before.
+
 ### core: the shared test vectors ship in the wheel, one owner each
 
 **New:** `threetears.core.testing.shared_vectors`, package data in the `3tears` wheel: `item_access_cases.json` (a
