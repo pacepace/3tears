@@ -380,6 +380,46 @@ class TestPerScope:
         finally:
             await _closed(copy)
 
+    @pytest.mark.parametrize(
+        ("table", "now"),
+        [
+            ("results", PartRule("results", ("state", "office_key", "candidate_id"))),
+            ("small", PartRule("small", ("state", "office_key", "candidate_id"), scope_column="state")),
+        ],
+        ids=["split-to-whole", "whole-to-split"],
+    )
+    async def test_a_per_scope_reload_staged_under_a_rule_changed_since_is_re_cut_and_published(
+        self, store: SharedArrowStore, tmp_path: Path, table: str, now: PartRule
+    ) -> None:
+        """Flips if a per-scope reload whose table's rule changed while it staged (the table crossed the tier floor)
+        is thrown away (ReloadStale, read again: sweep F18) rather than re-cut under the rule now: its scope's rows are
+        the reload's after it, every other scope's untouched."""
+        gate = tmp_path / "reload-go"
+        copy = await _copy(store, check=copy_hooks.WaitFor(str(gate)))
+        try:
+            await copy.lane.apply([_page("VA", range(0, 10), 1, table), _page("NC", range(0, 10), 1, table)])
+            reload = await copy.reloads.reload(
+                [_page("NC", range(3, 5), 50, table)], scopes={table: ReloadScope("state", frozenset({"NC"}))}
+            )
+            await _until(lambda: copy.reloads.status().staging == 1, "the reload staging")
+            copy.backend.use_rules({**copy.backend.rules, table: now})
+            gate.touch()
+            await reload.done
+            held = _held(store, table)
+            assert {key: votes for key, votes in held.items() if key[0] == "NC"} == {("NC", 3): 50, ("NC", 4): 50}
+            assert {key: votes for key, votes in held.items() if key[0] == "VA"} == {("VA", n): 1 for n in range(10)}
+            # a change after it lands in the rule now
+            await copy.lane.apply([_page("NC", range(4, 6), 7, table)])
+            held = _held(store, table)
+            assert {key: votes for key, votes in held.items() if key[0] == "NC"} == {
+                ("NC", 3): 50,
+                ("NC", 4): 7,
+                ("NC", 5): 7,
+            }
+        finally:
+            gate.touch()
+            await _closed(copy)
+
 
 def _big_reload(rows: int) -> list[ChangePage]:
     """a reload's pages whose buffers this process's Arrow pool allocated (a text column cast from numbers)."""
