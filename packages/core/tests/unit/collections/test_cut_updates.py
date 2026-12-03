@@ -59,7 +59,7 @@ from threetears.core.collections.cut_updates import (
     update_cuts,
 )
 
-from .test_moved_keys import _UNSCOPED, _Asks, _Log, _write
+from .test_moved_keys import _SCOPES, _UNSCOPED, _Asks, _Log, _write
 from .test_moved_rows import (
     _LSF,
     _RACES,
@@ -69,7 +69,6 @@ from .test_moved_rows import (
     _RULES,
     _SCHEMAS,
     _SCOPE,
-    _SCOPES,
     _SOURCES,
     _TABLES,
     _bound,
