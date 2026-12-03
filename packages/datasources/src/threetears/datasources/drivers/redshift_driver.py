@@ -688,6 +688,21 @@ _CANCEL_TIMEOUT_SECONDS = 5.0
 #: 205-246 s); a few seconds is already far past a free connection's wait (none), and short of every statement deadline
 _CONNECTION_WAIT_NOTICE_SECONDS = 5.0
 
+#: the warehouse label (``query_group``) of each kind of statement this driver sends, so one query of the warehouse's
+#: history (``sys_query_history.query_label``, ``stl_query.label``, ``stv_inflight``) shows what we ran and of what
+#: kind, without request data. WHY (sweep R29): exports failed waiting in a warehouse queue our own abandoned
+#: statements may have filled, and nothing on the warehouse side said which statements were ours. Fixed labels only,
+#: never request data; each at most 15 characters, the width ``stv_inflight`` keeps (stl_query keeps 30). A label
+#: also routes a statement to a WLM queue that lists it as a query group; none of these names one unless the
+#: warehouse's owner lists it.
+QUERY_GROUP_READ = "3tears_read"
+QUERY_GROUP_EXPORT = "3tears_export"
+QUERY_GROUP_FINGERPRINT = "3tears_fprint"
+QUERY_GROUP_HOUSEKEEPING = "3tears_house"
+
+#: every label :data:`QUERY_GROUP_READ` and its siblings name: the only text a ``SET LOCAL query_group`` may carry
+_QUERY_GROUPS = frozenset({QUERY_GROUP_READ, QUERY_GROUP_EXPORT, QUERY_GROUP_FINGERPRINT, QUERY_GROUP_HOUSEKEEPING})
+
 
 # ---------------------------------------------------------------------------
 # Exception types (DS-11-12)
@@ -1024,6 +1039,38 @@ def _leave_running() -> None:
     :return: nothing
     :rtype: None
     """
+
+
+def set_query_group_sql(label: str) -> str:
+    """the ``SET LOCAL query_group`` that labels one statement's transaction with one of the fixed labels.
+
+    ``SET LOCAL`` ("valid for the current transaction", Redshift's SET) unwinds with the block
+    ``redshift_connector`` opens for the statement, as the per-statement ``statement_timeout`` does, so a cached
+    connection never carries one statement's label to the next. The label is inlined: Redshift takes no bind
+    parameter in ``SET``, and only the fixed labels are admitted.
+
+    :param label: one of the fixed labels (:data:`QUERY_GROUP_READ` and its siblings)
+    :ptype label: str
+    :return: the statement
+    :rtype: str
+    :raises ValueError: when ``label`` is not one of the fixed labels
+    """
+    if label not in _QUERY_GROUPS:
+        raise ValueError(f"not one of the driver's fixed query_group labels: {sorted(_QUERY_GROUPS)}")
+    return f"SET LOCAL query_group TO '{label}'"
+
+
+def _label_sync(cursor: "RedshiftCursor", label: str) -> None:
+    """label the statement about to run on ``cursor`` (sync): one ``SET LOCAL query_group`` on its transaction.
+
+    :param cursor: the cursor the statement runs on
+    :ptype cursor: RedshiftCursor
+    :param label: one of the fixed labels
+    :ptype label: str
+    :return: nothing
+    :rtype: None
+    """
+    cursor.execute(set_query_group_sql(label))
 
 
 def _left_to_the_checkout() -> None:
@@ -2243,6 +2290,7 @@ class RedshiftDriver(Driver):
         """
         cursor = conn.cursor()
         try:
+            _label_sync(cursor, QUERY_GROUP_READ)
             self._apply_statement_timeout_sync(cursor, timeout_seconds)
             # redshift_connector accepts a tuple OR None for the
             # parameters argument; pass None when there are no
@@ -2288,6 +2336,7 @@ class RedshiftDriver(Driver):
         """
         cursor = conn.cursor()
         try:
+            _label_sync(cursor, QUERY_GROUP_READ)
             self._apply_statement_timeout_sync(cursor, timeout_seconds)
             if params:
                 cursor.execute(sql, params)
@@ -2320,6 +2369,7 @@ class RedshiftDriver(Driver):
         :rtype: RedshiftCursor
         """
         cursor = conn.cursor()
+        _label_sync(cursor, QUERY_GROUP_READ)
         self._apply_statement_timeout_sync(cursor, timeout_seconds)
         declare = f"DECLARE {_WITHIN_CURSOR} CURSOR FOR {sql}"
         if params:
@@ -2364,6 +2414,7 @@ class RedshiftDriver(Driver):
         """
         cursor = conn.cursor()
         try:
+            _label_sync(cursor, QUERY_GROUP_HOUSEKEEPING)
             self._apply_statement_timeout_sync(cursor, timeout_seconds)
             if params:
                 cursor.execute(sql, params)
@@ -2919,6 +2970,7 @@ class RedshiftDriver(Driver):
             """open the cursor + execute the statement; return cursor + col names."""
             cur = conn.cursor()
             cur.arraysize = _FETCH_ITER_ARRAYSIZE
+            _label_sync(cur, QUERY_GROUP_READ)
             if params:
                 cur.execute(translated, params)
             else:
@@ -3011,6 +3063,7 @@ class RedshiftDriver(Driver):
                 # guard at the python level.
                 if not params:
                     return []
+                _label_sync(cursor, QUERY_GROUP_HOUSEKEEPING)
                 rows = _privilege_rows(conn, cursor, sql, params)
                 log_unselectable_relations(
                     datasource_name=self._datasource_name,
@@ -3065,6 +3118,7 @@ class RedshiftDriver(Driver):
             try:
                 if not params:
                     return []
+                _label_sync(cursor, QUERY_GROUP_HOUSEKEEPING)
                 selectable, unselectable = _selectable_relations(conn, cursor, selectable_sql, params)
                 log_unselectable_relations(
                     datasource_name=self._datasource_name, method="list_columns", left_out=unselectable
@@ -3205,6 +3259,7 @@ class RedshiftDriver(Driver):
         def _do_sync(conn: RedshiftConnection) -> tuple[list[tuple[Any, ...]], frozenset[str]]:
             cursor = conn.cursor()
             try:
+                _label_sync(cursor, QUERY_GROUP_FINGERPRINT)
                 booleans = known if known is not None else _read_boolean_columns(cursor, relation)
                 # the warehouse reads the relation whole and answers one row (a row a group): that aggregate is
                 # the fingerprint, by design
@@ -3299,6 +3354,7 @@ class RedshiftDriver(Driver):
         def _do_sync(conn: RedshiftConnection, left: _StatementDeadline | None) -> int:
             cursor = conn.cursor()
             try:
+                _label_sync(cursor, QUERY_GROUP_EXPORT)
                 self._apply_statement_timeout_sync(cursor, left)
                 cursor.execute(statement)
                 cursor.execute("SELECT pg_last_unload_count()")
@@ -3349,6 +3405,7 @@ class RedshiftDriver(Driver):
             try:
                 if not params:
                     return {}
+                _label_sync(cursor, QUERY_GROUP_FINGERPRINT)
                 selectable, unselectable = _selectable_relations(conn, cursor, selectable_sql, params)
                 log_unselectable_relations(
                     datasource_name=self._datasource_name, method="table_hashes", left_out=unselectable
@@ -3401,6 +3458,7 @@ class RedshiftDriver(Driver):
         def _do_sync(conn: RedshiftConnection) -> int:
             cursor = conn.cursor()
             try:
+                _label_sync(cursor, QUERY_GROUP_HOUSEKEEPING)
                 cursor.execute(_PING_SQL)
                 row = cursor.fetchone()
                 # row is a tuple; first column is the literal 1
