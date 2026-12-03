@@ -42,7 +42,10 @@ class _Account:
     handle: str
 
 
-_PRINCIPALS: dict[str, UUID] = {"alice": uuid4(), "bob": uuid4()}
+_PRINCIPALS: dict[str, UUID] = {
+    "alice": UUID("19d5c659-7638-5e33-8dc2-eb3c83d51a09"),
+    "bob": UUID("f0c3359f-4cea-5c5f-9838-03301983121c"),
+}
 
 
 async def _resolve(token: str) -> Identity:

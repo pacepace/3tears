@@ -10,6 +10,8 @@ it, not by reading it:
 - ``run``: the pool's outcome, ``passed``, ``failed`` or ``unreachable``, from testament's exit code
   and envelope. ``unreachable`` (the pool down or lost, no test failed) is what makes ci.yml run the
   shards; a genuine test failure never does. A retryable ending runs once more.
+- ``run`` then runs the manifest's ``release`` suite (the tests reading release tags, the one suite shipped them),
+  after a unit verdict passed or failed, and its one outcome is both suites'.
 - ``run loop_timing``: the same for the manifest's ``loop_timing`` suite (each batch alone on a quiet
   runner). Its ``unreachable`` (no verdict, ``runners_loaded`` among the causes) makes ci.yml run the
   tests serially on its own shared runner as the fallback.
@@ -395,16 +397,16 @@ class TestTheRunsOutcome:
         :ptype outcome: str
         :param exit_code: the status it must exit with
         :ptype exit_code: int
-        :param runs: how many times it must run the suite
+        :param runs: how many times it must run the unit suite; the release suite runs once more after any verdict
         :ptype runs: int
         :return: nothing
         :rtype: None
         """
-        stage.runs(*answers)
+        stage.runs(*answers, _PASSED)
         run = stage.go("run")
         assert run.outputs.get("outcome") == outcome, run.stdout
         assert run.returncode == exit_code, run.stdout
-        assert len(run.testament) == runs, run.testament
+        assert len(run.testament) == runs + (outcome != "unreachable"), run.testament
 
     def test_the_run_is_fresh_uncached_and_never_falls_back(self, stage: _Stage) -> None:
         """the required check gets the unit suite, a cold container, every test run, and no local fallback.
@@ -414,7 +416,7 @@ class TestTheRunsOutcome:
         :return: nothing
         :rtype: None
         """
-        stage.runs(_PASSED)
+        stage.runs(_PASSED, _PASSED)
         run = stage.go("run")
         args = run.testament[0].split()
         assert args[0] == "run"
@@ -434,7 +436,7 @@ class TestTheRunsOutcome:
         :return: nothing
         :rtype: None
         """
-        stage.runs(_PASSED)
+        stage.runs(_PASSED, _PASSED)
         run = stage.go("run")
         selection = run.testament[0].partition(" -- ")[2]
         assert selection == "-m not loop_timing", run.testament[0]
@@ -462,7 +464,7 @@ class TestTheRunsOutcome:
         :return: nothing
         :rtype: None
         """
-        stage.runs(_LOST, _PASSED)
+        stage.runs(_LOST, _PASSED, _PASSED)
         run = stage.go("run")
         assert "ended retryable" in run.stdout and "running it once more" in run.stdout
 
@@ -474,11 +476,104 @@ class TestTheRunsOutcome:
         :return: nothing
         :rtype: None
         """
-        stage.runs(_FAILED)
+        stage.runs(_FAILED, _PASSED)
         run = stage.go("run")
         assert "::error title=unit (testament pool)::2 test(s) failed or errored" in run.stdout
         assert "running the GitHub shards" not in run.stdout
         assert "Failed on the pool" in run.summary
+
+
+class TestTheReleaseRun:
+    """``run`` runs the ``release`` suite after the unit suite's verdict, and its one outcome is both suites'."""
+
+    @pytest.mark.parametrize(
+        ("answers", "outcome", "exit_code"),
+        [
+            pytest.param([_PASSED, _PASSED], "passed", 0, id="both-passed"),
+            pytest.param([_PASSED, _FAILED], "failed", 1, id="release-failed"),
+            pytest.param([_FAILED, _FAILED], "failed", 1, id="both-failed"),
+            pytest.param([_FAILED, _LOST, _LOST], "failed", 1, id="unit-failed-release-lost"),
+            pytest.param([_PASSED, _LOST, _LOST], "unreachable", 0, id="release-lost-so-the-shards-run"),
+            pytest.param([_PASSED, _LOST, _PASSED], "passed", 0, id="release-lost-then-passed-on-the-retry"),
+            pytest.param([_PASSED, _NOTHING_COLLECTED], "failed", 1, id="release-collected-nothing"),
+        ],
+    )
+    def test_the_outcome(
+        self, stage: _Stage, answers: list[tuple[int, dict[str, object] | None]], outcome: str, exit_code: int
+    ) -> None:
+        """the two suites' endings make one outcome: a failure anywhere is red, and a release suite with no
+        verdict after a passing unit suite sends CI to the shards, which run both.
+
+        :param stage: the staged script
+        :ptype stage: _Stage
+        :param answers: what each run answers, the unit suite's first
+        :ptype answers: list[tuple[int, dict[str, object] | None]]
+        :param outcome: the outcome it must report
+        :ptype outcome: str
+        :param exit_code: the status it must exit with
+        :ptype exit_code: int
+        :return: nothing
+        :rtype: None
+        """
+        stage.runs(*answers)
+        run = stage.go("run")
+        assert run.outputs.get("outcome") == outcome, run.stdout
+        assert run.returncode == exit_code, run.stdout
+        assert len(run.testament) == len(answers), run.testament
+
+    def test_the_release_suite_runs_fresh_uncached_and_whole(self, stage: _Stage) -> None:
+        """the suite by name, a cold container, every test run, no local fallback, and its own selection.
+
+        :param stage: the staged script
+        :ptype stage: _Stage
+        :return: nothing
+        :rtype: None
+        """
+        stage.runs(_PASSED, _PASSED)
+        run = stage.go("run")
+        args = run.testament[1].split()
+        assert {"--fresh", "--no-cache", "--no-fallback", "--json=summary"} <= set(args)
+        assert args[args.index("--suite") + 1] == "release", args
+        assert "--" not in args, args
+        assert args[args.index("--junit-xml") + 1].endswith("/release.xml"), args
+        assert (stage.root / "out" / "release-envelope.json").exists()
+        assert "### release-tag readers (testament pool" in run.summary
+
+    def test_a_release_failure_is_named_as_the_release_suite_s(self, stage: _Stage) -> None:
+        """
+        :param stage: the staged script
+        :ptype stage: _Stage
+        :return: nothing
+        :rtype: None
+        """
+        stage.runs(_PASSED, _FAILED)
+        run = stage.go("run")
+        assert "::error title=unit (testament pool)::the release suite: 2 test(s) failed or errored" in run.stdout
+
+    def test_both_failures_are_named(self, stage: _Stage) -> None:
+        """one failure does not hide the other.
+
+        :param stage: the staged script
+        :ptype stage: _Stage
+        :return: nothing
+        :rtype: None
+        """
+        stage.runs(_FAILED, (1, _envelope(1, counts={"passed": 3, "failed": 1})))
+        run = stage.go("run")
+        assert "2 test(s) failed or errored (exit 1); and the release suite: 1 test(s) failed" in run.outputs["why"]
+
+    def test_a_lost_unit_run_runs_no_release_suite(self, stage: _Stage) -> None:
+        """the shards run both suites' tests then, so the pool is not asked again.
+
+        :param stage: the staged script
+        :ptype stage: _Stage
+        :return: nothing
+        :rtype: None
+        """
+        stage.runs(_LOST, _LOST, _PASSED)
+        run = stage.go("run")
+        assert run.outputs["outcome"] == "unreachable"
+        assert all("--suite default" in call for call in run.testament), run.testament
 
 
 _RUNNERS_LOADED_75 = _unavailable("runners_loaded", retryable=True)
@@ -608,7 +703,7 @@ class TestTheClientDownload:
         :return: nothing
         :rtype: None
         """
-        stage.runs(_PASSED)
+        stage.runs(_PASSED, _PASSED)
         run = stage.go("run")
         assert run.installed and run.outputs["outcome"] == "passed"
         assert _KEY not in (stage.stage / "curl.argv").read_text()

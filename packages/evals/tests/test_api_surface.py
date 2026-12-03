@@ -53,6 +53,7 @@ B = "threetears.evals.beta"
 # --- the real package --------------------------------------------------------------------------------------------
 
 
+@pytest.mark.release_tags
 def test_the_installed_surface_is_the_snapshot_and_its_record() -> None:
     findings = surface.all_findings(
         surface.installed_surface(), surface.load_snapshot(), surface.load_migrations(), surface.load_reexports()
@@ -422,6 +423,7 @@ def test_names_that_never_shipped_need_no_record_and_may_not_have_one() -> None:
     assert snapshot.regenerating_fixes
 
 
+@pytest.mark.release_tags
 def test_a_release_before_the_package_existed_has_an_empty_surface() -> None:
     """v0.65.0, the release before 3tears-evals' first, shipped none of it: nothing can have left since it."""
     assert surface.package_at("v0.65.0") is False
@@ -429,6 +431,7 @@ def test_a_release_before_the_package_existed_has_an_empty_surface() -> None:
     assert surface.released_names(_since(_release(), "v0.65.0")) == set()
 
 
+@pytest.mark.release_tags
 def test_a_checkout_without_the_earlier_tag_cannot_pass_the_check() -> None:
     release = _since(_release(_change(A, "removed", "gone")), "v0.0.999")
     [finding] = surface.history_findings(release)
@@ -438,6 +441,7 @@ def test_a_checkout_without_the_earlier_tag_cannot_pass_the_check() -> None:
         surface.package_at("v0.0.999")
 
 
+@pytest.mark.release_tags
 def test_each_section_is_checked_against_its_own_tags() -> None:
     """Every section with a `since` is held to what left between that tag and its own (the working tree only for
     the unreleased one), so relabelling a section moves which surfaces it is read against."""
@@ -447,6 +451,7 @@ def test_each_section_is_checked_against_its_own_tags() -> None:
         assert surface.history_findings(release) == [], release.version
 
 
+@pytest.mark.release_tags
 def test_only_the_first_section_is_measured_against_the_working_tree(monkeypatch: pytest.MonkeyPatch) -> None:
     """An older section whose tag does not exist yet (a release cut on another branch, not yet tagged) is not this
     tree's surface: it yields nothing until its tag exists, and the first section is measured against the tree."""
@@ -478,6 +483,7 @@ def _labelled(*sections: tuple[str, str | None]) -> Any:
     )
 
 
+@pytest.mark.release_tags
 def test_the_newest_release_the_tree_follows_has_its_own_section() -> None:
     """Tagging a release whose section still reads "unreleased" leaves the next release's work in it."""
     tag = surface.newest_tag()
@@ -551,6 +557,7 @@ def test_a_pre_release_tag_is_not_followed() -> None:
     assert surface.labelling_findings(migrations, surface.newest_release_tag(every, "0.66.0"), shipped=False) == []
 
 
+@pytest.mark.release_tags
 def test_the_real_checkout_follows_a_final_release() -> None:
     """Whatever pre-release tags the checkout carries, the release the tree follows is a final one."""
     tag = surface.newest_tag()

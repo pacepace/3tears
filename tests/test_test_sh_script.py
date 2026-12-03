@@ -76,6 +76,9 @@ def repo(tmp_path: Path) -> Path:
     (root / "scripts").mkdir(parents=True)
     shutil.copy(_SCRIPT, root / "scripts" / "test.sh")
     (root / "scripts" / "test.sh").chmod(0o755)
+    shutil.copy(_REPO_ROOT / "scripts" / "integration_marks.py", root / "scripts" / "integration_marks.py")
+    # the areas an --area run cuts the release suite's files to
+    shutil.copy(_REPO_ROOT / ".testament.toml", root / ".testament.toml")
     for package in ("evals", "core"):
         (root / "packages" / package / "tests").mkdir(parents=True)
     (root / _EVALS_FILE).write_text("def test_y() -> None:\n    pass\n")
@@ -95,6 +98,7 @@ def _run(
     testament: bool = True,
     env: dict[str, str] | None = None,
     testament_exit: int = 0,
+    suite_exits: dict[str, int] | None = None,
 ) -> _Run:
     """Run the staged script with recording stand-ins for ``uv`` and, optionally, ``testament``.
 
@@ -108,6 +112,8 @@ def _run(
     :ptype env: dict[str, str] | None
     :param testament_exit: the exit status the ``testament`` stand-in returns
     :ptype testament_exit: int
+    :param suite_exits: the exit status of ``testament run --suite <name>`` by suite, in place of ``testament_exit``
+    :ptype suite_exits: dict[str, int] | None
     :return: what the run did
     :rtype: _Run
     """
@@ -117,10 +123,17 @@ def _run(
     calls.unlink(missing_ok=True)
     for name in ("uv", "testament") if testament else ("uv",):
         stand_in = bin_dir / name
-        stand_in.write_text(
-            _RECORDER.format(calls=calls, end=_END_OF_CALL, code=testament_exit if name == "testament" else 0)
-        )
+        script = _RECORDER.format(calls=calls, end=_END_OF_CALL, code=testament_exit if name == "testament" else 0)
+        if name == "testament" and suite_exits:
+            cases = "".join(f'    "run --suite {suite}") exit {code} ;;\n' for suite, code in suite_exits.items())
+            script = script.replace("\nexit ", f'\ncase "$1 $2 $3" in\n{cases}esac\nexit ', 1)
+        stand_in.write_text(script)
         stand_in.chmod(0o755)
+    # the mark reader's interpreter (test.sh runs scripts/integration_marks.py), wherever this host keeps it
+    python = shutil.which("python3")
+    assert python is not None
+    (bin_dir / "python3").unlink(missing_ok=True)
+    (bin_dir / "python3").symlink_to(python)
     result = subprocess.run(
         ["bash", str(repo / "scripts" / "test.sh"), *args],
         cwd=repo,
@@ -385,6 +398,244 @@ class TestAPackageWithOnlyFlagsRunsTheWholePackage:
         """
         run = _run(repo, ["core", "-k", "lease", "nonexistent_test.py"])
         assert run.argv[:6] == [*_POOL, "--", "packages/core/tests/"]
+
+
+_RELEASE_FILE = "packages/core/tests/test_reads_a_tag.py"
+
+
+class TestTheReleaseSuiteRunsWhereTheUnitSuiteDoes:
+    """the tests marked ``release_tags`` run in the manifest's ``release`` suite, the one that ships tags, after the
+    unit suite, which deselects them, wherever the run's selection holds one."""
+
+    @pytest.fixture
+    def marked(self, repo: Path) -> str:
+        """a test file in the miniature repo that marks a test ``release_tags``.
+
+        :param repo: the miniature repo root
+        :ptype repo: Path
+        :return: its repo-relative path
+        :rtype: str
+        """
+        (repo / _RELEASE_FILE).write_text(
+            "import pytest\n\n\n@pytest.mark.release_tags\ndef test_tag() -> None:\n    pass\n\n\n"
+            "def test_plain() -> None:\n    pass\n"
+        )
+        return _RELEASE_FILE
+
+    def test_a_package_runs_its_marked_files_in_the_release_suite(self, repo: Path, marked: str) -> None:
+        """the package's marked files alone, not its whole ``tests/``, so the suite collects nothing else.
+
+        :param repo: the miniature repo root
+        :ptype repo: Path
+        :param marked: the marked file
+        :ptype marked: str
+        :return: nothing
+        :rtype: None
+        """
+        run = _run(repo, ["core", "-q"])
+        assert run.returncode == 0, run.stderr
+        assert run.calls == (
+            (*_POOL, "--", "packages/core/tests/", "-q"),
+            ("testament", "run", "--suite", "loop_timing", "--", "packages/core/tests/", "-q"),
+            ("testament", "run", "--suite", "release", "--", marked, "-q"),
+        )
+
+    def test_a_package_with_no_marked_file_runs_no_release_suite(self, repo: Path, marked: str) -> None:
+        """evals holds no marked file in the miniature repo, so its run makes no release-suite call.
+
+        :param repo: the miniature repo root
+        :ptype repo: Path
+        :param marked: a marked file in another package
+        :ptype marked: str
+        :return: nothing
+        :rtype: None
+        """
+        run = _run(repo, ["evals"])
+        assert [call[3] for call in run.calls] == ["default", "loop_timing"]
+
+    def test_named_files_holding_a_marked_one_run_there_too(self, repo: Path, marked: str) -> None:
+        """the same selection goes to the release suite, which keeps only its marked tests.
+
+        :param repo: the miniature repo root
+        :ptype repo: Path
+        :param marked: the marked file
+        :ptype marked: str
+        :return: nothing
+        :rtype: None
+        """
+        run = _run(repo, ["core", _EVALS_FILE, f"{marked}::test_tag", "-q"])
+        assert run.calls == (
+            (*_POOL, "--", _EVALS_FILE, f"{marked}::test_tag", "-q"),
+            ("testament", "run", "--suite", "release", "--", f"{marked}::test_tag", "-q"),
+        )
+
+    def test_only_the_marked_files_among_named_ones_reach_the_release_suite(self, repo: Path, marked: str) -> None:
+        """the unmarked file is the unit suite's alone: the release suite would collect it only to deselect it.
+
+        :param repo: the miniature repo root
+        :ptype repo: Path
+        :param marked: the marked file
+        :ptype marked: str
+        :return: nothing
+        :rtype: None
+        """
+        run = _run(repo, ["core", f"./{marked}", _EVALS_FILE, "-k", "tag"])
+        assert run.calls == (
+            (*_POOL, "--", f"./{marked}", _EVALS_FILE, "-k", "tag"),
+            ("testament", "run", "--suite", "release", "--", marked, "-k", "tag"),
+        )
+
+    def test_named_files_with_none_marked_run_no_release_suite(self, repo: Path, marked: str) -> None:
+        """
+        :param repo: the miniature repo root
+        :ptype repo: Path
+        :param marked: a marked file not named
+        :ptype marked: str
+        :return: nothing
+        :rtype: None
+        """
+        run = _run(repo, ["evals", _EVALS_FILE])
+        assert run.calls == ((*_POOL, "--", _EVALS_FILE),)
+
+    def test_a_whole_run_runs_the_release_suite_s_own_selection(self, repo: Path) -> None:
+        """
+        :param repo: the miniature repo root
+        :ptype repo: Path
+        :return: nothing
+        :rtype: None
+        """
+        run = _run(repo, ["-q"])
+        assert run.calls == ((*_POOL, "--", "-q"), ("testament", "run", "--suite", "release", "--", "-q"))
+
+    @pytest.mark.parametrize(
+        ("areas", "runs_release"),
+        [
+            pytest.param(["--not-area", "evals"], True, id="not-area-keeps-core"),
+            pytest.param(["--area=core"], True, id="area-of-the-file"),
+            pytest.param(["--area", "evals"], False, id="area-without-it"),
+        ],
+    )
+    def test_an_area_run_sends_the_release_suite_its_areas_marked_files(
+        self, repo: Path, marked: str, areas: list[str], runs_release: bool
+    ) -> None:
+        """the release suite has no areas, so the run cuts the marked files to the areas named and sends those.
+
+        :param repo: the miniature repo root
+        :ptype repo: Path
+        :param marked: the marked file, in the `core` area
+        :ptype marked: str
+        :param areas: the area options
+        :ptype areas: list[str]
+        :param runs_release: whether the area holds the marked file
+        :ptype runs_release: bool
+        :return: nothing
+        :rtype: None
+        """
+        run = _run(repo, areas)
+        assert run.returncode == 0, run.stderr
+        assert run.calls[0] == (*_POOL, *areas, "--")
+        release = [call for call in run.calls if call[3] == "release"]
+        assert release == ([("testament", "run", "--suite", "release", "--", marked)] if runs_release else [])
+
+    def test_a_file_named_whole_or_through_its_directory_is_not_narrowed(self, repo: Path, marked: str) -> None:
+        """a node id narrows its file only when every named path reaching the file is a node id into it.
+
+        :param repo: the miniature repo root
+        :ptype repo: Path
+        :param marked: the marked file
+        :ptype marked: str
+        :return: nothing
+        :rtype: None
+        """
+        for selection in (["packages/core/tests/", f"{marked}::test_tag"], [marked, f"{marked}::test_tag"]):
+            run = _run(repo, ["core", *selection])
+            assert run.calls[-1] == ("testament", "run", "--suite", "release", "--", marked), selection
+
+    @pytest.mark.parametrize(
+        ("selection", "exits", "verdict"),
+        [
+            # any suite failed: its status, whatever the others say
+            pytest.param("marked", {"default": 1, "release": 0}, 1, id="unit-failed"),
+            pytest.param(
+                "package", {"default": 0, "loop_timing": 1, "release": 0}, 1, id="timing-failed-release-passed"
+            ),
+            pytest.param("package", {"default": 0, "loop_timing": 0, "release": 1}, 1, id="release-failed"),
+            pytest.param("node", {"default": 5, "release": 1}, 1, id="unit-empty-release-failed"),
+            pytest.param("marked", {"default": 1, "release": 75}, 1, id="failure-beats-no-verdict"),
+            # otherwise, no verdict: 2
+            pytest.param("node", {"default": 5, "release": 75}, 2, id="unit-empty-release-unserved"),
+            pytest.param("package", {"default": 0, "loop_timing": 75, "release": 0}, 2, id="timing-unserved"),
+            pytest.param("package", {"default": 5, "loop_timing": 5, "release": 2}, 2, id="empty-and-no-verdict"),
+            # otherwise, every suite collected nothing: 5
+            pytest.param("marked-k", {"default": 5, "release": 5}, 5, id="nothing-collected-anywhere"),
+            pytest.param("package", {"default": 5, "loop_timing": 5, "release": 5}, 5, id="package-collected-nothing"),
+            # otherwise 0: a suite collecting nothing beside one that ran tests, as one pytest session would
+            pytest.param("node", {"default": 5, "release": 0}, 0, id="only-release-tag-node-ids"),
+            pytest.param("unmarked-and-node", {"default": 5, "release": 0}, 0, id="unit-empty-release-ran"),
+            pytest.param("marked", {"default": 0, "release": 5}, 0, id="release-empty-unit-ran"),
+            pytest.param("package", {"default": 0, "loop_timing": 5, "release": 0}, 0, id="package-without-timing"),
+            pytest.param("package", {"default": 0, "loop_timing": 0, "release": 0}, 0, id="all-passed"),
+        ],
+    )
+    def test_the_verdict_over_the_suites(
+        self, repo: Path, marked: str, selection: str, exits: dict[str, int], verdict: int
+    ) -> None:
+        """one row of docs/testing.md's "test.sh's verdict over the suites it ran" table each: pytest's rule over one
+        session, its suites' statuses taken together.
+
+        :param repo: the miniature repo root
+        :ptype repo: Path
+        :param marked: the marked file (one release-tag test, `test_tag`, and one other, `test_plain`)
+        :ptype marked: str
+        :param selection: what the run names
+        :ptype selection: str
+        :param exits: each suite's status
+        :ptype exits: dict[str, int]
+        :param verdict: the run's exit status
+        :ptype verdict: int
+        :return: nothing
+        :rtype: None
+        """
+        args = {
+            "package": ["core"],
+            "marked": ["core", marked],
+            "marked-k": ["core", marked, "-k", "nothing"],
+            "node": ["core", f"{marked}::test_tag"],
+            "unmarked-and-node": ["core", _EVALS_FILE, f"{marked}::test_tag"],
+        }[selection]
+        run = _run(repo, args, suite_exits=exits)
+        assert [call[3] for call in run.calls] == list(exits), run.calls
+        assert run.returncode == verdict, run.stderr
+        if 75 in exits.values() and verdict == 2:
+            assert "testament exit 75" in run.stderr
+            assert "An agent stops here and tells the person" in run.stderr.strip().splitlines()[-1]
+
+    def test_no_verdict_from_the_unit_suite_runs_no_release_suite(self, repo: Path, marked: str) -> None:
+        """
+        :param repo: the miniature repo root
+        :ptype repo: Path
+        :param marked: the marked file
+        :ptype marked: str
+        :return: nothing
+        :rtype: None
+        """
+        run = _run(repo, ["core", marked], testament_exit=2)
+        assert run.returncode == 2
+        assert run.calls == ((*_POOL, "--", marked),)
+
+    def test_a_release_suite_failure_fails_the_run(self, repo: Path, marked: str) -> None:
+        """
+        :param repo: the miniature repo root
+        :ptype repo: Path
+        :param marked: the marked file
+        :ptype marked: str
+        :return: nothing
+        :rtype: None
+        """
+        run = _run(repo, ["core", marked], testament_exit=1)
+        assert run.returncode == 1
+        assert [call[3] for call in run.calls] == ["default", "release"]
+        assert "release suite exit 1" in run.stderr
 
 
 class TestAnOptionsValueIsNotATestPath:
@@ -851,6 +1102,21 @@ class TestTheManifest:
         assert 'SUITE="default"' in _SCRIPT.read_text()
         assert 'testament run --suite "$SUITE"' in _SCRIPT.read_text()
 
+    def test_the_release_suite_alone_ships_tags_and_runs_only_the_release_tag_tests(self) -> None:
+        """a tag set joins its suite's cache key, so no other suite ships one, and the unit suite deselects the mark.
+
+        :return: nothing
+        :rtype: None
+        """
+        manifest = tomllib.loads((_REPO_ROOT / ".testament.toml").read_text())
+        assert "git" not in manifest
+        suite = manifest["suites"]["release"]
+        assert suite["git"] == {"tags": ["v[0-9]*"]} and "default_for_paths" not in suite
+        marks = suite["command"][suite["command"].index("-m") + 1]
+        assert marks == "release_tags and not integration and not loop_timing and not docker and not secrets"
+        unit = manifest["suites"]["default"]["command"]
+        assert "not release_tags" in unit[unit.index("-m") + 1]
+
     def test_the_integration_suite_runs_on_process_services_and_fails_a_missing_one(self) -> None:
         """``--suite integration`` names a suite whose services are child processes and whose skips are failures.
 
@@ -864,7 +1130,7 @@ class TestTheManifest:
         suite = manifest["suites"]["integration"]
         assert suite["adapter"] == "pytest" and "default_for_paths" not in suite
         marks = suite["command"][suite["command"].index("-m") + 1]
-        assert marks == "integration and not loop_timing and not docker and not secrets"
+        assert marks == "integration and not loop_timing and not docker and not secrets and not release_tags"
         assert suite["env"] == {
             "UV_CACHE_DIR": manifest["env"]["UV_CACHE_DIR"],
             "THREETEARS_TEST_SERVICES": "process",

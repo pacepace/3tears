@@ -36,8 +36,24 @@ CHUNK_WEIGHTS = {"semantic": 0.80, "keyword": 0.20}
 HALF_LIFE_HOURS = 24.0
 THRESHOLD = 0.4
 
-AGED = datetime.now(UTC) - timedelta(days=30)
-FRESH = datetime.now(UTC) - timedelta(hours=1)
+
+def _aged() -> datetime:
+    """a month before now: the recency term near zero. Read when a row is built, since the search scores recency
+    against the clock it reads then.
+
+    :return: the timestamp
+    :rtype: datetime
+    """
+    return datetime.now(UTC) - timedelta(days=30)
+
+
+def _fresh() -> datetime:
+    """an hour before now: the recency term near one.
+
+    :return: the timestamp
+    :rtype: datetime
+    """
+    return datetime.now(UTC) - timedelta(hours=1)
 
 
 def _pool(*, vec_rows: list[dict[str, Any]], fts_rows: list[dict[str, Any]]) -> AsyncMock:
@@ -65,7 +81,7 @@ def _memory_row(
     *,
     similarity: float = 0.0,
     fts_rank: float = 0.0,
-    date_created: datetime = AGED,
+    date_created: datetime | None = None,
     content: str = "the Severed Isle and its High College",
 ) -> dict[str, Any]:
     """Build one ``memories`` row as either leg's SQL returns it.
@@ -74,8 +90,8 @@ def _memory_row(
     :ptype similarity: float
     :param fts_rank: raw ts_rank_cd score from the FTS leg
     :ptype fts_rank: float
-    :param date_created: row age driver
-    :ptype date_created: datetime
+    :param date_created: row age driver; a month old (:func:`_aged`) when None
+    :ptype date_created: datetime | None
     :param content: row content
     :ptype content: str
     :return: row dict
@@ -86,7 +102,7 @@ def _memory_row(
         "content": content,
         "summary": None,
         "type_memory": "fact",
-        "date_created": date_created,
+        "date_created": date_created if date_created is not None else _aged(),
         "embedding": "[1.0, 0.0]",
         "similarity": similarity,
         "fts_rank": fts_rank,
@@ -97,7 +113,7 @@ def _media_row(
     *,
     similarity: float = 0.0,
     fts_rank: float = 0.0,
-    date_created: datetime = AGED,
+    date_created: datetime | None = None,
 ) -> dict[str, Any]:
     """Build one ``media_content`` row as either leg's SQL returns it.
 
@@ -105,8 +121,8 @@ def _media_row(
     :ptype similarity: float
     :param fts_rank: raw ts_rank_cd score from the FTS leg
     :ptype fts_rank: float
-    :param date_created: row age driver
-    :ptype date_created: datetime
+    :param date_created: row age driver; a month old (:func:`_aged`) when None
+    :ptype date_created: datetime | None
     :return: row dict
     :rtype: dict[str, Any]
     """
@@ -118,7 +134,7 @@ def _media_row(
         "media_id": uuid.uuid7(),
         "media_category": "image",
         "metadata_json": None,
-        "date_created": date_created,
+        "date_created": date_created if date_created is not None else _aged(),
         "embedding": "[1.0, 0.0]",
         "similarity": similarity,
         "fts_rank": fts_rank,
@@ -211,7 +227,7 @@ class TestAgedMemoryAdmission:
         row is marginal: 0.50 is at the top of the cosine range this embedding
         model produces for a genuine hit.
         """
-        row = _memory_row(similarity=0.50, date_created=AGED)
+        row = _memory_row(similarity=0.50, date_created=_aged())
         collection = _memories(_pool(vec_rows=[row], fts_rows=[]), permissive_memory_authorizer)
 
         results = await _search(collection)
@@ -228,7 +244,7 @@ class TestAgedMemoryAdmission:
         permissive_memory_authorizer: MemoryAuthorizerDependencies,
     ) -> None:
         """The dropper still drops: weak semantic match, no keyword hit."""
-        row = _memory_row(similarity=0.15, date_created=AGED)
+        row = _memory_row(similarity=0.15, date_created=_aged())
         collection = _memories(_pool(vec_rows=[row], fts_rows=[]), permissive_memory_authorizer)
 
         assert await _search(collection) == []
@@ -238,8 +254,8 @@ class TestAgedMemoryAdmission:
         permissive_memory_authorizer: MemoryAuthorizerDependencies,
     ) -> None:
         """``similarity == threshold`` is admitted; just under it is not."""
-        at = _memory_row(similarity=THRESHOLD, date_created=AGED)
-        under = _memory_row(similarity=THRESHOLD - 0.01, date_created=AGED)
+        at = _memory_row(similarity=THRESHOLD, date_created=_aged())
+        under = _memory_row(similarity=THRESHOLD - 0.01, date_created=_aged())
         collection = _memories(_pool(vec_rows=[at, under], fts_rows=[]), permissive_memory_authorizer)
 
         results = await _search(collection)
@@ -260,7 +276,7 @@ class TestKeywordOnlyAdmission:
         computed, so their ``similarity`` is a placeholder rather than a
         measurement. Gating them on it would silently retire the keyword leg.
         """
-        row = _memory_row(similarity=0.0, fts_rank=0.9, date_created=AGED)
+        row = _memory_row(similarity=0.0, fts_rank=0.9, date_created=_aged())
         collection = _memories(_pool(vec_rows=[], fts_rows=[row]), permissive_memory_authorizer)
 
         results = await _search(collection)
@@ -277,8 +293,8 @@ class TestKeywordOnlyAdmission:
         score, or the weakest keyword hit in every result set is discarded for
         an artifact of the normalization.
         """
-        weak = _memory_row(similarity=0.0, fts_rank=0.1, date_created=AGED)
-        strong = _memory_row(similarity=0.0, fts_rank=0.9, date_created=AGED)
+        weak = _memory_row(similarity=0.0, fts_rank=0.1, date_created=_aged())
+        strong = _memory_row(similarity=0.0, fts_rank=0.9, date_created=_aged())
         collection = _memories(_pool(vec_rows=[], fts_rows=[weak, strong]), permissive_memory_authorizer)
 
         results = await _search(collection)
@@ -292,8 +308,8 @@ class TestKeywordOnlyAdmission:
     ) -> None:
         """The admission marker is module-private and must not reach callers."""
         rows = [
-            _memory_row(similarity=0.50, date_created=AGED),
-            _memory_row(similarity=0.0, fts_rank=0.9, date_created=AGED),
+            _memory_row(similarity=0.50, date_created=_aged()),
+            _memory_row(similarity=0.0, fts_rank=0.9, date_created=_aged()),
         ]
         collection = _memories(_pool(vec_rows=rows[:1], fts_rows=rows[1:]), permissive_memory_authorizer)
 
@@ -309,8 +325,8 @@ class TestRecencyRanksButDoesNotAdmit:
         permissive_memory_authorizer: MemoryAuthorizerDependencies,
     ) -> None:
         """Same similarity, 30 days apart -> both admitted, newest ranked first."""
-        old = _memory_row(similarity=0.50, date_created=AGED)
-        new = _memory_row(similarity=0.50, date_created=FRESH)
+        old = _memory_row(similarity=0.50, date_created=_aged())
+        new = _memory_row(similarity=0.50, date_created=_fresh())
         collection = _memories(_pool(vec_rows=[old, new], fts_rows=[]), permissive_memory_authorizer)
 
         results = await _search(collection)
@@ -328,7 +344,7 @@ class TestRecencyRanksButDoesNotAdmit:
         clear 0.4 on its recency term, so today's weakest scraps outranked every
         genuinely relevant older memory.
         """
-        row = _memory_row(similarity=0.20, date_created=FRESH)
+        row = _memory_row(similarity=0.20, date_created=_fresh())
         collection = _memories(_pool(vec_rows=[row], fts_rows=[]), permissive_memory_authorizer)
 
         assert await _search(collection) == []
@@ -382,7 +398,7 @@ class TestMediaContentAdmission:
 
     async def test_aged_relevant_media_is_admitted(self) -> None:
         """30 days old, strong semantic match, no keyword hit -> admitted."""
-        row = _media_row(similarity=0.50, date_created=AGED)
+        row = _media_row(similarity=0.50, date_created=_aged())
 
         results = await self._search(self._collection(_pool(vec_rows=[row], fts_rows=[])))
 
@@ -393,13 +409,13 @@ class TestMediaContentAdmission:
 
     async def test_aged_irrelevant_media_is_still_cut(self) -> None:
         """The dropper still drops on this path too."""
-        row = _media_row(similarity=0.15, date_created=AGED)
+        row = _media_row(similarity=0.15, date_created=_aged())
 
         assert await self._search(self._collection(_pool(vec_rows=[row], fts_rows=[]))) == []
 
     async def test_keyword_only_media_is_admitted(self) -> None:
         """An FTS-only row survives its placeholder 0.0 similarity."""
-        row = _media_row(similarity=0.0, fts_rank=0.9, date_created=AGED)
+        row = _media_row(similarity=0.0, fts_rank=0.9, date_created=_aged())
 
         results = await self._search(self._collection(_pool(vec_rows=[], fts_rows=[row])))
 
@@ -412,7 +428,7 @@ class TestMediaContentAdmission:
         an ALREADY-merged vector row when the FTS leg returns it too. Its
         similarity is below the floor, so only the marking can admit it.
         """
-        row = _media_row(similarity=0.10, date_created=AGED)
+        row = _media_row(similarity=0.10, date_created=_aged())
         fts_hit = dict(row, fts_rank=0.9)
 
         results = await self._search(self._collection(_pool(vec_rows=[row], fts_rows=[fts_hit])))

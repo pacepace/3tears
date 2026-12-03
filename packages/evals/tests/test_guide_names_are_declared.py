@@ -22,6 +22,8 @@ import json
 import re
 from pathlib import Path
 
+import pytest
+
 from packages.evals.tests.script_loader import load_script
 
 surface = load_script("public_surface.py")
@@ -151,6 +153,7 @@ def _released_declared() -> set[str]:
     return {name for name, entry in names.items() if surface.declared(entry.get("tier", "provisional"))}
 
 
+@pytest.mark.release_tags
 def test_no_declared_name_a_page_names_goes_provisional() -> None:
     """A bare name resolves to every public name it spells; when the newest release declared any of them, one must
     still be declared."""

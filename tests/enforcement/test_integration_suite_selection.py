@@ -188,8 +188,10 @@ def test_the_suite_s_speed_tests_run_apart_with_the_suite_s_services() -> None:
     def marks(command: list[str]) -> str:
         return command[command.index("-m") + 1]
 
-    assert marks(suite["command"]) == "integration and not loop_timing and not docker and not secrets"
-    assert marks(timing["command"]) == "integration and loop_timing and not docker and not secrets"
+    assert (
+        marks(suite["command"]) == "integration and not loop_timing and not docker and not secrets and not release_tags"
+    )
+    assert marks(timing["command"]) == "integration and loop_timing and not docker and not secrets and not release_tags"
     assert timing.get("exclusive") is True, "the timing suite runs each batch alone on a quiet runner"
     assert timing["env"] == suite["env"], "the timing suite runs against the suite's services, under its skip rule"
     script = _SCRIPT.read_text(encoding="utf-8")

@@ -16,6 +16,7 @@ cd "$REPO_ROOT"
 #   ./scripts/test.sh evals packages/evals/tests/test_x.py::test_y -q   # one test
 #   ./scripts/test.sh --not-area evals    # everything but evals, on the pool (areas: .testament.toml)
 #   ./scripts/test.sh --suite integration packages/scheduled-jobs/tests/integration   # another suite, on the pool
+#   ./scripts/test.sh --suite release     # the tests that read release tags (`release_tags`), on the pool
 #
 # Test paths (`.py` files, `file.py::name` node ids or directories, under packages/ or tests/) run
 # instead of the package's whole tests/, on the pool or locally alike. A package name with only
@@ -97,6 +98,44 @@ is_test_path() {
     fi
     [ -d "$path" ]
 }
+# a test path's file, repo-relative: the part before any `::`, without a leading `./` or this repo's root
+test_file_of() {
+    local path="${1%%::*}"
+    path="${path#"$REPO_ROOT"/}"
+    printf '%s' "${path#./}"
+}
+# whether $1 is one of the lines of $2
+listed_in() {
+    local line
+    while IFS= read -r line; do
+        [ "$line" = "$1" ] && return 0
+    done <<<"$2"
+    return 1
+}
+# The run's one exit status from the status of each suite it ran. A test.sh run is one pytest session split across
+# suites, so it answers as pytest answers a session (docs/testing.md, "test.sh's verdict over the suites it ran"): a
+# failure (1, or any status but 0, 2, 5 and 75) wins, as the first such status; then no verdict (2 or 75) is 2; then
+# every suite collecting nothing is 5, as pytest's "no tests collected"; else 0.
+suite_verdict() {
+    local status failed="" no_verdict="" collected=""
+    for status in "$@"; do
+        case "$status" in
+            0) collected=1 ;;
+            2 | 75) no_verdict=1 ;;
+            5) ;;
+            *) [ -n "$failed" ] || failed="$status" ;;
+        esac
+    done
+    if [ -n "$failed" ]; then
+        echo "$failed"
+    elif [ -n "$no_verdict" ]; then
+        echo 2
+    elif [ -z "$collected" ]; then
+        echo 5
+    else
+        echo 0
+    fi
+}
 TEST_PATHS=()
 takes_value=""
 for arg in ${EXTRA_ARGS+"${EXTRA_ARGS[@]}"}; do
@@ -133,8 +172,8 @@ fi
 # the manifest's unit suite, `--suite default`, so it stays that suite whatever other suites the
 # manifest declares, and an `--area` resolves against it; a `--suite` given here names another
 # instead (one suite per run, the last one given). The unit suite's command carries
-# `-m "not integration and not loop_timing and not docker and not secrets"`, so a run there skips
-# those. A `-m` given here narrows that expression (testament sends `-m "(<manifest's>) and (<yours>)"`).
+# `-m "not integration and not loop_timing and not docker and not secrets and not release_tags"`, so a
+# run there skips those (the `release_tags` ones run in the `release` suite after it, below). A `-m` given here narrows that expression (testament sends `-m "(<manifest's>) and (<yours>)"`).
 #
 # A run gated by an environment variable (RECORD, THREETEARS_LIVE_*, TAVILY_API_KEY) stays local,
 # because it would reach runners that do not have it, so its tests would skip -- and a skip reads
@@ -244,36 +283,111 @@ if command -v testament >/dev/null 2>&1 && [ -z "${CI:-}" ] && [ "${TESTAMENT:-}
     else
         echo "test.sh: via testament, pool only, suite ${SUITE} (if the pool is down: docs/testing.md, \"When the pool is down\")" >&2
     fi
-    pool_status=0
+    # each suite the run reaches records "<suite>:<status>"; suite_verdict (above) answers once from the statuses
+    RAN=()
+    status=0
     if [ -n "$PACKAGE" ] && [ ${#TEST_PATHS[@]} -eq 0 ]; then
         testament run --suite "$SUITE" ${AREA_ARGS+"${AREA_ARGS[@]}"} -- "$TEST_PATH" ${EXTRA_ARGS+"${EXTRA_ARGS[@]}"} ||
-            pool_status=$?
-        if [ "$SUITE" = "default" ]; then
-            # a package's loop_timing tests run in their own suite (.testament.toml), alone on a quiet runner; a pool
-            # with none quiet ends it 75, not measured, which this script answers as no verdict (2), never a red
-            timing_status=0
-            testament run --suite loop_timing ${AREA_ARGS+"${AREA_ARGS[@]}"} -- "$TEST_PATH" ${EXTRA_ARGS+"${EXTRA_ARGS[@]}"} ||
-                timing_status=$?
-            # 5: the package has no loop_timing test (pytest's "no tests collected")
-            [ "$timing_status" -eq 5 ] && timing_status=0
-            if [ "$timing_status" -ne 0 ]; then
-                echo "test.sh: default suite exit ${pool_status}, loop_timing suite exit ${timing_status}" >&2
-                [ "$pool_status" -eq 0 ] && pool_status=$timing_status
-            fi
-        fi
+            status=$?
     else
-        testament run --suite "$SUITE" ${AREA_ARGS+"${AREA_ARGS[@]}"} -- ${EXTRA_ARGS+"${EXTRA_ARGS[@]}"} || pool_status=$?
+        testament run --suite "$SUITE" ${AREA_ARGS+"${AREA_ARGS[@]}"} -- ${EXTRA_ARGS+"${EXTRA_ARGS[@]}"} || status=$?
     fi
+    unit_status=$status
+    RAN+=("${SUITE}:${status}")
+    if [ "$SUITE" = "default" ] && [ -n "$PACKAGE" ] && [ ${#TEST_PATHS[@]} -eq 0 ]; then
+        # a package's loop_timing tests run in their own suite (.testament.toml), alone on a quiet runner; a pool
+        # with none quiet ends it 75, not measured
+        status=0
+        testament run --suite loop_timing ${AREA_ARGS+"${AREA_ARGS[@]}"} -- "$TEST_PATH" ${EXTRA_ARGS+"${EXTRA_ARGS[@]}"} ||
+            status=$?
+        RAN+=("loop_timing:${status}")
+    fi
+    # The tests that read this checkout's release tags (`release_tags`) run in their own suite, the one suite the
+    # manifest ships tags to (a tag set joins its suite's cache key); the unit suite deselects them. They run after it
+    # wherever the run's selection holds one: a package's marked files, the named paths' marked files, or the suite's
+    # own list on a whole run, each cut to the areas an --area or --not-area names (the suite has no areas of its
+    # own). Not after a unit run the pool gave no verdict.
+    if [ "$SUITE" = "default" ] && [ "$unit_status" -ne 2 ] && [ "$unit_status" -ne 75 ]; then
+        release_paths=()
+        release_options=()
+        release_own_selection=""
+        # assignments, so a mark reader that fails stops the script (set -e) rather than skip the suite
+        if [ -n "$PACKAGE" ] && [ ${#TEST_PATHS[@]} -eq 0 ]; then
+            marked_files="$(python3 -I scripts/integration_marks.py --release-tags "$TEST_PATH")"
+        elif [ ${#TEST_PATHS[@]} -gt 0 ]; then
+            named=()
+            for path in "${TEST_PATHS[@]}"; do
+                named+=("$(test_file_of "$path")")
+            done
+            marked_files="$(python3 -I scripts/integration_marks.py --release-tags "${named[@]}")"
+        elif [ ${#AREA_ARGS[@]} -gt 0 ]; then
+            marked_files="$(python3 -I scripts/integration_marks.py --release-tags packages tests)"
+        else
+            # a whole run: the suite's own default_selection, every marked file
+            marked_files=""
+            release_own_selection=1
+        fi
+        if [ ${#AREA_ARGS[@]} -gt 0 ] && [ -n "$marked_files" ]; then
+            area_files=()
+            while IFS= read -r marked; do
+                [ -n "$marked" ] && area_files+=("$marked")
+            done <<<"$marked_files"
+            marked_files="$(python3 -I scripts/integration_marks.py --in-areas "${AREA_ARGS[@]}" -- "${area_files[@]}")"
+        fi
+        # a marked file goes whole when a named file or directory reaches it, else as the node ids named into it, as
+        # given; two named paths may reach one file (a directory and a node id into it), which goes once
+        seen=""
+        while IFS= read -r marked; do
+            [ -n "$marked" ] || continue
+            listed_in "$marked" "$seen" && continue
+            seen="${seen}${marked}"$'\n'
+            nodes=()
+            whole=""
+            for path in ${TEST_PATHS+"${TEST_PATHS[@]}"}; do
+                file="$(test_file_of "$path")"
+                if [[ "$path" == *::* ]] && [ "$file" = "$marked" ]; then
+                    nodes+=("$path")
+                elif [ "$file" = "$marked" ] || { [ -d "$file" ] && [[ "$marked" == "${file%/}"/* ]]; }; then
+                    whole=1
+                fi
+            done
+            if [ -n "$whole" ] || [ ${#nodes[@]} -eq 0 ]; then
+                release_paths+=("$marked")
+            else
+                release_paths+=("${nodes[@]}")
+            fi
+        done <<<"$marked_files"
+        # the options, without the named paths
+        for arg in ${EXTRA_ARGS+"${EXTRA_ARGS[@]}"}; do
+            listed_in "$arg" "$(printf '%s\n' ${TEST_PATHS+"${TEST_PATHS[@]}"})" || release_options+=("$arg")
+        done
+        if [ ${#release_paths[@]} -gt 0 ] || [ -n "$release_own_selection" ]; then
+            status=0
+            testament run --suite release -- ${release_paths+"${release_paths[@]}"} \
+                ${release_options+"${release_options[@]}"} || status=$?
+            RAN+=("release:${status}")
+        fi
+    fi
+    statuses=()
+    summary=""
+    for entry in "${RAN[@]}"; do
+        statuses+=("${entry#*:}")
+        summary="${summary:+${summary}, }${entry%%:*} suite exit ${entry#*:}"
+    done
+    [ ${#RAN[@]} -gt 1 ] && echo "test.sh: ${summary}" >&2
+    pool_status="$(suite_verdict "${statuses[@]}")"
     # testament gave no verdict on the tests when the pool, the machine or the manifest stopped it.
     # From testament 0.46 a pool that couldn't serve the run (coordinator_unreachable, no_runner,
     # connection_lost, batches_lost, store_full) exits 75, and every other stop (env_build_failed,
     # machine_not_set_up, bad_manifest, a refusal) still exits 2; before 0.46 all of them exit 2.
     # This script keeps one answer for both, its own exit 2, which check-all.sh and the runbook read.
     # Say so last, where a long run's reader looks, since the banner above has scrolled away.
-    if [ "$pool_status" -eq 75 ]; then
-        echo "test.sh: testament exit 75: the pool could not serve this run." >&2
-        pool_status=2
-    fi
+    for status in "${statuses[@]}"; do
+        if [ "$pool_status" -eq 2 ] && [ "$status" -eq 75 ]; then
+            echo "test.sh: testament exit 75: the pool could not serve this run." >&2
+            break
+        fi
+    done
     if [ "$pool_status" -eq 2 ]; then
         # the unit suite never reruns wide here; the integration suite may, one package at a time on a
         # machine with Docker, when the person agrees (CLAUDE.md, docs/testing.md "When the pool is down")

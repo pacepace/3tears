@@ -4,8 +4,12 @@ Owner ruling 3, 2026-10-01: OpenTelemetry's logs API exists only as ``openteleme
 ``opentelemetry.sdk._logs`` (and the OTLP HTTP log exporter only under ``..._log_exporter``), so
 every import of them is confined to :mod:`threetears.observe._otel_internals`. This is that
 module's own test. An OpenTelemetry release that moves or renames one of those modules fails here
-at import, naming the module; one that keeps the names but changes how a record travels from a
+on the import, naming the module; one that keeps the names but changes how a record travels from a
 python logger to an exporter fails the round trip below.
+
+The confinement module is imported by the ``internals`` fixture, in the first test that asks for it, not when this
+file is collected: importing ``opentelemetry.sdk._logs`` builds a ``Resource``, which mints the process's
+``service.instance.id`` from ``os.urandom``, and a read at collection is one every test sharing the process counts.
 
 The handler is ``opentelemetry-instrumentation-logging``'s (owner ruling, 2026-10-01): the SDK's
 own ``LoggingHandler`` is deprecated in its favour and warns on construction. The replacement adds
@@ -19,14 +23,26 @@ import logging
 import threading
 import warnings
 from collections.abc import Sequence
+from types import ModuleType
+from typing import TYPE_CHECKING
 
+import pytest
 from opentelemetry.instrumentation.logging.handler import LoggingHandler
 from opentelemetry.sdk.resources import Resource
 from opentelemetry.sdk.trace import SpanProcessor
 from opentelemetry.sdk.trace.export import BatchSpanProcessor
 from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
 
-from threetears.observe._otel_internals import EXPORT_THREAD_NAMES, FLUSH_THREAD_NAME, OtelLogExport, start_log_export
+if TYPE_CHECKING:
+    from threetears.observe._otel_internals import OtelLogExport
+
+
+@pytest.fixture
+def internals() -> ModuleType:
+    """the confinement module, imported by the test that asks for it (the module docstring says why)."""
+    from threetears.observe import _otel_internals
+
+    return _otel_internals
 
 
 # parity-exempt: duck-typed stand-in for the OpenTelemetry SDK's LogRecordExporter, whose module (opentelemetry.sdk._logs.export) is private and may not be bound from a test; it implements export, force_flush and shutdown, the whole surface BatchLogRecordProcessor drives
@@ -64,15 +80,18 @@ class FakeLogRecordExporter:
         self.shut_down = True
 
 
-def _export_through(exporter: FakeLogRecordExporter) -> OtelLogExport:
-    return start_log_export(Resource.create({"service.name": "guard"}), "http://unused/otlp/v1/logs", exporter=exporter)
+def _export_through(internals: ModuleType, exporter: FakeLogRecordExporter) -> OtelLogExport:
+    export: OtelLogExport = internals.start_log_export(
+        Resource.create({"service.name": "guard"}), "http://unused/otlp/v1/logs", exporter=exporter
+    )
+    return export
 
 
 class TestTheLogsApiStillCarriesARecordToTheExporter:
-    def test_a_python_log_record_reaches_the_exporter_through_the_handler(self) -> None:
+    def test_a_python_log_record_reaches_the_exporter_through_the_handler(self, internals: ModuleType) -> None:
         """the whole path setup.py relies on: handler, provider, batch processor, exporter."""
         exporter = FakeLogRecordExporter()
-        export = _export_through(exporter)
+        export = _export_through(internals, exporter)
         logger = logging.getLogger("threetears.observe.tests.otel_internals")
         logger.addHandler(export.handler)
         logger.setLevel(logging.INFO)
@@ -86,32 +105,34 @@ class TestTheLogsApiStillCarriesARecordToTheExporter:
         assert exporter.bodies == ["guard record"]
         assert exporter.shut_down
 
-    def test_the_handler_is_a_logging_handler(self) -> None:
+    def test_the_handler_is_a_logging_handler(self, internals: ModuleType) -> None:
         """setup.py wraps it in a logging.Handler and attaches it to the root logger."""
-        export = _export_through(FakeLogRecordExporter())
+        export = _export_through(internals, FakeLogRecordExporter())
         try:
             assert isinstance(export.handler, logging.Handler)
         finally:
             export.shutdown()
 
-    def test_the_handler_is_the_instrumentation_packages_not_the_deprecated_sdk_one(self) -> None:
+    def test_the_handler_is_the_instrumentation_packages_not_the_deprecated_sdk_one(
+        self, internals: ModuleType
+    ) -> None:
         """the SDK's ``LoggingHandler`` warns that it is deprecated; building the export must not."""
         with warnings.catch_warnings():
             warnings.simplefilter("error", DeprecationWarning)
-            export = _export_through(FakeLogRecordExporter())
+            export = _export_through(internals, FakeLogRecordExporter())
         try:
             assert isinstance(export.handler, LoggingHandler)
         finally:
             export.shutdown()
 
-    def test_a_record_carries_the_code_location_attributes(self) -> None:
+    def test_a_record_carries_the_code_location_attributes(self, internals: ModuleType) -> None:
         """the call-site enrichment rewrites pathname/funcName/lineno for these attributes to carry.
 
         The SDK handler always exported them; the replacement exports them only when asked, so a
         handler built without asking would drop every call site Loki shows.
         """
         exporter = FakeLogRecordExporter()
-        export = _export_through(exporter)
+        export = _export_through(internals, exporter)
         logger = logging.getLogger("threetears.observe.tests.otel_internals.code")
         logger.addHandler(export.handler)
         logger.setLevel(logging.INFO)
@@ -127,20 +148,22 @@ class TestTheLogsApiStillCarriesARecordToTheExporter:
         assert attributes["code.function.name"] == "test_a_record_carries_the_code_location_attributes"
         assert isinstance(attributes["code.line.number"], int)
 
-    def test_the_default_exporter_is_built_without_a_connection(self) -> None:
+    def test_the_default_exporter_is_built_without_a_connection(self, internals: ModuleType) -> None:
         """production passes no exporter: the OTLP HTTP one is built from the endpoint, offline."""
-        export = start_log_export(Resource.create({"service.name": "guard"}), "http://127.0.0.1:9/otlp/v1/logs")
+        export = internals.start_log_export(
+            Resource.create({"service.name": "guard"}), "http://127.0.0.1:9/otlp/v1/logs"
+        )
         export.shutdown()
 
 
 class TestTheSdkStillNamesItsExportWorkersAsTheFilterExpects:
-    def test_the_batch_workers_run_on_the_threads_the_filter_names(self) -> None:
+    def test_the_batch_workers_run_on_the_threads_the_filter_names(self, internals: ModuleType) -> None:
         """the handler's filter tells an export's own records by the thread they are emitted on.
 
         the SDK's worker-thread names are not an API; a release that renames them would let the HTTP
         client's records, logged on an export's behalf, be exported again -- the feedback loop.
         """
-        export = _export_through(FakeLogRecordExporter())
+        export = _export_through(internals, FakeLogRecordExporter())
         span_processor: SpanProcessor = BatchSpanProcessor(InMemorySpanExporter())
         try:
             running = {thread.name for thread in threading.enumerate()}
@@ -148,6 +171,6 @@ class TestTheSdkStillNamesItsExportWorkersAsTheFilterExpects:
             span_processor.shutdown()
             export.shutdown()
 
-        sdk_workers = EXPORT_THREAD_NAMES - {FLUSH_THREAD_NAME}
+        sdk_workers = internals.EXPORT_THREAD_NAMES - {internals.FLUSH_THREAD_NAME}
         assert sdk_workers, "the filter names no SDK worker threads"
         assert sdk_workers <= running, f"the SDK started {sorted(running)}; the filter expects {sorted(sdk_workers)}"
