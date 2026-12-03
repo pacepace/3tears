@@ -81,6 +81,8 @@ KEYED_HELPER_CALLS: Final[frozenset[str]] = frozenset(
     {
         "read_keyed",
         "read_keyed_arrow",
+        # read_keyed's statements, each sent as a COPY (its rows as CSV text): judged as read_keyed is
+        "copy_keyed_batch",
         "read_by",
         "read_row",
         # a point read and, beside it, a step its row decides, in one statement: judged as the point read; the step
@@ -798,6 +800,7 @@ _LIVE_GUARDED: Final[frozenset[str]] = frozenset(
         "read_nearest",
         "read_keyed",
         "read_keyed_arrow",
+        "copy_keyed_batch",
         "keyset_page",
         "keyset_rows",
         "copy_keyed",
@@ -806,7 +809,9 @@ _LIVE_GUARDED: Final[frozenset[str]] = frozenset(
 )
 
 #: the guarded reads that take ``with_gone=``: read as stored (no guard) when it is True
-_WITH_GONE: Final[frozenset[str]] = frozenset({"read_keyed_arrow", "keyset_page", "keyset_rows", "copy_keyed"})
+_WITH_GONE: Final[frozenset[str]] = frozenset(
+    {"read_keyed_arrow", "copy_keyed_batch", "keyset_page", "keyset_rows", "copy_keyed"}
+)
 
 
 def _guard(call: ast.Call) -> list[str]:
@@ -1484,6 +1489,7 @@ _SYNTHESIZERS: Final = {
     **dict.fromkeys(STEP_CALLS, _step),
     "read_keyed": _read_keyed,
     "read_keyed_arrow": _read_keyed,
+    "copy_keyed_batch": _read_keyed,
     "read_by": _read_by,
     "read_row": _read_by,
     "read_row_beside": _read_by,
@@ -1540,6 +1546,7 @@ _READ_RELATION: Final[Mapping[str, tuple[str, int]]] = {
         (
             "read_keyed",
             "read_keyed_arrow",
+            "copy_keyed_batch",
             "read_by",
             "read_by_joined",
             "read_link_chain",
