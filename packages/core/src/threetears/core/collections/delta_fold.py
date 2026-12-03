@@ -164,7 +164,7 @@ from functools import partial
 from importlib import import_module
 from pathlib import Path
 from types import MappingProxyType
-from typing import Annotated, Any, Final, Literal
+from typing import Annotated, Any, Final, Literal, NamedTuple
 
 from threetears.observe import contain, get_logger
 from threetears.observe.metrics import counter, gauge, histogram
@@ -586,6 +586,21 @@ class _FoldNow:
 _Command = _Told | _Started | _Fresh | _LostFile | _Confirmed | _Recheck | _Quiet | _FoldNow
 
 
+class _Unconfirmed(NamedTuple):
+    """a failed load request's file a restarted writer's walk left out, not yet confirmed from L3
+    (:attr:`DeltaFolds._unconfirmed`).
+
+    :ivar table: the file's table
+    :ivar file: the file, under the root
+    :ivar held_at: the epoch of the file's newest record the walk read: only a record past it lets the file go
+        (:meth:`DeltaFolds._let_go_landed_nothing`)
+    """
+
+    table: str
+    file: str
+    held_at: str
+
+
 @dataclass(frozen=True, slots=True)
 class _KeptRead:
     """a table's rows a rebuild read whole from L3 whose publish was never reached (another table's read failed): its
@@ -889,7 +904,7 @@ class DeltaFolds:
         #: request's file not yet confirmed from L3: never folded until confirmed, so every full lists it open (decision
         #: 53), and a recovery reads it; let go once a newer record says nothing of its load landed
         #: (:meth:`_let_go_landed_nothing`)
-        self._unconfirmed: tuple[tuple[str, str, str], ...] = ()
+        self._unconfirmed: tuple[_Unconfirmed, ...] = ()
         self._term: int | None = None
         #: each (delta file, state) share not folded yet, the deltas named as parts, the covered deltas not deleted
         self._pending: tuple[_Share, ...] = ()
@@ -1033,7 +1048,7 @@ class DeltaFolds:
         :return: the files
         :rtype: set[str]
         """
-        held = {file for name, file, _ in self._unconfirmed if name == table}
+        held = {item.file for item in self._unconfirmed if item.table == table}
         held |= {file for file in OWN_DELTA_SAVES.in_flight if file.startswith(f"{table}/")}
         return held
 
@@ -1359,10 +1374,14 @@ class DeltaFolds:
                     )
                 files = {file: token for file, token in files.items() if file not in waiting}
                 # listed open by every full until confirmed (decision 53): never folded, so never claimed covered
-                held_waiting = {(table, file) for table, file, _ in self._unconfirmed}
+                held_waiting = {(item.table, item.file) for item in self._unconfirmed}
                 self._unconfirmed = (
                     *self._unconfirmed,
-                    *((name, file, newest[file].token) for file in waiting if (name, file) not in held_waiting),
+                    *(
+                        _Unconfirmed(table=name, file=file, held_at=newest[file].token)
+                        for file in waiting
+                        if (name, file) not in held_waiting
+                    ),
                 )
             present = await asyncio.to_thread(_present, self.root, list(files))
             # a file gone was covered by a published full and deleted by a fold that deletes (nothing else deletes a
@@ -1667,7 +1686,7 @@ class DeltaFolds:
         """
         table, file, token = confirmed.table, confirmed.file, confirmed.epoch
         # confirmed from L3: queued below (or learned by the start), so no longer waiting (decision 53's open)
-        self._unconfirmed = tuple(item for item in self._unconfirmed if item[:2] != (table, file))
+        self._unconfirmed = tuple(item for item in self._unconfirmed if (item.table, item.file) != (table, file))
         if table not in self.tables:
             log.warning(
                 "a confirmed load request's file is of a table the writer does not fold; it is never folded",
@@ -1767,14 +1786,14 @@ class DeltaFolds:
         if not self._unconfirmed:
             return
         heard = OWN_DELTA_SAVES.records_landed_nothing
-        gone = [item for item in self._unconfirmed if _heard_landed_nothing(heard, item[1], item[2])]
+        gone = [item for item in self._unconfirmed if _heard_landed_nothing(heard, item.file, item.held_at)]
         if not gone:
             return
         self._unconfirmed = tuple(item for item in self._unconfirmed if item not in gone)
         log.warning(
             "a writer let go of failed load requests' files it held waiting to be confirmed: a newer record says "
             "nothing of each landed",
-            extra={"extra_data": {"files": [file for _, file, _ in gone[:20]], "count": len(gone)}},
+            extra={"extra_data": {"files": [item.file for item in gone[:20]], "count": len(gone)}},
         )
 
     def _doom_landed_nothing(self) -> None:
@@ -3338,7 +3357,7 @@ class DeltaFolds:
         if current is None or previous is None:
             return
         named = current.files() | previous.files()
-        busy = self._told() | OWN_DELTA_SAVES.in_flight | {file for _, file, _ in self._unconfirmed}
+        busy = self._told() | OWN_DELTA_SAVES.in_flight | {item.file for item in self._unconfirmed}
         gone: set[str] = set()
         for file in candidates:
             table = file.split("/", 1)[0]
