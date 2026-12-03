@@ -169,7 +169,7 @@ async def test_a_window_that_cannot_be_announced_keeps_the_key_for_the_next_pass
     failed = await holder.recover_pass()
     assert failed.failed == ("writer",) and failed.recovered == ()
     source.failing = False
-    clock.at += 5  # past the first wait (one beat): a failed window is tried again after it, never at once (F21)
+    clock.at += 5  # past the first wait (one beat): a failed window is tried again after it, never at once
     assert (await holder.recover_pass()).recovered == ("writer",)
 
 
@@ -206,7 +206,7 @@ class _OneTableFailing(_Source):
 
 async def test_a_window_announced_in_part_waits_then_announces_only_the_tables_that_failed() -> None:
     """Flips if a dead writer's window that failed for one table is announced again at the very next pass (no wait),
-    or if a later try announces again a table that already advanced (sweep F21: each such advance costs every follower
+    or if a later try announces again a table that already advanced (each such advance costs every follower
     a re-read of the window's keys, a run deleted in it a whole reload by every copy), or if the wait never ends."""
     nats, pool, source = FakeNatsClient(), _TwoTablesPool(), _OneTableFailing()
     clock = _Clock()
@@ -466,9 +466,10 @@ class _DatedSource(_Source):
 
 async def test_a_dead_writer_s_run_deleted_is_recorded_dated_and_before_the_rows_written_again() -> None:
     """Flips if a run deleted in a dead writer's window is recorded without each prefix's delete epoch (a copy of a
-    table that opts in to delta files cannot tell it from an older writer's load, so it reloads the table whole: sweep
-    row F20), with an epoch other than the newest marker's (the one L3 hides rows by), or after the window's rows (a
-    copy clearing the prefix at the record's epoch would then remove a row the window wrote again under it)."""
+    table that opts in to delta files cannot tell it from an older writer's load, so it reloads what the prefixes name
+    from the writer's next full), with an epoch other than the newest marker's (the one L3 hides rows by), or after
+    the window's rows (a copy clearing the prefix at the record's epoch would then remove a row the window wrote again
+    under it)."""
     nats, pool, source = FakeNatsClient(), _RunDeletedThenRewrittenPool(), _DatedSource()
     clock = _Clock()
     writer = _backstop(nats, "writer", _Clock(), source, pool, WriteLedger(clock=clock))

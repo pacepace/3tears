@@ -249,7 +249,7 @@ def _keeping_over_full(call: Callable[[], Awaitable[Any]]) -> Callable[[], Await
     """``call``, answering an over-full page's :class:`_OverFullPageError` as its result instead of raising it.
 
     WHY: a raised page cancels every page of its batch still running (:func:`_bounded`), so the whole batch had to be
-    read again for one part's page (sweep R26). Kept as a value, the batch's other pages finish, and only the part
+    read again for one part's page. Kept as a value, the batch's other pages finish, and only the part
     whose page was over-full is read again.
 
     :param call: one page's read
@@ -555,7 +555,7 @@ async def _read_pages(
                     # more bytes than one reply carries: THIS page's range is read in smaller pages (read_all's pager,
                     # which halves and then sizes its pages from the reply budget), and every other page of the batch
                     # stands. WHY: the whole batch used to be read again part by part, every page already read
-                    # discarded with the warehouse work behind it (sweep R27)
+                    # discarded with the warehouse work behind it
                     rest = await smaller(after)
                     if _count(collected) + len(rest) > page_size:
                         raise _OverFullPageError(
@@ -807,7 +807,7 @@ async def _read_partitions(
     async def batch(members: list[str]) -> list[tuple[str, Any]]:
         """the batch's parts, each proven whole. A part that moved (or held an over-full page) is read again ALONE,
         after a wait that doubles, up to :data:`CHANGED_READ_ATTEMPTS` reads in all; the parts that held still are
-        kept, not read again (sweep R26: the whole batch used to be read again for one part). Nothing of the batch is
+        kept, not read again (the whole batch used to be read again for one part). Nothing of the batch is
         handed back until every part of it is proven."""
         kept: dict[str, Any] = {}
         pending = list(members)
@@ -908,7 +908,7 @@ async def _read_named_partitions(
     async def settled(members: list[str]) -> dict[str, Any]:
         """the batch's parts, each read from fresh page starts. A part with a page holding more rows than it asked
         for is read again ALONE, after a wait that doubles, up to :data:`CHANGED_READ_ATTEMPTS` reads in all; the
-        parts whose pages held are kept (sweep R26: the whole batch used to be read again for one part's page)."""
+        parts whose pages held are kept (the whole batch used to be read again for one part's page)."""
         kept: dict[str, Any] = {}
         pending = list(members)
         for attempt in range(1, CHANGED_READ_ATTEMPTS + 1):

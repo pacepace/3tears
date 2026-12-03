@@ -483,7 +483,7 @@ async def test_a_load_whose_broker_answered_that_nothing_landed_drops_nothing_an
 ) -> None:
     """Flips if a load of a table with no delta file that stopped with its broker answering that no row of it landed
     (0 committed, no COMMIT in doubt) still drops its prefixes and advances: every replica's copy then read the load's
-    prefixes back from L3 for nothing (sweep row R1, cobalt prod 2026-12-03, a load stopped with 0 rows committed)."""
+    prefixes back from L3 for nothing (cobalt prod 2026-12-03, a load stopped with 0 rows committed)."""
     pod = _Pod(bus, store, source=source)
     await _save(pod, "a", 1)
     store.failing_call = 0

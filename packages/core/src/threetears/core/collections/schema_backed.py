@@ -4564,7 +4564,7 @@ class SchemaBackedCollection(BaseCollection[EntityT], Generic[EntityT]):
         given = {id(file): rows for file, rows in zip(files, delta.rows, strict=True)} if delta is not None else {}
         # one entry a request sent, function-local to this load: whether rows of it may be in L3. A request whose
         # broker answered, beyond doubt, that none landed (LoadAnswer.nothing_landed) is the only one counted out; a
-        # cancel, a lost reply or a broker naming no outcome may have landed rows (sweep row R1, 2026-12-03)
+        # cancel, a lost reply or a broker naming no outcome may have landed rows
         may_have_landed: list[bool] = []
 
         async def one(request: Sequence[LoadFile]) -> int:
@@ -4583,8 +4583,8 @@ class SchemaBackedCollection(BaseCollection[EntityT], Generic[EntityT]):
                 # advance on a direct pool (decision 11: saved before the request's commits)
                 landed = False
                 # kept for the broker's record though its answer says nothing of it landed: the fold's to delete,
-                # once every copy is past that record, once it says so too (OWN_DELTA_SAVES.record_landed_nothing;
-                # sweep row R2's leak)
+                # once every copy is past that record, once it says so too (OWN_DELTA_SAVES.record_landed_nothing);
+                # kept without that hand-off, nothing would ever delete it
                 nothing_landed = False
                 try:
                     with (
@@ -4648,7 +4648,7 @@ class SchemaBackedCollection(BaseCollection[EntityT], Generic[EntityT]):
             # of this process's naming no file, which every copy would read back from L3 (ruling C of 2026-11-23).
             # A load none of whose requests can have landed a row (each answered nothing landed, or never sent)
             # changed nothing: nothing is dropped and nothing advanced, so no replica reads its prefixes back from L3
-            # (sweep row R1, 2026-12-03: a load that stopped with 0 rows committed sent every replica to L3)
+            # (2026-12-03: a load that stopped with 0 rows committed sent every replica to L3)
             if delta is None:
                 if any(may_have_landed):
                     await self._drop_and_advance_after_failure("load from files failed", exc, reach=reach)
@@ -4710,7 +4710,7 @@ class SchemaBackedCollection(BaseCollection[EntityT], Generic[EntityT]):
           stopped load's outcome (:class:`~threetears.core.backends.protocol.LoadOutcome`), a COMMIT in doubt, or a
           file begun (its first transaction may have written the load's intent record before its COMMIT failed). Only
           an outcome naming no file begun and nothing landed, or a hub naming no outcome and no row committed (today's
-          reading), makes it an orphan (sweep row R2, 2026-12-03: an intent or a COMMIT in doubt with 0 rows committed
+          reading), makes it an orphan (2026-12-03: an intent or a COMMIT in doubt with 0 rows committed
           named a file this process swept, and the writer's confirm of it became a recovery by key). A file kept so
           whose answer says nothing landed (none committed, none in doubt: a file begun) is handed to the fold once
           the record says the same

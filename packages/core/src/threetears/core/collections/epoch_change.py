@@ -89,9 +89,9 @@ only beside ``unconfirmed_delta_file``; a reader built before it ignores it (an 
 file, as before ruling C).
 
 **A stopped load's record says exactly what landed** (stored as ``unconfirmed_outcome``, read as
-:attr:`EpochChange.unconfirmed_outcome` and, parsed, :attr:`EpochChange.load_outcome`; sweep rows H2 and F1,
-2026-12-03). Beside ``unconfirmed_delta_file`` on the record the hub writes after a load stopped, the hub's
-``L3LoadOutcome``: ``rows_committed``, ``whole_files``, ``stopped_file``, ``stopped_file_rows``, ``rows_in_doubt``,
+:attr:`EpochChange.unconfirmed_outcome` and, parsed, :attr:`EpochChange.load_outcome`). Beside
+``unconfirmed_delta_file`` on the record the hub writes after a load stopped, the hub's ``L3LoadOutcome``:
+``rows_committed``, ``whole_files``, ``stopped_file``, ``stopped_file_rows``, ``rows_in_doubt``,
 ``not_started_from`` (:class:`~threetears.core.backends.protocol.LoadOutcome`). Only ``rows_in_doubt`` is unknown. The
 writer confirms a file whose outcome says nothing landed (none committed, none in doubt) as empty, reading nothing from
 L3. Named only beside ``unconfirmed_delta_file``; a reader built before it ignores it, and an outcome absent or not read
@@ -628,7 +628,7 @@ def complete_scopes(scopes: Sequence[str] | None) -> tuple[str, ...] | None:
 
     The mark alone (a commit whose delta files hold no row and no delete marker, so it wrote no state, and touched none)
     is empty: known complete, nothing to reload. None is only "not known", which a reader reads as the whole table
-    (sweep row C4, 2026-12-03: such a record widened a copy's reload to the table).
+    (2026-12-03: such a record widened a copy's reload to the table).
 
     :param scopes: the record's scopes (:attr:`EpochChange.scopes`)
     :ptype scopes: Sequence[str] | None

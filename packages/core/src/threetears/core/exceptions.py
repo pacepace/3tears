@@ -152,7 +152,7 @@ class LoadCountMismatchError(DataLayerUnavailableError):
     """Raised when the broker answers a load request a success whose rows are not its files' rows.
 
     Carries each file's count, the declared and the committed, so a caller can tell the files that landed whole from
-    the ones whose rows are in question (sweep row R21, 2026-12-03), rather than the request as one failure. A
+    the ones whose rows are in question, rather than the request as one failure. A
     :class:`DataLayerUnavailableError`, as before, so every caller catching that still catches it.
 
     :ivar declared: each file's rows as the request declared them, in request order

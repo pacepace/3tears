@@ -313,7 +313,7 @@ _STOPPED: dict[str, Any] = {
 async def test_a_stopped_load_s_answer_carries_each_file_s_rows_and_exactly_what_landed() -> None:
     """Flips if a pod reads a stopped load's answer as its row count alone: the hub's per-file counts and its outcome
     (nothing committed, no COMMIT in doubt) are what let the pod drop and advance nothing, and keep its file only when
-    rows may have landed (sweep rows R1, R2, 2026-12-03)."""
+    rows may have landed."""
     answers: list[LoadAnswer] = []
     with collecting_load_answers(answers), pytest.raises(DataLayerUnavailableError, match="QUERY_FAILED"):
         await _load(_Broker(_STOPPED).proxy())
@@ -418,7 +418,7 @@ async def test_a_reply_counting_other_than_the_files_hold_is_refused() -> None:
 
 async def test_a_reply_counting_other_than_the_files_hold_names_each_file_s_counts_on_its_error() -> None:
     """Flips if a count mismatch reaches the caller as a bare failure of the whole request: it carries each file's
-    declared and committed rows, so the files that landed whole are told from the one in question (sweep row R21)."""
+    declared and committed rows, so the files that landed whole are told from the one in question."""
     broker = _Broker(
         _ok(row_count=119_999, files=[{"index": 0, "rows_loaded": 119_999}, {"index": 1, "rows_loaded": 0}])
     )

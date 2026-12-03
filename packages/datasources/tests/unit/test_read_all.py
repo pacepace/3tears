@@ -1069,7 +1069,7 @@ class TestARelationRewrittenWhileReadIsReadAgain:
 
 
 class TestARelationReadAgainWaitsFirst:
-    """sweep R26: a relation that changed while it was read is read again after a wait that doubles, so an upload in
+    """a relation that changed while it was read is read again after a wait that doubles, so an upload in
     flight lands before the re-read instead of being met again at once."""
 
     @pytest.mark.asyncio
@@ -1321,7 +1321,7 @@ class _BusCappedWarehouse(_PagingWarehouse):
 
 
 class TestAfterARefusalPagesAreSizedFromTheReplyBudget:
-    """sweep R27: a refused page's warehouse work is discarded, so a read over rows that are all wide meets the refusal
+    """a refused page's warehouse work is discarded, so a read over rows that are all wide meets the refusal
     once, sizes the rest of its pages from the bytes a page weighed and the bus's budget, and the next read of the same
     relation starts at that size."""
 

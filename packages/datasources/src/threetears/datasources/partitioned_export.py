@@ -255,7 +255,7 @@ async def export_partitions(
     try:
         try:
             # a part that moved while it was exported is exported again ALONE, after a wait that doubles, up to
-            # CHANGED_READ_ATTEMPTS exports in all; the parts that held still keep their files. WHY (sweep R28): one
+            # CHANGED_READ_ATTEMPTS exports in all; the parts that held still keep their files. WHY: one
             # moved part used to refuse the whole export, and the caller redid the whole UNLOAD
             # the parts each export is of, and the fingerprint the next must find: every part asked for first, then
             # only those that moved

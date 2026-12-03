@@ -1667,7 +1667,7 @@ class NatsProxyL3Backend:
             raise
         # the broker answered, success or failure: it owns the request's epoch record (a failure that committed rows
         # names the request's delta file unconfirmed), and the caller is told the rows it committed, each file's, and,
-        # from a hub that names it, exactly what of a stopped request landed (sweep rows R1, R2, R21: 2026-12-03)
+        # from a hub that names it, exactly what of a stopped request landed
         answer = _load_answer(response, len(files))
         if response.get("error_code") == _LOAD_FILES_BUSY_ERROR_CODE and answer.outcome is None and not answer.rows:
             # the hub's word for nothing ran: no row landed and no record names the request

@@ -802,7 +802,7 @@ class ScopeEpochs:
             legs[int(row["later"])].append(row)
         if max(len(legs[1]), len(legs[2])) >= half:
             # each scope leg continued past the last row the statement read of it, never read again from its start
-            # (sweep R15: both legs were read again whole, the statement's rows thrown away). The pending leg first,
+            # (both legs were read again whole, the statement's rows thrown away). The pending leg first,
             # then the epoch leg past its own cut even when it did not fill: a scope a commit moves in between leaves
             # the pending leg and is read moved by the epoch leg, as one read paging through every changed scope took
             # it. Past a place by the leading bound and its expansion, so YugabyteDB's range index seeks it as

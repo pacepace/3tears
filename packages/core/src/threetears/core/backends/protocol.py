@@ -703,7 +703,7 @@ class LoadOutcome:
 
     The hub's ``L3LoadOutcome``, field for field: its stopped load's reply carries it (``outcome``), and its epoch record
     beside the unconfirmed file (``EpochChange.unconfirmed_outcome``). Both are added fields: a reply or record without
-    it is read as before, its outcome unknown (sweep rows R1, R2 and F1, 2026-12-03: a load that stopped with 0 rows
+    it is read as before, its outcome unknown (2026-12-03: a load that stopped with 0 rows
     committed was read back from L3 by key on every replica, or by the writer, as if any row might have landed).
 
     :ivar rows_committed: rows known in the table, every file's

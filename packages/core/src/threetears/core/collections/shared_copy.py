@@ -819,7 +819,7 @@ class Merged:
 
 class ReloadStale(LookupError):
     """a per-scope reload staged under a table's rule that is not its rule now (the table crossed the size floor).
-    No longer raised: such a reload is re-cut under the rule now (sweep F18); kept for callers that name it."""
+    No longer raised: such a reload is re-cut under the rule now; kept for callers that name it."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -3882,7 +3882,7 @@ def _reloaded(tables: _Tables, files: Mapping[str, Any], reloads: Sequence[Reloa
     reload of a table held as one part a change applied first. A per-scope locator is the reload's over the
     version's, written into the result.
 
-    A per-scope reload staged under a rule that is not the table's now is re-cut under it, as a change (sweep F18).
+    A per-scope reload staged under a rule that is not the table's now is re-cut under it, as a change.
 
     :raises ValueError: for a per-scope reload naming a scope column that is not its split table's
     """
@@ -3902,7 +3902,7 @@ def _reloaded(tables: _Tables, files: Mapping[str, Any], reloads: Sequence[Reloa
             # staged under a rule the table no longer has (it crossed the tier floor meanwhile): its staged rows are
             # re-cut under the rule now, applied as a change (the scope values' held rows deleted by key, the staged
             # rows upserted), never thrown away. Why: this raised ReloadStale, and the reload was read again from the
-            # volume (sweep F18). The cost is the scope values' own held rows, read for their keys
+            # volume. The cost is the scope values' own held rows, read for their keys
             pages.append((KEYS, table, _held_scope_keys(files, table, rule, schema, scope)))
             pages.extend((ROWS, table, _map(Path(path), schema)) for _, path in sorted(reload.parts))
             continue
@@ -4644,7 +4644,7 @@ class SharedCopyBackend:
         :return: what it published (its rows: the reload's and the changes')
         :rtype: Applied
         :raises ValueError: as :func:`_reloaded`'s. Nothing is published on any failure; a per-scope reload staged under
-            a rule that is not its table's now is re-cut under it (sweep F18), never refused
+            a rule that is not its table's now is re-cut under it, never refused
         """
         with self._measured():
             self._unknown(pages, whole)

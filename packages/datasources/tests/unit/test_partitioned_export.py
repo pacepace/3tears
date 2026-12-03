@@ -201,7 +201,7 @@ async def test_a_part_that_moved_during_every_export_is_refused_before_any_part_
 async def test_a_part_that_moved_during_the_export_is_exported_again_alone_and_the_rest_kept(
     waits: list[int],
 ) -> None:
-    """Flips if one moved part refuses the whole export, or has the parts that held still exported again (sweep R28)."""
+    """Flips if one moved part refuses the whole export, or has the parts that held still exported again."""
     client = _Client(
         [
             {"DE": _fp(2), "TX": _fp(3)},

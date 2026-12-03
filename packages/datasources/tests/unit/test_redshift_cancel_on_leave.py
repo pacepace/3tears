@@ -1,4 +1,4 @@
-"""a statement :class:`RedshiftDriver` sent is cancelled on the warehouse when its caller leaves (sweep R29).
+"""a statement :class:`RedshiftDriver` sent is cancelled on the warehouse when its caller leaves.
 
 The caller leaves by having its task cancelled: its own wait expired, it was stopped, or its host gave up on it.
 Closing the client socket does not end a Redshift statement; ``pg_terminate_backend`` from a second login does

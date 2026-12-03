@@ -102,7 +102,7 @@ _STALE_SECONDS: Final = 30.0
 _BEAT_PREFIX: Final = WRITER_BEAT_KEY_SCOPE
 
 #: the longest a dead writer whose window failed in part waits before its next try: the wait doubles from one beat
-#: (:data:`_BEAT_SECONDS`) a failure, up to this. Why (sweep F21, 2026-12-03): a table that kept failing had every pass
+#: (:data:`_BEAT_SECONDS`) a failure, up to this. Why: a table that kept failing had every pass
 #: (each beat) announce the whole window again, every other table of it too: each such advance costs every follower a
 #: re-read of the window's keys, and a window holding a run deleted a whole reload of that table by every copy
 _RECOVERY_RETRY_MAX_SECONDS: Final = 60.0
@@ -339,7 +339,7 @@ async def _changes_of(
         if too_many:
             break
     # first, before the rows: a follower clearing a run's prefixes at their record's epoch then reads every row the
-    # window wrote again under them at a later one (sweep row F20)
+    # window wrote again under them at a later one
     advances = [_Advance(tenant=change.tenant, whole=change) for change in whole]
     if not too_many:
         if named:
