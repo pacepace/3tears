@@ -558,6 +558,28 @@ looks like a datetime or starts `\x` is the hub's, gone in 0.6.0. A value with n
 uncopied; the walk costs 1.1 ms per 1,000 plain values of ~200 bytes, 3.5 ms when each holds a datetime, a UUID and a
 Decimal (Apple M-series, CPython 3.14), on a bulk write's build thread.
 
+### core: a statement described for its parameter types runs through the connection's own methods, tracked
+
+**Added:** `describe_statement(conn, query, *, timeout=None) -> DescribedStatement` and `DescribedStatement` in
+`threetears.core.utils` (defined in `threetears.core.utils.described_statement`). `describe_statement` sends the Parse
+and Describe asyncpg's own `execute` sends first; `DescribedStatement.parameter_types` is the database's answer (a
+tuple of `asyncpg.types.Type`, one per `$n`); `DescribedStatement.execute(*args, timeout=None)`, `.fetch(...)` and
+`.fetchrow(...)` call the connection's own `execute`, `fetch` and `fetchrow` with the same text, the described statement
+handed to them so it is not described again. So a statement run this way is recorded by the writer ledger and seen by
+the session-settings tracker exactly as the same statement through `conn.execute` / `fetch` / `fetchrow`, inside a
+transaction or not, on failure and on cancellation, and asyncpg's query loggers (the Yugabyte pool recycler's watch)
+see it too. asyncpg's `PreparedStatement`, which the hub ran to the same end, goes past all of them. Round trips are
+`conn.execute`'s: two with `statement_cache_size=0` and no named statement left on the server; with the cache on, the
+cache's own statement, two the first time and one after.
+
+**Changed:** `write_ledger_connection_class` and `session_settings_connection_class` build their classes on the
+handover `describe_statement` needs (an override of asyncpg's `Connection._get_statement`, kept with asyncpg's other
+private names in `threetears.core.utils._asyncpg_internals`). Same signatures; every other statement runs as before.
+`describe_statement` refuses a connection of any other class with `TypeError` before anything is sent.
+
+Nothing for a consumer to change. The hub's `statement_bound.py` and `typed_params.py` move to it after taking 0.96.6,
+for writes and reads with no transaction as well as inside one.
+
 ### ci: pull requests into `release/0.96.x` run the checks
 
 **Changed:** `ci.yml` runs on pull requests into `release/0.96.x`, the 0.96 maintenance line cut from v0.96.5, and

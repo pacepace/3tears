@@ -122,6 +122,34 @@ Consequences:
 1. **Direct pool** -- the process holds DB credentials and you pass a connection pool.
    The pool is **duck-typed**: any object with `async` `.execute()` / `.fetch()` /
    `.fetchrow()` works; `asyncpg` pools satisfy this directly.
+
+   A pool that writes collections that follow write generations is built with 3tears'
+   connection class, so the process's writer ledger holds every write's start:
+   `connection_class=write_ledger_connection_class()`, or over
+   `session_settings_connection_class(search_path=...)` for a pool that restores its
+   `search_path` on release (both in `threetears.core.utils`). The ledger and the
+   settings tracker see every statement sent through the connection's own `execute`,
+   `executemany`, `fetch` family and `copy` family.
+
+   To learn a statement's parameter types from the database before binding them (a
+   json or jsonb column bound as a bare `$n`), describe it on the connection and run
+   it from there; never run asyncpg's `PreparedStatement`, which goes past both
+   trackers (and the pool's query loggers):
+
+   ```python
+   from threetears.core.utils import describe_statement
+
+   async with pool.acquire() as conn:
+       described = await describe_statement(conn, "INSERT INTO docs (id, doc) VALUES ($1, $2)")
+       json_positions = [n for n, kind in enumerate(described.parameter_types, 1) if kind.oid in (114, 3802)]
+       status = await described.execute("a", '{"n": 1}')   # also .fetch(*args) / .fetchrow(*args)
+   ```
+
+   The run calls the connection's own method with the same text, so it is tracked
+   exactly as `conn.execute(query, *args)` would be, inside a transaction or not, and
+   costs the same round trips (two with `statement_cache_size=0`; no named statement is
+   left on the server). It needs one of 3tears' connection classes; any other is
+   refused with `TypeError` before anything is sent.
 2. **Proxy (`NatsProxyL3Backend`)** -- the process has **no DB credentials**. It
    serializes SQL and sends it over NATS request/reply to a central broker that owns
    the real pool, on the subjects below. Use for sandboxed worker pods. **Note:** only
@@ -802,6 +830,12 @@ from threetears.core.egress import (
 # Migrations (canonical runner)
 from threetears.core.data.migrations import (
     MigrationRunner, PackageMigrations, MigrationScope,
+)
+
+# A direct pool's connection classes, and a statement described before it runs (§3, "Three ways to reach L3")
+from threetears.core.utils import (
+    write_ledger_connection_class, session_settings_connection_class,
+    describe_statement, DescribedStatement,
 )
 
 # Tier backends
