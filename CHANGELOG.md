@@ -6,6 +6,38 @@ packages (bumped in lock-step).
 
 ## Unreleased
 
+### core: a change's apply orders, matches and stamps the parts it writes at the cost of the change
+
+**Changed:** a held part a change rewrites is no longer hashed for the change's keys, sorted when a new key lands in
+it, passed over twice to prove its order, or compared column by column to keep its tokens. The change's rows are
+placed by key and spliced in (`arrow_keys.spliced_order`), so the part is in key order by construction and each
+written row is compared with its two neighbours alone; the keys it deletes or moves out are found by key
+(`arrow_keys.key_places`); a part rewritten in place keeps each column it leaves as the held column itself and says
+so to `shared_arrow.stamped(..., same=)`, which then compares nothing. A locator part a moved value leaves or lands in
+is spliced the same way (its bytes are the whole writer's, as before). A part without the order mark, or a change
+naming a null key, is rewritten as before, that part alone. Measured at 1,000,000 rows over 51 parts (located copy /
+keyed with its scope), before -> after:
+
+| | values ordered | values matched | values stamped | locator values compared |
+|---|---|---|---|---|
+| 5 keys | 1,980,422 / 1,451,030 -> 118 / 170 | 98,032 -> 15 / 0 | 117,624 / 176,448 -> 6 / 9 | 825 -> 841 |
+| 100,000 new keys among the held | 36,299,847 / 37,399,796 -> 2,324,271 / 2,324,346 | 1,000,000 -> 0 / 0 | 0 | 76,568,764 -> 2,521,337 |
+
+The bytes written are unchanged (each part rewritten is written whole: a part is one file of one record batch).
+
+**Changed:** `keyed_parts.located_values` searches 16 or more open values as one batch in value order, each locator
+part for the batch's values within its own first and last value, the shorter side searched in the longer; the copy's
+apply searches every value a likely part did not hold in one batch over the locator, where it searched each likely
+part's misses in every other part. 100,000 brand-new values: 81,465,830 values compared, 2.5 s in the worker ->
+322,313, 0.28-0.42 s (0.75-0.99 s before c37f787d1's search by key, on the same machine). 5 keys compare as before.
+
+**New:** `arrow_keys.key_places(held, keys, key, proven=)` (`KeyPlaces`: each asked key's place, whether held,
+values compared) and `arrow_keys.spliced_order(held, written, dropped, key)` (`SplicedOrder`). `Applied.ordered`,
+`Applied.matched` and `Applied.stamped` count the apply's work on the parts it writes; `shared_arrow.stamped` takes
+`same=`.
+
+**Consumers:** none required.
+
 ### core: every row of a group, read by key from a copy's parts
 
 **New:** `arrow_keys.rows_at_prefixes(held, prefixes, key, casts=...)` finds every row whose key starts with an asked
