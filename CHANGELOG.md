@@ -6,6 +6,23 @@ packages (bumped in lock-step).
 
 ## Unreleased
 
+### core: file sets that follow a copy (the engine, from the reports product)
+
+**New:** `threetears.core.collections.moved_keys`: what moved for a cut, read from the durable delta list by the
+cut's list position and each file's keys alone, each key filed under its cut. `moved_keys` (the pass's one read of the
+range, walked in one worker job, `moved_keys_job`), `MovedKeys`, `MovedTable`, `MovedSource`, `CutRule` (a scope's value names its cut; no scope, or the `unscoped` value, the unscoped
+cut; a shared table's keys the `shared` cut), `KeysVerdict`, `JobPool`, `FileAsk`, `clears_of_cut`, `position_text` and `listed_at` (a position as a cut records it,
+`{incarnation}:{N}@{K}`), and the constants `CUT_COLUMN`, `COUNT_COLUMN`, `DELETED_COLUMN`, `CLEARED_COLUMNS`,
+`EVERY_CUT`, `EVERY_SCOPE_CUT`, `STOPPED_UNCONFIRMED`, `STOPPED_FILE_UNREAD`,
+`STOPPED_OWED`. A range the list cannot give yet is a wait at its last listed position; one it can never give, or a
+record whose keys cannot be named, makes that table's keys unknown (typed, never a rebuild); a file that cannot be read
+is asked for by name and read on the next pass.
+
+**Fixed:** `delta_files.read_delta_key_rows` raised `TypeError` on every file on this line (a merge joined it with
+`_checked_ipc` answering `(body, digest)`).
+
+**Consumers:** additive. The reports product's `pod.moved_keys` moves here; its switch is its own change.
+
 ### core: the names a consumer calls that the entries below did not spell out
 
 **Added (named here; built by the entries below):** `threetears.core.collections.file_sets.FileSetSpec` (one cut of
