@@ -257,12 +257,14 @@ async def test_a_failed_write_lists_no_positions(writer: FileSetWriter, tmp_path
     before = await writer.live_positions(spec.set_name, spec.cut)
     assert before == FileSetPositions(start=_at_count(0), reached=_at_count(1))
 
-    with pytest.raises(ValueError, match="both written and deleted"):
+    # a cleared prefix holding a null (no key does): refused in the worker (``file_set_files._cleared``)
+    with pytest.raises(ValueError, match="a cleared prefix holds a null"):
         await writer.write_version(
             spec,
             2,
             {"counts": _counts(1, 1, 7)},
-            {"counts": _keys([1])},
+            {},
+            cleared={"counts": [pa.table({"race_id": pa.array([None], pa.string())})]},
             data_time=_at(2),
             start=_at_count(1),
             reached=_at_count(2),

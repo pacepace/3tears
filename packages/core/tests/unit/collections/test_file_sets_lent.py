@@ -159,12 +159,18 @@ async def test_a_failed_write_lets_the_result_go(
 ) -> None:
     writer = FileSetWriter(tmp_path / "volume", workers=workers, handoff=store)
     await writer.write_full(_SPEC, 1, {"counts": _counts(0, 20, 1)}, data_time=_T0)
-    # a key both written and deleted in one version: the worker refuses it after mapping the lent rows
-    segment = _claimed(store, {"r": _counts(1, 1, 7), "x": _keys([1])})
+    # a cleared prefix holding a null (no key does): the worker refuses it after mapping the lent rows, the serving
+    # process having checked the prefix's columns alone (``file_set_files._cleared``)
+    segment = _claimed(store, {"r": _counts(1, 1, 7), "c": pa.table({"race_id": pa.array([None], pa.string())})})
     try:
-        with pytest.raises(ValueError, match="both written and deleted"):
+        with pytest.raises(ValueError, match="a cleared prefix holds a null"):
             await writer.write_version(
-                _SPEC, 2, {"counts": SegmentRows(segment, "r")}, {"counts": SegmentRows(segment, "x")}, data_time=_T0
+                _SPEC,
+                2,
+                {"counts": SegmentRows(segment, "r")},
+                {},
+                data_time=_T0,
+                cleared={"counts": [SegmentRows(segment, "c")]},
             )
     finally:
         segment.close()

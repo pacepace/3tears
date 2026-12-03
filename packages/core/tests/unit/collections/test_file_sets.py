@@ -432,6 +432,37 @@ async def test_a_delta_before_any_full_or_out_of_order_is_refused(writer: FileSe
         await writer.write_version(spec, 3, *night.step(), data_time=_at(3))
 
 
+async def test_a_key_both_deleted_and_written_in_one_version_ends_written(writer: FileSetWriter, root: Path) -> None:
+    """Flips if a version that deletes a key and writes it is refused, or leaves the key deleted: a version applies its
+    clears, then its deletes, then its upserts, so the key ends written with the version's row, its delta holding no
+    marker for it; a key only deleted still goes. The same through a full the writer rebuilds by merge."""
+    for spec in (_spec("deleted-and-written", full_share=1e9), _spec("deleted-and-written-merged", full_share=1e-9)):
+        night = _Night(6)
+        first = await writer.write_full(spec, 0, night.tables(), data_time=_at(0))
+        both, only = ("r00", 1), ("r01", 2)
+        row = {"race_id": "r00", "county": 1, "votes": 99, "pct": 0.5, "name": "again"}
+        record = await writer.write_version(
+            spec,
+            1,
+            {"counts": _table({both: row}, _COUNTS)},
+            {"counts": _keys_table([both, only], "counts")},
+            data_time=_at(1),
+        )
+        (delta,) = [entry for entry in record.written if entry["kind"] == "d"]
+        markers = _keyed(_read(root, spec, delta)["counts"], "counts")
+        assert markers[both]["_deleted"] is False and markers[only]["_deleted"] is True
+        held = _held(_read(root, spec, first.written[0]))
+        _apply(held, _read(root, spec, delta))
+        assert held["counts"][both] == row
+        assert only not in held["counts"]
+        fulls = [entry for entry in record.written if entry["kind"] == "full"]
+        if spec.full_share < 1:
+            (full,) = fulls
+            assert _held(_read(root, spec, full)) == held
+        else:
+            assert not fulls
+
+
 def _measured(cost: JobCost | None) -> None:
     """a cost a worker job that did work reports: CPU above zero, its memory measured with bytes, or said not measured
     with none (never 0 bytes for "not measured")."""

@@ -6,6 +6,16 @@ packages (bumped in lock-step).
 
 ## Unreleased
 
+### core tests: a failed file-set write is made to fail by a refusal the writer still makes
+
+**Fixed (tests only):** three tests made the writer's job fail with a key both written and deleted in one version,
+a refusal the prefix clears removed on purpose (a version applies clears, then deletes, then upserts, so the key
+ends written). They now fail the job in the worker with a cleared prefix holding a null (`ValueError`, "a cleared
+prefix holds a null", `file_set_files._cleared`), and still assert what they protect: a failed write lets its lent
+result go (`test_file_sets_lent`), releases its hand-off (`test_file_sets_cancel`) and lists no positions
+(`test_file_set_positions`). New: `test_a_key_both_deleted_and_written_in_one_version_ends_written`
+(`test_file_sets.py`), the rule itself, on the delta and on a full rebuilt by merge.
+
 ### core: the file-set write and the delta list reads answer their worker jobs' costs
 
 **Fixed:** `FileSetWriter.write_version` (and `write_full`, `write_first`), `delta_list.delta_file_ranges_at` and

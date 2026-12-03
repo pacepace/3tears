@@ -249,10 +249,13 @@ async def test_a_write_that_ends_holds_nothing(store: SharedArrowStore, writer: 
 
 async def test_a_failed_write_releases_its_hand_off(store: SharedArrowStore, writer: FileSetWriter) -> None:
     await writer.write_full(_SPEC, 1, {"counts": _counts(0, 5, 1)}, data_time=_T0)
-    # a key both written and deleted in one version: the worker refuses it after mapping the hand-off
-    deleted = _counts(1, 1, 7).select(["race_id", "county"])
-    with pytest.raises(ValueError, match="both written and deleted"):
-        await writer.write_version(_SPEC, 2, {"counts": _counts(1, 1, 7)}, {"counts": deleted}, data_time=_T0)
+    # a cleared prefix holding a null (no key does): the worker refuses it after mapping the hand-off, the serving
+    # process having checked the prefix's columns alone (``file_set_files._cleared``)
+    null_prefix = pa.table({"race_id": pa.array([None], pa.string())})
+    with pytest.raises(ValueError, match="a cleared prefix holds a null"):
+        await writer.write_version(
+            _SPEC, 2, {"counts": _counts(1, 1, 7)}, {}, data_time=_T0, cleared={"counts": [null_prefix]}
+        )
     _nothing_held(store)
 
 
