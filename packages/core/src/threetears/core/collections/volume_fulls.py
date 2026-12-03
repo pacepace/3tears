@@ -1727,18 +1727,19 @@ class VolumeFulls:
     ) -> Any | None:
         """a per-run table's runs over every part of its entry (:data:`START_PLAN_SCHEMA`), in the parts' order.
 
-        :return: the plan; None when a part's runs are not ranges of it (the table loads whole)
+        A part whose runs are not ranges of it is planned as one range of all its rows, newest and first
+        (:meth:`part_plan`'s ``whole``): that one part loads whole in the first steps, never the table. Why (F15, sweep
+        of 2026-12-03): one such part made the whole table load whole, every run of every state, with no newest first
+        and no back fill.
+
+        :return: the plan; None only for an entry with no part planned (never, today: kept for the caller's contract)
         :raises FileNotFoundError: when a part is not on the volume
         """
         began = time.monotonic()
         plans: list[Any] = []  # function-local: a plan a part (a state), never a row
         for part in entry.parts:
-            found = await self.part_plan(table, part, part_runs)
+            found = await self.part_plan(table, part, part_runs, whole=True)
             if found is None:
-                log.warning(
-                    "a per-run table's part does not hold each run as one range; it loads whole",
-                    extra={"extra_data": {"table": table.name, "part": part.file}},
-                )
                 return None
             plans.append(found)
         plan = pa.concat_tables(plans) if plans else START_PLAN_SCHEMA.empty_table()
@@ -1761,10 +1762,16 @@ class VolumeFulls:
         table: FollowedTable,
         part: FullPart,
         part_runs: Callable[[FollowedTable, FullPart, Path], Awaitable[Any]],
+        *,
+        whole: bool = False,
     ) -> Any | None:
         """one part's runs as a start's plan (:data:`START_PLAN_SCHEMA`), found in the copy's worker (``part_runs``).
 
-        :return: its plan; None when its runs are not ranges of it
+        :param whole: a part whose runs are not ranges of it is planned as one range of all its rows, newest, its time
+            past every run's so it loads first (:meth:`start_plan`); False answers None for it (a back fill's replan,
+            which takes only some runs of a part)
+        :ptype whole: bool
+        :return: its plan; None when its runs are not ranges of it and not ``whole``
         :raises FileNotFoundError: when it is not on the volume
         """
         if part.layout in (STORE_LAYOUT, PIECES_LAYOUT) and part.pieces and all(piece.tier for piece in part.pieces):
@@ -1773,7 +1780,24 @@ class VolumeFulls:
         size = (await asyncio.to_thread(path.stat)).st_size
         checked, runs = await part_runs(table, part, path)
         if runs is None:
-            return None
+            if not whole:
+                return None
+            # NOSILENT: said, and the part planned whole: its rows are every run's, so every key's newest row with them
+            log.warning(
+                "a per-run table's part does not hold each run as one range; that part loads whole, first, the rest "
+                "of the table newest first",
+                extra={"extra_data": {"table": table.name, "part": part.file, "rows": part.rows}},
+            )
+            # one range of every row: a run no run is (-1), at a time past every run's, so it sorts first
+            runs = pa.table(
+                {
+                    "run": pa.array([-1], pa.int64()),
+                    "at": pa.array([np.inf], pa.float64()),
+                    "start": pa.array([0], pa.int64()),
+                    "length": pa.array([part.rows], pa.int64()),
+                    "newest": pa.array([True], pa.bool_()),
+                }
+            )
         count = runs.num_rows
         return pa.Table.from_arrays(
             [
