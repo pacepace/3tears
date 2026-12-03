@@ -6,6 +6,45 @@ packages (bumped in lock-step).
 
 ## Unreleased
 
+### core: a worker job reports what it cost, measured in the worker
+
+**New:** every job run on `ProcessWorkers` or `SharedArrowPool` is measured in its worker around the job and sends a
+`process_workers.JobCost` back with its answer, in the same message (a five-element plain tuple; no extra round trip).
+A consumer reads:
+
+- `JobResult.cost` (`SharedArrowPool.run`): always set.
+- `ProcessWorkers.run_costed(job, *args, inline=False)` -> `(answer, JobCost)` and
+  `ProcessWorkers.run_each_costed(job, argument_sets)` -> `[(answer, JobCost), ...]`. `run` and `run_each` still
+  return answers only, and measure and count the same.
+- `process_workers.job_cost(error)` -> the `JobCost` of the job that raised `error` (both pools, worker or inline);
+  None for an error no job raised. A worker that died (`BrokenProcessPool`) sends no cost.
+
+`JobCost` fields: `cpu_seconds` (user + system of the worker process during the job, every thread: `process_time`),
+`wall_seconds` (inside the worker), `memory` (a `MemoryMeasure`), `start_bytes`, `peak_bytes`, and the property
+`added_bytes` (peak less start). The peak is a high-water mark reset as each job starts, so a reused worker's job never
+reports an earlier job's peak:
+
+- Linux: `/proc/self/clear_refs` `5`, then `VmHWM` (`MemoryMeasure.RESIDENT_HIGH_WATER`). Resident memory: the shared
+  Arrow store's mapped pages the job touches for the first time in its worker count in it (a 40 MiB `/dev/shm` read
+  adds 40 MiB).
+- macOS: `proc_reset_footprint_interval`, then `proc_pid_rusage` `ri_interval_max_phys_footprint`
+  (`MemoryMeasure.FOOTPRINT_HIGH_WATER`): the process's own dirty and compressed memory.
+- Elsewhere, a refused reset, or an `inline` job: `MemoryMeasure.NOT_MEASURED`, with the bytes None (never 0). An inline
+  job's CPU is its thread's (`thread_time`).
+
+Measuring costs 18 microseconds a job on Linux and 3 on macOS (10,000 runs each).
+
+**New metrics** (the serving process, by `pool` and `job`, the job's module and qualified name):
+`threetears_worker_jobs_total` (also by `memory`), `threetears_worker_job_cpu_seconds_total`,
+`threetears_worker_job_wall_seconds_total`, `threetears_worker_job_peak_added_bytes_total` (measured jobs only), and the
+gauge `threetears_worker_job_peak_bytes` (the last measured job's peak).
+
+**Changed:** `JobResult` has a required `cost` field: code that builds a `JobResult` itself passes one (reports'
+`update_costs.MeasuringPool` does; it can read `JobResult.cost` in place of its own `measured_job`).
+`ProcessWorkers.run_each` lets every run end before it raises the first error in the sets' order (it raised at the first
+error to arrive before); a worker job's error is sent back as part of its answer, its worker traceback still its
+`__cause__`.
+
 ### core: a table's delta list is begun before its first full
 
 **Fixed:** `list_not_started` is told from `no_list` by whether `<root>/<table>/records/` exists, and only the
