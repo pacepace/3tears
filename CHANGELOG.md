@@ -79,17 +79,23 @@ drops and advances.
 intent record or COMMIT in doubt named the file with 0 rows committed had that file swept, and the writer's confirm of
 it became a recovery by key. The file is now kept while any record may name it: rows committed, a COMMIT in doubt, or
 a file begun. `threetears_load_requests_failed_total{owner="hub"}` now counts a kept file and `owner="hub_none"` a load
-where nothing ran. A file kept although its answer says nothing landed is handed to the orphan sweep once the record
-saying the same is heard, or at once if it was heard first; it used to stay on the volume for ever.
+where nothing ran. A file kept although its answer says nothing landed is handed to the writer's fold once the record
+saying the same is heard, or at once if it was heard first, and deleted (in delete mode) only once every copy's
+position is past that record's epoch (decision 54), never by the orphan sweep; it used to stay on the volume for ever.
 
 **Fixed:** the writer confirmed every stopped load's file by reading the request's keys from L3 by key, 0 rows
 committed included. A file whose record says nothing landed is now written again empty under its name, marked
-confirmed, reading nothing from L3 or from the file, and handed to the orphan sweep, never to the fold.
+confirmed, reading nothing from L3 or from the file. It is never folded, and is deleted as the pod's kept file is: in
+delete mode, once every copy is past the record's epoch; never by the orphan sweep. An ask for it whose record the
+writer's own registry heard is answered from that, with no read of the epoch log: one read of the file's keys each,
+the empty file written once.
 
 **Fixed:** every copy held a stopped load's states and asked the writer every few seconds until it confirmed a file of
 a load that wrote nothing. The registry now applies such a record as no change: nothing applied, dropped or waited
-for, the writer not asked, the volume not read; a wait for the same file under the load's intent record ends too.
-Counted by `collection_unconfirmed_delta_files_landed_nothing_total{table}`.
+for, the volume not read; a wait for the same file under the load's intent record ends too. Counted by
+`collection_unconfirmed_delta_files_landed_nothing_total{table}`. Each copy sends the writer one ask for the file
+(`DerivedCacheRegistration.on_file_landed_nothing`), never waited on and never sent again, whatever the answer;
+counted by its answer on `copy_follower_delta_file_recreate_requests_total`.
 
 **Fixed:** the writer's fold never folds such a file and never waits for it, so no full lists it open and no state is
 held back. A writer restarted while the load still ran (its walk read the intent record as the file's newest) lets go
@@ -99,8 +105,11 @@ in every full until the log's retention passed the table's states.
 **Rolling:** the reply's `outcome` and `files` and the record's `unconfirmed_outcome` are added fields. A pod older
 than this reads only the reply's `row_count`; a reader older than this ignores the record's field and confirms the file
 from L3 as before. A reply or record without them is read as today: any row may have landed. The hub passes
-`unconfirmed_outcome` only when its 3tears takes it. A copy older than this still asks the writer for such a file, and
-a writer of this version confirms it empty without reading L3.
+`unconfirmed_outcome` only when its 3tears takes it. A writer older than this that restarted while the load ran holds
+the file waiting to be confirmed until a copy asks: a copy of this version sends one ask for each such record (the
+migrate step, removed once no 0.96.5 writer can run), which that writer confirms from L3 by key, ending its hold. A
+copy older than this still waits for such a file and asks; a writer of this version confirms it empty without reading
+L3, and the file stays on the volume until every copy is past the record's epoch, so that copy reads it.
 
 ### core: a load the hub answers busy is sent again; a count mismatch names each file
 
