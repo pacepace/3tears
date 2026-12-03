@@ -203,6 +203,7 @@ from threetears.core.collections.copy_follower import typed_text
 from threetears.core.collections.delta_keep import DeltaKeepRule
 from threetears.core.collections.delta_list import (
     append_delta_list_job,
+    begin_delta_list_job,
     delta_list_entry,
     delta_list_gap,
     delta_list_head_job,
@@ -2334,16 +2335,30 @@ class DeltaFolds:
         with its error, and the rounds end: a fold without the deltas it would not know of would publish parts lacking
         their rows, so the writer's start fails and is tried again.
 
-        :return: whether every walk was read
+        Before any walk, every folded table's durable list is begun (:func:`~threetears.core.collections.delta_list.
+        begin_delta_list_job`): the start rebuilds and recovers after this, so no full of a table is published, nor
+        moved onto a new log, ahead of its begun list, and a reader holding a token of it before the writer's first
+        list round waits (``list_not_started``) rather than being told no writer lists it (``no_list``, final). This
+        also mends a volume a writer left with a full and no begun list (one built before this, or one that died
+        between its publish and its first list round). A list that cannot be begun fails the start the same way, so
+        nothing is published without it.
+
+        :return: whether every walk was read and every list begun
         :rtype: bool
         """
         starts, self._relearning = self._relearning, ()
         try:
+            begun = await asyncio.to_thread(begin_delta_list_job, str(self.root), tuple(sorted(self.tables)))
+            if begun:
+                log.info(
+                    "the writer began its tables' delta lists before publishing anything of them",
+                    extra={"extra_data": {"tables": list(begun)}},
+                )
             for started in starts:
                 await self._relearn(started.reader.generations, started.changes)
-        except GenerationUnavailableError as error:
-            # the log could not be read: handed to the starts waiting, which raise it, and the writer's start is
-            # tried again
+        except (GenerationUnavailableError, OSError) as error:
+            # the log could not be read, or a list could not be begun on the volume: handed to the starts waiting,
+            # which raise it, and the writer's start is tried again
             answers, self._answers = self._answers, ()
             self._starting = None
             for answer in answers:
@@ -3925,6 +3940,11 @@ def rebuild_round(
         current = current_full_manifest(base)
         if current is not None and current.term > term:
             return ("stale", current.name, rebuilt, 0, (), ())
+        # each rebuilt table's list begun before its full is published (delta_list, "Begun before the first full"): a
+        # rebuild is what puts a table into a full first (a new volume, a table opted in, a table with no generation at
+        # the start), so its manifest never names a table a reader would be told no writer lists. Before any part is
+        # written: a failure here leaves nothing to remove
+        begin_delta_list_job(root, tuple(config))
         tables_now = dict(current.tables) if current is not None else {}
         for name, files, token, _ in staged:
             # its streams' files as one table, mapped, never copied
@@ -4479,6 +4499,10 @@ def recovery_round(
         return ("no_full", current.name if current is not None else "", 0, 0, (), ())
     if current.term > term:
         return ("stale", current.name, 0, 0, (), ())
+    # the table's list begun before its recovered full is published (delta_list, "Begun before the first full"): a
+    # recovery moves a table's full onto a new log's incarnation (a restore), whose tokens a reader then holds. Before
+    # any part is written: a failure here leaves nothing to remove
+    begin_delta_list_job(root, (table.name,))
     entry = current.tables[table.name]
     sizes = {part.scope: (base / part.file).stat().st_size for part in entry.parts}
     by_scope: dict[str | None, list[_Share]] = {}

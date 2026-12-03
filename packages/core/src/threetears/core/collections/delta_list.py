@@ -71,11 +71,20 @@ with no list yet, ``no_list`` or ``list_not_started`` (below). Each typed, none 
 **No list yet** (:data:`~threetears.core.collections.epoch_change.LIST_NOT_STARTED`). A list of an incarnation exists
 once the writer's first round under that log has written its block 0; a full's cut made before that round holds a
 token alone, and the list is not there to place it. Whether it will be is told by name, one existence check of the
-table's list directory, ``<root>/<table>/records/``: the writer makes it at the first block it writes of the table, of
-any incarnation, and nothing removes it (thinning removes blocks, never the directory). Present, the writer lists the
-table and begins this log's list at its next round: ``list_not_started``, a wait, and the same read then gives the
-range. Absent, no writer has ever listed the table (it does not opt in, or its writer predates lists, or its first
-round has not run on a new volume): ``no_list``, final.
+table's list directory, ``<root>/<table>/records/``, and nothing removes it (thinning removes blocks, never the
+directory). Present, the writer lists the table and begins this log's list at its next round: ``list_not_started``, a
+wait, and the same read then gives the range. Absent, no writer has ever folded the table (it does not opt in, or its
+writer predates lists): ``no_list``, final.
+
+**Begun before the first full** (:func:`begin_delta_list_job`). The writer makes the directory, durably (the
+directory's own entry flushed), before anything of the table a reader can hold a token of is published: at its start,
+for every table it folds, before the start rebuilds or recovers anything; and in the rebuild's and the recovery's
+worker job, before their manifest goes (the only two that put a table into a full, or a table's full onto a new log).
+So a full is never on the volume ahead of its table's begun list, and an absent directory means "never listed", not
+"listed later". A crash between the two leaves the directory and no full: the next start begins again (it is there)
+and publishes as any start does. The directory alone, no block: a reader built before ``list_not_started`` looks only
+for block 0 of its incarnation and answers ``no_list`` without it, exactly as before the directory was made, so a
+begun-but-empty list reads to it as an absent one, and no upgrade order is owed.
 
 **Across a restore** (study of unknown keys, 2026-12-02, cause 5). A log NATS lost is put back under a new incarnation,
 and each table's list of it is a new list (its own directory). A reader holding ``lost:seq`` whose copy position is of
@@ -93,6 +102,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import os
 import re
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
@@ -123,6 +133,7 @@ __all__ = [
     "DeltaListPosition",
     "DeltaListRange",
     "append_delta_list_job",
+    "begin_delta_list_job",
     "delta_file_ranges_at",
     "delta_list_entry",
     "delta_list_entry_at",
@@ -588,6 +599,51 @@ def _no_list_job(root: str, table: str) -> str:
     return _no_list(Path(root), table)
 
 
+def begin_delta_list_job(root: str, tables: Sequence[str]) -> tuple[str, ...]:
+    """begin each table's list (module docstring, "Begun before the first full"): make ``<root>/<table>/records/`` and
+    flush its entry (and the table's directory's, when made now), so a reader that finds it absent knows no writer ever
+    listed the table. Called by the writer before it publishes anything of the tables; blocking (run it on a thread or
+    in a worker).
+
+    By name: one existence check a table, and a directory made and flushed only where it is absent, so a table begun
+    costs one check at each later call. No block is written: what a block says (where the list starts) is the writer's
+    first round's to say, from the log. A table whose name is not plain is left out: it has no list to begin (its list
+    round refuses it, :func:`_list_dir`), so a reader of it is answered ``no_list`` as before.
+
+    :param root: the delta files' root
+    :ptype root: str
+    :param tables: the tables the writer folds
+    :ptype tables: Sequence[str]
+    :return: the tables begun by this call (those already begun are not named)
+    :rtype: tuple[str, ...]
+    :raises OSError: when a directory cannot be made or flushed: the caller publishes nothing of the table then
+    """
+    base = Path(root)
+    begun: list[str] = []
+    for table in tables:
+        if not _TABLE_NAME.match(table):
+            continue
+        records = base / table / _RECORDS
+        if records.is_dir():
+            continue
+        new_table = not records.parent.is_dir()
+        records.mkdir(parents=True, exist_ok=True)
+        _flushed(records.parent)  # the ``records`` entry
+        if new_table:
+            _flushed(base)  # the table's own entry
+        begun.append(table)
+    return tuple(begun)
+
+
+def _flushed(directory: Path) -> None:
+    """flush a directory's entries to the volume (a made name is durable once this returns). Blocking."""
+    descriptor = os.open(directory, os.O_RDONLY)
+    try:
+        os.fsync(descriptor)
+    finally:
+        os.close(descriptor)
+
+
 def _search_job(root: str, table: str, incarnation: str, seq: int, low: int, high: int) -> tuple[str, int, int]:
     """the position of the table's last record at or before ``seq``, by halving on blocks ``low..high`` (each holding
     entries in token order); (status, position, blocks read): ``ok``, ``list_gap`` (``seq`` falls in a gap).
@@ -657,6 +713,10 @@ async def delta_list_position(
     head_position, head_token, starts_after, head_block = head
     if starts_after is not None and seq < _seq(starts_after):
         return DeltaListAt(None, "before_list", opened)
+    if head_position == 0 and seq <= _seq(head_token):
+        # a list begun and holding no entry yet: its head token is where it starts, so the reader stands there, before
+        # its first entry. Never a halving over its blocks, which hold none to compare (block 0 empty)
+        return DeltaListAt(DeltaListPosition(token=token, position=0), blocks_read=opened)
     if seq <= _seq(head_token):
         floor = await workers.run(_floor_job, str(root), table, incarnation)
         status, position, searched = await workers.run(

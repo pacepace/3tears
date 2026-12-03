@@ -38,11 +38,13 @@ from threetears.core.collections.delta_files import (  # noqa: E402
     write_delta_file,
 )
 from threetears.core.collections.delta_recreate import DeltaRecreator  # noqa: E402
+from threetears.core.collections import delta_fold  # noqa: E402
 from threetears.core.collections.delta_fold import DeltaFolds, FoldedTable  # noqa: E402
 from threetears.core.collections.delta_list import (  # noqa: E402
     DeltaListMismatchError,
     DeltaListPosition,
     append_delta_list_job,
+    begin_delta_list_job,
     delta_file_ranges_at,
     delta_list_entry,
     delta_list_gap,
@@ -73,7 +75,12 @@ from threetears.core.collections.schema_backed import (  # noqa: E402
     TableSchema,
     rail_arrow_types,
 )
-from threetears.core.collections.volume_fulls import FullTable, publish_full_manifest  # noqa: E402
+from threetears.core.collections.volume_fulls import (  # noqa: E402
+    FullTable,
+    current_full_manifest,
+    publish_full_manifest,
+)
+from threetears.core.exceptions import GenerationUnavailableError  # noqa: E402
 from threetears.core.process_workers import ProcessWorkers  # noqa: E402
 from threetears.core.testing.l1_tables import TEST_L1_TABLE  # noqa: E402
 from threetears.nats.change_log import ChangeLogState  # noqa: E402
@@ -868,6 +875,195 @@ async def test_a_list_started_now_holds_every_record_the_log_still_holds(
     answer = await _at(log, tmp_path, workers, DeltaListPosition(f"{_INC}:0", 0), kept[-1])
     assert answer.span.reason == "before_list"
     await folds.close()
+
+
+# --- a table's list begun before its first full ----------------------------------------------------------------------
+
+
+class _RowsL3:
+    """L3 holding the table's rows, for the rebuild's one whole read of a table no full holds (a true cold start)."""
+
+    def __init__(self) -> None:
+        self.reads = 0
+
+    async def fetch(self, sql: str, *params: Any) -> list[dict[str, Any]]:
+        if sql.startswith("SELECT version()"):
+            return [{"v": "PostgreSQL 16.4"}]
+        self.reads += 1
+        return [{"state": "TX", "geo_id": 1, "votes": 3}]
+
+
+class _HeldLog(_LogWithFront):
+    """a log whose front cannot be read while ``held``: the writer's list round reads the front first and writes
+    nothing without it, so a test holds the window between a table's full and the first round that writes its list,
+    then lets it go. Nothing else the start does reads the front (its rebuilds and recoveries read generations)."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.held = True
+
+    async def newest_epochs(self, tables: Sequence[str]) -> tuple[ChangeLogState | None, dict[str, int]]:
+        if self.held:
+            raise GenerationUnavailableError("the epoch log's front is not readable yet")
+        return await super().newest_epochs(tables)
+
+
+class _LogUnwritten(_HeldLog):
+    """a log whose generation of a table never written cannot be read (as the broker's: no write generation yet), so
+    the start rebuilds nothing of it and the round its first commit starts publishes its first full."""
+
+    async def current(self, table_name: str) -> str:
+        if not any(record.table == table_name for record in self.records.values()):
+            raise GenerationUnavailableError(f"no write generation exists yet for {table_name!r}")
+        return await super().current(table_name)
+
+
+def _owner_begins_nothing(monkeypatch: pytest.MonkeyPatch) -> None:
+    """the start's own begin removed (the owner process's name only): what is left is the begin in the rebuild's and
+    the recovery's worker jobs, which run in the pool's processes and keep it."""
+
+    def nothing(root: str, tables: Sequence[str]) -> tuple[str, ...]:
+        return ()
+
+    monkeypatch.setattr(delta_fold, "begin_delta_list_job", nothing)
+
+
+async def _first_full(
+    path: str, root: Path, log: _HeldLog, workers: ProcessWorkers
+) -> tuple[DeltaFolds, str, str | None]:
+    """the writer's first full of ``_T`` by ``path``, its list rounds held off: (the writer, the token a reader of the
+    full holds, the table beside it no writer folds, if any)."""
+    folds = DeltaFolds(root, [FoldedTable.of(_schema(), scope=_SCOPE)], retention="keep", workers=workers)
+    other = None
+    if path == "new_volume":
+        # a new volume over a log that holds the table's records: the start's rebuild publishes the first full
+        log.commit(_T, None)
+        log.commit(_T, None)
+        await folds.start(_RowsL3(), log, changes=log, version=5)
+    elif path == "opted_in":
+        # a volume whose full holds another table only (its writer did not fold this one), its delta files beside it
+        other = _OTHER
+        (root / _OTHER).mkdir()
+        publish_full_manifest(root, term=1, tables={_OTHER: FullTable(version=f"{_INC}:0")})
+        log.commit(_T, None)
+        await folds.start(_RowsL3(), log, changes=log, version=5)
+    elif path == "first_commit":
+        # the table has no generation at the start: its first full is the rebuild the round of its first commit runs
+        assert isinstance(log, _LogUnwritten)
+        await folds.start(_RowsL3(), log, changes=log, version=5)
+        assert current_full_manifest(root) is None
+        file = _save(root, "w0001")
+        token = log.commit(_T, file)
+        folds.committed({_T: file}, {_T: token}, version=5, in_flight_from=None)
+        await folds.wait()
+    else:
+        assert path == "restore"
+        # a full from a writer that never listed the table, of a log NATS lost: the start recovers it by key onto the
+        # restored log's incarnation, whose tokens a reader then holds. No L3 read: nothing is left over to read
+        publish_full_manifest(root, term=1, tables={_T: FullTable(version="lost:3")})
+        log.commit(_T, None)
+        assert await folds.start(_NoL3(), log, changes=log, version=5) == (_T,)
+    manifest = current_full_manifest(root)
+    assert manifest is not None and _T in manifest.tables
+    return folds, manifest.tables[_T].version, other
+
+
+@pytest.mark.parametrize("owner_begins", [True, False], ids=["start_begins", "only_the_job_begins"])
+@pytest.mark.parametrize("path", ["new_volume", "opted_in", "first_commit", "restore"])
+async def test_a_reader_between_a_table_s_first_full_and_its_first_list_round_waits_then_reads_on(
+    tmp_path: Path, workers: ProcessWorkers, monkeypatch: pytest.MonkeyPatch, path: str, owner_begins: bool
+) -> None:
+    """Flips if a token-only reader of a table its writer folds, asking after the table's first full is published (on a
+    new volume over a log that holds records, a table opted in beside others, a table first written after the start, a
+    full moved onto a restored log) and before the writer's first list round, is answered ``no_list`` (final: its keys
+    unknown, a reload cause) rather than ``list_not_started`` (a wait); or does not read on once the list is written; or
+    a table no writer folds is answered anything but ``no_list``. Run with the start's begin removed too: the rebuild's
+    and the recovery's own jobs begin the list before their manifest, whatever the start did."""
+    if not owner_begins:
+        _owner_begins_nothing(monkeypatch)
+    log = _LogUnwritten() if path == "first_commit" else _HeldLog()
+    folds, held, other = await _first_full(path, tmp_path, log, workers)
+
+    assert not delta_list_block_path(tmp_path, _T, _INC, 0).exists(), "the window: no list round has run"
+    waiting = await delta_list_position(log, tmp_path, _T, held, workers=workers)
+    assert (waiting.position, waiting.reason) == (None, LIST_NOT_STARTED)
+    if other is not None:
+        never = await delta_list_position(log, tmp_path, other, f"{_INC}:1", workers=workers)
+        assert never.reason == "no_list", "a table no writer folds: final, as before"
+
+    log.held = False
+    later = log.commit(_T, None)
+    await folds.start(_RowsL3() if path != "restore" else _NoL3(), log, changes=log, version=5)
+    adopted = await delta_list_position(log, tmp_path, _T, held, workers=workers)
+    assert adopted.reason is None and adopted.position is not None
+    on = await _at(log, tmp_path, workers, adopted.position, later)
+    assert on.span.outcome == "complete" and [r.token for r in on.span.records] == [later]
+    if other is not None:
+        assert (await delta_list_position(log, tmp_path, other, f"{_INC}:1", workers=workers)).reason == "no_list"
+    await folds.close()
+
+
+@pytest.mark.parametrize("path", ["new_volume", "restore"])
+async def test_a_crash_between_beginning_a_list_and_publishing_the_full_is_repaired_at_the_next_start(
+    tmp_path: Path, workers: ProcessWorkers, path: str
+) -> None:
+    """Flips if a volume a writer left with the table's list begun and its full not published (it died between the
+    two) is not mended by the next start: the full published (a new volume's first, its one whole read; a restore's by
+    key, no L3 read), a reader in the window told to wait, and the list written at the next round, read on by key."""
+    log = _HeldLog()
+    if path == "restore":
+        publish_full_manifest(tmp_path, term=1, tables={_T: FullTable(version="lost:3")})
+    held_token = log.commit(_T, None)
+    assert begin_delta_list_job(str(tmp_path), (_T,)) == (_T,)  # then the writer died before its publish
+    current = current_full_manifest(tmp_path)
+    assert current is None or current.tables[_T].version == "lost:3", "nothing published past the begin"
+
+    folds = DeltaFolds(tmp_path, [FoldedTable.of(_schema(), scope=_SCOPE)], retention="keep", workers=workers)
+    l3 = _RowsL3() if path == "new_volume" else _NoL3()
+    assert await folds.start(l3, log, changes=log, version=6) == (_T,)
+    if isinstance(l3, _RowsL3):
+        assert l3.reads == 1, "a new volume's first full: its one read"
+    manifest = current_full_manifest(tmp_path)
+    assert manifest is not None and manifest.tables[_T].version == held_token
+    assert (await delta_list_position(log, tmp_path, _T, held_token, workers=workers)).reason == LIST_NOT_STARTED
+
+    log.held = False
+    later = log.commit(_T, None)
+    await folds.start(l3, log, changes=log, version=6)
+    adopted = await delta_list_position(log, tmp_path, _T, held_token, workers=workers)
+    assert adopted.position is not None
+    on = await _at(log, tmp_path, workers, adopted.position, later)
+    assert on.span.outcome == "complete" and [r.token for r in on.span.records] == [later]
+    await folds.close()
+
+
+async def test_a_token_at_the_start_of_a_list_holding_no_entry_yet_is_adopted_before_its_first_entry(
+    tmp_path: Path, workers: ProcessWorkers
+) -> None:
+    """Flips if adopting a token at the start of a list that holds no entry yet (a writer's first round with no log
+    front to start from begins the list at the table's generation, the very token its full holds) raises a mismatch
+    rather than standing the reader at position 0, from which it reads the table's next record."""
+    log = _Log()
+    start = log.commit(_T, None)
+    _write(tmp_path, [], starts_after=start)
+    adopted = await delta_list_position(log, tmp_path, _T, start, workers=workers)
+    assert (adopted.position, adopted.reason, adopted.blocks_read) == (DeltaListPosition(start, 0), None, 1)
+    later = log.commit(_T, None)
+    on = await _at(log, tmp_path, workers, DeltaListPosition(start, 0), later)
+    assert on.span.outcome == "complete" and [(r.token, r.position) for r in on.span.records] == [(later, 1)]
+
+
+def test_a_begun_list_is_its_directory_alone_so_an_older_reader_reads_it_as_absent(tmp_path: Path) -> None:
+    """Flips if beginning a list writes a block (an older reader, which looks only for block 0 of its incarnation and
+    answers ``no_list`` without it, would then read a list where it read none: an upgrade order), makes more than the
+    table's ``records`` directory, begins a table whose name is not plain, or begins a table twice."""
+    assert begin_delta_list_job(str(tmp_path), (_T, "not.plain")) == (_T,)
+    assert (tmp_path / _T / "records").is_dir()
+    assert list((tmp_path / _T / "records").iterdir()) == []
+    assert not delta_list_block_path(tmp_path, _T, _INC, 0).exists()
+    assert delta_list_head_job(str(tmp_path), _T, _INC) is None, "the writer's own round starts the list as before"
+    assert not (tmp_path / "not.plain").exists()
+    assert begin_delta_list_job(str(tmp_path), (_T,)) == (), "begun once: a later call checks by name and makes nothing"
 
 
 # --- retention -------------------------------------------------------------------------------------------------------

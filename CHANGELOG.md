@@ -6,6 +6,28 @@ packages (bumped in lock-step).
 
 ## Unreleased
 
+### core: a table's delta list is begun before its first full
+
+**Fixed:** `list_not_started` is told from `no_list` by whether `<root>/<table>/records/` exists, and only the
+writer's first list block made it. A table's first full (a new volume, a table opted in, a table first written after the
+start) or a full moved onto a restored log could be published before that block, so a token-only reader asking in
+between was answered `no_list`: final, the keys unknown, a reload cause, for a table its writer does list.
+
+**New:** `delta_list.begin_delta_list_job(root, tables)` makes each table's `records/` directory and flushes its entry;
+no block. The writer calls it at its start for every table it folds, before it rebuilds or recovers anything, and the
+rebuild's and the recovery's worker jobs call it before they write a part or publish their manifest. An absent
+directory now means no writer ever folded the table. A crash between the begin and the publish leaves the directory and
+no new full; the next start publishes as any start does, a recovery by key. One existence check a table a call; a
+directory made only where absent.
+
+**Unchanged for readers:** only the directory is made. A reader built before `list_not_started` looks for block 0 of
+its incarnation and answers `no_list` without it, as before, so no upgrade order is owed. A table no writer folds still
+answers `no_list`.
+
+**Fixed:** `delta_list_position` raised `DeltaListMismatchError` for a token at the start of a list that holds no entry
+yet (a list begun at the table's generation, the token its full holds). It now answers position 0, and the reader reads
+the next record from there.
+
 ### core: a delta list its writer has not begun is a wait, `LIST_NOT_STARTED`
 
 **Fixed:** `no_list` covered two cases. A table no writer has ever listed has no durable list and never will (final).
