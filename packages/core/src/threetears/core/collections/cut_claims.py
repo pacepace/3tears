@@ -1,0 +1,447 @@
+"""who makes a cut's next file, and where the cut stands: the claim, and several cuts at once. The third stage of
+"file sets that follow a copy".
+
+The unit of work is one cut of a file set. Any process can make a cut's files; one claims a cut and the others skip it
+without doing the work.
+
+**The claim is the 3tears lease** (:meth:`threetears.core.coordination.KVLease.hold`) on a key naming the cut
+(:func:`cut_lease_key`), taken without waiting. A pod that does not get it does nothing for that cut: it reads no
+position, no key, no copy, and runs no worker job. The holder, once it holds the lease, reads where the cut stands again
+(another pod may have advanced it between the moment this pod saw the cut behind and the moment it took the lease),
+does nothing when the listing already reaches the position its copy holds, and otherwise hands the cut and where it
+stands to the ``advance`` callback it was given, which makes and lists the file and answers the position it reached.
+Then it reads the listing once more: the cut's listed ``reached`` must now be what the callback answered, or the
+advance failed. Then it lets the lease go.
+
+**A lost lease cancels the work.** The lease reports its loss (another pod took the key, or the renewals failed past
+the TTL); the work is cancelled at once and the outcome says so. What the callback had not listed stays unlisted: the
+3tears file-set writer lists a version only as its last step, and atomically (``file_set_files``: each file and the
+version's record written under a temporary name, flushed and hard-linked to its name, which fails when the name is
+taken; then ``live.json`` renamed whole over the old one). A file written but not yet named by ``live.json`` is not
+listed, and the next writer of that version finds its record and lists it, or writes the version again.
+
+**Where a cut stands** is the cut's listing on the volume, read through the 3tears writer
+(:meth:`threetears.core.collections.file_sets.FileSetWriter.live_positions`: ``live.json`` alone, no data file
+opened), as one of two typed answers (:data:`CutStanding`):
+
+- :class:`NoFile`: the cut has no file at all, so it needs a full;
+- :class:`Recorded`: the listing names, per source table, the writer position its newest version reaches, and the
+  cut advances from there with a delta.
+
+**What a position is, per source table** (:data:`CutPosition`): the writer's token ``{incarnation}:{N}`` and, once a
+delta has reached it, the table's place in 3tears' durable delta list at that token (``delta_list.DeltaListPosition``:
+the list position of the table's last record at or before the token), written as one text,
+``{incarnation}:{N}@{K}`` (``moved_keys.position_text``, read back by ``moved_keys.listed_at``). Why both: the cut's next delta is
+read from the list by position (``delta_list.delta_file_ranges_at``: ``ceil(R / 128) + 1`` blocks for R records, by
+name), whatever its age; a token alone needs a one-time search of the list for its place
+(``delta_list.delta_list_position``, about ``log2(blocks)`` block reads). A full's position is the copy's token alone
+(a full is made from the copy, not the list), and its next delta takes that search once. Every comparison of positions
+here is by the token alone: the list position says where the token is, never how far.
+
+A listing without recorded positions is never written by a file set that follows a copy (every write passes
+``reached=``), so one is an error (:class:`ListingWithoutPositionsError`), never a
+standing to make a full from.
+
+Nothing about a cut is held in this module's memory, so a restarted pod, or a second replica, reads the same position.
+
+**Several at once** (:meth:`CutClaims.advance_behind`): the cuts that are behind are tried in the order given, at most
+``concurrency`` held at once in this pod. A cut is claimed only when a slot is free, so this pod never sits on a lease it
+is not working under. A cut another pod holds is skipped, and tried again on the next pass; a holder that died loses its
+lease by its TTL, and the next pass anywhere takes the cut and carries on from the listed position. No cut is starved:
+every pass tries every cut it is given (a pass ends only once each has been claimed, found current, or found held), so
+a cut behind is skipped only while a live pod is working on it. A failed advance is not retried within the pass: the
+next pass, which a data change causes, tries it again.
+
+Nothing here knows who reads a page: work is caused by a data change, never by a page load.
+"""
+
+from __future__ import annotations
+
+import asyncio
+from collections.abc import Awaitable, Callable, Mapping, Sequence
+from dataclasses import dataclass
+from datetime import timedelta
+from enum import StrEnum
+from typing import ClassVar, Final
+
+from threetears.core.collections.file_sets import FileSetPositions, FileSetWriter
+from threetears.core.collections.moved_keys import listed_at
+from threetears.core.coordination import HeldLease, KVLease, LeaseUnavailable
+from threetears.core.frozen_state import frozen
+from threetears.observe import contain, get_logger
+
+__all__ = [
+    "CUT_LEASE_RENEW_EVERY",
+    "CUT_LEASE_PREFIX",
+    "CUT_LEASE_TTL",
+    "Advance",
+    "CutClaims",
+    "CutKey",
+    "CutOutcome",
+    "CutPosition",
+    "CutStanding",
+    "ListingWithoutPositionsError",
+    "NoFile",
+    "Outcome",
+    "Recorded",
+    "cut_lease_key",
+    "reaches",
+    "standing_of",
+]
+
+log = get_logger(__name__)
+
+#: how long a dead holder keeps a cut from every other pod. A pod that dies mid-work never lets go, so the cut waits
+#: this long before the next pass anywhere carries it on: the TTL is the most a cut's files fall behind for a death.
+#: 30 seconds is the lease's own documented hold (``KVLease.hold``), and well past a cut's change-sized work, which is
+#: one worker job per cut; renewal runs on the loop beside the work, so a long job does not lose the lease.
+CUT_LEASE_TTL: Final = timedelta(seconds=30)
+#: a third of the TTL: two renewals may be missed (a NATS blip) before the lease lapses under a live holder
+CUT_LEASE_RENEW_EVERY: Final = timedelta(seconds=10)
+
+#: the lease keys' leading token, so a cut's claim is never another lease's key in a shared leases bucket
+CUT_LEASE_PREFIX: Final = "file-set-cut"
+
+#: per source table, the writer position a cut's files reach: the token (``{incarnation}:{N}``, 3tears
+#: ``epoch_change``), and after a delta its place in the table's durable delta list (``{incarnation}:{N}@{K}``,
+#: ``moved_keys.position_text``)
+CutPosition = Mapping[str, str]
+
+
+@dataclass(frozen=True, slots=True)
+class CutKey:
+    """one cut: the file set its files are written under (``/``-separated segments, each plain) and the cut in it
+    (a scope's value, the unscoped or shared cut, or the one cut of a set cut whole).
+
+    :ivar set_name: the file set's name
+    :ivar cut: the cut, as the volume names it
+    """
+
+    set_name: str
+    cut: str
+
+
+@dataclass(frozen=True, slots=True)
+class NoFile:
+    """the cut has no file at all: it needs a full."""
+
+    #: why the cut needs a full, for the log
+    reason: ClassVar[str] = "the cut has no file"
+
+
+@dataclass(frozen=True, slots=True)
+class Recorded:
+    """the cut's listing records where its newest version stands: it advances from ``reached`` with a delta.
+
+    :ivar reached: per source table, the position the newest listed version reaches
+    :ivar start: per source table, the position that version started from (a delta's), or None (a full's)
+    """
+
+    reached: CutPosition
+    start: CutPosition | None = None
+
+
+#: where a cut stands, as its listing on the volume records it
+CutStanding = NoFile | Recorded
+
+
+class ListingWithoutPositionsError(ValueError):
+    """a cut's listing names files but records no position per source table: no listing this system writes is so
+    (every write passes ``reached=``), so one is a broken volume or a writer that is not this system's."""
+
+
+#: make and list the cut's next file and answer the position it reached; its CPU work runs in worker processes.
+#: What it passes the 3tears writer (``FileSetWriter``): for :class:`Recorded`, ``write_version(..., start=<the
+#: standing's reached>, reached=<its answer>)``; for :class:`NoFile`, ``write_full(...,
+#: reached=<its answer>)``. ``start`` is where the cut stood when claimed, ``reached`` where the work reached.
+#: :class:`CutClaims` reads the listing after it and fails the advance when the listed ``reached`` is not its answer.
+#: None: the work listed nothing this pass, and says why in its own answer (nothing moved for the cut; a table that
+#: cannot be advanced by its keys): :attr:`Outcome.UNCHANGED`, the listing not read again
+Advance = Callable[[CutKey, CutStanding], Awaitable[CutPosition | None]]
+
+
+def standing_of(positions: FileSetPositions | None) -> CutStanding:
+    """where a cut stands, from the 3tears read of its listing
+    (:meth:`~threetears.core.collections.file_sets.FileSetWriter.live_positions`).
+
+    :param positions: the positions read, or None when the cut has no file
+    :ptype positions: FileSetPositions | None
+    :return: the standing
+    :rtype: CutStanding
+    :raises ListingWithoutPositionsError: when the listing records no position
+    """
+    if positions is None:
+        return NoFile()
+    if positions.reached is None:
+        raise ListingWithoutPositionsError(
+            "the cut's listing names files but records no position per source table; every listing this system "
+            "writes records them (FileSetWriter write_full/write_version with reached=), so this volume's listing "
+            "was not written by it: remove the cut's directory so the next pass writes it a full"
+        )
+    return Recorded(
+        reached=frozen(positions.reached), start=None if positions.start is None else frozen(positions.start)
+    )
+
+
+class Outcome(StrEnum):
+    """what one claim of a cut came to."""
+
+    #: this pod held the cut and the callback listed its next file
+    ADVANCED = "advanced"
+    #: this pod held the cut and its listing already reached the position asked: nothing done
+    CURRENT = "current"
+    #: this pod held the cut, behind, and the work listed nothing (it answered None: nothing moved for the cut, or a
+    #: table cannot be advanced by its keys); the listing stands as it was
+    UNCHANGED = "unchanged"
+    #: another pod holds the cut: nothing read, nothing done; a later pass tries it again
+    HELD_ELSEWHERE = "held_elsewhere"
+    #: the lease was lost mid-work: the work was cancelled and nothing more listed
+    LOST = "lost"
+    #: the work failed, or listed a position other than the one it answered; logged, the lease let go, and a later
+    #: pass tries the cut again
+    FAILED = "failed"
+
+
+@dataclass(frozen=True, slots=True)
+class CutOutcome:
+    """one claim of a cut, as it ended.
+
+    :ivar cut: the cut
+    :ivar outcome: what it came to
+    :ivar standing: where the cut stood when this pod read it under the lease (None: the cut was not held, or the
+        work failed before an answer)
+    :ivar reached: the position the callback answered: for :attr:`Outcome.ADVANCED`, and for a failed advance whose
+        listing disagreed with it
+    """
+
+    cut: CutKey
+    outcome: Outcome
+    standing: CutStanding | None = None
+    reached: CutPosition | None = None
+
+
+def cut_lease_key(cut: CutKey, prefix: str = CUT_LEASE_PREFIX) -> str:
+    """the lease key naming a cut: ``<prefix>.<set segments>.<cut>`` (the set's ``/`` as the
+    key's ``.``). The cut is the last token and every set segment is plain, so two cuts never share a key.
+
+    :param cut: the cut
+    :ptype cut: CutKey
+    :param prefix: the key's leading token (:data:`CUT_LEASE_PREFIX`)
+    :ptype prefix: str
+    :return: the key
+    :rtype: str
+    """
+    return ".".join((prefix, *cut.set_name.split("/"), cut.cut))
+
+
+def _token(position: str) -> tuple[str, int]:
+    """a position's incarnation and count (``{incarnation}:{N}``, its list place, if it records one, aside)."""
+    incarnation, _, count = listed_at(position)[0].rpartition(":")
+    return incarnation, int(count)
+
+
+def _covers(held: str | None, position: str) -> bool:
+    """whether a listed position is at or past ``position``: the same incarnation, and a count no lower."""
+    if held is None:
+        return False
+    held_incarnation, held_count = _token(held)
+    incarnation, count = _token(position)
+    return held_incarnation == incarnation and held_count >= count
+
+
+def reaches(standing: CutStanding, wanted: CutPosition) -> bool:
+    """whether a cut's listing is at or past ``wanted`` for every source table ``wanted`` names. A cut with no file
+    reaches nothing. A table at another incarnation (the log was reset) is not reached: the callback decides what a
+    reset needs.
+
+    :param standing: where the cut stands
+    :ptype standing: CutStanding
+    :param wanted: the position the pod's copy holds
+    :ptype wanted: CutPosition
+    :return: True when there is nothing to make
+    :rtype: bool
+    """
+    if not isinstance(standing, Recorded):
+        return False
+    return all(_covers(standing.reached.get(table), position) for table, position in wanted.items())
+
+
+class CutClaims:
+    """claims cuts for this pod and advances the ones it holds. It keeps nothing about any cut: every position is read
+    from the listing, every claim is the lease's.
+
+    :param lease: the pod's lease over its leases bucket (the pod's ``HeadStartLease``, keyed under its own scope)
+    :ptype lease: KVLease
+    :param listing: the 3tears file-set writer over the volume the cuts' files are listed on; where a cut stands is
+        read through it (:meth:`~threetears.core.collections.file_sets.FileSetWriter.live_positions`)
+    :ptype listing: FileSetWriter
+    :param advance: makes and lists a cut's next file (:data:`Advance`)
+    :ptype advance: Advance
+    :param ttl: the lease's TTL (:data:`CUT_LEASE_TTL`)
+    :ptype ttl: timedelta
+    :param renew_every: the lease's renewal (:data:`CUT_LEASE_RENEW_EVERY`)
+    :ptype renew_every: timedelta
+    :param key_prefix: the lease keys' leading token (:data:`CUT_LEASE_PREFIX`)
+    :ptype key_prefix: str
+    """
+
+    def __init__(
+        self,
+        lease: KVLease,
+        *,
+        listing: FileSetWriter,
+        advance: Advance,
+        ttl: timedelta = CUT_LEASE_TTL,
+        renew_every: timedelta = CUT_LEASE_RENEW_EVERY,
+        key_prefix: str = CUT_LEASE_PREFIX,
+    ) -> None:
+        self._lease = lease
+        self._listing = listing
+        self._advance = advance
+        self._ttl = ttl
+        self._renew_every = renew_every
+        self._key_prefix = key_prefix
+
+    async def standing(self, cut: CutKey) -> CutStanding:
+        """where ``cut`` stands, read from its listing on the volume (``live.json`` alone, no data file opened).
+
+        :param cut: the cut
+        :ptype cut: CutKey
+        :return: the standing
+        :rtype: CutStanding
+        """
+        return standing_of(await self._listing.live_positions(cut.set_name, cut.cut))
+
+    async def claim(self, cut: CutKey, wanted: CutPosition) -> CutOutcome:
+        """claim ``cut`` and, held, bring its files to ``wanted``; skip it when another pod holds it.
+
+        :param cut: the cut
+        :ptype cut: CutKey
+        :param wanted: the position this pod's copy holds, which the cut's files should reach
+        :ptype wanted: CutPosition
+        :return: what it came to
+        :rtype: CutOutcome
+        """
+        extra = {"set": cut.set_name, "cut": cut.cut}
+        held: HeldLease | None = None
+        try:
+            held = await self._lease.hold(
+                cut_lease_key(cut, self._key_prefix),
+                ttl=self._ttl,
+                renew_every=self._renew_every,
+                name="a file-set cut's claim",
+                log_extra=extra,
+            )
+        except LeaseUnavailable:
+            # NOSILENT: another pod is making this cut's file; this pod reads and does nothing for it
+            held = None
+        outcome = CutOutcome(cut, Outcome.HELD_ELSEWHERE)
+        if held is not None:
+            async with held:
+                outcome = await self._under_lease(held, cut, wanted, extra)
+        return outcome
+
+    async def _under_lease(
+        self, held: HeldLease, cut: CutKey, wanted: CutPosition, extra: Mapping[str, str]
+    ) -> CutOutcome:
+        """the held work raced against the lease's loss: the work's outcome, :attr:`Outcome.LOST` when the lease went
+        first (the work cancelled), :attr:`Outcome.FAILED` when the work raised."""
+        work = asyncio.create_task(self._held_work(cut, wanted), name=f"reader-cut:{cut.set_name}/{cut.cut}")
+        lost = asyncio.create_task(held.until_lost())
+        try:
+            await asyncio.wait({work, lost}, return_when=asyncio.FIRST_COMPLETED)
+        except BaseException:
+            # this claim was cancelled (the pod stopping): its work stops with it, before the lease goes
+            work.cancel()
+            await asyncio.gather(work, return_exceptions=True)
+            raise
+        finally:
+            lost.cancel()
+        if not work.done():
+            # the lease is gone: another pod may already be making this cut's file, so the work stops here
+            work.cancel()
+            await asyncio.gather(work, return_exceptions=True)
+            log.warning("file-set cut: the claim was lost mid-work; nothing more listed", extra={"extra_data": extra})
+            outcome = CutOutcome(cut, Outcome.LOST)
+        else:
+            try:
+                outcome = work.result()
+            except Exception as exc:  # prawduct:allow prawduct/broad-except -- one cut's failure must not stop the others; the next pass tries it again
+                contain(exc, log=log, what="file-set cut: making the cut's next file failed", extra=dict(extra))
+                outcome = CutOutcome(cut, Outcome.FAILED)
+        return outcome
+
+    async def _held_work(self, cut: CutKey, wanted: CutPosition) -> CutOutcome:
+        """the work under the lease: where the cut stands read again, then the callback unless the listing already
+        reaches ``wanted``, then the listing read once more to hold the callback to its answer.
+
+        :raises ListingWithoutPositionsError: when the cut's listing records no position
+        """
+        standing = await self.standing(cut)
+        outcome = CutOutcome(cut, Outcome.CURRENT, standing=standing)
+        if not reaches(standing, wanted):
+            outcome = await self._advanced(cut, standing)
+        return outcome
+
+    async def _advanced(self, cut: CutKey, standing: CutStanding) -> CutOutcome:
+        """the callback run from ``standing``, then the listing read once more to hold it to its answer; an answer of
+        None (nothing listed) is :attr:`Outcome.UNCHANGED`, the listing not read again.
+
+        :raises ListingWithoutPositionsError: when the cut's listing then records no position
+        """
+        extra = {"set": cut.set_name, "cut": cut.cut}
+        if isinstance(standing, NoFile):
+            log.info("file-set cut: the cut needs a full", extra={"extra_data": {**extra, "reason": standing.reason}})
+        reached = await self._advance(cut, standing)
+        outcome = CutOutcome(cut, Outcome.UNCHANGED, standing=standing)
+        if reached is not None:
+            outcome = await self._held_to(cut, standing, reached)
+        return outcome
+
+    async def _held_to(self, cut: CutKey, standing: CutStanding, reached: CutPosition) -> CutOutcome:
+        """the listing read once more: an advance is :attr:`Outcome.ADVANCED` only when it lists what it answered.
+
+        :raises ListingWithoutPositionsError: when the cut's listing then records no position
+        """
+        extra = {"set": cut.set_name, "cut": cut.cut}
+        listed = await self.standing(cut)
+        outcome = CutOutcome(cut, Outcome.ADVANCED, standing=standing, reached=reached)
+        if not isinstance(listed, Recorded) or dict(listed.reached) != dict(reached):
+            # the listing does not reach what the callback answered (it listed other positions, none, or a version
+            # another writer listed first): the advance failed. The lease goes with the claim; no retry here, the
+            # next pass (a data change's) tries the cut again
+            log.error(
+                "file-set cut: the listing does not reach what the advance answered; the advance failed",
+                extra={
+                    "extra_data": {
+                        **extra,
+                        "answered": dict(reached),
+                        "listed": dict(listed.reached) if isinstance(listed, Recorded) else listed.reason,
+                    }
+                },
+            )
+            outcome = CutOutcome(cut, Outcome.FAILED, standing=standing, reached=reached)
+        return outcome
+
+    async def advance_behind(
+        self, behind: Sequence[tuple[CutKey, CutPosition]], *, concurrency: int
+    ) -> tuple[CutOutcome, ...]:
+        """one pass over the cuts that are behind: each claimed as a slot frees, at most ``concurrency`` held at once.
+
+        :param behind: each cut and the position this pod's copy holds for it, in the order to try them
+        :ptype behind: Sequence[tuple[CutKey, CutPosition]]
+        :param concurrency: the most cuts this pod works on at once
+        :ptype concurrency: int
+        :return: each cut's outcome, in the order given
+        :rtype: tuple[CutOutcome, ...]
+        :raises ValueError: when ``concurrency`` is below one
+        """
+        if concurrency < 1:
+            raise ValueError(f"a pass works on at least one cut at once, not {concurrency}")
+        slots = asyncio.Semaphore(concurrency)
+
+        async def one(cut: CutKey, wanted: CutPosition) -> CutOutcome:
+            async with slots:
+                return await self.claim(cut, wanted)
+
+        return tuple(await asyncio.gather(*(one(cut, wanted) for cut, wanted in behind)))

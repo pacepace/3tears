@@ -6,6 +6,43 @@ packages (bumped in lock-step).
 
 ## Unreleased
 
+### core: file sets that follow a copy (the engine, from the reports product)
+
+**New:** `threetears.core.collections.moved_keys`: what moved for a cut, read from the durable delta list by the
+cut's list position and each file's keys alone, each key filed under its cut. `moved_keys` (the pass's one read of the
+range, walked in one worker job, `moved_keys_job`), `MovedKeys`, `MovedTable`, `MovedSource`, `CutRule` (a scope's value names its cut; no scope, or the `unscoped` value, the unscoped
+cut; a shared table's keys the `shared` cut), `KeysVerdict`, `JobPool`, `FileAsk`, `clears_of_cut`, `position_text` and `listed_at` (a position as a cut records it,
+`{incarnation}:{N}@{K}`), and the constants `CUT_COLUMN`, `COUNT_COLUMN`, `DELETED_COLUMN`, `CLEARED_COLUMNS`,
+`EVERY_CUT`, `EVERY_SCOPE_CUT`, `STOPPED_UNCONFIRMED`, `STOPPED_FILE_UNREAD`,
+`STOPPED_OWED`. A range the list cannot give yet is a wait at its last listed position; one it can never give, or a
+record whose keys cannot be named, makes that table's keys unknown (typed, never a rebuild); a file that cannot be read
+is asked for by name and read on the next pass.
+
+`threetears.core.collections.moved_rows`: a cut's rows, each moved key looked up in the copy by key in ONE
+`keyed_reads_job` for the cut's tables, the keys lent from the moved keys' result. `moved_rows(pool, moved, spec, copy,
+every=)` (the file-set tables' schemas and keys from the `FileSetSpec`), `MovedRows`, `CutTableRows`, `CopyAt`,
+`TableCounts`, `RowsVerdict` (a delta, or a table that cannot advance by its keys: unknown keys, a refused keyed read, or
+a cleared prefix the file-set key cannot say, `PREFIX_UNSAYABLE`), and `cut_rows_step` (the job's per-cut step).
+
+`threetears.core.collections.cut_update_costs`: what one cut's update cost, counted. `making(pool)` (one update's
+tally: a `MeasuringPool` keeping each worker job's `JobCost` by its `Stage`, and the L3 requests the task sends,
+`request_timing.timing_requests`), `Making`, `CutUpdateCosts` (rows, parts, values compared, delta files, list blocks,
+files, bytes and rows written, `l3_requests`, the tables waiting and that cannot advance by reason, and each stage's
+`StageCosts`; `assert_no_l3` raises `L3ReadWhileMakingError`).
+
+`threetears.core.collections.cut_claims`: who makes a cut's next file, by a `KVLease` on the cut taken without
+waiting, and where the cut stands, read from its listing (`FileSetWriter.live_positions`). `CutClaims` (`claim`, and
+`advance_behind`: every cut behind tried once a pass, at most `concurrency` held at once; a cut another process holds
+is skipped with nothing read; a lost lease cancels the work and nothing more is listed; an advance whose listing is not
+what it answered fails), `CutKey`, `CutStanding` (`NoFile` or `Recorded`), `CutPosition`, `Advance`, `CutOutcome`,
+`Outcome`, `ListingWithoutPositionsError`, `standing_of`, `reaches`, `cut_lease_key` and the lease's
+`CUT_LEASE_PREFIX`, `CUT_LEASE_TTL` (30 s) and `CUT_LEASE_RENEW_EVERY` (10 s).
+
+**Fixed:** `delta_files.read_delta_key_rows` raised `TypeError` on every file on this line (a merge joined it with
+`_checked_ipc` answering `(body, digest)`).
+
+**Consumers:** additive. The reports product's `pod.moved_keys` moves here; its switch is its own change.
+
 ### core: the names a consumer calls that the entries below did not spell out
 
 **Added (named here; built by the entries below):** `threetears.core.collections.file_sets.FileSetSpec` (one cut of
