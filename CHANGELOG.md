@@ -8,7 +8,7 @@ packages (bumped in lock-step).
 
 ### What a consumer must do at 0.96.6: nothing beyond taking it
 
-Four names a consumer calls changed inside; none changed its signature, so a 0.96.5 caller runs as it is:
+Six names a consumer calls changed inside; none changed its signature, so a 0.96.5 caller runs as it is:
 
 - `CopyFollower` (reports' `pod/followed_copy.py`): same constructor and methods. It sends one ask, never waited on,
   for a stopped load whose record says nothing landed (a 0.96.5 writer mid-roll answers it as any ask); a failed
@@ -19,6 +19,10 @@ Four names a consumer calls changed inside; none changed its signature, so a 0.9
   failed in part is tried again for its failed tables only, after a doubling wait; its run deleted record names each
   prefix's delete epoch.
 - `apply_job` (no caller outside 3tears yet): one INFO line timing a change's derived pages after its settle hooks.
+- `SchemaBackedCollection.save_rows` and `delete_rows` (reports' `storage.py`): same signatures. To a hub that announces
+  `write_arrow` (every hub since 2026-11-15), a bulk upsert and a versioned table's gone markers go through the hub's
+  Arrow write door instead of a multi-row `INSERT` (below). Nothing to change; a replay that refuses slow paths sees
+  `sql.upsert_many_statement` only for a write the door declines.
 
 One answer is new to a caller of `l3.load_files` (reports' `pod/refresh/parts.py`): `LoadFilesBusyError` (below). On it
 nothing ran: no file fetched, no row committed, no record written. The caller sends the same request again after a wait
@@ -417,6 +421,37 @@ worker now collects Python's cycles, releases Arrow's unused pages and trims gli
 pool replaces it only if that is still past the bound, and otherwise keeps it with its mapped version and counts it
 (`kept_in_place`). The job's peak is still read as `last_private` and logged at WARNING as it crosses. Without `/proc`
 the measure is the process's peak, so nothing changes there. Hosts need do nothing.
+
+### core: a bulk upsert and a versioned table's gone markers go through the hub's Arrow write door
+
+**Changed:** `SqlL3Backend.upsert_many` (every `save_rows` upsert, and `save_arrow` where its own Arrow plan declines)
+sends each batch to a hub that announced `write_arrow` as an Arrow `l3.tx.copy` naming the statement its multi-row
+`INSERT` stood for: `on_conflict: "update"` with the key and the mutable columns sent (`DO UPDATE`; the hub rises a
+stamped table's epoch as the `INSERT` did), an empty update list for an ignoring table (`DO NOTHING`), a plain copy for
+a raising one, an append for a versioned one. Why: the `INSERT` of 1,000 rows binds up to 32,000 parameters, and the
+hub's database driver prepares and encodes each on its event loop, about 20 ms held a statement; through the door a
+worker process encodes the rows. The staged write is 2-3 statements at the hub against 1, even with the `INSERT` or
+faster from 64 rows up. The rows keep the caller's order (the lock order) and become Arrow once, on the copy build
+thread. Through the door `upsert_many` answers the rows the hub counted (a held row `DO NOTHING` left alone is not
+among them); as the `INSERT`, the rows sent, as before.
+
+The `INSERT` stays, counted as the slow path `sql.upsert_many_statement` on the rail, only where the door is declined:
+a jsonb or vector column, an update moving a row between tenants (the same rule `arrow_write_plan` declines by), a hub
+without `write_arrow`, no pyarrow, a write outside a transaction, and a batch whose Arrow is past one request. A
+direct pool's `INSERT` is not counted. A failed copy raises what the `INSERT` raised (`asyncpg.UniqueViolationError`
+and the rest of class 23, `DataLayerUnavailableError`); nothing is sent again.
+
+**Changed:** `mark_gone` of a versioned table (`delete_rows`) sends its gone markers to a hub with the door as a copy
+that appends (`append: true`, `max_rows` a request), never the multi-row `INSERT`.
+
+**Added:** `_ProxyConnection.copy_records_to_table(conflict_columns=, update_columns=)`: given a conflict target, the rows
+go only as the door's Arrow envelope; with no door, no pyarrow or Arrow past the budget nothing is sent and
+`ArrowWriteDoorClosedError` (a `ValueError`, with its `reason`) says so. `write_arrow_rows` raises the same for no door.
+A JSON copy never carries the conflict fields.
+
+Rolling (expand only, nothing new on the wire): a 0.96.6 pod beside a hub with `write_arrow` upserts through the door; a
+0.96.6 pod beside a hub without it sends today's `INSERT`, counted; a 0.96.5 pod sends today's `INSERT` to any hub.
+The pod reads `write_arrow` from every `tx.begin` reply, so it never sends a hub the fields it does not read.
 
 ### ci: pull requests into `release/0.96.x` run the checks
 
