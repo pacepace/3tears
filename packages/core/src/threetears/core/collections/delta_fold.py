@@ -176,6 +176,7 @@ from threetears.core.collections.delta_files import (
     _PREFIXES_METADATA,
     _WRITTEN_COLUMN,
     _WRITTEN_METADATA,
+    _decoding,
     _key_texts,
     _text_column,
     _under_texts,
@@ -334,6 +335,15 @@ _LOST_FILE_RECOVERIES = counter(
 #: how a lost file's commit was recovered (decision 31)
 _LostWhy = Literal["notes", "states", "every_state", "unnamed"]
 
+#: delta files a fold round found on the volume but unreadable (:class:`_RoundFileUnreadableError`), by table: each
+#: handed to a recovery by key as a lost file (:meth:`DeltaFolds._hand_lost_to_recovery`), once
+_UNREADABLE_FILES = counter(
+    "delta_fold_unreadable_files_total",
+    description="delta files a writer fold round found on the volume but unreadable (damaged bytes, a checksum that "
+    "does not hold, another format), by table: each handed to a recovery by key as a lost file, once",
+    label_names=("table",),
+)
+
 #: rounds cut short (:meth:`DeltaFolds.close` past its bound, or :meth:`DeltaFolds.start` of a newer term finding
 #: this process's round of an older one): ``stop`` or ``new_term``. A cut round's files go back to the queue (the next
 #: writer re-learns them from the epoch log), its half-written rebuild file is deleted, and its worker terminated
@@ -427,7 +437,8 @@ _RecoveryWhy = Literal["log_lost", "new_incarnation", "file_lost"]
 #: a second, and one that lasts costs a volume-only round a minute, no L3 read. A commit told meanwhile tries at once.
 #: WHY (sweep F11, 2026-12-03): three failed rounds used to hand every queued table to a recovery by key (decision 28),
 #: an L3 read of every change since the full, for a fault of the volume or the worker that the same round answers once
-#: it clears. Only a file the volume no longer has is handed to a recovery (:meth:`DeltaFolds._hand_gone_to_recovery`)
+#: it clears. Only a file the volume no longer has, or has unreadable, is handed to a recovery
+#: (:meth:`DeltaFolds._hand_lost_to_recovery`)
 _ROUND_RETRY_WAITS: Final = RETRY_WAITS
 
 #: the write id a recovery delta's file is named by, after its term and before its unique part:
@@ -831,6 +842,29 @@ async def _no_pages() -> AsyncIterator[Any]:
     """no page: the rows of a table published empty."""
     return
     yield  # pragma: no cover - makes this an async generator of no pages
+
+
+class _RoundFileUnreadableError(DeltaFileUnreadableError):
+    """a delta file a fold round reads (a commit's or a share's, :func:`_read_round_delta`) is on the volume and its
+    bytes are not a delta file this reader applies: the round's failure names it, so the writer hands exactly that
+    file to a recovery by key (:meth:`DeltaFolds._hand_lost_to_recovery`) and folds the rest.
+
+    Why a class of its own: the round reads parts too, and a part's damage is not a delta file's; and the error crosses
+    the worker process, so the file travels in its args, never parsed from a message.
+
+    :param file: the delta file, under the root
+    :ptype file: str
+    :param detail: what the read found
+    :ptype detail: str
+    """
+
+    def __init__(self, file: str, detail: str) -> None:
+        super().__init__(file, detail)
+        self.file = file
+        self.detail = detail
+
+    def __str__(self) -> str:
+        return f"{self.file}: {self.detail}"
 
 
 class DeltaFolds:
@@ -2059,7 +2093,9 @@ class DeltaFolds:
                     },
                     exc_info=error,
                 )
-                gone = await self._hand_gone_to_recovery(taken, pending)
+                gone = await self._hand_lost_to_recovery(
+                    taken, pending, unreadable=error.file if isinstance(error, _RoundFileUnreadableError) else None
+                )
                 self._retry(wait)
                 self._drain()
                 self._measure()
@@ -2278,21 +2314,33 @@ class DeltaFolds:
             return False
         return True
 
-    async def _hand_gone_to_recovery(
-        self, taken: Sequence[tuple[str, str, str]], pending: Sequence[_Share]
+    async def _hand_lost_to_recovery(
+        self, taken: Sequence[tuple[str, str, str]], pending: Sequence[_Share], *, unreadable: str | None
     ) -> tuple[str, ...]:
-        """after a failed round, the one fault the same round can never get past: a file it folds that the volume no
-        longer has. Each such file is handed to a recovery by key as a lost file (:meth:`recover_table`'s, decisions
-        28 and 29: its change read from L3 by its record's keys or states, never from the file), and its queue entries
-        and shares let go, so the round of every other file is tried again without it. Any other failure keeps every
-        file for the same round (:data:`_ROUND_RETRY_WAITS`). One existence check a file of the round, in a thread,
-        each opened by its name, never a listing.
+        """after a failed round, the faults the same round can never get past: a file it folds that the volume no
+        longer has, and the file it found on the volume but unreadable (``unreadable``, its failure's
+        :class:`_RoundFileUnreadableError`). Each such file is handed to a recovery by key as a lost file
+        (:meth:`recover_table`'s, decisions 28 and 29: its change read from L3 by its record's keys or states, never
+        from the file), and its queue entries and shares let go, so the round of every other file, every other table's
+        too, is tried again without it. Only that file: never the queue, never a whole-table read.
+
+        Which faults count as which. Gone: the existence check below finds no file under the name. Unreadable: the
+        round's read raised :class:`~threetears.core.collections.delta_files.DeltaFileUnreadableError` for it, which
+        the volume reader raises only for the file's own bytes (:func:`_read_round_delta`: a checksum that does not
+        hold, no checksum trailer, Arrow refusing bytes whose checksum holds, an errno-less ``OSError`` from the
+        decoder): files are renamed to their name only once written whole, so a retry reads the same bytes and can
+        only fail again. Any other failure keeps every file for the
+        same round (:data:`_ROUND_RETRY_WAITS`): an ``OSError`` carrying an errno is the volume's answer (EIO, ESTALE,
+        a mount gone), which may pass, as may a part the round could not write. One existence check a file of the
+        round, in a thread, each opened by its name, never a listing.
 
         :param taken: the commits the failed round took, put back in the queue
         :ptype taken: Sequence[tuple[str, str, str]]
         :param pending: the shares the failed round carried, still held
         :ptype pending: Sequence[_Share]
-        :return: the files gone, each handed to a recovery
+        :param unreadable: the delta file the round's failure named unreadable; None when it named none
+        :ptype unreadable: str | None
+        :return: the files handed to a recovery
         :rtype: tuple[str, ...]
         """
         epochs = {(table, file): token for table, file, token in taken} | {
@@ -2301,21 +2349,33 @@ class DeltaFolds:
         files = sorted({file for _, file in epochs})
         present = set(await asyncio.to_thread(_present, self.root, files))
         gone = tuple(file for file in files if file not in present)
-        if not gone:
+        damaged = tuple(file for file in files if file == unreadable and file in present)
+        if not gone and not damaged:
             return ()
+        lost = frozenset(gone) | frozenset(damaged)
         for (table, file), token in sorted(epochs.items()):
-            if file in present or table not in self.tables or table in self._fresh:
-                continue  # a table owed a rebuild reads L3 whole: it holds the gone file's change
+            if file not in lost or table not in self.tables:
+                continue
+            if file in damaged:
+                _UNREADABLE_FILES.labels(table=table).inc()
+            if table in self._fresh:
+                continue  # a table owed a rebuild reads L3 whole: it holds the lost file's change
             self._apply_lost(_LostFile(table=table, epoch=token, file=file))
-        lost = frozenset(gone)
         self._queued = tuple(item for item in self._queued if item[1] not in lost)
         self._pending = tuple(share for share in self._pending if share[2] not in lost)
-        log.warning(
-            "a failed delta fold round's files are gone from the volume: each is recovered by key as a lost file, and "
-            "the round of the rest is tried again without it",
-            extra={"extra_data": {"files": list(gone[:20]), "count": len(gone)}},
-        )
-        return gone
+        if gone:
+            log.warning(
+                "a failed delta fold round's files are gone from the volume: each is recovered by key as a lost file, "
+                "and the round of the rest is tried again without it",
+                extra={"extra_data": {"files": list(gone[:20]), "count": len(gone)}},
+            )
+        if damaged:
+            log.warning(
+                "a failed delta fold round's file is on the volume but unreadable: it is recovered by key as a lost "
+                "file, never read again, and the round of the rest is tried again without it",
+                extra={"extra_data": {"files": list(damaged), "count": len(damaged)}},
+            )
+        return tuple(sorted(lost))
 
     def _retry(self, wait: float | None) -> None:
         """try a failed round again after ``wait`` seconds (:meth:`_retry_after`), or, with None, drop the wait owed:
@@ -5325,6 +5385,30 @@ def _read_ipc(path: Path) -> Any:
     return read_volume_file(path)
 
 
+def _read_round_delta(root: Path, file: str) -> Any:
+    """a delta file a round folds, read whole (:func:`_read_ipc`); its damage named by the file
+    (:class:`_RoundFileUnreadableError`), so the writer hands exactly it to a recovery. Damage is what the volume
+    reader's decode rule says is the file's bytes (``delta_files._decoding``): a checksum that does not hold or no
+    trailer, and Arrow refusing bytes whose checksum holds (``ArrowInvalid``, an errno-less ``OSError``). Not there
+    (``FileNotFoundError``) and an ``OSError`` with an errno (the volume's answer) are raised as they are.
+
+    :param root: the delta files' root
+    :ptype root: Path
+    :param file: the file, under the root
+    :ptype file: str
+    :return: its table
+    :rtype: pyarrow.Table
+    :raises _RoundFileUnreadableError: when its bytes are not a delta file this reader applies
+    """
+    try:
+        with _decoding(root / file):
+            return _read_ipc(root / file)
+    except _RoundFileUnreadableError:
+        raise
+    except DeltaFileUnreadableError as error:
+        raise _RoundFileUnreadableError(file, str(error)) from error
+
+
 def _read_rows_file(path: Path) -> Any:
     """a rebuild's rows file (:class:`_RowsFile`), read whole: written moments before by this writer beside its
     rebuild, never named by a record or a manifest, so it carries no checksum (its rows are hashed as the parts they
@@ -5365,7 +5449,7 @@ def _shares(
     size = (root / file).stat().st_size
     if table.scope_column is None:
         return [(table.name, None, file, token, max(1, size))]
-    rows = _read_ipc(root / file)
+    rows = _read_round_delta(root, file)
     # each distinct value's rows (a delta's few states), counted in Arrow
     counts: Counter[str] = Counter()
     for counted in pc.value_counts(rows.column(table.scope_column)).to_pylist():
@@ -5443,7 +5527,7 @@ def _fold_state(
     last: Any = None
     last_only_state = False
     for index, (_, _, file, _, _) in enumerate(shares):
-        delta = _read_ipc(root / file)
+        delta = _read_round_delta(root, file)
         if schema is None:
             schema = pa.schema([delta.schema.field(name).with_nullable(True) for name in table.columns])
         mine = delta if scope is None else _of_state(table, scope, delta)

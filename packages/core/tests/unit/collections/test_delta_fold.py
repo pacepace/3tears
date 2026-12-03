@@ -3094,6 +3094,65 @@ async def test_a_failed_round_s_file_gone_from_the_volume_is_recovered_by_key_an
     await folds.close()
 
 
+def _unreadable_files(table: str) -> float:
+    return REGISTRY.get_sample_value("delta_fold_unreadable_files_total", {"table": table}) or 0.0
+
+
+async def test_a_round_s_unreadable_file_is_recovered_by_key_and_every_other_table_folds_in_the_same_round(
+    tmp_path: Path, workers: ProcessWorkers, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Flips if a round that fails on a delta file on the volume whose bytes are damaged (its checksum does not hold)
+    is retried for ever: every retry reads the same bytes, and one round folds every table, so every opted-in table's
+    fold stops behind that one file. The damaged file is handed to a recovery by key as a lost file (its record's
+    state read from L3 by state, never the file), counted once, and the other table's commit folds in the same round;
+    nothing of either table is missing."""
+    _no_whole_read(monkeypatch)
+    votes_schema, runs_schema = _votes_schema(), _runs_schema(_NewestRun)
+    _first_full(tmp_path, "votes", "runs")
+    tx, ga = _votes("TX", range(3), 1), _votes("GA", range(3), 1)
+    l3 = _KeyedL3([*tx, *ga])
+    generations = _Generations({"votes": "inc:0", "runs": "inc:0"})
+    log = _Log()
+    folds = DeltaFolds(
+        tmp_path,
+        [FoldedTable.of(votes_schema, scope=_SCOPE), FoldedTable.of(runs_schema, scope=_SCOPE)],
+        retention="delete",
+        copies=NO_COPIES,
+        workers=workers,
+        retry_waits=(30.0, 60.0),  # no retry inside the test: only the hand-over gets past the damaged file
+    )
+    assert await folds.start(l3, generations, changes=log, version=6) == ()
+    votes, runs = _Writer(tmp_path, votes_schema, folds), _Writer(tmp_path, runs_schema, folds)
+    votes.version = runs.version = 6
+    kept = votes.save(ga)
+    damaged = votes.save(tx)
+    runs_rows = _runs("TX", "pres", range(3, 4)) + _runs("GA", "sen", range(2, 3))
+    other = runs.save(runs_rows)
+    log.append("votes", "inc:1", kept)
+    log.records[("votes", "inc:2")] = EpochChange(
+        table="votes", token="inc:2", keys_unknown=True, delta_file=damaged, scopes=[EVERY_STATE_NAMED, "state:TX"]
+    )
+    log.append("runs", "inc:1", other)
+    body = bytearray((tmp_path / damaged).read_bytes())
+    body[len(body) // 2] ^= 0xFF  # one flipped byte: its checksum no longer holds
+    (tmp_path / damaged).write_bytes(bytes(body))
+    generations.tokens.update({"votes": "inc:2", "runs": "inc:1"})
+    failed = _failed_rounds()
+    before = _recoveries("file_lost")
+    unreadable = _unreadable_files("votes")
+    votes.tell(kept)
+    votes.tell(damaged)
+    runs.tell(other)
+    await folds.wait()
+    assert not folds.unfolded, "every other file folded, the other table's too"
+    assert _held(tmp_path, "runs") == _sorted(runs_rows), "the other table's fold advanced in the same round"
+    assert _held(tmp_path, "votes") == l3.held(), "the damaged file's change read from L3, the rest kept"
+    assert _failed_rounds() == failed + 1, "one failed round, never retried for ever"
+    assert _recoveries("file_lost") == before + 1, "the damaged file's change recovered by key"
+    assert _unreadable_files("votes") == unreadable + 1, "counted once"
+    await folds.close()
+
+
 async def test_a_recovery_builds_its_delta_in_a_worker_and_writes_l3_s_pages_beside_the_fulls(
     tmp_path: Path, workers: ProcessWorkers, monkeypatch: pytest.MonkeyPatch
 ) -> None:
