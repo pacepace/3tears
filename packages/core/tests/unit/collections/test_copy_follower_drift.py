@@ -391,15 +391,19 @@ async def test_a_state_no_change_wrote_since_it_was_found_equal_is_not_read_agai
     a state a change wrote (VA) is not read again once its part holds that change. Counted ``unchanged``; no L3."""
     world = _World(_volume, workers, key)
     await world.started()
-    reads: list[str | None] = []
-    real = world.follower._state_read  # noqa: SLF001 -- counts the check's reads of the copy, one a state
+    # each read of the copy a drift check makes is one job in the copy's query pool, handed in at the front door
+    # (``queries=``): counted there, one a state read and fingerprinted
+    reads: list[Any] = []
+    real = world.published.queries.run_job
 
-    def counted(table: Any, part: Any, keys: Any) -> Any:
-        reads.append(part.scope)
-        return real(table, part, keys)
+    async def counted(job: Any, args: Any = (), **kwargs: Any) -> Any:
+        reads.append(job)
+        return await real(job, args, **kwargs)
 
-    monkeypatch.setattr(world.follower, "_state_read", counted)
-    assert set((await world.follower.check_drift()).values()) == {"equal"}
+    monkeypatch.setattr(world.published.queries, "run_job", counted)
+    first = await world.follower.check_drift()
+    assert set(first.values()) == {"equal"}
+    assert len(reads) == len(first), "the first check reads each state once"
     reads.clear()
     unchanged_before = _checks(_RESULTS, "unchanged")
     outcomes = await world.follower.check_drift()
@@ -410,10 +414,12 @@ async def test_a_state_no_change_wrote_since_it_was_found_equal_is_not_read_agai
     world.write(_RESULTS, [("VA", 1, 111)])
     assert await world.follower.catch_up()
     world.publish(2, {_RESULTS: {"VA": "inc:2", "IL": "inc:1"}, _TALLIES: {"VA": "inc:1", "IL": "inc:1"}})
+    reads.clear()
     outcomes = await world.follower.check_drift()
     assert outcomes[(_RESULTS, "state:VA")] == "equal"
     assert {outcome for check, outcome in outcomes.items() if check != (_RESULTS, "state:VA")} == {"unchanged"}
-    assert reads == ["state:VA"]
+    # one read, and of VA: the only state found equal (read and fingerprinted) rather than unchanged
+    assert len(reads) == 1
     assert world.l3.statements == 0
 
 
