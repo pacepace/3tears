@@ -41,6 +41,15 @@ names it. Each cut keeps an index over its versions' times, in immutable blocks 
 (:meth:`FileSetWriter.live` with ``with_times``, shaped by :func:`live_files`), so a reader finds the files for a
 chosen time with at most two fetches of immutable files and no server work. :meth:`FileSetWriter.record_at` answers
 the record that was live at a given time for tooling, from the records themselves.
+
+**What the write cost** (:attr:`FileSetVersion.costs`). A record a write answers (:meth:`FileSetWriter.write_full`,
+:meth:`~FileSetWriter.write_version`, :meth:`~FileSetWriter.write_first`) carries the
+:class:`~threetears.core.process_workers.JobCost` of the one worker job that wrote it, measured in the worker (CPU
+seconds, wall seconds, peak memory added), so a caller accounts for its write stage without running the job itself. The
+pool's own metrics count that job once, as any job (``ProcessWorkers.run_costed``): the cost here is the same measure,
+handed on, never a second count. A write that raises carries its job's cost on the error
+(``process_workers.job_cost``); one that fails before its job (a check, the hand-off) ran none. A record read back
+(:meth:`~FileSetWriter.record`, :meth:`~FileSetWriter.record_at`) ran no job and carries none.
 """
 
 from __future__ import annotations
@@ -48,7 +57,7 @@ from __future__ import annotations
 import asyncio
 import json
 from collections.abc import Mapping, Sequence
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import datetime
 from pathlib import Path
 from typing import Any, Final
@@ -73,7 +82,7 @@ from threetears.core.collections.file_set_files import (
     write_file_set_full_job,
     write_file_set_version_job,
 )
-from threetears.core.process_workers import ProcessWorkers
+from threetears.core.process_workers import JobCost, ProcessWorkers
 from threetears.core.shared_arrow import HandedTables, MappedSegment, SharedArrowStore
 
 try:
@@ -237,6 +246,9 @@ class FileSetVersion:
         record written before times were recorded
     :ivar positions: the source positions the version starts from and reaches, as its writer gave them (each file in
         ``written`` and the live chain carries its own, :meth:`FileSetPositions.of`); both None when not recorded
+    :ivar costs: what the worker job that wrote it cost, measured in the worker (module docstring, "What the write
+        cost"): one for a write's answer, a version already written answered as it stands included (its job read it);
+        none for a record read back. Not part of the record: never in its equality
     """
 
     version: int
@@ -245,6 +257,7 @@ class FileSetVersion:
     live: Mapping[str, Any]
     data_time: datetime | None = None
     positions: FileSetPositions = field(default_factory=FileSetPositions)
+    costs: tuple[JobCost, ...] = field(default=(), compare=False)
 
     @classmethod
     def decode(cls, raw: str) -> FileSetVersion:
@@ -364,11 +377,11 @@ class FileSetWriter:
             plain = (
                 None if handed is None else (handed.root, handed.handoff_id, tuple(handed.tables), int(handed.nbytes))
             )
-            raw = await self._workers.run(job, *args, plain, lent, *after)
+            raw, cost = await self._workers.run_costed(job, *args, plain, lent, *after)
         finally:
             if handed is not None:
                 await self._release(handed)
-        return FileSetVersion.decode(raw)
+        return replace(FileSetVersion.decode(raw), costs=(cost,))
 
     async def _release(self, handed: HandedTables) -> None:
         """release a hand-off on a thread, to its end: a caller cancelled meanwhile waits for it, then the cancel goes
