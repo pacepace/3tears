@@ -697,7 +697,14 @@ whole-table change: one mark a grant ever changed, revoked ones included, growin
 now goes as soon as no read in flight (a keyed read or a fill) started before it: none while nothing is in flight, at
 most one a keyed read landed since the oldest read in flight otherwise. 50,000 keyed changes over 3,000 grants with no
 fill held 3,000 marks before and none at rest now, at most one batch's while one read of it was held open. Every
-ordering holds as before. **Added:** `LocalGrantAuthorizer.read_marks_held`, the count. Nothing for a consumer to change.
+ordering holds as before. Every read the cache makes is now bounded (`read_timeout_seconds`, 60 s by default, twice
+the hub L3 pool's 30 s statement bound): a read that never ended, such as one waiting for a pool connection, which
+asyncpg's `Pool.fetch` does with no bound, held its number in flight and with it every mark landed after it; past the
+bound it fails and is owed, as any failed read is, and its marks go. The reads held for `stop()` are a `HashedMap`, so
+starting or ending one makes anew its leaf and path, not the whole set: with 10,000 reads in flight one more read
+allocated 527,445 bytes at its peak before (a frozenset copied whole), 16,309 now. **Added:** the gauges
+`threetears_mcp_grant_reads_in_flight` and `threetears_mcp_grant_read_marks_held`, changed where the maps change.
+Nothing for a consumer to change.
 
 ### ci: pull requests into `release/0.96.x` run the checks
 
