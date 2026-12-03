@@ -270,7 +270,7 @@ def _apply(held: dict[str, Rows], data: bytes, keys: Mapping[str, Sequence[str]]
             assert not full, "a full holds no cleared prefixes"
             # the empty prefix has its own word and no column: every row is under it
             prefixes = [{}] if metadata["clears"] == "all" else table.to_pylist()
-            assert metadata["clears"] == ("all" if table.num_columns == 0 else "true")
+            assert metadata["clears"] == "true" or table.num_rows == 0
             clears.setdefault(name, []).extend(prefixes)
         else:
             rows[name] = table.to_pylist()
@@ -413,7 +413,7 @@ async def test_a_bundle_over_a_clear_then_an_upsert_under_it_is_its_singles(writ
 
 async def test_a_reset_and_its_rows_between_two_deltas_folds_to_exactly_them(writer: FileSetWriter, root: Path) -> None:
     """[delta, every row cleared + 3 upserts, delta]: the middle file is marked and carries the empty prefix
-    (``{table, clears: "all"}``, no column, no row) before its 3 rows; the bundle over the three carries only it and
+    (``{table, clears: "all"}``, the key's columns, no row) before its 3 rows; the bundle over the three carries only it and
     exactly those 3 rows plus the later delta's (the first delta's row gone under it), and the other table's first
     delta untouched; applied to the full, through the bundle or the singles, the table is exactly those 4 rows."""
     case = _CASES[2]

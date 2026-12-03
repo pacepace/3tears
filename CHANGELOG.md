@@ -17,7 +17,8 @@ delete marker can name them, and repaired as that change alone, never by a new f
 
 **Format (expand):** in a delta or bundle, before a table's rows stream, one stream per prefix width, schema metadata
 `{table, clears: "true"}`, its columns the key's first `k` columns as declared, one prefix a row, sorted, each once; the
-empty prefix is a stream of no column and no row, `{table, clears: "all"}`. The rows stream is unchanged. A file with a
+empty prefix is a stream of the key's columns and no row, `{table, clears: "all"}` (never a stream of no column, which
+Arrow JS 17 reads as part of the stream after it). The rows stream is unchanged. A file with a
 clear is listed as `md` / `mb1` / `mb2` (a bundle over one is marked too; `FILE_SET_KINDS` names every kind), and a
 `live.json` or record naming a marked file is format 2. A chain with no clear is written exactly as before (format 1,
 the same bytes). Bundles and a full rebuilt by merge fold clears in order: a newer file's clears remove the older
@@ -36,7 +37,7 @@ three kinds (`FILE_SET_KINDS`).
 
 **Cost:** a clear's file is the version's rows plus one small stream per width: a 200-row write-back of one cleared
 group, in a cut whose other table holds 100,000 rows, is 5,888 bytes (5,496 for the same rows without the clear, 392
-for the prefix stream; the empty prefix's stream 160); the cut's full is 1.81 MB. Shared vectors
+for the prefix stream; the empty prefix's stream 280); the cut's full is 1.81 MB. Shared vectors
 (`packages/core/tests/unit/collections/file_set_clears_vectors.json`, the writer's bytes and the truth) are read by
 the SDK's `web-report` tests from a copy.
 

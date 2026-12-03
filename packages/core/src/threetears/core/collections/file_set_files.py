@@ -43,8 +43,8 @@ key starts with given values (the key's first ``k`` columns, ``k`` from one to t
 the writer's copy, so it cannot list them as delete markers. It is written as one small stream per prefix width before
 the table's rows stream, ``{table: <name>, clears: "true"}`` in its schema metadata, its columns the key's first ``k``
 columns typed as declared, one prefix a row, sorted, each once (:data:`_CLEARS_METADATA`). The empty prefix (no
-column: every row of the table, a reset whose rows written after it follow in the same version) is a stream of no
-column and no row, ``{table, clears: "all"}`` (:data:`_CLEARS_ALL`), and is then the table's only clear. The file's
+column: every row of the table, a reset whose rows written after it follow in the same version) is a stream of the
+key's columns and no row, ``{table, clears: "all"}`` (:data:`_CLEARS_ALL`), and is then the table's only clear. The file's
 rows stream is unchanged. **A file's clears apply before its rows**, whatever their order in the file: a reader first
 drops every held row of the table under a prefix, then applies the rows and markers as ever (``merge.ts``'
 ``applyChange``). Within one version the order is clears, then deletes, then upserts: a key the version both deletes
@@ -236,8 +236,10 @@ _KINDS: Final = FILE_SET_KINDS
 #: the schema metadata key (and its value) a stream of a table's cleared key prefixes carries beside ``table``
 _CLEARS_METADATA: Final = "clears"
 _CLEARS_VALUE: Final = "true"
-#: the value it carries on the empty prefix's stream (no column, no row): every row of the table is cleared. Its own
-#: word, not a zero-column stream of one row, so no reader counts rows of a stream with no columns
+#: the value it carries on the empty prefix's stream (the key's columns, no row): every row of the table is cleared.
+#: Its own word, and never a stream of no column: Arrow JS (17) reads a zero-column stream laid before another as part
+#: of the next stream, one reader for both (found 2026-12-02 on the shared vectors), so the browser lost the table's
+#: rows stream behind it. A stream of no row is read whole (a clear-only delta's empty rows stream is one)
 _CLEARS_ALL: Final = "all"
 #: a time block's kind and directory: ``times/<first>-<last>.json`` (:func:`_saved_times`)
 _TIMES: Final = "times"
@@ -542,9 +544,10 @@ def _prefix_schema(rule: Any, width: int) -> Any:
 
 def _prefixes_of(prefixes: Any, rule: Any, width: int) -> Any:
     """prefixes of one width as a file holds them: each once, sorted by its columns in key order, one chunk a column,
-    so equal prefixes write equal bytes. Width 0, the empty prefix, is a table of no column and no row. Blocking."""
+    so equal prefixes write equal bytes. Width 0, the empty prefix, is the key's columns and no row (:data:`_CLEARS_ALL`).
+    Blocking."""
     if width == 0:
-        return pa.schema([]).empty_table()
+        return _prefix_schema(rule, len(rule.key)).empty_table()
     columns = list(rule.key[:width])
     once = distinct_keys(prefixes.select(columns), columns)
     if once.num_rows > 1:
@@ -680,7 +683,7 @@ def _encoded_streams(streams: Sequence[tuple[Mapping[str, str], Any]]) -> Any:
 
 def _encoded_changes(changes: Mapping[str, _Change]) -> Any:
     """a delta's or bundle's bytes: per table, in name order, a stream of its cleared prefixes for each width (narrowest
-    first, ``{table, clears: "true"}``; the empty prefix ``{table, clears: "all"}``, no column), then its rows stream
+    first, ``{table, clears: "true"}``; the empty prefix ``{table, clears: "all"}``, no row), then its rows stream
     (``{table}``). A file with no clear is :func:`_encoded`'s bytes
     exactly, so a chain with none is written as it always was. Blocking.
 
@@ -720,7 +723,7 @@ def _streams_in(path: Path) -> Iterator[tuple[str, int | None, Any]]:
             yield named.decode(), None, rows
         elif word == _CLEARS_VALUE.encode() and rows.num_columns:
             yield named.decode(), rows.num_columns, rows
-        elif word == _CLEARS_ALL.encode() and not rows.num_columns:
+        elif word == _CLEARS_ALL.encode() and not rows.num_rows:
             yield named.decode(), 0, rows
         else:
             raise ValueError(f"{path}: a stream of {named.decode()!r} clears as {word!r}, which no writer writes")
