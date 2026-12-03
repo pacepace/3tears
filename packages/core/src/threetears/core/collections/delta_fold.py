@@ -155,6 +155,7 @@ from __future__ import annotations
 import asyncio
 import json
 import os
+import stat
 import time
 import uuid
 from collections import Counter
@@ -2367,7 +2368,8 @@ class DeltaFolds:
         only fail again. Any other failure keeps every file for the
         same round (:data:`_ROUND_RETRY_WAITS`): an ``OSError`` carrying an errno is the volume's answer (EIO, ESTALE,
         a mount gone), which may pass, as may a part the round could not write. One existence check a file of the
-        round, in a thread, each opened by its name, never a listing.
+        round, in a thread, each looked up by its name, never a listing; a volume error there (:func:`_present`) hands
+        nothing on and the round takes its wait.
 
         :param taken: the commits the failed round took, put back in the queue
         :ptype taken: Sequence[tuple[str, str, str]]
@@ -2382,7 +2384,19 @@ class DeltaFolds:
             (share[0], share[2]): share[3] for share in pending
         }
         files = sorted({file for _, file in epochs})
-        present = set(await asyncio.to_thread(_present, self.root, files))
+        try:
+            present = set(await asyncio.to_thread(_present, self.root, files))
+        except OSError as error:
+            # the volume's error, not its answer: no file is known gone or known damaged, so none is handed on and the
+            # round keeps every file for its wait (an L3 read by key for a file still there costs every row it named)
+            contain(
+                error,
+                log=log,
+                what="a failed delta fold round's files could not be looked up on the volume: none is taken for gone, "
+                "and the round is tried again after its wait",
+                extra={"files": len(files)},
+            )
+            return ()
         gone = tuple(file for file in files if file not in present)
         damaged = tuple(file for file in files if file == unreadable and file in present)
         if not gone and not damaged:
@@ -4023,7 +4037,14 @@ def _current_and_previous(root: Path) -> tuple[FullManifest | None, FullManifest
 
 
 def _present(root: Path, files: Sequence[str]) -> list[str]:
-    """each of ``files`` that is on the volume, in order; blocking. Each is opened by its name, never listed.
+    """each of ``files`` that is on the volume, in order; blocking. Each is looked up by its name (one stat), never
+    listed.
+
+    Gone is only the volume's answer that no file is there: ``FileNotFoundError`` (ENOENT), or ``NotADirectoryError``
+    (ENOTDIR: a directory of the name is a file, so no file can be under it). Any other error of the stat is the
+    volume's (EIO, ESTALE, a mount gone), raised. Why not ``Path.is_file``: since Python 3.13 it is ``os.path.isfile``,
+    which answers False on any ``OSError``, so during a volume outage every file of a failed round read as gone and was
+    handed to a recovery by key, an L3 read for a file still on the volume.
 
     :param root: the delta files' root
     :ptype root: Path
@@ -4031,8 +4052,17 @@ def _present(root: Path, files: Sequence[str]) -> list[str]:
     :ptype files: Sequence[str]
     :return: those present
     :rtype: list[str]
+    :raises OSError: when the volume fails a lookup with anything but "not there"
     """
-    return [file for file in files if (root / file).is_file()]
+    present: list[str] = []  # function-local: a file name each, never a row
+    for file in files:
+        try:
+            mode = os.stat(root / file).st_mode
+        except FileNotFoundError, NotADirectoryError:
+            continue  # NOSILENT: "not there" is the answer asked for; the caller counts and logs what is gone
+        if stat.S_ISREG(mode):
+            present.append(file)
+    return present
 
 
 def _cleared(directory: Path, *, keep: frozenset[str] = frozenset()) -> None:

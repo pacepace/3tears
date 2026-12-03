@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import asyncio
 import dataclasses
+import errno
 import logging
 import os
 import re
@@ -3302,6 +3303,74 @@ async def test_a_failed_round_s_file_gone_from_the_volume_is_recovered_by_key_an
     assert _recoveries("file_lost") == before + 1
     assert not folds.unfolded
     assert _held(tmp_path, "votes") == l3.held(), "the gone file's change read from L3, the rest kept"
+    await folds.close()
+
+
+async def test_a_failed_round_s_file_the_volume_cannot_stat_is_kept_and_the_round_retried_after_its_wait(
+    tmp_path: Path, workers: ProcessWorkers, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Flips if a failed round's file whose existence check meets a volume error (EIO: an outage, not an answer) is
+    taken for gone and handed to a recovery by key, an L3 read for a file that is still there: only a stat answering
+    "no such file" is gone. Here a round fails (no part can be written) while the volume answers EIO for one of its
+    files: nothing is handed to a recovery, the round keeps both files and waits its backoff, and once the volume heals
+    the same round, tried after the wait, folds both from the volume."""
+    _no_whole_read(monkeypatch)
+    schema = _votes_schema()
+    _first_full(tmp_path, "votes")
+    # two states a commit: no delta can be named as a part, so the round must write one (and fails to)
+    first, second = (
+        _votes("TX", range(3), 1) + _votes("GA", range(3), 1),
+        _votes("GA", range(3), 2) + _votes("NC", range(2), 2),
+    )
+    held = {(row["state"], row["geo_id"]): row for row in [*first, *second]}
+    l3 = _KeyedL3(list(held.values()))
+    generations = _Generations({"votes": "inc:0"})
+    log = _Log()
+    clock = _RetryClock()
+    folds = DeltaFolds(
+        tmp_path,
+        [FoldedTable.of(schema, scope=_SCOPE)],
+        retention="delete",
+        copies=NO_COPIES,
+        workers=workers,
+        retry_waits=(1.0, 60.0),
+        retry_sleep=clock.sleep,
+    )
+    assert await folds.start(l3, generations, changes=log, version=6) == ()
+    writer = _Writer(tmp_path, schema, folds)
+    writer.version = 6
+    kept, outage = writer.save(first), writer.save(second)
+    log.append("votes", "inc:1", kept)
+    log.append("votes", "inc:2", outage)
+    generations.tokens["votes"] = "inc:2"
+    blocked = tmp_path / ".fulls" / "parts" / "votes"
+    blocked.parent.mkdir(parents=True, exist_ok=True)
+    blocked.write_bytes(b"not a directory")  # no part can be written: the round fails
+    unreachable = str(tmp_path / outage)
+    real_stat = os.stat
+
+    def stat(path: Any, *args: Any, **kwargs: Any) -> os.stat_result:
+        # the writer's own existence check alone meets the outage: the round runs in a worker process
+        if os.fspath(path) == unreachable:
+            raise OSError(errno.EIO, "Input/output error", unreachable)
+        return real_stat(path, *args, **kwargs)
+
+    before, failed = _any_recovery(), _failed_rounds()
+    with monkeypatch.context() as patched:
+        patched.setattr(os, "stat", stat)
+        writer.tell(kept)
+        writer.tell(outage)
+        await folds.wait()
+        assert _failed_rounds() == failed + 1
+        assert folds.unfolded == {kept, outage}, "a file the volume could not stat is kept, never taken for gone"
+        assert clock.waits == [1.0], "the round waits its backoff: nothing was handed to a recovery"
+        assert _any_recovery() == before
+    blocked.unlink()
+    clock.end()
+    await _until(lambda: not folds.unfolded, "the same round, tried after its wait, folds both files")
+    await folds.wait()
+    assert _any_recovery() == before, "no recovery by key for a volume outage"
+    assert _held(tmp_path, "votes") == l3.held()
     await folds.close()
 
 
