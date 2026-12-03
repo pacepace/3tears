@@ -590,6 +590,33 @@ _Command = _Told | _Started | _Fresh | _LostFile | _Confirmed | _Recheck | _Quie
 
 
 @dataclass(frozen=True, slots=True)
+class _KeptRead:
+    """a table's rows a rebuild read whole from L3 whose publish was never reached (another table's read failed): its
+    files kept beside the full, so the next try publishes them instead of reading the table again.
+
+    Why: a failed rebuild cleared every file of its directory, so one table's failed read threw away every other
+    table's finished one and the next try read them all again (sweep F13). Good only while what judged it holds: the
+    writer's term, the why it was owed for, and no ask of the table since its generation was read.
+
+    :ivar term: the writer's term it was read under
+    :ivar why: why the table was owed its rebuild
+    :ivar files: its rows' files, under the root
+    :ivar token: the generation read before its rows
+    :ivar rows: its rows
+    :ivar known: its delta files told before the generation was read (covered by the rows)
+    :ivar asked: the table's asks applied before the generation was read
+    """
+
+    term: int
+    why: str
+    files: tuple[str, ...]
+    token: str
+    rows: int
+    known: frozenset[str]
+    asked: int
+
+
+@dataclass(frozen=True, slots=True)
 class FoldedTable:
     """one table the writer folds, as its schema declares it.
 
@@ -909,6 +936,9 @@ class DeltaFolds:
         #: what a rebuild from L3 is reading now, ``rebuilding from L3: n of m tables read`` or ``publishing ...``, for a copy's
         #: ask (:attr:`rebuilding`); None while none runs. A str replaced whole by the round, its one writer
         self._rebuilding: str | None = None
+        #: each table a failed rebuild read whole before it failed, kept for the next try (:class:`_KeptRead`): a
+        #: read-only snapshot replaced whole by the round, its one writer
+        self._kept_reads: Mapping[str, _KeptRead] = MappingProxyType({})
         #: the commands callers posted that the round has not applied yet, in order: the one thing a caller adds to
         self._inbox: tuple[_Command, ...] = ()
         #: the starts applied whose walk of the epoch log the round runs next (:meth:`_relearn`)
@@ -2210,6 +2240,8 @@ class DeltaFolds:
         if not owed:
             return
         if current is not None and current.term > term:
+            self._kept_reads = MappingProxyType({})
+            await asyncio.to_thread(_cleared, self.root / _REBUILD_DIR)
             for name, why in owed.items():
                 _REBUILDS.labels(table=name, why=why, outcome="stale").inc()
             log.warning(
@@ -2222,8 +2254,25 @@ class DeltaFolds:
         known: dict[str, frozenset[str]] = {}
         #: each table's asks (a reset, a lost file) applied before its generation was read: one after is owed again
         asked: dict[str, int] = {}
-        # a rebuild's rows left by a writer that died mid-read: only the writer holding the lease writes there
-        await asyncio.to_thread(_cleared, self.root / _REBUILD_DIR)
+        # a table an earlier try read whole before another's read failed is kept while still good (_KeptRead); every
+        # other file there is a rebuild's rows left by a failed try or a writer that died mid-read: only the writer
+        # holding the lease writes there
+        self._kept_reads = MappingProxyType(
+            {
+                name: read
+                for name, read in self._kept_reads.items()
+                if read.term == term and owed.get(name) == read.why and self._asked.get(name, 0) == read.asked
+            }
+        )
+        await asyncio.to_thread(
+            _cleared,
+            self.root / _REBUILD_DIR,
+            keep=frozenset(file for read in self._kept_reads.values() for file in read.files),
+        )
+        #: each table an earlier try read and kept, published with this try's reads, never read again
+        reused: list[tuple[str, tuple[str, ...], str, int]] = []
+        #: whether the worker was handed the staged files: it unlinks them whatever its outcome, so none is kept after
+        handed = False
         log.info(
             "rebuilding fulls from L3: each table read whole once, several at once, then one full published",
             extra={
@@ -2261,6 +2310,18 @@ class DeltaFolds:
                         extra={"extra_data": {"table": name, "at": at}},
                     )
                     continue
+                kept = self._kept_reads.get(name)
+                if kept is not None and kept.why == why and self._asked.get(name, 0) == kept.asked:
+                    # read whole by an earlier try, nothing asked of it since: its rows, generation and covered files
+                    # as that try judged them, a commit told since open over them as for any read
+                    known[name] = kept.known
+                    asked[name] = kept.asked
+                    reused.append((name, kept.files, kept.token, kept.rows))
+                    log.info(
+                        "a table an earlier rebuild try read is kept: published, never read from L3 again",
+                        extra={"extra_data": {"table": name, "why": why, "rows": kept.rows, "generation": kept.token}},
+                    )
+                    continue
                 known[name] = frozenset(file for table_name, file, _ in self._queued if table_name == name) | {
                     share[2] for share in self._pending if share[0] == name
                 }
@@ -2282,14 +2343,15 @@ class DeltaFolds:
                     continue
                 reads.append((name, why, self.tables[name], token))
             if reads:
-                staged = await self._read_tables(reader, tuple(reads))
-            staged = (*empties, *staged)
+                staged = await self._read_tables(reader, tuple(reads), term=term, known=known, asked=asked)
+            staged = (*empties, *sorted((*reused, *staged)))
             if not staged:
                 self._rebuilding = None
                 return
             self._rebuilding = f"publishing the rebuilt full ({len(staged)} tables)"
             # every ask posted while the rows were read applied first: a file told meanwhile is open, never claimed
             self._drain()
+            handed = True
             answer = await self._workers.run(
                 rebuild_round,
                 str(self.root),
@@ -2306,8 +2368,17 @@ class DeltaFolds:
         except BaseException as error:  # prawduct:allow prawduct/broad-except -- a rebuild never fails a write: logged, counted, retried before the next round
             self._rebuilding = None
             self._recheck = True
-            # every stream's file, of the tables read and those cut mid-read: the rebuild's directory is this writer's
-            await asyncio.to_thread(_cleared, self.root / _REBUILD_DIR)
+            if handed or isinstance(error, asyncio.CancelledError):
+                # the worker unlinks the staged files whatever its outcome (rebuild_round), and a cut round's writer is
+                # stopping or replaced: nothing is kept
+                self._kept_reads = MappingProxyType({})
+            # every stream's file of a table cut mid-read: the rebuild's directory is this writer's. A table read whole
+            # before the failure keeps its files for the next try (_KeptRead's why)
+            await asyncio.to_thread(
+                _cleared,
+                self.root / _REBUILD_DIR,
+                keep=frozenset(file for read in self._kept_reads.values() for file in read.files),
+            )
             if isinstance(error, asyncio.CancelledError):
                 raise
             for name, why in owed.items():
@@ -2319,6 +2390,8 @@ class DeltaFolds:
             )
             return
         self._rebuilding = None
+        # the worker unlinked every staged file, kept ones too: published, or stale under a later writer
+        self._kept_reads = MappingProxyType({})
         outcome, manifest, rebuilt, deleted, full_bytes, covered = answer
         self._measured_fulls(full_bytes)
         self._doom(covered, {})
@@ -2358,15 +2431,28 @@ class DeltaFolds:
             )
 
     async def _read_tables(
-        self, reader: _Reader, reads: tuple[tuple[str, str, FoldedTable, str], ...]
+        self,
+        reader: _Reader,
+        reads: tuple[tuple[str, str, FoldedTable, str], ...],
+        *,
+        term: int,
+        known: Mapping[str, frozenset[str]],
+        asked: Mapping[str, int],
     ) -> tuple[tuple[str, tuple[str, ...], str, int], ...]:
         """read each table's rows from L3 beside the full, up to :attr:`rebuild` ``.tables`` tables and ``.streams``
-        reads at once (:class:`RebuildConcurrency`), saying each table's read as it ends.
+        reads at once (:class:`RebuildConcurrency`), saying each table's read as it ends, and keeping it
+        (:class:`_KeptRead`) so a failure of another table's read never costs it a second read.
 
         :param reader: how L3 is read
         :ptype reader: _Reader
         :param reads: each table's ``(table, why, its FoldedTable, generation)``, the generation read before its rows
         :ptype reads: tuple
+        :param term: the writer's term
+        :ptype term: int
+        :param known: each table's delta files told before its generation was read (read-only here)
+        :ptype known: Mapping[str, frozenset[str]]
+        :param asked: each table's asks applied before its generation was read (read-only here)
+        :ptype asked: Mapping[str, int]
         :return: each table's ``(table, files of its rows, generation, rows)``, in the tables' order
         :rtype: tuple
         """
@@ -2405,6 +2491,19 @@ class DeltaFolds:
                     },
                 )
                 read.append((name, files, tokens[name], rows))
+                self._kept_reads = with_entry(
+                    self._kept_reads,
+                    name,
+                    _KeptRead(
+                        term=term,
+                        why=why,
+                        files=files,
+                        token=tokens[name],
+                        rows=rows,
+                        known=known[name],
+                        asked=asked[name],
+                    ),
+                )
         seconds = time.monotonic() - began
         rows = sum(count for _, _, _, count in read)
         log.info(
@@ -3625,11 +3724,13 @@ def _present(root: Path, files: Sequence[str]) -> list[str]:
     return [file for file in files if (root / file).is_file()]
 
 
-def _cleared(directory: Path) -> None:
-    """remove every file under each table's directory of ``directory``; blocking.
+def _cleared(directory: Path, *, keep: frozenset[str] = frozenset()) -> None:
+    """remove every file under each table's directory of ``directory`` but those ``keep`` names; blocking.
 
-    :param directory: the rebuilds' directory
+    :param directory: the rebuilds' directory (:data:`_REBUILD_DIR` under the root)
     :ptype directory: Path
+    :param keep: files kept, as :data:`_REBUILD_DIR` ``/<table>/<file>`` (a kept read's, :class:`_KeptRead`)
+    :ptype keep: frozenset[str]
     :return: nothing
     :rtype: None
     """
@@ -3638,7 +3739,8 @@ def _cleared(directory: Path) -> None:
     for table in directory.iterdir():
         if table.is_dir():
             for path in table.iterdir():
-                path.unlink(missing_ok=True)
+                if f"{_REBUILD_DIR}/{table.name}/{path.name}" not in keep:
+                    path.unlink(missing_ok=True)
 
 
 def rebuild_round(

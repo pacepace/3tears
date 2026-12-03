@@ -1389,6 +1389,61 @@ async def test_a_stale_writer_s_rebuild_changes_nothing_readers_see(tmp_path: Pa
     await stale.close()
 
 
+def _fails(l3: _L3, table: str, times: int) -> None:
+    """make ``table``'s next ``times`` reads from ``l3`` fail."""
+    failed: list[str] = []
+
+    def fail(name: str) -> None:
+        if name == table and len(failed) < times:
+            failed.append(name)
+            raise ConnectionError(f"L3 cut the read of {name}")
+
+    l3.on_read = fail
+
+
+async def test_a_failed_rebuild_keeps_each_table_it_read_whole_and_reads_only_the_rest_again(
+    tmp_path: Path, workers: ProcessWorkers
+) -> None:
+    """Flips if a rebuild that fails reading one table throws away another table it had read whole (sweep F13): the
+    next try reads that table from L3 again. Starts in the failure state: runs read, votes' read cut. The next try (the
+    start's own, as its round ends) reads votes alone, publishes both, and leaves no file of the rebuild behind."""
+    l3, folds = _l3(), _folds(tmp_path, workers)
+    _fails(l3, "votes", 1)
+    assert await folds.start(l3, _Generations({"votes": "inc:7", "runs": "inc:3"}), changes=_Log(), version=12) == (
+        "runs",
+        "votes",
+    )
+    assert l3.statements == Counter({"runs": 1, "votes": 2}), "a table read whole before the failure was read again"
+    assert _held(tmp_path, "votes") == _sorted(_VOTES_ROWS)
+    assert _held(tmp_path, "runs") == _sorted(_runs("TX", "pres", range(3, 4)) + _runs("GA", "sen", range(2, 3)))
+    manifest = current_full_manifest(tmp_path)
+    assert manifest is not None and manifest.tables["runs"].version == "inc:3"
+    assert not any((tmp_path / ".fulls" / "rebuild").rglob("*.arrow")), "the kept rows are removed once published"
+    await folds.close()
+
+
+async def test_a_kept_rebuild_read_is_read_again_once_its_table_is_asked_for_after_it(
+    tmp_path: Path, workers: ProcessWorkers
+) -> None:
+    """Flips if a table's read a failed rebuild kept is published though the table was reset after its generation was
+    read: the kept rows could hold rows the reset removed, so the table is read from L3 again. Starts in the failure
+    state: runs read and kept, votes' reads cut through the start."""
+    l3, folds = _l3(), _folds(tmp_path, workers)
+    _fails(l3, "votes", 2)
+    assert await folds.start(l3, _Generations({"votes": "inc:7", "runs": "inc:3"}), changes=_Log(), version=12) == ()
+    assert l3.statements == Counter({"runs": 1, "votes": 2}), "runs' finished read is kept through the start's tries"
+    assert current_full_manifest(tmp_path) is None
+    assert any((tmp_path / ".fulls" / "rebuild" / "runs").glob("*.arrow")), "runs' finished read is kept"
+    l3.tables["runs"] = _runs("OH", "gov", range(1, 2))
+    folds.start_fresh("runs", why="reset")
+    await folds.wait()
+    assert l3.statements == Counter({"runs": 2, "votes": 3})
+    assert _held(tmp_path, "runs") == _sorted(_runs("OH", "gov", range(1, 2)))
+    assert _held(tmp_path, "votes") == _sorted(_VOTES_ROWS)
+    assert not any((tmp_path / ".fulls" / "rebuild").rglob("*.arrow"))
+    await folds.close()
+
+
 class _StreamsL3(ThreadedDuckDB):
     """L3 as a DuckDB holding two tables of many states, each statement held a moment so reads at once overlap; keeps
     the most statements it had in flight at once."""
