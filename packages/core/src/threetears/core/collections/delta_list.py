@@ -23,9 +23,12 @@ the time index of the file sets (``file_set_files``) is kept the same way; no da
 
 **An entry** is one record's immutable facts: its position, its token, its delta file (or none), whether it names its
 file unconfirmed, whether it is a load's intent record (names its writer's beat), whole-table, reset, keys-unknown,
-quiet-time cleanup, and its commit's lowest row epoch (``s_min``). ``s_max`` is a named field always ``null``: the record
-does not carry it (the writer's ``ScopeEpochs`` knows it just before COMMIT; recording it means adding it to the epoch
-record the committing writer appends). Nothing in an entry can change after it is written: a file confirmed later is
+quiet-time cleanup, and its commit's lowest and highest row epochs (``s_min``, ``s_max``): the bracket every row the
+commit wrote is stamped in, which lets the writer read the commit's rows back from L3 by an epoch range of the table's
+restore index when its file is lost, whatever its age (``delta_recreate``, plan T9). Both come from the record
+(``EpochChange.s_min`` / ``EpochChange.s_max``, the committing transaction's lowest and highest stamps, named on every
+record of the commit); a record from a writer built before ``s_max`` (or a write that joined no transaction) names none,
+and its entry's ``s_max`` is ``null``. Nothing in an entry can change after it is written: a file confirmed later is
 confirmed in the file itself (``DeltaKeyRows.confirmed``), and an intent superseded is superseded by a later entry
 naming its file. Both are derived when a range is read, by the same rules the log path applies
 (:func:`~threetears.core.collections.epoch_change.superseded_intents`), so an entry is written once, final.
@@ -234,7 +237,7 @@ def delta_list_entry(position: int, change: EpochChange) -> _Entry:
         change.keys_unknown,
         change.cleanup_floor is not None,
         change.s_min,
-        None,
+        change.s_max,
         None,
     )
 

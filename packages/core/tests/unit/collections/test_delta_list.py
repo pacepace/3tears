@@ -48,6 +48,7 @@ from threetears.core.collections.epoch_change import (  # noqa: E402
     EpochWalk,
     delta_file_ranges,
     delta_range_keys,
+    read_epoch_change_body,
 )
 from threetears.core.collections.schema_backed import (  # noqa: E402
     BIGINT_TYPE,
@@ -499,6 +500,38 @@ async def test_a_commit_a_crash_kept_off_the_list_is_listed_by_the_next_writer_a
     assert listed == _listed(log)
     assert [e[2] for e in listed].count(landed) == 1 and never not in [e[2] for e in listed]
     await again.close()
+
+
+async def test_a_commit_s_entry_carries_its_bracket_and_an_older_writer_s_record_carries_none(
+    tmp_path: Path, workers: ProcessWorkers
+) -> None:
+    """Flips if the writer's round lists a commit's record without the bracket its record names (``s_min`` and
+    ``s_max``, plan T9: every row the commit wrote is stamped in it, which a rebuild past the log reads by), names one
+    record's bracket on another's entry, or takes a record from a writer built before ``s_max`` (its body names
+    ``s_min`` alone) as anything but a null top: the entry is written, typed, and its rebuild says why it has none."""
+    publish_full_manifest(tmp_path, term=1, tables={_T: FullTable(version=f"{_INC}:0")})
+    log = _Log()
+    folds = await _started(tmp_path, log, workers)
+    s_min = (1 << 50) + 11
+    bracketed = _save(tmp_path, "w0001")
+    token = log.add(_T, rows=[ChangedRow(ids=["TX", "1"])], delta_file=bracketed, s_min=s_min, s_max=s_min + 9)
+    folds.committed({_T: bracketed}, {_T: token}, version=5, in_flight_from=None)
+    await folds.wait()
+    older_file = _save(tmp_path, "w0002")
+    log.seq += 1
+    older = f"{_INC}:{log.seq}"
+    body = json.dumps(
+        {"table": _T, "rows": [{"ids": ["TX", "2"]}], "delta_file": older_file, "s_min": s_min + 20, "part": [0, 1]}
+    ).encode()
+    log.records[log.seq] = read_epoch_change_body(body, _T, older)
+    folds.committed({_T: older_file}, {_T: older}, version=5, in_flight_from=None)
+    await folds.wait()
+    listed = _entries_on_disk(tmp_path)
+    assert [(entry[1], entry[2], entry[9], entry[10]) for entry in listed] == [
+        (token, bracketed, s_min, s_min + 9),
+        (older, older_file, s_min + 20, None),
+    ]
+    await folds.close()
 
 
 async def test_records_that_left_the_log_before_any_round_heard_them_are_a_gap_the_reader_is_told_of(
