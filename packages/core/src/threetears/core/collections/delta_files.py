@@ -90,6 +90,7 @@ from threetears.core.backends.arrow_reply import _rail_value
 from threetears.core.collections.epoch_change import key_text
 from threetears.core.frozen_state import frozen, with_chunk, with_entry
 from threetears.observe import get_logger
+from threetears.observe.metrics import counter
 
 try:
     import numpy as np
@@ -2139,6 +2140,59 @@ def _load_delta_rows(given: Sequence[Any], counts: Sequence[int], constants: Map
     return pa.concat_tables(tables, promote_options="default") if tables else pa.table({})
 
 
+#: the most orphans this process holds for a sweep: each is a commit that failed, and a writer's fold sweeps them at
+#: its next round, so only a process that saves files and folds none ever reaches it
+_OWN_ORPHANS_HELD: Final = 10_000
+
+#: which of this process's capped holds a name was let go from (:class:`_OwnDeltaSaves`), oldest first past its bound,
+#: and what that costs: ``orphans`` (no sweep removes the file: it stays on the volume), ``awaiting_record`` (the
+#: record that would hand the file to the fold no longer finds it: it stays on the volume), ``landed_nothing`` (no fold
+#: takes it to doom: it stays on the volume), ``records_landed_nothing`` (a fold holding the file waiting to be
+#: confirmed no longer finds the record that lets it go: every full lists it open until the log's retention passes the
+#: table's floor and a recovery runs)
+_OwnHold = Literal["orphans", "awaiting_record", "records_landed_nothing", "landed_nothing"]
+
+#: names let go from this process's capped holds past their bound, by hold (:data:`_OwnHold`): each is a file left on
+#: the volume, or, for ``records_landed_nothing``, a file a restarted writer may hold open; every one logged
+_OWN_LET_GO = counter(
+    "delta_files_own_saves_let_go_total",
+    description="names this process let go from a capped hold of its delta file saves, past the hold's bound, by "
+    "hold: orphans, awaiting_record and landed_nothing leave the file on the volume; records_landed_nothing may leave "
+    "a file a restarted writer holds waiting to be confirmed open in every full until a recovery",
+    label_names=("held",),
+)
+
+
+def _let_go(held: _OwnHold, names: Sequence[str], bound: int) -> None:
+    """log and count the names let go from one of :class:`_OwnDeltaSaves`' capped holds: one WARNING a let-go, its
+    names counted, never silent.
+
+    :param held: the hold
+    :ptype held: str
+    :param names: the names let go, oldest first
+    :ptype names: Sequence[str]
+    :param bound: the hold's bound
+    :ptype bound: int
+    :return: nothing
+    :rtype: None
+    """
+    if not names:
+        return
+    _OWN_LET_GO.labels(held=held).inc(len(names))
+    log.warning(
+        {
+            "orphans": "orphan delta files no sweep reached are let go; their files stay on the volume",
+            "awaiting_record": "kept delta files of loads that landed nothing are let go before their records were "
+            "heard; their files stay on the volume",
+            "records_landed_nothing": "records saying a load landed nothing are let go before a fold read them: a "
+            "restarted writer holding such a file waiting to be confirmed keeps it open until a recovery",
+            "landed_nothing": "delta files of loads that landed nothing no fold took are let go; their files stay on "
+            "the volume",
+        }[held],
+        extra={"extra_data": {"held": held, "files": list(names[:20]), "count": len(names), "bound": bound}},
+    )
+
+
 class _OwnDeltaSaves:
     """the delta files this process saved before a commit, from the save until the commit settles, and those whose
     commit did not land: the only files the orphan sweep removes (:func:`sweep_orphan_delta_files`).
@@ -2151,7 +2205,11 @@ class _OwnDeltaSaves:
 
     Called on the event loop only (each save and each commit's end), so no lock. Bounded: a name leaves when its
     commit lands, or once the sweep has removed it; an orphan the sweep never reaches (a process that folds nothing)
-    is let go past :data:`_OWN_ORPHANS_HELD`, its file left as any file of a crash is.
+    is let go past :data:`_OWN_ORPHANS_HELD`, its file left as any file of a crash is. Every let-go of each capped hold
+    is logged and counted (:data:`_OWN_LET_GO`, by hold), never silent.
+
+    :param held: the bound of each capped hold (:data:`_OWN_ORPHANS_HELD`); a test hands in a small one
+    :ptype held: int
 
     A file of a load that landed nothing, kept for its record or written empty as the writer's confirm, is never an
     orphan: it is held for the fold (:meth:`take_landed_nothing`), which deletes it by decision 54's rule, once every
@@ -2159,7 +2217,9 @@ class _OwnDeltaSaves:
     :data:`_OWN_ORPHANS_HELD` let go (its file left on the volume).
     """
 
-    def __init__(self) -> None:
+    def __init__(self, *, held: int = _OWN_ORPHANS_HELD) -> None:
+        #: the bound of each capped hold
+        self._held = held
         #: read-only snapshots, each change a new one: never a set another call changes in place
         self._in_flight: frozenset[str] = frozenset()
         self._orphans: tuple[str, ...] = ()
@@ -2225,14 +2285,9 @@ class _OwnDeltaSaves:
         if landed and nothing_landed:
             awaiting = [name for name in names if name not in heard and name not in self._awaiting_record]
             held = (*self._awaiting_record, *awaiting)
-            let_go = held[: max(0, len(held) - _OWN_ORPHANS_HELD)]
+            let_go = held[: max(0, len(held) - self._held)]
             self._awaiting_record = held[len(let_go) :]
-            for name in let_go:
-                log.warning(
-                    "a kept delta file of a load that landed nothing is let go before its record was heard; its file "
-                    "stays on the volume",
-                    extra={"extra_data": {"file": name, "held": _OWN_ORPHANS_HELD}},
-                )
+            _let_go("awaiting_record", let_go, self._held)
             # heard first: the fold's already (record_landed_nothing), never the orphan sweep's
             return
         if landed:
@@ -2268,7 +2323,9 @@ class _OwnDeltaSaves:
         """
         if epoch is not None and (name, epoch) not in self._records_landed_nothing:
             heard = (*self._records_landed_nothing, (name, epoch))
-            self._records_landed_nothing = heard[max(0, len(heard) - _OWN_ORPHANS_HELD) :]
+            evicted = heard[: max(0, len(heard) - self._held)]
+            self._records_landed_nothing = heard[len(evicted) :]
+            _let_go("records_landed_nothing", [file for file, _ in evicted], self._held)
         held = name in self._awaiting_record or name in self._in_flight
         if not held:
             return False
@@ -2297,13 +2354,9 @@ class _OwnDeltaSaves:
         if (name, epoch) in self._landed_nothing:
             return
         held = (*self._landed_nothing, (name, epoch))
-        dropped = held[: max(0, len(held) - _OWN_ORPHANS_HELD)]
+        dropped = held[: max(0, len(held) - self._held)]
         self._landed_nothing = held[len(dropped) :]
-        for file, at in dropped:
-            log.warning(
-                "a delta file of a load that landed nothing no fold took is let go; its file stays on the volume",
-                extra={"extra_data": {"file": file, "epoch": at, "held": _OWN_ORPHANS_HELD}},
-            )
+        _let_go("landed_nothing", [file for file, _ in dropped], self._held)
 
     def take_landed_nothing(self, tables: Collection[str]) -> tuple[tuple[str, str], ...]:
         """hand a fold each (file, epoch) of :meth:`wrote_landed_nothing` of ``tables``, oldest first, and forget them
@@ -2334,13 +2387,9 @@ class _OwnDeltaSaves:
         :rtype: None
         """
         orphans = (*self._orphans, *(name for name in names if name not in self._orphans))
-        dropped = orphans[: max(0, len(orphans) - _OWN_ORPHANS_HELD)]
+        dropped = orphans[: max(0, len(orphans) - self._held)]
         self._orphans = orphans[len(dropped) :]
-        for name in dropped:
-            log.warning(
-                "an orphan delta file no sweep reached is let go; its file stays on the volume",
-                extra={"extra_data": {"file": name, "held": _OWN_ORPHANS_HELD}},
-            )
+        _let_go("orphans", dropped, self._held)
 
     @property
     def in_flight(self) -> frozenset[str]:
@@ -2392,10 +2441,6 @@ class _OwnDeltaSaves:
         gone = frozenset(names)
         self._orphans = tuple(name for name in self._orphans if name not in gone)
 
-
-#: the most orphans this process holds for a sweep: each is a commit that failed, and a writer's fold sweeps them at
-#: its next round, so only a process that saves files and folds none ever reaches it
-_OWN_ORPHANS_HELD: Final = 10_000
 
 #: this process's own saves (:class:`_OwnDeltaSaves`)
 OWN_DELTA_SAVES: Final = _OwnDeltaSaves()

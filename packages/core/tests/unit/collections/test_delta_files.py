@@ -4,6 +4,7 @@ is refused; an orphan of a commit that never happened is swept; a file being wri
 from __future__ import annotations
 
 import asyncio
+import logging
 import os
 import re
 import time
@@ -949,3 +950,36 @@ def test_a_load_delta_from_a_read_its_counts_do_not_cut_exactly_is_refused(
 
     with pytest.raises(ValueError, match=message):
         LoadDelta.from_read(read, counts)
+
+
+def _let_go(held: str) -> float:
+    return REGISTRY.get_sample_value("delta_files_own_saves_let_go_total", {"held": held}) or 0.0
+
+
+def test_every_name_let_go_from_a_capped_hold_of_this_process_s_saves_is_logged_and_counted(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """Flips if a name is let go from one of the process's capped holds without a WARNING and a count: a record saying
+    a load landed nothing let go before the fold read it left a restarted writer holding that file open with no trace,
+    and the other holds each leave a file on the volume that no metric showed. Each hold is bounded at 2 here; a third
+    name lets the oldest go, logged once and counted once, by hold."""
+    saves = type(OWN_DELTA_SAVES)(held=2)
+    before = {
+        held: _let_go(held) for held in ("orphans", "awaiting_record", "records_landed_nothing", "landed_nothing")
+    }
+    with caplog.at_level(logging.WARNING, logger=delta_files.__name__):
+        saves.orphaned(["t/a.arrow", "t/b.arrow", "t/c.arrow"])
+        saves.settled(["t/d.arrow", "t/e.arrow", "t/f.arrow"], landed=True, nothing_landed=True)
+        for name, epoch in (("t/g.arrow", "i:1"), ("t/h.arrow", "i:2"), ("t/i.arrow", "i:3")):
+            saves.record_landed_nothing(name, epoch=epoch)
+        for name, epoch in (("t/j.arrow", "i:4"), ("t/k.arrow", "i:5"), ("t/l.arrow", "i:6")):
+            saves.wrote_landed_nothing(name, epoch=epoch)
+    assert saves.orphans == ("t/b.arrow", "t/c.arrow")
+    assert saves.records_landed_nothing == (("t/h.arrow", "i:2"), ("t/i.arrow", "i:3"))
+    assert saves.landed_nothing == (("t/k.arrow", "i:5"), ("t/l.arrow", "i:6"))
+    for held in before:
+        assert _let_go(held) == before[held] + 1, f"{held}: one name let go, counted once"
+    lines = [
+        record for record in caplog.records if record.levelno == logging.WARNING and "let go" in record.getMessage()
+    ]
+    assert sorted(record.extra_data["held"] for record in lines) == sorted(before), "one WARNING a let-go"  # type: ignore[attr-defined]
