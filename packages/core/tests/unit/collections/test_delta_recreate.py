@@ -768,6 +768,129 @@ async def test_a_file_lacking_a_key_its_record_names_is_recreated_and_the_copy_r
     world.follower.stop()
 
 
+# --- what a recreated file names, against the original (design-frontend-full-and-delta-loads.md, "To confirm") -----
+#
+# A maker of browser deltas reads only a pipeline file's keys, states, delete flags and prefixes
+# (delta_files.read_delta_key_rows). These pin what a recreated file names against the file it replaces, as the code
+# makes it today (DeltaRecreator._delta_from_l3): the keys come from the ONE record the request names, the rows and the
+# delete flags from L3 as it is NOW, the prefixes from that record; nothing marks the file as recreated.
+
+
+def _moved(path: Path, state_column: str = "state") -> tuple[list[dict[str, Any]], tuple[dict[str, str], ...]]:
+    read = delta_files.read_delta_key_rows(path, state_column=state_column)
+    return read.rows.to_pylist(), read.prefixes
+
+
+def _schema_metadata(path: Path) -> dict[bytes, bytes]:
+    return dict(delta_files.read_volume_file(path).schema.metadata or {})
+
+
+async def test_a_recreated_file_names_the_originals_keys_deletes_and_prefixes_when_l3_has_not_moved_since(
+    _volume: Path,
+) -> None:
+    """Flips if a file recreated while L3 still holds what the commit left names other keys, other delete flags or
+    other prefixes than the original: a maker reading its keys would make another change. Also pins that nothing in
+    the recreated file tells it from the original but its written sets (every column, where the original named the
+    columns its write set), which an original whose write set every column has too: not a mark a reader can trust."""
+    world = _world()
+    world.db.insert(_RESULTS, [_row("VA", 1, 11)])
+    original = _save(_volume, _RESULTS, "orig", [_row("VA", 1, 11)], deletes=[("VA", 9)])
+    before, before_prefixes = _moved(_volume / original)
+    metadata = _schema_metadata(_volume / original)
+    epoch = world.log.commit(_RESULTS, [("VA", 1), ("VA", 9)], original)
+    (_volume / original).unlink()
+    assert await world.recreator.recreate(_RESULTS, original, epoch) == "recreated"
+    after, after_prefixes = _moved(_volume / original)
+    assert (
+        after
+        == before
+        == [
+            {"state": "VA", "geo_id": 1, "_3tears_deleted": False},
+            {"state": "VA", "geo_id": 9, "_3tears_deleted": True},
+        ]
+    )
+    assert after_prefixes == before_prefixes == ()
+    recreated = _schema_metadata(_volume / original)
+    assert set(recreated) == set(metadata), "no metadata marks a recreated file"
+    assert not delta_files.read_delta_key_rows(_volume / original, state_column="state").confirmed
+
+    # a load's or a clear's: the record's prefixes, and the keys L3 holds under them now
+    world.db.delete_state(_RESULTS, "IL")
+    world.db.insert(_RESULTS, [_row("IL", 100, 1, "new")])
+    load = TableDelta(name=_RESULTS, types=_TYPES, key=_KEY)
+    load.clears([{"state": "IL"}])
+    load.rows([_row("IL", 100, 1, "new")], list(_NAMES))
+    loaded = write_delta_file(_volume, load, "load")
+    loaded_before = _moved(_volume / loaded)
+    assert loaded_before[1] == ({"state": "IL"},)
+    epoch = world.log.cleared(_RESULTS, [{"state": "IL"}], loaded)
+    (_volume / loaded).unlink()
+    assert await world.recreator.recreate(_RESULTS, loaded, epoch) == "recreated"
+    assert _moved(_volume / loaded) == loaded_before
+
+
+async def test_a_recreated_file_takes_its_delete_flags_from_l3_now_not_from_the_commit(_volume: Path) -> None:
+    """Pins (does not endorse) that a recreated file's delete flags are L3's at the recreate, not the commit's: a key
+    the commit wrote and a later commit deleted is a delete marker, and a key the commit deleted and a later commit wrote
+    again is a row. The keys are the same; a maker reading only this file would see the later commit's effect early
+    (harmless when it also applies the later commit, as every chain does: newest per key)."""
+    world = _world()
+    original = _save(_volume, _RESULTS, "flips", [_row("VA", 1, 11)], deletes=[("VA", 9)])
+    epoch = world.log.commit(_RESULTS, [("VA", 1), ("VA", 9)], original)
+    world.db.insert(_RESULTS, [_row("VA", 9, 99, "back")])  # VA 1 never in L3 now: deleted since; VA 9 written again
+    (_volume / original).unlink()
+    assert await world.recreator.recreate(_RESULTS, original, epoch) == "recreated"
+    rows, _prefixes = _moved(_volume / original)
+    assert rows == [
+        {"state": "VA", "geo_id": 1, "_3tears_deleted": True},
+        {"state": "VA", "geo_id": 9, "_3tears_deleted": False},
+    ]
+
+
+async def test_a_recreated_file_of_a_commit_split_over_records_names_only_the_asked_records_keys(
+    _volume: Path,
+) -> None:
+    """Pins (does not endorse) that a commit too large for one record (several consecutive records naming one file,
+    ``changed_row_runs``) is recreated from the one record the request names: the recreated file names that record's
+    keys alone, not the commit's. A maker reading its keys would miss the other records' keys."""
+    world = _world()
+    world.db.insert(_RESULTS, [_row("VA", 1, 11), _row("VA", 2, 12)])
+    original = _save(_volume, _RESULTS, "split", [_row("VA", 1, 11), _row("VA", 2, 12)])
+    first = world.log.commit(_RESULTS, [("VA", 1)], original)
+    world.log.commit(_RESULTS, [("VA", 2)], original)
+    (_volume / original).unlink()
+    assert await world.recreator.recreate(_RESULTS, original, first) == "recreated"
+    rows, _prefixes = _moved(_volume / original)
+    assert rows == [{"state": "VA", "geo_id": 1, "_3tears_deleted": False}], "VA 2, the second record's, is gone"
+
+
+async def test_a_recreated_delete_of_a_table_keyed_without_its_state_carries_no_state(_volume: Path) -> None:
+    """Pins (does not endorse) that the writer recreates a delete marker of a table whose key does not name its state
+    (decision 27's ``delta_scope``) with no state: the original's marker carries the delete's state, the recreated
+    one's state column is null (the recreator's delta declares no scope column). A maker filing deletes by state could
+    not place it."""
+    by_geo = "by_geo"
+    db, log = _Db(), _Log()
+    db.db.execute(
+        f"CREATE TABLE {by_geo} (state VARCHAR, geo_id BIGINT, votes BIGINT, note VARCHAR, "
+        "date_created TIMESTAMPTZ, PRIMARY KEY (geo_id))"
+    )
+    table = FollowedTable(name=by_geo, key=("geo_id",), columns=_COLUMNS, scope=("state", "state:"), delta_files=True)
+    recreator = DeltaRecreator([table], _L3(db), log, page_size=50)
+    delta = TableDelta(name=by_geo, types=_TYPES, key=("geo_id",), scope_column="state")
+    delta.deletes([(7,)], scope="IL")
+    original = write_delta_file(_volume, delta, "scoped")
+    assert _moved(_volume / original)[0] == [{"geo_id": 7, "state": "IL", "_3tears_deleted": True}]
+    epoch = f"{by_geo}-inc:1"
+    log.counts[by_geo] = 1
+    log.records[(by_geo, epoch)] = EpochChange(
+        table=by_geo, token=epoch, rows=[ChangedRow(ids=["7"])], delta_file=original
+    )
+    (_volume / original).unlink()
+    assert await recreator.recreate(by_geo, original, epoch) == "recreated"
+    assert _moved(_volume / original)[0] == [{"geo_id": 7, "state": None, "_3tears_deleted": True}]
+
+
 async def test_an_epoch_whose_record_the_log_lost_sends_the_table_to_the_recovery_and_the_copy_reads_no_l3(
     _volume: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
