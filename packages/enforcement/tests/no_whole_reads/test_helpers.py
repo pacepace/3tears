@@ -105,6 +105,8 @@ def _judged(code: str, schema: SchemaCatalog, name: str = "src/app.py::reader") 
         # a keyed batch by a leading part of the key, or by the key's rest after a pinned prefix
         'read_keyed(c, "results", keys=KeyBatch(("state", "geo"), ks), columns=cols)',
         'read_keyed_arrow(c, "results", keys=KeyBatch(("id",), ks), by={"state": s, "geo": g}, types=t)',
+        # read_keyed's statements, each sent as a COPY: judged as read_keyed is
+        'copy_keyed_batch(c, "results", keys=KeyBatch(("state", "geo"), ks), columns=cols, force_quote=q)',
         # a fragment holding text the walk cannot see, bare inside it: the helper ANDs each fragment inside its own
         # parentheses, so nothing in it unbinds the pins (Pace 2026-11-21, interpolations only in their own
         # parentheses: the helper writes every fragment so)
@@ -241,6 +243,7 @@ def test_a_count_whose_literal_pins_bind_no_key_is_still_found(code: str, schema
     [
         # a batch of a later key column alone: every row is read to find them
         ('read_keyed(c, "results", keys=KeyBatch(("geo",), ks), columns=cols)', "whole-select"),
+        ('copy_keyed_batch(c, "results", keys=KeyBatch(("geo",), ks), columns=cols)', "whole-select"),
         ('holds_any(c, "results", by={"kind": k}, order=["state", "geo", "id"])', "non-key-where"),
         ('count_at_most(c, "results", by={"kind": k}, at_most=3, order=["state", "geo", "id"])', "non-key-where"),
         # a page past a collated expression no index holds in that collation (only lower(name) COLLATE "C" is)

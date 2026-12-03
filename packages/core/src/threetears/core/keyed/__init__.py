@@ -13,7 +13,9 @@ as keyed by construction, judged by the key it names):
   :func:`keyset_page` (:class:`Sort`, :func:`exists_keyed`, :class:`Fragment`); its joined rows by a keyed read of
   the values the page holds: :func:`read_joined`; a point read with joins, as a read and a keyed batch a joined
   table: :func:`read_by_joined` (:class:`Joined`); a chain of links within a table, one statement:
-  :func:`read_link_chain`; every row of a prefix as ``COPY`` CSV text: :func:`copy_keyed`. An
+  :func:`read_link_chain`; every row of a prefix as ``COPY`` CSV text: :func:`copy_keyed`; the rows a
+  :class:`KeyBatch` names (its columns Arrow arrays, one text a column a statement) as ``COPY`` CSV text:
+  :func:`copy_keyed_batch`. An
   internal drain of
   every row a prefix names, a page a statement, from a saved place: :func:`threetears.core.keyset.keyset_pages`
   (``after=``);
@@ -135,6 +137,7 @@ from threetears.core.keyed.rows import (
     KeyTooWide,
     declared_key,
     any_rows,
+    copy_keyed_batch,
     key_batch_for,
     read_joined,
     read_keyed,
@@ -264,6 +267,7 @@ __all__ = [
     "probe_access",
     "apply_stage",
     "copy_keyed",
+    "copy_keyed_batch",
     "count_at_most",
     "counts_by",
     "counts_by_relations",
