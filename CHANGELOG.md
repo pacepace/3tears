@@ -6,6 +6,30 @@ packages (bumped in lock-step).
 
 ## Unreleased
 
+### core: every part a copy writes is in key order and says so; a part found without the mark is repaired alone
+
+**Changed:** a tier merge (a merge policy's, and the merge bringing a scope back under the tier bound) writes its
+merged part in key order always, whatever the key, and marks it: the tiers, each in key order, are merged by key
+(`arrow_keys.merged_order`), never written one after another and never sorted together. Before, a key whose run was not
+its first column after the scope left the merged part unmarked, and the keyed read and the apply by key then refused
+the version. Measured with a two-column key: a 1,000,000-row tier and three of 1,000 interleaved through it, 81,650 key
+values compared; ten interleaved tiers of 40,000, 4,152,594 (a sort of their 400,000 rows compares about 14.9M).
+`Merged.compared` counts them.
+
+**Changed:** a part a version holds without the order mark (written before every writer ordered its parts) is put in
+key order alone, never by reading another part or rebuilding the table: a locator part before the apply searches it by
+value (written into the change's own version, so it is repaired once), a table part the change rewrites as it is
+written, a tier as a merge reads it. `Applied.reordered` and `Merged.reordered` count the parts repaired and
+`reordered_rows` the values the repair read: one locator part's 19,608 values at 1,000,000 rows (51 parts). Every
+part an apply writes goes through the same judgement, so none is written out of key order.
+
+**New:** `arrow_keys.merged_order(parts, key)` (`MergedOrder`: the order, the key values compared, whether each key is
+held once) merges parts each in key order; `arrow_keys.states_key_order(schema, key)` is the one reading of the mark.
+The copy's parts carry `arrow_keys.KEY_ORDER_MARK` (the same bytes as `delta_files.ORDERED_METADATA`).
+
+**Consumers:** none required. A keyed read (`keyed_version_rows`) still refuses a part without the mark
+(`PartNotInKeyOrderError`); a copy whose keys are each held once, with no null in a key, no longer publishes one.
+
 ### core: a rebuilt delta file names exactly its commit's keys
 
 **Changed:** `DeltaRecreator` rebuilds a lost or unreadable delta file from every record of its commit that names it
