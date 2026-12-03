@@ -513,9 +513,15 @@ async def test_a_column_the_door_does_not_carry_is_written_as_save_rows_writes_i
     collection.l3_pool = proxy
     async with proxy.acquire() as conn, CallerTransaction(conn):
         await collection.save_arrow(table, conn=conn)
-    assert hub.arrow_requests() == []
-    [statement] = hub.statements()
-    assert statement["query"].startswith("INSERT INTO results")
+    # save_rows' write on a hub with the door: its bulk upsert of the rows as Python values, through the same door
+    # (SqlL3Backend.upsert_many), never a multi-row INSERT
+    assert hub.statements() == []
+    [(envelope, rows, _size)] = hub.arrow_requests()
+    assert envelope["columns"] == _SENT
+    assert envelope[ON_CONFLICT_FIELD] == "update"
+    assert envelope[CONFLICT_COLUMNS_FIELD] == ["office_key", "geo_id"]
+    assert envelope[UPDATE_COLUMNS_FIELD] == ["votes", "share", "called_at", "date_updated"]
+    assert rows.num_rows == 2
 
 
 async def test_a_jsonb_column_is_written_as_save_rows_writes_it() -> None:
@@ -541,7 +547,11 @@ async def test_a_table_whose_conflict_clause_raises_is_upserted_as_save_rows_wri
     )
     hub = _Hub(write_arrow=True)
     await _saved(hub, pa.table({"id": ["a"], "n": [1]}), collection=_collection(schema))
-    assert hub.arrow_requests() == []
+    # save_rows' write on a hub with the door: its bulk upsert as a plain copy (no conflict clause, as its INSERT had
+    # none), the rows as Python values, never a multi-row INSERT
+    assert hub.statements() == []
+    [(envelope, _rows, _size)] = hub.arrow_requests()
+    assert not {ON_CONFLICT_FIELD, CONFLICT_COLUMNS_FIELD, UPDATE_COLUMNS_FIELD, APPEND_FIELD} & envelope.keys()
     hub = _Hub(write_arrow=True)
     await _saved(hub, pa.table({"id": ["a"], "n": [1]}), copy=True, collection=_collection(schema))
     assert len(hub.arrow_requests()) == 1

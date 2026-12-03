@@ -43,10 +43,11 @@ from urllib.parse import urlparse, urlsplit
 from urllib.request import url2pathname
 
 from threetears.interfaces.keyed.rows import DeclaredKey, KeyValues
-from threetears.observe import get_logger
+from threetears.observe import get_logger, slow_path
 
 import threetears.core.backends.schema_sql as schema_sql
 from threetears.core.backends.arrow_copy import (
+    ArrowWriteDoorClosedError,
     arrow_copy_available,
     column_max,
     column_min,
@@ -905,6 +906,8 @@ def _copy_batches(
     max_bytes: int,
     conn: Any,
     loop: asyncio.AbstractEventLoop | None = None,
+    by_key: bool = True,
+    form: str = "copy",
 ) -> tuple[list[str], list[list[tuple[Any, ...]]], int | None, StampedScopes | None]:
     """:meth:`SqlBackend.copy_many`'s column names, copy batches, lowest stamp and touched scopes (:func:`_bulk_params`): the CPU
     half of the copy, run off the loop.
@@ -927,13 +930,18 @@ def _copy_batches(
     :param loop: the caller's event loop, handed the thread's turns as :func:`_upsert_batches` hands them; None off
         any loop
     :ptype loop: asyncio.AbstractEventLoop | None
+    :param by_key: order the rows by key, the order a bulk load into YugabyteDB wants; False keeps the caller's
+        order, an upsert's, whose rows the database locks in the order sent
+    :ptype by_key: bool
+    :param form: ``copy`` or ``upsert``, for the refusal
+    :ptype form: str
     :return: the column names, the batches of records, the rows' lowest stamp, and what they touch
     :rtype: tuple[list[str], list[list[tuple[Any, ...]]], int | None, StampedScopes | None]
     :raises ValueError: when the rows disagree on which columns they supply, or a column is one a
         copy cannot write
     """
     turns = LoopTurns(loop)
-    columns, params, lowest, touched = _bulk_params(schema, table, rows, "copy", turns)
+    columns, params, lowest, touched = _bulk_params(schema, table, rows, form, turns)
     names = [c.name for c in columns]
     unwritable = [c for c in columns if not schema_sql.copy_writes(c)]
     if unwritable:
@@ -941,8 +949,9 @@ def _copy_batches(
             f"{table}: a copy cannot write the {unwritable[0].column_type} column {unwritable[0].name!r}; "
             f"save the rows with an upsert"
         )
-    key_positions = [names.index(name) for name in schema.pk_columns]
-    params.sort(key=lambda values: tuple(values[position] for position in key_positions))
+    if by_key:
+        key_positions = [names.index(name) for name in schema.pk_columns]
+        params.sort(key=lambda values: tuple(values[position] for position in key_positions))
     measure = getattr(conn, "copy_request_bytes", None)
     if not callable(measure):
         # a direct connection streams a copy, so nothing bounds its bytes: rows alone cut it, and no row is
@@ -972,6 +981,143 @@ def _copy_batches(
         turns=turns,
     )
     return names, [[tuple(values) for values in batch] for batch in batches], lowest, touched
+
+
+#: the slow-path site (:func:`threetears.observe.slow_path`) of a bulk upsert on the L3 rail sent as a multi-row
+#: ``INSERT`` rather than through the hub's Arrow write door (:meth:`SqlL3Backend.upsert_many`)
+SLOW_UPSERT_STATEMENT: Final = "sql.upsert_many_statement"
+
+
+@dataclass(frozen=True, slots=True)
+class _UpsertDoor:
+    """how a bulk upsert's rows go through the hub's Arrow write door (:func:`_upsert_door`): the copy's keyword
+    arguments, an upsert's conflict target and ``DO UPDATE`` list (empty: ``DO NOTHING``), an append, or none (a
+    ``raise`` table's plain copy: a held key fails it as it failed the ``INSERT``).
+
+    :ivar fields: the keyword arguments ``copy_records_to_table`` is called with
+    """
+
+    fields: Mapping[str, Any]
+
+
+def _door_declines(schema: TableSchema, emitted: Sequence[Column], update: Sequence[str] | None) -> str | None:
+    """why the hub's Arrow write door does not carry rows of ``emitted`` columns updating ``update``, or None when it
+    does: the one rule :meth:`SqlL3Backend.arrow_write_plan` and :meth:`SqlL3Backend.upsert_many` decline by.
+
+    :param schema: the table's schema
+    :ptype schema: TableSchema
+    :param emitted: the columns sent
+    :ptype emitted: Sequence[Column]
+    :param update: the columns an upsert's ``DO UPDATE`` sets; None for no conflict clause
+    :ptype update: Sequence[str] | None
+    :return: the reason, short, or None
+    :rtype: str | None
+    """
+    if not all(schema_sql.copy_writes(column) for column in emitted):
+        # the hub's copy has no encoding for a jsonb or a vector (an insert binds them with a cast)
+        return "a jsonb or vector column"
+    if set(update or ()) & set(getattr(schema, "moveable", ())):
+        # the door's upsert sets only the columns it is sent; a moveable column's move is recorded by the
+        # statement's own SET terms (tenant_moves), which the bulk statement with VALUES writes and the door does not
+        return "the update moves a row between tenants"
+    return None
+
+
+def _upsert_door(schema: TableSchema, row: Mapping[str, Any], conn: Any) -> _UpsertDoor | str:
+    """how :meth:`SqlL3Backend.upsert_many` sends rows shaped like ``row`` through the hub's Arrow write door on
+    ``conn``, or why it does not (and they go as today's multi-row ``INSERT``).
+
+    The door is taken whenever the hub holding ``conn``'s transaction announced it (``write_arrow``), for the
+    statement the ``INSERT`` stands for: its conflict clause (:func:`schema_sql.bulk_update_columns`: ``DO UPDATE``
+    of the mutable columns sent, the hub rising a stamped table's epoch as the ``INSERT`` does; ``DO NOTHING``; or none
+    for a ``raise`` table, a plain copy), and a versioned table's rows as an append. Declined as
+    :meth:`SqlL3Backend.arrow_write_plan` declines (:func:`_door_declines`), outside a transaction, without pyarrow, and
+    by a hub without the door.
+
+    :param schema: the table's schema
+    :ptype schema: TableSchema
+    :param row: the first row; every row supplies its columns (:func:`_bulk_params` refuses one that does not)
+    :ptype row: Mapping[str, Any]
+    :param conn: the caller's connection, or None for the store's pool
+    :ptype conn: Any
+    :return: the door's form, or the reason, short, for the slow-path count
+    :rtype: _UpsertDoor | str
+    :raises KeyError: when the row lacks a required column, as the ``INSERT`` refuses it
+    """
+    if conn is None:
+        return "a write outside a transaction"
+    if getattr(conn, "write_arrow", False) is not True:
+        return "the hub announced no arrow write door"
+    if not arrow_copy_available():
+        return "pyarrow is not installed"
+    emitted = schema_sql.insert_columns_for_data(schema, dict(row))
+    appends = bool(getattr(schema, "versioned", False))
+    update = None if appends else schema_sql.bulk_update_columns(schema, emitted)
+    declined = _door_declines(schema, emitted, update)
+    if declined is not None:
+        return declined
+    if appends:
+        return _UpsertDoor(MappingProxyType({"append": True}))
+    if update is None:
+        return _UpsertDoor(MappingProxyType({}))
+    return _UpsertDoor(
+        MappingProxyType({"conflict_columns": tuple(schema.pk_columns), "update_columns": tuple(update)})
+    )
+
+
+def _on_the_rail(transport: Any) -> bool:
+    """whether ``transport`` sends its statements over the L3 rail (it measures its own requests), where a multi-row
+    ``INSERT`` is a slow path; a direct pool's has no hub to spare.
+
+    :param transport: the pool or connection
+    :ptype transport: Any
+    :return: whether it does
+    :rtype: bool
+    """
+    return callable(getattr(transport, "statement_request_bytes", None))
+
+
+def _insert_batches_of(
+    schema: TableSchema,
+    columns: list[Column],
+    records: Sequence[Sequence[Any]],
+    *,
+    max_rows: int,
+    max_bytes: int,
+    measure: Callable[[str, list[Any]], int | None] | None,
+    lowest: int | None,
+    loop: asyncio.AbstractEventLoop | None = None,
+) -> list[list[list[Any]]]:
+    """the multi-row ``INSERT`` batches of one copy batch the hub's door did not take (:func:`_upsert_batches`'s
+    statements of the rows already built); pure, for a thread.
+
+    :param schema: the table's schema
+    :ptype schema: TableSchema
+    :param columns: the columns every row supplies
+    :ptype columns: list[Column]
+    :param records: each row's values, in the order of ``columns``
+    :ptype records: Sequence[Sequence[Any]]
+    :param max_rows: the most rows one statement writes
+    :ptype max_rows: int
+    :param max_bytes: the most bytes one statement's request comes to
+    :ptype max_bytes: int
+    :param measure: the transport's measure of a statement's request, or None
+    :ptype measure: Callable[[str, list[Any]], int | None] | None
+    :param lowest: the rows' lowest stamp, each statement measured inside it as it is sent
+    :ptype lowest: int | None
+    :param loop: the caller's event loop, handed the thread's turns; None off any loop
+    :ptype loop: asyncio.AbstractEventLoop | None
+    :return: the batches of rows' parameters
+    :rtype: list[list[list[Any]]]
+    """
+    turns = LoopTurns(loop)
+    params = [list(record) for record in stepped(records, turns, every=1)]
+    with stamping_write(lowest):
+        return list(
+            schema_sql.bulk_insert_batches(
+                schema, columns, params, max_rows=max_rows, max_bytes=max_bytes, request_bytes=measure, turns=turns
+            )
+        )
 
 
 def _key_led_deletes(
@@ -1506,6 +1652,20 @@ class SqlL3Backend:
         transport that sends it) within ``max_bytes``. On ``conn`` a failing statement fails the
         caller's transaction, so every batch rolls back with it.
 
+        **On the L3 rail, through the hub's Arrow write door.** When the hub holding ``conn``'s transaction announced
+        its door (``write_arrow``), each batch goes as one Arrow ``l3.tx.copy`` that names the statement the ``INSERT``
+        stands for (:func:`_upsert_door`): ``DO UPDATE`` of the mutable columns sent (a stamped table's epoch risen by
+        the hub as the ``INSERT`` rises it), ``DO NOTHING``, a plain copy for a ``raise`` table, an append for a
+        versioned one. Why: the ``INSERT`` of a thousand rows binds up to 32,000 parameters, and the hub's database
+        driver prepares and encodes each value on its event loop, about 20 ms held a statement; through the door a
+        worker process encodes the rows, and the staged write (2-3 statements at the hub against one) is even with the
+        ``INSERT`` or faster from 64 rows up. The rows keep the caller's order (the database locks them in the order
+        sent), are batched by the copy's measure, and become Arrow once, on the copy build thread, never on the loop.
+        Declined, and sent as the ``INSERT`` counted as a slow path (:data:`SLOW_UPSERT_STATEMENT`), where
+        :meth:`arrow_write_plan` declines: a jsonb or vector column, an update moving a row between tenants, a hub
+        without the door, no pyarrow, a write outside a transaction, and a batch whose Arrow is past one request.
+        A direct pool's ``INSERT`` is no slow path: it has no hub.
+
         :param table: the table; its schema must be registered (:meth:`register_schema`)
         :ptype table: str
         :param rows: the rows, each keyed by column
@@ -1516,7 +1676,9 @@ class SqlL3Backend:
         :ptype max_bytes: int
         :param conn: the caller's transaction handle; ``None`` uses the pool
         :ptype conn: Any
-        :return: rows written
+        :return: rows written: through the door, the rows the hub's statements counted (inserted and updated, a held
+            row ``DO NOTHING`` left alone not among them), as the ``INSERT``'s own command tag counts them; as the
+            ``INSERT``, the rows sent
         :rtype: int
         :raises ValueError: when no schema is registered for ``table``, or the rows disagree on
             which columns they supply
@@ -1524,40 +1686,141 @@ class SqlL3Backend:
         schema = self._schemas.get(table)
         if schema is None:
             raise ValueError(f"upsert_many needs the schema of {table!r} registered")
-        written = 0
-        if rows:
-            # the rows' parameters built and each statement measured on a thread: tens of milliseconds of
-            # Python a page, which on the loop held every call the process answers (_upsert_batches)
-            columns, batches, lowest, touched = await asyncio.to_thread(
-                _upsert_batches,
-                schema,
-                table,
-                rows,
-                max_rows=max_rows,
-                max_bytes=max_bytes,
-                measure=_request_measure(conn if conn is not None else self._pool),
-                loop=asyncio.get_running_loop(),
+        if not rows:
+            return 0
+        door = _upsert_door(schema, rows[0], conn)
+        if isinstance(door, _UpsertDoor):
+            return await self._upsert_through_door(
+                schema, table, rows, door, max_rows=max_rows, max_bytes=max_bytes, conn=conn
             )
-            # each statement's text and parameters laid out on a thread too: a page's text names every parameter
-            # (32,000 of them at 179 columns) and its parameters are flattened a value at a time, 7-8 ms a statement
-            # on the loop, 187 statements a 33,786-row write (the WD2 bench, 2026-11-16). One text a statement size
-            texts: dict[int, str] = {}
-            # each statement says whether its rows stamp, with the rows' lowest stamp, as it was measured; a versioned
-            # table's rows hand their scopes to the transaction that commits them
-            with stamped_send(conn, lowest, touched, table=table):
-                for batch in batches:
-                    sql, params = (
-                        await asyncio.to_thread(
-                            _bulk_statement, schema, columns, batch, texts, asyncio.get_running_loop()
-                        )
-                        if len(batch) * len(columns) > _STATEMENT_ON_THREAD_PARAMS
-                        else _bulk_statement(schema, columns, batch, texts)
+        if _on_the_rail(conn if conn is not None else self._pool):
+            slow_path(SLOW_UPSERT_STATEMENT, len(rows), door)
+        # the rows' parameters built and each statement measured on a thread: tens of milliseconds of
+        # Python a page, which on the loop held every call the process answers (_upsert_batches)
+        columns, batches, lowest, touched = await asyncio.to_thread(
+            _upsert_batches,
+            schema,
+            table,
+            rows,
+            max_rows=max_rows,
+            max_bytes=max_bytes,
+            measure=_request_measure(conn if conn is not None else self._pool),
+            loop=asyncio.get_running_loop(),
+        )
+        # each statement says whether its rows stamp, with the rows' lowest stamp, as it was measured; a versioned
+        # table's rows hand their scopes to the transaction that commits them
+        with stamped_send(conn, lowest, touched, table=table):
+            written = await self._bulk_inserts(schema, columns, batches, conn=conn)
+        # the rows' parameters are this call's alone: freed as it returned, 33,786 rows of 179 held the loop
+        # 10-15 ms (the WD2 bench, 2026-11-16), so they are freed on a thread, taking turns with the loop
+        await asyncio.to_thread(emptied, [*batches, batches], asyncio.get_running_loop())
+        return written
+
+    async def _bulk_inserts(
+        self, schema: TableSchema, columns: list[Column], batches: Sequence[Sequence[Sequence[Any]]], *, conn: Any
+    ) -> int:
+        """send each of ``batches`` as one multi-row ``INSERT`` (:func:`_bulk_statement`), in order, inside the
+        caller's :func:`stamped_send`.
+
+        :param schema: the table's schema
+        :ptype schema: TableSchema
+        :param columns: the columns every row supplies
+        :ptype columns: list[Column]
+        :param batches: each statement's rows' parameters
+        :ptype batches: Sequence[Sequence[Sequence[Any]]]
+        :param conn: the caller's transaction handle; None for the pool
+        :ptype conn: Any
+        :return: the rows sent
+        :rtype: int
+        """
+        # each statement's text and parameters laid out on a thread: a page's text names every parameter (32,000 of
+        # them at 179 columns) and its parameters are flattened a value at a time, 7-8 ms a statement on the loop, 187
+        # statements a 33,786-row write (the WD2 bench, 2026-11-16). One text a statement size
+        texts: dict[int, str] = {}
+        written = 0
+        for batch in batches:
+            sql, params = (
+                await asyncio.to_thread(_bulk_statement, schema, columns, batch, texts, asyncio.get_running_loop())
+                if len(batch) * len(columns) > _STATEMENT_ON_THREAD_PARAMS
+                else _bulk_statement(schema, columns, batch, texts)
+            )
+            await self._execute(sql, *params, conn=conn)
+            written += len(batch)
+        return written
+
+    async def _upsert_through_door(
+        self,
+        schema: TableSchema,
+        table: str,
+        rows: Sequence[Mapping[str, Any]],
+        door: _UpsertDoor,
+        *,
+        max_rows: int,
+        max_bytes: int,
+        conn: Any,
+    ) -> int:
+        """:meth:`upsert_many` through the hub's Arrow write door: the rows' values built and batched on a thread as a
+        copy's are (:func:`_copy_batches`, the caller's order kept), each batch one ``copy_records_to_table`` naming
+        ``door``'s statement. A batch the door does not take (its Arrow past one request) goes as the ``INSERT``,
+        counted; nothing of it was sent.
+
+        :param schema: the table's schema
+        :ptype schema: TableSchema
+        :param table: the table
+        :ptype table: str
+        :param rows: the rows; at least one
+        :ptype rows: Sequence[Mapping[str, Any]]
+        :param door: the door's form (:func:`_upsert_door`)
+        :ptype door: _UpsertDoor
+        :param max_rows: the most rows one request (one statement at the hub) carries
+        :ptype max_rows: int
+        :param max_bytes: the most bytes one request comes to
+        :ptype max_bytes: int
+        :param conn: the caller's connection, its transaction open and its hub's door announced
+        :ptype conn: Any
+        :return: the rows the hub's statements counted (a batch sent as the ``INSERT``: its rows)
+        :rtype: int
+        """
+        loop = asyncio.get_running_loop()
+        names, batches, lowest, touched = await asyncio.to_thread(
+            _copy_batches,
+            schema,
+            table,
+            rows,
+            max_rows=max_rows,
+            max_bytes=max_bytes,
+            conn=conn,
+            loop=loop,
+            by_key=False,
+            form="upsert",
+        )
+        written = 0
+        # every request says whether its rows stamp, with their lowest stamp, as it was measured; a versioned table's
+        # rows hand their scopes to the transaction that commits them
+        with stamped_send(conn, lowest, touched, table=table):
+            for batch in batches:
+                try:
+                    tag = await conn.copy_records_to_table(table, records=batch, columns=names, **door.fields)
+                except ArrowWriteDoorClosedError as closed:
+                    slow_path(SLOW_UPSERT_STATEMENT, len(batch), closed.reason)
+                    columns = [schema.column(name) for name in names]
+                    statements = await asyncio.to_thread(
+                        _insert_batches_of,
+                        schema,
+                        columns,
+                        batch,
+                        max_rows=max_rows,
+                        max_bytes=max_bytes,
+                        measure=_request_measure(conn),
+                        lowest=lowest,
+                        loop=loop,
                     )
-                    await self._execute(sql, *params, conn=conn)
-                    written += len(batch)
-            # the rows' parameters are this call's alone: freed as it returned, 33,786 rows of 179 held the loop
-            # 10-15 ms (the WD2 bench, 2026-11-16), so they are freed on a thread, taking turns with the loop
-            await asyncio.to_thread(emptied, [*batches, batches], asyncio.get_running_loop())
+                    written += await self._bulk_inserts(schema, columns, statements, conn=conn)
+                    continue
+                written += parse_rowcount(tag)
+        # the records are this call's alone, freed on a thread as the INSERT's parameters are
+        await asyncio.to_thread(emptied, [*batches, batches], loop)
+        _logger.debug("bulk upsert through the arrow door", extra={"extra_data": {"table": table, "rows": written}})
         return written
 
     async def copy_many(
@@ -1703,13 +1966,7 @@ class SqlL3Backend:
         # a versioned table's write appends (no conflict clause, so no update list): its own epoch is a new version
         appends = versioned and kind in ("upsert", "gone")
         update = None if kind != "upsert" or appends else schema_sql.bulk_update_columns(schema, emitted)
-        if (kind == "upsert" and not appends and update is None) or not all(
-            schema_sql.copy_writes(column) for column in emitted
-        ):
-            return None
-        if set(update or ()) & set(getattr(schema, "moveable", ())):
-            # the door's upsert sets only the columns it is sent; a moveable column's move is recorded by the
-            # statement's own SET terms (tenant_moves), which the bulk statement with VALUES writes and the door does not
+        if (kind == "upsert" and not appends and update is None) or _door_declines(schema, emitted, update) is not None:
             return None
         sent: list[tuple[str, str | None, Any]] = []
         for column in emitted:
