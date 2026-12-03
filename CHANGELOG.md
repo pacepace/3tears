@@ -644,6 +644,30 @@ A change makes anew at most a small multiple of log2(n) keys and children (at mo
 random changes); what it stores is its live keys and the nodes above them, however long it changes. `with_entry` and
 `without_entry` keep one a `SortedMap`. Its keys must be ordered against each other.
 
+### core, mcp: maps read a key at a time stop growing; the MCP grant cache among them
+
+**Fixed:** the log-structured map behind `frozen_state.logged()` (dict chunks merged while no larger, each at most 4,096
+keys) never merged its chunks of 4,096 again, so a map that kept changing grew for as long as it ran: 200,000 random
+sets and unsets over 100,000 keys left 50 chunks and 272,420 stored slots for 125,581 live keys, and a miss read every
+chunk. Its three users move to `HashedMap` (below): the MCP grant cache's four maps (`LocalGrantAuthorizer`), the
+advances `GenerationMarks` has heard past its mark, and the fake KV bucket's maps. At 20,000 grants (CPU, median of 7,
+logged -> hashed): `allows()` 0.49 -> 0.61 us granted, 1.74 -> 2.28 us denied after five lookups; a changed grant
+24.9 -> 16.3 us; the whole fill 85.3 -> 38.3 ms, one turn of the serving loop. The fake bucket's 33,786-write refill
+407 -> 235 ms; 20,000 advances heard and passed 237 -> 150 ms. Nothing for a consumer to change.
+
+**Changed:** `FakeKvBucket.keys()` and `list_keys()` list the live keys in stream order, by the revision of each key's
+latest message, as the real bucket's listing does: a key written again moves to the end (it kept its first place).
+
+**Added:** `HashedMap` and `hashed_map(entries)` in `threetears.core.frozen_state`: a read-only map that grows with rows
+or keys, read a key at a time, as a persistent hash trie (32 children a level, leaves dicts of at most 64 keys). A
+change makes anew its leaf and one tuple a level (at most 2 x 64 + 33 x 5 slots at 100,000 keys); what it stores is
+its live keys and the tuples over them, however long it changes (1.28x its live keys after the churn above); an `in`
+is a hash, a tuple index a level and a dict lookup (0.28 us at 20,000 keys; a `SortedMap`'s 2.75 us). Any hashable
+key; no order to rely on. `with_entry` and `without_entry` keep one a `HashedMap`.
+
+**Removed:** `frozen_state.logged()` (no caller outside 3tears). A map read by range is a `SortedMap`, one read a key
+at a time a `HashedMap`.
+
 ### ci: pull requests into `release/0.96.x` run the checks
 
 **Changed:** `ci.yml` runs on pull requests into `release/0.96.x`, the 0.96 maintenance line cut from v0.96.5, and
