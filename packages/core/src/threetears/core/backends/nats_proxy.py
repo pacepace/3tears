@@ -57,6 +57,7 @@ from threetears.core.backends.json_in_turns import loads_in_turns
 from threetears.core.backends.broker_generation import (
     CHANGED_ROWS_FIELD,
     CLEANUP_DELETE_FIELD,
+    COMMIT_S_MAX_FIELD,
     COMMIT_S_MIN_FIELD,
     COMMIT_SCOPES_FIELD,
     DELTA_FILES_FIELD,
@@ -68,6 +69,7 @@ from threetears.core.backends.broker_generation import (
     HUB_CAPABILITIES_FIELD,
     forget_reply_generations,
     named_changed_rows,
+    named_commit_s_max,
     named_commit_s_min,
     named_commit_scopes,
     named_delta_files,
@@ -3331,6 +3333,12 @@ class _ProxyTransaction:
             # the lowest row epoch the commit stamped: the broker names it on every epoch record of the commit, so a
             # restore's scrub proves its margin held (design-append-only-l3.md, decision 3)
             payload[COMMIT_S_MIN_FIELD] = s_min
+        s_max = named_commit_s_max() if action == "commit" else None
+        if s_max is not None:
+            # the highest: with s_min the commit's bracket, which the durable list of delta files keeps so the writer
+            # reads the commit's rows back by an epoch range once its record has left the log (plan T9). A broker
+            # built before the field drops it
+            payload[COMMIT_S_MAX_FIELD] = s_max
         subject = Subjects.l3_tx(action, namespace=self._backend.ns).path
         if action == "rollback":
             # nothing the session wrote lands, so no collection settling it may be handed a token

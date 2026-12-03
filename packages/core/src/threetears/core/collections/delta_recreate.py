@@ -55,9 +55,35 @@ fewer than the commit's, and that reader treats the table's keys as unknown. A f
 **A reader's named ask** (:meth:`DeltaRecreateRequester.named_file`). A reader that is not a copy (one taking the
 changed keys from delta files) that finds a file missing or unreadable asks for it by table, file and epoch, over the
 same forward (``{"table": ..., "want": "file", "file": ..., "token": ...}``), and is answered as a copy is, but never
-by a recovery of the whole table: an epoch whose record the log no longer holds is answered ``record_not_in_log``, a
-commit that lists no keys ``keys_not_listed``. A writer older than the ask finds no ``epoch`` in it and refuses it, so
-it too starts no recovery for it.
+by a recovery of the whole table: an epoch whose record the log no longer holds is rebuilt from the durable list
+("Past the log", below) or answered why not, a commit that lists no keys ``keys_not_listed``. A writer older than the
+ask finds no ``epoch`` in it and refuses it, so it too starts no recovery for it.
+
+**Past the log** (plan T9, 2026-12-02). The log keeps records 24 hours; the files, and the durable list of them
+(:mod:`~threetears.core.collections.delta_list`), are kept as long as the files. A reader's named ask whose record the
+log no longer holds is answered from the list's entry alone, never the log and never by age: the entry names the file,
+its flags, and the commit's bracket ``[s_min, s_max]`` (``EpochChange.s_min`` / ``s_max``: every row the commit wrote
+is stamped in it). The writer reads every key L3 holds stamped in the bracket through the restore index's range read
+(:func:`_bracket_keys`: a versioned table's ``(scope, epoch, key...)`` index a scope at a time, a stamped table's
+``(epoch_bucket, epoch)`` index a bucket at a time; the rows touched are the bracket's, never the table's), reads those
+keys' rows by key as any rebuild does (a key L3 no longer holds live is a delete marker: the commit's deletes come back
+as its gone markers in the bracket, read with the live versions), and writes the file under its name. A keys-unknown
+commit is rebuilt the same way: the bracket names its keys, which its record never did.
+
+**Marked partial, always**, and why it cannot be exact. What L3 holds in the bracket is the commit's keys only until
+something moves them out of it. Quiet-time cleanup (:mod:`~threetears.core.collections.quiet_cleanup`) removes, below
+its floor (the log window's, so exactly the commits past the log), every superseded version and every gone marker with
+its key's older versions; a stamped table's later write raises a key's epoch past ``s_max`` in place (``GREATEST(epoch
++ 1, stamp)``, which may also lift the commit's own row above its ``s_max``), and its gone rows below the floor are
+cleared. So the bracket may hold keys of other commits stamped in the same span (harmless: read again, as a
+keys-unknown bracket's are) and may lack a key the commit wrote; a delete whose marker cleanup removed cannot come back
+from L3 at all. The file says partial (:attr:`~threetears.core.collections.delta_files.DeltaKeyRows.recreated_partial`),
+and a keys reader treats the table's keys as unknown, never as the commit's. Typed answers where the list cannot give
+it: ``record_not_in_log`` (no list, before it, a gap, thinned, not listed yet, or no record at the token),
+``keys_not_listed`` (a whole-table or unconfirmed entry: the list keeps no prefix), ``no_bracket`` (an entry from a
+writer built before ``s_max``, no range reader wired, or a table that carries no row epoch). None starts a recovery of
+the table. A copy's ask past the log keeps decision 28's recovery: a copy applies a file as complete, and a partial file
+would leave it holding a deleted key.
 
 **A commit too big to list its rows** (a keys-unknown record, decision 21) had its keys only in the file, so it cannot
 be recreated by key: the table is handed to decision 28's recovery (:class:`LostDeltaRecovery`), which reads the keys
@@ -112,7 +138,7 @@ from __future__ import annotations
 import asyncio
 import json
 from collections.abc import AsyncIterator, Mapping, Sequence
-from contextlib import asynccontextmanager
+from contextlib import aclosing, asynccontextmanager
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from enum import StrEnum
@@ -143,9 +169,13 @@ from threetears.core.collections.delta_files import (
     write_delta_file,
 )
 from threetears.core.collections.delta_fold import _typed_texts
+from threetears.core.collections.delta_list import DeltaListEntry, delta_list_entry_at
 from threetears.core.collections.epoch_change import names_file_after
+from threetears.core.collections.epoch_reads import epoch_range
+from threetears.core.collections.noted_keys import NotedKeysPage, NotedKeysReader, noted_key_pages
 from threetears.core.collections.schema_backed import rail_arrow_types, sql_cast
 from threetears.core.collections.volume_fulls import current_full_manifest
+from threetears.core.ddl.row_epoch import epoch_wall_ms
 from threetears.core.keyed import KeyBatch, read_keyed_arrow
 from threetears.core.keyset import keyset_arrow_pages
 from threetears.core.sql_fragments import quote_identifier
@@ -158,6 +188,7 @@ if TYPE_CHECKING:
     from threetears.nats.capabilities import RawRequester
 
     from threetears.core.collections.generation import GenerationSource
+    from threetears.core.process_workers import ProcessWorkers
     from threetears.nats.forward import ForwardTransport
 
     from threetears.core.collections.epoch_change import ChangedRow, EpochChange, EpochChangeReader
@@ -288,6 +319,10 @@ class _Outcome(StrEnum):
     #: request whose file is gone): its keys were only in the file, so it cannot be rebuilt by key; nothing written,
     #: and no recovery of the table started for it (a copy's ask starts decision 28's)
     KEYS_NOT_LISTED = "keys_not_listed"
+    #: a reader's named ask for a file whose record has left the log, whose list entry names no bracket to read its
+    #: rows back by (module docstring, "Past the log"): a writer built before ``s_max`` appended it, or no epoch-range
+    #: reader is wired, or the table carries no row epoch. Nothing written, and no recovery of the table started
+    NO_BRACKET = "no_bracket"
 
 
 #: recreations by the writer, by table and outcome (``recreated``, ``present``, ``recovering``, ``refused``, ``failed``)
@@ -564,6 +599,14 @@ class DeltaRecreator:
     :param fulls: the writer's fold, asked for a table's full a copy found lacking (:class:`_MissingFulls`); None
         refuses such an ask (the copy asks again)
     :ptype fulls: _MissingFulls | None
+    :param workers: the worker processes the durable list of delta files is read in, for a reader's named ask whose
+        record has left the log (module docstring, "Past the log"); None reads no list (such an ask is answered
+        ``record_not_in_log``, as before)
+    :ptype workers: ProcessWorkers | None
+    :param notes: what reads a table's rows stamped in an epoch range, the restore index's range read (the pod's
+        broker door ``l3.noted_keys``, or :class:`~threetears.core.collections.change_notes.PoolNotedKeysReader` on a
+        direct pool); None takes ``l3`` when it is one (the rail's proxy), else such an ask is answered ``no_bracket``
+    :ptype notes: NotedKeysReader | None
     """
 
     def __init__(
@@ -579,7 +622,11 @@ class DeltaRecreator:
         writers: _WriterLiveness | None = None,
         generations: GenerationSource | None = None,
         fulls: _MissingFulls | None = None,
+        workers: ProcessWorkers | None = None,
+        notes: NotedKeysReader | None = None,
     ) -> None:
+        self._workers = workers
+        self._notes = notes if notes is not None else l3 if isinstance(l3, NotedKeysReader) else None
         self._fulls = fulls
         self._writers = writers
         self._generations = generations
@@ -758,6 +805,10 @@ class DeltaRecreator:
             raise _RefusedError("no delta files' directory is mounted on the writer")
         record = await self._changes.change(table.name, request.epoch)
         if record is None:
+            if request.named:
+                # the log no longer holds it: the durable list does, whatever its age (module docstring, "Past the
+                # log"); never a recovery of the table for a reader's ask
+                return await self._from_list(table, request, root)
             # no record names the epoch's file, or its keys: a copy waiting on it is never read around (decision 29),
             # so the table is recovered from L3 once and published as a full (decision 28), which the copies wait for
             return await self._recover(table, request, "record_missing")
@@ -828,6 +879,135 @@ class DeltaRecreator:
             },
         )
         return _Outcome.RECREATED
+
+    async def _from_list(self, table: FollowedTable, request: _Request, root: Path) -> _Outcome:
+        """a reader's named ask whose record the log no longer holds: rebuilt from the durable list's entry alone, its
+        rows read back from L3 by the commit's epoch bracket (module docstring, "Past the log"); else why not, typed.
+
+        :param table: the table
+        :ptype table: FollowedTable
+        :param request: the reader's named ask
+        :ptype request: _Request
+        :param root: the delta files' directory
+        :ptype root: Path
+        :return: ``recreated`` (marked partial), ``present``, ``covered``, ``record_not_in_log``, ``keys_not_listed``
+            or ``no_bracket``
+        :rtype: _Outcome
+        :raises ValueError: when the list's entry names another file than the one asked for (refused)
+        """
+        if self._workers is None:
+            return self._not_rebuilt(table, request, _Outcome.RECORD_NOT_IN_LOG, "no workers wired to read the list")
+        entry: DeltaListEntry | str = await delta_list_entry_at(root, table.name, request.epoch, workers=self._workers)
+        if isinstance(entry, str):
+            # no_list, before_list, thinned, list_gap, not_listed_yet, no_record: the list cannot name the record
+            return self._not_rebuilt(table, request, _Outcome.RECORD_NOT_IN_LOG, f"list: {entry}")
+        if entry.file != request.file:
+            # the file's name comes from the list's entry alone, as from a record: a request never names where to write
+            raise _RefusedError(
+                f"{table.name}: the list's entry of {request.epoch} names {entry.file!r}, not {request.file!r}"
+            )
+        if entry.whole_table or entry.unconfirmed or entry.intent:
+            # its reach is key prefixes (a load's, a clear's) or a failed load's unconfirmed file: the list keeps no
+            # prefix, and a bracket read finds rows, never the prefixes a file clears
+            return self._not_rebuilt(table, request, _Outcome.KEYS_NOT_LISTED, "a whole-table or unconfirmed entry")
+        if entry.s_min is None or entry.s_max is None:
+            # a writer built before s_max (or a write that joined no transaction): no bracket names the commit's rows
+            return self._not_rebuilt(table, request, _Outcome.NO_BRACKET, "the entry names no s_max")
+        why = await self._file_state(root, table, request)
+        if isinstance(why, _Outcome):
+            return why
+        if self._notes is None:
+            return self._not_rebuilt(table, request, _Outcome.NO_BRACKET, "no epoch-range reader wired")
+        keys = await _bracket_keys(self._notes, table, entry.s_min, entry.s_max)
+        if isinstance(keys, str):
+            # notes_unavailable: the table carries no row epoch, so no range read can name its rows
+            return self._not_rebuilt(table, request, _Outcome.NO_BRACKET, f"range read: {keys}")
+        delta = TableDelta(name=table.name, types=rail_arrow_types(table.columns), key=tuple(table.key))
+        read = await self._keys_from_l3(table, delta, keys)
+        # always partial (module docstring, "Past the log"): what L3 still holds in the bracket may lack a key the
+        # commit wrote, so a keys reader treats the table's keys as unknown, never as the commit's
+        written = await asyncio.to_thread(
+            write_delta_file,
+            root,
+            delta,
+            Path(request.file).stem,
+            recreated_at=datetime.now(UTC),
+            recreated_partial=True,
+        )
+        if written != request.file:
+            raise ValueError(f"{table.name}: the recreated file was named {written!r}, not {request.file!r}")
+        log.warning(
+            "the writer rebuilt a delta file past the epoch log from the durable list's bracket, by an epoch range of "
+            "L3, marked partial",
+            extra={
+                "extra_data": {
+                    "table": table.name,
+                    "epoch": request.epoch,
+                    "file": request.file,
+                    "why": why,
+                    "position": entry.position,
+                    "s_min": entry.s_min,
+                    "s_max": entry.s_max,
+                    "keys_unknown": entry.keys_unknown,
+                    "keys": read,
+                    "entries": delta.entries,
+                }
+            },
+        )
+        return _Outcome.RECREATED
+
+    async def _file_state(self, root: Path, table: FollowedTable, request: _Request) -> _Outcome | str:
+        """whether the asked file must be rebuilt (why, as text) or is answered as it is: ``present`` when it reads
+        whole (no record's keys to check it against: its checksum and every array are verified), ``covered`` when it
+        is gone and the current full covers it by its name (decision 54).
+
+        :param root: the delta files' directory
+        :ptype root: Path
+        :param table: the table
+        :ptype table: FollowedTable
+        :param request: the ask
+        :ptype request: _Request
+        :return: the answer, or why the file is rebuilt
+        :rtype: _Outcome | str
+        """
+        try:
+            await asyncio.to_thread(read_delta_table, root / request.file, table=table.name)
+        except FileNotFoundError:
+            if await asyncio.to_thread(_covered_by_full, root, table.name, request.file):
+                return _Outcome.COVERED
+            return "file_missing"  # NOSILENT: rebuilt by the caller, logged at WARNING
+        except DeltaFileUnreadableError as exc:
+            return f"file_unreadable: {exc}"
+        return _Outcome.PRESENT
+
+    def _not_rebuilt(self, table: FollowedTable, request: _Request, outcome: _Outcome, why: str) -> _Outcome:
+        """log why a named ask past the log is not rebuilt, and answer it; no recovery of the table is started.
+
+        :param table: the table
+        :ptype table: FollowedTable
+        :param request: the ask
+        :ptype request: _Request
+        :param outcome: the answer
+        :ptype outcome: _Outcome
+        :param why: what decided it
+        :ptype why: str
+        :return: ``outcome``
+        :rtype: _Outcome
+        """
+        log.warning(
+            "a reader asked for a delta file whose record has left the epoch log, and it cannot be rebuilt from the "
+            "durable list; answered why, and no recovery started",
+            extra={
+                "extra_data": {
+                    "table": table.name,
+                    "epoch": request.epoch,
+                    "file": request.file,
+                    "why": why,
+                    "outcome": outcome.value,
+                }
+            },
+        )
+        return outcome
 
     async def _run_of(self, table: str, record: EpochChange) -> _Run:
         """every record of ``record``'s commit that names its file (a commit too large for one record is several
@@ -1213,6 +1393,58 @@ class DeltaRecreator:
                 )
             )
         return int(keys.num_rows)
+
+
+async def _bracket_keys(notes: NotedKeysReader, table: FollowedTable, s_min: int, s_max: int) -> Any:
+    """every key of ``table`` L3 holds stamped in a commit's bracket ``[s_min, s_max]``, gone markers (and gone stamped
+    rows) included, each once in the order read: the restore index's range read, a page at a time
+    (:func:`~threetears.core.collections.noted_keys.noted_key_pages` over the epoch-range reader). Never the table.
+
+    **The key it reads by**: a versioned table's ``<table>_scope_epoch`` index ``(scope, epoch, key...)``, one range a
+    scope (``scope = $1 AND epoch >= floor AND epoch <= ceiling``), the scopes from the scope epochs table's
+    ``last_epoch`` index; a stamped table's ``(epoch_bucket, epoch)`` index, one range a bucket of 16
+    (:mod:`~threetears.core.collections.epoch_reads`). Rows touched: those stamped in the bracket (the commit's, and any
+    other commit's stamped in the same span), plus one scope epochs row a scope touched since ``s_min``. On PostgreSQL
+    each range is a B-tree range scan of that index; on YugabyteDB the scope (or bucket) is the index's hashed lead, so
+    each range is one tablet's ordered seek on ``epoch``.
+
+    The reader takes a clock bracket and widens it to whole milliseconds (:func:`~threetears.core.collections
+    .epoch_reads.epoch_range`): from the first stamp of ``s_min``'s millisecond to the last of ``s_max``'s, at most
+    32,767 stamps either side, so never fewer rows than the commit's.
+
+    :param notes: the epoch-range reader
+    :ptype notes: NotedKeysReader
+    :param table: the table
+    :ptype table: FollowedTable
+    :param s_min: the commit's lowest row epoch
+    :ptype s_min: int
+    :param s_max: the commit's highest row epoch
+    :ptype s_max: int
+    :return: the keys, text key columns named as the key's, each once; or the reader's word for why it cannot read
+        them (``notes_unavailable``: the table carries no row epoch)
+    :rtype: pyarrow.Table | str
+    :raises ValueError: when the clock bracket would not hold ``[s_min, s_max]`` (never: checked, not assumed)
+    """
+    start = datetime(1970, 1, 1, tzinfo=UTC)
+    since = start + timedelta(milliseconds=epoch_wall_ms(s_min))
+    until = start + timedelta(milliseconds=epoch_wall_ms(s_max))
+    floor, ceiling = epoch_range((since, until))
+    if floor > s_min or ceiling < s_max:
+        raise ValueError(f"{table.name}: the bracket [{floor}, {ceiling}] would not hold [{s_min}, {s_max}]")
+    found: list[Any] = []
+    async with aclosing(noted_key_pages(notes, table.name, (since, until))) as pages:
+        async for page in pages:
+            if not isinstance(page, NotedKeysPage):
+                return page
+            if page.keys:
+                # the page as its Arrow key batch (a text column a key column), off the loop as the fold's lost-file
+                # recovery takes it (DeltaFolds._noted_keys), named by the table's key
+                batch = await asyncio.to_thread(page.key_batch)
+                found.append(batch.rename_columns(list(table.key)))
+    if not found:
+        return pa.table({column: pa.array([], pa.string()) for column in table.key})
+    # each key once, in its one canonical text (an instant's with ``instant``), as the log path's keys are
+    return _first_written(key_text_table(pa.concat_tables(found), table.key, table.instant_keys), table.key)
 
 
 def _covered_by_full(root: Path, table: str, file: str) -> bool:

@@ -81,6 +81,7 @@ __all__ = [
     "CLEANUP_DELETE_FIELD",
     "CLEANUP_FLOOR_FIELD",
     "COMMIT_SCOPES_FIELD",
+    "COMMIT_S_MAX_FIELD",
     "COMMIT_S_MIN_FIELD",
     "DELTA_FILES_FIELD",
     "LOAD_LANE_FIELD",
@@ -100,12 +101,14 @@ __all__ = [
     "forget_reply_generations",
     "named_changed_rows",
     "named_commit_generation",
+    "named_commit_s_max",
     "named_commit_s_min",
     "named_commit_scopes",
     "named_delta_files",
     "named_unconfirmed_delta_files",
     "naming_changed_rows",
     "naming_commit_generations",
+    "naming_commit_s_max",
     "naming_commit_s_min",
     "naming_commit_scopes",
     "naming_delta_files",
@@ -396,6 +399,45 @@ def named_commit_s_min() -> int | None:
     :rtype: int | None
     """
     return _COMMIT_S_MIN.get()
+
+
+#: the request field naming the highest row epoch a commit's transaction stamped (``s_max``), sent on ``l3.tx.commit``
+#: beside :data:`COMMIT_S_MIN_FIELD` when the transaction stamped any: one BIGINT. A broker that knows it names it on
+#: every epoch record it writes for the commit (``EpochChange.s_max``), so the durable list of delta files keeps the
+#: commit's bracket ``[s_min, s_max]`` and the writer can read its rows back from L3 by an epoch range once its record
+#: has left the log (``delta_recreate``, plan T9). Expand only: a broker built before it ignores it (its request model
+#: drops unknown fields), and its records name none. The hub imports this name.
+COMMIT_S_MAX_FIELD: Final = "s_max"
+
+#: the highest row epoch the commit being made in this context stamped (:func:`naming_commit_s_max`)
+_COMMIT_S_MAX: ContextVar[int | None] = ContextVar("threetears_commit_s_max", default=None)
+
+
+@contextmanager
+def naming_commit_s_max(s_max: int | None) -> Iterator[None]:
+    """name the highest row epoch the commit made inside this block stamped: its ``l3.tx.commit`` carries it
+    (:data:`COMMIT_S_MAX_FIELD`), and an advance a process writes its own record for names it
+    (:func:`~threetears.core.collections.generation.advance_for_write`). Replaces what an enclosing block named.
+
+    :param s_max: the stamp; None names none (a commit that stamped no row, or one that did not land)
+    :ptype s_max: int | None
+    :return: a context in which the commit names it
+    :rtype: Iterator[None]
+    """
+    token = _COMMIT_S_MAX.set(s_max)
+    try:
+        yield
+    finally:
+        _COMMIT_S_MAX.reset(token)
+
+
+def named_commit_s_max() -> int | None:
+    """the highest row epoch the commit being made in this context stamped, as :data:`COMMIT_S_MAX_FIELD` carries it.
+
+    :return: the stamp; None when the commit names none
+    :rtype: int | None
+    """
+    return _COMMIT_S_MAX.get()
 
 
 #: the request field saying whether the write a request carries stamps row epochs: ``true`` for rows of a table that

@@ -30,6 +30,53 @@ The copy's parts carry `arrow_keys.KEY_ORDER_MARK` (the same bytes as `delta_fil
 **Consumers:** none required. A keyed read (`keyed_version_rows`) still refuses a part without the mark
 (`PartNotInKeyOrderError`); a copy whose keys are each held once, with no null in a key, no longer publishes one.
 
+### core: a lost delta file past the epoch log is rebuilt from the delta list by a keyed range read
+
+**New:** `EpochChange.s_max` is the committing transaction's highest row epoch. It sits beside `s_min` on every record
+of the commit (`epoch_change_body(s_max=)`, `advance_recording(s_max=)`, `advance_for_write(s_max=)`). On the broker
+rail the commit names it as `COMMIT_S_MAX_FIELD`, through `naming_commit_s_max` and `named_commit_s_max`. A record
+from a writer built before it reads `s_max=None`. The delta list's entries record both. `delta_list_entry_at(root,
+table, token, workers=)` reads one record's entry by name and returns a `DeltaListEntry` or a reason: `no_list`,
+`before_list`, `not_listed_yet`, `thinned`, `list_gap`, `no_record` or `not_a_token`.
+
+**Changed:** `DeltaRecreator(workers=, notes=)` answers a named ask (`DeltaRecreateRequester.named_file`) whose record
+has left the log from the list's entry alone, at any age. It reads the commit's keys from L3 by the entry's
+`[s_min, s_max]` bracket, never the whole table. A versioned table is read by each changed scope's
+`<table>_scope_epoch (scope, epoch, ...)` range, its scopes found by the scope epochs' `last_epoch` index; a stamped
+table by its `(epoch_bucket, epoch)` index. For 5 keys of a 1,000,000-row table it read 5 data rows and 2 x 51
+scope-epoch rows, one statement a scope. The file is always written `recreated_partial`, because the rebuild cannot be
+proven exact: below quiet cleanup's floor a superseded version or a cleared delete is gone, and a stamped table's
+rewrite moves rows out of the bracket. These cases read nothing from L3 and start no recovery:
+
+- an entry with no bracket, or no notes reader: `no_bracket`
+- a whole-table or unconfirmed entry: `keys_not_listed`
+- no list, a gap, or no workers: `record_not_in_log`
+
+A copy's ask past the log keeps the recovery it had.
+
+**Consumers:** additive and expand-only. The hub's broker must read the commit's `s_max` and pass it to
+`advance_for_write`; until it does, a pod's records name none and their entries answer `no_bracket`. To rebuild past
+the log, a writer passes `workers` and a `NotedKeysReader` to `DeltaRecreator`.
+
+### core: a durable delta list keeps each table's epoch records as long as its delta files
+
+**New:** `threetears.core.collections.delta_list`. The writer's fold, under the write lease, walks the epoch log by
+key from the list's last token. It writes one entry per record (position, token, file, its flags, `s_min`, `s_max`) to
+`<root>/<table>/records/<incarnation>/<K // 128>.json`, and the list numbers its own entries densely. A crash between
+a commit and its entry is mended by the next walk. Records that left the log before any walk heard them are written as
+a typed gap.
+
+`delta_file_ranges_at` reads a range after a `DeltaListPosition` up to a copy position. It opens at most
+`ceil(R / 128) + 1` blocks by name, whatever the history, then reads the log for what the list has not reached. A range
+the list holds is never `aged_out`; otherwise it answers `before_list`, `no_list`, `thinned` or `list_gap`.
+`delta_list_position` adopts a token-only position once. A deleting fold thins blocks whose files are all gone, in the
+same delete step.
+
+Also new: `DeltaListAt`, `DeltaListRange`, `DeltaListMismatchError`, `delta_list_entry`, `delta_list_gap`,
+`append_delta_list_job`, `delta_list_head_job` and `thin_delta_list_job`.
+
+**Consumers:** additive. A consumer further back than the log reads its range from the list.
+
 ### core: a rebuilt delta file names exactly its commit's keys
 
 **Changed:** `DeltaRecreator` rebuilds a lost or unreadable delta file from every record of its commit that names it

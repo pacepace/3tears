@@ -48,6 +48,7 @@ from threetears.core.collections.epoch_change import (  # noqa: E402
     EpochWalk,
     delta_file_ranges,
     delta_range_keys,
+    read_epoch_change_body,
 )
 from threetears.core.collections.schema_backed import (  # noqa: E402
     BIGINT_TYPE,
@@ -301,13 +302,16 @@ async def test_superseded_and_confirmed_are_derived_as_the_log_s_read_derives_th
 # --- cost ------------------------------------------------------------------------------------------------------------
 
 
-async def test_adding_a_record_writes_one_bounded_block_and_a_range_opens_ceil_r_over_128_plus_one_whatever_the_history(
-    tmp_path: Path, workers: ProcessWorkers
-) -> None:
-    """Flips if adding one record to a list of 100,000 writes more than one block or a block larger than 128 entries
-    could make, or a read of R records opens more than ceil(R / 128) + 1 blocks: the cost of a commit and of a read
-    must not grow with the table's history. Counted, never timed."""
-    from_list = 100_000
+_HISTORY = 100_000
+
+
+@pytest.fixture
+def _history(tmp_path: Path) -> tuple[tuple[Any, ...], int]:
+    """a list of 100,000 entries on disk, written by the job the writer's fold runs, and the blocks it took.
+
+    Built here, synchronously, never through ``workers.run`` inside the test: that call checks its argument is plain
+    data on the event loop, and 100,000 twelve-field tuples took 0.26 s of loop CPU there against the 0.25 s stall
+    limit, so the test failed whenever the host was busy. The same job writes the same blocks either way."""
     entries = [
         (
             k,
@@ -323,12 +327,22 @@ async def test_adding_a_record_writes_one_bounded_block_and_a_range_opens_ceil_r
             None,
             None,
         )
-        for k in range(1, from_list + 1)
+        for k in range(1, _HISTORY + 1)
     ]
-    # the history is built in the worker, as the writer's fold writes it
-    files, _ = await workers.run(append_delta_list_job, str(tmp_path), _T, _INC, f"{_INC}:0", tuple(entries))
+    files, _ = _write(tmp_path, entries)
+    return entries[0], files
+
+
+async def test_adding_a_record_writes_one_bounded_block_and_a_range_opens_ceil_r_over_128_plus_one_whatever_the_history(
+    tmp_path: Path, workers: ProcessWorkers, _history: tuple[tuple[Any, ...], int]
+) -> None:
+    """Flips if adding one record to a list of 100,000 writes more than one block or a block larger than 128 entries
+    could make, or a read of R records opens more than ceil(R / 128) + 1 blocks: the cost of a commit and of a read
+    must not grow with the table's history. Counted, never timed."""
+    from_list = _HISTORY
+    first, files = _history
     assert files == math.ceil((from_list + 1) / _BLOCK)
-    one = (from_list + 1, f"{_INC}:{2 * from_list + 2}", f"{_T}/v1-{'b' * 32}.arrow", *entries[0][3:])
+    one = (from_list + 1, f"{_INC}:{2 * from_list + 2}", f"{_T}/v1-{'b' * 32}.arrow", *first[3:])
     files, size = await workers.run(append_delta_list_job, str(tmp_path), _T, _INC, f"{_INC}:0", (one,))
     per_entry = len(
         json.dumps(
@@ -499,6 +513,38 @@ async def test_a_commit_a_crash_kept_off_the_list_is_listed_by_the_next_writer_a
     assert listed == _listed(log)
     assert [e[2] for e in listed].count(landed) == 1 and never not in [e[2] for e in listed]
     await again.close()
+
+
+async def test_a_commit_s_entry_carries_its_bracket_and_an_older_writer_s_record_carries_none(
+    tmp_path: Path, workers: ProcessWorkers
+) -> None:
+    """Flips if the writer's round lists a commit's record without the bracket its record names (``s_min`` and
+    ``s_max``, plan T9: every row the commit wrote is stamped in it, which a rebuild past the log reads by), names one
+    record's bracket on another's entry, or takes a record from a writer built before ``s_max`` (its body names
+    ``s_min`` alone) as anything but a null top: the entry is written, typed, and its rebuild says why it has none."""
+    publish_full_manifest(tmp_path, term=1, tables={_T: FullTable(version=f"{_INC}:0")})
+    log = _Log()
+    folds = await _started(tmp_path, log, workers)
+    s_min = (1 << 50) + 11
+    bracketed = _save(tmp_path, "w0001")
+    token = log.add(_T, rows=[ChangedRow(ids=["TX", "1"])], delta_file=bracketed, s_min=s_min, s_max=s_min + 9)
+    folds.committed({_T: bracketed}, {_T: token}, version=5, in_flight_from=None)
+    await folds.wait()
+    older_file = _save(tmp_path, "w0002")
+    log.seq += 1
+    older = f"{_INC}:{log.seq}"
+    body = json.dumps(
+        {"table": _T, "rows": [{"ids": ["TX", "2"]}], "delta_file": older_file, "s_min": s_min + 20, "part": [0, 1]}
+    ).encode()
+    log.records[log.seq] = read_epoch_change_body(body, _T, older)
+    folds.committed({_T: older_file}, {_T: older}, version=5, in_flight_from=None)
+    await folds.wait()
+    listed = _entries_on_disk(tmp_path)
+    assert [(entry[1], entry[2], entry[9], entry[10]) for entry in listed] == [
+        (token, bracketed, s_min, s_min + 9),
+        (older, older_file, s_min + 20, None),
+    ]
+    await folds.close()
 
 
 async def test_records_that_left_the_log_before_any_round_heard_them_are_a_gap_the_reader_is_told_of(

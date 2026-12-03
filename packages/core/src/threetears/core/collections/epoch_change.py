@@ -341,6 +341,12 @@ class EpochChange(BaseModel):
         held by it (a record after the keeper's mark whose ``s_min`` is below the restore's floor is a violation,
         ``design-append-only-l3.md`` decision 3). ``None`` for a commit that stamped no row, and from a writer built
         before the field
+    :ivar s_max: the highest row epoch the commit stamped, on every record of the commit beside :attr:`s_min`: with it,
+        the bracket ``[s_min, s_max]`` every row the commit wrote is stamped in, so the writer can read a commit's rows
+        back from L3 by an epoch range of the table's restore index once its record has left the log (the durable list
+        of delta files keeps it: :mod:`~threetears.core.collections.delta_list`). ``None`` for a commit that stamped no
+        row, a write that joined no transaction, and from a writer built before the field (an expand-only field: a
+        reader built before it ignores it)
     :ivar cleanup_floor: the record is of quiet-time cleanup's own delete (:mod:`~threetears.core.collections
         .quiet_cleanup`), sent marked with the floor F it was worked out against (``CLEANUP_FLOOR_FIELD`` on the
         wire): every row it removed is stamped below F, so no follower or restore reads it, a follower applies it by
@@ -379,6 +385,7 @@ class EpochChange(BaseModel):
     cleanup_floor: int | None = None
     part: tuple[int, int] | None = None
     part_from: int | None = None
+    s_max: int | None = None
 
     @model_validator(mode="after")
     def _names_its_reach(self) -> EpochChange:
@@ -406,6 +413,7 @@ class EpochChange(BaseModel):
             _check_unconfirmed(self.delta_file, None, whole_table=self.whole_table, prefixes=self.prefixes)
         _check_unconfirmed_writer(self.unconfirmed_writer, self.delta_file if self.delta_file_unconfirmed else None)
         _check_s_min(self.s_min)
+        _check_s_max(self.s_max, self.s_min)
         _check_cleanup_floor(self.cleanup_floor)
         _check_part(self.part, self.part_from, named_file=self.delta_file is not None)
         return self
@@ -422,6 +430,26 @@ def _check_s_min(s_min: int | None) -> None:
     """
     if s_min is not None and not 0 < s_min < 1 << 63:
         raise ValueError(f"a record's s_min is a row epoch, a positive BIGINT: got {s_min}")
+
+
+def _check_s_max(s_max: int | None, s_min: int | None) -> None:
+    """refuse an ``s_max`` that is no row epoch, or one below its commit's ``s_min``: the bracket ``[s_min, s_max]``
+    holds every stamp of the commit, so it is never empty.
+
+    :param s_max: the commit's highest stamp, or None
+    :ptype s_max: int | None
+    :param s_min: the commit's lowest stamp, or None
+    :ptype s_min: int | None
+    :return: nothing
+    :rtype: None
+    :raises ValueError: when it is refused
+    """
+    if s_max is None:
+        return
+    if not 0 < s_max < 1 << 63:
+        raise ValueError(f"a record's s_max is a row epoch, a positive BIGINT: got {s_max}")
+    if s_min is not None and s_max < s_min:
+        raise ValueError(f"a record's s_max {s_max} is below its s_min {s_min}: the commit's bracket is never empty")
 
 
 def _check_part(part: tuple[int, int] | None, part_from: int | None, *, named_file: bool) -> None:
@@ -1216,6 +1244,7 @@ async def advance_recording(
     unconfirmed_writer: str | None = None,
     s_min: int | None = None,
     cleanup_floor: int | None = None,
+    s_max: int | None = None,
 ) -> str | None:
     """advance ``table_name``'s generation through ``source``, storing the change when the source records changes.
 
@@ -1270,6 +1299,9 @@ async def advance_recording(
     :ptype unconfirmed_writer: str | None
     :param s_min: the commit's lowest row epoch (:attr:`EpochChange.s_min`), for a source that records it
     :ptype s_min: int | None
+    :param s_max: the commit's highest row epoch (:attr:`EpochChange.s_max`), for a source that records it; a source
+        built before it records the change without it
+    :ptype s_max: int | None
     :param cleanup_floor: the write was quiet-time cleanup's own delete, worked out against this floor
         (:attr:`EpochChange.cleanup_floor`), for a source that records it: the broker passes the floor its request
         named (``CLEANUP_FLOOR_FIELD``); ``None`` takes the one of the :func:`~threetears.core.backends
@@ -1282,6 +1314,7 @@ async def advance_recording(
     """
     check_change_form(rows, keys_unknown=keys_unknown)
     _check_s_min(s_min)
+    _check_s_max(s_max, s_min)
     _check_delta_file(delta_file)
     named_scopes = list(scopes) if scopes and keys_unknown else None
     _check_scopes(named_scopes, keys_unknown=keys_unknown)
@@ -1310,6 +1343,7 @@ async def advance_recording(
             unconfirmed_writer=unconfirmed_writer,
             s_min=s_min,
             cleanup_floor=cleaning,
+            s_max=s_max,
         )
     kept_rows = None if rows is None else list(rows)
 
@@ -1330,6 +1364,7 @@ async def advance_recording(
             unconfirmed_writer=unconfirmed_writer,
             s_min=s_min,
             cleanup_floor=cleaning,
+            s_max=s_max,
         )
 
     try:
@@ -1359,6 +1394,7 @@ async def _advance_recording_once(
     unconfirmed_writer: str | None = None,
     s_min: int | None = None,
     cleanup_floor: int | None = None,
+    s_max: int | None = None,
 ) -> str | None:
     """one try of :func:`advance_recording`, its change already checked.
 
@@ -1392,6 +1428,8 @@ async def _advance_recording_once(
     :ptype s_min: int | None
     :param cleanup_floor: the floor of quiet-time cleanup's delete the write was, or None
     :ptype cleanup_floor: int | None
+    :param s_max: the commit's highest row epoch
+    :ptype s_max: int | None
     :return: the token the advance wrote
     :rtype: str | None
     :raises GenerationUnavailableError: when the advance, or the record of its change, failed
@@ -1425,6 +1463,9 @@ async def _advance_recording_once(
                 extra["unconfirmed_writer"] = unconfirmed_writer
         if s_min is not None and _takes(source, "s_min"):
             extra["s_min"] = s_min
+        if s_max is not None and _takes(source, "s_max"):
+            # a source built before it records the commit's s_min alone: its list entry names no bracket (s_max null)
+            extra["s_max"] = s_max
         if cleanup_floor is not None and _takes(source, "cleanup_floor"):
             # a source built before it records cleanup's delete as any write's: a change-log gate then hears it
             extra["cleanup_floor"] = cleanup_floor
@@ -1606,6 +1647,10 @@ class _EpochBody(BaseModel):
     #: after cleanup_floor, so a keyed record's form (cut from a record naming no file) is unchanged, and a reader
     #: built before it ignores it
     part: tuple[int, int] | None = None
+    #: the commit's highest row epoch, on every record of it beside s_min (:attr:`EpochChange.s_max`); after part, so a
+    #: keyed record's form (cut from a record naming none) is unchanged, before part_from, which stays last; a reader
+    #: built before it ignores it
+    s_max: int | None = None
     #: last of all: a later part's first record's sequence (:attr:`EpochChange.part_from`), added to a body already
     #: made once that record is appended (:func:`epoch_body_from`)
     part_from: int | None = None
@@ -1628,6 +1673,7 @@ def epoch_change_body(
     s_min: int | None = None,
     cleanup_floor: int | None = None,
     part: tuple[int, int] | None = None,
+    s_max: int | None = None,
 ) -> bytes:
     """the stored form of a change for a log whose sequence is the epoch, so the record carries no token.
 
@@ -1672,6 +1718,8 @@ def epoch_change_body(
         (:attr:`EpochChange.part`); a later part's ``part_from`` is added once the first is appended
         (:func:`epoch_body_from`). ``None`` names none
     :ptype part: tuple[int, int] | None
+    :param s_max: the commit's highest row epoch (:attr:`EpochChange.s_max`); ``None`` names none
+    :ptype s_max: int | None
     :return: the stored body
     :rtype: bytes
     :raises ValueError: when ``keys_unknown`` is set with rows, a partition with either, or a delta file name that is
@@ -1691,6 +1739,7 @@ def epoch_change_body(
         )
     _check_unconfirmed_writer(unconfirmed_writer, unconfirmed_delta_file)
     _check_s_min(s_min)
+    _check_s_max(s_max, s_min)
     _check_cleanup_floor(cleanup_floor)
     _check_part(part, None, named_file=delta_file is not None or unconfirmed_delta_file is not None)
     body = _EpochBody(
@@ -1710,6 +1759,7 @@ def epoch_change_body(
         s_min=s_min,
         cleanup_floor=cleanup_floor,
         part=part,
+        s_max=s_max,
     )
     stored = body.model_dump_json(exclude_none=True).encode("utf-8")
     carries_values = rows is not None and any(row.value is not None for row in rows)
@@ -1839,6 +1889,7 @@ def read_epoch_change_body(raw: bytes, table_name: str, token: str) -> EpochChan
             cleanup_floor=body.cleanup_floor,
             part=body.part,
             part_from=body.part_from,
+            s_max=body.s_max,
         )
         if body.unconfirmed_delta_file is not None and body.delta_file is not None:
             raise ValueError("a record names a delta file confirmed or unconfirmed, never both")

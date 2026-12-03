@@ -45,7 +45,7 @@ from threetears.core.backends.arrow_copy import (
     rows_digest,
     split_copy_request,
 )
-from threetears.core.backends.broker_generation import COMMIT_S_MIN_FIELD
+from threetears.core.backends.broker_generation import COMMIT_S_MAX_FIELD, COMMIT_S_MIN_FIELD
 from threetears.core.backends.nats_proxy import NatsProxyL3Backend
 from threetears.core.backends.schema_sql import build_bulk_insert_sql
 from threetears.core.backends.sql import SqlL3Backend
@@ -897,6 +897,27 @@ async def test_a_commit_that_stamped_nothing_names_no_s_min() -> None:
     await _on_rail(hub, lambda collection, conn: asyncio.sleep(0))
     [commit] = [json.loads(data) for subject, data in hub.raw if subject.endswith("tx.commit")]
     assert COMMIT_S_MIN_FIELD not in commit
+    assert COMMIT_S_MAX_FIELD not in commit
+
+
+async def test_a_commit_on_the_rail_names_the_highest_epoch_its_transaction_stamped_beside_the_lowest() -> None:
+    """Flips if a commit's ``l3.tx.commit`` stops naming its transaction's highest stamp beside its lowest (``s_max``,
+    plan T9): the broker names the pair on every epoch record of the commit, and the durable list of delta files keeps
+    it as the bracket every row the commit wrote is stamped in. The rows written first carry the lowest stamp, the
+    delete markers written last the highest; every row of the commit lies inside the pair."""
+    hub = _Hub(write_arrow=True)
+    keys = pa.table({"office_key": ["sn_NC1"], "geo_id": ["00001"]})
+
+    async def step(collection: Any, conn: Any) -> None:
+        await collection.save_arrow(_table(2), conn=conn)
+        await collection.delete_arrow(keys, conn=conn)
+
+    await _on_rail(hub, step)
+    (_, written, _), (_, markers, _) = hub.arrow_requests()
+    [commit] = [json.loads(data) for subject, data in hub.raw if subject.endswith("tx.commit")]
+    stamps = [*written.column(EPOCH_COLUMN).to_pylist(), *markers.column(EPOCH_COLUMN).to_pylist()]
+    assert commit[COMMIT_S_MAX_FIELD] == markers.column(EPOCH_COLUMN)[0].as_py() == max(stamps)
+    assert commit[COMMIT_S_MIN_FIELD] == min(stamps) < commit[COMMIT_S_MAX_FIELD]
 
 
 # -- a stamped table: every write stamps its rows live, a delete marks them gone in place, never a DELETE --------------

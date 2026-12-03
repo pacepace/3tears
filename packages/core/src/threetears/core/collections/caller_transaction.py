@@ -80,6 +80,7 @@ from threetears.core.backends.broker_generation import (
     holding_touched_scopes,
     committed_generations_record,
     naming_commit_generations,
+    naming_commit_s_max,
     naming_commit_s_min,
     naming_commit_scopes,
     naming_delta_files,
@@ -1451,6 +1452,9 @@ class CallerTransaction:
         scopes = _commit_scopes(self._scopes, self._states) if files else []
         # the commit's lowest row epoch: its l3.tx.commit carries it, and every epoch record of it names it (s_min)
         s_min = self._s_min if exc_type is None else None
+        # and its highest: with s_min the bracket every row it wrote is stamped in (EpochChange.s_max), which the
+        # durable list of delta files keeps so a lost file is rebuilt by an epoch range at any age (plan T9)
+        s_max = self._s_max if exc_type is None and s_min is not None else None
         landed = False
         # whether the COMMIT (or RELEASE) may have landed: sent, and answered or never answered (after_commit)
         heard = False
@@ -1459,7 +1463,12 @@ class CallerTransaction:
         # leaves it, so a record that did not change since names nothing of this commit's
         before = committed_generations_record()
         try:
-            with naming_delta_files(files), naming_commit_scopes(scopes), naming_commit_s_min(s_min):
+            with (
+                naming_delta_files(files),
+                naming_commit_scopes(scopes),
+                naming_commit_s_min(s_min),
+                naming_commit_s_max(s_max),
+            ):
                 suppressed = await self._transaction.__aexit__(exc_type, exc, traceback)
             landed = True
         except BaseException as error:  # prawduct:allow prawduct/broad-except -- its outcome noted, then re-raised
@@ -1493,6 +1502,7 @@ class CallerTransaction:
                     naming_delta_files(files if landed else {}),
                     naming_commit_scopes(scopes if landed else []),
                     naming_commit_s_min(s_min if landed else None),
+                    naming_commit_s_max(s_max if landed else None),
                     naming_commit_generations(replied),
                 ):
                     generation_failure, advanced = await asyncio.shield(

@@ -1174,6 +1174,7 @@ class EpochGenerationSource(_ChangeLogReading):
         unconfirmed_writer: str | None = None,
         s_min: int | None = None,
         cleanup_floor: int | None = None,
+        s_max: int | None = None,
     ) -> str:
         """append the epochs of one committed write: the rows it changed, the whole table, or keys unknown.
 
@@ -1227,6 +1228,10 @@ class EpochGenerationSource(_ChangeLogReading):
             record the write appends (:attr:`~threetears.core.collections.epoch_change.EpochChange.cleanup_floor`), so
             a change-log gate does not hear cleanup's own batches as a load
         :ptype cleanup_floor: int | None
+        :param s_max: the commit's highest row epoch, named by every record the write appends beside ``s_min``
+            (:attr:`~threetears.core.collections.epoch_change.EpochChange.s_max`): the bracket the durable list of
+            delta files keeps, so a lost file is rebuilt by an epoch range once its record has left the log
+        :ptype s_max: int | None
         :return: the generation token the advance wrote
         :rtype: str
         :raises GenerationUnavailableError: when the epoch could not be appended
@@ -1258,6 +1263,7 @@ class EpochGenerationSource(_ChangeLogReading):
                         s_min=s_min,
                         cleanup_floor=cleanup_floor,
                         part=(0, 1) if named_file else None,
+                        s_max=s_max,
                     ),
                 )
             ]
@@ -1277,6 +1283,7 @@ class EpochGenerationSource(_ChangeLogReading):
                         s_min=s_min,
                         cleanup_floor=cleanup_floor,
                         part=(index, len(runs)) if named_file else None,
+                        s_max=s_max,
                     ),
                 )
                 for index, (tenant, run) in enumerate(runs)
