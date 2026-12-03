@@ -31,9 +31,10 @@ import sys
 import warnings
 from collections.abc import Iterator
 from datetime import UTC, datetime
+from pathlib import Path
 
 import pytest
-from hypothesis import HealthCheck, settings
+from hypothesis import HealthCheck, is_hypothesis_test, settings
 
 # No test reaches the Hugging Face Hub. ``huggingface_hub`` (loaded through ``voyageai`` and ``tokenizers``) fetches
 # its agent-harness registry from huggingface.co the first time ``huggingface_hub.cli`` is imported, unless a copy
@@ -44,6 +45,16 @@ from hypothesis import HealthCheck, settings
 # reads this variable once, at its own import, so it is set here, before anything below can import it; it is set
 # outright rather than defaulted, since no test downloads from the Hub.
 os.environ["HF_HUB_OFFLINE"] = "1"
+
+# Hypothesis keeps its state (the examples it found, a cache of the source's constants) under ``.hypothesis/`` in the
+# working directory, the checkout, so a run would replay whatever earlier runs on this machine left there. It reads
+# this variable the first time a test reaches that state, so set here it moves all of it out of the checkout: to the
+# user's cache directory, never the temp one, whose first lookup (``tempfile.gettempdir``) draws from ``random``. A
+# directory already named in the environment is kept.
+os.environ.setdefault(
+    "HYPOTHESIS_STORAGE_DIRECTORY",
+    str(Path(os.environ.get("XDG_CACHE_HOME") or Path.home() / ".cache") / "3tears" / "hypothesis"),
+)
 
 # Importing langchain_core re-enables LangChain's own deprecation warnings: its
 # ``__init__`` calls ``surface_langchain_deprecation_warnings()``, which prepends a
@@ -241,16 +252,27 @@ def _package_of(nodeid: str) -> str:
 #: the longest test id the suite accepts (the longest in it today is about 650)
 _MAX_TEST_ID_LENGTH = 1024
 
+#: why no Hypothesis test's result is reused (testament's ``uncacheable`` mark; measured on the pool, 2026-12-03)
+_HYPOTHESIS_UNCACHEABLE = (
+    "Hypothesis reads the wall clock on every @given run (StateForActualGivenExecution's start timestamp, "
+    "unconditional in 6.168), seeds random per example and reads its storage directory; no setting turns these off"
+)
+
 
 @pytest.hookimpl(tryfirst=True)
 def pytest_collection_modifyitems(items: list[pytest.Item]) -> None:
-    """put every test of one package on one xdist worker, in its usual order.
+    """put every test of one package on one xdist worker, in its usual order, and declare every Hypothesis test
+    uncacheable.
 
     under ``--dist loadgroup`` a package's tests run in one process exactly as they do serially, so
     a test meets no neighbour from its own package it would not meet in a serial run, and two tests
     of one package never hold a shared resource at once. packages share nothing at runtime, so
     splitting the suite at that boundary is the conservative cut. it is also faster than spreading
     single tests, because each worker imports fewer packages. without xdist the marker is inert.
+
+    a Hypothesis test reads the clock, seeds ``random`` and reads Hypothesis's storage on every run
+    (:data:`_HYPOTHESIS_UNCACHEABLE`), so testament could never reuse its result; the ``uncacheable`` mark says so on
+    purpose, with why, rather than leaving it a cause to fix.
 
     :param items: the collected tests
     :ptype items: list[pytest.Item]
@@ -268,3 +290,5 @@ def pytest_collection_modifyitems(items: list[pytest.Item]) -> None:
         )
     for item in items:
         item.add_marker(pytest.mark.xdist_group(_package_of(item.nodeid)))
+        if isinstance(item, pytest.Function) and is_hypothesis_test(item.obj):
+            item.add_marker(pytest.mark.uncacheable(_HYPOTHESIS_UNCACHEABLE))
