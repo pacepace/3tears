@@ -2,7 +2,7 @@
 range of it (an older writer's order): that one part is planned as one range of all its rows, loaded first and whole,
 and every other part keeps its runs, newest first, the rest left to the back fill.
 
-Why (F15, sweep of 2026-12-03): ``VolumeFulls.start_plan`` answered None for the whole table when one part could not
+Why (2026-12-03): ``VolumeFulls.start_plan`` answered None for the whole table when one part could not
 be planned, so the table loaded whole at the start: every run of every state, no newest first and no back fill.
 """
 

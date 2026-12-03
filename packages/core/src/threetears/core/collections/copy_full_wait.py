@@ -293,7 +293,7 @@ def merged_wait(waiting: FullWait | None, new: FullWait, *, keep: bool) -> FullW
         named = (*(waiting.judge or ()), *(new.judge or ()))
         return replace(new, scopes=reach, judge=(named or None) if reach is not None else None, reasons=reasons)
     # a wait past the held cap whose forgotten keys' states are not yet named keeps them to name (its judge): they
-    # join the union once named. Why (sweep C4, 2026-12-03): such a wait merged with a lost or covered file's reloaded
+    # join the union once named. Why (2026-12-03): such a wait merged with a lost or covered file's reloaded
     # the whole table, though both waits' states were known or still to be named from keys it held
     judge = waiting.judge if reach is not None else None
     incarnation = new.incarnation if new.incarnation is not None else waiting.incarnation

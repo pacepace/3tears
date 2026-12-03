@@ -2139,7 +2139,7 @@ async def test_notes_naming_a_whole_write_leave_the_table_behind_never_read_whol
 
 async def test_notes_naming_a_whole_write_are_read_once_while_the_table_stays_behind(noted_world: Any) -> None:
     """Flips if every pass of a copy behind on a table reads its change notes again from the same point once they named
-    a whole-table write (sweep row R12): the copy's mark does not move while behind, so each pass read a bracket that
+    a whole-table write: the copy's mark does not move while behind, so each pass read a bracket that
     only grew, held the same whole note and got the same answer. A later pass is answered ``notes_whole`` with no notes
     read; a table caught up reads them again from its new point."""
     world, registry = noted_world
@@ -2699,7 +2699,7 @@ async def test_the_running_follower_tries_a_failed_pass_again_after_a_wait_with_
 
 
 async def test_a_failed_pass_waits_its_backoff_however_often_the_follower_is_poked() -> None:
-    """Flips if a poke ends the wait before a failed pass is tried again (sweep C23, 2026-12-03): every key heard pokes,
+    """Flips if a poke ends the wait before a failed pass is tried again (2026-12-03): every key heard pokes,
     so under a steady flow of changes a failing pass was tried again at once, pass after pass, with no backoff. Here
     the follower is poked every 10 ms for 0.5 s after the first failure, inside its 2 s wait: no second try."""
     (l3, log, lock, backend, follower), _registry = _world(retry_waits=(2.0, 2.0))
@@ -2744,7 +2744,7 @@ async def test_a_pass_failing_mid_read_keeps_the_pages_it_staged_and_the_next_pa
     world: Any,
 ) -> None:
     """Flips if a pass whose L3 read fails part way drops the pages it staged: the next pass then reads every key of
-    the change again (sweep C14, 2026-12-03: 150 rows read again where 100 were left)."""
+    the change again (2026-12-03: 150 rows read again where 100 were left)."""
     l3, log, lock, backend, follower = world
     await _warmed(world, 10)
     changed = _rows("VA", 150, votes=4)  # three pages of 50
@@ -2766,7 +2766,7 @@ async def test_a_pass_failing_mid_read_keeps_the_pages_it_staged_and_the_next_pa
 
 async def test_a_pass_failing_mid_read_keeps_the_stage_an_earlier_pass_left(world: Any) -> None:
     """Flips if a failed read drops the table's earlier stage: the keys a pass the stamp moved under staged are read
-    again after the next pass fails (sweep C14, 2026-12-03)."""
+    again after the next pass fails (2026-12-03)."""
     l3, log, lock, backend, follower = world
     await _warmed(world, 10)
     l3.put([("VA", 1, 5)])

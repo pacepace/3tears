@@ -1422,7 +1422,7 @@ def _fails(l3: _L3, table: str, times: int) -> None:
 async def test_a_failed_rebuild_keeps_each_table_it_read_whole_and_reads_only_the_rest_again(
     tmp_path: Path, workers: ProcessWorkers
 ) -> None:
-    """Flips if a rebuild that fails reading one table throws away another table it had read whole (sweep F13): the
+    """Flips if a rebuild that fails reading one table throws away another table it had read whole: the
     next try reads that table from L3 again. Starts in the failure state: runs read, votes' read cut. The next try (the
     start's own, as its round ends) reads votes alone, publishes both, and leaves no file of the rebuild behind."""
     l3, folds = _l3(), _folds(tmp_path, workers)
@@ -1781,7 +1781,7 @@ async def test_a_restarted_writer_never_holds_open_a_stopped_load_that_landed_no
     tmp_path: Path, workers: ProcessWorkers, confirmed_first: bool
 ) -> None:
     """Flips if a writer restarting past a stopped load whose record says nothing of it landed (0 committed, no COMMIT
-    in doubt; sweep rows H2, F1 and F4, cobalt prod 2026-12-03) leaves its file waiting to be confirmed: every full
+    in doubt; cobalt prod 2026-12-03) leaves its file waiting to be confirmed: every full
     then lists it open and holds the table's states back until a copy asks, though no row changed; or if it ever folds
     the request's own rows (L3 never took them), or owes a recovery for it. Either order with the writer's own empty
     confirm (before the restart, or after it, told as any confirmed file) ends the same."""
@@ -1918,7 +1918,8 @@ async def test_a_writer_restarted_mid_load_lets_go_of_the_load_once_its_record_s
     walk, so the file is left out waiting to be confirmed) keeps holding the file open once the hub's record says the
     load stopped with nothing landed (0 committed, no COMMIT in doubt). No copy asks for such a record, so the writer's
     confirm never comes: every full listed the file open for ever and the states it reaches were never marked current
-    (sweep F10's hold). The writer's own registry hears the record, before or after the start's walk, and the fold lets
+    (one open file held its table's every state back). The writer's own registry hears the record, before or after
+    the start's walk, and the fold lets
     the file go; a later restart in a new process holds nothing either."""
     bus = FakeNatsClient()
     source, reader = EpochGenerationSource(bus), EpochGenerationReader(bus)
@@ -3082,7 +3083,7 @@ async def test_straight_failed_rounds_keep_their_queue_and_fold_it_once_the_volu
     tmp_path: Path, workers: ProcessWorkers, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """Flips if straight failed fold rounds hand their queued tables to a recovery by key (an L3 read of every change
-    since the full, sweep F11) or lose their changes: the queue keeps every commit's file (the gauge 1, 2, 3), no
+    since the full) or lose their changes: the queue keeps every commit's file (the gauge 1, 2, 3), no
     recovery runs, and once the volume takes parts again the same volume-only round, tried after its wait, folds them
     all into the full L3 holds, no publish of a rebuild or recovery."""
     _no_whole_read(monkeypatch)
@@ -3947,7 +3948,7 @@ async def test_a_file_open_of_one_state_never_lets_the_other_states_parts_fall_b
     tmp_path: Path, workers: ProcessWorkers
 ) -> None:
     """Flips if a file outside the fold's round (a save whose commit has not ended, or a failed load's file waiting to
-    be confirmed) of one state stops the quiet pass's refold of every state of its table (sweep F10): the other
+    be confirmed) of one state stops the quiet pass's refold of every state of its table: the other
     states' parts keep their versions while the log moves on, the table's floor ages past the retention, and a
     recovery by key is owed. Those states are refolded and marked current; the open file stays open, never claimed."""
     bus, source = await _aged_out_log()

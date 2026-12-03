@@ -1939,7 +1939,7 @@ def _stopped(*, stopped_file: int | None, rows_in_doubt: int = 0) -> LoadAnswer:
         (None, False),
         (0, False),
         (7, True),
-        # 0 committed, a COMMIT in doubt: the hub's record names the file, so it is kept (sweep row R2)
+        # 0 committed, a COMMIT in doubt: the hub's record names the file, so it is kept
         (_stopped(stopped_file=0, rows_in_doubt=1), True),
         # 0 committed, a file begun: its intent may name the file, so it is kept
         (_stopped(stopped_file=0), True),
@@ -2024,9 +2024,9 @@ async def test_a_pods_kept_file_of_a_load_that_landed_nothing_is_swept_once_its_
     _volume: Path, record: str
 ) -> None:
     """Flips if a pod keeps for ever the delta file of a load request that stopped with nothing landed (a file begun, 0
-    committed, none in doubt: sweep row R2's leak). Kept for the hub's record that names it unconfirmed, it was never
-    confirmed (no copy asks for a record saying nothing landed), never folded, so never deleted. Once that record says
-    nothing landed, heard before or after the reply, the file is the fold's to delete once every copy is past that
+    committed, none in doubt: such a file leaked for ever). Kept for the hub's record that names it unconfirmed, it was
+    never confirmed (no copy asks for a record saying nothing landed), never folded, so never deleted. Once that record
+    says nothing landed, heard before or after the reply, the file is the fold's to delete once every copy is past that
     record (0.96.6: never the bare orphan sweep, which took it from under a copy older than 0.96.6 still waiting to read
     it). A record that says no outcome (a hub whose 3tears records none) keeps it, for the writer's confirm."""
     registry = CollectionRegistry()
@@ -2361,7 +2361,7 @@ async def test_a_writer_given_no_beats_never_confirms_an_intent_the_hub_has_not_
     follower.stop()
 
 
-# --- a stopped load known to have landed nothing (sweep rows H2 and F1, 2026-12-03) -----------------------------------
+# --- a stopped load known to have landed nothing (2026-12-03) -----------------------------------
 
 #: the hub's outcome of a load that stopped in its first file's first transaction: nothing committed, nothing in doubt
 _NOTHING_LANDED = {
@@ -2385,10 +2385,10 @@ async def test_a_stopped_load_that_landed_nothing_is_confirmed_empty_with_no_l3_
     """Flips if the writer confirms a stopped load whose record says nothing landed (0 committed, no COMMIT in doubt) by
     reading the request's keys from L3 (cobalt prod 2026-12-03: every key of the request read back for 0 rows), if a
     swept file sends the table to a recovery by key, or if the copy applies the request's own rows (L3 never took them).
-    The copy applies nothing and waits for nothing (sweep row H2: every copy held the load's states and asked the
+    The copy applies nothing and waits for nothing (before 0.96.6, every copy held the load's states and asked the
     writer every few seconds), sending one ask it never waits on (0.96.6's migrate step for a 0.96.5 writer); the
     writer writes the file again empty and confirmed, reading nothing from L3, and hands it to its fold's deletes at the
-    record's epoch, never to its folding (sweep row R2's leak: told to the fold it raced the sweep, and folded it shares
+    record's epoch, never to its folding (told to the fold it raced the sweep, and folded it shares
     no state, so nothing ever deleted it) and never to the bare orphan sweep (a copy built before the rule, asking
     too, reads it after the answer)."""
     monkeypatch.setattr(copy_follower, "FILE_POLL_SECONDS", 0.01, raising=False)
@@ -2500,8 +2500,8 @@ async def test_a_stopped_load_that_landed_nothing_ends_the_wait_for_its_intent_w
     _volume: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """Flips if a copy already waiting for a load's intent record (the hub alive, loading) keeps waiting, or asks the
-    writer to confirm the file from L3, once the hub's own record says the load stopped with nothing landed (sweep row
-    H2, cobalt prod 2026-12-03): the record ends the intent's wait as a later record naming the file does, and changes
+    writer to confirm the file from L3, once the hub's own record says the load stopped with nothing landed
+    (cobalt prod 2026-12-03): the record ends the intent's wait as a later record naming the file does, and changes
     no row; the copy applies none of the request's rows and reads nothing from L3. Its one ask for the stop (0.96.6's
     migrate step) is never waited on, and the writer confirms the file empty with no L3 read."""
     monkeypatch.setattr(copy_follower, "FILE_POLL_SECONDS", 0.01, raising=False)
@@ -2544,7 +2544,7 @@ async def test_a_lost_file_of_a_commit_marked_complete_naming_no_state_tells_the
     _volume: Path, monkeypatch: pytest.MonkeyPatch, scopes: list[str] | None, told: tuple[str, ...] | None
 ) -> None:
     """Flips if a copy told of a lost file whose record marks its states complete and names none (a commit that wrote
-    no row: sweep row C4) is told None, which it reloads as the whole table, instead of no state; or if a record not
+    no row) is told None, which it reloads as the whole table, instead of no state; or if a record not
     known complete stops being told None."""
     monkeypatch.setattr(copy_follower, "FILE_POLL_SECONDS", 0.01, raising=False)
     registry, wanted = _told_wanted()
@@ -2565,7 +2565,7 @@ async def test_a_lost_file_of_a_commit_marked_complete_naming_no_state_tells_the
 async def test_a_process_with_no_copy_drops_nothing_for_a_stopped_load_that_landed_nothing(
     monkeypatch: pytest.MonkeyPatch, landed: str
 ) -> None:
-    """Flips if a process with no copy (the hub, another pod: sweep row R4) drops a stopped load's key prefixes from its
+    """Flips if a process with no copy (the hub, another pod) drops a stopped load's key prefixes from its
     caches when the record says nothing of the load landed, so each key under them is read through from L3 again for a
     load that changed no row; or if it stops dropping them for an outcome naming a COMMIT in doubt, or for none."""
     registry = CollectionRegistry()

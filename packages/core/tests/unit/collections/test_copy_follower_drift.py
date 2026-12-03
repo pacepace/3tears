@@ -387,7 +387,7 @@ async def test_a_state_no_change_wrote_since_it_was_found_equal_is_not_read_agai
     _volume: Path, workers: ProcessWorkers, key: tuple[str, ...], monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """Flips if a drift check reads and hashes again a state found equal to the same part by the last check, with no
-    change, reload or start writing it since (sweep C22, 2026-12-03: every state, every period, on each replica), or if
+    change, reload or start writing it since (2026-12-03: every state, every period, on each replica), or if
     a state a change wrote (VA) is not read again once its part holds that change. Counted ``unchanged``; no L3."""
     world = _World(_volume, workers, key)
     await world.started()

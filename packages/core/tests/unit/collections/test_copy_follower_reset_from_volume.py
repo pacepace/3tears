@@ -548,7 +548,7 @@ async def test_a_loads_covered_file_reloads_only_the_states_its_prefixes_name_fr
 ) -> None:
     """Flips if a copy whose load's delta file is gone (the writer answers ``covered``: a fold that deletes took it)
     reloads the whole table from the full: the load's record names its prefix (VA), every row it wrote, though no
-    scopes, so VA's part alone is loaded (sweep C3, 2026-12-03); the copy ends equal to L3, and nothing reads L3."""
+    scopes, so VA's part alone is loaded (2026-12-03); the copy ends equal to L3, and nothing reads L3."""
     world = _World(_volume, recreate=_covered)
     read = _parts_read(monkeypatch, world)
     await world.started()
@@ -1019,7 +1019,7 @@ async def test_a_copy_whose_log_was_lost_reloads_only_the_states_the_recovered_f
     _volume: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture, shared: bool
 ) -> None:
     """Flips if a copy whose opted-in table's epoch log was lost (replaced under a new incarnation) reloads every
-    state of the table from the writer's recovered full (sweep C6, 2026-12-03): the recovery folded again only VA,
+    state of the table from the writer's recovered full (2026-12-03): the recovery folded again only VA,
     which its leftover delta files reach, and kept IL's part as it was (its file and fingerprint, its version carried
     to the recovery's), so only VA's part is read off the volume. The copy still ends as the whole reload left it: equal
     to L3, its mark the recovered full's under the new log, every later commit applied from its file, nothing read from
@@ -1058,7 +1058,7 @@ async def test_a_copy_whose_log_was_lost_with_no_change_since_reads_no_part_and_
     _volume: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """Flips if a copy whose opted-in table's epoch log was lost, with no commit of it since the copy last applied one,
-    reads any part off the volume (sweep C6): the recovery reached no state, so every part of its full is the one the
+    reads any part off the volume: the recovery reached no state, so every part of its full is the one the
     copy holds. The copy takes the recovered full's mark under the new log with nothing applied, and follows the new
     log from there, ending equal to L3. Nothing reloaded, nothing counted (``collection_whole_reloads_total``)."""
     world = _World(_volume)
@@ -1990,7 +1990,7 @@ async def test_a_lost_epoch_log_is_counted_as_a_lost_log_reload_and_said_at_warn
     """Flips if a copy that can no longer walk an opted-in table's epoch log (replaced under a new incarnation, or a
     record gone) reloads every part of the writer's recovered full without counting it under ``why="lost_log"`` or
     saying so at WARNING with the table: a recovery reload is never silent, and a replay fails on one. Counted once
-    the reload lands (sweep C6, 2026-12-03: only then is it known what it reloads), never while it waits."""
+    the reload lands (2026-12-03: only then is it known what it reloads), never while it waits."""
     world = _World(_volume)
     await world.started()
     before, other = _reloads(), _reloads(_OTHER)
@@ -2094,7 +2094,7 @@ async def test_a_refused_prefix_record_naming_no_file_is_counted_as_a_partition_
 
 async def test_a_writer_that_cannot_recreate_a_file_is_asked_again_only_after_a_doubling_wait(_volume: Path) -> None:
     """Flips if a copy whose writer answers ``no_writer`` for a missing delta file asks again at every file poll (10 ms
-    here) instead of after a wait doubling from it (sweep C2, 2026-12-03): each ask of a writer whose recreation fails
+    here) instead of after a wait doubling from it (2026-12-03): each ask of a writer whose recreation fails
     reads the file's keys from L3 again. Within 0.6 s it asks at 0, 0.01, 0.03, 0.07, 0.15, 0.31 s: never 10 times.
     The file is still waited for, and nothing reads L3."""
     asks: list[float] = []
@@ -2125,7 +2125,7 @@ async def test_a_reload_from_the_volume_that_fails_looks_again_only_after_a_doub
 ) -> None:
     """Flips if a waiting table's reload that fails (here every try: the volume fails the read) is tried again at the
     volume's poll (10 ms here) instead of after a wait doubling from the first of ``retry_waits`` (1 s): each try
-    stages the table or its states from the volume again (sweep C10, 2026-12-03). The status says it looks again."""
+    stages the table or its states from the volume again (2026-12-03). The status says it looks again."""
     world = _World(_volume)
     await world.started()
     tries: list[str | None] = []
@@ -2166,7 +2166,7 @@ async def test_a_refused_prefix_record_reloads_only_the_state_its_prefix_names_f
 ) -> None:
     """Flips if a copy refusing an opted-in table's prefix record naming no delta file (an older writer's load of VA)
     reloads the whole table from the writer's full: the prefix names its state, every row the load wrote, so VA's part
-    alone is loaded (sweep C7, 2026-12-03), the copy ends equal to L3, and nothing reads L3."""
+    alone is loaded (2026-12-03), the copy ends equal to L3, and nothing reads L3."""
     world = _World(_volume)
     read = _parts_read(monkeypatch, world)
     await world.started()
@@ -2480,7 +2480,7 @@ async def test_a_lost_file_merged_into_a_held_past_cap_wait_whose_states_are_not
     _volume: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """Flips if a lost file's wait merged into a wait past the held cap, before the states the keys it forgot touch are
-    named, widens the reload to the whole table (sweep C4, 2026-12-03): both waits' states are known (the lost file's
+    named, widens the reload to the whole table (2026-12-03): both waits' states are known (the lost file's
     record names VA complete) or still to be named (the forgotten keys are VA's), so only VA's part is loaded, the full
     judged by it alone, and the copy ends equal to L3, reading nothing from L3."""
     monkeypatch.setattr(copy_follower, "HELD_WHILE_WAITING_CAP", 3)
@@ -2546,7 +2546,7 @@ async def test_a_lost_file_whose_commit_is_known_to_have_written_no_state_waits_
 ) -> None:
     """Flips if a copy told of a lost or covered delta file whose record names its commit's states complete and none
     (``complete_scopes`` answers ``()``: a commit of no row and no delete marker) waits for a full, holds the table, or
-    reloads it, whole or any state (sweep C4, 2026-12-03: ``states or None`` read "known to be none" as "not known" and
+    reloads it, whole or any state (2026-12-03: ``states or None`` read "known to be none" as "not known" and
     reloaded the whole table). Nothing is waited for, counted or read off the volume, and the table's later changes
     apply at once, ending equal to L3 with nothing read from L3."""
     world = _World(_volume, recreate=_covered if answer == "covered" else None)
@@ -2571,7 +2571,7 @@ async def test_a_lost_file_whose_commit_is_known_to_have_written_no_state_waits_
     world.follower.stop()
 
 
-# --- a table behind on change notes naming a whole-table write waits for a full past them (sweep R12) -----------------
+# --- a table behind on change notes naming a whole-table write waits for a full past them -----------------
 
 
 class _WholeNotes:
@@ -2602,7 +2602,7 @@ async def test_a_table_behind_on_notes_naming_a_whole_write_reloads_from_the_ful
     _volume: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture, shared: bool
 ) -> None:
     """Flips if a copy of a table it loads from the volume, behind with change notes that name a whole-table write
-    (``notes_whole``), stays behind every pass with no exit but a restart (sweep R12, 2026-12-03), holds the other
+    (``notes_whole``), stays behind every pass with no exit but a restart (2026-12-03), holds the other
     tables back meanwhile, takes a full past its mark but before the generation it read (whose version, adopted, walks
     into the same hole), or reloads a state the full did not move. It must wait for a full at or past the generation
     read, ask the writer to fold every state to there, reload only the parts that full moved (counted
@@ -2654,7 +2654,7 @@ async def test_a_table_behind_on_notes_naming_a_whole_write_reloads_from_the_ful
 async def test_a_table_waiting_past_whole_notes_whose_log_is_then_lost_reloads_from_the_recovered_full(
     _volume: Path, monkeypatch: pytest.MonkeyPatch, shared: bool
 ) -> None:
-    """Flips if a table waiting for a full past a whole-table note in its change notes (sweep R12) keeps that wait once
+    """Flips if a table waiting for a full past a whole-table note in its change notes keeps that wait once
     its epoch log is lost: the writer's recovery publishes the table under the new log's incarnation, never at the
     generation the wait names, so it would wait for ever. The lost log's wait replaces it; the recovered full (a full of
     the new log holds every commit of the lost one) is reloaded as far as it moved, and the copy follows the new log,
@@ -3269,7 +3269,7 @@ async def test_a_busy_copys_pins_only_beat_is_renewed_each_interval_so_a_quiet_r
         await asyncio.gather(other, run, return_exceptions=True)
 
 
-# --- lost stages: only the tables whose stage is gone are read again (sweep C13, 2026-12-03) ----------------------------
+# --- lost stages: only the tables whose stage is gone are read again (2026-12-03) ----------------------------
 
 
 def _stage_names(table: str) -> tuple[str, str]:
@@ -3278,7 +3278,7 @@ def _stage_names(table: str) -> tuple[str, str]:
 
 async def test_a_lost_stage_forgets_only_its_table_and_every_other_table_keeps_its_stage(_volume: Path) -> None:
     """Flips if a stage the backend no longer holds forgets every table's stage: the tables whose stages it still holds
-    are read again too (sweep C13, 2026-12-03: every table's kept stage dropped, up to 1,000,000 rows a table)."""
+    are read again too (2026-12-03: every table's kept stage dropped, up to 1,000,000 rows a table)."""
     world = _World(_volume, shared=True)
     await world.started()
     world.write(_PLAIN, [("VA", 0, 91)])
@@ -3307,7 +3307,7 @@ async def test_a_lost_stage_forgets_only_its_table_and_every_other_table_keeps_i
 
 async def test_a_staged_file_gone_before_the_apply_forgets_only_its_table(_volume: Path) -> None:
     """Flips if a delta file staged by name that left the volume before the apply forgets every table's stage: a
-    table whose stage names no such file is read again too (sweep C13, 2026-12-03)."""
+    table whose stage names no such file is read again too (2026-12-03)."""
     world = _World(_volume, shared=True)
     await world.started()
     world.write(_PLAIN, [("VA", 0, 91)])

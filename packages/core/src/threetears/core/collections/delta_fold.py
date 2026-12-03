@@ -621,7 +621,7 @@ class _KeptRead:
     files kept beside the full, so the next try publishes them instead of reading the table again.
 
     Why: a failed rebuild cleared every file of its directory, so one table's failed read threw away every other
-    table's finished one and the next try read them all again (sweep F13). Good only while what judged it holds: the
+    table's finished one and the next try read them all again. Good only while what judged it holds: the
     writer's term, the why it was owed for, and no ask of the table since its generation was read.
 
     :ivar term: the writer's term it was read under
@@ -1387,7 +1387,7 @@ class DeltaFolds:
             if unconfirmed:
                 waiting = await asyncio.to_thread(_not_confirmed, self.root, name, unconfirmed)
                 # a stopped load whose newest record says nothing of it landed (none committed, no COMMIT in doubt;
-                # sweep rows H2, F1 and F4, 2026-12-03) changed no row: never folded (its file holds rows L3 never
+                # 2026-12-03) changed no row: never folded (its file holds rows L3 never
                 # took) and never waited for, so no full lists it open, no state is held back for it and no recovery
                 # reads it. Confirmed empty already (the writer's answer to an ask), it is folded below as any
                 # confirmed file, holding nothing; confirmed after this, it is never folded, only doomed at its
@@ -2308,7 +2308,7 @@ class DeltaFolds:
         :rtype: None
         """
         # a table with a file no round carries (a commit not ended, a file waiting to be confirmed) is asked only the
-        # states it does not reach (quiet_round): _current_parts marks those, and never one it reaches (sweep F10)
+        # states it does not reach (quiet_round): _current_parts marks those, and never one it reaches
         asked = tuple(
             (name, frozenset(scopes))
             for name, scopes in stale
@@ -5256,7 +5256,7 @@ def _current_parts(
     commit not yet ended, a file waiting to be confirmed, :func:`_outside_reach`), as for a share left unfolded; never
     any state of a table whose such file's states are not known. The copy asks again at its next look.
 
-    WHY by state (sweep F10, 2026-12-03): the whole table was left while any such file was open, so one long open file
+    WHY by state (2026-12-03): the whole table was left while any such file was open, so one long open file
     (a failed load's, waiting to be confirmed) kept every other state's part at its version, and the quiet pass's
     refold could not move them: the table's floor aged past the log's retention, and a recovery by key was owed.
 

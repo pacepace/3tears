@@ -40,7 +40,7 @@ writer's fold is told it (:class:`_ConfirmedFolds`), so the fold holds the rows 
 is answered ``present``; one lost or unreadable (its keys were only in it) goes to decision 28's recovery.
 
 **A stopped load known to have landed nothing** (``EpochChange.load_outcome``, the hub's outcome beside the unconfirmed
-file; sweep rows H2 and F1, 2026-12-03). When the record says no row committed and no COMMIT was in doubt, there is
+file; 2026-12-03). When the record says no row committed and no COMMIT was in doubt, there is
 nothing to read: the writer writes the file again under its name empty, marked confirmed, reading nothing from L3 and
 not even the file (one lost or unreadable is no recovery either), and answers ``recreated``; a copy built before the
 rule then applies it, which changes nothing. A copy of 0.96.6 applies such a record as no change and sends one ask it
@@ -49,7 +49,7 @@ be confirmed hears of it). The fold is not told: the file holds nothing to fold,
 such a file (``DeltaFolds``). The file is handed to the fold's deletes instead
 (``OWN_DELTA_SAVES.wrote_landed_nothing``): deleted, where the fold deletes, only once every copy's position is past
 the record's epoch (decision 54), never by the orphan sweep, which took it with no regard for a copy built before the
-rule still waiting to read it. Why (sweep row R2's leak, 2026-12-03): told to the fold, the file raced the sweep of
+rule still waiting to read it. Why (2026-12-03): told to the fold, the file raced the sweep of
 the request's own file, and a round that took a swept file would fail every retry. Before it every stopped load's
 file, 0 rows committed included, was confirmed by reading every key of the request from L3 by key (cobalt prod
 2026-12-03). Any other outcome (rows committed, a COMMIT in doubt) or none (a hub or record before the field) is

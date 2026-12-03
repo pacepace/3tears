@@ -1985,8 +1985,8 @@ def _reload_states(table: FollowedTable, scopes: frozenset[str] | None) -> froze
     which held changes the reloaded states' parts already hold (:meth:`CopyFollower._past_states`).
 
     Empty when the scopes are known complete and name no state (a record marked complete naming none: its commit wrote
-    no row and no delete marker, ``complete_scopes`` answers ``()``): nothing to reload, whatever the table. Why (sweep
-    C4, 2026-12-03): ``states or None`` read "known to be none" as "not known", and reloaded the whole table.
+    no row and no delete marker, ``complete_scopes`` answers ``()``): nothing to reload, whatever the table. Why
+    (2026-12-03): ``states or None`` read "known to be none" as "not known", and reloaded the whole table.
 
     :param table: the table
     :ptype table: FollowedTable
@@ -3164,7 +3164,7 @@ class CopyFollower:
             )
             if waits:
                 # only the states the prefix names are reloaded from the full, when it names its state column and the
-                # key holds it (_reload_states); else the whole table. Why (sweep C7, 2026-12-03): every refused prefix
+                # key holds it (_reload_states); else the whole table. Why (2026-12-03): every refused prefix
                 # reloaded the whole table from the full, though a load's prefix is every row its change wrote
                 self._wait_for_reload(
                     table,
@@ -3232,7 +3232,7 @@ class CopyFollower:
         if scopes is not None and not scopes and not file.prefixes:
             # its record names every state its commit wrote, and none (complete_scopes answers ()): no row and no
             # delete marker, so the file holds nothing to apply and no full holds anything of it. Nothing is waited
-            # for or reloaded. Why (sweep C4, 2026-12-03): read as "states not known", such a commit (0 rows) sent
+            # for or reloaded. Why (2026-12-03): read as "states not known", such a commit (0 rows) sent
             # the table waiting for the whole table's full, every state held meanwhile
             log.info(
                 "an epoch's delta file whose commit wrote no state is not waited for: it holds nothing to apply",
@@ -3420,7 +3420,7 @@ class CopyFollower:
     def _count_recovered(self, table: str, entry: FullTable, moved: frozenset[str] | None, after: FullWait) -> None:
         """count a lost log's reload once it landed, as what it reloaded (``collection_whole_reloads_total``): ``lost_log``
         when it reloaded every part of the recovered full, ``lost_log_parts`` when only some (their number said at
-        WARNING), nothing when none (the copy held every part as it is). Why (sweep C6, 2026-12-03): counted as the wait
+        WARNING), nothing when none (the copy held every part as it is). Why (2026-12-03): counted as the wait
         began, every such reload said ``lost_log``, though it reloaded only the parts the recovery moved, or none.
 
         :param table: the table
@@ -3572,7 +3572,7 @@ class CopyFollower:
 
     def _wait_for_whole_notes(self, table: str, token: str) -> None:
         """the copy is behind on an opted-in table, and the change notes since it was last current name a whole-table
-        write whose reach they cannot say (``notes_whole``, sweep row R12): every commit up to ``token``, the generation
+        write whose reach they cannot say (``notes_whole``): every commit up to ``token``, the generation
         it read this pass, may have changed what is unknown. Never read from L3: the copy waits for a full holding the
         table at or past ``token`` (``inclusive``), asks the writer to fold every state of it to there
         (:meth:`_ask_for_states`), and reloads the table alone from it (:meth:`_reload_from_volume`): only the parts it
@@ -3668,7 +3668,7 @@ class CopyFollower:
                 if self._states[table].full_after is None:
                     return True
                 self._say_short_of_full(table, short)
-            # Why (sweep C10, 2026-12-03): a reload that failed (a volume error, a part missing, a failed swap) was
+            # Why (2026-12-03): a reload that failed (a volume error, a part missing, a failed swap) was
             # tried again every poll_seconds (1 s) with no backoff, each try staging the table or its states from the
             # volume again
             await asyncio.sleep(pause)
@@ -3779,16 +3779,16 @@ class CopyFollower:
             # forgot: only their parts are loaded (decision 54 (c)), and only they are judged; None: the table whole
             states = _reload_states(self._tables[table], after.scopes)
             if states is not None and not states:
-                # its states are known, and none: nothing to reload, nothing read off the volume (sweep C4)
+                # its states are known, and none: nothing to reload, nothing read off the volume
                 self._reloaded_nothing(table)
                 return True
             short = after.short_of(table, manifest, states)
             if short is not None:
                 self._say_short_of_full(table, short)
                 return False
-            # a lost log's recovered full: only the parts the copy does not already hold as they are are loaded (sweep
-            # C6); None: every part
-            # a full past a whole-table note likewise (sweep R12)
+            # a lost log's recovered full: only the parts the copy does not already hold as they are are loaded;
+            # None: every part
+            # a full past a whole-table note likewise
             entry = manifest.tables[table] if after.reloads_moved_parts and manifest is not None else None
             moved = self._recovered_parts_moved(table, entry) if entry is not None and states is None else None
             if moved is not None:
@@ -3928,7 +3928,7 @@ class CopyFollower:
 
         A wait past a whole-table note (``notes_whole``, :meth:`_wait_for_whole_notes`) asks the same for every state,
         at the generation it waits for: the fold marks a part current only once it is asked or quiet, so the full at or
-        past that generation may otherwise never come (sweep R12).
+        past that generation may otherwise never come.
 
         :param table: the table
         :ptype table: str
@@ -4126,7 +4126,7 @@ class CopyFollower:
         read from L3 (no versions). A table whose full is not split by state (a part of no state) reloads whole if its
         one part moved. The copy ends as a whole reload would leave it, the parts it already held read off no volume.
 
-        Why (sweep C6, 2026-12-03): a copy whose epoch log was lost (``replaced``, ``record_missing``, ``record_lost``,
+        Why (2026-12-03): a copy whose epoch log was lost (``replaced``, ``record_missing``, ``record_lost``,
         ``aged_out``) reloaded the whole table from the recovered full, though the recovery folds only the states its
         leftover delta files reach.
 
@@ -4359,7 +4359,7 @@ class CopyFollower:
     def _reloaded_nothing(self, table: str) -> None:
         """as the owner (under the pass lock), end ``table``'s wait for a full whose states are known and none
         (:func:`_reload_states` empty): nothing is read off the volume or applied, and the table's mark does not move.
-        What it heard while it waited applies from its files as before. Why (sweep C4, 2026-12-03): such a wait
+        What it heard while it waited applies from its files as before. Why (2026-12-03): such a wait
         reloaded the whole table.
 
         :param table: the table
@@ -4632,8 +4632,8 @@ class CopyFollower:
         asked = answer != wait.answer
         new = replace(wait, why=why, answer=answer, judged_to=judged_to if judged_to is not None else wait.judged_to)
         if asked_now and answer in _NO_WRITER_ANSWERS:
-            # asked again only after a wait doubling with each such answer in a row. Why (sweep C2, 2026-12-03): with no
-            # writer, or a writer whose recreation failed (its F1 read of the file's keys from L3, done again on each
+            # asked again only after a wait doubling with each such answer in a row. Why (2026-12-03): with no
+            # writer, or a writer whose recreation failed (its read of the file's keys from L3, done again on each
             # ask), every copy asked again at every file poll (5 s), for as long as the wait lasted
             pause = min(max(self._file_poll_seconds, self._retry_waits[1]), self._file_poll_seconds * 2**wait.asks)
             new = replace(new, asks=wait.asks + 1, ask_after=time.monotonic() + pause)
@@ -4653,7 +4653,7 @@ class CopyFollower:
             new = replace(new, watch=False)
             self._put(table, replace(self._states[table], file_waits=with_entry(waits, wait.file, new)))
             # the states the full reloads: those the record names complete, or a load's or a clear's, the states its
-            # prefixes name (every row its change wrote). Why (sweep C3, 2026-12-03): a load's or a clear's record
+            # prefixes name (every row its change wrote). Why (2026-12-03): a load's or a clear's record
             # names no scopes, so its covered or lost file reloaded the whole table from the full
             self._wait_for_reload(
                 table,
@@ -5562,8 +5562,8 @@ class CopyFollower:
                     await self._drained()
                     reason = resolved if resolved is not None else self._registry.behind_reason(name)
                     if reason == "notes_whole" and self._waits_out_whole_notes(name, token):
-                        # sweep R12: the table waits for a full at or past the generation read, and holds no other
-                        # table back
+                        # a whole-table note: the table waits for a full at or past the generation read, and holds no
+                        # other table back
                         continue
                 if reason is not None:
                     # the registry's reason (BEHIND_REASONS): the status and collection_epoch_behind_total say the same
@@ -7091,7 +7091,7 @@ class CopyFollower:
         forgotten, as before: kept, a stage the backend cannot apply fails every pass (the copy froze on its last
         version until a restart while its status said running, 0.9x, 2026-11-13).
 
-        Why (sweep C13, 2026-12-03): every table's stage was forgotten, kept stages of up to
+        Why (2026-12-03): every table's stage was forgotten, kept stages of up to
         :data:`KEPT_STAGE_ROWS` rows a table among them, and read again from files and L3. A backend whose apply
         worker holds the stages (the in-process copy's staging tables when it ran in a worker) loses them all, and
         says so here by holding none; the shared copy (``copy_stages.SharedCopyStages``) holds them in the serving
@@ -7603,7 +7603,7 @@ class CopyFollower:
                 raise
             # every page finished has its keys and rows staged: kept, with the table's earlier stage, and the next pass
             # reads only the keys not staged (a key heard again at an epoch staged is not read again, :func:`_taken`).
-            # Why (sweep C14, 2026-12-03): a pass failing mid-read (an L3 timeout, a file error) dropped the table's
+            # Why (2026-12-03): a pass failing mid-read (an L3 timeout, a file error) dropped the table's
             # whole stage, earlier passes' included, and the next pass read every key of it again. The keys left out
             # for a held scope are not kept apart: every key taken goes back pending (_unstaged), those staged skipped
             part = (
@@ -8731,7 +8731,7 @@ class CopyFollower:
                 return "skipped"
             checked = (table.name, part.scope)
             if self._drift_equal.get(checked) == (part.version, part.fingerprint):
-                # Why (sweep C22, 2026-12-03): every check read every state of the copy and hashed it, on each replica
+                # Why (2026-12-03): every check read every state of the copy and hashed it, on each replica
                 # every period, though a state no change wrote since it was found equal to the same part cannot differ
                 return "unchanged"
             self._drift_equal = with_entry(self._drift_equal, checked, (part.version, None))
@@ -8877,7 +8877,7 @@ class CopyFollower:
             if self._status.failures:
                 # a failed pass is tried again after a wait (doubling to the longest), poked or not: the keys it left
                 # pending are never left waiting for a change that may not come, and what is heard meanwhile joins
-                # that pass. Why (sweep C23, 2026-12-03): a poke ended the wait, and every key heard pokes, so under a
+                # that pass. Why (2026-12-03): a poke ended the wait, and every key heard pokes, so under a
                 # steady flow of changes a failing pass (L3 down, a file error) was tried again at once, pass after
                 # pass, with no backoff at all
                 first, longest = self._retry_waits

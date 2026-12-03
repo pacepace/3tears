@@ -392,7 +392,7 @@ class TestPerScope:
         self, store: SharedArrowStore, tmp_path: Path, table: str, now: PartRule
     ) -> None:
         """Flips if a per-scope reload whose table's rule changed while it staged (the table crossed the tier floor)
-        is thrown away (ReloadStale, read again: sweep F18) rather than re-cut under the rule now: its scope's rows are
+        is thrown away (ReloadStale, read again) rather than re-cut under the rule now: its scope's rows are
         the reload's after it, every other scope's untouched."""
         gate = tmp_path / "reload-go"
         copy = await _copy(store, check=copy_hooks.WaitFor(str(gate)))

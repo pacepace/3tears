@@ -2264,7 +2264,7 @@ class _OwnDeltaSaves:
         of it landed (``nothing_landed``: none committed, no COMMIT in doubt) is kept until that record says the same
         (:meth:`record_landed_nothing`), then is its fold's to delete once every copy is past the record's epoch; so
         too once settled when the record was heard first. Never an orphan: a copy older than 0.96.6 still waits for
-        that file and reads it once the writer answers. Why (sweep row R2's leak, 2026-12-03): kept for a record that
+        that file and reads it once the writer answers. Why (2026-12-03): kept for a record that
         may name it, such a file was never confirmed (a copy asks for such a record once, never waiting), never
         folded, so never deleted. A record that does not say it (a hub whose 3tears records no outcome) leaves the
         file kept, for the writer's confirm from it.
