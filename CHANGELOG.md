@@ -121,13 +121,17 @@ migrate step, removed once no 0.96.5 writer can run), which that writer confirms
 copy older than this still waits for such a file and asks; a writer of this version confirms it empty without reading
 L3, and the file stays on the volume until every copy is past the record's epoch, so that copy reads it.
 
-### core: a load the hub answers busy is sent again; a count mismatch names each file
+### core: a load the hub answers busy is raised as nothing ran; a count mismatch names each file
 
-**Added:** the pod handles `LOAD_FILES_BUSY`, the hub's answer to an `l3.load_files` request that
-queued on its broker past its whole wait: nothing ran. The pod sends the same request again unchanged after a wait of
-`LOAD_BUSY_FIRST_WAIT_SECONDS` (1 s), doubling to `LOAD_BUSY_MAX_WAIT_SECONDS` (30 s), each logged at WARNING, its waits
-together within the request's own wait; past that it raises as any refusal, its answer saying nothing landed. Rolling: a
-hub before this never answers it; a pod before this raises it as a refused load.
+**Added:** the pod reads `LOAD_FILES_BUSY`, the hub's answer to an `l3.load_files` request that queued on its broker
+past its whole wait, as what it is: nothing ran (no file fetched, no row committed, no record written). The client sends
+the request once and raises `LoadFilesBusyError`, a `DataLayerUnavailableError`, logged at WARNING; its collected answer
+says nothing landed, so a load of a table with no delta file drops nothing and advances nothing, and a load's delta file
+is left to the orphan sweep (no record names it). The caller sends the same request again after a wait of its own. The
+client never sends it again itself: the hub dates each request's whole-load deadline from that request's own arrival
+and answers busy only in the last half second of it, so no second send fits inside the load's one wait, and one past it
+could commit rows after the pod stopped waiting. Rolling: a hub before this never answers it; a pod before this raises it
+as a refused load.
 
 **Changed:** a load answered a success whose row count is not its files' raises `LoadCountMismatchError`, a
 `DataLayerUnavailableError` as before, carrying `declared` and `committed` (each file's rows, in request order),

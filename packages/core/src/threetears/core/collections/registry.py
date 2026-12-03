@@ -102,7 +102,7 @@ def _unconfirmed_files_landed_nothing() -> Any:
     return counter(
         "collection_unconfirmed_delta_files_landed_nothing_total",
         description="a failed load request's epochs, naming their file unconfirmed, whose outcome says nothing of the "
-        "load landed: applied as no change, with no wait and no ask of the writer (sweep rows H2 and F1)",
+        "load landed: applied as no change, with no wait and no ask of the writer",
         label_names=("table",),
     )
 
@@ -1422,7 +1422,7 @@ class CollectionRegistry:
         answered for it, so the copy never applies the request's own file.
 
         A record whose outcome says nothing of the load landed (:attr:`~threetears.core.collections.epoch_change.
-        EpochChange.load_outcome`: none committed, no COMMIT in doubt; sweep rows H2 and F1, 2026-12-03) changed no row:
+        EpochChange.load_outcome`: none committed, no COMMIT in doubt) changed no row:
         nothing is applied, nothing dropped and nothing waited for; the volume is not read. A copy still waiting for
         the same file under the load's intent record is told it is read here (``on_file_read``), so that wait ends
         too. Why: every copy held the load's states and asked the writer every few seconds until it confirmed the
@@ -1430,7 +1430,7 @@ class CollectionRegistry:
         (``on_file_landed_nothing``) and sends the writer one ask it never waits on, for a 0.96.5 writer holding the
         file waiting to be confirmed (0.96.6's rolling upgrade, the migrate step). The process that saved the file and
         kept it for this record (``OWN_DELTA_SAVES``) hands it to its fold's deletes here, at the record's epoch: no
-        record of 0.96.6 needs its rows, nothing else would ever delete it (sweep row R2's leak), and a copy older than
+        record of 0.96.6 needs its rows, nothing else would ever delete it, and a copy older than
         0.96.6 still waiting for it keeps it until it is past the epoch (decision 54), never the bare orphan sweep.
         The record is kept for this process's fold too (``OWN_DELTA_SAVES.records_landed_nothing``): a writer restarted
         while the load still ran left the file waiting to be confirmed, which an ask may never reach (``DeltaFolds``).
@@ -1723,7 +1723,7 @@ class CollectionRegistry:
             # the states a commit too big to list wrote, only when its record says they are every one
             # (complete_scopes): what a copy loads from the full covering the file, never the whole table (decision 54
             # (c)); a record not marked complete may name a strict subset, so it names none here (None) and the copy
-            # reloads the table whole; one marked complete naming no state is empty: nothing to reload (sweep row C4).
+            # reloads the table whole; one marked complete naming no state is empty: nothing to reload.
             # A tuple, so every copy told it holds it as is
             scopes=complete_scopes(change.scopes),
             # a load's or a clear's reach, so a copy holds only the states it names (read-only, as told)
@@ -1828,7 +1828,7 @@ class CollectionRegistry:
         adopting the full's version as its mark (the reload a lost log takes); its next catch-up walks the log from
         there and ends the behind. Said once a ``since``: the follower's mark does not move while behind, so every
         later pass asked from the same ``since`` and read a bracket that only grew, holding the same whole note, and
-        got the same answer (sweep row R12, 2026-12-03). Now such a pass is answered ``notes_whole`` with no notes
+        got the same answer. Now such a pass is answered ``notes_whole`` with no notes
         read and no key told again (the first answer told each key before the whole note; any after it were never
         told either way); a new ``since``, or the table caught up, reads them again.
 

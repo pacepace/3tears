@@ -364,7 +364,7 @@ async def test_a_commit_names_every_state_its_files_rows_are_of_marked_complete_
 
 
 def test_a_record_marked_complete_naming_no_state_reloads_nothing_and_only_unknown_scopes_are_none() -> None:
-    """Flips if a record marked complete that names no state (a commit whose files held no row: sweep row C4) reads as
+    """Flips if a record marked complete that names no state (a commit whose files held no row) reads as
     unknown (None, which a copy reloads as the whole table) instead of empty, or if scopes not known complete stop
     reading as None."""
     assert complete_scopes([EVERY_STATE_NAMED]) == (), "known complete, no state written: nothing to reload"

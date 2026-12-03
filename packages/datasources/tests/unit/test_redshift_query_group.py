@@ -1,4 +1,4 @@
-"""every statement :class:`RedshiftDriver` sends carries a fixed warehouse label of its kind (sweep R29).
+"""every statement :class:`RedshiftDriver` sends carries a fixed warehouse label of its kind.
 
 Redshift's ``query_group`` "Applies a user-defined label to a group of queries ... This label is captured in the
 query logs", so one query of the warehouse's history shows which statements were ours and of what kind. These pin

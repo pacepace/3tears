@@ -89,25 +89,26 @@ only beside ``unconfirmed_delta_file``; a reader built before it ignores it (an 
 file, as before ruling C).
 
 **A stopped load's record says exactly what landed** (stored as ``unconfirmed_outcome``, read as
-:attr:`EpochChange.unconfirmed_outcome` and, parsed, :attr:`EpochChange.load_outcome`; sweep rows H2 and F1,
-2026-12-03). Beside ``unconfirmed_delta_file`` on the record the hub writes after a load stopped, the hub's
-``L3LoadOutcome``: ``rows_committed``, ``whole_files``, ``stopped_file``, ``stopped_file_rows``, ``rows_in_doubt``,
+:attr:`EpochChange.unconfirmed_outcome` and, parsed, :attr:`EpochChange.load_outcome`). Beside
+``unconfirmed_delta_file`` on the record the hub writes after a load stopped, the hub's ``L3LoadOutcome``:
+``rows_committed``, ``whole_files``, ``stopped_file``, ``stopped_file_rows``, ``rows_in_doubt``,
 ``not_started_from`` (:class:`~threetears.core.backends.protocol.LoadOutcome`). Only ``rows_in_doubt`` is unknown. The
 writer confirms a file whose outcome says nothing landed (none committed, none in doubt) as empty, reading nothing from
 L3. Named only beside ``unconfirmed_delta_file``; a reader built before it ignores it, and an outcome absent or not read
 whole is today's reading: the file confirmed from L3 by key.
 
 **A run deleted names each prefix's delete epoch** (stored and read as ``run_deleted_at``, :attr:`EpochChange
-.run_deleted_at`; sweep row F20, 2026-12-03). A whole-table record of key prefixes naming no file is either a run
-deleted (its run markers: :mod:`~threetears.core.ddl.run_markers`) or an older writer's load, and a copy of a table
-that opts in to delta files cannot tell them apart, so it refuses it and reloads the table from the next full. The
-record of a run deleted that a dead writer's window held (:mod:`~threetears.core.collections.lost_writes`) now names,
-one per prefix and in its order, the epoch of the prefix's newest run marker it read. L3 hides every row under a
-prefix stamped below a newer marker of it (the run markers' own read rule), so a follower holding its rows' epochs
-removes exactly those rows under each prefix, from its own copy, reading nothing; rows stamped at or above it (written
-again after the delete) stay, whatever order the records come in. A field of its own, never a new ``reason``: a reader
-built before it ignores it and reads the record as today (a copy of an opted-in table refuses it and reloads; any
-other follower drops the prefixes). Named only on a whole-table record of prefixes with no file and no reason; one
+.run_deleted_at`). A whole-table record of key prefixes naming no file is either a run deleted (its run markers:
+:mod:`~threetears.core.ddl.run_markers`) or an older writer's load, and a copy of a table that opts in to delta files
+cannot tell them apart, so it refuses it and reloads the states its prefixes name from the next full. The record of a
+run deleted that a dead writer's window held (:mod:`~threetears.core.collections.lost_writes`) now names, one per
+prefix and in its order, the epoch of the prefix's newest run marker it read. L3 hides every row under a prefix stamped
+below a newer marker of it (the run markers' own read rule), so a follower holding its rows' epochs could remove
+exactly those rows under each prefix from its own copy, reading nothing, and keep rows stamped at or above it (written
+again after the delete) whatever order the records come in. No follower does yet: this is the record half alone, and
+every reader, this one included, reads the record as before (a copy of an opted-in table refuses it and reloads; any
+other follower drops the prefixes); ``docs/design-pod-delta-files.md`` decision 56 says what the reading half needs. A
+field of its own, never a new ``reason``, so a reader built before it ignores it. Named only on a whole-table record of prefixes with no file and no reason; one
 that does not read whole (not a count a prefix) is read as none, today's reading.
 """
 
@@ -627,7 +628,7 @@ def complete_scopes(scopes: Sequence[str] | None) -> tuple[str, ...] | None:
 
     The mark alone (a commit whose delta files hold no row and no delete marker, so it wrote no state, and touched none)
     is empty: known complete, nothing to reload. None is only "not known", which a reader reads as the whole table
-    (sweep row C4, 2026-12-03: such a record widened a copy's reload to the table).
+    (2026-12-03: such a record widened a copy's reload to the table).
 
     :param scopes: the record's scopes (:attr:`EpochChange.scopes`)
     :ptype scopes: Sequence[str] | None

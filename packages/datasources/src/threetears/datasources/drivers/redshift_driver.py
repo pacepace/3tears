@@ -539,8 +539,8 @@ class _StatementDeadline:
     The ``SET LOCAL statement_timeout`` a statement runs under is read from this at the moment it is sent, not
     when the statement was asked: the wait for a connection, a login (up to ``connect_timeout_seconds`` behind the
     credential's other logins), the session setup and the bridge's queue all come before it, and every second of
-    them spent would otherwise be a second the statement could run on in the warehouse after its caller left
-    (sweep R29). Redshift's ``statement_timeout`` "includes planning, queueing in workload management (WLM), and
+    them spent would otherwise be a second the statement could run on in the warehouse after its caller left.
+    Redshift's ``statement_timeout`` "includes planning, queueing in workload management (WLM), and
     execution time", so a statement sent under what is left ends within about a second of the caller's deadline,
     queued or running.
 
@@ -684,13 +684,13 @@ _CANCEL_TIMEOUT_SECONDS = 5.0
 
 #: a statement that has waited this long for one of the driver's own connections (the connection semaphore) is
 #: logged while it still waits, and again when it gets one. WHY: the semaphore had no bound and no log line, so an
-#: export queued behind this worker's other reads waited minutes unseen (sweep H6, 2026-12-02: 1,000-row exports took
+#: export queued behind this worker's other reads waited minutes unseen (2026-12-02: 1,000-row exports took
 #: 205-246 s); a few seconds is already far past a free connection's wait (none), and short of every statement deadline
 _CONNECTION_WAIT_NOTICE_SECONDS = 5.0
 
 #: the warehouse label (``query_group``) of each kind of statement this driver sends, so one query of the warehouse's
 #: history (``sys_query_history.query_label``, ``stl_query.label``, ``stv_inflight``) shows what we ran and of what
-#: kind, without request data. WHY (sweep R29): exports failed waiting in a warehouse queue our own abandoned
+#: kind, without request data. WHY: exports failed waiting in a warehouse queue our own abandoned
 #: statements may have filled, and nothing on the warehouse side said which statements were ours. Fixed labels only,
 #: never request data; each at most 15 characters, the width ``stv_inflight`` keeps (stl_query keeps 30). A label
 #: also routes a statement to a WLM queue that lists it as a query group; none of these names one unless the
@@ -808,8 +808,8 @@ def _get_cancelled_on_leave_counter(meter: Any = None) -> Any:
     it was stopped, its host gave up on it), with ``outcome``: ``terminated`` (``pg_terminate_backend`` ended its
     session on the warehouse), ``terminate_failed`` (the terminate did not finish or failed: the statement may run
     on until its ``statement_timeout``), or ``no_pid`` (its session's backend pid was never read, so nothing could
-    reach it on the warehouse). WHY: a statement left running fills the warehouse's queue for every caller after it
-    (sweep R29), so how many we leave, and how many we could not stop, is measured, not assumed.
+    reach it on the warehouse). WHY: a statement left running fills the warehouse's queue for every caller after it,
+    so how many we leave, and how many we could not stop, is measured, not assumed.
 
     :param meter: the meter a driver was handed (``RedshiftDriver(meter=)``), the counter made on it; None for the
         drivers' shared meter, the counter made once
@@ -1813,7 +1813,7 @@ class RedshiftDriver(Driver):
     async def _abort_checkout(self, checkout: _Checkout) -> None:
         """terminate the checkout's backend, close its socket, and poison it: a cancel that reached a running statement.
 
-        The caller left a statement that was sent (R29): the terminate goes first, while the session is still the
+        The caller left a statement that was sent: the terminate goes first, while the session is still the
         one the statement runs in, then the socket is closed; each is bounded by the cancel bound. Every such
         statement is one count of ``datasource.driver.statement.cancelled_on_leave`` by outcome, and one the
         warehouse may still be running (no pid, or a terminate that failed) is a WARNING naming its pid, which is
@@ -2046,7 +2046,7 @@ class RedshiftDriver(Driver):
 
         WHY a bound: the semaphore is sized to ``connection_cache_size``, so the (cache_size + 1)th statement waits
         here, before its warehouse ``statement_timeout`` has started, and it used to wait with no bound and no log
-        line -- unseen, while the caller's own deadline ran out (sweep H6). Now the wait counts against the
+        line -- unseen, while the caller's own deadline ran out. Now the wait counts against the
         statement's deadline: past it, the statement is refused :class:`DriverConnectionWaitError` (nothing ran, so
         the host answers ``DATASOURCE_BUSY`` and the caller may ask again). A wait past
         ``connection_wait_notice_seconds`` (:data:`_CONNECTION_WAIT_NOTICE_SECONDS` by default) is logged while it waits and when it ends, with how many were ahead,
@@ -3030,7 +3030,7 @@ class RedshiftDriver(Driver):
         except asyncio.CancelledError:
             # the caller left while the statement or a chunk was in flight: the same cancel path as every other
             # statement (terminate on the warehouse, then close, counted), which poisons the checkout. it used to
-            # close the socket only, which leaves the statement running on the warehouse (R29)
+            # close the socket only, which leaves the statement running on the warehouse
             await self._cancel_checkout(checkout)
             raise
         except Exception:

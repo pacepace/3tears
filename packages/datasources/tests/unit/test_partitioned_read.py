@@ -659,7 +659,7 @@ async def _read_one_batch(
 
 
 class TestOnlyThePartThatFailedIsReadAgain:
-    """sweep R26/R27: a part that moved, a page over-full or a page too large for one reply is read again on its own,
+    """a part that moved, a page over-full or a page too large for one reply is read again on its own,
     after a wait that doubles; the batch's other parts are kept, not read again."""
 
     @pytest.fixture

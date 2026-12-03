@@ -1,5 +1,5 @@
 """``ScopeEpochs._read_changed`` continues a scope leg that filled its half page past the statement's last row, never
-reading the leg again from its start (sweep R15). Run against a real table (:mod:`scope_epochs_db`)."""
+reading the leg again from its start. Run against a real table (:mod:`scope_epochs_db`)."""
 
 from __future__ import annotations
 

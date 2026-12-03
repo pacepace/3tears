@@ -63,7 +63,7 @@ async def test_a_loads_intent_record_names_its_file_unconfirmed_beside_its_loadi
 
 async def test_a_stopped_loads_record_carries_its_outcome_beside_its_unconfirmed_file() -> None:
     """Flips if the log's source drops the hub's outcome of a stopped load (what landed, what is in doubt): the writer
-    then confirms a load that committed nothing by reading its request's keys from L3 (sweep rows H2 and F1)."""
+    then confirms a load that committed nothing by reading its request's keys from L3."""
     bus = FakeNatsClient()
     source = EpochGenerationSource(bus)
     await source.start_log()
@@ -93,7 +93,7 @@ async def test_a_stopped_loads_record_carries_its_outcome_beside_its_unconfirmed
 
 async def test_a_run_deleteds_record_carries_each_prefixs_delete_epoch() -> None:
     """Flips if the log's source drops a run deleted's delete epochs (one a prefix): a copy of a table that opts in to
-    delta files then cannot tell the record from an older writer's load and reloads the table whole (sweep row F20)."""
+    delta files then cannot tell the record from an older writer's load and reloads the table whole."""
     bus = FakeNatsClient()
     source = EpochGenerationSource(bus)
     await source.start_log()

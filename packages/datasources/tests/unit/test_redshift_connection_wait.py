@@ -1,7 +1,7 @@
 """a statement's wait for one of :class:`RedshiftDriver`'s own connections is bounded, counted, logged and measured.
 
 The driver's connection semaphore (sized to ``connection_cache_size``) makes the (cache_size + 1)th statement wait
-before its warehouse ``statement_timeout`` starts. That wait had no bound and no log line (sweep H6): an export queued
+before its warehouse ``statement_timeout`` starts. That wait had no bound and no log line: an export queued
 behind the worker's other reads waited minutes unseen. These pin that the wait
 
 - ends at the statement's own deadline with :class:`DriverConnectionWaitError` (a ``DriverPoolBusyError``: nothing
@@ -206,7 +206,7 @@ async def test_a_long_wait_is_logged_with_how_many_were_ahead_and_measured(caplo
 
 @pytest.mark.asyncio
 async def test_a_slow_login_counts_against_the_statements_timeout() -> None:
-    """the SET LOCAL is read from the caller's deadline when it is sent: a 1.5 s login leaves 9 s of 10 (R29).
+    """the SET LOCAL is read from the caller's deadline when it is sent: a 1.5 s login leaves 9 s of 10.
 
     Nothing waits on the semaphore here; the login alone takes the time. The old driver read the timeout once the
     semaphore was held, before the login, and sent all 10 s: the statement could run on in the warehouse for as long

@@ -708,7 +708,7 @@ async def test_a_trigger_advanced_tables_write_tells_the_copy_its_keys_at_the_co
     assert told == [(1, None)], "a commit no broker reply named was told an epoch"
 
 
-# --- a stopped load's record says exactly what landed (sweep rows H2 and F1, 2026-12-03) -------------------------------
+# --- a stopped load's record says exactly what landed -------------------------------
 
 #: the hub's L3LoadOutcome of a load that stopped in its first file with nothing committed and no COMMIT in doubt
 _NOTHING_LANDED = {
@@ -823,7 +823,7 @@ async def test_the_hubs_advance_takes_the_outcome_and_hands_it_only_to_a_source_
     assert older.unconfirmed == [_FILE]
 
 
-# --- a run deleted names each prefix's delete epoch (sweep row F20, 2026-12-03) -----------------------------------------
+# --- a run deleted names each prefix's delete epoch -----------------------------------------
 
 _RUNS = [{"join_state_code": "CA", "run_id": "run9"}, {"join_state_code": "CA", "run_id": "run10"}]
 _DELETED_AT = [7 << 40, 9 << 40]

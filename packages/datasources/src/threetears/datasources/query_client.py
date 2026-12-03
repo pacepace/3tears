@@ -1866,7 +1866,7 @@ CHANGED_READ_ATTEMPTS: Final = 3
 
 #: the wait before the first re-read of a relation (or part) that changed while it was read; each later wait doubles
 #: (1 s, then 2 s). WHY: the re-read used to follow at once, so a read crossing an upload still in flight met the same
-#: upload again and spent its attempts inside it (sweep R26); a short, growing wait lets the upload land first
+#: upload again and spent its attempts inside it; a short, growing wait lets the upload land first
 _CHANGED_READ_BACKOFF_SECONDS: Final = 1.0
 
 
@@ -2742,8 +2742,8 @@ async def _pages(
         size = ceiling = remembered
     # the first whole page under a byte cap is measured, and the pages after it ask what one reply carries
     measured = False
-    # whether a page has been measured against the reply budget since the last refusal (RESULT_TOO_LARGE). WHY (sweep
-    # R27): after halving, the pager grew back to its asked size and, over rows that are all wide, was refused again,
+    # whether a page has been measured against the reply budget since the last refusal (RESULT_TOO_LARGE). WHY:
+    # after halving, the pager grew back to its asked size and, over rows that are all wide, was refused again,
     # the warehouse work of every refused page discarded. Now the first whole page after a refusal sizes the rest from
     # its bytes per row and the reply budget, and the next read of the relation starts there
     fitted = True

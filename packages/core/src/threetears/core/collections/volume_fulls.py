@@ -1728,9 +1728,8 @@ class VolumeFulls:
         """a per-run table's runs over every part of its entry (:data:`START_PLAN_SCHEMA`), in the parts' order.
 
         A part whose runs are not ranges of it is planned as one range of all its rows, newest and first
-        (:meth:`part_plan`'s ``whole``): that one part loads whole in the first steps, never the table. Why (F15, sweep
-        of 2026-12-03): one such part made the whole table load whole, every run of every state, with no newest first
-        and no back fill.
+        (:meth:`part_plan`'s ``whole``): that one part loads whole in the first steps, never the table. Why: one such
+        part made the whole table load whole, every run of every state, with no newest first and no back fill.
 
         :return: the plan; None only for an entry with no part planned (never, today: kept for the caller's contract)
         :raises FileNotFoundError: when a part is not on the volume

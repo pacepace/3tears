@@ -16,12 +16,12 @@ reload still waiting at a replay's end is counted as well. Once a reload: a seco
 a wait already counted under the same why is the same reload; one of another kind (a lost file while a reset waits)
 counts too.
 
-**A lost log's reload is counted when it lands, as what it was** (sweep C6, 2026-12-03). The copy reloads only the parts
+**A lost log's reload is counted when it lands, as what it was**. The copy reloads only the parts
 of the writer's recovered full it does not already hold as they are, which it knows only once the full is published:
 :data:`LOST_LOG` when it reloaded every part, :data:`LOST_LOG_PARTS` when it reloaded some (the number in its WARNING
 line), nothing when it reloaded none. While it waits, the copy's status says so (``waiting_for_full``). A table whose
 change notes name a whole-table write it cannot walk past is reloaded and counted the same way, as :data:`NOTES_WHOLE`
-or :data:`NOTES_WHOLE_PARTS` (sweep R12, 2026-12-03).
+or :data:`NOTES_WHOLE_PARTS`.
 """
 
 from __future__ import annotations

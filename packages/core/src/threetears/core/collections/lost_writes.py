@@ -28,9 +28,10 @@ window as their bracket, which each follower pages from the same read (``l3.note
 :func:`~threetears.core.collections.change_notes.noted_keys_page`) and evicts exactly. A run deleted in the window (its
 run marker, :mod:`~threetears.core.ddl.run_markers`) is re-recorded whole by its prefixes: the ONE whole change this
 module records, and only for the window's own deletes. Its record names each prefix's delete epoch beside the prefix
-(``EpochChange.run_deleted_at``: L3 hides every row under it stamped below), so a follower holding its rows' epochs
-removes exactly those from its own copy, reading nothing, where a copy of a table that opts in to delta files used to
-refuse the record and reload the table whole (sweep row F20, 2026-12-03). The window's whole changes are recorded
+(``EpochChange.run_deleted_at``: L3 hides every row under it stamped below). No follower reads the field yet: a copy of
+a table that opts in to delta files still refuses the record and reloads the states its prefixes name from the
+writer's next full, and any other follower drops the prefixes (``docs/design-pod-delta-files.md`` decision 56 says
+what the reading half needs). The window's whole changes are recorded
 before its named or bracketed rows: a follower that clears a prefix at its record's epoch then reads the rows the
 window wrote again after it at a later epoch, never the other way round.
 
@@ -101,7 +102,7 @@ _STALE_SECONDS: Final = 30.0
 _BEAT_PREFIX: Final = WRITER_BEAT_KEY_SCOPE
 
 #: the longest a dead writer whose window failed in part waits before its next try: the wait doubles from one beat
-#: (:data:`_BEAT_SECONDS`) a failure, up to this. Why (sweep F21, 2026-12-03): a table that kept failing had every pass
+#: (:data:`_BEAT_SECONDS`) a failure, up to this. Why: a table that kept failing had every pass
 #: (each beat) announce the whole window again, every other table of it too: each such advance costs every follower a
 #: re-read of the window's keys, and a window holding a run deleted a whole reload of that table by every copy
 _RECOVERY_RETRY_MAX_SECONDS: Final = 60.0
@@ -338,7 +339,7 @@ async def _changes_of(
         if too_many:
             break
     # first, before the rows: a follower clearing a run's prefixes at their record's epoch then reads every row the
-    # window wrote again under them at a later one (sweep row F20)
+    # window wrote again under them at a later one
     advances = [_Advance(tenant=change.tenant, whole=change) for change in whole]
     if not too_many:
         if named:
