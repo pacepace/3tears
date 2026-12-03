@@ -67,6 +67,54 @@ vectors `file_set_clears_vectors` are unchanged.
 
 **Upgrade:** none. A record without the field reads as before.
 
+### core, nats: an owed file of a bracket holds its table's cleanup until its owner confirms it
+
+**New:** a table of cleanup holds, `threetears.core.collections.owed_holds`. It is `OWED_FILES_TABLE`
+(`threetears_owed_files`), declared as `OWED_FILES_SCHEMA` in each owner's own schema, beside
+`threetears_cleanup_progress`. Its key is `(table_name, s_min, file)`, plus `s_max`. One row is one owed `keys` file
+of a bracket (`s_min` and `s_max` set) that its owner has not written yet. The owner reads that bracket through the
+restore index when it writes the file, so cleanup must keep those versions.
+
+- `hold_owed_file(pool, schema, table, *, file, s_min, s_max)` inserts the row, idempotent by its key. Lost-write
+  recovery (`announce_window`) calls it right after the append that names a bracket's file, never before. `cleared`
+  files and `keys` files of named rows or prefixes read nothing from L3 and get no row. A log restore
+  (`finish_restore`) names no bracket, so it writes none.
+- `confirm_owed_file(pool, schema, table, *, file, s_min) -> bool` removes the row: one delete by the whole key.
+- `release_owed_files(pool, schema, table) -> int` removes every row of a dropped table: one delete by `table_name`.
+  Nothing else frees a hold. There is no time limit.
+- `oldest_owed_epoch(pool, table, *, holds=OWED_FILES_TABLE) -> int | None` reads the oldest row's `s_min`: one
+  statement by the key's `table_name` prefix, in key order, at most two rows (a page of one and its look past it).
+
+`QuietCleanup` takes `owed_files=OWED_FILES_TABLE` (None only for a schema no owed file ever names). Each table is
+cleaned to `min(F, cleanup_floor(s_min))` of its oldest hold. The hold is read once a table a pass, and only when the
+table is behind F. A held table stops alone; the others are cleaned to F. New gauges by table:
+`threetears_quiet_cleanup_owed_hold` (1 while held below F) and `threetears_quiet_cleanup_owed_hold_lag_ms` (how far
+below F). Measured on DuckDB with 10,000 holds of the table, 10,000 of another and 20,000 versions: the hold check was
+one statement answering two rows.
+
+**New (nats):** the hub door for the confirm, `threetears.nats.owed_file_requests`, on
+`Subjects.hub_owed_file_written()` (`{ns}.hub.owed.file.written`; tool pods publish it, the hub subscribes).
+`report_owed_file_written(nats_client, *, identity_token, table, file, s_min)` sends an `OwedFileWrittenRequest`
+and answers an `OwedFileWrittenReply` (`removed` says whether this request removed the hold). Errors:
+`OwedFileRequestError`, `OwedFileRequestRefusedError`, `OwedFileRequestUnavailableError`;
+`OWED_FILE_REQUEST_ERROR_CODES` (`INVALID_REQUEST`, `IDENTITY_REFUSED`, `CONFIRM_FAILED`, the last retryable);
+`DEFAULT_OWED_FILE_REQUEST_TIMEOUT_SECONDS` (5 s). The request names no schema.
+
+**Consumers:**
+
+- every schema whose tables `QuietCleanup` cleans declares `OWED_FILES_SCHEMA` beside `CLEANUP_PROGRESS_SCHEMA`, or
+  passes `owed_files=None` when no owed file names its tables (the hub's own schema). Without it, cleanup fails on the
+  missing table.
+- the hub answers `hub_owed_file_written`: it verifies the token as a tool pod's and calls
+  `confirm_owed_file(pool, <the verified pod's schema>, table, file=, s_min=)`. It calls `release_owed_files` when it
+  drops a pod's table. Its lost-write recovery already inserts the rows (inside `announce_window`), into the owner's
+  schema, so that schema must hold the table.
+- a pod that writes a bracket's owed file calls `report_owed_file_written` with the record's table, file and `s_min`
+  once the file is confirmed, and again on its next pass if the hub did not answer.
+
+**Upgrade:** create `threetears_owed_files` in each owner's schema (`OWED_FILES_SCHEMA.create_statements`) before
+the new cleanup runs.
+
 ### core: a running writer that hears a reset naming no file fails its fold as the start does
 
 **Changed:** a running writer's delta list walk (`DeltaFolds`) that meets a whole-table reset record naming no file

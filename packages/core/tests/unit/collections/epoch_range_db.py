@@ -14,6 +14,7 @@ from typing import Any, Final
 
 import duckdb
 
+from threetears.core.collections.owed_holds import OWED_FILES_TABLE
 from threetears.core.collections.schema_backed import BIGINT_TYPE, STRING_TYPE, Column, TableSchema
 from threetears.core.ddl.row_epoch import ROW_STAMPED, row_versions
 from threetears.core.ddl.run_markers import RUN_MARKERS_TABLE
@@ -105,6 +106,11 @@ class RangeDb:
         self._conn.execute(f"CREATE TABLE {schema}.{EPOCHS} (scope TEXT, last_epoch BIGINT)")
         self._conn.execute(
             f"CREATE TABLE {schema}.{RUN_MARKERS_TABLE} (table_name TEXT, scope TEXT, prefix TEXT, epoch BIGINT)"
+        )
+        # the owner's owed-file holds (owed_holds): the one table a lost-write recovery writes, a row a bracket's file
+        self._conn.execute(
+            f"CREATE TABLE {schema}.{OWED_FILES_TABLE} (table_name TEXT, s_min BIGINT, file TEXT, s_max BIGINT, "
+            "PRIMARY KEY (table_name, s_min, file))"
         )
         self.schemas.append(schema)
 
@@ -251,15 +257,32 @@ class RangeDb:
             return [{"v": "PostgreSQL 16"}]
         return await self._db.fetch(query, *args)
 
+    def holds(self, schema: str = SCHEMA) -> list[tuple[str, int, str, int]]:
+        """the owed-file holds ``schema`` keeps, in key order.
+
+        :param schema: the owner's schema
+        :ptype schema: str
+        :return: each hold's table, s_min, file and s_max
+        :rtype: list[tuple[str, int, str, int]]
+        """
+        rows = self._conn.execute(
+            f"SELECT table_name, s_min, file, s_max FROM {schema}.{OWED_FILES_TABLE} ORDER BY table_name, s_min, file"
+        ).fetchall()
+        return [(str(table), int(s_min), str(file), int(s_max)) for table, s_min, file, s_max in rows]
+
     async def execute(self, query: str, *args: Any) -> str:
-        """refused: a reader of an epoch range writes nothing.
+        """an insert into an owner's owed-file holds, by DuckDB; anything else refused: a reader of an epoch range
+        writes nothing else to L3.
 
         :param query: the statement
         :ptype query: str
         :param args: its parameters
         :ptype args: Any
-        :return: never
+        :return: the statement's status
         :rtype: str
-        :raises AssertionError: always
+        :raises AssertionError: for any statement but a hold's insert
         """
-        raise AssertionError(f"an epoch-range reader writes nothing to L3: {query}")
+        self.sent.append((query, args))
+        if not (query.startswith("INSERT INTO ") and f'"{OWED_FILES_TABLE}"' in query.split("(", 1)[0]):
+            raise AssertionError(f"an epoch-range reader writes nothing to L3 but an owed file's hold: {query}")
+        return await self._db.execute(query, *args)

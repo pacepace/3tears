@@ -1493,6 +1493,21 @@ class Subjects:
         return Subject(path=f"{_ns()}.hub.cache.index.moved", kind="point")
 
     @classmethod
+    def hub_owed_file_written(cls) -> Subject:
+        """request/reply subject for a tool pod telling the hub it wrote an owed delta file.
+
+        A bracket's owed ``keys`` file holds its table's quiet-time cleanup until its owner writes it
+        (``threetears.core.collections.owed_holds``); the owning pod reports it written
+        (``threetears.nats.owed_file_requests.report_owed_file_written``) and the hub removes the hold from
+        the VERIFIED pod's own schema. The pod forwards its ``identity_token``; the request names no
+        schema, so it buys reach and never authority.
+
+        :return: subject ``{ns}.hub.owed.file.written``
+        :rtype: Subject
+        """
+        return Subject(path=f"{_ns()}.hub.owed.file.written", kind="point")
+
+    @classmethod
     def hub_channel_engagement_default_resolve(cls) -> Subject:
         """request/reply subject for resolving a channel's default engagement.
 

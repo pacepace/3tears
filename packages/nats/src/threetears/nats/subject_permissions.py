@@ -2181,6 +2181,10 @@ def _tool_pod(
         # index. The hub verifies the forwarded token and purges only what the verified pod serves, so
         # this buys reach and never authority.
         str(Subjects.hub_cache_index_moved()),
+        # an owed delta file this pod owed was written: the hub removes its cleanup hold from the pod's own
+        # schema. The request names no schema; the hub takes it from the VERIFIED token, so this buys reach
+        # and never authority over another pod's holds.
+        str(Subjects.hub_owed_file_written()),
         # Path-2 consume: a consuming tool resolves an object id -> its stored
         # key (forwarding the invoking agent's identity token; the hub verifies
         # + tenant-scopes). NOT hub_object_commit -- commit is agent-side.
@@ -2511,6 +2515,8 @@ def _hub(
         str(Subjects.hub_collection_keys_purge()),
         # a tool pod's CDN-cached index moved: responds by purging that customer's cached index
         str(Subjects.hub_cache_index_moved()),
+        # a tool pod wrote an owed delta file: responds by removing its cleanup hold from the pod's own schema
+        str(Subjects.hub_owed_file_written()),
         str(Subjects.hub_channel_installs()),
         str(Subjects.namespace_discover()),
         str(Subjects.agent_register()),
