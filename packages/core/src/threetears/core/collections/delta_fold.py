@@ -228,7 +228,7 @@ from threetears.core.collections.noted_keys import NotedKeysPage, NotedKeysReade
 from threetears.core.collections.generation import GenerationSource, split_generation_token, vouched_generation
 from threetears.core.collections.schema_backed import DATETIMETZ_TYPE, TableSchema, rail_arrow_types, sql_cast
 from threetears.core.declared import whole_read
-from threetears.core.exceptions import GenerationUnavailableError
+from threetears.core.exceptions import FilelessResetError, GenerationUnavailableError
 from threetears.core.keyed import KeyBatch, read_keyed_arrow
 from threetears.core.keyset import keyset_arrow_pages, keyset_scope_pages, keyset_scope_values
 from threetears.core.backends.dialect import known_on_yugabyte
@@ -333,6 +333,15 @@ _DELETES_KEPT = counter(
 _RELEARNED = counter(
     "delta_fold_relearned_files_total",
     description="delta files a restarted writer re-learned from the NATS epoch log at its start, to fold, by table",
+    label_names=("table",),
+)
+
+#: whole-table reset records naming no file met by a writer's start, by table: each fails the start with
+#: :class:`~threetears.core.exceptions.FilelessResetError`, nothing rebuilt or read from L3 (owner, 2026-12-03)
+_FILELESS_RESETS = counter(
+    "delta_fold_fileless_resets_total",
+    description="whole-table reset records naming no file (neither a change file nor an owed one) a writer's start "
+    "met, by table: each fails the start, nothing folded past it and nothing read from L3",
     label_names=("table",),
 )
 
@@ -976,6 +985,9 @@ class DeltaFolds:
         self._inbox: tuple[_Command, ...] = ()
         #: the starts applied whose walk of the epoch log the round runs next (:meth:`_relearn`)
         self._relearning: tuple[_Started, ...] = ()
+        #: the tables whose log holds a whole-table reset naming no file (:class:`FilelessResetError`): no commit of
+        #: one is queued or folded past it in this process; a later start walks the log again
+        self._fileless: frozenset[str] = frozenset()
         #: the starts applied whose answer is the tables published once the rounds end
         self._answers: tuple[asyncio.Future[tuple[str, ...]], ...] = ()
         #: whether the round moves each quiet table's full to the log's head before it ends (:meth:`_advance_quiet`):
@@ -1168,6 +1180,13 @@ class DeltaFolds:
                         extra={"extra_data": {"table": table, "file": file}},
                     )
                 continue
+            if table in self._fileless:
+                log.error(
+                    "a commit of a table whose epoch log holds a reset naming no file is not folded: nothing is folded "
+                    "past that reset",
+                    extra={"extra_data": {"table": table, "file": file}},
+                )
+                continue
             token = told.generations.get(table)
             if token is None or split_generation_token(token) is None:
                 _ROUNDS.labels(outcome="no_generation").inc()
@@ -1333,17 +1352,29 @@ class DeltaFolds:
                 # start's rounds end with (_advance_quiet), never left for a copy to wait on
                 continue
             walk = await changes.changes_after(name, f"{held[0]}:{low}", now)
-            resets = [
-                change.token
-                for change in walk.changes
-                if change.whole_table and change.reason == RESET_REASON and change.delta_file is None
-            ]
-            if resets:
-                # a reset naming no delta file (an older writer's, or a table reset before 0.97): the table starts fresh
-                # (decision 12), its rows read from L3 once, never recovered by key as a lost log. A reset naming its
-                # file (the clear, then its rows) is re-learned below as any commit's and folded over the old parts
-                self._owe_fresh(name, "reset", detail=f"reset records {resets[:5]} since {held[0]}:{low}")
-                continue
+            fileless = next(
+                (
+                    change.token
+                    for change in walk.changes
+                    if change.whole_table and change.reason == RESET_REASON and change.delta_file is None
+                ),
+                None,
+            )
+            if fileless is not None:
+                # a reset naming neither its change file nor an owed one: every reset names its file since this release,
+                # so this one cannot be folded. Its old answer, a rebuild from L3, is deleted (owner, 2026-12-03): the
+                # start fails, nothing folded past the record, nothing read. A reset naming its file (the clear, then
+                # its rows; or the hub's owed clear) is re-learned below as any commit's and folded over the old parts
+                _FILELESS_RESETS.labels(table=name).inc()
+                self._fileless = self._fileless | {name}
+                self._queued = tuple(entry for entry in self._queued if entry[0] != name)
+                raise FilelessResetError(
+                    f"table {name!r}: the epoch log's whole-table reset record at {fileless} names no file; every "
+                    "reset names its file (a change file or an owed one) since this release, so the writer folds "
+                    "nothing past it and rebuilds nothing from L3",
+                    table=name,
+                    position=fileless,
+                )
             unnamed = [change.token for change in walk.changes if change.delta_file is None]
             if not walk.complete or unnamed:
                 self._owe_recovery(
@@ -2457,9 +2488,10 @@ class DeltaFolds:
                 )
             for started in starts:
                 await self._relearn(started.reader.generations, started.changes)
-        except (GenerationUnavailableError, OSError) as error:
+        except (GenerationUnavailableError, OSError, FilelessResetError) as error:
             # the log could not be read, or a list could not be begun on the volume: handed to the starts waiting,
-            # which raise it, and the writer's start is tried again
+            # which raise it, and the writer's start is tried again. A reset naming no file is handed on the same way:
+            # its start fails, and nothing is folded or rebuilt
             answers, self._answers = self._answers, ()
             self._starting = None
             for answer in answers:

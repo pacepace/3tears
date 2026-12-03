@@ -18,6 +18,7 @@ __all__ = [
     "DataLayerUnavailableError",
     "DataVersionNotReadyError",
     "DataVersionSupersededError",
+    "FilelessResetError",
     "GenerationNotCommittedError",
     "L2LostError",
     "GenerationUnavailableError",
@@ -113,6 +114,35 @@ class SplitTenancyError(TypeError):
     carrying an epoch whose restored records its own reader would never read (``TENANT_BY_SCHEMA`` over a schema
     declaring none: restored on ``_all``, read under ``s-<schema>``), is refused here, before anything is keyed.
     """
+
+
+class FilelessResetError(PicklesWhole, Exception):
+    """Raised when a writer folding a table's delta files meets a whole-table reset record that names no file.
+
+    Every reset names its file since this release: a writer's own reset its change file (the clear, then its rows), the
+    hub's an owed file its owner writes. A record naming neither cannot be folded, and the old answer (rebuild the
+    table from L3 at the writer's start) is deleted (owner, 2026-12-03): the writer's start fails with this error,
+    counted (``delta_fold_fileless_resets_total``), nothing folded past the record and nothing read from L3.
+
+    :ivar table: the table
+    :ivar position: the record's generation token, its position in the epoch log
+    """
+
+    def __init__(self, message: str, *, table: str, position: str) -> None:
+        """record what was met.
+
+        :param message: what was met and why it is refused
+        :ptype message: str
+        :param table: the table
+        :ptype table: str
+        :param position: the record's generation token
+        :ptype position: str
+        :return: nothing
+        :rtype: None
+        """
+        super().__init__(message)
+        self.table = table
+        self.position = position
 
 
 class GenerationNotCommittedError(GenerationUnavailableError):

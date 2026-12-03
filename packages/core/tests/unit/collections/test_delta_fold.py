@@ -85,7 +85,7 @@ from threetears.core.collections.volume_fulls import (  # noqa: E402
     write_full_part,
 )
 from threetears.core.testing.published_copy import SharedCopy  # noqa: E402
-from threetears.core.exceptions import GenerationUnavailableError  # noqa: E402
+from threetears.core.exceptions import FilelessResetError, GenerationUnavailableError  # noqa: E402
 from threetears.core.keyed import ThreadedDuckDB, read_keyed_arrow  # noqa: E402
 from threetears.core.process_workers import ProcessWorkers  # noqa: E402
 from threetears.core.testing.l1_tables import TEST_L1_TABLE  # noqa: E402
@@ -1573,12 +1573,17 @@ async def test_a_column_added_in_place_starts_the_table_fresh_once_at_the_writer
     assert l3.statements == Counter({"votes": 2})
 
 
-async def test_a_reset_record_met_by_a_restarted_writer_starts_the_table_fresh_never_a_recovery_by_key(
+def _fileless_resets(table: str) -> float:
+    return REGISTRY.get_sample_value("delta_fold_fileless_resets_total", {"table": table}) or 0.0
+
+
+async def test_a_reset_record_naming_no_file_fails_a_restarted_writer_s_start_and_reads_nothing(
     tmp_path: Path, workers: ProcessWorkers
 ) -> None:
-    """Flips if a writer restarting past a reset (its record names no delta file, by design) reads it as a lost log
-    and recovers the table by key (decision 28) instead of starting it fresh (decision 12): one read from L3, counted
-    as a reset, the full holding the table as the reset left it."""
+    """Flips if a writer restarting past a whole-table reset whose record names no file (neither a change file nor an
+    owed one) rebuilds the table from L3, recovers it by key, or folds a later commit onto the old parts, rather than
+    failing its start with FilelessResetError (naming the table and the record's position) and counting it (owner,
+    2026-12-03: every reset names its file since this release)."""
     schema = _votes_schema()
     writer = _writer(tmp_path, schema, workers)
     log = _Log()
@@ -1587,18 +1592,26 @@ async def test_a_reset_record_met_by_a_restarted_writer_starts_the_table_fresh_n
     await writer.commit(_votes("TX", range(3), 2))
     log.append("votes", "inc:2", writer.files[-1])
     await writer.folds.close()
-    # an operator resets votes and reloads it while no writer runs: the reset's record names no file
+    before = _held(tmp_path, "votes")
+    # a reset whose record names no file, met while no writer runs
     log.records[("votes", "inc:3")] = EpochChange(table="votes", token="inc:3", whole_table=True, reason=RESET_REASON)
     l3 = _L3({"votes": _votes("NC", range(4), 8)}, {"votes": ("state", "geo_id")})
-    fresh, recovered = _rebuilds("reset"), _recoveries("log_lost")
+    met, fresh, recovered = _fileless_resets("votes"), _rebuilds("reset"), _recoveries("log_lost")
     writer.folds = DeltaFolds(
         tmp_path, [FoldedTable.of(schema, scope=_SCOPE)], retention="delete", copies=NO_COPIES, workers=workers
     )
-    assert await writer.folds.start(l3, _Generations({"votes": "inc:3"}), changes=log, version=6) == ("votes",)
+    with pytest.raises(FilelessResetError, match=r"'votes'.*inc:3.*names no file.*since this release") as raised:
+        await writer.folds.start(l3, _Generations({"votes": "inc:3"}), changes=log, version=6)
+    assert (raised.value.table, raised.value.position) == ("votes", "inc:3")
+    assert _fileless_resets("votes") == met + 1
+    # a commit told after the failed start is not folded past the reset
+    writer.version = 6
+    writer.tell(writer.save(_votes("OH", range(1), 9)))
+    await writer.folds.wait()
     await writer.folds.close()
-    assert _rebuilds("reset") == fresh + 1 and _recoveries("log_lost") == recovered
-    assert l3.statements == Counter({"votes": 1})
-    assert _held(tmp_path, "votes") == _sorted(_votes("NC", range(4), 8))
+    assert l3.statements == Counter(), "nothing read from L3"
+    assert _rebuilds("reset") == fresh and _recoveries("log_lost") == recovered
+    assert _held(tmp_path, "votes") == before, "nothing folded past the reset"
 
 
 async def test_a_reset_naming_its_file_is_folded_from_it_never_published_empty_or_read(

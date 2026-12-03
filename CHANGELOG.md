@@ -6,6 +6,22 @@ packages (bumped in lock-step).
 
 ## Unreleased
 
+### core: a reset that names no file fails the writer's start; nothing is rebuilt from L3
+
+**Changed:** `DeltaFolds.start` no longer rebuilds a table from L3 when the epoch log holds a whole-table reset record
+that names no file (neither a change file nor an owed one). Every reset names its file since this release (owner,
+2026-12-03). The start now raises the new `threetears.core.exceptions.FilelessResetError` (`table`, and `position`:
+the record's generation token) and counts it in `delta_fold_fileless_resets_total{table}`. Nothing is read from L3,
+and no commit of that table is queued or folded past the record in that process. A true cold start (no full holds the
+table) is unchanged: it is still the one full load. A reset that names its change file or an owed file is folded from
+that file, as before.
+
+**Consumers (the reports):** delete `_fresh_after_reset` and the path that reaches it. A start that raises
+`FilelessResetError` is an error to surface, not one to retry around.
+
+**Upgrade:** nothing stored changes. A file-less reset record still in the log at upgrade fails the writer's start
+until it is gone from the log.
+
 ### core: file sets that follow a copy (the engine, from the reports product)
 
 **New:** `threetears.core.collections.moved_keys`: what moved for a cut, read from the durable delta list by the
