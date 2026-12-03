@@ -4332,6 +4332,10 @@ class SchemaBackedCollection(BaseCollection[EntityT], Generic[EntityT]):
         ``TRUNCATE`` that fails drops and advances too, since a reply lost after the broker ran it
         leaves the table emptied; the store's failure still reaches the caller.
 
+        A table that opts in to delta files saves its reset's file first, the clear alone (the empty prefix), and its
+        record names it once the ``TRUNCATE`` ran, so a copy applies the reset from it as any change; a failed
+        ``TRUNCATE``'s record names none.
+
         :return: nothing
         :rtype: None
         :raises ValueError: when the collection has no durable store, its store cannot truncate, or
@@ -4358,19 +4362,38 @@ class SchemaBackedCollection(BaseCollection[EntityT], Generic[EntityT]):
                 f"would land after the table was emptied"
             )
         reach = WholeReach(reason=RESET_REASON)
+        # a table that opts in to delta files owes a file like any commit: the clear alone (the empty prefix), saved
+        # before the TRUNCATE and named by its record, so a copy following by key applies the reset from it (study of
+        # unknown keys, 2026-12-02, cause 2). Never named after a failed TRUNCATE: it may not have run, and a file saying
+        # "cleared" would empty every copy of a table L3 still holds; that record names none and is read as before
+        named: dict[str, str] = {}
+        if self.writes_delta_files:
+            cleared = self.table_delta()
+            cleared.clears_table()
+            named = await save_delta_files({self.table_name: cleared}, version=None)
+        truncated = False
         try:
-            await whole_read(
-                store.truncate(self.table_name, reason=RESET_REASON),
-                kind="operator_reset",
-                reason="an operator's reset empties the table in L3 with TRUNCATE; its epoch names the reset",
-                ruling="Pace 2026-11-12: operator_reset declared in code; coordinator 2026-11-12: plain truncate() retired, reset() the one caller",
-                proof="packages/core/tests/unit/collections/test_truncate.py::test_the_store_s_truncate_is_reached_only_from_an_operator_s_reset",
-            )
-        except (Exception, asyncio.CancelledError) as exc:
-            # a reply lost or timed out may still have emptied the table: drop as if it had
-            await self._drop_and_advance_after_failure("reset failed", exc, reach=reach)
-            raise
-        await self._drop_and_advance("reset", reach=reach)
+            try:
+                # the request names the file (DELTA_FILES_FIELD), so a broker that writes the record names it too
+                with naming_delta_files(named):
+                    await whole_read(
+                        store.truncate(self.table_name, reason=RESET_REASON),
+                        kind="operator_reset",
+                        reason="an operator's reset empties the table in L3 with TRUNCATE; its epoch names the reset",
+                        ruling="Pace 2026-11-12: operator_reset declared in code; coordinator 2026-11-12: plain truncate() retired, reset() the one caller",
+                        proof="packages/core/tests/unit/collections/test_truncate.py::test_the_store_s_truncate_is_reached_only_from_an_operator_s_reset",
+                    )
+            except (Exception, asyncio.CancelledError) as exc:
+                # a reply lost or timed out may still have emptied the table: drop as if it had
+                await self._drop_and_advance_after_failure("reset failed", exc, reach=reach)
+                raise
+            truncated = True
+            with naming_delta_files(named):
+                await self._drop_and_advance("reset", reach=reach)
+        finally:
+            if named:
+                # kept once the TRUNCATE ran (its record names it); else an orphan for the sweep
+                OWN_DELTA_SAVES.settled(list(named.values()), landed=truncated)
 
     async def load_files(
         self,
@@ -4951,7 +4974,13 @@ class SchemaBackedCollection(BaseCollection[EntityT], Generic[EntityT]):
         """
         registry = self.registry
         delta_file = named_delta_files().get(self.table_name)
-        from_file = registry is not None and reach is not None and bool(reach.prefixes) and delta_file is not None
+        # a reset naming its file (the clear, then its rows) is applied from it as a prefix change is: no copy reloads
+        from_file = (
+            registry is not None
+            and reach is not None
+            and (bool(reach.prefixes) or reach.reason == RESET_REASON)
+            and delta_file is not None
+        )
         # with a delta file the registry applies the epoch from it once the generation advances
         # (_advance_then_apply_file); without one it drops what the change reached here
         if registry is not None and not from_file:
@@ -5039,10 +5068,16 @@ class SchemaBackedCollection(BaseCollection[EntityT], Generic[EntityT]):
                     table=self.table_name,
                     token=token,
                     whole_table=True,
-                    prefixes=[dict(prefix) for prefix in reach.prefixes],
+                    prefixes=[dict(prefix) for prefix in reach.prefixes] or None,
+                    reason=reach.reason,
                     delta_file=delta_file,
                 )
             )
+        elif reach.reason == RESET_REASON:
+            # a reset with no generation named here: this process's own rows of the table leave its L1 whole; its copy
+            # applies the reset from the file when the change log names it, as every other pod's copy does
+            registry.drop_local_scans(self.table_name)
+            self.drop_cached_table()
         else:
             # no generation named here (a transaction's commit, whose reply names none): only this process's own rows
             # under the prefixes leave its L1. Its copy is never told the prefixes: a copy of a table that opts in
@@ -5208,8 +5243,10 @@ class SchemaBackedCollection(BaseCollection[EntityT], Generic[EntityT]):
         before the marker are refused (:meth:`CallerTransaction.enroll_reset`): the marker would hide them.
 
         When the transaction ends, whichever way, the table is settled as a reset (:meth:`settle_reset`): every cache
-        drops it, and its epoch's record names the whole table, a reset, so every following process and the fold read
-        it again as on a first start (a reset's record names no delta file).
+        drops it, and its epoch's record names the whole table, a reset. For a table that opts in to delta files the
+        record also names the commit's delta file, the clear (the empty prefix) and the rows appended after it, so every
+        following copy and the fold apply the reset from the file, as any change (study of unknown keys, 2026-12-02,
+        cause 2); for any other table, every following process reads it again as on a first start.
 
         :param conn: the caller's connection, its transaction opened by :class:`CallerTransaction`
         :ptype conn: Any
@@ -5242,6 +5279,9 @@ class SchemaBackedCollection(BaseCollection[EntityT], Generic[EntityT]):
         epoch = self._epoch_stamp(conn, "reset_table")[EPOCH_COLUMN]
         # enrolled before the write, so a reset whose outcome is unknown is settled with the rest
         transaction.enroll_reset(self, marker_epoch=epoch)
+        # a table that opts in to delta files: the commit's file names the clear (the empty prefix) before the rows
+        # appended after the marker, and the reset's record names the file (study 2026-12-02, cause 2)
+        transaction.record_reset(self)
         # the empty prefix is the whole table: the store writes the table's reset marker, never a DELETE
         written = await store.delete_prefixes(self.table_name, [{}], conn=conn, epoch=epoch)
         log.debug(

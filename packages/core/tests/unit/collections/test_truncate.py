@@ -19,6 +19,7 @@ from collections.abc import Sequence
 
 import ast
 import asyncio
+import dataclasses
 import inspect
 import uuid
 from pathlib import Path
@@ -33,6 +34,7 @@ import threetears.core
 from threetears.core.backends.protocol import DurableStore, TruncatingStore
 from threetears.core.cache.sqlite import SQLiteBackend
 from threetears.core.collections import WRITE_GENERATION, CollectionRegistry
+from threetears.core.collections.delta_files import read_delta_key_rows
 from threetears.core.collections.generation import GenerationVerdict
 from threetears.core.collections.schema_backed import (
     DATETIMETZ_TYPE,
@@ -526,3 +528,52 @@ def _callers_of(attr: str) -> list[str]:
                     ):
                         callers.append(f"{path.name}:{node.name}")
     return callers
+
+
+# --- an opted-in table's reset names its clear-only file (study of unknown keys, 2026-12-02, cause 2) -------------
+
+
+class _OptedInResults(collection_for_schema(dataclasses.replace(SCHEMA, delta_files=True))):  # type: ignore[misc]
+    write_generation = WRITE_GENERATION
+
+
+class _FileSource(_CountingSource):
+    """a generation source that records the delta file each advance names."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.files: list[tuple[str | None, str | None]] = []
+
+    async def advance_with_change(
+        self,
+        table_name: str,
+        rows: Sequence[ChangedRow] | None,
+        *,
+        keys_unknown: bool = False,
+        reason: str | None = None,
+        delta_file: str | None = None,
+    ) -> str:
+        self.files.append((reason, delta_file))
+        return await super().advance_with_change(table_name, rows, keys_unknown=keys_unknown, reason=reason)
+
+
+async def test_an_opted_in_tables_reset_names_a_clear_only_file_and_a_failed_one_names_none(
+    bus: FakeNatsClient, store: _TableStore, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Flips if an operator's reset of a table that opts in to delta files writes a record naming no file (every copy
+    then reloads the table whole), a file saying anything but the clear alone, or, when the ``TRUNCATE``'s reply is
+    lost, a record naming the file: it may not have run, and a file saying "cleared" would empty copies of a table L3
+    still holds."""
+    monkeypatch.setenv("THREETEARS_DELTA_FILES_DIR", str(tmp_path))
+    source = _FileSource()
+    pod = _Pod(bus, store, cls=_OptedInResults, source=source)
+    await pod.results.reset()
+    ((reason, name),) = source.files
+    assert reason == "reset" and name is not None
+    read = read_delta_key_rows(tmp_path / name, state_column="id", table="lsf_results")
+    assert read.prefixes == ({},) and read.rows.num_rows == 0
+
+    store.lost_reply = DataLayerUnavailableError("l3.truncate: no reply")
+    with pytest.raises(DataLayerUnavailableError, match="no reply"):
+        await pod.results.reset()
+    assert source.files[1:] == [("reset", None)]

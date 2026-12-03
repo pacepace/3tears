@@ -9,7 +9,9 @@ one commit, so no reader ever sees it empty and no ``TRUNCATE`` runs):
 - the commit is settled ONCE for the table, as a reset (the whole table), never a key at a time beside it; another
   table of the transaction is settled by key as before; another instance that appended, not held by the registry,
   drops its own table;
-- a table reset in the transaction owes no delta file: a reset's record names none.
+- a table reset in the transaction that opts in to delta files owes its file like any commit: the clear (the one
+  empty prefix), then the rows appended after the marker, the file its settle names; one whose clear was not recorded
+  is refused. A table that does not opt in owes none.
 """
 
 from __future__ import annotations
@@ -17,9 +19,14 @@ from __future__ import annotations
 from collections.abc import Mapping, Sequence
 from typing import Any
 
+from pathlib import Path
+
 import pytest
 
+from threetears.core.backends.broker_generation import named_delta_files
 from threetears.core.collections.caller_transaction import CallerTransaction
+from threetears.core.collections.delta_files import DeltaFileRefusedError, TableDelta, read_delta_key_rows
+from threetears.core.collections.schema_backed import INT_TYPE, STRING_TYPE, Column, rail_arrow_types
 from threetears.core.ddl.row_epoch import next_epoch
 
 _TABLE = "live_results"
@@ -143,3 +150,70 @@ async def test_a_reset_after_the_transaction_s_own_rows_is_refused_as_hiding_the
         transaction.enroll_all(_enrollments(collection, _rows("r1", 1)), epoch=next_epoch())
         with pytest.raises(ValueError, match="would hide\\s+them"):
             transaction.enroll_reset(held, marker_epoch=next_epoch())
+
+
+class _OptedIn(_Versioned):
+    """a versioned table that opts in to delta files, recording the files its reset's settle names."""
+
+    writes_delta_files = True
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.named: list[dict[str, str]] = []
+
+    def table_delta(self) -> TableDelta:
+        columns = (Column("race", STRING_TYPE), Column("id", INT_TYPE), Column("votes", INT_TYPE, nullable=True))
+        return TableDelta(name=_TABLE, types=rail_arrow_types(columns), key=("race", "id"))
+
+    async def settle_reset(self) -> None:
+        self.named.append(dict(named_delta_files()))
+        await super().settle_reset()
+
+
+async def test_a_reset_then_three_rows_owes_a_file_naming_the_clear_and_the_three_keys(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Flips if a reset of a table that opts in owes no file, or its file does not say the clear then exactly the three
+    keys appended after the marker, or the reset's settle (the record it writes) does not name that file: every reader
+    following by key meets "keys unknown" at the reset and starts the table again from a full."""
+    monkeypatch.setenv("THREETEARS_DELTA_FILES_DIR", str(tmp_path))
+    collection = _OptedIn()
+    held: Any = collection
+    rows = [("r1", 1), ("r1", 2), ("r2", 1)]
+    async with CallerTransaction(_Conn()) as transaction:
+        transaction.enroll_reset(held, marker_epoch=next_epoch())
+        transaction.record_reset(held)
+        transaction.enroll_all(_enrollments(collection, rows), epoch=next_epoch())
+        transaction.record_rows(held, [{"race": r, "id": i, "votes": 1} for r, i in rows], ["race", "id", "votes"])
+    name = transaction.delta_files[_TABLE]
+    assert collection.resets == 1 and collection.named == [{_TABLE: name}]
+    read = read_delta_key_rows(tmp_path / name, state_column="race", table=_TABLE)
+    assert read.prefixes == ({},)
+    assert sorted((row["race"], row["id"]) for row in read.rows.to_pylist()) == rows
+
+
+async def test_a_reset_with_no_rows_owes_a_clear_only_file(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Flips if a reset that appends nothing owes no file: a reader could not tell the table emptied from keys
+    unknown."""
+    monkeypatch.setenv("THREETEARS_DELTA_FILES_DIR", str(tmp_path))
+    collection = _OptedIn()
+    held: Any = collection
+    async with CallerTransaction(_Conn()) as transaction:
+        transaction.enroll_reset(held, marker_epoch=next_epoch())
+        transaction.record_reset(held)
+    read = read_delta_key_rows(tmp_path / transaction.delta_files[_TABLE], state_column="race", table=_TABLE)
+    assert read.prefixes == ({},) and read.rows.num_rows == 0
+    assert collection.named == [dict(transaction.delta_files)]
+
+
+async def test_a_reset_whose_clear_was_not_recorded_is_refused(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Flips if a reset of a table that opts in commits with a file naming only its rows: a reader would apply them
+    over the old table and keep every row the reset removed."""
+    monkeypatch.setenv("THREETEARS_DELTA_FILES_DIR", str(tmp_path))
+    collection = _OptedIn()
+    held: Any = collection
+    with pytest.raises(DeltaFileRefusedError, match="did not record the clear"):
+        async with CallerTransaction(_Conn()) as transaction:
+            transaction.enroll_reset(held, marker_epoch=next_epoch())
+            transaction.enroll_all(_enrollments(collection, [("r1", 1)]), epoch=next_epoch())
+            transaction.record_rows(held, [{"race": "r1", "id": 1, "votes": 1}], ["race", "id", "votes"])

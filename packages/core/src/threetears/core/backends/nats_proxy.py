@@ -1386,6 +1386,12 @@ class NatsProxyL3Backend:
         payload = self._truncate_payload(table, namespace)
         if reason is not None:
             payload["reason"] = reason
+        named = named_delta_files()
+        if named:
+            # a reset's file, saved before the request (the clear alone, the empty prefix): a broker that knows the field
+            # names it in the reset's record, as for a commit's (DELTA_FILES_FIELD); one that does not ignores it, and its
+            # record names none, read as before (expand only)
+            payload[DELTA_FILES_FIELD] = named
         subject = Subjects.l3_truncate(namespace=self.ns).path
         response = await self.nats_request(subject, payload)
         if not response.get("success", False):

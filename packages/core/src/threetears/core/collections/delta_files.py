@@ -56,7 +56,8 @@ L3 deletes those rows by prefix, and the writer cannot list them without reading
 (:attr:`TableDelta.prefixes`, the file's :data:`_PREFIXES_METADATA`): the leading key columns and their values as
 text (:func:`_prefix_text`). A copy and the fold apply such a file as L3 took it: every row they hold under each prefix
 leaves first, then the file's rows and delete markers are applied. Same result as L3, no L3 read, no delete marker a
-row.
+row. A reset names the one empty prefix, ``{}``, the whole table (:meth:`TableDelta.clears_table`): its file is the
+clear, then the rows its transaction wrote after it.
 
 **Saved before the commit, under a unique name, atomically.** The file is written under a temporary name in its
 table's directory, flushed to disk, then renamed to its own name, and the directory flushed: a reader that opens the
@@ -494,8 +495,33 @@ class TableDelta:
             named = _prefix_text(prefix)
             if not named or set(named) != set(self.key[: len(named)]):
                 raise ValueError(f"{self.name}: {dict(prefix)} is not a key prefix of {list(self.key)}")
+            if self.prefixes == ({},):
+                continue  # within the whole table's clear (clears_table): a reset's run markers beside it
             if named not in self.prefixes:
                 self.prefixes = (*self.prefixes, named)
+
+    def clears_table(self) -> None:
+        """record that the write cleared the whole table first: a reset (``reset_table``'s marker, ``reset``'s
+        ``TRUNCATE``). Named as the one empty prefix, ``{}``, in the same list a prefix clear is named in
+        (:data:`_PREFIXES_METADATA`): every key lies under it (:func:`under_prefix`, :func:`_under_texts`), so a copy and
+        the fold apply it as they apply any prefix a file clears, every row first, then the file's rows.
+
+        Why (study of unknown keys, 2026-12-02, cause 2): a reset's record named no file, so a reader following changes
+        by key met "keys unknown" at every reset and started again from a full. The empty prefix says the clear in the
+        form every reader already reads; nothing about the row format changes, and the file's bytes are the rows the
+        reset's transaction wrote after its clear plus a two-byte prefix entry.
+
+        :return: nothing
+        :rtype: None
+        :raises ValueError: when rows or other prefixes were recorded first: the clear would take them out too, which
+            the transaction did not do
+        """
+        if self.parts or (self.prefixes and self.prefixes != ({},)):
+            raise ValueError(
+                f"{self.name}: the table was cleared whole after other writes in one delta; a reset clears first, "
+                f"before any row of its transaction"
+            )
+        self.prefixes = ({},)
 
     def rows(self, rows: Sequence[Mapping[str, Any]], written: Written) -> None:
         """add rows written, each keyed by column, and the columns their write set.
