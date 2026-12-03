@@ -22,6 +22,15 @@ turn, a value no longer asked once found: at most ``asked * sum(ceil(log2(rows +
 (``arrow_keys.KEY_ORDER_MARK``): the copy's writers set it where they find the rows so (``shared_copy``'s part
 writes and merges), and a part without it is refused (``arrow_keys.PartNotInKeyOrderError``), never sorted here.
 
+**A table in another shape is refused, never answered absent** (2026-12-02). A key's part is named from the rule, so a
+table left in another shape after a rule change (still one whole part, tiered or not by run, cut by another column,
+its locator missing or naming a part it does not hold) holds no part of that name, and its keys were answered absent;
+the reports browser's delta deletes an absent key's row, so good rows were deleted. The read now proves the shape
+before it answers: the part names against the rule (``copy_parts.shape_mismatch``), the rule's columns against the
+table's, and each part it maps by its first row (its scope value names that part; a tier's run is in its runs), with
+one held part's first row read when no asked key's part is held (:attr:`KeyedCounts.sampled`). Any mismatch raises
+:class:`MisshapenTableError`.
+
 **Blocking and CPU**: run it in a worker process (``shared_copy.keyed_rows_job``), never on an event loop or a
 thread. Rows and keys are Arrow throughout; Python objects here are one a part, never one a key or a row.
 """
@@ -38,10 +47,18 @@ import pyarrow.compute as pc
 import pyarrow.ipc as ipc
 
 from threetears.core.arrow_keys import rows_at_keys, rows_taken
-from threetears.core.collections.copy_parts import Locator, PartRule, parts_of_keys, tier_of
+from threetears.core.collections.copy_parts import (
+    Locator,
+    PartRule,
+    is_pack,
+    part_name,
+    parts_of_keys,
+    shape_mismatch,
+    tier_of,
+)
 from threetears.core.frozen_state import EMPTY
 
-__all__ = ["KeyedCounts", "KeyedRows", "keyed_rows"]
+__all__ = ["KeyedCounts", "KeyedRows", "MisshapenTableError", "keyed_rows"]
 
 
 @dataclass(frozen=True, slots=True)
@@ -53,12 +70,35 @@ class KeyedCounts:
     :ivar taken: the rows taken
     :ivar located: the locator values compared finding a key's part, for a table keyed without its scope column
         (``arrow_keys.KeysAt.compared`` over the locator's parts); 0 otherwise
+    :ivar sampled: parts mapped only to read their first row, proving the table is cut as its rule says when no asked
+        key's part is held (one at most); 0 otherwise
     """
 
     parts_mapped: int
     compared: int
     taken: int
     located: int = 0
+    sampled: int = 0
+
+
+class MisshapenTableError(ValueError):
+    """a keyed read asked of a table whose parts are not the shape its rule names (a rule change the copy has not
+    re-cut it to, say): its keys cannot be answered, and are never answered absent.
+
+    :ivar table: the table
+    :ivar rule: the rule the read was given
+    :ivar found: the shape found, in words
+    """
+
+    def __init__(self, rule: PartRule, found: str) -> None:
+        super().__init__(
+            f"{rule.table}: its parts are not the shape its rule names, so its keys are refused, never answered "
+            f"absent: found {found}; rule: scope {rule.scope_column!r}, run {rule.run_column!r}, locator "
+            f"{rule.locator!r}"
+        )
+        self.table = rule.table
+        self.rule = rule
+        self.found = found
 
 
 @dataclass(frozen=True, slots=True)
@@ -66,7 +106,11 @@ class KeyedRows:
     """a keyed read's answer (:func:`keyed_rows`).
 
     :ivar rows: the rows found, of the columns asked, a part's rows in its key order, parts in name order
-    :ivar absent: the asked keys no part holds (the key's columns, as asked)
+    :ivar absent: the asked keys not held (the key's columns, as asked): each key's part, named by the rule over a
+        table proven in the rule's shape (:class:`MisshapenTableError` otherwise), searched by key without finding it,
+        or not held at all (its scope or its run holds no rows; its locator value is in no locator part), or a key
+        with a null (a part's key holds none). **Safe to treat as a delete**: a held key's row is in the part its rule
+        names and nowhere else, so a key not found there is not in the table
     :ivar counts: what the read cost
     """
 
@@ -144,6 +188,43 @@ def _located_names(rule: PartRule, keys: pa.Table, located: Sequence[pa.Table]) 
     return names, compared
 
 
+def _first_value(rows: pa.Table, column: str) -> pa.Scalar:
+    """a part's first row's value of ``column``: one value read, never the column."""
+    first = rows.column(column).slice(0, 1).combine_chunks()
+    if pa.types.is_dictionary(first.type):
+        first = first.dictionary_decode()
+    return first[0]
+
+
+def _misfit(rule: PartRule, part: str, rows: pa.Table, packs: pa.Table | None) -> str | None:
+    """how a part's first row says it is not the part its name names under ``rule``; None when it is that part. Its
+    scope value names the part (a tier's scope, :func:`~threetears.core.collections.copy_parts.tier_of`; a pack's
+    packs index entry), and a tier's run is in its runs. One row read."""
+    if not rule.split or rule.scope_column is None or not rows.num_rows:
+        return None
+    scope = _first_value(rows, rule.scope_column)
+    if not scope.is_valid:
+        return f"part {part!r}'s first row holding no {rule.scope_column}"
+    text = str(pc.cast(pa.array([scope.as_py()], scope.type), pa.string())[0].as_py())
+    named = part_name(text)
+    tier = tier_of(part)
+    if is_pack(part):
+        index = None if packs is None else pc.index_in(pa.array([named]), value_set=packs.column(0).combine_chunks())
+        at = None if index is None else index[0].as_py()
+        if at is None or packs is None or packs.column(1)[at].as_py() != part:
+            return (
+                f"pack {part!r}'s first row holding {rule.scope_column} {text!r}, which the packs index puts elsewhere"
+            )
+        return None
+    if (part if tier is None else tier[0]) != named:
+        return f"part {part!r}'s first row holding {rule.scope_column} {text!r}, which names part {named!r}"
+    if tier is not None and rule.run_column is not None:
+        run = int(pc.cast(pa.array([_first_value(rows, rule.run_column).as_py()]), pa.int64())[0].as_py())
+        if not tier[2] <= run <= tier[3]:
+            return f"tier {part!r}'s first row holding {rule.run_column} {run}, outside its runs {tier[2]}-{tier[3]}"
+    return None
+
+
 def _routed(names: pa.Array, packs: pa.Table | None) -> pa.Array:
     """each key's part with a packed scope's keys in its pack (the packs index: scope part name, pack), one hash
     lookup over the index (a row a packed scope), never over the table's rows."""
@@ -197,9 +278,19 @@ def keyed_rows(
     :rtype: KeyedRows
     :raises KeyError: for a key column ``keys`` lacks, or a column asked that the table does not hold
     :raises arrow_keys.PartNotInKeyOrderError: for a part asked, or a locator part, that does not say it is in order
+    :raises MisshapenTableError: for a table not in the shape ``rule`` names: its parts' names (``copy_parts.
+        shape_mismatch``), its columns, a mapped part's first row, its locator or packs index naming a part it does
+        not hold; never an absent answer
     :raises ValueError: for a table keyed without its scope column and no locator
     """
     key = list(rule.key)
+    shape = shape_mismatch(rule, parts)
+    if shape is not None:
+        raise MisshapenTableError(rule, shape)
+    ruled = {*key, *(column for column in (rule.scope_column, rule.run_column, rule.locator) if column is not None)}
+    lacking = sorted(ruled - set(schema.names))
+    if lacking:
+        raise MisshapenTableError(rule, f"columns {schema.names}, without the rule's {lacking}")
     missing = sorted(set(key) - set(keys.column_names))
     if missing:
         raise KeyError(f"{rule.table}: the asked keys lack key columns {missing}")
@@ -219,13 +310,18 @@ def keyed_rows(
     named = asked if len(searched) == asked.num_rows else asked.take(pa.array(searched, pa.int64()))
     by_locator = rule.scope_column is not None and rule.scope_column not in named.column_names
     located_compared = 0
-    if by_locator and located is not None:
+    through_locator = by_locator and located is not None
+    if through_locator and located is not None:
+        if parts and not located:
+            raise MisshapenTableError(rule, f"no locator part, where it holds {len(parts)} parts")
         names, located_compared = _located_names(rule, named, located)
     else:
         names = parts_of_keys(rule, named)
     names = _routed(names.combine_chunks() if isinstance(names, pa.ChunkedArray) else names, packs)
     tiers = _tiers(parts) if rule.run_column is not None else {}
     wanted: dict[str, np.ndarray] = {}
+    # a key whose part is not held: absent only once the table is proven in its rule's shape
+    unheld = False
     for name in pc.unique(names.drop_null()).to_pylist():
         picked = _picked(names, str(name))
         if name in parts:
@@ -233,6 +329,10 @@ def keyed_rows(
             continue
         held = tiers.get(str(name))
         if held is None or rule.run_column is None:
+            if through_locator or is_pack(str(name)):
+                # the version's own index (its locator, its packs index) names a part it does not hold
+                raise MisshapenTableError(rule, f"its index naming part {name!r}, which it does not hold")
+            unheld = True
             continue
         firsts, lasts, tier_names = held
         runs = np.asarray(
@@ -245,11 +345,21 @@ def keyed_rows(
         inside = (tier >= 0) & (runs <= lasts[np.clip(tier, 0, None)])
         for index in np.unique(tier[inside]):
             wanted[tier_names[int(index)]] = searched[picked[inside & (tier == index)]]
+    sampled = 0
+    if unheld and not wanted and parts:
+        first = min(parts)
+        misfit = _misfit(rule, first, _mapped(parts[first]), packs)
+        sampled = 1
+        if misfit is not None:
+            raise MisshapenTableError(rule, misfit)
     found: list[pa.Table] = []
     compared = 0
     for part in sorted(wanted):
         rows = wanted[part]
         held_rows = _mapped(parts[part])
+        misfit = _misfit(rule, part, held_rows, packs)
+        if misfit is not None:
+            raise MisshapenTableError(rule, misfit)
         hit = rows_at_keys(held_rows, asked.take(pa.array(rows, pa.int64())), key, casts)
         compared += hit.compared
         at[rows] = hit.at
@@ -258,4 +368,4 @@ def keyed_rows(
     projected = pa.schema([schema.field(column) for column in answered])
     taken = pa.concat_tables([table.cast(projected) for table in found]) if found else projected.empty_table()
     absent = asked.take(pa.array(np.flatnonzero(at < 0), pa.int64()))
-    return KeyedRows(taken, absent, KeyedCounts(len(wanted), compared, taken.num_rows, located_compared))
+    return KeyedRows(taken, absent, KeyedCounts(len(wanted), compared, taken.num_rows, located_compared, sampled))

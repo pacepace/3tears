@@ -57,7 +57,7 @@ from __future__ import annotations
 
 import hashlib
 import re
-from collections.abc import Mapping, Sequence
+from collections.abc import Collection, Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import Final, Protocol
 
@@ -87,6 +87,7 @@ __all__ = [
     "parts_by_scope",
     "parts_of_keys",
     "scope_of_part",
+    "shape_mismatch",
     "tier_of",
     "tier_part",
 ]
@@ -587,6 +588,47 @@ class Locator:
         values = newer.located[_VALUE].combine_chunks()
         kept = self.located.filter(pc.invert(pc.is_in(self.located[_VALUE], value_set=values)))
         return Locator(pa.concat_tables([kept, newer.located.cast(_LOCATED)]).combine_chunks())
+
+
+def shape_mismatch(rule: PartRule, held: Collection[str]) -> str | None:
+    """how a table's held parts, by their names, are not the shape ``rule`` names; None when they are (or none are
+    held). A table with no scope column is the one part :data:`WHOLE_PART`; a split table never holds it, and its own
+    parts (packs aside: a split table's shape at every rule) are all tiers (:func:`tier_of`) for a per-run rule and
+    none for any other.
+
+    **Why one judgement.** The copy's apply re-cuts a table whose parts are not its rule's shape
+    (``shared_copy._misshapen``), and a keyed read refuses one (``keyed_parts.keyed_rows``): a key's part is named from
+    the rule, so in another shape the read finds no such part and would answer a held key absent.
+
+    :param rule: the table's rule
+    :ptype rule: PartRule
+    :param held: the table's held part names
+    :ptype held: Collection[str]
+    :return: the shape found, in words, or None
+    :rtype: str | None
+    """
+    if not held:
+        return None
+    if not rule.split:
+        if set(held) == {WHOLE_PART}:
+            return None
+        return f"{len(held)} parts ({sorted(held)[:3]}...), where the rule holds it whole as {WHOLE_PART!r}"
+    if WHOLE_PART in held:
+        return f"one whole part {WHOLE_PART!r}, where the rule cuts it by {rule.scope_column}"
+    own = [part for part in held if not is_pack(part)]
+    tiered = [part for part in own if tier_of(part) is not None]
+    if not own or (len(tiered) == len(own) and rule.run_column is not None):
+        return None
+    if not tiered and rule.run_column is None:
+        return None
+    if len(tiered) == len(own):
+        return f"{len(tiered)} parts cut by run ({sorted(tiered)[0]}...), where the rule does not cut it by run"
+    if not tiered:
+        return (
+            f"{len(own)} parts a {rule.scope_column} not cut by run ({sorted(own)[0]}...), where the rule cuts it by "
+            f"{rule.run_column}"
+        )
+    return f"{len(tiered)} parts cut by run and {len(own) - len(tiered)} not, at once"
 
 
 def parts_of_keys(rule: PartRule, keys: pa.Table, locator: Locator | None = None) -> pa.Array:
