@@ -159,8 +159,11 @@ BEHIND_REASONS: Final[dict[str, str]] = {
     ),
     "notes_whole": (
         "the change notes since the table was last current name a whole-table write (a reset, a file load, a large "
-        "copy) whose reach they cannot say; ends when the change-note keeper's restore of the log is labelled, "
-        "otherwise at a restart. Never a read of the table"
+        "copy) whose reach they cannot say; said once a stretch of notes (a later pass answers it with no notes "
+        "read). Every commit up to the generation the follower read is what is unknown, so a full holding the "
+        "table at or past that generation brings it current; ends when the follower reloads the table from such a "
+        "full, when the change-note keeper's restore of the log is labelled, otherwise at a restart. Never a read "
+        "of the table"
     ),
 }
 
@@ -599,6 +602,10 @@ class CollectionRegistry:
         # table -> why this registry is behind on it: an epoch whose change it could not apply. It keeps
         # serving what it holds, its derived caches included, and says so (log, counter, gauge).
         self._behind: Mapping[str, str] = frozen()
+        # table -> the ``since`` whose change notes held a whole-table note (resolve_behind_from_notes): a pass asking
+        # from the same ``since`` again is answered ``notes_whole`` with no notes read. A read-only snapshot replaced
+        # whole; an entry leaves when the table is caught up
+        self._notes_whole_since: Mapping[str, datetime] = frozen()
         # names the keys of an epoch whose writer named too many rows to record, from the change notes: the bus's
         # l3.noted_keys door, taken from an L3 transport that has one (:meth:`configure`), or set
         self._noted_keys: NotedKeysReader | None = None
@@ -1798,6 +1805,16 @@ class CollectionRegistry:
         harmlessly. A whole-table note in it (a reset, a file load, a large copy) names no reach: the table stays
         behind (``notes_whole``) and is never read whole for it.
 
+        ``notes_whole`` is what every commit up to ``token`` may have changed, unknown: a full holding the table at or
+        past ``token`` (every commit up to it folded, under its incarnation) holds each of them, so a follower that
+        starts from the delta-files volume brings the table current by reloading it alone from such a full and
+        adopting the full's version as its mark (the reload a lost log takes); its next catch-up walks the log from
+        there and ends the behind. Said once a ``since``: the follower's mark does not move while behind, so every
+        later pass asked from the same ``since`` and read a bracket that only grew, holding the same whole note, and
+        got the same answer (sweep row R12, 2026-12-03). Now such a pass is answered ``notes_whole`` with no notes
+        read and no key told again (the first answer told each key before the whole note; any after it were never
+        told either way); a new ``since``, or the table caught up, reads them again.
+
         :param table_name: a table this registry is behind on
         :ptype table_name: str
         :param since: when the follower last held it current, timezone-aware
@@ -1810,6 +1827,8 @@ class CollectionRegistry:
         reader = self._noted_keys
         if reader is None:
             return "notes_unavailable"
+        if self._notes_whole_since.get(table_name) == since:
+            return "notes_whole"  # the same stretch of notes, only grown: the same whole note (docstring)
         bracket = (since - _NOTES_CLOCK_SKEW, datetime.now(tz=since.tzinfo) + _NOTES_CLOCK_SKEW)
         keys = 0
         async with aclosing(_noted_pages(reader, table_name, bracket)) as pages:
@@ -1817,6 +1836,20 @@ class CollectionRegistry:
                 if isinstance(page, str):
                     return page
                 if page.whole_table:
+                    self._notes_whole_since = with_entry(self._notes_whole_since, table_name, since)
+                    log.warning(
+                        "the change notes since a table was last current name a whole-table write: it stays behind "
+                        "until it is reloaded from a full at or past the generation read; later passes from the same "
+                        "point read no notes",
+                        extra={
+                            "extra_data": {
+                                "table": table_name,
+                                "since": since.isoformat(),
+                                "token": token,
+                                "keys_told": keys,
+                            }
+                        },
+                    )
                     return "notes_whole"
                 await self._tell_noted_page(table_name, page)
                 keys += len(page.keys)
@@ -1920,6 +1953,8 @@ class CollectionRegistry:
         :return: nothing
         :rtype: None
         """
+        if table_name in self._notes_whole_since:
+            self._notes_whole_since = without_entry(self._notes_whole_since, table_name)
         if table_name in self._behind:
             self._behind = without_entry(self._behind, table_name)
             _tables_behind().set(len(self._behind))
