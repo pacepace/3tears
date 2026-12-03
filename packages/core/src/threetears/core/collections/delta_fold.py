@@ -281,6 +281,13 @@ _REBUILDS = counter(
     label_names=("table", "why", "outcome"),
 )
 
+#: lookups a rebuild made after its publish that the volume failed (rebuild_round)
+_REBUILD_VOLUME_ERRORS = counter(
+    "delta_fold_rebuild_volume_errors_total",
+    description="lookups after a rebuild's publish (the old delta files it covers, its parts' sizes) the volume "
+    "failed: the rebuild stands, no old delta file is handed back that round, and a later rebuild lists them again",
+)
+
 #: covered delta files deleted once every copy was past them (decision 54), by table
 _DELETED = counter(
     "delta_fold_deltas_deleted_total",
@@ -2677,7 +2684,9 @@ class DeltaFolds:
         self._rebuilding = None
         # the worker unlinked every staged file, kept ones too: published, or stale under a later writer
         self._kept_reads = MappingProxyType({})
-        outcome, manifest, rebuilt, deleted, full_bytes, covered = answer
+        outcome, manifest, rebuilt, deleted, full_bytes, covered, volume_errors = answer
+        if volume_errors:
+            _REBUILD_VOLUME_ERRORS.inc(volume_errors)
         self._measured_fulls(full_bytes)
         self._doom(covered, {})
         # every ask posted while the rebuild read and published, judged against the generation each table's read began at
@@ -4107,10 +4116,12 @@ def rebuild_round(
     :param pinned: the full manifests live copies read now (``CopyPositions.pinned_fulls``), read by the owner before
         this round: every file one names is kept; None (the beats could not be read) deletes no file of the fulls
     :ptype pinned: tuple[str, ...] | None
-    :return: ``(outcome, manifest, rebuilt, deleted, full_bytes, covered)``: ``"rebuilt"`` or ``"stale"``, the
-        manifest published (or the current one), each table as ``(table, generation, rows)``, the fulls' files
-        deleted, each rebuilt table's ``(table, bytes of its parts)`` (none when stale), and, deleting, the old delta
-        files it covers, for the owner to delete once every copy is past them (decision 54)
+    :return: ``(outcome, manifest, rebuilt, deleted, full_bytes, covered, volume_errors)``: ``"rebuilt"`` or
+        ``"stale"``, the manifest published (or the current one), each table as ``(table, generation, rows)``, the
+        fulls' files deleted, each rebuilt table's ``(table, bytes of its parts)`` (none when stale), deleting, the old
+        delta files it covers, for the owner to delete once every copy is past them (decision 54), and how many of the
+        lookups after the publish (those files, the parts' sizes) the volume failed: each answered empty, the rebuild
+        still ``"rebuilt"``
     :rtype: tuple
     """
     base = Path(root)
@@ -4122,7 +4133,7 @@ def rebuild_round(
     try:
         current = current_full_manifest(base)
         if current is not None and current.term > term:
-            return ("stale", current.name, rebuilt, 0, (), ())
+            return ("stale", current.name, rebuilt, 0, (), (), 0)
         tables_now = dict(current.tables) if current is not None else {}
         for name, files, token, _ in staged:
             # its streams' files as one table, mapped, never copied
@@ -4138,29 +4149,38 @@ def rebuild_round(
             # a later writer published since this one looked: its parts are this writer's alone, named by none
             _unlink_all(base, written)
             stale = current_full_manifest(base)
-            return ("stale", stale.name if stale is not None else "", rebuilt, 0, (), ())
+            return ("stale", stale.name if stale is not None else "", rebuilt, 0, (), (), 0)
     except BaseException:
         _unlink_all(base, written)
         raise
     finally:
         _unlink_all(base, [file for _, files, _, _ in staged for file in files])
-    named = published.files() | set(kept)
-    # the previous full's manifest looked up by the volume's answer alone (volume_lookup): a volume error read as gone
-    # left its files out of ``named``, so the old delta files it still names were handed back to be deleted
-    if published.previous is not None and file_on_volume(base / ".fulls" / "manifests" / published.previous):
-        named |= FullManifest.decode((base / ".fulls" / "manifests" / published.previous).read_bytes()).files()
-    old: list[str] = []
-    # kept (decision 51): only the fulls' own old manifests and parts go, never a delta file
-    for name in config if retention == "delete" else ():
-        directory = base / name
-        if not directory.is_dir():
-            continue
-        entry = published.tables[name]
-        for path in directory.iterdir():
-            file = f"{name}/{path.name}"
-            # covered by its name (decision 53) or told before the read, never by its time on the volume
-            if path.is_file() and file not in named and (entry.covers(file) or file in told_of.get(name, ())):
-                old.append(file)
+    # after the publish, the new full current: a volume error from here on is logged and counted, never raised. Why:
+    # a raise read as a failed rebuild, so the tables it rebuilt were read whole from L3 again (as
+    # ``deletable_full_files``, which lists after its own publish)
+    try:
+        old = _old_delta_files(base, published, config if retention == "delete" else (), told_of, kept)
+    except OSError as error:
+        # NOSILENT: logged here, counted by the owner; no old delta file is handed back this round (when in doubt,
+        # keep): they stay on the volume, and a later rebuild of the table lists them again
+        log.warning(
+            "the old delta files a rebuilt full covers could not be listed: the volume failed a lookup, so none is "
+            "handed back to delete this round",
+            extra={"extra_data": {"root": root, "manifest": published.name, "error": repr(error)}},
+        )
+        old, volume_errors = [], 1
+    else:
+        volume_errors = 0
+    try:
+        sizes = _full_bytes(base, published, config)
+    except OSError as error:
+        # NOSILENT: logged here, counted by the owner; the tables' size gauges keep their last value until a round
+        # sizes them again
+        log.warning(
+            "the rebuilt full's parts could not be sized: the volume failed a lookup",
+            extra={"extra_data": {"root": root, "manifest": published.name, "error": repr(error)}},
+        )
+        sizes, volume_errors = (), volume_errors + 1
     deleted = 0
     # the fulls' own files only: the old delta files are handed back, deleted by the owner once every copy is past them
     # (decision 54)
@@ -4174,7 +4194,50 @@ def rebuild_round(
             )
             continue
         deleted += 1
-    return ("rebuilt", published.name, rebuilt, deleted, _full_bytes(base, published, config), tuple(sorted(old)))
+    return ("rebuilt", published.name, rebuilt, deleted, sizes, tuple(sorted(old)), volume_errors)
+
+
+def _old_delta_files(
+    base: Path,
+    published: FullManifest,
+    tables: Collection[str],
+    told_of: Mapping[str, frozenset[str]],
+    kept: Collection[str],
+) -> list[str]:
+    """the old delta files of ``tables`` a rebuild's published full covers (by its name, decision 53, or told before
+    its read) that neither it, its previous full nor ``kept`` names; blocking.
+
+    :param base: the delta files' root
+    :ptype base: Path
+    :param published: the manifest the rebuild published
+    :ptype published: FullManifest
+    :param tables: the rebuilt tables whose directories are listed; none when the fold keeps its files (decision 51)
+    :ptype tables: Collection[str]
+    :param told_of: each table's files told before its generation was read
+    :ptype told_of: Mapping[str, frozenset[str]]
+    :param kept: delta files never dropped
+    :ptype kept: Collection[str]
+    :return: the files, relative to the root
+    :rtype: list[str]
+    :raises OSError: when the volume fails a lookup with anything but "not there"
+    """
+    named = published.files() | set(kept)
+    # the previous full's manifest looked up by the volume's answer alone (volume_lookup): a volume error read as gone
+    # left its files out of ``named``, so the old delta files it still names were handed back to be deleted
+    if published.previous is not None and file_on_volume(base / ".fulls" / "manifests" / published.previous):
+        named |= FullManifest.decode((base / ".fulls" / "manifests" / published.previous).read_bytes()).files()
+    old: list[str] = []
+    for name in tables:
+        directory = base / name
+        if not directory.is_dir():
+            continue
+        entry = published.tables[name]
+        for path in directory.iterdir():
+            file = f"{name}/{path.name}"
+            # covered by its name (decision 53) or told before the read, never by its time on the volume
+            if path.is_file() and file not in named and (entry.covers(file) or file in told_of.get(name, ())):
+                old.append(file)
+    return old
 
 
 def _leftover_delta_files(root: Path, table: str, told: Collection[str]) -> tuple[list[str], int]:

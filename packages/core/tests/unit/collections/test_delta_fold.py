@@ -1463,6 +1463,69 @@ async def test_a_kept_rebuild_read_is_read_again_once_its_table_is_asked_for_aft
     await folds.close()
 
 
+class _RebuildsHere:
+    """the fold's worker processes, but each rebuild round run here, on the caller's thread (a seam the fold takes): a
+    test's fault on a volume lookup then reaches inside the rebuild's worker job."""
+
+    def __init__(self, inner: ProcessWorkers) -> None:
+        self.inner = inner
+
+    async def run(self, job: Any, *args: Any, inline: bool = False) -> Any:
+        return await self.inner.run(job, *args, inline=inline or job is delta_fold.rebuild_round)
+
+    async def close(self, *, wait: bool = True) -> None:
+        await self.inner.close(wait=wait)
+
+
+def _rebuild_volume_errors() -> float:
+    return REGISTRY.get_sample_value("delta_fold_rebuild_volume_errors_total") or 0.0
+
+
+async def test_a_volume_error_after_a_rebuild_published_keeps_the_rebuild_and_never_reads_l3_again(
+    tmp_path: Path, workers: ProcessWorkers, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Flips if a volume error (EIO) on the previous manifest's lookup, made after the rebuild's publish to list the
+    old delta files it covers, fails the rebuild: the new full is current, yet the table stayed owed and was read whole
+    from L3 again at the next commit. Here the rebuild stands: counted rebuilt, the error counted, and later commits
+    read nothing from L3."""
+    l3 = _l3()
+    folds = DeltaFolds(
+        tmp_path,
+        [FoldedTable.of(_votes_schema(), scope=_SCOPE), FoldedTable.of(_runs_schema(_NewestRun), scope=_SCOPE)],
+        retention="delete",
+        copies=NO_COPIES,
+        workers=_RebuildsHere(workers),  # type: ignore[arg-type]
+    )
+    assert await folds.start(l3, _Generations({"votes": "inc:7", "runs": "inc:3"}), changes=_Log(), version=12) == (
+        "runs",
+        "votes",
+    )
+    previous = current_full_manifest(tmp_path)
+    assert previous is not None and l3.statements == Counter({"votes": 1, "runs": 1})
+    looked_up = delta_fold.file_on_volume
+
+    def outage(path: Path) -> bool:
+        if path.name == previous.name:
+            raise OSError(errno.EIO, "Input/output error", os.fspath(path))
+        return looked_up(path)
+
+    monkeypatch.setattr(delta_fold, "file_on_volume", outage)
+    rebuilt, errors = _rebuilds("schema_change"), _rebuild_volume_errors()
+    folds.start_fresh("votes", why="schema_change")
+    await folds.wait()
+    current = current_full_manifest(tmp_path)
+    assert current is not None and current.previous == previous.name, "the rebuild published"
+    assert _rebuilds("schema_change") == rebuilt + 1, "the rebuild counted rebuilt, not failed"
+    assert _rebuild_volume_errors() == errors + 1, "the volume's error counted"
+    assert l3.statements == Counter({"votes": 2, "runs": 1})
+    writer = _Writer(tmp_path, _runs_schema(_NewestRun), folds)
+    for run in range(9, 12):
+        await writer.commit(_runs("TX", "pres", range(run, run + 1)))
+    assert l3.statements == Counter({"votes": 2, "runs": 1}), "a rebuilt table read whole from L3 again"
+    assert _held(tmp_path, "votes") == _sorted(_VOTES_ROWS)
+    await folds.close()
+
+
 class _StreamsL3(ThreadedDuckDB):
     """L3 as a DuckDB holding two tables of many states, each statement held a moment so reads at once overlap; keeps
     the most statements it had in flight at once."""
