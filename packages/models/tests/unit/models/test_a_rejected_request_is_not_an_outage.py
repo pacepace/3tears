@@ -73,7 +73,7 @@ class TestTheBreakerIgnoresIt:
         callback.on_chat_model_start({}, [[]])  # the probe
         assert breaker.state == CircuitState.HALF_OPEN
         callback.on_llm_error(_too_long())
-        assert breaker.state == CircuitState.CLOSED
+        assert registry.status() == {"anthropic": CircuitState.CLOSED}
         callback.on_chat_model_start({}, [[]])
 
     def test_an_outage_still_opens_it(self) -> None:
