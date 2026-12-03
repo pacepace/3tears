@@ -6,6 +6,30 @@ packages (bumped in lock-step).
 
 ## Unreleased
 
+### core: a class and its TableSchema declare one tenancy
+
+**Fixed:** a collection class's tenancy keys its live writes and its pod's reader (`PodTenants.keys_for`); its
+`TableSchema`'s tenancy is what the table's restore declaration records (`TableSchema._restore_comment`, read back by
+`table_restore._tenancy`), which the log restore and lost-write recovery key its changes by. The class already reads
+the schema's when it names none. A class that named its own could split the two: `TENANT_BY_SCHEMA` on the class over
+an epoch table whose schema names none would be restored on `_all` and read under `s-<schema>`. None exists today.
+
+**New:** `exceptions.SplitTenancyError` (a `TypeError`), raised at class definition, with how to fix it, when:
+
+- the class names a tenancy its `TableSchema` contradicts (kind or tenant column), with or without an epoch;
+- the schema carries an epoch and names none, and the class names one whose reader never reads `_all`
+  (`owner_reads`): `TENANT_BY_SCHEMA`.
+
+Not refused: a class-only `no_tenant` or tenant column over such a table (its reader reads `_all` too: the hub's
+platform tables, 3tears' `acl` and `datasources` tables), and a class-only tenancy over a table with no epoch (no
+restore declaration). The schema is not derived from the class: its DDL is rendered with no class (the hub creates a
+pod's tables from the SDK's `epoch_table_schema`).
+
+**Swept:** every collection class 3tears, the hub, the SDK and the reports agent import (their `threetears.collections`
+entry points): none is refused. No 3tears test class is refused.
+
+**Upgrade:** none. No stored form changes.
+
 ### core: an unheard write of a table the writer does not declare goes under the key its owner reads
 
 **Fixed:** `announce_unheard_writes` (a write no collection made: a migration, a rewrite in SQL) took each table's
@@ -94,7 +118,8 @@ was a schema table (`_note_untenanted`), so the recovering hub reported a tool p
 **Known, not changed:** a class that declares `tenancy` on the class but not on its `TableSchema` writes a restore
 declaration naming none, so the restore and lost writes key it `_all` while its pod reads `s-<schema>`. None exists
 today (the hub's class-only declarations are `no_tenant` or a tenant column, all in the platform schema: their
-restored records go on `_all`, which every follower of them reads). Refusing it at class definition is not built. `advance_for_write` still takes the tenancy from the classes the
+restored records go on `_all`, which every follower of them reads). Refused at class definition since
+(`SplitTenancyError`, above). `advance_for_write` still takes the tenancy from the classes the
 hub imported (the note below).
 
 ### core, epoch: an owed file is named only under the key its owner reads
