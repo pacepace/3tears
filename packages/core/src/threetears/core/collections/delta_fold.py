@@ -1393,19 +1393,33 @@ class DeltaFolds:
                 # confirmed file, holding nothing; confirmed after this, it is never folded, only doomed at its
                 # record's epoch (_doom_landed_nothing; delta_recreate's "A stopped load known to have landed nothing")
                 # or whose record saying so this process heard already, past the generation the walk read (a writer
-                # restarted while the load still ran; its registry heard the hub's record of the stop meanwhile)
+                # restarted while the load still ran; its registry heard the hub's record of the stop meanwhile).
+                # Doomed at that record's epoch, as a file heard so in steady state is: deleted, when the fold deletes,
+                # only once every copy is past the record (decision 54). Why: left out and never doomed, no path ever
+                # deleted it (the orphan sweep is ruled out, as _doom_landed_nothing says), so each writer restart
+                # during a stopped load left its file on the volume for ever
                 heard = OWN_DELTA_SAVES.records_landed_nothing
-                landed_nothing = [
-                    file
-                    for file in waiting
-                    if _landed_nothing(newest[file]) or _heard_landed_nothing(heard, file, newest[file].token)
-                ]
+                stopped: dict[str, str] = {}
+                for file in waiting:
+                    at = _heard_landed_nothing_at(heard, file, newest[file].token)
+                    if at is None and _landed_nothing(newest[file]):
+                        at = newest[file].token
+                    if at is not None:
+                        stopped[file] = at
+                landed_nothing = [file for file in waiting if file in stopped]
                 if landed_nothing:
+                    self._doom(tuple(sorted(landed_nothing)), stopped)
                     log.warning(
                         "a restarted writer left out stopped load requests' files whose records say nothing of them "
-                        "landed: nothing of them is folded and nothing waits for them",
+                        "landed: nothing of them is folded and nothing waits for them; each is deleted (retention "
+                        "delete) once every copy is past its record",
                         extra={
-                            "extra_data": {"table": name, "files": landed_nothing[:20], "count": len(landed_nothing)}
+                            "extra_data": {
+                                "table": name,
+                                "files": landed_nothing[:20],
+                                "count": len(landed_nothing),
+                                "retention": self.retention,
+                            }
                         },
                     )
                     files = {file: token for file, token in files.items() if file not in landed_nothing}
@@ -1830,14 +1844,20 @@ class DeltaFolds:
         if not self._unconfirmed:
             return
         heard = OWN_DELTA_SAVES.records_landed_nothing
-        gone = [item for item in self._unconfirmed if _heard_landed_nothing(heard, item.file, item.held_at)]
+        said = {item: _heard_landed_nothing_at(heard, item.file, item.held_at) for item in self._unconfirmed}
+        gone = {item.file: at for item, at in said.items() if at is not None}
         if not gone:
             return
-        self._unconfirmed = tuple(item for item in self._unconfirmed if item not in gone)
+        self._unconfirmed = tuple(item for item in self._unconfirmed if item.file not in gone)
+        # doomed at the record that says so, as at the start's walk: deleted (retention delete) once every copy is past
+        # it, never left on the volume for ever
+        self._doom(tuple(sorted(gone)), gone)
         log.warning(
             "a writer let go of failed load requests' files it held waiting to be confirmed: a newer record says "
-            "nothing of each landed",
-            extra={"extra_data": {"files": [item.file for item in gone[:20]], "count": len(gone)}},
+            "nothing of each landed; each is deleted (retention delete) once every copy is past that record",
+            extra={
+                "extra_data": {"files": sorted(gone)[:20], "count": len(gone), "retention": self.retention},
+            },
         )
 
     def _doom_landed_nothing(self) -> None:
@@ -3935,10 +3955,11 @@ def _landed_nothing(record: EpochChange) -> bool:
     return outcome is not None and outcome.nothing_landed
 
 
-def _heard_landed_nothing(heard: Sequence[tuple[str, str]], file: str, held_at: str) -> bool:
-    """whether ``heard`` (:attr:`~threetears.core.collections.delta_files._OwnDeltaSaves.records_landed_nothing`) holds
-    a record of ``file`` saying nothing of its load landed at an epoch past ``held_at``, of the same incarnation. An
-    epoch that does not read, or of another incarnation, is not: the file stays waiting.
+def _heard_landed_nothing_at(heard: Sequence[tuple[str, str]], file: str, held_at: str) -> str | None:
+    """the newest epoch at which ``heard`` (:attr:`~threetears.core.collections.delta_files._OwnDeltaSaves.
+    records_landed_nothing`) holds a record of ``file`` saying nothing of its load landed, past ``held_at`` and of the
+    same incarnation; None when it holds none. An epoch that does not read, or of another incarnation, is not one: the
+    file stays waiting.
 
     :param heard: each (file, epoch) heard
     :ptype heard: Sequence[tuple[str, str]]
@@ -3946,19 +3967,20 @@ def _heard_landed_nothing(heard: Sequence[tuple[str, str]], file: str, held_at: 
     :ptype file: str
     :param held_at: the epoch of the record the file is held waiting at
     :ptype held_at: str
-    :return: whether a newer record says nothing of it landed
-    :rtype: bool
+    :return: the newest such record's epoch, or None
+    :rtype: str | None
     """
     held = split_generation_token(held_at)
     if held is None:
-        return False
+        return None
+    newest: tuple[int, str] | None = None
     for name, epoch in heard:
         if name != file:
             continue
         said = split_generation_token(epoch)
-        if said is not None and said[0] == held[0] and said[1] > held[1]:
-            return True
-    return False
+        if said is not None and said[0] == held[0] and said[1] > held[1] and (newest is None or said[1] > newest[0]):
+            newest = (said[1], epoch)
+    return None if newest is None else newest[1]
 
 
 def _not_confirmed(root: Path, table: str, files: Sequence[str]) -> list[str]:

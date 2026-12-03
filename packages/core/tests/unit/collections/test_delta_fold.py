@@ -85,6 +85,7 @@ from threetears.core.collections.volume_fulls import (  # noqa: E402
 )
 from threetears.core.testing.published_copy import SharedCopy  # noqa: E402
 from threetears.core.exceptions import GenerationUnavailableError  # noqa: E402
+from threetears.core.collections.generation import split_generation_token  # noqa: E402
 from threetears.core.keyed import ThreadedDuckDB, read_keyed_arrow  # noqa: E402
 from threetears.core.process_workers import ProcessWorkers  # noqa: E402
 from threetears.core.testing.l1_tables import TEST_L1_TABLE  # noqa: E402
@@ -1985,6 +1986,103 @@ async def test_a_writer_restarted_mid_load_lets_go_of_the_load_once_its_record_s
     assert await folds.start(l3, source, changes=reader, version=16) == ()
     await current_with_nothing_open(17)
     assert l3.statements == Counter({"votes": 1, "runs": 1}), "the first start's reads alone: no recovery"
+    await folds.close()
+
+
+def _ahead(token: str) -> str:
+    """an epoch of ``token``'s incarnation far past it: a copy's beat past every record of the test."""
+    parsed = split_generation_token(token)
+    assert parsed is not None
+    return f"{parsed[0]}:{parsed[1] + 1_000_000}"
+
+
+@pytest.mark.parametrize("retention", ["delete", "keep"])
+@pytest.mark.parametrize("path", ["walk_reads_the_stop", "walk_after_the_stop_was_heard", "let_go_after_the_walk"])
+async def test_a_stopped_load_s_file_a_restarted_writer_leaves_out_is_deleted_once_every_copy_is_past_its_record(
+    tmp_path: Path, workers: ProcessWorkers, monkeypatch: pytest.MonkeyPatch, path: str, retention: DeltaRetention
+) -> None:
+    """Flips if, deleting, the file of a stopped load whose record says nothing of it landed is never deleted when a
+    restarted writer left it out (its start's walk read the stop record, or its registry heard it first) or let it go
+    after the walk (heard after): no path doomed such a file, the orphan sweep is ruled out on purpose (a copy older
+    than 0.96.6 may still read it), so every writer restart during a stopped load left its file on the volume for
+    ever. Doomed at the stop record's epoch, it is kept while a copy is behind that record and deleted once every copy
+    is past it, as a file heard so in steady state is; a fold that keeps its files (decision 51) deletes nothing."""
+    bus = FakeNatsClient()
+    source, reader = EpochGenerationSource(bus), EpochGenerationReader(bus)
+    await source.advance_with_change("votes", [ChangedRow(ids=["TX", "0"])])
+    runs_head = await source.advance_with_change("runs", [ChangedRow(ids=["TX", "pres", "1"])])
+    copies = SetCopies()
+
+    def folds_made() -> DeltaFolds:
+        return DeltaFolds(
+            tmp_path,
+            [FoldedTable.of(_votes_schema(), scope=_SCOPE), FoldedTable.of(_runs_schema(_NewestRun), scope=_SCOPE)],
+            retention=retention,
+            copies=copies,
+            workers=workers,
+        )
+
+    l3, folds = _l3(), folds_made()
+    await folds.start(l3, source, changes=reader, version=12)
+    loads = _Writer(tmp_path, _votes_schema(), folds)
+    loads.version = 13
+    loaded = loads.save(_votes("TX", range(1000, 1008), 2))
+    intent = await source.advance_with_change(
+        "votes",
+        None,
+        prefixes=[{"state": "TX"}],
+        unconfirmed_delta_file=loaded,
+        unconfirmed_writer="write-ledger.platform.hub-1",
+    )
+    await folds.close()
+    # an old copy still behind the stop record: it may yet read the file
+    copies.set({"old": {"votes": intent, "runs": _ahead(runs_head)}})
+    registry = CollectionRegistry()
+
+    async def stopped(*, heard: bool) -> str:
+        """the hub's record of the stopped load; ``heard``: by the writer process's own registry."""
+        token = await source.advance_with_change(
+            "votes",
+            None,
+            prefixes=[{"state": "TX"}],
+            unconfirmed_delta_file=loaded,
+            unconfirmed_outcome=dict(_NOTHING_LANDED),
+        )
+        if heard:
+            record = await reader.change("votes", token)
+            assert record is not None
+            await registry.apply_epoch_change(record)
+        return token
+
+    folds = loads.folds = folds_made()
+    if path == "walk_reads_the_stop":
+        # a new process: nothing heard; the walk reads the stop record as the file's newest
+        stop = await stopped(heard=False)
+        monkeypatch.setattr(delta_fold, "OWN_DELTA_SAVES", type(OWN_DELTA_SAVES)())
+        assert await folds.start(l3, source, changes=reader, version=14) == ()
+    elif path == "walk_after_the_stop_was_heard":
+        stop = await stopped(heard=True)
+        assert await folds.start(l3, _GenerationsAsOf(source, "votes", intent), changes=reader, version=14) == ()
+    else:
+        assert await folds.start(l3, source, changes=reader, version=14) == ()
+        stop = await stopped(heard=True)
+
+    async def commit(version: int) -> None:
+        """a later commit of another state, its write ended: each publishes a full that covers the file by its name."""
+        loads.version = version
+        file = loads.save(_votes("GA", range(version, version + 1), 5))
+        token = await source.advance_with_change("votes", [ChangedRow(ids=["GA", str(version)])], delta_file=file)
+        folds.committed({"votes": file}, {"votes": token}, version=version, in_flight_from=None)
+        await folds.wait()
+
+    for version in (15, 16, 17):
+        await commit(version)
+    assert (tmp_path / loaded).exists(), "a copy not past the stop record still finds the file"
+    assert loaded not in folds.unfolded, "never folded: its rows never reached L3"
+    copies.set({"old": {"votes": _ahead(stop), "runs": _ahead(runs_head)}})
+    await commit(18)
+    assert (tmp_path / loaded).exists() is (retention == "keep"), "deleted once every copy is past it, when deleting"
+    assert not {row["geo_id"] for row in _held(tmp_path, "votes")} & set(range(1000, 1008))
     await folds.close()
 
 
