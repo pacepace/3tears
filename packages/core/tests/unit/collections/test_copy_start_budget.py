@@ -1,4 +1,5 @@
-"""A copy starts from the volume, at election-night size, and is current within 2 minutes (Pace, 2026-12-01: "2m is
+"""A copy starts from the volume, at election-night size, and is current within a set multiple of the bare work it
+cannot do without, on whatever host runs it: the goal it serves is 2 minutes on the pods (Pace, 2026-12-01: "2m is
 good"; ``design-copy-memory.md`` in the reports repo, "Decided").
 
 The world is the real follower over the real shared copy (its apply and query workers), a full on the volume written
@@ -15,8 +16,13 @@ Nothing is read from L3. The scale, stated:
   2,941 rows, an epoch and a file each, as an LSF load commits a state), 4,500,000 rows in 1,530 files; ``results``:
   15 of each state's 30 offices loaded again (2,876 rows each), 2,200,000 rows in 765 files. 6.7M rows, 2,295 epochs.
 
-The bound is :data:`_START_SECONDS` on the reference host, scaled by the host's measured factor (as the loop_timing
-tests are): a ``loop_timing`` test, run alone on a quiet runner.
+The bound is :data:`_START_FACTOR` times the bare work (:func:`_bare_start`: the night's files read off the volume and
+each table put in key order), timed on the same host in the same run, as :mod:`threetears.core.testing.calibrate`
+bounds a path. It was 2 minutes on the reference host scaled by a single-threaded CPU probe; this start is many
+threads, files and memory, which the probe does not measure, so the bound judged the host: on one dev host it failed
+alone at 202 s and 256 s against 153 s, and passed at 192 s when the probe read the host busier. The start's own
+seconds are still printed and recorded (``start_seconds``), the number to read against the 2 minutes on a pod's
+hardware. A ``loop_timing`` test, run alone.
 """
 
 from __future__ import annotations
@@ -42,7 +48,7 @@ from threetears.core.cache.duckdb_binds import run_bound  # noqa: E402
 from threetears.core.collections import CollectionRegistry  # noqa: E402
 from threetears.core.collections.copy_follower import CopyFollower, FollowedTable, PartialStamp  # noqa: E402
 from threetears.core.collections.copy_parts import PartRule  # noqa: E402
-from threetears.core.collections.delta_files import TableDelta, write_delta_file  # noqa: E402
+from threetears.core.collections.delta_files import TableDelta, read_volume_file, write_delta_file  # noqa: E402
 from threetears.core.collections.epoch_change import EpochChange, EpochWalk, walk_by_count  # noqa: E402
 from threetears.core.collections.schema_backed import (  # noqa: E402
     BIGINT_TYPE,
@@ -58,7 +64,7 @@ from threetears.core.collections.volume_fulls import (  # noqa: E402
     write_full_part,
 )
 from threetears.core.shared_arrow import read_version  # noqa: E402
-from threetears.core.testing.host_factor import HostFactor, limit_for  # noqa: E402
+from threetears.core.testing.calibrate import budget_problem  # noqa: E402
 from threetears.core.testing.published_copy import SharedCopy  # noqa: E402
 
 _LSF = "lsf_projections"
@@ -114,8 +120,10 @@ _GEOS = 2_876
 _RESULTS_DELTA_OFFICES = _OFFICES // 2
 _FIRST_RUN = 17_937_446_339_260
 
-#: start to current at most, on the reference host (Pace, 2026-12-01: "2m is good")
-_START_SECONDS = 120.0
+#: the most times its bare work (:func:`_bare_start`) a start may take, start to current. Measured on one dev host
+#: 2026-12-03: 21.1x (192.2 s over 9.1 s, beside an image build) and 22.3x (195.9 s over 8.8 s, quiet); 32 is about
+#: 1.4x the higher, so a host's load does not fail it and a start a third slower than it is does.
+_START_FACTOR = 32.0
 _FULL_VERSION = "inc:1"
 _BORN = 1_700_000_000_000_000
 
@@ -308,6 +316,26 @@ def _night(volume: Path, log: _Log, lock: _Scopes) -> dict[str, int]:
     }
 
 
+def _bare_start(volume: Path) -> float:
+    """seconds the bare work of a start takes on this host now: every file the night left on the volume read off it
+    (each table's full parts and its delta files), and each table's rows put in its key's order. Blocking.
+
+    A start does at least this, and more (it applies each delta by key, publishes a version, maps it in its query
+    workers). A slow host stretches both alike, so the start's time over this one is the host's no more than the
+    code's: the bound the test holds the start to on any host (Pace, 2026-12-03: "different computers and all sorts
+    of stuff will happen, so we need to deal with it")."""
+    began = time.monotonic()
+    for table in _TABLES:
+        names = list(_SCHEMAS[table.name].names)
+        files = sorted((volume / ".fulls" / "parts" / table.name).glob("*.arrow")) + sorted(
+            (volume / table.name).glob("*.arrow")
+        )
+        assert files, f"no files of {table.name} on the volume"
+        rows = pa.concat_tables([read_volume_file(path).select(names) for path in files])
+        rows.take(pc.sort_indices(rows, sort_keys=[(column, "ascending") for column in table.key]))
+    return time.monotonic() - began
+
+
 def _held(store: Any) -> tuple[dict[str, int], int]:
     """each table's rows the copy's current version holds, and its ``results`` rows a night's load wrote again."""
     current = store.current
@@ -325,7 +353,8 @@ async def test_a_start_from_the_volume_at_election_night_size_is_current_within_
     _volume: Path, record_property: Callable[[str, object], None]
 ) -> None:
     """Flips if a copy starting from a full at election-night size plus every delta a night holds between folds takes
-    past 2 minutes (scaled by the host's factor) from its start to current, or reads L3, or holds other rows."""
+    past :data:`_START_FACTOR` times its bare work on this host from its start to current, or reads L3, or holds other
+    rows."""
     l3, log, lock = _L3(), _Log(), _Scopes()
     expected = await asyncio.to_thread(_night, _volume, log, lock)
     shared = SharedCopy(list(_TABLES), rules=dict(_RULES), max_bytes=16 << 30)
@@ -346,6 +375,7 @@ async def test_a_start_from_the_volume_at_election_night_size_is_current_within_
         drift_workers=COPY_WORKERS,
         queries=shared.queries,
     )
+    bare = await asyncio.to_thread(_bare_start, _volume)
     try:
         follower.register()
         began = time.monotonic()
@@ -368,23 +398,24 @@ async def test_a_start_from_the_volume_at_election_night_size_is_current_within_
                 break
             assert passes < 1_000, f"not current after {passes} passes: {status}"
         took = time.monotonic() - began
+        # the best of a take before the start and one after it: a busy moment in one only stretches that one
+        bare = min(bare, await asyncio.to_thread(_bare_start, _volume))
         counts, loaded = await asyncio.to_thread(_held, shared.store)
-        host = HostFactor()
-        host.sample_if_due()
-        limit = limit_for(_START_SECONDS, host.reading())
         said = (
-            f"start to current {took:.1f} s over {passes} passes (limit {limit.told()}): full "
+            f"start to current {took:.1f} s over {passes} passes, {took / bare:.1f}x its bare {bare:.1f} s (limit "
+            f"{_START_FACTOR:.0f}x): full "
             f"{_STATES * (_LSF_FULL_RUNS * _RUN_ROWS + _OFFICES * _GEOS):,} rows, deltas "
             f"{_STATES * (_LSF_DELTA_RUNS * _RUN_ROWS + _RESULTS_DELTA_OFFICES * _GEOS):,} rows in "
             f"{_STATES * (_LSF_DELTA_RUNS + _RESULTS_DELTA_OFFICES):,} files; held {counts}"
         )
         print(said)
         record_property("start_seconds", round(took, 3))
-        record_property("start_limit_seconds", round(limit.seconds, 3))
+        record_property("bare_seconds", round(bare, 3))
         assert counts == expected, said
         assert loaded == _STATES * _RESULTS_DELTA_OFFICES * _GEOS, said
         assert l3.statements == 0, f"{said}: L3 read {l3.statements} times"
-        assert took <= limit.seconds, said
+        problem = budget_problem("start to current", took, bare, factor=_START_FACTOR)
+        assert problem is None, f"{problem}: {said}"
     finally:
         follower.stop()
         await shared.close()

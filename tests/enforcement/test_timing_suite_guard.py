@@ -256,3 +256,50 @@ def test_every_gated_helper_is_named_where_a_test_s_suite_is_chosen() -> None:
         if spelled not in text
     )
     assert not unnamed, unnamed
+
+
+_PARALLEL_TESTS = """
+import pytest
+
+
+@pytest.mark.loop_timing
+def test_a_timed_bound():
+    pass
+
+
+def test_an_ordinary_test():
+    pass
+"""
+
+
+def _timing_session(pytester: pytest.Pytester, monkeypatch: pytest.MonkeyPatch, *args: str) -> pytest.RunResult:
+    """a session over one timing test and one ordinary test, with the timing plugin installed, in its own process
+    (xdist's workers need one) that imports ``tests`` from this workspace."""
+    monkeypatch.setenv("PYTHONPATH", str(Path(__file__).resolve().parents[2]))
+    pytester.makeconftest('pytest_plugins = ["tests.timing_suite"]')
+    pytester.makeini("[pytest]\nmarkers =\n    loop_timing: times apart\n")
+    pytester.makepyfile(test_parallel=_PARALLEL_TESTS)
+    return pytester.runpytest_subprocess("-p", "no:cacheprovider", "-p", "no:asyncio", "-rA", *args)
+
+
+def test_a_parallel_run_leaves_the_timing_tests_out_and_says_how_to_run_them(
+    pytester: pytest.Pytester, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Flips if a ``-n`` session runs a ``loop_timing`` test beside its other workers (measured against their load,
+    it fails where it holds alone), or leaves an ordinary test out, or leaves them out without saying how to run them."""
+    result = _timing_session(pytester, monkeypatch, "-n", "2")
+    # xdist does not total its workers' deselections, so the left-out test shows as never run
+    result.assert_outcomes(passed=1)
+    result.stdout.fnmatch_lines(["*PASSED*test_an_ordinary_test*"])
+    result.stdout.fnmatch_lines(["*left out of this parallel run*pytest -m loop_timing -n 0*"])
+    result.stdout.no_fnmatch_line("*test_a_timed_bound*PASSED*")
+
+
+@pytest.mark.parametrize("args", [(), ("-n", "0")], ids=["no -n", "-n 0"])
+def test_a_serial_run_keeps_the_timing_tests(
+    pytester: pytest.Pytester, monkeypatch: pytest.MonkeyPatch, args: tuple[str, ...]
+) -> None:
+    """Flips if a serial session, the timing suite's own, leaves a ``loop_timing`` test out."""
+    result = _timing_session(pytester, monkeypatch, *args)
+    result.assert_outcomes(passed=2)
+    result.stdout.no_fnmatch_line("*left out of this parallel run*")
