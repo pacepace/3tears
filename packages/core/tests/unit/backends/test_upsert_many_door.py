@@ -433,6 +433,24 @@ async def test_a_batch_whose_arrow_is_past_the_budget_is_halved_through_the_door
     assert _slow(SLOW_UPSERT_STATEMENT) == before
 
 
+async def test_a_raising_tables_plain_copy_past_the_budget_is_halved_through_the_door_never_json() -> None:
+    # the one halving of every door write: a plain copy's as an upsert's, never the JSON copy nor the INSERT
+    rows = [{"id": f"k{n:04d}", "n": n} for n in range(399, -1, -1)]
+    records = [(row["id"], row["n"]) for row in rows]
+    whole = len(copy_rows_arrow(["id", "n"], records).ipc)
+    half = max(len(copy_rows_arrow(["id", "n"], part).ipc) for part in (records[:200], records[200:]))
+    assert half < whole
+    hub = _Hub()
+    hub.begin["max_request_bytes"] = 64 * 1024 + half
+    before = (_slow(SLOW_UPSERT_STATEMENT), _slow("nats_proxy.copy_json"))
+    assert await _upserted(hub, "once", rows) == 400
+    assert hub.statements() == []
+    sent = [table for _body, table in hub.copies()]
+    assert all(table is not None for table in sent)
+    assert [table.num_rows for table in sent if table is not None] == [200, 200]
+    assert (_slow(SLOW_UPSERT_STATEMENT), _slow("nats_proxy.copy_json")) == before
+
+
 async def test_the_rows_become_arrow_off_the_loop_and_the_loop_converts_no_value(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

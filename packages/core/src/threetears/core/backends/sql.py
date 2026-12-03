@@ -1001,6 +1001,10 @@ SLOW_UPSERT_STATEMENT: Final = "sql.upsert_many_statement"
 #: a copy that appends through the hub's Arrow write door (:meth:`SqlL3Backend.mark_gone`)
 SLOW_GONE_STATEMENT: Final = "sql.mark_gone_statement"
 
+#: the slow-path site of a bulk copy's rows on the L3 rail sent as an ``INSERT`` rather than through the hub's Arrow
+#: write door: one row whose Arrow alone is past one request (:meth:`SqlL3Backend.copy_many`)
+SLOW_COPY_STATEMENT: Final = "sql.copy_many_statement"
+
 
 @dataclass(frozen=True, slots=True)
 class _UpsertDoor:
@@ -1953,7 +1957,8 @@ class SqlL3Backend:
     ) -> tuple[int, int | None]:
         """:meth:`upsert_many` through the hub's Arrow write door: the rows' values built and batched on a thread as a
         copy's are (:func:`_copy_batches`, the caller's order kept), each batch one ``copy_records_to_table`` naming
-        ``door``'s statement (:meth:`_batch_through_door`).
+        ``door``'s statement, halved past one request (:meth:`_copy_halving`); a piece the door does not take goes as
+        the ``INSERT``, counted (:data:`SLOW_UPSERT_STATEMENT`), nothing of it having been sent.
 
         :param schema: the table's schema
         :ptype schema: TableSchema
@@ -1986,101 +1991,122 @@ class SqlL3Backend:
             by_key=False,
             form="upsert",
         )
+        columns = [schema.column(name) for name in names]
+
+        async def inserted(piece: Sequence[Sequence[Any]], closed: ArrowWriteDoorClosedError) -> int:
+            # a piece the door does not take: the INSERT, built and measured on a thread, counted
+            slow_path(SLOW_UPSERT_STATEMENT, len(piece), closed.reason)
+            statements = await asyncio.to_thread(
+                _insert_batches_of,
+                schema,
+                columns,
+                piece,
+                max_rows=max_rows,
+                max_bytes=max_bytes,
+                measure=_request_measure(conn),
+                lowest=lowest,
+                loop=loop,
+            )
+            return await self._bulk_inserts(schema, columns, statements, conn=conn)
+
         written = 0
         # every request says whether its rows stamp, with their lowest stamp, as it was measured; a versioned table's
         # rows hand their scopes to the transaction that commits them
         with stamped_send(conn, lowest, touched, table=table):
             for batch in batches:
-                written += await self._batch_through_door(
-                    schema, table, names, batch, door, max_rows=max_rows, max_bytes=max_bytes, lowest=lowest, conn=conn
-                )
+                written += await self._copy_halving(table, names, batch, door.fields, closed_door=inserted, conn=conn)
         # the records are this call's alone, freed on a thread as the INSERT's parameters are
         await asyncio.to_thread(emptied, [*batches, batches], loop)
         _logger.debug("bulk upsert through the arrow door", extra={"extra_data": {"table": table, "rows": written}})
         return written, lowest
 
-    async def _batch_through_door(
+    async def _copy_halving(
         self,
-        schema: TableSchema,
         table: str,
-        names: list[str],
+        names: Sequence[str],
         batch: Sequence[Sequence[Any]],
-        door: _UpsertDoor,
+        fields: Mapping[str, Any],
         *,
-        max_rows: int,
-        max_bytes: int,
-        lowest: int | None,
+        closed_door: Callable[[Sequence[Sequence[Any]], ArrowWriteDoorClosedError], Awaitable[int]],
         conn: Any,
     ) -> int:
-        """one batch of :meth:`_upsert_through_door`: one ``copy_records_to_table`` naming ``door``'s statement. A batch
-        whose Arrow is past one request (the batches are cut by the copy's measure, and Arrow lays out some rows wider:
-        small integers, nulls) is halved and each half sent in turn, the caller's order kept, until a piece fits or one
-        row remains; a piece the door does not take goes as the ``INSERT``, counted (:data:`SLOW_UPSERT_STATEMENT`),
-        nothing of it having been sent. At most one Arrow build of the batch's rows a halving, about ten for a thousand.
+        """one batch through the hub's Arrow write door: one ``copy_records_to_table`` with ``fields`` (an upsert's
+        conflict target, an append, the jsonb and vector columns' ``text_cast``). The one halving of every door write
+        (:meth:`upsert_many`, :meth:`copy_many`, :meth:`mark_gone`): a batch whose Arrow is past one request (the
+        batches are cut by the copy's JSON measure, and Arrow lays out some rows wider: small integers, nulls) is
+        halved and each half sent in turn, in order, until a piece fits or one row remains. A piece the door does not
+        take (one row past the request, or a door closed for another reason) goes to ``closed_door``, nothing of it
+        having been sent: each caller's ``INSERT``, counted at its own site. At most one Arrow build of the batch's rows
+        a halving, about ten for a thousand.
 
-        :param schema: the table's schema
-        :ptype schema: TableSchema
+        Here and not in the connection: the connection answers for one request, so a batch it cut and then failed on
+        part way would leave its first parts sent and the caller unable to send only the rest.
+
         :param table: the table
         :ptype table: str
         :param names: the columns each record holds, in order
-        :ptype names: list[str]
+        :ptype names: Sequence[str]
         :param batch: the records
         :ptype batch: Sequence[Sequence[Any]]
-        :param door: the door's form
-        :ptype door: _UpsertDoor
-        :param max_rows: the most rows one statement writes
-        :ptype max_rows: int
-        :param max_bytes: the most bytes one statement's request comes to
-        :ptype max_bytes: int
-        :param lowest: the rows' lowest stamp, each ``INSERT`` measured inside it as it is sent
-        :ptype lowest: int | None
+        :param fields: the keyword arguments of ``copy_records_to_table``
+        :ptype fields: Mapping[str, Any]
+        :param closed_door: writes a piece the door did not take, and answers its rows written
+        :ptype closed_door: Callable[[Sequence[Sequence[Any]], ArrowWriteDoorClosedError], Awaitable[int]]
         :param conn: the transaction's connection
         :ptype conn: Any
-        :return: the rows the hub's statements counted (a piece sent as the ``INSERT``: its rows)
+        :return: the rows the hub's statements counted (a piece ``closed_door`` wrote: what it answered)
         :rtype: int
         """
         try:
-            tag = await conn.copy_records_to_table(table, records=batch, columns=names, **door.fields)
+            tag = await conn.copy_records_to_table(table, records=batch, columns=list(names), **fields)
         except ArrowWriteDoorClosedError as closed:
             if closed.past_budget and len(batch) > 1:
                 half = len(batch) // 2
-                first = await self._batch_through_door(
-                    schema,
-                    table,
-                    names,
-                    batch[:half],
-                    door,
-                    max_rows=max_rows,
-                    max_bytes=max_bytes,
-                    lowest=lowest,
-                    conn=conn,
+                first = await self._copy_halving(table, names, batch[:half], fields, closed_door=closed_door, conn=conn)
+                return first + await self._copy_halving(
+                    table, names, batch[half:], fields, closed_door=closed_door, conn=conn
                 )
-                return first + await self._batch_through_door(
-                    schema,
-                    table,
-                    names,
-                    batch[half:],
-                    door,
-                    max_rows=max_rows,
-                    max_bytes=max_bytes,
-                    lowest=lowest,
-                    conn=conn,
-                )
-            slow_path(SLOW_UPSERT_STATEMENT, len(batch), closed.reason)
-            columns = [schema.column(name) for name in names]
-            statements = await asyncio.to_thread(
-                _insert_batches_of,
-                schema,
-                columns,
-                batch,
-                max_rows=max_rows,
-                max_bytes=max_bytes,
-                measure=_request_measure(conn),
-                lowest=lowest,
-                loop=asyncio.get_running_loop(),
-            )
-            return await self._bulk_inserts(schema, columns, statements, conn=conn)
+            return await closed_door(batch, closed)
         return parse_rowcount(tag)
+
+    async def _plain_inserts(
+        self, table: str, columns: Sequence[Column], rows: Sequence[Sequence[Any]], *, max_rows: int, conn: Any
+    ) -> int:
+        """``rows`` as multi-row ``INSERT`` statements with no conflict clause (a copy's and a gone marker's), ``max_rows``
+        a statement within the bind-parameter limit, in order, inside the caller's :func:`stamped_send`.
+
+        :param table: the table
+        :ptype table: str
+        :param columns: the columns each row holds, in order
+        :ptype columns: Sequence[Column]
+        :param rows: each row's values as bound
+        :ptype rows: Sequence[Sequence[Any]]
+        :param max_rows: the most rows one statement writes
+        :ptype max_rows: int
+        :param conn: the caller's transaction handle
+        :ptype conn: Any
+        :return: the rows sent
+        :rtype: int
+        """
+        width = len(columns)
+        per_statement = max(1, min(max_rows, schema_sql.MAX_STATEMENT_PARAMS // width))
+        names = ", ".join(column.name for column in columns)
+        for start in range(0, len(rows), per_statement):
+            batch = rows[start : start + per_statement]
+            values = ", ".join(
+                "("
+                + ", ".join(
+                    schema_sql.render_param(column, row * width + place + 1) for place, column in enumerate(columns)
+                )
+                + ")"
+                for row in range(len(batch))
+            )
+            await self._execute(
+                f"INSERT INTO {table} ({names}) VALUES {values}",
+                *(value for row in batch for value in row),
+                conn=conn,
+            )
+        return len(rows)
 
     async def copy_many(
         self,
@@ -2153,9 +2179,16 @@ class SqlL3Backend:
         written = 0
         # each copy says whether its rows stamp, with the rows' lowest stamp, as it was measured; a versioned table's
         # rows hand their scopes to the transaction that commits them
+        columns = [schema.column(name) for name in names]
+
+        async def inserted(piece: Sequence[Sequence[Any]], closed: ArrowWriteDoorClosedError) -> int:
+            # one row whose Arrow alone is past one request to a hub with the door: the INSERT
+            slow_path(SLOW_COPY_STATEMENT, len(piece), closed.reason)
+            return await self._plain_inserts(table, columns, piece, max_rows=max_rows, conn=conn)
+
         with stamped_send(conn, lowest, touched, table=table):
             for batch in batches:
-                await conn.copy_records_to_table(table, records=batch, columns=names, **appending)
+                await self._copy_halving(table, names, batch, appending, closed_door=inserted, conn=conn)
                 written += len(batch)
         # the records are this call's alone, freed on a thread as an upsert's parameters are (upsert_many)
         await asyncio.to_thread(emptied, [*batches, batches], asyncio.get_running_loop())
@@ -2824,8 +2857,11 @@ class SqlL3Backend:
         markers go as a copy that appends instead (``copy_records_to_table(..., append=True)``, as :meth:`copy_many`
         appends a versioned table's versions), ``max_rows`` a request: never the ``INSERT``, whose parameters the
         hub's database driver binds a value at a time on its event loop.
-        The ``INSERT`` left on the rail (a hub without the door, no pyarrow, a jsonb or vector key column) is counted
-        as a slow path (:data:`SLOW_GONE_STATEMENT`); it needs no pyarrow. Handed no transaction, the markers are
+        A jsonb or vector key column goes so too, as the text the hub casts, to a hub that announced
+        ``write_arrow_json_vector``. A request whose Arrow is past its budget is halved (:meth:`_copy_halving`). The
+        ``INSERT`` left on the rail (a hub without the door, no pyarrow, a jsonb or vector key column to a hub without
+        ``write_arrow_json_vector``, one marker whose Arrow alone is past one request) is counted as a slow path
+        (:data:`SLOW_GONE_STATEMENT`), with its reason; it needs no pyarrow. Handed no transaction, the markers are
         refused before anything is sent (``stamped_send``): their scopes are touched only in a ``CallerTransaction``.
 
         :param table: the versioned or stamped table; its schema must be registered (:meth:`register_schema`)
@@ -2863,7 +2899,6 @@ class SqlL3Backend:
             if len(keys) * len(schema.pk_columns) > _STATEMENT_ON_THREAD_PARAMS
             else _gone_markers(schema, keys, scope=scope, epoch=epoch)
         )
-        width = len(columns)
         declined = (
             "a write outside a transaction"
             if conn is None
@@ -2871,49 +2906,37 @@ class SqlL3Backend:
             if getattr(conn, "write_arrow", False) is not True
             else _gone_declines(columns, conn)
         )
-        appends = declined is None
-        cast = _text_cast(columns)
-        per_statement = max(1, max_rows if appends else min(max_rows, schema_sql.MAX_STATEMENT_PARAMS // width))
-        names = ", ".join(column.name for column in columns)
+        on_rail = _on_the_rail(conn if conn is not None else self._pool)
+
+        async def inserted(piece: Sequence[Sequence[Any]], why: str) -> int:
+            if on_rail:
+                # the INSERT binds every marker's values as parameters, which the hub's database driver encodes a value
+                # at a time on its event loop: a slower path, counted as the bulk upsert's INSERT is
+                slow_path(SLOW_GONE_STATEMENT, len(piece), why)
+            return await self._plain_inserts(table, columns, piece, max_rows=max_rows, conn=conn)
+
         # every marker carries the delete's one stamp, and each statement says so; their scopes are handed to the
         # transaction that commits them
         with stamped_send(conn, _stamp_of(schema, epoch), touched, table=table):
-            if appends:
-                copied = [column.name for column in columns]
-                for start in range(0, len(rows), per_statement):
-                    await conn.copy_records_to_table(
-                        table,
-                        records=rows[start : start + per_statement],
-                        columns=copied,
-                        append=True,
-                        # a jsonb or vector key column as the text the hub casts (write_arrow_json_vector)
-                        **({"text_cast": cast} if cast else {}),
-                    )
-                _logger.debug(
-                    "gone markers appended by copy", extra={"extra_data": {"table": table, "keys": len(rows)}}
-                )
+            if declined is not None:
+                await inserted(rows, declined)
+                _logger.debug("gone markers appended", extra={"extra_data": {"table": table, "keys": len(rows)}})
                 return len(rows)
-            if declined is not None and _on_the_rail(conn if conn is not None else self._pool):
-                # the INSERT binds every marker's values as parameters, which the hub's database driver encodes a value
-                # at a time on its event loop: a slower path, counted as the bulk upsert's INSERT is
-                slow_path(SLOW_GONE_STATEMENT, len(rows), declined)
-            for start in range(0, len(rows), per_statement):
-                batch = rows[start : start + per_statement]
-                values = ", ".join(
-                    "("
-                    + ", ".join(
-                        schema_sql.render_param(column, row * width + place + 1) for place, column in enumerate(columns)
-                    )
-                    + ")"
-                    for row in range(len(batch))
-                )
-                await self._execute(
-                    f"INSERT INTO {table} ({names}) VALUES {values}",
-                    *(value for row in batch for value in row),
+            cast = _text_cast(columns)
+            # a jsonb or vector key column as the text the hub casts (write_arrow_json_vector)
+            fields: dict[str, Any] = {"append": True, **({"text_cast": cast} if cast else {})}
+            copied = [column.name for column in columns]
+            for start in range(0, len(rows), max_rows):
+                await self._copy_halving(
+                    table,
+                    copied,
+                    rows[start : start + max_rows],
+                    fields,
+                    closed_door=lambda piece, closed: inserted(piece, closed.reason),
                     conn=conn,
                 )
-        _logger.debug("gone markers appended", extra={"extra_data": {"table": table, "keys": len(rows)}})
-        return len(rows)
+            _logger.debug("gone markers appended by copy", extra={"extra_data": {"table": table, "keys": len(rows)}})
+            return len(rows)
 
     async def _mark_stamped_gone(
         self, schema: TableSchema, keys: Sequence[Sequence[Any]], *, epoch: int, max_rows: int, conn: Any

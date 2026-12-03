@@ -440,9 +440,10 @@ thread. Through the door `upsert_many` answers the rows the hub counted (a held 
 among them); as the `INSERT`, the rows sent, as before.
 
 The `INSERT` stays, counted as the slow path `sql.upsert_many_statement` on the rail, only where the door is declined:
-a jsonb or vector column, an update moving a row between tenants (the same rule `arrow_write_plan` declines by), a hub
-without `write_arrow`, no pyarrow, a write outside a transaction, and a batch whose Arrow is past one request. A
-direct pool's `INSERT` is not counted. A failed copy raises what the `INSERT` raised (`asyncpg.UniqueViolationError`
+a jsonb or vector column to a hub without `write_arrow_json_vector`, an update moving a row between tenants (the same
+rule `arrow_write_plan` declines by), a hub without `write_arrow`, no pyarrow, and one row whose Arrow alone is past
+one request (the sections below: a write handed no transaction opens one of its own; a batch past one request is
+halved). A direct pool's `INSERT` is not counted. A failed copy raises what the `INSERT` raised (`asyncpg.UniqueViolationError`
 and the rest of class 23, `DataLayerUnavailableError`); nothing is sent again.
 
 **Changed:** `mark_gone` of a versioned table (`delete_rows`) sends its gone markers to a hub with the door as a copy
@@ -474,7 +475,17 @@ outside a transaction left on the `INSERT` is a time bomb.
 
 **Changed:** a batch whose Arrow is past one request (the batches are cut by the copy's JSON measure, and Arrow lays out
 some rows wider) is halved and each half sent through the door in turn, in the caller's order, until a piece fits or one
-row remains. Only one row whose Arrow alone is past the request goes as the `INSERT`, counted.
+row remains. One halving for every write to a hub with the door (`SqlL3Backend._copy_halving`): `upsert_many`'s
+upserts and plain copies, `copy_many`'s copies and appends, `mark_gone`'s appended markers, with or without a jsonb or
+vector column. Only one row whose Arrow alone is past the request goes as the `INSERT`, counted at its write's site
+(`sql.upsert_many_statement`, `sql.copy_many_statement`, `sql.mark_gone_statement`). To a hub with the door,
+`_ProxyConnection.copy_records_to_table` sends a plain copy or an append past one request no longer as a JSON copy:
+it answers `ArrowWriteDoorClosedError` with `past_budget` (new), nothing sent, for the store to halve; the connection
+answers for one request, since a connection that cut a batch and failed part way would leave its first parts sent. To a
+hub without the door that reads an Arrow copy, such rows still go as JSON, counted `nats_proxy.copy_json`.
+
+**Added:** the slow-path site `sql.copy_many_statement`: one row of `copy_many` whose Arrow alone is past one request to
+a hub with the door, sent as an `INSERT` with no conflict clause.
 
 **Added:** the slow-path site `sql.mark_gone_statement`: a versioned table's gone markers sent on the rail as the
 multi-row `INSERT` (a hub without the door, no pyarrow, a jsonb or vector key column to a hub without
@@ -512,9 +523,9 @@ a column of nulls, are laid out by Arrow alone.
 **Added:** `WRITE_ARROW_JSON_VECTOR_FIELD`, `NO_JSON_VECTOR_DOOR`, `text_cast_type` in
 `threetears.core.backends.arrow_copy`; `ArrowWritePlan.text_cast`; `copy_rows_arrow(text_cast=)`,
 `planned_write_table(text_cast=, loop=)`; `_ProxyConnection.write_arrow_json_vector` and
-`copy_records_to_table(text_cast=)`. A plain copy or an append with such a column goes only as Arrow: one whose Arrow is
-past a request is cut in halves until each part fits (the JSON copy refuses those columns); an upsert's is
-`ArrowWriteDoorClosedError`, as any other, and goes as the `INSERT`.
+`copy_records_to_table(text_cast=)`. A copy, an append or an upsert with such a column goes only as Arrow (the JSON copy
+refuses those columns): one whose Arrow is past a request is halved by the store as any door write is (above), and one
+row alone past it goes as the `INSERT`, counted.
 
 Rolling (expand only): the field is read at every `tx.begin`; a missing one is false. A 0.96.6 pod beside a hub without
 it sends such a table as today's `INSERT`, counted `sql.upsert_many_statement` with its own reason

@@ -3058,14 +3058,20 @@ class _ProxyConnection:
         :class:`~threetears.core.backends.arrow_copy.ArrowWriteDoorClosedError` says so: the caller writes the rows
         another way.
 
+        **A plain copy or an append to a hub with the door** (``write_arrow``): the rows go only as Arrow. Rows whose
+        Arrow is past one request are answered :class:`~threetears.core.backends.arrow_copy.ArrowWriteDoorClosedError`
+        with ``past_budget``, nothing sent, for the caller to halve (``SqlL3Backend._copy_halving``, the one halving of
+        every door write). To a hub without the door that reads an Arrow copy (``copy_arrow``) they go as JSON, which
+        the copy's measure sized, counted (``nats_proxy.copy_json``).
+
         **A jsonb or vector column** (``text_cast``): the rows go only as Arrow, to a hub that announced
         ``write_arrow_json_vector``, each such column an Arrow ``string`` holding the text today's ``INSERT`` binds
         (:func:`~threetears.core.backends.arrow_copy.copy_rows_arrow`), never among ``json_columns``: the hub casts it to
-        the column's type. Never JSON (the hub's JSON copy refuses those columns). A plain copy or an append whose Arrow
-        is past one request is cut in halves until each part fits, each its own request in the transaction; an upsert's
-        is answered :class:`~threetears.core.backends.arrow_copy.ArrowWriteDoorClosedError`, as any other. To a hub
-        without the announcement nothing is sent and that error says so
-        (:data:`~threetears.core.backends.arrow_copy.NO_JSON_VECTOR_DOOR`).
+        the column's type. Never JSON (the hub's JSON copy refuses those columns): rows whose Arrow is past one request,
+        a plain copy's, an append's or an upsert's, are answered
+        :class:`~threetears.core.backends.arrow_copy.ArrowWriteDoorClosedError` with ``past_budget``, nothing sent, for
+        the caller to halve (``SqlL3Backend._copy_halving``). To a hub without the announcement nothing is sent and that
+        error says so (:data:`~threetears.core.backends.arrow_copy.NO_JSON_VECTOR_DOOR`).
 
         :param table_name: the table copied into
         :ptype table_name: str
@@ -3090,10 +3096,10 @@ class _ProxyConnection:
         :return: the asyncpg-shape status tag, ``"COPY <rows>"``: the rows the hub's statement counted (an upsert's
             inserted and updated, a held row it left alone not among them), else the rows sent
         :rtype: str
-        :raises ValueError: when no transaction is open, ``schema_name`` is given, ``update_columns`` or ``append``
-            is given beside no conflict target or beside one, or one row with a jsonb or vector column is past a request
-        :raises ArrowWriteDoorClosedError: for an upsert the hub's door does not take, or a jsonb or vector column to a
-            hub that did not announce it; nothing sent
+        :raises ValueError: when no transaction is open, ``schema_name`` is given, or ``update_columns`` or ``append``
+            is given beside no conflict target or beside one
+        :raises ArrowWriteDoorClosedError: for an upsert the hub's door does not take, rows past one request to a hub
+            with the door, or a jsonb or vector column to a hub that did not announce it; nothing sent
         :raises DataLayerUnavailableError: on broker error
         """
         del timeout
@@ -3123,11 +3129,22 @@ class _ProxyConnection:
             return await self._copy_text_cast(table_name, records, columns, text_cast, append=append)
         # a page of rows: its values converted and the request encoded on a thread, never the loop; as Arrow to a
         # hub that reads it (laid out by Arrow, its rows never JSON), else as JSON
-        rows = (
-            await _on_copy_thread(self._copy_arrow_rows, columns, records, asyncio.get_running_loop())
-            if self.copy_arrow and arrow_copy_available()
-            else None
-        )
+        if self.write_arrow and self.copy_arrow and arrow_copy_available():
+            # a hub with the write door: Arrow or nothing, the caller halving rows past one request
+            # (SqlL3Backend._copy_halving), as an upsert's are; never the JSON request
+            rows = await _on_copy_thread(self._fitting_arrow_rows, columns, records, asyncio.get_running_loop())
+            if rows is None:
+                raise ArrowWriteDoorClosedError(
+                    f"{table_name}: the rows' Arrow is past one copy request's budget",
+                    reason="the arrow rows are past the request budget",
+                    past_budget=True,
+                )
+        else:
+            rows = (
+                await _on_copy_thread(self._copy_arrow_rows, columns, records, asyncio.get_running_loop())
+                if self.copy_arrow and arrow_copy_available()
+                else None
+            )
         subject = Subjects.l3_tx("copy", namespace=self._backend.ns).path
         appending: dict[str, bool] = {APPEND_FIELD: True} if append else {}
         if rows is None:
@@ -3157,10 +3174,13 @@ class _ProxyConnection:
         *,
         append: bool,
     ) -> str:
-        """:meth:`copy_records_to_table`'s plain copy or append of rows with a jsonb or vector column: only as Arrow,
-        each such column the text the hub casts. Rows whose Arrow is past one request (Arrow lays some rows out wider
-        than the JSON that sized them: small integers, nulls) are cut in halves, in order, until each part fits; the
-        JSON request, the copy's other answer to that, is one the hub refuses for these columns.
+        """:meth:`copy_records_to_table`'s plain copy or append of rows with a jsonb or vector column: one Arrow request,
+        each such column the text the hub casts, or nothing sent. Rows whose Arrow is past one request (Arrow lays some
+        rows out wider than the JSON that sized them: small integers, nulls) are answered
+        :class:`~threetears.core.backends.arrow_copy.ArrowWriteDoorClosedError` with ``past_budget``, as an upsert's
+        are: the JSON request, a plain copy's other answer to that, is one the hub refuses for these columns. The
+        caller halves them (``SqlL3Backend._copy_halving``, the one halving of every door write), never this
+        connection, which answers for one request.
 
         :param table_name: the table
         :ptype table_name: str
@@ -3172,34 +3192,26 @@ class _ProxyConnection:
         :ptype text_cast: Mapping[str, str]
         :param append: the rows are a versioned table's new versions (:data:`APPEND_FIELD`)
         :ptype append: bool
-        :return: ``"COPY <rows>"``, the rows the hub's statements counted
+        :return: ``"COPY <rows>"``, the rows the hub's statement counted
         :rtype: str
-        :raises ValueError: when one row alone is past a request
+        :raises ArrowWriteDoorClosedError: when the rows' Arrow is past one request's budget; nothing is sent
         :raises DataLayerUnavailableError: on broker error
         """
-        loop = asyncio.get_running_loop()
+        rows = await _on_copy_thread(self._fitting_arrow_rows, columns, records, asyncio.get_running_loop(), text_cast)
+        if rows is None:
+            raise ArrowWriteDoorClosedError(
+                f"{table_name}: the rows' Arrow is past one copy request's budget",
+                reason="the arrow rows are past the request budget",
+                past_budget=True,
+            )
         subject = Subjects.l3_tx("copy", namespace=self._backend.ns).path
         appending: dict[str, bool] = {APPEND_FIELD: True} if append else {}
-        pending: list[Sequence[Sequence[Any]]] = [records]
-        copied = 0
-        while pending:
-            part = pending.pop()
-            rows = await _on_copy_thread(self._fitting_arrow_rows, columns, part, loop, text_cast)
-            if rows is None:
-                if len(part) <= 1:
-                    raise ValueError(f"{table_name}: one row's Arrow is past one copy request's budget")
-                half = len(part) // 2
-                # the second half below the first: the parts go in the rows' order
-                pending += [part[half:], part[:half]]
-                continue
-            envelope = self._copy_envelope(table_name, columns, rows)
-            response = await self.tx_request(
-                subject, {**envelope, **appending}, offload_encode="copy", rows_ipc=rows.ipc
-            )
-            if not response.get("success", False):
-                self._backend.raise_for_failed_reply(response, "tx.copy")
-            row_count = response.get("row_count")
-            copied += row_count if isinstance(row_count, int) and not isinstance(row_count, bool) else len(part)
+        envelope = self._copy_envelope(table_name, columns, rows)
+        response = await self.tx_request(subject, {**envelope, **appending}, offload_encode="copy", rows_ipc=rows.ipc)
+        if not response.get("success", False):
+            self._backend.raise_for_failed_reply(response, "tx.copy")
+        row_count = response.get("row_count")
+        copied = row_count if isinstance(row_count, int) and not isinstance(row_count, bool) else len(records)
         return f"COPY {copied}"
 
     async def _upsert_records(

@@ -42,7 +42,7 @@ from threetears.core.backends.arrow_copy import (
 )
 from threetears.core.backends.nats_proxy import NatsProxyL3Backend
 from threetears.core.backends.schema_sql import encode_vector, transport_param
-from threetears.core.backends.sql import SLOW_UPSERT_STATEMENT, SqlL3Backend
+from threetears.core.backends.sql import SLOW_COPY_STATEMENT, SLOW_UPSERT_STATEMENT, SqlL3Backend
 from threetears.core.collections.asyncpg_init import register_jsonb_text_codec
 from threetears.core.collections.caller_transaction import CallerTransaction
 from threetears.core.collections.registry import CollectionRegistry
@@ -409,22 +409,78 @@ async def test_the_rail_refuses_a_jsonb_column_to_a_hub_without_the_announcement
     assert [subject for subject, _body, _rows in hub.sent if subject.endswith("tx.copy")] == []
 
 
-async def test_a_plain_copy_past_one_request_is_cut_in_halves_all_arrow_in_order(
+def _padded(count: int) -> list[dict[str, Any]]:
+    return [{"id": f"k{n:03d}", "doc": {"n": n, "pad": "x" * 200}, "emb": None} for n in range(count)]
+
+
+def _half_budget(rows: list[dict[str, Any]]) -> int:
+    """a request cap with room for half the rows' Arrow beside the envelope's allowance, not for all of them."""
+    records = [(row["id"], row["doc"], row["emb"]) for row in rows]
+    cast = {"doc": "jsonb", "emb": "vector"}
+    whole = len(arrow_copy.copy_rows_arrow(["id", "doc", "emb"], records, text_cast=cast).ipc)
+    half = max(
+        len(arrow_copy.copy_rows_arrow(["id", "doc", "emb"], part, text_cast=cast).ipc)
+        for part in (records[: len(records) // 2], records[len(records) // 2 :])
+    )
+    assert half < whole
+    return 64 * 1024 + half
+
+
+@pytest.mark.parametrize("form", ["copy", "upsert"])
+async def test_a_write_past_one_request_is_halved_through_the_door_all_arrow_in_order(form: str) -> None:
+    # the one halving of every door write (SqlL3Backend._copy_halving): a plain copy's as an upsert's
+    rows = _padded(40)
+    hub = _Hub()
+    hub.begin["max_request_bytes"] = _half_budget(rows)
+    written = await (_copied if form == "copy" else _upserted)(hub, "docs", rows)
+    assert written == 40
+    assert hub.json_copies() == [] and hub.statements() == []
+    copies = hub.copies()
+    assert [sent.num_rows for _body, sent in copies] == [20, 20]
+    assert [key for _body, sent in copies for key in sent.column("id").to_pylist()] == [row["id"] for row in rows]
+
+
+async def test_the_rail_answers_a_jsonb_copy_past_one_request_past_budget_and_sends_nothing(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    # the connection answers for one request; the store halves (a connection that cut and failed part way would leave
+    # its first parts sent)
     hub = _Hub()
     proxy = hub.proxy()
-    records = [(f"k{n:03d}", {"n": n, "pad": "x" * 200}, None) for n in range(40)]
+    records = [(row["id"], row["doc"], row["emb"]) for row in _padded(40)]
     async with proxy.transaction() as conn:
         monkeypatch.setattr(conn, "copy_budget_bytes", lambda: 64 * 1024 + 6000)
-        tag = await conn.copy_records_to_table(
-            "docs", records=records, columns=["id", "doc", "emb"], text_cast={"doc": "jsonb", "emb": "vector"}
-        )
-    assert tag == "COPY 40"
-    assert hub.json_copies() == []
-    copies = hub.copies()
-    assert len(copies) > 1
-    assert [key for _body, rows in copies for key in rows.column("id").to_pylist()] == [r[0] for r in records]
+        for append in (False, True):
+            with pytest.raises(ArrowWriteDoorClosedError) as closed:
+                await conn.copy_records_to_table(
+                    "docs",
+                    records=records,
+                    columns=["id", "doc", "emb"],
+                    text_cast={"doc": "jsonb", "emb": "vector"},
+                    append=append,
+                )
+            assert closed.value.past_budget is True
+    assert [subject for subject, _body, _rows in hub.sent if subject.endswith("tx.copy")] == []
+
+
+async def test_one_jsonb_row_whose_arrow_alone_is_past_the_budget_is_copied_as_the_insert_counted(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    reasons: list[tuple[str, int, str]] = []
+    monkeypatch.setattr(
+        "threetears.core.backends.sql.slow_path", lambda site, rows, why: reasons.append((site, rows, why))
+    )
+    hub = _Hub()
+    # a hub whose announced request cap leaves no room for any row's Arrow beside the envelope
+    hub.begin["max_request_bytes"] = 1024
+    rows = _padded(2)
+    assert await _copied(hub, "docs", rows) == 2
+    assert hub.copies() == [] and hub.json_copies() == []
+    # halved until one row remains, each row then its INSERT with no conflict clause, in the caller's order
+    statements = hub.statements()
+    assert [statement["params"][0] for statement in statements] == ["k000", "k001"]
+    assert all("ON CONFLICT" not in statement["query"] for statement in statements)
+    assert reasons == [(SLOW_COPY_STATEMENT, 1, "the arrow rows are past the request budget")] * 2
 
 
 # -- off the loop ----------------------------------------------------------------------------------------------------
