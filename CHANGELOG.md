@@ -6,6 +6,52 @@ packages (bumped in lock-step).
 
 ## Unreleased
 
+### core: the cache token's second list of scopes, `item_scopes`
+
+**New:** `threetears.core.http_cache.ITEM_SCOPES_CLAIM` (`"item_scopes"`). A route granted per item (its template
+spells `~{item}`) reads the URL's scope from this list alone, beside the `items` check. Every other route reads
+`scopes` alone. A token without `item_scopes` is refused on an item route at any scope.
+
+The shared vectors `item_access_cases` gain the name `item_scopes_claim` and the group `item_scope_cases`
+(`{about, template, scopes?, item_scopes?, scope, admitted}`; a missing key is a token without that list). The format
+stays 1: a new group and a new name are additions a reader may ignore. The cases: an item route reads only
+`item_scopes`; a token without `item_scopes` is refused at any scope; a scope only `scopes` names is refused on an item
+route; a scope only `item_scopes` names is refused on a route without an item.
+
+**Consumers (the hub, the cache Worker):** the hub imports `ITEM_SCOPES_CLAIM` in place of its own constant in
+`security/cache_token.py`. Each consumer's committed copy of `item_access_cases.json` must be written again from this
+package (`python -m threetears.core.testing.shared_vectors write DIR item_access_cases`), since copies are held
+byte-equal. A consumer test that lists every group must add `item_scope_cases` and run it.
+
+**Upgrade:** none. Nothing stored changes.
+
+### nats: an index-moved report names the report set and the report
+
+**New:** `CacheIndexMovedRequest` gains `report_set` and `report` (each at most 256 characters, default `""`), and
+`report_cache_index_moved` takes `report_set=` and `report=` (default `""`). Both empty means the global index, as
+every report before this one meant.
+
+**Consumers:** the reports pod passes the report set and report whose index moved. The hub reads them to purge that
+report's cached index. The request is `extra="forbid"`, so the hub takes this line before pods send the fields.
+
+**Upgrade:** none. Nothing stored changes.
+
+### core: a reset that names no file fails the writer's start; nothing is rebuilt from L3
+
+**Changed:** `DeltaFolds.start` no longer rebuilds a table from L3 when the epoch log holds a whole-table reset record
+that names no file (neither a change file nor an owed one). Every reset names its file since this release (owner,
+2026-12-03). The start now raises the new `threetears.core.exceptions.FilelessResetError` (`table`, and `position`:
+the record's generation token) and counts it in `delta_fold_fileless_resets_total{table}`. Nothing is read from L3,
+and no commit of that table is queued or folded past the record in that process. A true cold start (no full holds the
+table) is unchanged: it is still the one full load. A reset that names its change file or an owed file is folded from
+that file, as before.
+
+**Consumers (the reports):** delete `_fresh_after_reset` and the path that reaches it. A start that raises
+`FilelessResetError` is an error to surface, not one to retry around.
+
+**Upgrade:** nothing stored changes. A file-less reset record still in the log at upgrade fails the writer's start
+until it is gone from the log.
+
 ### core: file sets that follow a copy (the engine, from the reports product)
 
 **New:** `threetears.core.collections.moved_keys`: what moved for a cut, read from the durable delta list by the

@@ -48,6 +48,7 @@ from threetears.observe import get_logger
 __all__ = [
     "EVERY_SCOPE_PART",
     "ITEMS_CLAIM",
+    "ITEM_SCOPES_CLAIM",
     "SCOPE_GATE_MARKER",
     "SCOPE_PART_SEPARATOR",
     "SCOPE_QUALIFIER_SEPARATOR",
@@ -110,6 +111,15 @@ EVERY_SCOPE_PART: Final = f"{SCOPE_GATE_MARKER}{SCOPE_GATE_MARKER}all"
 #: ``item_node`` (:func:`items_claim`). A claim of its own, never scope parts, because item ids may carry
 #: ``-`` (``a-1``), the very :data:`SCOPE_PART_SEPARATOR` the edge splits a scope on
 ITEMS_CLAIM: Final = "items"
+
+#: the edge token claim holding the reader's second list of scopes, beside ``scopes``: a route granted per item
+#: (its template spells :func:`item_placeholder`) reads the URL's scope from this list alone, beside the
+#: :data:`ITEMS_CLAIM` check (:func:`item_admitted`), and every other route reads ``scopes`` alone. A token without
+#: it is refused on such a route at any scope (fail closed: a token minted before the list existed). Two lists
+#: because one flat list, intersected over both kinds of route, opened other items' answers on the routes that
+#: qualify their scopes by item instead (the hub's ``cache_token.ITEM_SCOPES_CLAIM``, owner 2026-12-03). Held to the
+#: shared vectors' ``item_scope_cases`` (``item_access_cases``)
+ITEM_SCOPES_CLAIM: Final = "item_scopes"
 
 #: what an item id may be spelled with: one URL segment, every character unreserved (RFC 3986), so the
 #: segment the edge reads is the id as granted, never a percent-encoding of it. ``-`` is allowed, unlike in

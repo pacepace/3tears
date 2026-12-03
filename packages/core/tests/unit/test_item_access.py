@@ -7,12 +7,14 @@ same file, written out of the installed package.
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 from typing import Any
 
 import pytest
 
 from threetears.core.http_cache import (
     EVERY_SCOPE_PART,
+    ITEM_SCOPES_CLAIM,
     ITEMS_CLAIM,
     SCOPE_GATE_MARKER,
     SCOPE_PART_SEPARATOR,
@@ -74,12 +76,29 @@ def _old_match(template: str, path: str) -> dict[str, str] | None:
 
 def test_every_group_in_the_file_is_run_here() -> None:
     """a group added to the file without a test here would ship unchecked"""
-    run = {"old_matcher_cases", "item_cases", "claim_cases", "claim_refusals", "grant_cases", "scope_cases"}
-    assert set(_CASES) == {"format", "about", "old_matcher", "items_claim", "every_scope_part", *run}
+    run = {
+        "old_matcher_cases",
+        "item_cases",
+        "claim_cases",
+        "claim_refusals",
+        "grant_cases",
+        "scope_cases",
+        "item_scope_cases",
+    }
+    assert set(_CASES) == {
+        "format",
+        "about",
+        "old_matcher",
+        "items_claim",
+        "item_scopes_claim",
+        "every_scope_part",
+        *run,
+    }
 
 
 def test_the_cases_name_the_constants_as_spelled() -> None:
     assert _CASES["items_claim"] == ITEMS_CLAIM
+    assert _CASES["item_scopes_claim"] == ITEM_SCOPES_CLAIM
     assert _CASES["every_scope_part"] == EVERY_SCOPE_PART
 
 
@@ -119,6 +138,18 @@ def test_grant_cases(case: dict[str, Any]) -> None:
 @pytest.mark.parametrize("case", _CASES["scope_cases"], ids=lambda case: case["about"])
 def test_scope_cases(case: dict[str, Any]) -> None:
     assert _scope_permitted(case["scopes"], case["scope"]) is case["admitted"]
+
+
+def _route_scopes(claims: Mapping[str, Any], template: str) -> object:
+    """the list of a token's scopes a route reads, as the hub's ``cache_token.route_scopes`` and the Worker choose it:
+    :data:`ITEM_SCOPES_CLAIM` alone for a route granted per item, ``scopes`` alone for every other route."""
+    return claims.get(ITEM_SCOPES_CLAIM if template_item_param(template) is not None else "scopes")
+
+
+@pytest.mark.parametrize("case", _CASES["item_scope_cases"], ids=lambda case: case["about"])
+def test_item_scope_cases(case: dict[str, Any]) -> None:
+    claims: dict[str, Any] = {name: case[name] for name in ("scopes", ITEM_SCOPES_CLAIM) if name in case}
+    assert _scope_permitted(_route_scopes(claims, case["template"]), case["scope"]) is case["admitted"]
 
 
 def test_a_minted_claim_admits_its_own_items() -> None:
