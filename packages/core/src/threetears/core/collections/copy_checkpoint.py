@@ -128,7 +128,7 @@ COLD_START: Final = "cold_start"
 SCHEMA_CHANGE: Final = "schema_change"
 
 #: why a write read a table whole from the copy: the follower read it whole from L3 (a cold start, reset, schema
-#: change, ``copy_follower_whole_reads_total``)
+#: change or an older writer's whole record, ``copy_follower_whole_reads_total``)
 _WHOLE_TOUCH: Final = "whole_touch"
 
 #: the situation each why the follower reads a table whole for is (``copy_follower._stage``): what a checkpoint
@@ -137,6 +137,7 @@ _FOLLOWER_KINDS: Final[Mapping[str, str]] = {
     "cold_start": "cold_start",
     "reset": "cold_start",
     "schema_change": "schema_change",
+    "legacy_whole_record": "rolling_upgrade",
 }
 
 #: every why ``copy_checkpoint_whole_writes_total`` counts; nothing else reads a table whole from the copy. Only a
@@ -474,7 +475,7 @@ class _Plan:
     :ivar keys: a table with no scope: the keys to patch its part by, an Arrow table of its key columns as text, a
         key perhaps more than once (None: its part named again)
     :ivar why: a :data:`_WHOLE_WRITES` why when the table is read whole from the copy; None otherwise
-    :ivar kind: the situation a whole read is (``cold_start``, ``schema_change``), each read by its
+    :ivar kind: the situation a whole read is (``cold_start``, ``schema_change``, ``rolling_upgrade``), each read by its
         own declared function
     """
 
@@ -863,7 +864,7 @@ class CopyCheckpoints:
             it is, never edited
         :ptype keys: Mapping[str, pyarrow.Table] | None
         :param whys: each table read whole, onto why the follower read it (``cold_start``, ``reset``,
-            ``schema_change``): the situation the checkpoint's whole read of it is
+            ``schema_change``, ``legacy_whole_record``): the situation the checkpoint's whole read of it is
         :ptype whys: Mapping[str, str] | None
         :return: nothing
         :rtype: None
@@ -1008,7 +1009,7 @@ class CopyCheckpoints:
         if whole:
             # read whole after what it derives from was: the situation that table was read in (a cold start first)
             kinds = {taken.kinds[name] for name in whole}
-            kind = next(k for k in ("cold_start", "schema_change") if k in kinds)
+            kind = next(k for k in ("cold_start", "schema_change", "rolling_upgrade") if k in kinds)
             return _Plan(table, None, why=_WHOLE_TOUCH, kind=kind)
         # each touched scope named as the derived table names it: a followed table may name the same value with its
         # own prefix (an LSF table's ``lsf:state:IL`` beside a panel's ``state:IL``), and a scope kept in the followed
@@ -1453,10 +1454,29 @@ def _batches_schema_change(cursor: Any, table: str, rows: int) -> Any:
     )
 
 
+def _batches_rolling_upgrade(cursor: Any, table: str, rows: int) -> Any:
+    """a table's rows on a read's cursor, as :func:`_batches_cold_start` reads them, because the follower read it whole
+    for a writer older than 0.95.0 that recorded the whole table mid-roll (gone by 0.98.0).
+
+    :return: the reader
+    :rtype: pyarrow.RecordBatchReader
+    """
+    return whole_read(
+        cursor.execute(f"SELECT * FROM {quote_identifier(table)}").fetch_record_batch(rows),  # noqa: S608
+        kind="rolling_upgrade",
+        reason="a writer older than 0.95.0 recorded the whole table mid-roll: the checkpoint writes it whole again",
+        until="0.98.0",
+        ruling="Pace 2026-11-12: rolling_upgrade until 0.98.0 (moved from 0.96.0 to 0.97.0 by Pace 2026-11-30: 0.96.0 was an emergency minor for public API; to 0.98.0 by Pace 2026-12-02: a hub on 3tears older than 0.96.4 still records a migration this way mid-roll; kept in 0.97.0, derived 2026-12-03 from the 2026-11-12 rolling_upgrade ruling: a 0.97.0 copy reads what a 0.96.3 hub announces) (the older writers' whole record is read for one release)",
+        proof="packages/core/tests/unit/collections/test_copy_checkpoint.py::test_a_whole_write_is_reached_only_at_a_cold_start_a_schema_change_or_a_whole_read",
+        speed="packages/core/tests/integration/test_copy_follower_whole_reads_live.py::test_checkpoint_whole_write_speed_at_real_size",
+    )
+
+
 #: each situation a checkpoint write reads a table whole in, onto its own declared read
 WHOLE_WRITE_READS: Final[Mapping[str, Callable[[Any, str, int], Any]]] = {
     COLD_START: _batches_cold_start,
     SCHEMA_CHANGE: _batches_schema_change,
+    "rolling_upgrade": _batches_rolling_upgrade,
 }
 
 
@@ -1689,7 +1709,7 @@ def _whole_parts(connection: Any, args: Sequence[Any]) -> Any:
 
     :param connection: the state's connection or cursor
     :ptype connection: duckdb.DuckDBPyConnection
-    :param args: the situation (``cold_start``, ``schema_change``), the table, its part's rows
+    :param args: the situation (``cold_start``, ``schema_change``, ``rolling_upgrade``), the table, its part's rows
     :ptype args: Sequence[Any]
     :return: the parts (:func:`_encoded`)
     :rtype: pyarrow.RecordBatchReader

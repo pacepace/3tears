@@ -600,6 +600,16 @@ class SharedCopyStages:
                         speed="packages/core/tests/unit/collections/test_copy_follower_reset_from_volume.py::test_a_reload_from_the_volume_keeps_its_budget",
                     ):
                         whole.add(change.table)
+                elif change.whole_kind == "rolling_upgrade":
+                    with whole_read_block(
+                        kind="rolling_upgrade",
+                        reason="an older writer's whole record read mid-roll replaces the shared copy's table, so it is marked whole",
+                        until="0.98.0",
+                        ruling="Pace 2026-11-12: rolling_upgrade until 0.98.0 (moved from 0.96.0 to 0.97.0 by Pace 2026-11-30: 0.96.0 was an emergency minor for public API; to 0.98.0 by Pace 2026-12-02: a hub on 3tears older than 0.96.4 still records a migration this way mid-roll; kept in 0.97.0, derived 2026-12-03 from the 2026-11-12 rolling_upgrade ruling: a 0.97.0 copy reads what a 0.96.3 hub announces); coordinator 2026-11-26: the shared copy's apply marks it whole under the same kind",
+                        proof="packages/core/tests/unit/collections/test_copy_stages.py::test_the_apply_marks_a_table_whole_only_for_a_whole_change_never_on_a_keyed_pass",
+                        speed="packages/core/tests/integration/test_copy_follower_whole_reads_live.py::test_stage_whole_speed_at_real_size",
+                    ):
+                        whole.add(change.table)
                 else:
                     with whole_read_block(
                         kind="cold_start",
