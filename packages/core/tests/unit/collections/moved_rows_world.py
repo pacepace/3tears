@@ -11,8 +11,8 @@ from collections.abc import Mapping, Sequence
 from typing import Any, Final
 
 import numpy as np
-import pyarrow as pa
-import pyarrow.compute as pc
+import pyarrow as pa  # type: ignore[import-untyped]
+import pyarrow.compute as pc  # type: ignore[import-untyped]
 from threetears.core.arrow_keys import KEY_ORDER_MARK
 from threetears.core.collections.copy_parts import Locator, PartRule
 from threetears.core.collections.delta_files import TableDelta

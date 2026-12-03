@@ -10,7 +10,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, Final
 
-import pyarrow as pa
+import pyarrow as pa  # type: ignore[import-untyped]
 from threetears.core.arrow_keys import PREFIX_WIDTH
 from threetears.core.collections.delta_files import TableDelta, write_delta_file
 from threetears.core.collections.delta_list import (
