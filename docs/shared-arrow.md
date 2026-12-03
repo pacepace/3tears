@@ -259,7 +259,10 @@ async def main() -> None:
   import the jobs' modules once, so a worker starts without imports; only the first server start in a process reads
   it. One whose private memory passes `private_bytes` while a job runs hands what it freed back in place after the
   job (Python's cycles, Arrow's unused pages, glibc's `malloc_trim`); one still past it then is replaced, so what it
-  allocated goes back to the system. Pass `initializer=` to size its thread pools to its CPU share.
+  allocated goes back to the system. The replacement starts on a thread at once while the old workers keep taking
+  jobs; once every new worker has answered a job the new ones take over and the old ones finish their jobs and exit,
+  so no job waits for a worker to start (`pool.waited_for_start` counts those that did: only the first, or after a
+  death). Pass `initializer=` to size its thread pools to its CPU share.
 - Each worker exits within a second or so of the serving process dying (a SIGKILL, an OOM kill), and the server after
   its last worker.
 - At most `workers` jobs run at once; the rest wait their turn. `run(..., reader=True)` marks a job a client waits
@@ -270,7 +273,9 @@ async def main() -> None:
 - `context.version.tables` gives the mapped `pyarrow.Table`s; `context.version.connect(schema=...)` gives a DuckDB
   connection with each table as a view, no row copied.
 - A worker keeps its last version mapped between jobs and lets it go after a job that finds a newer one current.
-- What the job raises is raised by `run`. A worker that dies raises `BrokenProcessPool` and its pool is replaced.
+- What the job raises is raised by `run`. A worker that dies raises `BrokenProcessPool` and its pool is replaced: the
+  executor is broken whole by the death, so the replacement starts as soon as the death is heard, and only jobs that
+  arrive before it is up wait for it. `run` after `close()` raises `RuntimeError`.
 
 ## Hand a worker's result tables back without a pickle
 

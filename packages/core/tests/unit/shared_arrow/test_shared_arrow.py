@@ -558,9 +558,11 @@ class TestThePool:
         bounded = SharedArrowPool(store, workers=1, private_bytes=1, name="bounded")
         try:
             first = (await bounded.run(jobs.process_id, read=False)).value
+            # the replacement starts on the side, the worker past its bound serving meanwhile: it takes over once up
+            await _until(lambda: not bounded.replacing, "the replacement current")
+            assert bounded.replaced == 1
             second = (await bounded.run(jobs.process_id, read=False)).value
             assert first != second
-            assert bounded.replaced == 1
         finally:
             await bounded.close()
 
@@ -1035,9 +1037,11 @@ class TestADeadWorkersPoolIsReplaced:
         assert [executor for executor in not_waited if executor in waited] == []
 
     async def test_a_pool_stale_for_its_memory_whose_worker_then_died_is_said_reaped_and_swept_once(
-        self, store: SharedArrowStore, caplog: pytest.LogCaptureFixture, monkeypatch: pytest.MonkeyPatch
+        self, store: SharedArrowStore, where: Path, caplog: pytest.LogCaptureFixture, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        # the stale pool is replaced without a submission, so nothing but its retirement hears the idle death
+        # the stale pool's worker dies idle while its replacement starts (held there by the initializer): no job
+        # hears the death, only the pool's watch on its workers
+        signals = where / "signals"
         shutdown = ProcessPoolExecutor.shutdown
         shutdowns: list[tuple[int, bool]] = []
 
@@ -1047,21 +1051,33 @@ class TestADeadWorkersPoolIsReplaced:
 
         monkeypatch.setattr(ProcessPoolExecutor, "shutdown", watched)
         caplog.set_level(logging.WARNING)
-        bounded = SharedArrowPool(store, workers=1, private_bytes=0, name="bounded")
+        bounded = SharedArrowPool(
+            store,
+            workers=1,
+            private_bytes=1 << 40,
+            name="bounded",
+            initializer=jobs.held_start,
+            initargs=(str(signals),),
+        )
         try:
             store.publish("v1", {TABLE: _table(1)})
-            dead = (await bounded.run(jobs.process_id)).value
+            await bounded.run(jobs.process_id, read=False)
+            (signals / "hold").touch()
+            # past its bound (only this worker: the replacement reads its own), its replacement held in its start
+            dead = (await bounded.run(jobs.holds_past, 1 << 41)).value
             # it dies stopped, before it could move off v1 (``_frozen``), so v1 is what it held and what must be swept
             with _frozen(dead):
                 store.publish("v2", {TABLE: _table(2)})
                 assert set(store.versions()) == {"v1", "v2"}, "the idle worker still maps v1"
                 os.kill(dead, signal.SIGKILL)
             await _until(lambda: _reaped(dead), "the executor joining its dead worker")
+            (signals / "let-start").touch()
 
             assert (await bounded.run(jobs.column_sum, TABLE, "a")).value == 2 * ROWS, "the job ran on a fresh pool"
             assert bounded.replaced == 1
             await _until(lambda: store.versions() == ("v2",), "the dead worker's v1 swept")
         finally:
+            (signals / "let-start").touch()
             await bounded.close()
         await _until(
             lambda: not any(t.name == "shared-arrow-reap-bounded" and t.is_alive() for t in threading.enumerate()),
@@ -1077,26 +1093,37 @@ class TestADeadWorkersPoolIsReplaced:
     async def test_a_retired_pool_finishing_a_long_job_holds_up_no_other_retired_pool(
         self, store: SharedArrowStore, where: Path
     ) -> None:
-        # every job leaves its pool past its bound, so each next submission retires the pool before it
+        # every job leaves its pool past its bound, so each job begins its pool's replacement, which retires the pool
+        # once it is up; the fourth's start is held (the initializer) until the test lets it go
         signals = where / "signals"
-        bounded = SharedArrowPool(store, workers=2, private_bytes=0, name="bounded")
+        bounded = SharedArrowPool(
+            store,
+            workers=2,
+            private_bytes=0,
+            name="bounded",
+            initializer=jobs.held_start,
+            initargs=(str(signals),),
+        )
         long = None
         try:
             store.publish("v1", {TABLE: _table(1)})
             await bounded.run(jobs.process_id, read=False)
+            await _until(lambda: not bounded.replacing, "the second pool current")
             # the second pool: one worker on the long job, the other's short job leaves the pool stale
             long = asyncio.ensure_future(
                 bounded.run(jobs.write_on_signal, str(signals), read=False, result_bytes=1 << 20)
             )
             await _until(lambda: (signals / "started").exists(), "the long job started")
             await bounded.run(jobs.process_id, read=False)
-            # the third pool, retired (by the next job) while the second still runs the long job. Its worker keeps v1
-            # mapped, the one reader of it: v1 stays current until the third pool is gone, so the worker never moves
-            # off it, and only that pool's shutdown lets it go
+            await _until(lambda: not bounded.replacing, "the third pool current")
+            # the third pool, retired (as the fourth is up) while the second still runs the long job. Its worker keeps
+            # v1 mapped, the one reader of it: v1 stays current until the third pool is gone, so the worker never
+            # moves off it, and only that pool's shutdown lets it go
+            (signals / "hold").touch()
             mapping = (await bounded.run(jobs.process_id)).value
             await asyncio.to_thread(store.settle)
             assert _held(store, "v1"), "the third pool's worker still maps v1"
-            await bounded.run(jobs.process_id, read=False)
+            (signals / "let-start").touch()
 
             await _until(lambda: _reaped(mapping), "the third pool's worker shut down")
             await asyncio.to_thread(store.settle)
@@ -1107,6 +1134,7 @@ class TestADeadWorkersPoolIsReplaced:
             assert not long.done(), "the long job still runs"
         finally:
             (signals / "go").touch()
+            (signals / "let-start").touch()
             if long is not None:
                 result = await long
                 assert result.segment is not None
