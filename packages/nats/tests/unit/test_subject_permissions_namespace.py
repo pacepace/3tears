@@ -15,6 +15,7 @@ from dataclasses import dataclass, field
 import pytest
 
 from threetears.nats import result_delivery, subject_permissions, subjects
+from threetears.nats.errors import NamespaceNotConfiguredError
 from threetears.nats.subject_permissions import (
     AgentBucketGrant,
     AgentTableGrant,
@@ -156,7 +157,7 @@ class TestGivenNamespace:
 
 def test_omitted_with_no_namespace_bound_still_refuses(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.delenv("THREETEARS_NATS_SUBJECT_NAMESPACE", raising=False)
-    with pytest.raises(subjects.NamespaceNotConfiguredError):
+    with pytest.raises(NamespaceNotConfiguredError):
         build_permissions(Principal.HUB, conn_id="hub-1")
 
 
