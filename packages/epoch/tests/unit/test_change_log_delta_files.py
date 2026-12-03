@@ -10,8 +10,8 @@ from __future__ import annotations
 import asyncio
 import json
 
-from threetears.core.backends.broker_generation import naming_commit_s_min
-from threetears.core.collections.epoch_change import ChangedRow
+from threetears.core.backends.broker_generation import naming_commit_s_max, naming_commit_s_min
+from threetears.core.collections.epoch_change import ChangedRow, read_epoch_change_body
 from threetears.core.collections.generation import advance_for_write
 from threetears.core.ddl.row_epoch import next_epoch
 from threetears.core.testing.kv import FakeNatsClient
@@ -81,6 +81,41 @@ async def test_every_record_of_a_commit_carries_its_lowest_row_epoch() -> None:
     assert [change.s_min for change in walk.changes] == [s_min] * (len(walk.changes) - 1) + [s_min + 1]
 
 
+async def test_every_record_of_a_commit_carries_its_bracket_its_lowest_and_highest_row_epochs() -> None:
+    """Flips if a record of a commit, the earlier runs of a large one or a keys-unknown one included, does not carry
+    the commit's highest row epoch beside its lowest (``s_max``, plan T9: the bracket the durable list of delta files
+    keeps), whether the broker names the pair or the commit being settled in this context does; or if an advance that
+    names its own ``s_min`` takes the context's ``s_max`` (another commit's), or a write that joined no transaction
+    (its statement stamp alone) names a top."""
+    bus = FakeNatsClient()
+    source = EpochGenerationSource(bus, database="platform")
+    await source.start_log()
+    start = await source.read(_TABLE) or f"{(await source.log_state()).incarnation}:0"  # type: ignore[union-attr]
+    s_min = next_epoch()
+    s_max = s_min + 40
+    rows = [ChangedRow(ids=[f"{i:06d}" + "k" * 200]) for i in range(3_000)]
+    await advance_for_write(source, _TABLE, rows, schema=None, s_min=s_min, s_max=s_max)
+    with naming_commit_s_min(s_min + 1), naming_commit_s_max(s_max + 1):
+        settled = await advance_for_write(source, _TABLE, None, schema=None, keys_unknown=True)
+        own = await advance_for_write(source, _TABLE, [ChangedRow(ids=["own"])], schema=None, s_min=s_min + 2)
+    assert settled is not None and own is not None
+    walk = await EpochGenerationReader(bus).changes_after(_TABLE, start, own)
+    assert walk.complete and len(walk.changes) > 3
+    brackets = [(change.s_min, change.s_max) for change in walk.changes]
+    assert brackets == [(s_min, s_max)] * (len(walk.changes) - 2) + [(s_min + 1, s_max + 1), (s_min + 2, None)]
+
+
+async def test_a_record_from_a_writer_built_before_s_max_reads_with_none() -> None:
+    """Flips if a record an older writer appended (its body names ``s_min`` and no ``s_max``) stops reading, or reads
+    with a top it never named: the field is expand only, and the list's entry of it names no bracket."""
+    older = b'{"table":"%s","rows":[{"ids":["k1"]}],"delta_file":"%s","s_min":7,"part":[0,1]}' % (
+        _TABLE.encode(),
+        _FILE.encode(),
+    )
+    record = read_epoch_change_body(older, _TABLE, "inc:3")
+    assert (record.s_min, record.s_max, record.delta_file) == (7, None, _FILE)
+
+
 async def test_a_commit_that_stamped_no_row_epoch_appends_no_s_min() -> None:
     """Flips if a record of a commit that names no lowest row epoch gets the field."""
     bus = FakeNatsClient()
@@ -89,6 +124,7 @@ async def test_a_commit_that_stamped_no_row_epoch_appends_no_s_min() -> None:
     written = await source.advance_with_change(_TABLE, [ChangedRow(ids=["k1"])])
     raw = (await bus.change_log(EPOCH_CHANGES_BUCKET).at(int(written.rpartition(":")[2]))).value  # type: ignore[union-attr]
     assert "s_min" not in json.loads(raw)
+    assert "s_max" not in json.loads(raw)
 
 
 async def test_concurrent_commits_of_a_table_interleave_and_each_record_names_its_place_in_its_own() -> None:

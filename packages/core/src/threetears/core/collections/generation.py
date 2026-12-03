@@ -35,6 +35,7 @@ from enum import StrEnum
 from typing import TYPE_CHECKING, Any, Final, Protocol, runtime_checkable
 
 from threetears.core.backends.broker_generation import (
+    named_commit_s_max,
     named_commit_s_min,
     named_commit_scopes,
     named_delta_files,
@@ -1141,6 +1142,7 @@ async def advance_for_write(
     repair: bool = True,
     s_min: int | None = None,
     cleanup_floor: int | None = None,
+    s_max: int | None = None,
 ) -> str | None:
     """advance ``table_name`` after a write that ran in ``schema``, each record under the tenant its table declares.
 
@@ -1205,6 +1207,11 @@ async def advance_for_write(
         passes the floor its request named (``CLEANUP_FLOOR_FIELD``); ``None`` takes the enclosing ``cleanup_deleting``
         block's (``advance_recording``), none outside one
     :ptype cleanup_floor: int | None
+    :param s_max: the commit's highest row epoch (``EpochChange.s_max``), named by every record of the advance beside
+        ``s_min``: the broker passes the one its commit request named (``COMMIT_S_MAX_FIELD``); ``None`` takes the one
+        the commit being settled in this context named (``naming_commit_s_max``), and only with that commit's
+        ``s_min``: a write that joined no transaction names none (its statement stamp is a lowest, never a bracket)
+    :ptype s_max: int | None
     :return: the token the advance wrote, as :func:`~threetears.core.collections.epoch_change.advance_recording`
     :rtype: str | None
     :raises SchemaTenantUnknownError: when the table is declared per schema, the source records changes itself,
@@ -1234,6 +1241,9 @@ async def advance_for_write(
     statement = taken_statement_stamp(table_name)
     committed = named_commit_s_min()
     lowest = s_min if s_min is not None else committed if committed is not None else statement
+    # the bracket's top only beside the s_min it brackets: the caller's own pair, or the settled commit's pair. A
+    # statement's stamp has no top, and a caller's s_min with the context's s_max would pair two commits' stamps
+    highest = s_max if s_max is not None else named_commit_s_max() if s_min is None and committed is not None else None
     token = await advance_recording(
         source,
         table_name,
@@ -1252,6 +1262,7 @@ async def advance_for_write(
         repair=repair,
         s_min=lowest,
         cleanup_floor=cleanup_floor,
+        s_max=highest,
     )
     if isinstance(token, str) and token:
         # a commit settling in this context collects it: a writer folds its delta files by the generation it wrote
