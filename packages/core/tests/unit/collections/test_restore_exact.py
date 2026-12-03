@@ -386,3 +386,21 @@ async def test_a_reset_after_x_is_heard_whole_by_the_restore_and_the_backstop() 
 
     later = await _restored(db, epoch_range((until + timedelta(minutes=1), until + timedelta(minutes=2)))[0])
     assert not [change for change in later if change.whole_table], "a reset before X is not restored"
+
+
+async def test_every_restored_change_names_the_relation_it_was_read_from() -> None:
+    """Flips if a change the keeper's restore streams names no relation (``NotedChange.declared``), or another than
+    the one it was read from: the owners' gate (``owners_write_owed``) is asked by it, so a declaring owner's table
+    would be restored naming no owed file, or two owners' tables of one name could not be told apart."""
+    db = _Db(_schemas())
+    _, _, floor = _bracket()
+    db.stamped("r1", "c1", "gov", floor + 5)
+    db.version("VA", "r9", "c2", "ag", floor + 9)
+    tables = {(table.schema, table.table): table for table in await restored_tables(db)}
+    restored = await _restored(db, floor)
+    assert {change.table for change in restored} == {STAMPED, VERSIONED}, restored
+    assert all(change.declared == tables[(SCHEMA, change.table)] for change in restored), restored
+
+    await SqlL3Backend(db).truncate(f"{SCHEMA}.{STAMPED}", reason=RESET_REASON)
+    resets = [change for change in await _restored(db, floor) if change.whole_table]
+    assert resets and all(change.declared == tables[(SCHEMA, change.table)] for change in resets), resets

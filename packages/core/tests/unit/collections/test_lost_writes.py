@@ -20,7 +20,7 @@ import asyncio
 import json
 from collections.abc import Sequence
 from datetime import UTC, datetime, timedelta
-from typing import Any
+from typing import Any, Final
 
 import pytest
 from prometheus_client import REGISTRY
@@ -36,12 +36,14 @@ from threetears.core.collections.lost_writes import (
     announce_window,
 )
 from threetears.core.collections.noted_change import NotedChange
+from threetears.core.collections.table_restore import RestoredTable, restored_tables
 from threetears.core.coordination.lease import KVLease
 from threetears.core.ddl.run_markers import RUN_MARKERS_TABLE
 from threetears.core.exceptions import GenerationUnavailableError
+from threetears.core.tenancy import epoch_change_key, schema_tenant
 from threetears.core.testing.kv import FakeNatsClient
 from threetears.core.utils.write_ledger import CLOCK_SKEW, WRITE_GRACE, WriteLedger
-from threetears.epoch import EpochGenerationSource
+from threetears.epoch import EPOCH_CHANGES_BUCKET, EpochGenerationSource
 
 _TABLE = "lost_writes_rows"
 _START = 1_800_000_000.0
@@ -395,7 +397,7 @@ class _RowsAndRunPool(_RunDeletedPool):
         self.version("CA", "run9", "c1", (int(_START * 1000) + 5) << 15)
 
 
-@pytest.mark.parametrize("owners", [None, lambda table: False])
+@pytest.mark.parametrize("owners", [None, lambda relation: False])
 async def test_a_window_of_an_owner_that_writes_no_owed_files_is_recorded_as_today(owners: Any) -> None:
     """Flips if a window of a table whose owner declared no owed files names one (an older owner would never write it,
     and every reader would wait on it for ever)."""
@@ -431,7 +433,7 @@ async def test_a_window_of_an_owner_that_writes_owed_files_names_one_each_advanc
         since=_at(_START - 1),
         until=_at(_START + 1),
         why="recovery",
-        owners_write_owed=lambda table: table == VERSIONED,
+        owners_write_owed=lambda relation: relation.table == VERSIONED,
     )
     assert done.advanced == (VERSIONED,)
     run, rows = await _recorded(source, VERSIONED)
@@ -458,7 +460,7 @@ async def test_a_window_of_too_many_rows_owes_a_keys_file_of_its_bracket_never_k
         since=since,
         until=until,
         why="recovery",
-        owners_write_owed=lambda table: True,
+        owners_write_owed=lambda relation: True,
     )
     records = await _recorded(source, VERSIONED)
     assert records and all(record.delta_file_owed == "keys" and record.delta_file_keys_only for record in records)
@@ -478,3 +480,118 @@ def test_a_reset_in_a_window_owes_the_clear_alone() -> None:
         None,
         None,
     )
+
+
+# --- owed files: two owners' tables of one name, told apart by their relation ----------------------------------------
+
+#: two owners, each keeping the versioned table in a schema of its own under the one name
+_OWNER_A: Final = "owner_a"
+_OWNER_B: Final = "owner_b"
+
+
+def _a_declares(relation: RestoredTable) -> bool:
+    """owner A declared it writes owed files; owner B did not."""
+    return relation.schema == _OWNER_A
+
+
+def _two_owners() -> _Pool:
+    """both owners' versioned tables: each a run deleted as the window began and a version written after it."""
+    pool = _Pool()
+    pool.declared = {VERSIONED: RESULTS}
+    for owner in (_OWNER_A, _OWNER_B):
+        pool.owner_schema(owner)
+        pool.run_marker("CA", "run9", int(_START * 1000) << 15, schema=owner)
+        pool.version("CA", "run9", "c1", (int(_START * 1000) + 5) << 15, schema=owner)
+    return pool
+
+
+async def _owner_records(bus: FakeNatsClient, owner: str) -> list[dict[str, Any]]:
+    """every record under the owner's own key of the table, read by that key, as stored."""
+    log = bus.change_log(EPOCH_CHANGES_BUCKET)
+    entries = await log.records_after(epoch_change_key(VERSIONED, schema_tenant(owner)), 0, 1 << 40)
+    return [json.loads(entry.value) for entry in entries]
+
+
+async def _logged_on(bus: FakeNatsClient) -> EpochGenerationSource:
+    source = EpochGenerationSource(bus, database="platform")
+    await source.start_log()
+    return source
+
+
+async def _announced_by_relation(
+    tables: dict[str, tuple[RestoredTable, ...]] | None, why: str, owners: Any
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    """owner A's records and owner B's after a window of both owners' tables is announced."""
+    bus = FakeNatsClient()
+    source = await _logged_on(bus)
+    pool = _two_owners()
+    if tables is not None:
+        # the cascade's shape: the children's relations, read from the catalogue, grouped by name across schemas
+        tables = {VERSIONED: tuple(r for r in await restored_tables(pool) if r.schema in (_OWNER_A, _OWNER_B))}
+    done = await announce_window(
+        pool,
+        generation_source=source,
+        notes_schema="platform",
+        since=_at(_START - 1),
+        until=_at(_START + 1),
+        why=why,
+        tables=tables,
+        owners_write_owed=owners,
+    )
+    assert done.advanced == (VERSIONED,) and not done.failed
+    return await _owner_records(bus, _OWNER_A), await _owner_records(bus, _OWNER_B)
+
+
+@pytest.mark.parametrize(
+    ("tables", "why"),
+    [(None, "recovery"), (None, "migration"), ({}, "repair")],
+    ids=["lost-write-window", "migration-window", "cascade"],
+)
+async def test_two_owners_of_one_table_name_only_the_declaring_owner_s_records_name_owed_files(
+    tables: dict[str, tuple[RestoredTable, ...]] | None, why: str
+) -> None:
+    """Flips if the owners' gate is asked by the table's bare name, which two owners' schemas share: owner A's "yes"
+    would make owner B's records name an owed file B never writes, and B's readers would wait on it for ever. Each
+    owner's records are read by its own key: A's (its run deleted, its rows) each name an owed file of its own, B's
+    name none. The cascade is a parent's foreign-key children announced with their relations as the catalogue groups
+    them, by name across schemas."""
+    a, b = await _announced_by_relation(tables, why, _a_declares)
+    assert len(a) == 2 and all(record.get("owed_delta_file") for record in a), "the declaring owner's records owe"
+    assert all(record["owed_kind"] == "keys" for record in a)
+    assert len(b) == 2 and not any("owed_delta_file" in record for record in b), "never the other owner's"
+
+
+async def test_two_owners_both_declaring_each_owe_a_file_of_their_own_never_one_shared() -> None:
+    """Flips if two owners' same-named tables are recorded as one advance: their rows' records then name one owed
+    file, its parts counted across both owners' keys, so neither owner (each reading its own key) ever finds the
+    whole change, and its readers wait on a file never written whole."""
+    a, b = await _announced_by_relation(None, "recovery", lambda relation: True)
+    files_a = {record["owed_delta_file"] for record in a}
+    files_b = {record["owed_delta_file"] for record in b}
+    assert len(files_a) == 2 and len(files_b) == 2 and not files_a & files_b, "each owner's files its own"
+    assert all(record.get("part", [0, 1]) == [0, 1] for record in (*a, *b)), "each change whole under its owner's key"
+
+
+async def test_a_relation_of_too_many_rows_never_hides_another_owner_s_run_deleted() -> None:
+    """Flips if a window of two schemas' same-named tables stops reading at the first relation holding more rows than
+    one record names: the next owner's run deleted in the window (its run marker) is then never read, and its
+    followers keep the run's rows, since a bracket's keys never act on a run deleted."""
+    pool = _Pool()
+    pool.declared = {VERSIONED: RESULTS}
+    pool.owner_schema(_OWNER_A)
+    pool.owner_schema(_OWNER_B)
+    pool.bulk_versions("CA", "run1", 10_001, (int(_START * 1000) + 5) << 15, schema=_OWNER_A)
+    pool.run_marker("CA", "run9", int(_START * 1000) << 15, schema=_OWNER_B)
+    bus = FakeNatsClient()
+    source = await _logged_on(bus)
+    await announce_window(
+        pool,
+        generation_source=source,
+        notes_schema="platform",
+        since=_at(_START - 1),
+        until=_at(_START + 1),
+        why="migration",
+    )
+    b = await _owner_records(bus, _OWNER_B)
+    assert any(record.get("whole_table") and record.get("prefixes") for record in b), "owner B's run deleted"
+    assert not any(record.get("keys_unknown") for record in b), "owner B's window held no row: no bracket of A's"

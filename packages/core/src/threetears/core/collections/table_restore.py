@@ -542,7 +542,11 @@ async def table_resets(pool: Any, table: RestoredTable, floor: int, ceiling: int
     if not found.rows:
         return []
     tenant = schema_tenant(table.schema) if table.tenancy.kind == "schema" else None
-    return [NotedChange(table=table.table, tenant=tenant, whole_table=True, reason=RESET_REASON, s_min=floor)]
+    return [
+        NotedChange(
+            table=table.table, tenant=tenant, whole_table=True, reason=RESET_REASON, s_min=floor, declared=table
+        )
+    ]
 
 
 async def run_marker_changes(
@@ -596,6 +600,7 @@ async def run_marker_changes(
             whole_table=True,
             prefixes=tuple(dict(prefix) for prefix in held),
             s_min=floor,
+            declared=table,
         )
         for tenant, held in prefixes.items()
     ]
@@ -669,7 +674,7 @@ class TableChanges:
             for value in values:
                 self.scopes += 1
                 text = await _scope_versions(self._pool, table, value, self._floor)
-                async for change in self._folded(text):
+                async for change in self._folded(text, table):
                     streamed = True
                     yield change
             if streamed:
@@ -690,7 +695,7 @@ class TableChanges:
         for bucket in range(table.buckets):
             self.buckets += 1
             text = await _bucket_rows(self._pool, table, bucket, self._floor)
-            async for change in self._folded(text):
+            async for change in self._folded(text, table):
                 streamed = True
                 yield change
             if not table.moved_columns:
@@ -698,17 +703,19 @@ class TableChanges:
             # every move since X, with the values (and the tenant) each left: their followers evict the key
             self.buckets += 1
             text = await _bucket_moves(self._pool, table, bucket, self._floor)
-            async for change in self._folded(text):
+            async for change in self._folded(text, table):
                 streamed = True
                 yield change
         if streamed:
             self.tables += 1
 
-    async def _folded(self, text: bytes) -> AsyncIterator[NotedChange]:
+    async def _folded(self, text: bytes, table: RestoredTable) -> AsyncIterator[NotedChange]:
         """one scope's ``COPY`` text folded into changes a page at a time, each page cut at a line's end.
 
         :param text: the text
         :ptype text: bytes
+        :param table: the relation it was read from, named on each change (``NotedChange.declared``)
+        :ptype table: RestoredTable
         :return: the changes
         :rtype: AsyncIterator[NotedChange]
         """
@@ -733,6 +740,12 @@ class TableChanges:
             for _number, chunk in groupby(records, key=itemgetter(0)):
                 held = list(chunk)
                 _, name, tenant, _ = held[0]
-                yield NotedChange(table=name, tenant=tenant, bodies=tuple(body for *_, body in held), s_min=self._floor)
+                yield NotedChange(
+                    table=name,
+                    tenant=tenant,
+                    bodies=tuple(body for *_, body in held),
+                    s_min=self._floor,
+                    declared=table,
+                )
             if final:
                 return

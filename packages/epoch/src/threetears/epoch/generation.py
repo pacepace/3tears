@@ -51,6 +51,7 @@ from datetime import datetime, timedelta
 from typing import TYPE_CHECKING, Any, Final
 
 from threetears.core.collections.change_notes import RESTORE_BUDGET_RATIO, NotedChange
+from threetears.core.collections.table_restore import RestoredTable
 from threetears.core.tenancy import (
     PodTenants,
     epoch_change_filter,
@@ -982,7 +983,7 @@ def _owing(body: bytes, table: str) -> bytes:
 
 
 def _restored_records(
-    changes: Sequence[NotedChange], database: str | None, owed: Callable[[str], bool] | None = None
+    changes: Sequence[NotedChange], database: str | None, owed: Callable[[RestoredTable], bool] | None = None
 ) -> list[tuple[str, bytes]]:
     """the records a restore of ``changes`` appends: per table its row runs within the record bound (or the records
     the keeper's worker already wrote of them), or the whole table.
@@ -994,20 +995,22 @@ def _restored_records(
     For a table whose owner writes owed files (``owed``), each record names one of its own the owner writes by key
     (:mod:`~threetears.core.collections.epoch_change`, "owed files"): a reset the clear alone (``cleared``), a load's
     or a run's prefixes and each record of rows a ``keys`` file. One file a record, since a restored record is a change
-    of its own (no parts): its keys are the record's alone.
+    of its own (no parts): its keys are the record's alone. The owner is asked by the change's relation
+    (``NotedChange.declared``: its schema, table and tenancy), never its bare name, which two owners' schemas may both
+    hold; a change naming no relation is asked of no owner and names no file.
 
     :param changes: what the notes say changed, per table
     :ptype changes: Sequence[NotedChange]
     :param database: the database whose notes they are, named on each record (the worker's bodies name it already)
     :ptype database: str | None
-    :param owed: whether a table's owner declared it writes owed files; ``None``, the default, names none
-    :ptype owed: Callable[[str], bool] | None
+    :param owed: whether a relation's owner declared it writes owed files; ``None``, the default, names none
+    :ptype owed: Callable[[RestoredTable], bool] | None
     :return: ``(key, body)`` per record
     :rtype: list[tuple[str, bytes]]
     """
     records: list[tuple[str, bytes]] = []
     for change in changes:
-        owes = owed is not None and owed(change.table)
+        owes = owed is not None and change.declared is not None and owed(change.declared)
         if change.whole_table:
             prefixes = list(change.prefixes) or None
             kind = _owed_whole(change) if owes else None
@@ -1096,7 +1099,7 @@ class EpochGenerationSource(_ChangeLogReading):
         restored_from_l3: bool = False,
         restore_wait: timedelta = _RESTORE_WAIT,
         database: str | None = None,
-        owners_write_owed: Callable[[str], bool] | None = None,
+        owners_write_owed: Callable[[RestoredTable], bool] | None = None,
     ) -> None:
         """capture the client; no I/O.
 
@@ -1112,9 +1115,12 @@ class EpochGenerationSource(_ChangeLogReading):
         :param database: the database this process writes, by its change-note ring's schema, named on every record
             it appends (module docstring); set in every writer of a log another database shares. ``None`` names none
         :ptype database: str | None
-        :param owners_write_owed: whether a table's owner declared it writes owed files, so a restore's records of it
-            name them (:func:`_restored_records`); ``None``, the default, names none (today's records)
-        :ptype owners_write_owed: Callable[[str], bool] | None
+        :param owners_write_owed: whether a relation's owner declared it writes owed files, so a restore's records of
+            it name them (:func:`_restored_records`). Asked with the relation as its restore declaration names it
+            (:data:`~threetears.core.collections.table_restore.RestoredTable`: schema, table, tenancy), since owners
+            keep their tables in schemas of their own and two may name a table alike; the source writes one
+            database, so the gate is built for it. ``None``, the default, names none (today's records)
+        :ptype owners_write_owed: Callable[[RestoredTable], bool] | None
         :return: nothing
         :rtype: None
         """

@@ -77,24 +77,40 @@ class RangeDb:
 
     def __init__(self) -> None:
         self._conn = duckdb.connect()
-        self._conn.execute(f"CREATE SCHEMA {SCHEMA}")
-        self._conn.execute(
-            f"CREATE TABLE {SCHEMA}.{VERSIONED} ({SCOPE} TEXT, run_id TEXT, candidate TEXT, votes BIGINT, "
-            "epoch BIGINT NOT NULL, gone BOOLEAN NOT NULL DEFAULT false)"
-        )
-        self._conn.execute(
-            f"CREATE TABLE {SCHEMA}.{STAMPED} ({SCOPE} TEXT, run_id TEXT, rows BIGINT, epoch BIGINT NOT NULL, "
-            "epoch_bucket SMALLINT NOT NULL, gone BOOLEAN NOT NULL DEFAULT false)"
-        )
-        self._conn.execute(f"CREATE TABLE {SCHEMA}.{EPOCHS} (scope TEXT, last_epoch BIGINT)")
-        self._conn.execute(
-            f"CREATE TABLE {SCHEMA}.{RUN_MARKERS_TABLE} (table_name TEXT, scope TEXT, prefix TEXT, epoch BIGINT)"
-        )
         self._db = ThreadedDuckDB(self._conn)
         self.sent: list[tuple[str, tuple[Any, ...]]] = []
         self.declared: dict[str, TableSchema] = {VERSIONED: RESULTS, STAMPED: RUNS}
+        #: every schema holding the tables, the platform schema first
+        self.schemas: list[str] = []
+        self.owner_schema(SCHEMA)
 
-    def version(self, state: str, run: str, candidate: str, epoch: int, *, gone: bool = False) -> None:
+    def owner_schema(self, schema: str) -> None:
+        """another schema holding both tables, their scope epochs and run markers: an owner's own schema, its tables
+        named as another owner's are.
+
+        :param schema: the schema
+        :ptype schema: str
+        :return: nothing
+        :rtype: None
+        """
+        self._conn.execute(f"CREATE SCHEMA {schema}")
+        self._conn.execute(
+            f"CREATE TABLE {schema}.{VERSIONED} ({SCOPE} TEXT, run_id TEXT, candidate TEXT, votes BIGINT, "
+            "epoch BIGINT NOT NULL, gone BOOLEAN NOT NULL DEFAULT false)"
+        )
+        self._conn.execute(
+            f"CREATE TABLE {schema}.{STAMPED} ({SCOPE} TEXT, run_id TEXT, rows BIGINT, epoch BIGINT NOT NULL, "
+            "epoch_bucket SMALLINT NOT NULL, gone BOOLEAN NOT NULL DEFAULT false)"
+        )
+        self._conn.execute(f"CREATE TABLE {schema}.{EPOCHS} (scope TEXT, last_epoch BIGINT)")
+        self._conn.execute(
+            f"CREATE TABLE {schema}.{RUN_MARKERS_TABLE} (table_name TEXT, scope TEXT, prefix TEXT, epoch BIGINT)"
+        )
+        self.schemas.append(schema)
+
+    def version(
+        self, state: str, run: str, candidate: str, epoch: int, *, gone: bool = False, schema: str = SCHEMA
+    ) -> None:
         """a version of the versioned table, its scope touched at its epoch.
 
         :param state: its state
@@ -107,15 +123,17 @@ class RangeDb:
         :ptype epoch: int
         :param gone: whether it is a gone marker
         :ptype gone: bool
+        :param schema: the schema holding it
+        :ptype schema: str
         :return: nothing
         :rtype: None
         """
         self._conn.execute(
-            f"INSERT INTO {SCHEMA}.{VERSIONED} VALUES (?, ?, ?, 1, ?, ?)", [state, run, candidate, epoch, gone]
+            f"INSERT INTO {schema}.{VERSIONED} VALUES (?, ?, ?, 1, ?, ?)", [state, run, candidate, epoch, gone]
         )
-        self.touch(f"state:{state}", epoch)
+        self.touch(f"state:{state}", epoch, schema=schema)
 
-    def bulk_versions(self, state: str, run: str, count: int, epoch: int) -> None:
+    def bulk_versions(self, state: str, run: str, count: int, epoch: int, *, schema: str = SCHEMA) -> None:
         """``count`` versions of the versioned table in one run, candidates ``c0`` on, all at one epoch (one large
         commit's), its scope touched.
 
@@ -127,30 +145,34 @@ class RangeDb:
         :ptype count: int
         :param epoch: their stamp
         :ptype epoch: int
+        :param schema: the schema holding them
+        :ptype schema: str
         :return: nothing
         :rtype: None
         """
         self._conn.execute(
-            f"INSERT INTO {SCHEMA}.{VERSIONED} SELECT ?, ?, 'c' || i::text, 1, ?, false FROM range(?) AS r(i)",
+            f"INSERT INTO {schema}.{VERSIONED} SELECT ?, ?, 'c' || i::text, 1, ?, false FROM range(?) AS r(i)",
             [state, run, epoch, count],
         )
-        self.touch(f"state:{state}", epoch)
+        self.touch(f"state:{state}", epoch, schema=schema)
 
-    def touch(self, scope: str, epoch: int) -> None:
+    def touch(self, scope: str, epoch: int, *, schema: str = SCHEMA) -> None:
         """a scope's ``last_epoch`` raised to ``epoch``, as a stamped write's commit raises it.
 
         :param scope: the scope
         :ptype scope: str
         :param epoch: the stamp
         :ptype epoch: int
+        :param schema: the schema whose scope epochs hold it
+        :ptype schema: str
         :return: nothing
         :rtype: None
         """
-        held = self._conn.execute(f"SELECT last_epoch FROM {SCHEMA}.{EPOCHS} WHERE scope = ?", [scope]).fetchall()
+        held = self._conn.execute(f"SELECT last_epoch FROM {schema}.{EPOCHS} WHERE scope = ?", [scope]).fetchall()
         if not held:
-            self._conn.execute(f"INSERT INTO {SCHEMA}.{EPOCHS} VALUES (?, ?)", [scope, epoch])
+            self._conn.execute(f"INSERT INTO {schema}.{EPOCHS} VALUES (?, ?)", [scope, epoch])
         elif held[0][0] < epoch:
-            self._conn.execute(f"UPDATE {SCHEMA}.{EPOCHS} SET last_epoch = ? WHERE scope = ?", [epoch, scope])
+            self._conn.execute(f"UPDATE {schema}.{EPOCHS} SET last_epoch = ? WHERE scope = ?", [epoch, scope])
 
     def stamped(self, state: str, run: str, bucket: int, epoch: int, *, gone: bool = False) -> None:
         """a row of the stamped table, in ``bucket``.
@@ -172,7 +194,7 @@ class RangeDb:
             f"INSERT INTO {SCHEMA}.{STAMPED} VALUES (?, ?, 1, ?, ?, ?)", [state, run, epoch, bucket, gone]
         )
 
-    def run_marker(self, state: str, run: str, epoch: int) -> None:
+    def run_marker(self, state: str, run: str, epoch: int, *, schema: str = SCHEMA) -> None:
         """a run of the versioned table deleted at ``epoch``: its marker, its scope touched.
 
         :param state: the run's state
@@ -181,14 +203,16 @@ class RangeDb:
         :ptype run: str
         :param epoch: the delete's stamp
         :ptype epoch: int
+        :param schema: the schema holding the run
+        :ptype schema: str
         :return: nothing
         :rtype: None
         """
         self._conn.execute(
-            f"INSERT INTO {SCHEMA}.{RUN_MARKERS_TABLE} VALUES (?, ?, ?, ?)",
+            f"INSERT INTO {schema}.{RUN_MARKERS_TABLE} VALUES (?, ?, ?, ?)",
             [VERSIONED, state, f"{state}\x1f{run}", epoch],
         )
-        self.touch(f"state:{state}", epoch)
+        self.touch(f"state:{state}", epoch, schema=schema)
 
     def data_reads(self, table: str) -> list[tuple[str, tuple[Any, ...]]]:
         """the statements sent that read ``table``.
@@ -213,7 +237,8 @@ class RangeDb:
         self.sent.append((query, args))
         if "pg_description" in query:
             return [
-                {"table_schema": SCHEMA, "table_name": name, "declared": declaration(schema), "run_markers": True}
+                {"table_schema": held, "table_name": name, "declared": declaration(schema), "run_markers": True}
+                for held in self.schemas
                 for name, schema in sorted(self.declared.items())
             ]
         if "pg_attribute" in query:
