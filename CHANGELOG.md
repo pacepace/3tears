@@ -578,6 +578,31 @@ of principals and pod-sessions by key and hands the text to a worker (design-con
 a list of Arrow scalars, a Python object a key, unchunked and not a value asyncpg encodes. The no-whole-reads rule
 judges a call as the `read_keyed` it sends. Nothing for a consumer to change; existing callers are untouched.
 
+### core: a key batch can be keyed by an expression an index holds
+
+**Added:** a `KeyBatch` key column may be a `Pin` (`Pin.expr("metadata->>'tool_pod_id'")`, the type `by=` already pins
+an expression with) in place of a column name. `read_keyed`, `read_keyed_arrow`, `copy_keyed_batch` and
+`read_keyed_statements` (one statement builder) name it in its own parentheses, as an expression index holds it, and
+bind its values as a column's: ONE array a statement (`(metadata->>'tool_pod_id') = ANY($1::text[])`, an Arrow column's
+one text split back in SQL), never a Python object a key. Beside plain columns it is joined as rows as any multi-column
+key is. For the hub's provider nodes by a batch of pods, through `idx_namespaces_tool_provider_pod` (namespace_type,
+row_scope, (metadata->>'tool_pod_id')), where the only other way was `AnyOf`, a Python list:
+
+```python
+read_keyed(
+    l3, "namespaces",
+    keys=KeyBatch((Pin.expr("metadata->>'tool_pod_id'"),), [pod_ids]),
+    columns=["namespace_id", "name", Selected("metadata->>'tool_pod_id'", "tool_pod_id")],
+    by={"namespace_type": "tool_provider", "row_scope": "platform"},
+)
+```
+
+The expression is not added to the columns read: a caller grouping the rows by it selects it (`Selected`, above).
+Refused with `ValueError`: an expression key on a versioned table, and in a keyed write (`update_keyed`,
+`delete_keyed`): each names its rows by its key columns. A plain column name is quoted as before; every existing
+statement is byte for byte the same. The no-whole-reads rule judges such a call against the purposed index holding the
+expression, as it judges a `Pin` in `by=`. Nothing for a consumer to change.
+
 ### nats: `build_permissions` takes the namespace it derives a grant in
 
 **Added:** `build_permissions(..., ns=None)`. Given `ns`, every subject, bucket and stream of the grant is built in it
