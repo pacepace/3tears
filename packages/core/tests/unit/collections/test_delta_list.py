@@ -51,6 +51,7 @@ from threetears.core.collections.delta_list import (  # noqa: E402
 )
 from threetears.core.collections.epoch_change import (  # noqa: E402
     LOG_RESTORING,
+    OWED_WAIT,
     ChangedRow,
     EpochChange,
     EpochLogExtent,
@@ -358,7 +359,7 @@ async def test_a_reader_of_a_lost_log_is_carried_onto_the_restored_list_once_its
     ]
     assert carried.reached == DeltaListPosition(tokens[-1], 5)
     assert log.walks == 0 and log.states == 1, "one read of the log's state, the rest from the new list"
-    assert delta_range_keys(carried.span, {}).why == "owed", "the restored records' owed files are waited on"
+    assert delta_range_keys(carried.span, {}).why == OWED_WAIT, "the restored records' owed files are waited on"
 
     older = await _at(log, tmp_path, workers, DeltaListPosition(f"{_INC}:39", 16), tokens[-1])
     assert (older.span.outcome, older.span.reason, older.reached) == ("incomplete", "incarnation", None)

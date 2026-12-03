@@ -6,6 +6,20 @@ packages (bumped in lock-step).
 
 ## Unreleased
 
+### core: every reason `delta_range_keys` waits for is a named constant
+
+**New:** `epoch_change.OWED_WAIT` (`"owed"`) and `epoch_change.UNCONFIRMED_WAIT` (`"unconfirmed"`), beside
+`LOG_RESTORING`. `delta_range_keys` answered `wait` with the bare literals `"owed"` and `"unconfirmed"`, so a reader
+that tells the reasons apart (the reports' `moved_keys`: `owed` and `log_restoring` pass, `unconfirmed` stops) copied
+the strings. It now answers with the constants. A test reads the function's own source and holds every `why` of a
+`wait` answer to a constant `epoch_change` exports, so a new wait reason cannot be added without a name.
+
+**Consumers (the reports):** `moved_keys.py` imports `OWED_WAIT` for `STOPPED_OWED` / `PASSING_REASONS` and
+`UNCONFIRMED_WAIT` for `STOPPED_UNCONFIRMED` in place of its literals. The values are unchanged, so nothing breaks
+before it does.
+
+**Upgrade:** none. The strings answered are the same; nothing stored changes.
+
 ### core, epoch: the owed-files gate is asked by the table's relation, never its bare name; a lost window is announced a relation at a time
 
 **Changed (unreleased API, changed outright):** `owners_write_owed` is now `Callable[[RestoredTable], bool]` on

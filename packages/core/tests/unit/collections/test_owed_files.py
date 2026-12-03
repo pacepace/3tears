@@ -29,6 +29,7 @@ from threetears.core.collections.delta_recreate import DeltaRecreator  # noqa: E
 from threetears.core.collections.schema_backed import BIGINT_TYPE, STRING_TYPE, Column  # noqa: E402
 from threetears.core.process_workers import ProcessWorkers  # noqa: E402
 from threetears.core.collections.epoch_change import (  # noqa: E402
+    OWED_WAIT,
     ChangedRow,
     DeltaFileRange,
     EpochChange,
@@ -157,7 +158,7 @@ def test_a_range_waits_on_an_owed_file_and_is_known_once_the_owner_confirms_it()
     assert listed.owed == "cleared" and not listed.confirmed and listed.reset
     span = DeltaFileRange(table=_TABLE, after="inc:1", upto="inc:2", outcome="complete", records=(listed,))
     waiting = delta_range_keys(span, {})
-    assert (waiting.outcome, waiting.why, waiting.token) == ("wait", "owed", "inc:2")
+    assert (waiting.outcome, waiting.why, waiting.token) == ("wait", OWED_WAIT, "inc:2")
 
 
 def test_an_older_list_entry_reads_without_the_owed_kind_and_an_older_reader_of_the_list_waits() -> None:

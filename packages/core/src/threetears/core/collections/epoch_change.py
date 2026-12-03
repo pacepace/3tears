@@ -157,6 +157,8 @@ __all__ = [
     "EpochLogExtent",
     "EpochLogNewest",
     "LOG_RESTORING",
+    "OWED_WAIT",
+    "UNCONFIRMED_WAIT",
     "LogRestoring",
     "EpochQuiet",
     "EpochWalk",
@@ -205,6 +207,16 @@ _OWED_KINDS: Final[frozenset[str]] = frozenset({OWED_CLEARED, OWED_KEYS})
 #: reader's (:class:`LogRestoring`): a wait, never final. When the keeper's restore is whole its label lands, and the same
 #: read then carries the reader onto the new log (``delta_list.delta_file_ranges_at``) or says why it cannot
 LOG_RESTORING: Final = "log_restoring"
+
+#: the reason :func:`delta_range_keys` waits at a record naming a file its table's owner owes
+#: (:attr:`DeltaFileRecord.owed`) and has not written yet: a wait, never final. The owner writes it marked confirmed,
+#: and the same read then takes its keys as any file's
+OWED_WAIT: Final = "owed"
+
+#: the reason :func:`delta_range_keys` waits at a record naming its file unconfirmed (a load request that failed part
+#: way, or its intent) that no read shows confirmed yet: a wait, never final. Its writer confirms it, or a later record
+#: supersedes it
+UNCONFIRMED_WAIT: Final = "unconfirmed"
 
 
 @dataclass(frozen=True, slots=True)
@@ -1247,7 +1259,8 @@ class DeltaRangeKeys:
     :ivar outcome: ``known``: every key the range moved is in its files' rows and prefixes, so a change sized to them
         is the whole change; ``unknown``: some are not (the reader starts again from a full of the table); ``wait``: a
         record names its file unconfirmed and nothing has confirmed or superseded it yet, so no reader may pass it; or
-        the reader's log is still being restored (:data:`LOG_RESTORING`)
+        the reader's log is still being restored (:data:`LOG_RESTORING`). A wait's ``why`` is always one of
+        :data:`LOG_RESTORING`, :data:`OWED_WAIT` and :data:`UNCONFIRMED_WAIT`, never a bare literal
     :ivar why: what decided it (``aged_out``, ``incomplete``, ``reset``, ``no_file``, ``file_unread``,
         ``recreated_partial``, ``unnamed_reach``, ``unconfirmed``, ``owed``, ``log_restoring``); None when known.
         ``recreated`` is no longer
@@ -1275,8 +1288,9 @@ def delta_range_keys(span: DeltaFileRange, reads: Mapping[str, DeltaKeyRows]) ->
       record naming its file carries it; quiet-time cleanup's (:attr:`DeltaFileRecord.cleanup`) is skipped: it moves
       no key a reader sees;
     - a record naming its file unconfirmed whose read is not :attr:`~threetears.core.collections.delta_files
-      .DeltaKeyRows.confirmed`: wait (the writer confirms it, or a later record supersedes it); ``owed`` for a file the
-      table's owner owes (:attr:`DeltaFileRecord.owed`), which it writes marked confirmed: then known as any file;
+      .DeltaKeyRows.confirmed`: wait, why :data:`UNCONFIRMED_WAIT` (the writer confirms it, or a later record
+      supersedes it); :data:`OWED_WAIT` for a file the table's owner owes (:attr:`DeltaFileRecord.owed`), which it
+      writes marked confirmed: then known as any file;
     - a reset naming its file (a writer from 0.97, study of unknown keys 2026-12-02, cause 2): known, when the file
       says the clear, the one empty prefix (``{}`` among :attr:`~threetears.core.collections.delta_files.DeltaKeyRows
       .prefixes`): the read carries the clear and then the keys the reset's transaction wrote after it, so a reader
@@ -1326,7 +1340,7 @@ def delta_range_keys(span: DeltaFileRange, reads: Mapping[str, DeltaKeyRows]) ->
             # an owed file (written by its table's owner, module docstring) is waited on as any unconfirmed one: the
             # reader keeps what it holds and passes it once the owner has written it marked confirmed
             return DeltaRangeKeys(
-                outcome="wait", why="owed" if record.owed is not None else "unconfirmed", token=record.token
+                outcome="wait", why=OWED_WAIT if record.owed is not None else UNCONFIRMED_WAIT, token=record.token
             )
         if record.reset and (record.file is None or read is None or {} not in read.prefixes):
             if record.file is not None and read is None:
