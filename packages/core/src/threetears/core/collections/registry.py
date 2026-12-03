@@ -1423,6 +1423,8 @@ class CollectionRegistry:
         writer every few seconds until it confirmed the file, for a load that wrote nothing (cobalt prod 2026-12-03).
         The process that saved the file and kept it for this record (``OWN_DELTA_SAVES``) hands it to its fold's
         orphan sweep here: no record needs its rows, and nothing else would ever delete it (sweep row R2's leak).
+        The record is kept for this process's fold too (``OWN_DELTA_SAVES.records_landed_nothing``): a writer restarted
+        while the load still ran left the file waiting to be confirmed, which no ask would ever end (``DeltaFolds``).
         An outcome absent, not read whole, naming rows committed or a COMMIT in doubt: as above.
 
         :param change: a whole-table record of key prefixes naming its file unconfirmed
@@ -1437,8 +1439,9 @@ class CollectionRegistry:
         outcome = change.load_outcome
         if outcome is not None and outcome.nothing_landed:
             self._tell_file_read(change)
-            # the process that saved the file kept it for this record alone: an orphan now, for its fold's sweep
-            orphaned = OWN_DELTA_SAVES.record_landed_nothing(change.delta_file)
+            # the process that saved the file kept it for this record alone: an orphan now, for its fold's sweep;
+            # and a writer restarted while the load ran lets go of the file its walk left waiting to be confirmed
+            orphaned = OWN_DELTA_SAVES.record_landed_nothing(change.delta_file, epoch=change.token)
             _unconfirmed_files_landed_nothing().labels(table=change.table).inc()
             log.warning(
                 "a failed load request's epoch says nothing of it landed: nothing is applied and nothing waits for "

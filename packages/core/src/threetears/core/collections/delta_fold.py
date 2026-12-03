@@ -881,9 +881,11 @@ class DeltaFolds:
         #: the oldest write version the writer had a commit in flight of, as the newest commit told said (None: none
         #: was): a full claims no file at or above it folded (decision 53), since such a file's commit may land later
         self._in_flight_from: int | None = None
-        #: each (table, file) a restarted writer's walk left out as a failed load request's file not yet confirmed from
-        #: L3: never folded until confirmed, so every full lists it open (decision 53), and a recovery reads it
-        self._unconfirmed: tuple[tuple[str, str], ...] = ()
+        #: each (table, file, epoch of its newest record) a restarted writer's walk left out as a failed load
+        #: request's file not yet confirmed from L3: never folded until confirmed, so every full lists it open (decision
+        #: 53), and a recovery reads it; let go once a newer record says nothing of its load landed
+        #: (:meth:`_let_go_landed_nothing`)
+        self._unconfirmed: tuple[tuple[str, str, str], ...] = ()
         self._term: int | None = None
         #: each (delta file, state) share not folded yet, the deltas named as parts, the covered deltas not deleted
         self._pending: tuple[_Share, ...] = ()
@@ -1026,7 +1028,7 @@ class DeltaFolds:
         :return: the files
         :rtype: set[str]
         """
-        held = {file for name, file in self._unconfirmed if name == table}
+        held = {file for name, file, _ in self._unconfirmed if name == table}
         held |= {file for file in OWN_DELTA_SAVES.in_flight if file.startswith(f"{table}/")}
         return held
 
@@ -1326,7 +1328,14 @@ class DeltaFolds:
                 # reads it. Confirmed empty already (the writer's answer to an ask), it is folded below as any
                 # confirmed file, holding nothing; confirmed after this, it is handed to the orphan sweep, never to
                 # the fold (delta_recreate's "A stopped load known to have landed nothing")
-                landed_nothing = [file for file in waiting if _landed_nothing(newest[file])]
+                # or whose record saying so this process heard already, past the generation the walk read (a writer
+                # restarted while the load still ran; its registry heard the hub's record of the stop meanwhile)
+                heard = OWN_DELTA_SAVES.records_landed_nothing
+                landed_nothing = [
+                    file
+                    for file in waiting
+                    if _landed_nothing(newest[file]) or _heard_landed_nothing(heard, file, newest[file].token)
+                ]
                 if landed_nothing:
                     log.warning(
                         "a restarted writer left out stopped load requests' files whose records say nothing of them "
@@ -1345,10 +1354,10 @@ class DeltaFolds:
                     )
                 files = {file: token for file, token in files.items() if file not in waiting}
                 # listed open by every full until confirmed (decision 53): never folded, so never claimed covered
-                held_waiting = set(self._unconfirmed)
+                held_waiting = {(table, file) for table, file, _ in self._unconfirmed}
                 self._unconfirmed = (
                     *self._unconfirmed,
-                    *((name, file) for file in waiting if (name, file) not in held_waiting),
+                    *((name, file, newest[file].token) for file in waiting if (name, file) not in held_waiting),
                 )
             present = await asyncio.to_thread(_present, self.root, list(files))
             # a file gone was covered by a published full and deleted by a fold that deletes (nothing else deletes a
@@ -1653,7 +1662,7 @@ class DeltaFolds:
         """
         table, file, token = confirmed.table, confirmed.file, confirmed.epoch
         # confirmed from L3: queued below (or learned by the start), so no longer waiting (decision 53's open)
-        self._unconfirmed = tuple(item for item in self._unconfirmed if item != (table, file))
+        self._unconfirmed = tuple(item for item in self._unconfirmed if item[:2] != (table, file))
         if table not in self.tables:
             log.warning(
                 "a confirmed load request's file is of a table the writer does not fold; it is never folded",
@@ -1698,6 +1707,7 @@ class DeltaFolds:
         :return: nothing
         :rtype: None
         """
+        self._let_go_landed_nothing()
         commands, self._inbox = self._inbox, ()
         for command in commands:
             if isinstance(command, _Told):
@@ -1732,6 +1742,35 @@ class DeltaFolds:
                 self._apply_lost(command)
         if commands:
             self._measure()
+
+    def _let_go_landed_nothing(self) -> None:
+        """let go of each file waiting to be confirmed (:attr:`_unconfirmed`) that a newer record, heard by this
+        process's registry, says nothing of its load landed (none committed, no COMMIT in doubt): no longer listed
+        open, so no full holds the table's states back for it and the quiet pass moves the table again. Never folded:
+        its file holds rows L3 never took. The owner's, at each drain.
+
+        Why (2026-12-03): a writer restarted while a hub load still ran read the load's intent record as the file's
+        newest at its walk and left the file waiting to be confirmed. The load then stopped with nothing landed, and
+        since no copy asks for such a record the writer's confirm never came: every full listed the file open for ever,
+        held the table's states back, and the log's retention then passed them, which ends in a recovery. Only a record
+        newer than the one the walk held it at counts, of the same incarnation: a later attempt naming the same file
+        is never let go by an older stop.
+
+        :return: nothing
+        :rtype: None
+        """
+        if not self._unconfirmed:
+            return
+        heard = OWN_DELTA_SAVES.records_landed_nothing
+        gone = [item for item in self._unconfirmed if _heard_landed_nothing(heard, item[1], item[2])]
+        if not gone:
+            return
+        self._unconfirmed = tuple(item for item in self._unconfirmed if item not in gone)
+        log.warning(
+            "a writer let go of failed load requests' files it held waiting to be confirmed: a newer record says "
+            "nothing of each landed",
+            extra={"extra_data": {"files": [file for _, file, _ in gone[:20]], "count": len(gone)}},
+        )
 
     def _run_rounds(self) -> None:
         """start the background rounds unless they are running.
@@ -3260,7 +3299,7 @@ class DeltaFolds:
         if current is None or previous is None:
             return
         named = current.files() | previous.files()
-        busy = self._told() | OWN_DELTA_SAVES.in_flight | {file for _, file in self._unconfirmed}
+        busy = self._told() | OWN_DELTA_SAVES.in_flight | {file for _, file, _ in self._unconfirmed}
         gone: set[str] = set()
         for file in candidates:
             table = file.split("/", 1)[0]
@@ -3758,6 +3797,32 @@ def _landed_nothing(record: EpochChange) -> bool:
     """
     outcome = record.load_outcome
     return outcome is not None and outcome.nothing_landed
+
+
+def _heard_landed_nothing(heard: Sequence[tuple[str, str]], file: str, held_at: str) -> bool:
+    """whether ``heard`` (:attr:`~threetears.core.collections.delta_files._OwnDeltaSaves.records_landed_nothing`) holds
+    a record of ``file`` saying nothing of its load landed at an epoch past ``held_at``, of the same incarnation. An
+    epoch that does not read, or of another incarnation, is not: the file stays waiting.
+
+    :param heard: each (file, epoch) heard
+    :ptype heard: Sequence[tuple[str, str]]
+    :param file: the file
+    :ptype file: str
+    :param held_at: the epoch of the record the file is held waiting at
+    :ptype held_at: str
+    :return: whether a newer record says nothing of it landed
+    :rtype: bool
+    """
+    held = split_generation_token(held_at)
+    if held is None:
+        return False
+    for name, epoch in heard:
+        if name != file:
+            continue
+        said = split_generation_token(epoch)
+        if said is not None and said[0] == held[0] and said[1] > held[1]:
+            return True
+    return False
 
 
 def _not_confirmed(root: Path, table: str, files: Sequence[str]) -> list[str]:
