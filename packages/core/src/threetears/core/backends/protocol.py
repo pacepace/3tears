@@ -421,6 +421,8 @@ class ArrowWritePlan:
     :ivar update_columns: the columns an upsert's ``DO UPDATE`` sets (the bulk upsert's ``SET`` list); empty for
         ``DO NOTHING``, a copy or a delete
     :ivar sort_by: the columns the rows are ordered by before they are sent (a copy's key); empty keeps their order
+    :ivar text_cast: the jsonb and vector columns sent, each with its type tag (``"jsonb"``, ``"vector"``): each an
+        Arrow ``string`` holding the text today's ``INSERT`` binds, cast by the hub (``write_arrow_json_vector``)
     """
 
     kind: Literal["upsert", "copy", "delete", "append"]
@@ -428,6 +430,7 @@ class ArrowWritePlan:
     conflict_columns: tuple[str, ...] = ()
     update_columns: tuple[str, ...] = ()
     sort_by: tuple[str, ...] = ()
+    text_cast: tuple[tuple[str, str], ...] = ()
 
 
 @runtime_checkable

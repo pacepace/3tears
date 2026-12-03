@@ -44,7 +44,9 @@ from threetears.core.backends.arrow_copy import (
     ON_CONFLICT_FIELD,
     ROWS_DIGEST_FIELD,
     UPDATE_COLUMNS_FIELD,
+    NO_JSON_VECTOR_DOOR,
     WRITE_ARROW_FIELD,
+    WRITE_ARROW_JSON_VECTOR_FIELD,
     ArrowCopyRows,
     ArrowWriteDoorClosedError,
     arrow_copy_available,
@@ -2468,6 +2470,10 @@ class _ProxyConnection:
         #: WRITE_ARROW_FIELD`): an Arrow table upserted, copied or deleted as it is (:meth:`write_arrow_rows`); set at
         #: each begin
         self.write_arrow = False
+        #: whether that hub also announced that its Arrow writes carry json, jsonb and vector columns, each as the text
+        #: it casts (:data:`~threetears.core.backends.arrow_copy.WRITE_ARROW_JSON_VECTOR_FIELD`); a missing field is
+        #: false, and such a table's rows go as statements. Set at each begin
+        self.write_arrow_json_vector = False
         #: the open transaction's deadline, in milliseconds, as its ``tx.begin`` asked it (its statements' timeout,
         #: and how long the hub lets each of its requests wait for a slot); None for the backend's ``timeout_ms``.
         #: Set at each begin
@@ -2955,7 +2961,11 @@ class _ProxyConnection:
         return rows
 
     def _fitting_arrow_rows(
-        self, columns: Sequence[str], records: Sequence[Sequence[Any]], loop: asyncio.AbstractEventLoop
+        self,
+        columns: Sequence[str],
+        records: Sequence[Sequence[Any]],
+        loop: asyncio.AbstractEventLoop,
+        text_cast: Mapping[str, str] | None = None,
     ) -> ArrowCopyRows | None:
         """the rows as Arrow (:func:`~threetears.core.backends.arrow_copy.copy_rows_arrow`) when they fit one request:
         within its budget (:meth:`copy_budget_bytes`, or the ceiling and the server's ``max_payload`` when the hub
@@ -2967,10 +2977,12 @@ class _ProxyConnection:
         :ptype records: Sequence[Sequence[Any]]
         :param loop: the caller's event loop, handed the build's turns
         :ptype loop: asyncio.AbstractEventLoop
+        :param text_cast: the jsonb and vector columns, each to its type tag, sent as the text the hub casts
+        :ptype text_cast: Mapping[str, str] | None
         :return: the rows, or None
         :rtype: ArrowCopyRows | None
         """
-        rows = copy_rows_arrow(columns, records, loop=loop)
+        rows = copy_rows_arrow(columns, records, loop=loop, text_cast=text_cast)
         budget = self.copy_budget_bytes() or _copy_request_budget(
             _COPY_REQUEST_CEILING_BYTES, self._backend.broker_max_payload
         )
@@ -3028,6 +3040,7 @@ class _ProxyConnection:
         append: bool = False,
         conflict_columns: Sequence[str] = (),
         update_columns: Sequence[str] = (),
+        text_cast: Mapping[str, str] | None = None,
     ) -> str:
         """bulk-insert ``records`` into ``table_name`` with ``COPY``, in the open transaction.
 
@@ -3044,6 +3057,15 @@ class _ProxyConnection:
         process has no pyarrow, or the rows' Arrow is past one request's budget, nothing is sent and
         :class:`~threetears.core.backends.arrow_copy.ArrowWriteDoorClosedError` says so: the caller writes the rows
         another way.
+
+        **A jsonb or vector column** (``text_cast``): the rows go only as Arrow, to a hub that announced
+        ``write_arrow_json_vector``, each such column an Arrow ``string`` holding the text today's ``INSERT`` binds
+        (:func:`~threetears.core.backends.arrow_copy.copy_rows_arrow`), never among ``json_columns``: the hub casts it to
+        the column's type. Never JSON (the hub's JSON copy refuses those columns). A plain copy or an append whose Arrow
+        is past one request is cut in halves until each part fits, each its own request in the transaction; an upsert's
+        is answered :class:`~threetears.core.backends.arrow_copy.ArrowWriteDoorClosedError`, as any other. To a hub
+        without the announcement nothing is sent and that error says so
+        (:data:`~threetears.core.backends.arrow_copy.NO_JSON_VECTOR_DOOR`).
 
         :param table_name: the table copied into
         :ptype table_name: str
@@ -3062,12 +3084,16 @@ class _ProxyConnection:
         :ptype conflict_columns: Sequence[str]
         :param update_columns: the columns an upsert's ``DO UPDATE`` sets; empty for ``DO NOTHING``
         :ptype update_columns: Sequence[str]
+        :param text_cast: the jsonb and vector columns, by name, each to its type tag (``"jsonb"``, ``"vector"``), their
+            values as bound (``normalize_write_value``'s): sent as the text the hub casts
+        :ptype text_cast: Mapping[str, str] | None
         :return: the asyncpg-shape status tag, ``"COPY <rows>"``: the rows the hub's statement counted (an upsert's
             inserted and updated, a held row it left alone not among them), else the rows sent
         :rtype: str
-        :raises ValueError: when no transaction is open, ``schema_name`` is given, or ``update_columns`` or ``append``
-            is given beside no conflict target or beside one
-        :raises ArrowWriteDoorClosedError: for an upsert the hub's door does not take, nothing sent
+        :raises ValueError: when no transaction is open, ``schema_name`` is given, ``update_columns`` or ``append``
+            is given beside no conflict target or beside one, or one row with a jsonb or vector column is past a request
+        :raises ArrowWriteDoorClosedError: for an upsert the hub's door does not take, or a jsonb or vector column to a
+            hub that did not announce it; nothing sent
         :raises DataLayerUnavailableError: on broker error
         """
         del timeout
@@ -3083,10 +3109,18 @@ class _ProxyConnection:
             )
         if update_columns and not conflict_columns:
             raise ValueError(f"{table_name}: update_columns are an upsert's, which names its conflict_columns")
+        if conflict_columns and append:
+            raise ValueError(f"{table_name}: an append is no upsert")
+        if text_cast and not (self.write_arrow_json_vector and arrow_copy_available()):
+            raise ArrowWriteDoorClosedError(
+                f"{table_name}: the hub holding this transaction announced no Arrow write of jsonb or vector columns "
+                f"({WRITE_ARROW_JSON_VECTOR_FIELD})",
+                reason=NO_JSON_VECTOR_DOOR,
+            )
         if conflict_columns:
-            if append:
-                raise ValueError(f"{table_name}: an append is no upsert")
-            return await self._upsert_records(table_name, records, columns, conflict_columns, update_columns)
+            return await self._upsert_records(table_name, records, columns, conflict_columns, update_columns, text_cast)
+        if text_cast:
+            return await self._copy_text_cast(table_name, records, columns, text_cast, append=append)
         # a page of rows: its values converted and the request encoded on a thread, never the loop; as Arrow to a
         # hub that reads it (laid out by Arrow, its rows never JSON), else as JSON
         rows = (
@@ -3114,6 +3148,60 @@ class _ProxyConnection:
         copied = row_count if isinstance(row_count, int) and not isinstance(row_count, bool) else len(records)
         return f"COPY {copied}"
 
+    async def _copy_text_cast(
+        self,
+        table_name: str,
+        records: Sequence[Sequence[Any]],
+        columns: Sequence[str],
+        text_cast: Mapping[str, str],
+        *,
+        append: bool,
+    ) -> str:
+        """:meth:`copy_records_to_table`'s plain copy or append of rows with a jsonb or vector column: only as Arrow,
+        each such column the text the hub casts. Rows whose Arrow is past one request (Arrow lays some rows out wider
+        than the JSON that sized them: small integers, nulls) are cut in halves, in order, until each part fits; the
+        JSON request, the copy's other answer to that, is one the hub refuses for these columns.
+
+        :param table_name: the table
+        :ptype table_name: str
+        :param records: the rows' values, each in the order of ``columns``
+        :ptype records: Sequence[Sequence[Any]]
+        :param columns: the columns each row supplies
+        :ptype columns: Sequence[str]
+        :param text_cast: the jsonb and vector columns, each to its type tag
+        :ptype text_cast: Mapping[str, str]
+        :param append: the rows are a versioned table's new versions (:data:`APPEND_FIELD`)
+        :ptype append: bool
+        :return: ``"COPY <rows>"``, the rows the hub's statements counted
+        :rtype: str
+        :raises ValueError: when one row alone is past a request
+        :raises DataLayerUnavailableError: on broker error
+        """
+        loop = asyncio.get_running_loop()
+        subject = Subjects.l3_tx("copy", namespace=self._backend.ns).path
+        appending: dict[str, bool] = {APPEND_FIELD: True} if append else {}
+        pending: list[Sequence[Sequence[Any]]] = [records]
+        copied = 0
+        while pending:
+            part = pending.pop()
+            rows = await _on_copy_thread(self._fitting_arrow_rows, columns, part, loop, text_cast)
+            if rows is None:
+                if len(part) <= 1:
+                    raise ValueError(f"{table_name}: one row's Arrow is past one copy request's budget")
+                half = len(part) // 2
+                # the second half below the first: the parts go in the rows' order
+                pending += [part[half:], part[:half]]
+                continue
+            envelope = self._copy_envelope(table_name, columns, rows)
+            response = await self.tx_request(
+                subject, {**envelope, **appending}, offload_encode="copy", rows_ipc=rows.ipc
+            )
+            if not response.get("success", False):
+                self._backend.raise_for_failed_reply(response, "tx.copy")
+            row_count = response.get("row_count")
+            copied += row_count if isinstance(row_count, int) and not isinstance(row_count, bool) else len(part)
+        return f"COPY {copied}"
+
     async def _upsert_records(
         self,
         table_name: str,
@@ -3121,6 +3209,7 @@ class _ProxyConnection:
         columns: Sequence[str],
         conflict_columns: Sequence[str],
         update_columns: Sequence[str],
+        text_cast: Mapping[str, str] | None = None,
     ) -> str:
         """:meth:`copy_records_to_table`'s upsert: one Arrow ``l3.tx.copy`` through the write door, or nothing sent.
 
@@ -3142,6 +3231,8 @@ class _ProxyConnection:
         :ptype conflict_columns: Sequence[str]
         :param update_columns: the columns the ``DO UPDATE`` sets; empty for ``DO NOTHING``
         :ptype update_columns: Sequence[str]
+        :param text_cast: the jsonb and vector columns, each to its type tag, sent as the text the hub casts
+        :ptype text_cast: Mapping[str, str] | None
         :return: ``"COPY <rows>"``, the rows the hub's statement counted
         :rtype: str
         :raises ArrowWriteDoorClosedError: when the hub announced no door, pyarrow is missing, or the rows' Arrow is
@@ -3157,7 +3248,7 @@ class _ProxyConnection:
             raise ArrowWriteDoorClosedError(
                 f"{table_name}: an upsert through the Arrow write door needs pyarrow", reason="pyarrow is not installed"
             )
-        rows = await _on_copy_thread(self._fitting_arrow_rows, columns, records, asyncio.get_running_loop())
+        rows = await _on_copy_thread(self._fitting_arrow_rows, columns, records, asyncio.get_running_loop(), text_cast)
         if rows is None:
             raise ArrowWriteDoorClosedError(
                 f"{table_name}: the rows' Arrow is past one copy request's budget",
@@ -3401,6 +3492,8 @@ class _ProxyTransaction:
         self._connection.copy_arrow = response.get(COPY_ARROW_FIELD) is True
         # and one with the Arrow write door says so too; one without it is sent no Arrow upsert or delete
         self._connection.write_arrow = response.get(WRITE_ARROW_FIELD) is True
+        # and one whose Arrow writes carry jsonb and vector columns says so too; missing (an older hub) is false
+        self._connection.write_arrow_json_vector = response.get(WRITE_ARROW_JSON_VECTOR_FIELD) is True
         # a hub that announces its caps here sizes the session's copies from its first request
         self._backend.remember_reply_cap(response.get("max_reply_bytes"))
         request_cap = response.get("max_request_bytes")

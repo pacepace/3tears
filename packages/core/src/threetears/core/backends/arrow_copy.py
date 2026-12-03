@@ -35,7 +35,7 @@ from collections.abc import Mapping, Sequence
 from datetime import datetime
 from typing import Any, Final
 
-from threetears.core.backends.schema_sql import json_default, transport_param
+from threetears.core.backends.schema_sql import encode_jsonb, encode_vector, json_default, transport_param
 from threetears.core.loop_turns import LoopTurns as _Turns
 from threetears.observe import slow_path
 
@@ -72,10 +72,12 @@ __all__ = [
     "APPEND_FIELD",
     "DELETE_FIELD",
     "JSON_COLUMNS_FIELD",
+    "NO_JSON_VECTOR_DOOR",
     "ON_CONFLICT_FIELD",
     "ROWS_DIGEST_FIELD",
     "UPDATE_COLUMNS_FIELD",
     "WRITE_ARROW_FIELD",
+    "WRITE_ARROW_JSON_VECTOR_FIELD",
     "ArrowCopyRows",
     "ArrowWriteDoorClosedError",
     "arrow_copy_available",
@@ -90,6 +92,8 @@ __all__ = [
     "planned_write_table",
     "rows_digest",
     "split_copy_request",
+    "text_cast_array",
+    "text_cast_type",
     "with_constant_columns",
     "with_time_filled",
     "with_typed_constants",
@@ -108,6 +112,23 @@ COPY_ARROW_FIELD: Final = "copy_arrow"
 #: ``timestamp[us]`` and ``date32`` (:func:`write_type`). Never send either to a hub without it: one that ignored the
 #: fields would insert the rows meant for an upsert or a delete
 WRITE_ARROW_FIELD: Final = "write_arrow"
+
+#: the ``tx.begin`` reply's field by which a hub announces that any Arrow ``l3.tx.copy`` (a copy, an append, an upsert,
+#: a delete) may carry json, jsonb and vector columns, each an Arrow ``string`` holding the text today's ``INSERT`` binds
+#: for its value (:func:`text_cast_array`), never among :data:`JSON_COLUMNS_FIELD`. Missing means false: such a table's
+#: rows then go as statements. The hub casts the text to the column's catalog type, the input function today's
+#: ``$n::jsonb`` / ``$n::text::public.vector`` reach, so a row lands or is refused exactly as the ``INSERT``'s
+WRITE_ARROW_JSON_VECTOR_FIELD: Final = "write_arrow_json_vector"
+
+#: why a write of a table with a jsonb or vector column is not sent through the Arrow door: the hub holding the
+#: transaction did not announce :data:`WRITE_ARROW_JSON_VECTOR_FIELD` (an older hub). Its own reason, so a slow-path
+#: count tells it from every other
+NO_JSON_VECTOR_DOOR: Final = "a jsonb or vector column, and the hub announced no write_arrow_json_vector"
+
+#: the column types (``Column.column_type``) an Arrow write sends as their text for the hub to cast
+#: (:data:`WRITE_ARROW_JSON_VECTOR_FIELD`)
+_JSONB: Final = "jsonb"
+_VECTOR: Final = "vector"
 
 #: the envelope's field making its rows an upsert: ``"update"``, with :data:`CONFLICT_COLUMNS_FIELD` and
 #: :data:`UPDATE_COLUMNS_FIELD`; absent for new rows
@@ -341,8 +362,94 @@ def _arrow_column(values: Sequence[Any], turns: _Turns) -> tuple[Any, bool]:
     return (array, False) if array is not None else (_json_text(values, turns), True)
 
 
+#: the slow-path site of a column converted value by value in Python before it is Arrow (:func:`_arrow_column`,
+#: :func:`text_cast_array`)
+_CONVERTED: Final = "arrow_copy.converted_column"
+
+
+def _encoded_jsonb_text(value: Any) -> str | None:
+    """a jsonb value's JSON text as today's ``INSERT`` binds it, from the value
+    :func:`~threetears.core.backends.schema_sql.normalize_write_value` left (``encode_jsonb``'s): ``None`` for SQL NULL,
+    never the text ``null``. Never ``encode_jsonb`` again: a JSON string scalar it decoded would be decoded twice.
+
+    :param value: the value as bound
+    :ptype value: Any
+    :return: the text, or None
+    :rtype: str | None
+    """
+    return None if value is None else json.dumps(transport_param(value), default=json_default)
+
+
+def _jsonb_text(value: Any) -> str | None:
+    """a caller's jsonb value as the JSON text today's ``INSERT`` binds:
+    ``json.dumps(transport_param(encode_jsonb(v)), default=json_default)``; ``None`` where ``encode_jsonb`` gives
+    ``None`` (a null, and the text ``"null"``), so it lands SQL NULL as it does today.
+
+    :param value: the caller's value: dict, list, JSON text or None
+    :ptype value: Any
+    :return: the text, or None
+    :rtype: str | None
+    :raises TypeError: for a value ``encode_jsonb`` refuses
+    :raises ValueError: for text that is not JSON
+    """
+    return _encoded_jsonb_text(encode_jsonb(value))
+
+
+def _texts(convert: Any, values: Sequence[Any], turns: _Turns) -> list[str | None]:
+    """``convert`` of each value, a turn looked at after every one: one value may be a thousand floats.
+
+    :param convert: the conversion
+    :ptype convert: Callable[[Any], str | None]
+    :param values: the values
+    :ptype values: Sequence[Any]
+    :param turns: the build's turns
+    :ptype turns: _Turns
+    :return: the texts
+    :rtype: list[str | None]
+    """
+    texts: list[str | None] = []
+    for value in values:
+        texts.append(convert(value))
+        turns.take()
+    return texts
+
+
+def _text_cast_values(values: Sequence[Any], kind: str, turns: _Turns) -> Any:
+    """a jsonb or vector column of a copy's rows (the values as bound, :func:`_encoded_jsonb_text`) as the Arrow
+    ``string`` the hub casts (:data:`WRITE_ARROW_JSON_VECTOR_FIELD`), never JSON text among the request's
+    ``json_columns``.
+
+    A jsonb value is a Python dict or list here: its JSON text is a ``json.dumps`` a value, which no Arrow kernel
+    makes, so it is counted (:data:`_CONVERTED`). Measured: the whole Arrow build of 1,000 rows of a key and a jsonb
+    value of ~250 bytes, 6.6 ms of CPU, against 6.2 ms for the same rows sent as a JSON column before (Apple M-series,
+    CPython 3.14, 2026-12-03); the ``INSERT`` it replaces encoded the same values for its request. A vector is already
+    its text (``encode_vector`` ran as the value was bound) and is laid out by Arrow as it is: 28 ms for 1,000 rows
+    of vector(1024) text, no value converted.
+
+    :param values: the column's values, as bound
+    :ptype values: Sequence[Any]
+    :param kind: ``"jsonb"`` or ``"vector"``
+    :ptype kind: str
+    :param turns: the build's turns
+    :ptype turns: _Turns
+    :return: the column
+    :rtype: pyarrow.Array
+    """
+    kinds = _kinds(values, turns)
+    if kinds <= {str} and kind == _VECTOR:
+        return _sliced_array(values, pa.string(), turns)
+    if kinds:
+        slow_path(_CONVERTED, len(values), f"a {kind} column's values as the text the hub casts")
+    convert = _encoded_jsonb_text if kind == _JSONB else encode_vector
+    return _sliced_array(_texts(convert, values, turns), pa.string(), turns)
+
+
 def copy_rows_arrow(
-    columns: Sequence[str], records: Sequence[Sequence[Any]], *, loop: asyncio.AbstractEventLoop | None = None
+    columns: Sequence[str],
+    records: Sequence[Sequence[Any]],
+    *,
+    loop: asyncio.AbstractEventLoop | None = None,
+    text_cast: Mapping[str, str] | None = None,
 ) -> ArrowCopyRows:
     """a copy's rows as an Arrow IPC stream, one column per copied column, named as they are.
 
@@ -357,6 +464,10 @@ def copy_rows_arrow(
     :ptype records: Sequence[Sequence[Any]]
     :param loop: the caller's event loop, handed each of the build's turns; None for a build off any loop
     :ptype loop: asyncio.AbstractEventLoop | None
+    :param text_cast: the jsonb and vector columns, by name, each to its type tag (``"jsonb"``, ``"vector"``): sent as
+        the Arrow ``string`` the hub casts (:data:`WRITE_ARROW_JSON_VECTOR_FIELD`, :func:`_text_cast_values`), never
+        among the JSON columns; only to a hub that announced it
+    :ptype text_cast: Mapping[str, str] | None
     :return: the stream, its digest and its JSON columns
     :rtype: ArrowCopyRows
     :raises ImportError: without pyarrow
@@ -365,6 +476,7 @@ def copy_rows_arrow(
     if not _PYARROW:
         raise ImportError("a copy's rows as Arrow need pyarrow: install 3tears[snapshot]")
     turns = _Turns(loop)
+    cast = text_cast or {}
     width = len(columns)
     for start in range(0, len(records), _SLICE_VALUES):
         if any(len(record) != width for record in records[start : start + _SLICE_VALUES]):
@@ -376,7 +488,10 @@ def copy_rows_arrow(
         # one column at a time, never the whole transposition in one call: each call holds the interpreter lock
         # for its length, and the caller's event loop runs between them
         values = _column_of(records, position, turns)
-        array, as_json = _arrow_column(values, turns)
+        kind = cast.get(columns[position])
+        array, as_json = (
+            (_text_cast_values(values, kind, turns), False) if kind is not None else _arrow_column(values, turns)
+        )
         turns.take()
         arrays.append(array)
         if as_json:
@@ -647,8 +762,86 @@ def distinct_scopes(values: Any, prefix: str) -> tuple[str, ...]:
     return tuple(sorted(text.to_pylist()))
 
 
+#: the values of a nested column (a vector given as a list of floats) read into Python between two of the build's turns:
+#: 8 vectors of 1,024 floats are about 8,000 Python floats, ~0.3 ms
+_NESTED_SLICE_VALUES: Final = 8
+
+
+def text_cast_type() -> Any:
+    """the Arrow type a jsonb or vector column is carried as (:data:`WRITE_ARROW_JSON_VECTOR_FIELD`): ``string``, never
+    ``large_string`` (the hub refuses it for these columns).
+
+    :return: the type
+    :rtype: pyarrow.DataType
+    """
+    return pa.string()
+
+
+def text_cast_array(column: Any, kind: str, loop: asyncio.AbstractEventLoop | None = None) -> Any:
+    """a caller's Arrow column of a jsonb or vector column as the Arrow ``string`` the hub casts
+    (:data:`WRITE_ARROW_JSON_VECTOR_FIELD`): each value the text today's ``INSERT`` binds for the value
+    :func:`arrow_python_rows` reads from it (jsonb: :func:`_jsonb_text`; vector: ``encode_vector``), a null where that
+    is ``None``. Blocking: run it on the build thread.
+
+    By Arrow alone, no value read into Python: a column of nulls only; a vector given as text (``string``,
+    ``large_string``, ``string_view``, a dictionary of them), whose ``encode_vector`` is the text itself.
+
+    Every other column is read into Python and converted a value at a time, counted (:data:`_CONVERTED`), because no
+    Arrow kernel gives the same text:
+
+    - jsonb as text: today's ``INSERT`` binds ``json.dumps`` of ``json.loads`` of the text, which rewrites it
+      (``{"k":1}`` is sent ``{"k": 1}``, ``0.10000000000000000001`` is sent ``0.1``, the text ``null`` is SQL NULL)
+      and refuses text that is not JSON on the pod. Measured 8.9 ms of CPU per 1,000 values of ~250 bytes (this
+      function, Apple M-series, CPython 3.14, 2026-12-03).
+    - jsonb as a struct, list or map: the dict or list ``to_pylist`` gives, as ``save_rows`` sends it. Measured 6.3 ms
+      per 1,000 such values.
+    - vector as a list of floats: ``json.dumps`` of the floats, Python's ``repr`` of each. Arrow's own cast of a float
+      to text is not that text (``1e-7`` for ``1e-07``, ``-0`` for ``-0.0``, ``1`` for ``1.0``), and pgvector's
+      ``strtof`` of a different text may land a different float32, so it is not used. Measured 643 ms of CPU per
+      1,000 vectors of 1,024 float32 (``to_pylist`` and ``json.dumps``, ~0.64 ms a vector, a turn looked at after
+      each; Apple M-series, CPython 3.14, 2026-12-03): the cost today's ``save_rows`` of the same rows pays too
+      (``arrow_python_rows`` and ``encode_vector``), here on the build thread taking turns with the loop. A caller
+      that hands vectors as text pays none of it.
+
+    :param column: the column
+    :ptype column: pyarrow.Array | pyarrow.ChunkedArray
+    :param kind: ``"jsonb"`` or ``"vector"``
+    :ptype kind: str
+    :param loop: the caller's event loop, handed the build's turns; None off any loop
+    :ptype loop: asyncio.AbstractEventLoop | None
+    :return: the column as text
+    :rtype: pyarrow.Array | pyarrow.ChunkedArray
+    :raises TypeError: for a jsonb value ``encode_jsonb`` refuses
+    :raises ValueError: for jsonb text that is not JSON
+    """
+    types = pa.types
+    if types.is_dictionary(column.type):
+        column = pc.cast(column, column.type.value_type, memory_pool=_POOL)
+    arrow_type = column.type
+    if types.is_null(arrow_type):
+        return pa.nulls(len(column), pa.string(), memory_pool=_POOL)
+    if kind == _VECTOR and (
+        types.is_string(arrow_type) or types.is_large_string(arrow_type) or types.is_string_view(arrow_type)
+    ):
+        return column if types.is_string(arrow_type) else pc.cast(column, pa.string(), memory_pool=_POOL)
+    turns = _Turns(loop)
+    slow_path(_CONVERTED, len(column), f"a {kind} column given as {arrow_type} read and converted a value at a time")
+    nested = types.is_list(arrow_type) or types.is_large_list(arrow_type) or types.is_fixed_size_list(arrow_type)
+    step = _NESTED_SLICE_VALUES if nested else _SLICE_VALUES
+    values: list[Any] = []
+    for start in range(0, len(column), step):
+        values.extend(column.slice(start, step).to_pylist())
+        turns.take()
+    return _sliced_array(_texts(_jsonb_text if kind == _JSONB else encode_vector, values, turns), pa.string(), turns)
+
+
 def planned_write_table(
-    table: Any, columns: Sequence[tuple[str, str | None, Any]], *, sort_by: Sequence[str] = ()
+    table: Any,
+    columns: Sequence[tuple[str, str | None, Any]],
+    *,
+    sort_by: Sequence[str] = (),
+    text_cast: Mapping[str, str] | None = None,
+    loop: asyncio.AbstractEventLoop | None = None,
 ) -> Any:
     """the request's table: each of ``columns`` cast to the type the door carries it as, or all nulls where the rows
     supply none, in that order; ordered by ``sort_by`` (a copy's key, the order a bulk load into YugabyteDB wants).
@@ -660,15 +853,23 @@ def planned_write_table(
     :ptype columns: Sequence[tuple[str, str | None, pyarrow.DataType | None]]
     :param sort_by: the columns the rows are ordered by, ascending; none keeps the rows' order
     :ptype sort_by: Sequence[str]
+    :param text_cast: the jsonb and vector columns sent, by name, each to its type tag: sent as the text the hub casts
+        (:func:`text_cast_array`)
+    :ptype text_cast: Mapping[str, str] | None
+    :param loop: the caller's event loop, handed the turns of a column converted a value at a time; None off any loop
+    :ptype loop: asyncio.AbstractEventLoop | None
     :return: the table
     :rtype: pyarrow.Table
     :raises pyarrow.ArrowInvalid: for a value its type cannot hold
     """
+    cast = text_cast or {}
     arrays = []
-    for _name, source, carried in columns:
+    for name, source, carried in columns:
         if source is None:
             # text nulls: a null lands NULL whatever the table's column, as a JSON null does
             arrays.append(pa.nulls(table.num_rows, carried or pa.string(), memory_pool=_POOL))
+        elif name in cast:
+            arrays.append(text_cast_array(table.column(source), cast[name], loop))
         else:
             column = table.column(source)
             if pa.types.is_dictionary(column.type):
