@@ -116,8 +116,12 @@ _TABLE_NAME: Final = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
 _SAFE_NAME: Final = re.compile(r"^[A-Za-z0-9_.-]+$")
 
 #: an entry as it crosses to and from a worker: (position, token, file, unconfirmed, intent, whole_table, reset,
-#: keys_unknown, cleanup, s_min, s_max, gap_after). A gap entry has no file, every flag False, and ``gap_after`` set
-_Entry = tuple[int, str, "str | None", bool, bool, bool, bool, bool, bool, "int | None", "int | None", "str | None"]
+#: keys_unknown, cleanup, s_min, s_max, gap_after), then ``True`` only for a keys-only file's entry (the file names keys
+#: without their rows, ``EpochChange.delta_file_keys_only``). A gap entry has no file, every flag False, and
+#: ``gap_after`` set. Why the mark only where it is true: every other entry keeps its twelve fields on disk and in a
+#: worker's answer, as every list written before it holds them, so the list's format stays 1 and an older reader of
+#: the list reads a keys-only entry as a file it takes keys from, which is all a list reader takes
+_Entry = tuple[Any, ...]
 
 
 class DeltaListMismatchError(ValueError):
@@ -245,6 +249,7 @@ def delta_list_entry(position: int, change: EpochChange) -> _Entry:
         change.s_min,
         change.s_max,
         None,
+        *((True,) if change.delta_file_keys_only else ()),
     )
 
 
@@ -280,7 +285,10 @@ _FIELDS: Final = (
 
 
 def _encoded_entry(entry: Sequence[Any]) -> dict[str, Any]:
-    return dict(zip(_FIELDS, entry, strict=True))
+    encoded = dict(zip(_FIELDS, entry[: len(_FIELDS)], strict=True))
+    if len(entry) > len(_FIELDS) and entry[len(_FIELDS)]:
+        encoded["keys_only"] = True  # written only where true (_Entry)
+    return encoded
 
 
 def _decoded_entry(body: Mapping[str, Any]) -> _Entry:
@@ -297,6 +305,8 @@ def _decoded_entry(body: Mapping[str, Any]) -> _Entry:
         body["s_min"],
         body["s_max"],
         body["gap_after"],
+        # only on a keys-only file's entry (_Entry); absent from every other, and from a list written before it
+        *((True,) if body.get("keys_only") else ()),
     )
 
 
@@ -724,8 +734,13 @@ async def delta_list_entry_at(root: Path, table: str, token: str, *, workers: Pr
 
 
 #: one record's facts for a range: (position, token, file, unconfirmed, intent, whole_table, reset, keys_unknown,
-#: cleanup)
-_Fact = tuple[int, str, "str | None", bool, bool, bool, bool, bool, bool]
+#: cleanup, keys_only)
+_Fact = tuple[int, str, "str | None", bool, bool, bool, bool, bool, bool, bool]
+
+
+def _fact(entry: Sequence[Any]) -> _Fact:
+    """an entry's facts for a range (:data:`_Fact`): its first nine, then whether its file is keys-only."""
+    return (*entry[:9], len(entry) > len(_FIELDS) and bool(entry[len(_FIELDS)]))  # type: ignore[return-value]
 
 
 def _records(facts: Sequence[_Fact]) -> tuple[DeltaFileRecord, ...]:
@@ -746,6 +761,7 @@ def _records(facts: Sequence[_Fact]) -> tuple[DeltaFileRecord, ...]:
             keys_unknown=fact[7],
             cleanup=fact[8],
             position=fact[0],
+            keys_only=fact[9],
         )
         for index, fact in enumerate(facts)
     )
@@ -782,7 +798,7 @@ async def _range_at(
         return _incomplete(table, after, upto, "list_gap", opened, missing)
     if status != "ok":
         return _incomplete(table, after, upto, status, opened)
-    facts: list[_Fact] = [entry[:9] for entry in entries]
+    facts: list[_Fact] = [_fact(entry) for entry in entries]
     position = entries[-1][0] if entries else after.position
     if ended:
         start = entries[-1][1] if entries else after.token
@@ -793,7 +809,7 @@ async def _range_at(
                 return _incomplete(table, after, upto, reason, opened, walk.first_missing)
             for change in walk.changes:
                 position += 1
-                facts.append(delta_list_entry(position, change)[:9])
+                facts.append(_fact(delta_list_entry(position, change)))
     span = DeltaFileRange(table=table, after=after.token, upto=upto, outcome="complete", records=_records(facts))
     return DeltaListRange(span=span, reached=DeltaListPosition(token=upto, position=position), blocks_read=opened)
 

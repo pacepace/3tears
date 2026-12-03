@@ -64,6 +64,7 @@ from threetears.core.collections.change_notes import NotedKeysPage  # noqa: E402
 from threetears.core.collections.copy_follower import CopyFollower, FollowedTable, PartialStamp  # noqa: E402
 from threetears.core.testing.published_copy import PublishedCopy  # noqa: E402
 from threetears.core.collections.delta_files import TableDelta, read_delta_file_keys, write_delta_file  # noqa: E402
+from threetears.core.collections.delta_files import _write_keys_file  # noqa: E402
 from threetears.core.collections.delta_recreate import DeltaRecreator  # noqa: E402
 from threetears.core.collections.epoch_change import (  # noqa: E402
     EVERY_STATE_NAMED,
@@ -1323,6 +1324,57 @@ async def test_a_commit_too_big_to_list_whose_record_names_no_file_is_named_from
     assert notes.asked == 1
     assert l3.statements == 1
     assert _fallbacks("no_epoch") - before == 2
+    assert follower.status().behind == {}
+
+
+def _keys_only(volume: Path, write: str, keys: Sequence[tuple[str, int]]) -> str:
+    """a keys-only file of ``keys`` (lost-write recovery's, a log restore's): the keys, typed as the table's, alone."""
+    return _write_keys_file(
+        volume,
+        _TABLE,
+        {"state": _TYPES["state"], "geo_id": _TYPES["geo_id"]},
+        pa.table({"state": [state for state, _ in keys], "geo_id": [geo for _, geo in keys]}),
+        [],
+        write,
+    )
+
+
+@pytest.mark.parametrize("keyed", [False, True], ids=["keys_unknown", "rows_listed"])
+async def test_a_record_naming_a_keys_only_file_reads_its_keys_from_l3_by_key_and_never_applies_nulls(
+    _volume: Path, keyed: bool
+) -> None:
+    """Flips if a copy merges a keys-only file's rows (its columns but the key are null: a row of nulls) or stops
+    reading its keys' current rows from L3 by key: found upserted, absent deleted, a key named that did not change read
+    back as it was (lost-write recovery names more keys than moved). 3 keys are one statement of the page size (999 a
+    statement: 100,000 keys are 101), its rows the keys found, never the table; counted ``keys_only_file``. Neither
+    the notes nor the table whole are read."""
+    notes = _Notes()
+    world = _world(notes=notes)
+    l3, log, lock, backend, follower = world
+    await _warmed(world)
+    before = _fallbacks("keys_only_file")
+    l3.update(("VA", 1), votes=99, note="moved")
+    l3.delete(("VA", 4))
+    keys = [("VA", 1), ("VA", 4), ("IL", 2)]  # IL 2 did not change: named, read back as it was
+    name = _keys_only(_volume, "lost1", keys)
+    log.count += 1
+    token = f"inc:{log.count}"
+    log.records[token] = EpochChange(
+        table=_TABLE,
+        token=token,
+        keys_unknown=not keyed,
+        rows=[ChangedRow(ids=[state, str(geo)]) for state, geo in keys] if keyed else [],
+        delta_file=name,
+        delta_file_keys_only=True,
+    )
+    lock.commit("state:VA", "state:IL")
+
+    assert await follower.catch_up()
+
+    assert await _same_now(backend, l3)
+    assert all(row[2] is not None and row[4] is not None for row in _copy(backend))  # no null votes or date_created
+    assert (l3.statements, notes.asked) == (1, 0)
+    assert _fallbacks("keys_only_file") - before == 3
     assert follower.status().behind == {}
 
 

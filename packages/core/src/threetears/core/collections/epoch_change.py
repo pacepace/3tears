@@ -87,6 +87,15 @@ the intent is then superseded and applied by that record alone), or once the nam
 writer stopping cleanly, or by the platform's recovery once it declared the writer dead. Never by elapsed time. Named
 only beside ``unconfirmed_delta_file``; a reader built before it ignores it (an older pod reads a load naming no
 file, as before ruling C).
+
+**A change known only by its keys names a keys-only file** (stored as ``keys_delta_file``; read as
+:attr:`EpochChange.delta_file` with :attr:`EpochChange.delta_file_keys_only` set; study of unknown keys, 2026-12-02,
+causes 5 and 6). Lost-write recovery and a log restore know which keys a change moved, not its rows; their records
+named no file, so every reader following by key met "keys unknown" there. They now save a keys-only file
+(:func:`~threetears.core.collections.delta_files.build_keys_file_table`) and name it under a field of its own: an older
+reader ignores the field and reads the record as before (keys unknown, or the whole table), so it never opens the file
+and never applies its null columns. A newer reader takes the keys from it as from any file
+(:func:`delta_range_keys`: known); a copy reads those keys' current rows by key from the durable store.
 """
 
 from __future__ import annotations
@@ -367,6 +376,10 @@ class EpochChange(BaseModel):
         appended at, in the record's own incarnation: the commit's earlier records lie at or after it, so a reader
         finds them by key between it and this record, never walking further back. ``None`` on the first record, a
         commit of one record, and from a writer built before the field
+    :ivar delta_file_keys_only: the file names the change's keys without their rows (stored as ``keys_delta_file``,
+        module docstring; :data:`~threetears.core.collections.delta_files._KEYS_ONLY_METADATA`): a reader taking keys
+        takes them from it as from any file; a reader taking rows reads those keys' current rows by key from the
+        durable store, never the file's null columns. Never beside an unconfirmed file
     """
 
     table: str
@@ -388,6 +401,7 @@ class EpochChange(BaseModel):
     part: tuple[int, int] | None = None
     part_from: int | None = None
     s_max: int | None = None
+    delta_file_keys_only: bool = False
 
     @model_validator(mode="after")
     def _names_its_reach(self) -> EpochChange:
@@ -418,6 +432,8 @@ class EpochChange(BaseModel):
         _check_s_max(self.s_max, self.s_min)
         _check_cleanup_floor(self.cleanup_floor)
         _check_part(self.part, self.part_from, named_file=self.delta_file is not None)
+        if self.delta_file_keys_only and (self.delta_file is None or self.delta_file_unconfirmed):
+            raise ValueError("a record marks a delta file keys-only only when it names one, and never unconfirmed")
         return self
 
 
@@ -548,6 +564,26 @@ def _check_unconfirmed_writer(writer: str | None, unconfirmed: str | None) -> No
 
 #: the longest beat key a record names as its loading writer (``write-ledger.<schema>.<process>``)
 _UNCONFIRMED_WRITER_MAX_CHARS: Final = 255
+
+
+def _check_keys_file(keys_file: str | None, delta_file: str | None, unconfirmed: str | None) -> None:
+    """refuse a keys-only file that is no file name, or one named beside another file.
+
+    :param keys_file: the keys-only file's name, or None
+    :ptype keys_file: str | None
+    :param delta_file: the confirmed file named beside it, if any
+    :ptype delta_file: str | None
+    :param unconfirmed: the unconfirmed file named beside it, if any
+    :ptype unconfirmed: str | None
+    :return: nothing
+    :rtype: None
+    :raises ValueError: when it is refused
+    """
+    if keys_file is None:
+        return
+    _check_delta_file(keys_file)
+    if delta_file is not None or unconfirmed is not None:
+        raise ValueError("a record names a keys-only file alone, never beside another file")
 
 
 def _check_scopes(scopes: Sequence[str] | None, *, keys_unknown: bool) -> None:
@@ -901,6 +937,8 @@ class DeltaFileRecord:
         file
     :ivar position: the record's position in the table's durable list (:mod:`~threetears.core.collections.delta_list`),
         where the read gave one (``delta_list.delta_file_ranges_at``); None from the log's own range read
+    :ivar keys_only: :attr:`file` names the change's keys without their rows (:attr:`EpochChange.delta_file_keys_only`):
+        a reader taking keys takes them from it; a reader taking rows reads those keys' rows by key
     """
 
     token: str
@@ -912,6 +950,7 @@ class DeltaFileRecord:
     keys_unknown: bool
     cleanup: bool = False
     position: int | None = None
+    keys_only: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -996,6 +1035,7 @@ async def _delta_file_range(reader: EpochChangeReader, table: str, after: str, u
                 and (change.reason == RESET_REASON or (not change.prefixes and change.partition is None)),
                 keys_unknown=change.keys_unknown,
                 cleanup=change.cleanup_floor is not None,
+                keys_only=change.delta_file_keys_only,
             )
             for change in walk.changes
         ),
@@ -1073,6 +1113,10 @@ def delta_range_keys(span: DeltaFileRange, reads: Mapping[str, DeltaKeyRows]) ->
       the log could not show where its commit's records start or end): unknown, its keys may be fewer than the
       commit's;
     - a whole-table record whose file names no prefix: unknown, its reach is not in the file;
+    - a keys-only file (:attr:`DeltaFileRecord.keys_only`, lost-write recovery's or a log restore's): known, as any
+      file: it names every key the change moved and the prefixes it cleared, perhaps more keys than moved, which is
+      harmless, since a reader decides upsert or delete from each key's current row (its delete flags are all false,
+      :attr:`~threetears.core.collections.delta_files.DeltaKeyRows.keys_only`);
     - else known, a keys-unknown record (:attr:`DeltaFileRecord.keys_unknown`) included: its keys are not in the record
       but are all in its file, and a lost keys-unknown file is never recreated (it goes to the recovery, which deletes
       it), so a file read here is the original.
@@ -1257,6 +1301,7 @@ async def advance_recording(
     s_min: int | None = None,
     cleanup_floor: int | None = None,
     s_max: int | None = None,
+    keys_delta_file: str | None = None,
 ) -> str | None:
     """advance ``table_name``'s generation through ``source``, storing the change when the source records changes.
 
@@ -1319,12 +1364,16 @@ async def advance_recording(
         named (``CLEANUP_FLOOR_FIELD``); ``None`` takes the one of the :func:`~threetears.core.backends
         .broker_generation.cleanup_deleting` block this advance runs in (a direct pool's cleanup), none outside one
     :ptype cleanup_floor: int | None
+    :param keys_delta_file: a keys-only file naming the change's keys (:attr:`EpochChange.delta_file_keys_only`),
+        for a source that records it; one built before it records the change naming no file, as before
+    :ptype keys_delta_file: str | None
     :return: the token the advance wrote, as :meth:`GenerationSource.advance`
     :rtype: str | None
     :raises GenerationUnavailableError: when the advance, or the record of its change, failed
     :raises ValueError: when ``keys_unknown`` is set with rows, before anything is advanced
     """
     check_change_form(rows, keys_unknown=keys_unknown)
+    _check_keys_file(keys_delta_file, delta_file, unconfirmed_delta_file)
     _check_s_min(s_min)
     _check_s_max(s_max, s_min)
     _check_delta_file(delta_file)
@@ -1356,6 +1405,7 @@ async def advance_recording(
             s_min=s_min,
             cleanup_floor=cleaning,
             s_max=s_max,
+            keys_delta_file=keys_delta_file,
         )
     kept_rows = None if rows is None else list(rows)
 
@@ -1377,6 +1427,7 @@ async def advance_recording(
             s_min=s_min,
             cleanup_floor=cleaning,
             s_max=s_max,
+            keys_delta_file=keys_delta_file,
         )
 
     try:
@@ -1407,6 +1458,7 @@ async def _advance_recording_once(
     s_min: int | None = None,
     cleanup_floor: int | None = None,
     s_max: int | None = None,
+    keys_delta_file: str | None = None,
 ) -> str | None:
     """one try of :func:`advance_recording`, its change already checked.
 
@@ -1442,6 +1494,8 @@ async def _advance_recording_once(
     :ptype cleanup_floor: int | None
     :param s_max: the commit's highest row epoch
     :ptype s_max: int | None
+    :param keys_delta_file: a keys-only file naming the change's keys
+    :ptype keys_delta_file: str | None
     :return: the token the advance wrote
     :rtype: str | None
     :raises GenerationUnavailableError: when the advance, or the record of its change, failed
@@ -1478,6 +1532,9 @@ async def _advance_recording_once(
         if s_max is not None and _takes(source, "s_max"):
             # a source built before it records the commit's s_min alone: its list entry names no bracket (s_max null)
             extra["s_max"] = s_max
+        if keys_delta_file is not None and _takes(source, "keys_delta_file"):
+            # a source built before it records the change naming no file: read as before, never a file's null rows
+            extra["keys_delta_file"] = keys_delta_file
         if cleanup_floor is not None and _takes(source, "cleanup_floor"):
             # a source built before it records cleanup's delete as any write's: a change-log gate then hears it
             extra["cleanup_floor"] = cleanup_floor
@@ -1663,6 +1720,9 @@ class _EpochBody(BaseModel):
     #: keyed record's form (cut from a record naming none) is unchanged, before part_from, which stays last; a reader
     #: built before it ignores it
     s_max: int | None = None
+    #: a keys-only file (module docstring), never beside delta_file or unconfirmed_delta_file; before part_from, which
+    #: stays last; a reader built before it ignores it and reads the record as naming no file
+    keys_delta_file: str | None = None
     #: last of all: a later part's first record's sequence (:attr:`EpochChange.part_from`), added to a body already
     #: made once that record is appended (:func:`epoch_body_from`)
     part_from: int | None = None
@@ -1686,6 +1746,7 @@ def epoch_change_body(
     cleanup_floor: int | None = None,
     part: tuple[int, int] | None = None,
     s_max: int | None = None,
+    keys_delta_file: str | None = None,
 ) -> bytes:
     """the stored form of a change for a log whose sequence is the epoch, so the record carries no token.
 
@@ -1732,6 +1793,9 @@ def epoch_change_body(
     :ptype part: tuple[int, int] | None
     :param s_max: the commit's highest row epoch (:attr:`EpochChange.s_max`); ``None`` names none
     :ptype s_max: int | None
+    :param keys_delta_file: a keys-only file naming the change's keys (:attr:`EpochChange.delta_file_keys_only`),
+        stored under its own field; never beside ``delta_file`` or ``unconfirmed_delta_file``. ``None`` names none
+    :ptype keys_delta_file: str | None
     :return: the stored body
     :rtype: bytes
     :raises ValueError: when ``keys_unknown`` is set with rows, a partition with either, or a delta file name that is
@@ -1753,7 +1817,12 @@ def epoch_change_body(
     _check_s_min(s_min)
     _check_s_max(s_max, s_min)
     _check_cleanup_floor(cleanup_floor)
-    _check_part(part, None, named_file=delta_file is not None or unconfirmed_delta_file is not None)
+    _check_keys_file(keys_delta_file, delta_file, unconfirmed_delta_file)
+    _check_part(
+        part,
+        None,
+        named_file=delta_file is not None or unconfirmed_delta_file is not None or keys_delta_file is not None,
+    )
     body = _EpochBody(
         table=table_name,
         whole_table=rows is None and not keys_unknown,
@@ -1772,6 +1841,7 @@ def epoch_change_body(
         cleanup_floor=cleanup_floor,
         part=part,
         s_max=s_max,
+        keys_delta_file=keys_delta_file,
     )
     stored = body.model_dump_json(exclude_none=True).encode("utf-8")
     carries_values = rows is not None and any(row.value is not None for row in rows)
@@ -1893,7 +1963,11 @@ def read_epoch_change_body(raw: bytes, table_name: str, token: str) -> EpochChan
             database=body.database,
             # an unconfirmed file is read under the one name every reader of a record's file takes, marked so: each
             # that applies a file checks the mark (module docstring)
-            delta_file=body.delta_file if body.unconfirmed_delta_file is None else body.unconfirmed_delta_file,
+            delta_file=body.keys_delta_file
+            if body.keys_delta_file is not None
+            else body.delta_file
+            if body.unconfirmed_delta_file is None
+            else body.unconfirmed_delta_file,
             scopes=body.scopes,
             delta_file_unconfirmed=body.unconfirmed_delta_file is not None,
             unconfirmed_writer=body.unconfirmed_writer,
@@ -1902,9 +1976,14 @@ def read_epoch_change_body(raw: bytes, table_name: str, token: str) -> EpochChan
             part=body.part,
             part_from=body.part_from,
             s_max=body.s_max,
+            delta_file_keys_only=body.keys_delta_file is not None,
         )
         if body.unconfirmed_delta_file is not None and body.delta_file is not None:
             raise ValueError("a record names a delta file confirmed or unconfirmed, never both")
+        if body.keys_delta_file is not None and (
+            body.delta_file is not None or body.unconfirmed_delta_file is not None
+        ):
+            raise ValueError("a record names a keys-only file alone, never beside another file")
     except (ValidationError, ValueError) as exc:
         raise GenerationUnavailableError(
             f"the change record of {table_name!r} at {token!r} is malformed: {exc}"

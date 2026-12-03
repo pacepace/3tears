@@ -36,6 +36,7 @@ from threetears.core.collections.delta_files import (  # noqa: E402
     write_delta_file,
 )
 from threetears.core.testing.delta_files import apply_delta_row, read_delta_file
+from threetears.core.collections.delta_files import _write_keys_file  # noqa: E402
 from threetears.core.testing.keyed_statements import bound_values
 from threetears.core.collections import delta_files, delta_fold  # noqa: E402
 from threetears.core.testing.delta_copies import NO_COPIES, SetCopies  # noqa: E402
@@ -2063,6 +2064,55 @@ async def test_a_lost_log_s_recovery_reads_only_the_files_its_kept_full_does_not
     recovered = current_full_manifest(tmp_path)
     assert recovered is not None and recovered.tables["votes"].folded_below == 16
     assert recovered.tables["votes"].covers(died), "the recovery's full covers the file it read"
+    await folds.close()
+
+
+async def test_a_keys_only_file_is_recovered_by_key_and_never_folded_as_rows(
+    tmp_path: Path, workers: ProcessWorkers, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Flips if a restarted writer folds a keys-only file (lost-write recovery's: keys without their rows) as rows, a
+    row of nulls a key, or reads L3 for more than its keys: the record naming it is recovered by key (decision 28's
+    path), the keys' current rows read from L3 by key, a key gone from L3 a delete, an unchanged key read back as it
+    was. Counted ``keys_only_file``; the full equals L3; no whole read."""
+    schema = _votes_schema()
+    writer = _writer(tmp_path, schema, workers)
+    l3: dict[tuple[str, int], dict[str, Any]] = {}
+    log = _Log()
+    rows: list[dict[str, Any]] = [{"state": "TX", "geo_id": g, "votes": g, "note": f"n{g}"} for g in range(50)]
+    first = await writer.commit(rows)
+    log.append("votes", "inc:1", first)
+    l3.update({(row["state"], row["geo_id"]): dict(row) for row in rows})
+    # a dead writer's commit: L3 holds it, its advance was lost; recovery names its keys (one more than moved)
+    l3[("TX", 3)] = {**l3[("TX", 3)], "votes": 333}
+    l3.pop(("TX", 4))
+    keys = pa.table({"state": ["TX", "TX", "TX"], "geo_id": pa.array([3, 4, 5], pa.int64())})
+    named = _write_keys_file(
+        tmp_path,
+        "votes",
+        {"state": pa.string(), "geo_id": pa.int64()},
+        keys,
+        [],
+        versioned_write_id(writer.version, "recovered"),
+    )
+    log.records[("votes", "inc:2")] = EpochChange(
+        table="votes", token="inc:2", keys_unknown=True, delta_file=named, delta_file_keys_only=True
+    )
+    await writer.folds.close()
+
+    _no_whole_read(monkeypatch)
+    before = _recoveries("keys_only_file")
+    reader = _KeyedL3(list(l3.values()))
+    folds = DeltaFolds(
+        tmp_path, [FoldedTable.of(schema, scope=_SCOPE)], retention="delete", copies=NO_COPIES, workers=workers
+    )
+    await folds.start(reader, _Generations({"votes": "inc:2"}), changes=log, version=6)
+    await folds.wait()
+
+    assert _recoveries("keys_only_file") == before + 1
+    assert _held(tmp_path, "votes") == reader.held(), "the recovered full is what L3 holds"
+    assert all(row["votes"] is not None and row["note"] is not None for row in _held(tmp_path, "votes"))
+    (by_key,) = reader.statements
+    assert sorted(_bound_keys(by_key)) == [("TX", "3"), ("TX", "4"), ("TX", "5")], "exactly its keys, by key"
     await folds.close()
 
 

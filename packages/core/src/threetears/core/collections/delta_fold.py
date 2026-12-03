@@ -190,6 +190,9 @@ from threetears.core.collections.delta_files import (
     joined_key_texts,
     key_text_table,
     read_delta_file_keys,
+    checked_volume_body,
+    is_keys_only,
+    refuse_keys_only,
     sweep_orphan_delta_files,
     write_table_file,
 )
@@ -445,8 +448,9 @@ _FreshWhy = Literal["reset", "schema_change"]
 
 #: why a table is recovered (decision 28): a record of its epoch log missing, or its log replaced (a new incarnation)
 #: why a table is recovered by key: its log lost (a record missing, or the log replaced), or a commit too big to list
-#: its rows lost its delta file (decision 29: its keys were only in the file)
-_RecoveryWhy = Literal["log_lost", "new_incarnation", "file_lost", "rounds_failed"]
+#: its rows lost its delta file (decision 29: its keys were only in the file), or a record names a keys-only file
+#: (lost-write recovery's, a log restore's: its keys without their rows, read from L3 by key, never folded as rows)
+_RecoveryWhy = Literal["log_lost", "new_incarnation", "file_lost", "rounds_failed", "keys_only_file"]
 
 #: straight failed rounds past which the tables whose files they kept queued are recovered by key instead (decision
 #: 28's recovery reads every file the full does not name, so the queue's entries of them are let go): what bounds the
@@ -1224,6 +1228,14 @@ class DeltaFolds:
                 self._owe_recovery(
                     name, "log_lost", detail=f"first missing {walk.first_missing}, records naming no file {unnamed[:5]}"
                 )
+                continue
+            keys_only = [change.token for change in walk.changes if change.delta_file_keys_only]
+            if keys_only:
+                # a keys-only file (lost-write recovery's, a log restore's) names keys without their rows: never folded
+                # as rows (its columns but the key are null). The recovery by key reads the keys it names (and every
+                # other file the full does not cover) and their current rows from L3 by key, a read the size of the
+                # change, then folds them (decision 28's path, the same keyed read: read_keyed_arrow)
+                self._owe_recovery(name, "keys_only_file", detail=f"records naming a keys-only file {keys_only[:5]}")
                 continue
             files: dict[str, str] = {}
             newest_unconfirmed: dict[str, bool] = {}
@@ -4032,7 +4044,7 @@ def recovery_reach_job(
     held: list[Any] = []
     for file in files:
         # its checksum verified before a key is read: a damaged file raises, never names other keys
-        rows = read_volume_file(base / file, columns=read)
+        rows = _reach_columns(base / file, read, delta_scope, types)
         rows.validate(full=True)
         metadata = rows.schema.metadata or {}
         if metadata.get(_FORMAT_METADATA) != _DELTA_FORMAT:
@@ -4079,6 +4091,36 @@ def recovery_reach_job(
             writer.write_batch(batch)
     keyed = int(pc.sum(pc.invert(reach.column(_UNDER))).as_py() or 0) if reach.num_rows else 0
     return tuple(tuple(prefix.items()) for prefix in prefixes), keyed
+
+
+def _reach_columns(path: Path, read: Sequence[str], delta_scope: str | None, types: Mapping[str, Any]) -> Any:
+    """the columns a recovery reads of one leftover file (its key, and the state a table keyed without it carries),
+    its checksum verified first. A keys-only file (``delta_files.is_keys_only``) holds the key columns alone: its state
+    column is read as null, a key of unknown state, which the recovery places as it places a recreated delete's
+    (``recovery_unstated_job``). Blocking, in the recovery's worker.
+
+    :param path: the file
+    :ptype path: Path
+    :param read: the columns wanted
+    :ptype read: Sequence[str]
+    :param delta_scope: the state column markers carry, or None
+    :ptype delta_scope: str | None
+    :param types: each column's Arrow type
+    :ptype types: Mapping[str, Any]
+    :return: the columns, with the file's metadata
+    :rtype: pyarrow.Table
+    """
+    body = checked_volume_body(path)
+    schema = pa_ipc.open_file(pa.BufferReader(body)).schema
+    stateless = delta_scope is not None and schema.get_field_index(delta_scope) < 0 and is_keys_only(schema.metadata)
+    present = [column for column in read if not (stateless and column == delta_scope)]
+    # in the order asked (a projection reads in the file's order); a column missing from an ordinary file raises
+    options = pa_ipc.IpcReadOptions(included_fields=[schema.get_field_index(column) for column in present])
+    rows = pa_ipc.open_file(pa.BufferReader(body), options=options).read_all()
+    if not stateless:
+        return rows
+    assert delta_scope is not None  # noqa: S101 -- stateless says so
+    return rows.append_column(pa.field(delta_scope, types[delta_scope]), pa.nulls(rows.num_rows, types[delta_scope]))
 
 
 def recovery_unstated_job(
@@ -4982,6 +5024,8 @@ def _shares(
     if table.scope_column is None:
         return [(table.name, None, file, token, max(1, size))]
     rows = _read_ipc(root / file)
+    # a keys-only file never reaches a round (_relearn owes its table a recovery by key): refused loudly if it does
+    refuse_keys_only(file, rows.schema.metadata)
     # each distinct value's rows (a delta's few states), counted in Arrow
     counts: Counter[str] = Counter()
     for counted in pc.value_counts(rows.column(table.scope_column)).to_pylist():
@@ -5060,6 +5104,8 @@ def _fold_state(
     last_only_state = False
     for index, (_, _, file, _, _) in enumerate(shares):
         delta = _read_ipc(root / file)
+        # never its null columns folded as rows (a keys-only file's keys are recovered by key, _relearn)
+        refuse_keys_only(file, delta.schema.metadata)
         if schema is None:
             schema = pa.schema([delta.schema.field(name).with_nullable(True) for name in table.columns])
         mine = delta if scope is None else _of_state(table, scope, delta)
