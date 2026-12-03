@@ -62,6 +62,8 @@ from threetears.core.testing.l1_tables import TEST_L1_TABLE
 from threetears.nats import Subject
 from threetears.observe import slow_path
 
+from .vector_float4 import vector_float4_bits
+
 _TX_ID = str(uuid.UUID("00000000-0000-4000-8000-000000000968"))
 
 #: the floats whose text is easiest to get wrong: a float32's double, tiny and huge exponents, a negative zero,
@@ -340,8 +342,9 @@ async def test_the_nulls_are_arrow_nulls_exactly_where_the_insert_binds_null() -
     assert "null" not in pc.unique(sent.column("doc").drop_null()).to_pylist()
 
 
-def test_a_vector_s_text_is_python_s_repr_of_each_float_never_arrow_s() -> None:
-    # Arrow's own float-to-text is not json.dumps' (so pgvector's strtof could land another float32): not used
+def test_a_float_list_vector_s_text_is_arrow_s_and_lands_the_float4_today_s_python_repr_lands() -> None:
+    # Arrow's own float-to-text is not json.dumps' (1e-7, -0, 1 for 1e-07, -0.0, 1.0), yet pgvector's strtof lands the
+    # same float32 from both, bit for bit (proven in test_vector_text_float4): Arrow's text is sent, no value converted
     arrow_text = pc.cast(pa.array(_AWKWARD, pa.float64()), pa.string()).to_pylist()
     assert arrow_text != [repr(value) for value in _AWKWARD]
     for values in (_AWKWARD, [float(v) for v in pa.array(_AWKWARD[:2], pa.float32()).to_pylist()]):
@@ -349,7 +352,9 @@ def test_a_vector_s_text_is_python_s_repr_of_each_float_never_arrow_s() -> None:
             planned = arrow_copy.planned_write_table(
                 pa.table({"emb": column}), [("emb", "emb", pa.string())], text_cast={"emb": "vector"}
             )
-            assert planned.column("emb").to_pylist() == [encode_vector(column.to_pylist()[0])]
+            [sent] = planned.column("emb").to_pylist()
+            assert sent != encode_vector(column.to_pylist()[0])
+            assert vector_float4_bits(sent) == vector_float4_bits(encode_vector(column.to_pylist()[0]))
 
 
 # -- handed no transaction -------------------------------------------------------------------------------------------

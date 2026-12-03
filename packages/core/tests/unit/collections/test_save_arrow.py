@@ -26,6 +26,7 @@ from typing import Any
 from unittest.mock import MagicMock
 
 import pyarrow as pa
+import pyarrow.compute as pc
 import pyarrow.ipc as pa_ipc
 import pytest
 from prometheus_client import REGISTRY
@@ -47,7 +48,7 @@ from threetears.core.backends.arrow_copy import (
 )
 from threetears.core.backends.broker_generation import COMMIT_S_MIN_FIELD
 from threetears.core.backends.nats_proxy import NatsProxyL3Backend
-from threetears.core.backends.schema_sql import build_bulk_insert_sql, encode_jsonb, encode_vector
+from threetears.core.backends.schema_sql import build_bulk_insert_sql, encode_jsonb
 from threetears.core.backends.sql import SqlL3Backend
 from threetears.core.cache.sqlite import SQLiteBackend
 from threetears.core.collections import WRITE_GENERATION, schema_backed
@@ -78,6 +79,8 @@ from threetears.core.ddl.row_epoch import (
 )
 from threetears.core.entities.base import BaseEntity
 from threetears.core.testing.l1_tables import TEST_L1_TABLE
+
+from ..backends.vector_float4 import vector_float4_bits
 
 _TX_ID = "019d9a00-0000-7000-8000-0000000000aa"
 
@@ -560,7 +563,7 @@ async def test_a_jsonb_column_to_a_hub_without_write_arrow_json_vector_is_counte
     assert reasons == [(sql.SLOW_UPSERT_STATEMENT, arrow_copy.NO_JSON_VECTOR_DOOR)]
 
 
-#: vectors of awkward floats, whose text must be Python's repr of each, as save_rows sends it
+#: vectors of awkward floats, whose text Arrow builds and pgvector's strtof reads to the float4 save_rows' text lands
 _EMB_VALUES = [[27.560086250305176, 1e-7, -0.0], None, [1e22, 5e-324, 1.0]]
 
 
@@ -595,7 +598,8 @@ async def test_jsonb_and_vector_columns_go_through_the_door_as_utf8_text_save_ro
     [(envelope, sent, _size)] = arrow_hub.arrow_requests()
     assert sent.schema.field("doc").type == pa.string() and sent.schema.field("emb").type == pa.string()
     assert envelope[JSON_COLUMNS_FIELD] == []
-    # save_rows of the same rows read into Python, through the same door: the very text, byte for byte
+    # save_rows of the same rows read into Python, through the same door: the very text, byte for byte; a vector given
+    # as a list of floats is Arrow's text, each number landing the float4 save_rows' text lands (test_vector_text_float4)
     rows_hub = _Hub(write_arrow=True, write_arrow_json_vector=True)
     collection = _collection(_DOCS)
     proxy = rows_hub.proxy()
@@ -603,15 +607,24 @@ async def test_jsonb_and_vector_columns_go_through_the_door_as_utf8_text_save_ro
     async with proxy.acquire() as conn, CallerTransaction(conn):
         await collection.save_rows(table.to_pylist(), conn=conn)
     [(_envelope, from_rows, _size)] = rows_hub.arrow_requests()
-    for name in ("id", "doc", "emb"):
+    for name in ("id", "doc"):
         assert sent.column(name).to_pylist() == from_rows.column(name).to_pylist()
+    emb_texts = sent.column("emb").to_pylist()
+    assert [vector_float4_bits(t) for t in emb_texts] == [
+        vector_float4_bits(t) for t in from_rows.column("emb").to_pylist()
+    ]
 
 
-async def test_a_vector_given_as_text_is_laid_out_by_arrow_and_a_jsonb_column_is_counted_converted() -> None:
+async def test_a_vector_given_as_text_or_floats_is_laid_out_by_arrow_and_a_jsonb_column_is_counted_converted() -> None:
     before = _slow(CONVERTED_COLUMN)
     table = pa.table({"id": ["a"], "emb": pa.array(["[1.0, 2.0, 3.0]"], pa.large_string())})
     await _saved(_Hub(write_arrow=True, write_arrow_json_vector=True), table, collection=_collection(_DOCS))
     assert _slow(CONVERTED_COLUMN) == before
+    # a list of float32 or float64 is turned to text by Arrow too, no longer read into Python a vector at a time
+    for floats in (pa.float32(), pa.float64()):
+        table = pa.table({"id": ["a"], "emb": pa.array([[1.0, 2.0, 1e-7]], pa.list_(floats))})
+        await _saved(_Hub(write_arrow=True, write_arrow_json_vector=True), table, collection=_collection(_DOCS))
+        assert _slow(CONVERTED_COLUMN) == before
     table = pa.table({"id": ["a"], "doc": pa.array(['{"k": 1}'])})
     await _saved(_Hub(write_arrow=True, write_arrow_json_vector=True), table, collection=_collection(_DOCS))
     assert _slow(CONVERTED_COLUMN) == before + 1
@@ -628,9 +641,10 @@ async def test_a_jsonb_and_vector_column_s_text_is_built_off_the_event_loop(monk
 
         return call
 
-    # each value's text, converted a value at a time on the build thread
+    # each jsonb value's text, converted a value at a time on the build thread; the vectors' text, joined by Arrow's
+    # binary_join on it too
     monkeypatch.setattr("threetears.core.backends.arrow_copy.encode_jsonb", recorded("jsonb", encode_jsonb))
-    monkeypatch.setattr("threetears.core.backends.arrow_copy.encode_vector", recorded("vector", encode_vector))
+    monkeypatch.setattr(pc, "binary_join", recorded("vector", pc.binary_join))
     table = pa.table({"id": ["a"], "doc": ['{"k": 1}'], "emb": pa.array([[1.0, 2.0, 3.0]], pa.list_(pa.float32()))})
     await _saved(_Hub(write_arrow=True, write_arrow_json_vector=True), table, collection=_collection(_DOCS))
     assert ran["jsonb"] and ran["vector"]

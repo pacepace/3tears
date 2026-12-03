@@ -535,10 +535,8 @@ Costs, measured (Apple M-series, CPython 3.14, CPU per 1,000 rows, on the copy b
 loop): `save_rows`' jsonb values of ~250 bytes, 6.6 ms for the whole Arrow build (6.2 ms before, as a JSON column);
 vector(1024) already text, 28 ms, no value converted. `save_arrow` converts a value at a time, counted as the slow path
 `arrow_copy.converted_column`, only where no Arrow kernel gives the same text: jsonb given as text (8.9 ms: today's
-`INSERT` re-encodes it, `json.loads` then `json.dumps`), as a struct or list (6.3 ms), and a vector given as a list of
-floats (643 ms: Python's `repr` of each float; Arrow's own float-to-text writes `1e-7`, `-0`, `1` where Python writes
-`1e-07`, `-0.0`, `1.0`, which pgvector could parse to another float32, so it is not used). A vector given as text, and
-a column of nulls, are laid out by Arrow alone.
+`INSERT` re-encodes it, `json.loads` then `json.dumps`), as a struct or list (6.3 ms). A vector given as text or as a
+list of float32 or float64 (next section), and a column of nulls, are laid out by Arrow alone.
 
 **Added:** `WRITE_ARROW_JSON_VECTOR_FIELD`, `NO_JSON_VECTOR_DOOR`, `text_cast_type` in
 `threetears.core.backends.arrow_copy`; `ArrowWritePlan.text_cast`; `copy_rows_arrow(text_cast=)`,
@@ -550,6 +548,21 @@ row alone past it goes as the `INSERT`, counted.
 Rolling (expand only): the field is read at every `tx.begin`; a missing one is false. A 0.96.6 pod beside a hub without
 it sends such a table as today's `INSERT`, counted `sql.upsert_many_statement` with its own reason
 (`NO_JSON_VECTOR_DOOR`); `save_arrow` falls back to `save_rows` as before. Nothing for a consumer to change.
+
+### core: `save_arrow` turns a vector given as a list of floats to text by Arrow alone, storing the same float4
+
+**Changed:** a vector column handed to `save_arrow` / `delete_arrow` as Arrow `list`, `large_list` or `fixed_size_list`
+of float32 or float64 is turned to the text the hub casts by Arrow compute (each float cast to text, joined `[x,y,...]`),
+no longer by `to_pylist` and `json.dumps` a vector at a time, and is no longer counted `arrow_copy.converted_column`.
+The text is spelled differently (`1e-7`, `-0`, `1`, no space where `json.dumps` writes `1e-07`, `-0.0`, `1.0`, `, `),
+but pgvector stores the same float4 for every number, bit for bit: pgvector's `vector_in` reads each number with
+`strtof` (decimal straight to the nearest float32), and Arrow's float text is the shortest round-trip text of the value
+(double-conversion `ToShortest` / `ToShortestSingle`), the same decimal Python's `repr` gives a float64, and for a
+float32 a decimal whose nearest float32 is the value itself. Proven over awkward and random values in
+`tests/unit/backends/test_vector_text_float4.py`. A vector holding a null, a NaN or an infinity, or a float64 past
+float32's range, keeps today's text exactly, so the database refuses it as it does today, counted as before. Measured
+per 1,000 vectors of 1,024 float32 (CPU, median of 7, back to back at load 9-12, Apple M4, CPython 3.14, pyarrow 25):
+124-130 ms, from 660 ms; 61 ms at load 3. Nothing for a consumer to change.
 
 ### core: a jsonb value's bytes, datetimes, UUIDs and Decimals are stored in one form at every depth
 
