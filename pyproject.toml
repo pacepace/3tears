@@ -736,6 +736,7 @@ module = [
     "packages.core.tests.unit.backends.test_arrow_copy",
     "packages.core.tests.unit.backends.test_stamp_wire",
     "packages.core.tests.unit.backends.test_upsert_many_door",
+    "packages.core.tests.unit.backends.test_json_vector_door",
     "packages.core.tests.unit.backends.test_gone_markers_by_copy",
     "packages.core.tests.unit.backends.test_load_files",
     "packages.core.tests.unit.collections.test_bulk_write_off_loop",

@@ -47,7 +47,7 @@ from threetears.core.backends.arrow_copy import (
 )
 from threetears.core.backends.broker_generation import COMMIT_S_MIN_FIELD
 from threetears.core.backends.nats_proxy import NatsProxyL3Backend
-from threetears.core.backends.schema_sql import build_bulk_insert_sql
+from threetears.core.backends.schema_sql import build_bulk_insert_sql, encode_jsonb, encode_vector
 from threetears.core.backends.sql import SqlL3Backend
 from threetears.core.cache.sqlite import SQLiteBackend
 from threetears.core.collections import WRITE_GENERATION, schema_backed
@@ -60,6 +60,7 @@ from threetears.core.collections.schema_backed import (
     JSONB_TYPE,
     NUMERIC_TYPE,
     STRING_TYPE,
+    VECTOR_TYPE,
     Column,
     TableSchema,
     collection_for_schema,
@@ -97,6 +98,10 @@ SCHEMA = TableSchema(
 
 #: the columns every request sends for SCHEMA, in the order the bulk upsert binds them
 _SENT = ["office_key", "geo_id", "votes", "share", "called_at", "date_created", "date_updated"]
+
+
+#: the slow-path site of a column converted a value at a time before it is Arrow
+CONVERTED_COLUMN = "arrow_copy.converted_column"
 
 
 def _slow(site: str) -> int:
@@ -524,17 +529,100 @@ async def test_a_column_the_door_does_not_carry_is_written_as_save_rows_writes_i
     assert rows.num_rows == 2
 
 
-async def test_a_jsonb_column_is_written_as_save_rows_writes_it() -> None:
-    schema = TableSchema(
-        name="docs",
-        primary_key="id",
-        columns=[Column("id", STRING_TYPE), Column("doc", JSONB_TYPE, nullable=True)],
-        l1_eviction=TEST_L1_TABLE,
-    )
+_DOCS = TableSchema(
+    name="docs",
+    primary_key="id",
+    columns=[
+        Column("id", STRING_TYPE),
+        Column("doc", JSONB_TYPE, nullable=True),
+        Column("emb", VECTOR_TYPE, nullable=True, vector_dim=3),
+    ],
+    l1_eviction=TEST_L1_TABLE,
+)
+
+
+async def test_a_jsonb_column_to_a_hub_without_write_arrow_json_vector_is_written_as_save_rows_writes_it() -> None:
     hub = _Hub(write_arrow=True)
-    await _saved(hub, pa.table({"id": ["a"], "doc": ['{"k": 1}']}), collection=_collection(schema))
+    await _saved(hub, pa.table({"id": ["a"], "doc": ['{"k": 1}']}), collection=_collection(_DOCS))
     assert hub.arrow_requests() == []
     assert len(hub.statements()) == 1
+
+
+#: vectors of awkward floats, whose text must be Python's repr of each, as save_rows sends it
+_EMB_VALUES = [[27.560086250305176, 1e-7, -0.0], None, [1e22, 5e-324, 1.0]]
+
+
+@pytest.mark.parametrize(
+    ("doc", "emb"),
+    [
+        pytest.param(
+            pa.array(['{"k":1,"z":[true,null]}', "null", '{"\u00fcn\u00ef": "\u2713", "f": 0.1}'], pa.large_string()),
+            pa.array(["[27.560086250305176, 1e-07, -0.0]", None, "[1e+22, 5e-324, 1.0]"], pa.large_string()),
+            id="text",
+        ),
+        pytest.param(
+            pa.array(['{"k": 1, "z": [true, null]}', None, '{"ünï": "✓", "f": 0.1}']),
+            pa.array(_EMB_VALUES, pa.list_(pa.float64())),
+            id="text-and-float-list",
+        ),
+        pytest.param(
+            pa.array([{"k": 1}, None, {"k": 3}], pa.struct([("k", pa.int64())])),
+            pa.array([[0.5, 0.25, 0.125], None, [1.5, 2.5, 3.5]], pa.list_(pa.float32())),
+            id="struct-and-float32-list",
+        ),
+        pytest.param(pa.nulls(3), pa.nulls(3), id="all-null"),
+    ],
+)
+async def test_jsonb_and_vector_columns_go_through_the_door_as_utf8_text_save_rows_would_send(
+    doc: Any, emb: Any
+) -> None:
+    table = pa.table({"id": ["a", "b", "c"], "doc": doc, "emb": emb})
+    arrow_hub = _Hub(write_arrow=True, write_arrow_json_vector=True)
+    await _saved(arrow_hub, table, collection=_collection(_DOCS))
+    assert arrow_hub.statements() == []
+    [(envelope, sent, _size)] = arrow_hub.arrow_requests()
+    assert sent.schema.field("doc").type == pa.string() and sent.schema.field("emb").type == pa.string()
+    assert envelope[JSON_COLUMNS_FIELD] == []
+    # save_rows of the same rows read into Python, through the same door: the very text, byte for byte
+    rows_hub = _Hub(write_arrow=True, write_arrow_json_vector=True)
+    collection = _collection(_DOCS)
+    proxy = rows_hub.proxy()
+    collection.l3_pool = proxy
+    async with proxy.acquire() as conn, CallerTransaction(conn):
+        await collection.save_rows(table.to_pylist(), conn=conn)
+    [(_envelope, from_rows, _size)] = rows_hub.arrow_requests()
+    for name in ("id", "doc", "emb"):
+        assert sent.column(name).to_pylist() == from_rows.column(name).to_pylist()
+
+
+async def test_a_vector_given_as_text_is_laid_out_by_arrow_and_a_jsonb_column_is_counted_converted() -> None:
+    before = _slow(CONVERTED_COLUMN)
+    table = pa.table({"id": ["a"], "emb": pa.array(["[1.0, 2.0, 3.0]"], pa.large_string())})
+    await _saved(_Hub(write_arrow=True, write_arrow_json_vector=True), table, collection=_collection(_DOCS))
+    assert _slow(CONVERTED_COLUMN) == before
+    table = pa.table({"id": ["a"], "doc": pa.array(['{"k": 1}'])})
+    await _saved(_Hub(write_arrow=True, write_arrow_json_vector=True), table, collection=_collection(_DOCS))
+    assert _slow(CONVERTED_COLUMN) == before + 1
+
+
+async def test_a_jsonb_and_vector_column_s_text_is_built_off_the_event_loop(monkeypatch: pytest.MonkeyPatch) -> None:
+    loop_thread = threading.get_ident()
+    ran: dict[str, set[int]] = {"jsonb": set(), "vector": set()}
+
+    def recorded(name: str, real: Any) -> Any:
+        def call(*args: Any, **kwargs: Any) -> Any:
+            ran[name].add(threading.get_ident())
+            return real(*args, **kwargs)
+
+        return call
+
+    # each value's text, converted a value at a time on the build thread
+    monkeypatch.setattr("threetears.core.backends.arrow_copy.encode_jsonb", recorded("jsonb", encode_jsonb))
+    monkeypatch.setattr("threetears.core.backends.arrow_copy.encode_vector", recorded("vector", encode_vector))
+    table = pa.table({"id": ["a"], "doc": ['{"k": 1}'], "emb": pa.array([[1.0, 2.0, 3.0]], pa.list_(pa.float32()))})
+    await _saved(_Hub(write_arrow=True, write_arrow_json_vector=True), table, collection=_collection(_DOCS))
+    assert ran["jsonb"] and ran["vector"]
+    assert loop_thread not in ran["jsonb"] | ran["vector"]
 
 
 async def test_a_table_whose_conflict_clause_raises_is_upserted_as_save_rows_writes_it() -> None:

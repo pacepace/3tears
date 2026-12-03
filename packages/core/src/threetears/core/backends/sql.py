@@ -47,12 +47,14 @@ from threetears.observe import get_logger, slow_path
 
 import threetears.core.backends.schema_sql as schema_sql
 from threetears.core.backends.arrow_copy import (
+    NO_JSON_VECTOR_DOOR,
     ArrowWriteDoorClosedError,
     arrow_copy_available,
     column_max,
     column_min,
     distinct_scopes,
     planned_write_table,
+    text_cast_type,
     write_type,
 )
 from threetears.core.backends.broker_generation import StampedScopes, naming_commit_s_min, stamped_send, stamping_write
@@ -405,7 +407,9 @@ def _loaded_touched(schema: Any, names: Sequence[str], records: Sequence[Any]) -
     return _bound_touched(schema, names, records, int(lowest), int(highest))
 
 
-def _planned_stamped(rows: Any, plan: ArrowWritePlan, stamps: bool) -> tuple[Any, int | None]:
+def _planned_stamped(
+    rows: Any, plan: ArrowWritePlan, stamps: bool, loop: asyncio.AbstractEventLoop | None = None
+) -> tuple[Any, int | None]:
     """an Arrow write's request table (:func:`~threetears.core.backends.arrow_copy.planned_write_table`) and, for a
     table that stamps, the lowest epoch its rows carry, read by Arrow; pure, for a thread.
 
@@ -415,16 +419,19 @@ def _planned_stamped(rows: Any, plan: ArrowWritePlan, stamps: bool) -> tuple[Any
     :ptype plan: ArrowWritePlan
     :param stamps: whether the table stamps row epochs
     :ptype stamps: bool
+    :param loop: the caller's event loop, handed the turns of a jsonb or vector column converted a value at a time
+        (:func:`~threetears.core.backends.arrow_copy.planned_write_table`); None off any loop
+    :ptype loop: asyncio.AbstractEventLoop | None
     :return: the request table, and the lowest stamp or None
     :rtype: tuple[pyarrow.Table, int | None]
     """
-    planned = planned_write_table(rows, plan.columns, sort_by=plan.sort_by)
+    planned = planned_write_table(rows, plan.columns, sort_by=plan.sort_by, text_cast=dict(plan.text_cast), loop=loop)
     lowest = column_min(rows, EPOCH_COLUMN) if stamps else None
     return planned, None if lowest is None else int(lowest)
 
 
 def _planned_touched(
-    schema: Any, rows: Any, plan: ArrowWritePlan, stamps: bool
+    schema: Any, rows: Any, plan: ArrowWritePlan, stamps: bool, loop: asyncio.AbstractEventLoop | None = None
 ) -> tuple[Any, int | None, StampedScopes | None]:
     """:func:`_planned_stamped`, and what a versioned table's rows touch (:func:`_arrow_touched`): pure, for a thread.
 
@@ -436,10 +443,12 @@ def _planned_touched(
     :ptype plan: ArrowWritePlan
     :param stamps: whether the write stamps row epochs
     :ptype stamps: bool
+    :param loop: the caller's event loop, handed the build's turns; None off any loop
+    :ptype loop: asyncio.AbstractEventLoop | None
     :return: the request table, the lowest stamp or None, and the scopes touched or None
     :rtype: tuple[pyarrow.Table, int | None, StampedScopes | None]
     """
-    planned, lowest = _planned_stamped(rows, plan, stamps)
+    planned, lowest = _planned_stamped(rows, plan, stamps, loop)
     return planned, lowest, _arrow_touched(schema, rows, lowest)
 
 
@@ -943,7 +952,8 @@ def _copy_batches(
     turns = LoopTurns(loop)
     columns, params, lowest, touched = _bulk_params(schema, table, rows, form, turns)
     names = [c.name for c in columns]
-    unwritable = [c for c in columns if not schema_sql.copy_writes(c)]
+    # a jsonb or a vector is copied as the text the hub casts, by a hub that announced it (write_arrow_json_vector)
+    unwritable = [] if _json_vector_door(conn) else [c for c in columns if not schema_sql.copy_writes(c)]
     if unwritable:
         raise ValueError(
             f"{table}: a copy cannot write the {unwritable[0].column_type} column {unwritable[0].name!r}; "
@@ -1004,7 +1014,35 @@ class _UpsertDoor:
     fields: Mapping[str, Any]
 
 
-def _door_declines(schema: TableSchema, emitted: Sequence[Column], update: Sequence[str] | None) -> str | None:
+def _text_cast(columns: Iterable[Column]) -> dict[str, str]:
+    """the jsonb and vector columns among ``columns``, each to its type tag: the columns an Arrow write sends as the
+    text the hub casts (:data:`~threetears.core.backends.arrow_copy.WRITE_ARROW_JSON_VECTOR_FIELD`), the two a binary
+    ``COPY`` cannot write (:func:`schema_sql.copy_writes`).
+
+    :param columns: the columns sent
+    :ptype columns: Iterable[Column]
+    :return: their names, each to ``"jsonb"`` or ``"vector"``
+    :rtype: dict[str, str]
+    """
+    return {column.name: column.column_type for column in columns if not schema_sql.copy_writes(column)}
+
+
+def _json_vector_door(conn: Any) -> bool:
+    """whether the hub holding ``conn``'s transaction announced that its Arrow writes carry jsonb and vector columns
+    (``write_arrow_json_vector`` in its ``tx.begin`` reply, read at each begin; missing is false), and this process can
+    send Arrow.
+
+    :param conn: the caller's connection
+    :ptype conn: Any
+    :return: whether
+    :rtype: bool
+    """
+    return getattr(conn, "write_arrow_json_vector", False) is True and arrow_copy_available()
+
+
+def _door_declines(
+    schema: TableSchema, emitted: Sequence[Column], update: Sequence[str] | None, json_vector: bool | None
+) -> str | None:
     """why the hub's Arrow write door does not carry rows of ``emitted`` columns updating ``update``, or None when it
     does: the one rule :meth:`SqlL3Backend.arrow_write_plan` and :meth:`SqlL3Backend.upsert_many` decline by.
 
@@ -1014,12 +1052,17 @@ def _door_declines(schema: TableSchema, emitted: Sequence[Column], update: Seque
     :ptype emitted: Sequence[Column]
     :param update: the columns an upsert's ``DO UPDATE`` sets; None for no conflict clause
     :ptype update: Sequence[str] | None
+    :param json_vector: whether the hub holding the transaction carries jsonb and vector columns
+        (:func:`_json_vector_door`); None before any hub is asked (a write about to open a transaction of its own),
+        when only its ``tx.begin`` reply will say, so such a column is not declined here
+    :ptype json_vector: bool | None
     :return: the reason, short, or None
     :rtype: str | None
     """
-    if not all(schema_sql.copy_writes(column) for column in emitted):
-        # the hub's copy has no encoding for a jsonb or a vector (an insert binds them with a cast)
-        return "a jsonb or vector column"
+    if json_vector is not None and not json_vector and _text_cast(emitted):
+        # a jsonb or a vector goes through the door as the text the hub casts, to a hub that announced it; an older
+        # hub's copy refuses them (an insert binds them with a cast)
+        return NO_JSON_VECTOR_DOOR
     if set(update or ()) & set(getattr(schema, "moveable", ())):
         # the door's upsert sets only the columns it is sent; a moveable column's move is recorded by the
         # statement's own SET terms (tenant_moves), which the bulk statement with VALUES writes and the door does not
@@ -1034,7 +1077,8 @@ def _upsert_door(schema: TableSchema, row: Mapping[str, Any], conn: Any) -> _Ups
     The door is taken whenever the hub holding ``conn``'s transaction announced it (``write_arrow``), for the
     statement the ``INSERT`` stands for: its conflict clause (:func:`schema_sql.bulk_update_columns`: ``DO UPDATE``
     of the mutable columns sent, the hub rising a stamped table's epoch as the ``INSERT`` does; ``DO NOTHING``; or none
-    for a ``raise`` table, a plain copy), and a versioned table's rows as an append. Declined as
+    for a ``raise`` table, a plain copy), and a versioned table's rows as an append; a jsonb or vector column named
+    (``text_cast``) to go as the text the hub casts. Declined as
     :meth:`SqlL3Backend.arrow_write_plan` declines (:func:`_door_declines`), outside a transaction, without pyarrow, and
     by a hub without the door.
 
@@ -1052,17 +1096,21 @@ def _upsert_door(schema: TableSchema, row: Mapping[str, Any], conn: Any) -> _Ups
         return "a write outside a transaction"
     if getattr(conn, "write_arrow", False) is not True:
         return "the hub announced no arrow write door"
-    return _upsert_form(schema, row)
+    return _upsert_form(schema, row, json_vector=_json_vector_door(conn))
 
 
-def _upsert_form(schema: TableSchema, row: Mapping[str, Any]) -> _UpsertDoor | str:
-    """:func:`_upsert_door`'s answer from the rows alone, before any hub is asked: the door's form, or why rows shaped
-    like ``row`` never go through it (no pyarrow, or :func:`_door_declines`), whatever the hub announces.
+def _upsert_form(schema: TableSchema, row: Mapping[str, Any], *, json_vector: bool | None) -> _UpsertDoor | str:
+    """:func:`_upsert_door`'s answer past the hub's door itself: the door's form, or why rows shaped like ``row`` do
+    not go through it (no pyarrow, or :func:`_door_declines`). With ``json_vector`` None, before any hub is asked, it
+    declines only what no hub carries (no pyarrow, a tenant move): a jsonb or vector column waits for the hub's word.
 
     :param schema: the table's schema
     :ptype schema: TableSchema
     :param row: the first row
     :ptype row: Mapping[str, Any]
+    :param json_vector: whether the hub carries jsonb and vector columns (:func:`_json_vector_door`); None before
+        any hub is asked
+    :ptype json_vector: bool | None
     :return: the door's form, or the reason, short, for the slow-path count
     :rtype: _UpsertDoor | str
     :raises KeyError: when the row lacks a required column, as the ``INSERT`` refuses it
@@ -1072,31 +1120,38 @@ def _upsert_form(schema: TableSchema, row: Mapping[str, Any]) -> _UpsertDoor | s
     emitted = schema_sql.insert_columns_for_data(schema, dict(row))
     appends = bool(getattr(schema, "versioned", False))
     update = None if appends else schema_sql.bulk_update_columns(schema, emitted)
-    declined = _door_declines(schema, emitted, update)
+    declined = _door_declines(schema, emitted, update, json_vector)
     if declined is not None:
         return declined
+    # a jsonb or vector column goes as the text the hub casts (write_arrow_json_vector); named only then
+    cast = _text_cast(emitted)
+    texts: dict[str, Any] = {"text_cast": MappingProxyType(cast)} if cast else {}
     if appends:
-        return _UpsertDoor(MappingProxyType({"append": True}))
+        return _UpsertDoor(MappingProxyType({"append": True, **texts}))
     if update is None:
-        return _UpsertDoor(MappingProxyType({}))
+        return _UpsertDoor(MappingProxyType(texts))
     return _UpsertDoor(
-        MappingProxyType({"conflict_columns": tuple(schema.pk_columns), "update_columns": tuple(update)})
+        MappingProxyType({"conflict_columns": tuple(schema.pk_columns), "update_columns": tuple(update), **texts})
     )
 
 
-def _gone_declines(columns: Sequence[Column]) -> str | None:
-    """why a versioned table's "gone" markers of ``columns`` never go as a copy that appends through the hub's Arrow
-    write door, whatever the hub announces, or None when they can: no pyarrow, or a column a copy cannot write.
+def _gone_declines(columns: Sequence[Column], conn: Any) -> str | None:
+    """why a versioned table's "gone" markers of ``columns`` do not go as a copy that appends through the Arrow write
+    door of the hub holding ``conn``'s transaction (one that announced ``write_arrow``), or None when they do: no
+    pyarrow, or a jsonb or vector key column to a hub that did not announce ``write_arrow_json_vector``
+    (:data:`~threetears.core.backends.arrow_copy.NO_JSON_VECTOR_DOOR`).
 
     :param columns: the markers' columns
     :ptype columns: Sequence[Column]
+    :param conn: the caller's connection, whose hub announced what its door carries
+    :ptype conn: Any
     :return: the reason, short, for the slow-path count, or None
     :rtype: str | None
     """
     if not arrow_copy_available():
         return "pyarrow is not installed"
-    if not all(schema_sql.copy_writes(column) for column in columns):
-        return "a jsonb or vector column"
+    if _text_cast(columns) and not _json_vector_door(conn):
+        return NO_JSON_VECTOR_DOOR
     return None
 
 
@@ -1696,16 +1751,21 @@ class SqlL3Backend:
         worker process encodes the rows, and the staged write (2-3 statements at the hub against one) is even with the
         ``INSERT`` or faster from 64 rows up. The rows keep the caller's order (the database locks them in the order
         sent), are batched by the copy's measure, and become Arrow once, on the copy build thread, never on the loop.
-        Declined, and sent as the ``INSERT`` counted as a slow path (:data:`SLOW_UPSERT_STATEMENT`), where
-        :meth:`arrow_write_plan` declines: a jsonb or vector column, an update moving a row between tenants, a hub
-        without the door, no pyarrow, and one row whose Arrow alone is past one request (a batch past it is halved
-        until its pieces fit, :meth:`_batch_through_door`). A direct pool's ``INSERT`` is no slow path: it has no hub.
+        A jsonb or vector column goes through the door too, as the text the hub casts, to a hub that announced
+        ``write_arrow_json_vector``. Declined, and sent as the ``INSERT`` counted as a slow path
+        (:data:`SLOW_UPSERT_STATEMENT`), where :meth:`arrow_write_plan` declines: a jsonb or vector column to a hub
+        without that announcement (:data:`~threetears.core.backends.arrow_copy.NO_JSON_VECTOR_DOOR`), an update moving
+        a row between tenants, a hub without the door, no pyarrow, and one row whose Arrow alone is past one request
+        (a batch past it is halved until its pieces fit, :meth:`_copy_halving`). A direct pool's ``INSERT`` is no slow
+        path: it has no hub.
 
         **Handed no transaction on the rail**, the write runs in one of the store's own (:meth:`_in_its_own_transaction`),
         begun, every batch sent, committed, rolled back on a failure: the door is on ``l3.tx.copy`` alone. So a failure
         lands none of the rows, where each ``INSERT`` sent outside a transaction was its own commit and earlier ones
-        stayed. Rows the door declines whatever the hub (a jsonb or vector column, a tenant move, no pyarrow) open
-        none, and go as before.
+        stayed. Whether the hub carries a jsonb or vector column is known only from its ``tx.begin`` reply, so such
+        rows open one too: through the door when it announced ``write_arrow_json_vector``, else the ``INSERT`` inside
+        it, counted, as to a hub without the door. Rows the door declines whatever the hub (a tenant move, no pyarrow)
+        open none, and go as before.
 
         :param table: the table; its schema must be registered (:meth:`register_schema`)
         :ptype table: str
@@ -1733,7 +1793,7 @@ class SqlL3Backend:
         if (
             conn is None
             and self._opens_its_own_transaction(schema)
-            and isinstance(_upsert_form(schema, rows[0]), _UpsertDoor)
+            and isinstance(_upsert_form(schema, rows[0], json_vector=False), _UpsertDoor)
         ):
             # no transaction around it on the rail: one of the store's own, the door being on l3.tx.copy alone (Pace
             # 2026-12-03: a big write outside a transaction left on the INSERT is a time bomb)
@@ -2059,7 +2119,8 @@ class SqlL3Backend:
         :rtype: int
         :raises ValueError: when no schema is registered for ``table``, ``max_rows`` is under one,
             the rows disagree on which columns they supply, or a column is one a copy cannot write
-            (:func:`schema_sql.copy_writes`: a jsonb or a vector)
+            (:func:`schema_sql.copy_writes`: a jsonb or a vector, except to a hub that announced
+            ``write_arrow_json_vector``, whose Arrow copy carries them as the text it casts)
         """
         schema = self._schemas.get(table)
         if schema is None:
@@ -2081,7 +2142,12 @@ class SqlL3Backend:
         )
         rail = getattr(conn, "copy_request_bytes", None) is not None
         # on the rail an append says so, for the broker's own marking; a direct connection's copy takes no such word
-        appending: dict[str, bool] = {"append": True} if append and rail else {}
+        appending: dict[str, Any] = {"append": True} if append and rail else {}
+        # a jsonb or vector column goes as the text the hub casts: _copy_batches let one through only to a hub that
+        # announced it (write_arrow_json_vector)
+        cast = _text_cast(schema.column(name) for name in names)
+        if cast:
+            appending["text_cast"] = cast
         written = 0
         # each copy says whether its rows stamp, with the rows' lowest stamp, as it was measured; a versioned table's
         # rows hand their scopes to the transaction that commits them
@@ -2142,8 +2208,11 @@ class SqlL3Backend:
         statement's (:func:`schema_sql.bulk_update_columns`), a copy ordered by key. A delete sends the key's columns
         alone. None, the rows written as Python values: on a connection without the door (a direct connection, or a
         hub that announced no ``write_arrow``), without pyarrow, for an upsert into a table whose conflict clause is
-        ``raise``, when a column sent is one a copy cannot write (jsonb, vector) or the rows' type for it is one the
-        door does not carry (:func:`~threetears.core.backends.arrow_copy.write_type`).
+        ``raise``, when a column sent is a jsonb or a vector and the hub did not announce ``write_arrow_json_vector``
+        (:data:`NO_JSON_VECTOR_DOOR`), or the rows' type for any other column is one the door does not carry
+        (:func:`~threetears.core.backends.arrow_copy.write_type`). A jsonb or vector column, to a hub that announced it,
+        goes as the text the hub casts whatever its Arrow type (:attr:`ArrowWritePlan.text_cast`,
+        :func:`~threetears.core.backends.arrow_copy.planned_write_table`).
 
         :param table: the table; its schema must be registered (:meth:`register_schema`)
         :ptype table: str
@@ -2192,11 +2261,18 @@ class SqlL3Backend:
         # a versioned table's write appends (no conflict clause, so no update list): its own epoch is a new version
         appends = versioned and kind in ("upsert", "gone")
         update = None if kind != "upsert" or appends else schema_sql.bulk_update_columns(schema, emitted)
-        if (kind == "upsert" and not appends and update is None) or _door_declines(schema, emitted, update) is not None:
+        if (kind == "upsert" and not appends and update is None) or _door_declines(
+            schema, emitted, update, _json_vector_door(conn)
+        ) is not None:
             return None
+        # a jsonb or vector column the rows supply goes as the text the hub casts, whatever its Arrow type: text, a
+        # struct or list (jsonb), a list of floats (vector); converted on the build thread (planned_write_table)
+        cast = {name: tag for name, tag in _text_cast(emitted).items() if name in given}
         sent: list[tuple[str, str | None, Any]] = []
         for column in emitted:
-            if column.name in given:
+            if column.name in cast:
+                sent.append((column.name, column.name, text_cast_type()))
+            elif column.name in given:
                 carried = write_type(given[column.name], as_utc=column.column_type == "datetimetz")
                 if carried is None:
                     return None
@@ -2207,13 +2283,14 @@ class SqlL3Backend:
                 raise KeyError(f"{table}.save_to_store: required column {column.name!r} missing from data")
         if appends or kind == "gone":
             # "gone" is a versioned table's alone (refused above otherwise), so it always appends
-            return ArrowWritePlan(kind="append", columns=tuple(sent))
+            return ArrowWritePlan(kind="append", columns=tuple(sent), text_cast=tuple(cast.items()))
         return ArrowWritePlan(
             kind=kind,
             columns=tuple(sent),
             conflict_columns=tuple(schema.pk_columns) if kind == "upsert" else (),
             update_columns=tuple(update or ()),
             sort_by=tuple(schema.pk_columns) if kind == "copy" else (),
+            text_cast=tuple(cast.items()),
         )
 
     async def write_arrow(
@@ -2244,7 +2321,12 @@ class SqlL3Backend:
             _refuse_unstamped_arrow(schema, table, rows)
         # the request's table, and the rows' lowest stamp for a table that stamps (a key delete carries none), by Arrow
         planned, lowest, touched = await asyncio.to_thread(
-            _planned_touched, schema, rows, plan, plan.kind != "delete" and _stamps(schema)
+            _planned_touched,
+            schema,
+            rows,
+            plan,
+            plan.kind != "delete" and _stamps(schema),
+            asyncio.get_running_loop(),
         )
         # an append (a versioned table's versions or gone markers) says so, so the hub copies the rows into the table
         # and notes them a row each, as the upsert they replace was noted; named only then, for a door that predates it
@@ -2785,9 +2867,10 @@ class SqlL3Backend:
             if conn is None
             else "the hub announced no arrow write door"
             if getattr(conn, "write_arrow", False) is not True
-            else _gone_declines(columns)
+            else _gone_declines(columns, conn)
         )
         appends = declined is None
+        cast = _text_cast(columns)
         per_statement = max(1, max_rows if appends else min(max_rows, schema_sql.MAX_STATEMENT_PARAMS // width))
         names = ", ".join(column.name for column in columns)
         # every marker carries the delete's one stamp, and each statement says so; their scopes are handed to the
@@ -2797,7 +2880,12 @@ class SqlL3Backend:
                 copied = [column.name for column in columns]
                 for start in range(0, len(rows), per_statement):
                     await conn.copy_records_to_table(
-                        table, records=rows[start : start + per_statement], columns=copied, append=True
+                        table,
+                        records=rows[start : start + per_statement],
+                        columns=copied,
+                        append=True,
+                        # a jsonb or vector key column as the text the hub casts (write_arrow_json_vector)
+                        **({"text_cast": cast} if cast else {}),
                     )
                 _logger.debug(
                     "gone markers appended by copy", extra={"extra_data": {"table": table, "keys": len(rows)}}
