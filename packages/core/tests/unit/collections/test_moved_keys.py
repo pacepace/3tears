@@ -322,7 +322,6 @@ def _close(moved: MovedKeys) -> None:
         moved.segment.close()
 
 
-@pytest.mark.change_cost("pod/moved_keys.py")
 async def test_a_five_row_move_at_night_size_reads_only_the_commit_in_range(
     pool: SharedArrowPool, lists: ProcessWorkers, night: tuple[_Log, Path]
 ) -> None:
@@ -394,7 +393,7 @@ async def test_a_delete_and_a_prefix_clear_are_carried(
         _close(moved)
 
 
-async def test_a_table_keyed_without_its_state_files_keys_by_its_scope_column(
+async def test_a_table_keyed_without_its_scope_files_keys_by_its_scope_column(
     pool: SharedArrowPool, lists: ProcessWorkers, tmp_path: Path
 ) -> None:
     """Flips if a table keyed by a locator value code naming no scope loses the scope its rows and delete markers carry in
@@ -417,7 +416,7 @@ async def test_a_table_keyed_without_its_state_files_keys_by_its_scope_column(
         _close(moved)
 
 
-async def test_a_delete_marker_naming_no_state_goes_to_every_scope_cut_and_not_the_national_one(
+async def test_a_delete_marker_naming_no_scope_goes_to_every_scope_cut_and_not_the_unscoped_one(
     pool: SharedArrowPool, lists: ProcessWorkers, tmp_path: Path
 ) -> None:
     """Flips if a delete marker that names no scope, on a table keyed without its scope, is filed under the unscoped
@@ -465,7 +464,7 @@ def _races_commit(rows: Sequence[tuple[str, str]], clears: Sequence[dict[str, st
     return delta
 
 
-async def test_a_clear_by_race_is_filed_under_the_state_the_ranges_keys_name_and_every_cut_otherwise(
+async def test_a_clear_by_located_is_filed_under_the_scope_the_ranges_keys_name_and_every_cut_otherwise(
     pool: SharedArrowPool, lists: ProcessWorkers, tmp_path: Path
 ) -> None:
     """Flips if a clear by locator value on a locator value-keyed table (its locator declared) goes to every cut when the range's own
@@ -496,7 +495,7 @@ async def test_a_clear_by_race_is_filed_under_the_state_the_ranges_keys_name_and
         _close(plain)
 
 
-async def test_national_rows_and_a_shared_table_land_in_their_own_cuts_only(
+async def test_unscoped_rows_and_a_shared_table_land_in_their_own_cuts_only(
     pool: SharedArrowPool, lists: ProcessWorkers, tmp_path: Path
 ) -> None:
     """Flips if a row held under ``US`` lands in a scope's cut, or a shared table's keys (held under ``US`` or a
@@ -822,7 +821,6 @@ async def test_a_record_the_log_does_not_hold_yet_is_a_wait_at_the_last_listed_p
 _SPANNED: Final = 299
 
 
-@pytest.mark.change_cost("pod/moved_keys.py")
 async def test_a_wait_at_the_ranges_last_record_opens_each_list_block_once(
     pool: SharedArrowPool, lists: ProcessWorkers, tmp_path: Path
 ) -> None:

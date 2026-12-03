@@ -18,6 +18,18 @@ cut; a shared table's keys the `shared` cut), `KeysVerdict`, `JobPool`, `FileAsk
 record whose keys cannot be named, makes that table's keys unknown (typed, never a rebuild); a file that cannot be read
 is asked for by name and read on the next pass.
 
+`threetears.core.collections.moved_rows`: a cut's rows, each moved key looked up in the copy by key in ONE
+`keyed_reads_job` for the cut's tables, the keys lent from the moved keys' result. `moved_rows(pool, moved, spec, copy,
+every=)` (the file-set tables' schemas and keys from the `FileSetSpec`), `MovedRows`, `CutTableRows`, `CopyAt`,
+`TableCounts`, `RowsVerdict` (a delta, or a table that cannot advance by its keys: unknown keys, a refused keyed read, or
+a cleared prefix the file-set key cannot say, `PREFIX_UNSAYABLE`), and `cut_rows_step` (the job's per-cut step).
+
+`threetears.core.collections.cut_update_costs`: what one cut's update cost, counted. `making(pool)` (one update's
+tally: a `MeasuringPool` keeping each worker job's `JobCost` by its `Stage`, and the L3 requests the task sends,
+`request_timing.timing_requests`), `Making`, `CutUpdateCosts` (rows, parts, values compared, delta files, list blocks,
+files, bytes and rows written, `l3_requests`, the tables waiting and that cannot advance by reason, and each stage's
+`StageCosts`; `assert_no_l3` raises `L3ReadWhileMakingError`).
+
 **Fixed:** `delta_files.read_delta_key_rows` raised `TypeError` on every file on this line (a merge joined it with
 `_checked_ipc` answering `(body, digest)`).
 
