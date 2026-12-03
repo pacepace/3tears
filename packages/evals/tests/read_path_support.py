@@ -84,11 +84,13 @@ class EngineOnlyStore(DocumentStore):
 
 
 class CountingStore(InMemoryDocumentStore):
-    """The reference store, naming each read it is asked for, in order (``calls``)."""
+    """The reference store, naming each read it is asked for, in order (``calls``), and the runs each grouped read
+    names, in order (``grouped_runs``: its ``eval_run_id`` predicate, or ``None`` for a read of the whole scope)."""
 
     def __init__(self) -> None:
         super().__init__()
         self.calls: list[str] = []
+        self.grouped_runs: list[list[str] | None] = []
 
     def by_doc_type(
         self, doc_type: str, scope_id: str, *, field_in: Mapping[str, Sequence[Any]] | None = None, **kwargs: Any
@@ -127,6 +129,7 @@ class CountingStore(InMemoryDocumentStore):
         **field_eq: Any,
     ) -> list[dict[str, Any]]:
         self.calls.append("grouped")
+        self.grouped_runs.append(None if field_in is None else [str(run) for run in field_in.get("eval_run_id", [])])
         return super().grouped(
             doc_type,
             scope_id,
