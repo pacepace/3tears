@@ -99,6 +99,8 @@ class KeyedCounts:
         (``arrow_keys.KeysAt.compared`` over the locator's parts); 0 otherwise
     :ivar sampled: parts mapped only to read their first row, proving the table is cut as its rule says when no asked
         key's part is held (one at most); 0 otherwise
+    :ivar entries: the locator entries taken answering a locator read (``shared_copy.KeyedRead``'s ``located``): one
+        a value the copy holds, never a data row; 0 for every other read
     """
 
     parts_mapped: int
@@ -106,6 +108,7 @@ class KeyedCounts:
     taken: int
     located: int = 0
     sampled: int = 0
+    entries: int = 0
 
 
 class MisshapenTableError(PicklesWhole, ValueError):

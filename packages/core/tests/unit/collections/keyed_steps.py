@@ -44,3 +44,21 @@ def not_arrow(tables: Mapping[str, pa.Table]) -> Mapping[str, object]:
     :rtype: Mapping[str, object]
     """
     return {"rows": [table.num_rows for table in tables.values()]}
+
+
+def clears_by_scope(tables: Mapping[str, pa.Table], read: str, locator: str) -> Mapping[str, pa.Table]:
+    """a step filing cleared locator values by the scope the copy held them in (a locator read's answer): each held
+    value under its scope, each value the copy never held under none (every scope).
+
+    :param tables: the reads' answers, by their result names
+    :ptype tables: Mapping[str, pa.Table]
+    :param read: the locator read
+    :ptype read: str
+    :param locator: the locator column
+    :ptype locator: str
+    :return: ``filed`` (the value and its scope, null for a value never held)
+    :rtype: Mapping[str, pa.Table]
+    """
+    rows, absent = tables[f"{read}.rows"], tables[f"{read}.absent"]
+    unplaced = absent.append_column("scope", pa.nulls(absent.num_rows, pa.string()))
+    return {"filed": pa.concat_tables([rows.select([locator, "scope"]), unplaced])}

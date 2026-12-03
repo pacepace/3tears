@@ -6,6 +6,27 @@ packages (bumped in lock-step).
 
 ## Unreleased
 
+### core: a keyed read answers which part holds a locator value
+
+**New:** `shared_copy.KeyedRead(..., located=True)`: a read inside one `keyed_reads_job` whose keys are values of the
+rule's locator column (a key column naming one scope value, for a table keyed without its scope column). Each value's
+part is answered from the version's locator index (its `__located__` parts) alone: `{name}.rows` one row a value the
+copy holds, in the order asked (the locator column as asked, `part` the part holding its rows, `scope` the scope value
+that part holds, null for a hashed part name); `{name}.absent` the values the copy never held, the locator column
+typed as asked. It runs beside the job's other reads and before its step: no extra worker trip, no bytes from the
+serving process. Refused at `KeyedRead` for a rule with no locator, or with `prefix=True`.
+
+**Cost** (`test_keyed_reads_job`, 1,000,000 rows, 25,000 races over 51 states, 5 races asked): 5 locator entries
+taken (`KeyedCounts.entries`, new), 0 data parts mapped, 0 data rows taken, 0 key values compared, no L3. The locator
+values compared (`KeyedCounts.located`) are at most `ceil(log2(rows + 1)) + 1` a value a locator part searched, a
+value no longer searched once found (320 measured for the 5; bound 2,550).
+
+**Why:** the reports pod files a clear of one race under its state's cut. When the change wrote nothing back under
+the race, no key of the range said its state, and it wrote the clear into every cut (about 53 files). The copy's
+locator still places the race; this read answers it by key.
+
+**Upgrade:** none. No stored form changes.
+
 ### core: a class and its TableSchema declare one tenancy
 
 **Fixed:** a collection class's tenancy keys its live writes and its pod's reader (`PodTenants.keys_for`); its
