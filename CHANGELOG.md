@@ -6,6 +6,39 @@ packages (bumped in lock-step).
 
 ## Unreleased
 
+### core: an unheard write of a table the writer does not declare goes under the key its owner reads
+
+**Fixed:** `announce_unheard_writes` (a write no collection made: a migration, a rewrite in SQL) took each table's
+tenancy from the classes the caller imported (`tenancy_of_table`). A table the caller does not declare as a class is
+"undeclared" there, so its record went on `_all`, a key a by-schema owner (`PodTenants(schema=...)`) never reads. The
+hub rewrites a pod's tables and imports none of its classes, so it kept its own copy (`announce_rewritten_tables`).
+
+**New:** `announce_unheard_writes(..., tenancies=)`: each table's declared tenancy (table -> `Tenancy`), the shape
+`advance_for_write(tenancy=)` and the hub's `announce_table_resets(tenancies=)` take. Each record is keyed by
+`record_tenant`: `s-<schema>` for a `TENANT_BY_SCHEMA` table. A table not named, or no `tenancies=`, keeps the
+classes' answer, as before.
+
+**The hub passes now:** `announce_unheard_writes(source, tables, schema=schema, tenancies=declared_tenancies(section))`
+in place of `announce_rewritten_tables` (`datasources/data_upgrade.py`), and deletes the copy from
+`datasources/table_resets.py`. `common/migration_generations.py` announces the hub's own tables, which it declares as
+classes: unchanged.
+
+Every public producer in 3tears that records a change, and where its tenancy comes from:
+
+| producer | tenancy from | a table the caller does not declare |
+| --- | --- | --- |
+| `announce_unheard_writes` | `tenancies=`, else the caller's classes | handed in (this change) |
+| `advance_for_write` | `tenancy=`, else the caller's classes | handed in (already) |
+| `BaseCollection` writes, `_record_rows`, L2-first `advance_continuing` | the collection's own class | cannot happen: the caller is the class |
+| `announce_delete_cascade` | the child table's class here | cannot happen: a table no class here switches on is not advanced (`has_write_generation`) |
+| `EpochGenerationSource.advance_with_change` | `tenant=`, the key itself | handed in (already) |
+| `lost_writes.announce_window`, `table_restore` (restore, resets, run markers) | the relation's restore declaration in the database | no class read |
+
+Readers (`EpochGenerationReader._table_tenants`) read the pod's own classes, and `epoch.generation._note_untenanted`
+only counts and says: neither keys a record.
+
+**Rolling upgrade:** a new keyword, default unchanged. No stored form changes.
+
 ### core, epoch: one change of a table is one record, under the key its owner's reader reads
 
 **Fixed:** a lost-write window's records of a table that declares no tenancy, kept in a pod's own schema, went under

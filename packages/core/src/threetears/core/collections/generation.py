@@ -179,7 +179,11 @@ async def vouched_generation(source: GenerationSource, table_name: str) -> str:
 
 
 async def announce_unheard_writes(
-    source: GenerationSource, tables: Iterable[str], *, schema: str | None = None
+    source: GenerationSource,
+    tables: Iterable[str],
+    *,
+    schema: str | None = None,
+    tenancies: Mapping[str, Tenancy] | None = None,
 ) -> dict[str, str]:
     """advance each table once for writes that no collection made and no row broadcast names.
 
@@ -199,6 +203,13 @@ async def announce_unheard_writes(
     :param schema: the schema the writes ran in: an agent-schema table's record goes under it
         (:func:`advance_for_write`); ``None`` for a platform writer, which an agent-schema table refuses
     :ptype schema: str | None
+    :param tenancies: each table's declared tenancy, for a writer that imports no class of the table (the hub
+        rewriting a pod's table in SQL): the record goes under the key the table's owner reads (``record_tenant``),
+        ``s-<schema>`` for a :data:`~threetears.core.tenancy.TENANT_BY_SCHEMA` table. Without it, the tenancy is
+        read from the classes this process imported (:func:`tenancy_of_table`), which call a table they do not name
+        undeclared, so its record goes on ``_all``, a key a by-schema owner never reads. A table not named here
+        keeps that default; ``None`` names none
+    :ptype tenancies: Mapping[str, Tenancy] | None
     :return: each table's token, as :meth:`GenerationSource.advance` returned it
     :rtype: dict[str, str]
     :raises GenerationUnavailableError: when any table could not be advanced, or its advance returned
@@ -209,7 +220,9 @@ async def announce_unheard_writes(
     for table in sorted(set(tables)):
         try:
             # a write nobody listed the rows of: its reach is the table
-            token = await advance_for_write(source, table, None, schema=schema)
+            token = await advance_for_write(
+                source, table, None, schema=schema, tenancy=None if tenancies is None else tenancies.get(table)
+            )
         except GenerationUnavailableError as exc:
             failed[table] = str(exc)
             continue
