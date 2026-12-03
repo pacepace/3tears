@@ -1098,12 +1098,25 @@ async def test_the_fold_runs_off_the_serving_process(tmp_path: Path, workers: Pr
     await writer.folds.close()
 
 
-async def test_a_fold_that_fails_never_fails_the_write_and_is_retried_at_the_next_commit(
+async def test_a_fold_that_fails_never_fails_the_write_and_is_retried_with_the_commits_told_during_its_wait(
     tmp_path: Path, workers: ProcessWorkers
 ) -> None:
     """Flips if a fold's failure reaches the writer (the commit call raising or waiting on it), or loses the files of
-    the round that failed instead of folding them at the next commit."""
-    writer = _writer(tmp_path, _votes_schema(), workers)
+    the round that failed instead of folding them, with the commit told during its wait, once the wait ends."""
+    _first_full(tmp_path, "votes")
+    clock = _RetryClock()
+    writer = _Writer(
+        tmp_path,
+        _votes_schema(),
+        DeltaFolds(
+            tmp_path,
+            [FoldedTable.of(_votes_schema(), scope=_SCOPE)],
+            retention="delete",
+            workers=workers,
+            copies=NO_COPIES,
+            retry_sleep=clock.sleep,
+        ),
+    )
     writer.write_open = False  # each commit ends its write: covered by name once folded (decision 53)
     blocked = tmp_path / ".fulls" / "parts" / "votes"
     blocked.parent.mkdir(parents=True)
@@ -1115,6 +1128,9 @@ async def test_a_fold_that_fails_never_fails_the_write_and_is_retried_at_the_nex
     assert _part(tmp_path, "votes", "state:TX") is None and (tmp_path / failed).exists()
     blocked.unlink()
     await writer.commit(_votes("TX", range(3, 6), 2))
+    clock.end()  # the failed round's wait ends: the same round, the commit told meanwhile with it
+    await _until(lambda: not writer.folds.unfolded, "the failed round folded once its wait ended")
+    await writer.folds.wait()
     part = _part(tmp_path, "votes", "state:TX")
     assert part is not None and sorted(row["geo_id"] for row in _part_rows(tmp_path, part)) == list(range(6))
     # deleted once the current and the previous full both cover it (decision 54): one later write's full
@@ -2926,6 +2942,27 @@ def _failed_rounds() -> float:
     return REGISTRY.get_sample_value("delta_fold_rounds_total", {"outcome": "failed"}) or 0.0
 
 
+class _RetryClock:
+    """a fold's sleep for a failed round's wait (``DeltaFolds(retry_sleep=...)``): each wait asked is kept, in order,
+    and runs until the test ends it."""
+
+    def __init__(self) -> None:
+        self.waits: list[float] = []
+        self._ends: list[asyncio.Future[None]] = []
+
+    async def sleep(self, seconds: float) -> None:
+        self.waits.append(seconds)
+        end: asyncio.Future[None] = asyncio.get_running_loop().create_future()
+        self._ends.append(end)
+        await end
+
+    def end(self) -> None:
+        """end the oldest wait still running."""
+        running = [end for end in self._ends if not end.done()]
+        assert running, "no failed round's wait runs"
+        running[0].set_result(None)
+
+
 async def _until(done: Any, what: str, *, within: float = 10.0) -> None:
     """wait, a short sleep at a time, until ``done()``; fail the test past ``within`` seconds."""
     ends = time.monotonic() + within
@@ -2939,8 +2976,8 @@ async def test_straight_failed_rounds_keep_their_queue_and_fold_it_once_the_volu
 ) -> None:
     """Flips if straight failed fold rounds hand their queued tables to a recovery by key (an L3 read of every change
     since the full, sweep F11) or lose their changes: the queue keeps every commit's file (the gauge 1, 2, 3), no
-    recovery runs, and once the volume takes parts again the same volume-only round folds them all into the full L3
-    holds, no publish of a rebuild or recovery."""
+    recovery runs, and once the volume takes parts again the same volume-only round, tried after its wait, folds them
+    all into the full L3 holds, no publish of a rebuild or recovery."""
     _no_whole_read(monkeypatch)
     schema = _votes_schema()
     _first_full(tmp_path, "votes")
@@ -2962,7 +2999,7 @@ async def test_straight_failed_rounds_keep_their_queue_and_fold_it_once_the_volu
         retention="delete",
         copies=NO_COPIES,
         workers=workers,
-        retry_waits=(30.0, 60.0),  # no retry inside the test: commits retry
+        retry_sleep=(clock := _RetryClock()).sleep,  # each wait ended by the test
     )
     assert await folds.start(l3, generations, changes=_Log(), version=6) == ()
     writer = _Writer(tmp_path, schema, folds)
@@ -2980,18 +3017,84 @@ async def test_straight_failed_rounds_keep_their_queue_and_fold_it_once_the_volu
         writer.tell(file)
         await folds.wait()
         assert REGISTRY.get_sample_value("delta_fold_queued_files") == count
-    assert _failed_rounds() == failed + 3
-    assert folds.unfolded == set(files), "three straight failures keep every queued file"
+    assert _failed_rounds() == failed + 1, "the commits during the failed round's wait join it, never retry it"
+    clock.end()
+    await _until(lambda: _failed_rounds() == failed + 2, "the failed round tried again once its wait ended")
+    await folds.wait()
+    assert folds.unfolded == set(files), "straight failures keep every queued file"
     blocked.unlink()
     published = folds.published
     file = writer.save(rows[3])
     generations.tokens["votes"] = "inc:4"
     writer.tell(file)
     await folds.wait()
+    assert clock.waits == [1.0, 2.0], "the wait doubles each failure in a row"
+    clock.end()
+    await _until(lambda: not folds.unfolded, "the round folded once the volume takes parts and its wait ended")
+    await folds.wait()
     assert _any_recovery() == before, "a failed round is never swapped for a recovery by key"
     assert folds.published == published, "no rebuild or recovery published"
     assert not folds.unfolded
     assert _held(tmp_path, "votes") == l3.held(), "the volume round folded every queued change"
+    await folds.close()
+
+
+async def test_a_failed_round_waits_its_backoff_however_many_commits_come_and_logs_once_a_wait(
+    tmp_path: Path, workers: ProcessWorkers, caplog: pytest.LogCaptureFixture
+) -> None:
+    """Flips if a commit told during a failed round's wait ends the wait: every commit pokes the rounds, so under a
+    steady flow of commits a failing round (a volume refusing parts) was tried again at once, commit after commit, each
+    a worker round and an ERROR with its traceback, and the doubling did nothing. Here five commits come inside the
+    first wait: no round is tried and no line logged; the wait's end tries one round, which takes every commit."""
+    schema = _votes_schema()
+    _first_full(tmp_path, "votes")
+    clock = _RetryClock()
+    folds = DeltaFolds(
+        tmp_path,
+        [FoldedTable.of(schema, scope=_SCOPE)],
+        retention="delete",
+        copies=NO_COPIES,
+        workers=workers,
+        retry_waits=(1.0, 60.0),
+        retry_sleep=clock.sleep,
+    )
+    writer = _Writer(tmp_path, schema, folds)
+    blocked = tmp_path / ".fulls" / "parts" / "votes"
+    blocked.parent.mkdir(parents=True)
+    blocked.write_bytes(b"not a directory")  # no part can be written: every round fails
+    failed = _failed_rounds()
+    held: list[dict[str, Any]] = []
+
+    def failures() -> int:
+        return sum(1 for record in caplog.records if record.getMessage().startswith("a delta fold round failed"))
+
+    async def commit(count: int) -> None:
+        # two states a commit: no delta can be named as a part, so each round must write one
+        rows = _votes("TX", range(count * 3, count * 3 + 3), count) + _votes(
+            "GA", range(count * 3, count * 3 + 3), count
+        )
+        held.extend(rows)
+        writer.tell(writer.save(rows))
+        await folds.wait()
+
+    with caplog.at_level(logging.ERROR, logger=delta_fold.__name__):
+        await commit(0)
+        assert _failed_rounds() == failed + 1 and failures() == 1 and clock.waits == [1.0]
+        for count in range(1, 6):
+            await commit(count)
+        assert _failed_rounds() == failed + 1, "a commit inside the wait never tries the round"
+        assert failures() == 1, "one line for the wait, not one a commit"
+        clock.end()
+        await _until(lambda: _failed_rounds() == failed + 2, "the round tried once its wait ended")
+        await folds.wait()
+        assert _failed_rounds() == failed + 2 and failures() == 2, "one round a wait"
+        assert clock.waits == [1.0, 2.0], "the wait doubles"
+        blocked.unlink()
+        clock.end()
+        await _until(lambda: not folds.unfolded, "the round after the second wait folds every commit")
+        await folds.wait()
+    assert _failed_rounds() == failed + 2
+    assert _held(tmp_path, "votes") == _sorted(held)
     await folds.close()
 
 

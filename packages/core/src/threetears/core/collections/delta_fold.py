@@ -63,8 +63,9 @@ an orphan's temporary file alone is swept.
 **Never on the commit path.** :meth:`DeltaFolds.committed` only notes the files and starts a round in the background,
 off the commit; each round runs in a worker process (:class:`~threetears.core.process_workers.ProcessWorkers`), since
 reading, merging and writing parts is CPU, and hands back only names, versions and counts. A round that fails is
-logged and counted (``delta_fold_rounds_total{outcome="failed"}``) and its files are kept for the round the next commit
-starts; the write it followed has committed already and never fails for it.
+logged and counted (``delta_fold_rounds_total{outcome="failed"}``) and its files are kept for the same round, tried
+again after a doubling wait that commits told meanwhile join, never end; the write it followed has committed already
+and never fails for it.
 
 **The rebuild from L3** (decisions 12, 14 and 15). A table the current full does not hold is never folded: a full made
 from deltas alone would lack every row written before them. The writer rebuilds it instead, once: :meth:`DeltaFolds.
@@ -157,7 +158,7 @@ import os
 import time
 import uuid
 from collections import Counter
-from collections.abc import AsyncGenerator, AsyncIterator, Collection, Mapping, Sequence
+from collections.abc import AsyncGenerator, AsyncIterator, Awaitable, Callable, Collection, Mapping, Sequence
 from contextlib import aclosing
 from dataclasses import dataclass, replace
 from functools import partial
@@ -256,7 +257,7 @@ log = get_logger(__name__)
 _ROUNDS = counter(
     "delta_fold_rounds_total",
     description="writer fold rounds over tables that opt in to delta files, by outcome; failed rounds keep their files "
-    "and are tried again after a doubling wait, or at the next commit",
+    "and are tried again after a doubling wait, however many commits come meanwhile",
     label_names=("outcome",),
 )
 
@@ -434,11 +435,13 @@ _RecoveryWhy = Literal["log_lost", "new_incarnation", "file_lost"]
 #: the wait before a failed fold round is tried again, the same round from the volume with its files kept: doubled
 #: each failure in a row from the first, up to the second (seconds). The copy follower's own pass retry
 #: (:data:`~threetears.core.collections.copy_follower.RETRY_WAITS`, 1 s to 60 s): a fault that clears is folded within
-#: a second, and one that lasts costs a volume-only round a minute, no L3 read. A commit told meanwhile tries at once.
-#: WHY (sweep F11, 2026-12-03): three failed rounds used to hand every queued table to a recovery by key (decision 28),
-#: an L3 read of every change since the full, for a fault of the volume or the worker that the same round answers once
-#: it clears. Only a file the volume no longer has, or has unreadable, is handed to a recovery
-#: (:meth:`DeltaFolds._hand_lost_to_recovery`)
+#: a second, and one that lasts costs a volume-only round a minute, no L3 read. A commit told meanwhile only joins
+#: the round tried after the wait, never ends it: every commit pokes the rounds, so under a steady flow of commits a
+#: failing round was tried again at once, commit after commit, each a worker round and an ERROR with its traceback,
+#: and the doubling did nothing (the copy follower's pass waits the same way, poked or not). Why no cap: three failed
+#: rounds used to hand every queued table to a recovery by key (decision 28), an L3 read of every change since the
+#: full, for a fault of the volume or the worker that the same round answers once it clears. Only a file the volume no
+#: longer has, or has unreadable, is handed to a recovery (:meth:`DeltaFolds._hand_lost_to_recovery`)
 _ROUND_RETRY_WAITS: Final = RETRY_WAITS
 
 #: the write id a recovery delta's file is named by, after its term and before its unique part:
@@ -891,8 +894,10 @@ class DeltaFolds:
     :param rebuild: how much of L3 a rebuild of missing fulls reads at once (:class:`RebuildConcurrency`)
     :ptype rebuild: RebuildConcurrency
     :param retry_waits: after a failed fold round, the first wait before the same round is tried again and the longest
-        it doubles to (seconds); a commit told meanwhile tries at once
+        it doubles to (seconds); a commit told meanwhile joins the round tried after the wait
     :ptype retry_waits: tuple[float, float]
+    :param retry_sleep: how a failed round's wait is slept (``asyncio.sleep``); a test hands in a clock it ends
+    :ptype retry_sleep: Callable[[float], Awaitable[None]]
     :raises ValueError: when ``retention`` is neither, or ``"delete"`` comes with no ``copies``
     """
 
@@ -906,6 +911,7 @@ class DeltaFolds:
         copies: CopyPositionsReader | None = None,
         rebuild: RebuildConcurrency = _REBUILD_CONCURRENCY,
         retry_waits: tuple[float, float] = _ROUND_RETRY_WAITS,
+        retry_sleep: Callable[[float], Awaitable[None]] = asyncio.sleep,
     ) -> None:
         if retention not in DELTA_RETENTIONS:
             raise ValueError(f"a fold's retention is one of {DELTA_RETENTIONS}, not {retention!r}")
@@ -951,8 +957,12 @@ class DeltaFolds:
         #: fold rounds failed in a row: each is tried again after a wait doubling with it (``retry_waits``)
         self._failed_rounds = 0
         self._retry_waits = retry_waits
+        self._retry_sleep = retry_sleep
         #: the wait that tries a failed round again (:meth:`_retry_after`); None while no round failed last
         self._retry_task: asyncio.Task[None] | None = None
+        #: whether a failed round's wait is running: no fold round is tried until it ends, however often a commit or an
+        #: ask pokes the rounds (a rebuild, a recovery or a start's walk still runs). The owner's, set by :meth:`_retry`
+        self._backing_off = False
         #: the term the running round folds at: a start of a newer term never waits on it (:meth:`start`)
         self._round_term: int | None = None
         self._unfolded_warned: frozenset[str] = frozenset()
@@ -2004,7 +2014,7 @@ class DeltaFolds:
     async def _owned_rounds(self) -> None:
         """run rounds while commits are queued, each after the commands posted are applied, the walk of the log a start
         owes, and any rebuild or recovery owed; a failed round keeps its files and is tried again, the same round, after
-        a doubling wait (:data:`_ROUND_RETRY_WAITS`) or at the next commit, whichever is first. Between
+        a doubling wait (:data:`_ROUND_RETRY_WAITS`); a commit or an ask told during the wait joins that round. Between
         its last look at the inbox and its return nothing awaits, so a command posted is never left for no one.
 
         :return: nothing
@@ -2039,6 +2049,10 @@ class DeltaFolds:
                     await self._advance_quiet()
                     continue
                 return
+            if self._backing_off:
+                # a failed round's wait runs: what was told meanwhile joins the round tried once it ends
+                # (:data:`_ROUND_RETRY_WAITS` says why a poke never ends it)
+                return
             taken, self._queued = self._queued, ()
             forced, self._forced = self._forced, MappingProxyType({})
             self._taken = tuple(taken)
@@ -2067,7 +2081,7 @@ class DeltaFolds:
                     # (CopyFollower._taken_full), so no round sweeps a part a pinned read still needs
                     await self._pinned_fulls(),
                 )
-            except BaseException as error:  # prawduct:allow prawduct/broad-except -- a fold never fails a write: logged, counted, retried at the next commit
+            except BaseException as error:  # prawduct:allow prawduct/broad-except -- a fold never fails a write: logged, counted, retried after its wait
                 self._queued = (*taken, *self._queued)
                 self._taken = ()
                 # a copy's ask is kept with the files: the copy asks again too, and the asks join
@@ -2080,23 +2094,24 @@ class DeltaFolds:
                 self._failed_rounds += 1
                 first, longest = self._retry_waits
                 wait = min(longest, first * 2 ** min(self._failed_rounds - 1, 32))
+                gone = await self._hand_lost_to_recovery(
+                    taken, pending, unreadable=error.file if isinstance(error, _RoundFileUnreadableError) else None
+                )
+                # a file handed to a recovery was what the round could not get past: the rest is tried at once
+                self._retry(None if gone else wait)
                 log.error(
-                    "a delta fold round failed; its files are kept and the same round is tried again after a wait, or "
-                    "at the next commit",
+                    "a delta fold round failed; its files are kept and the same round is tried again after a wait",
                     extra={
                         "extra_data": {
                             "files": len(taken),
                             "failed_in_a_row": self._failed_rounds,
-                            "retry_seconds": wait,
+                            "retry_seconds": None if gone else wait,
+                            "handed_to_recovery": len(gone),
                             "error": repr(error),
                         }
                     },
                     exc_info=error,
                 )
-                gone = await self._hand_lost_to_recovery(
-                    taken, pending, unreadable=error.file if isinstance(error, _RoundFileUnreadableError) else None
-                )
-                self._retry(wait)
                 self._drain()
                 self._measure()
                 if self._relearning or gone:
@@ -2378,8 +2393,9 @@ class DeltaFolds:
         return tuple(sorted(lost))
 
     def _retry(self, wait: float | None) -> None:
-        """try a failed round again after ``wait`` seconds (:meth:`_retry_after`), or, with None, drop the wait owed:
-        a round folded. A wait owed before is replaced.
+        """try a failed round again after ``wait`` seconds (:meth:`_retry_after`), no fold round tried before it ends;
+        or, with None, drop the wait owed: a round folded, or what failed it was handed to a recovery. A wait owed
+        before is replaced.
 
         :param wait: the seconds, or None
         :ptype wait: float | None
@@ -2389,6 +2405,7 @@ class DeltaFolds:
         owed, self._retry_task = self._retry_task, None
         if owed is not None:
             owed.cancel()
+        self._backing_off = wait is not None
         if wait is not None:
             self._retry_task = asyncio.get_running_loop().create_task(self._retry_after(wait), name="delta folds retry")
 
@@ -2401,7 +2418,8 @@ class DeltaFolds:
         :return: nothing
         :rtype: None
         """
-        await asyncio.sleep(wait)
+        await self._retry_sleep(wait)
+        self._backing_off = False
         self._run_rounds()
 
     def _took(self, answer: tuple[Any, ...]) -> None:
