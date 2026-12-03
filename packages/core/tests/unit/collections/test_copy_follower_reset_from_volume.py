@@ -1968,6 +1968,34 @@ async def test_a_refused_prefix_record_naming_no_file_is_counted_as_a_partition_
     world.follower.stop()
 
 
+async def test_a_writer_that_cannot_recreate_a_file_is_asked_again_only_after_a_doubling_wait(_volume: Path) -> None:
+    """Flips if a copy whose writer answers ``no_writer`` for a missing delta file asks again at every file poll (10 ms
+    here) instead of after a wait doubling from it (sweep C2, 2026-12-03): each ask of a writer whose recreation fails
+    reads the file's keys from L3 again. Within 0.6 s it asks at 0, 0.01, 0.03, 0.07, 0.15, 0.31 s: never 10 times.
+    The file is still waited for, and nothing reads L3."""
+    asks: list[float] = []
+
+    async def no_writer(table: str, file: str, epoch: str) -> str:
+        asks.append(time.monotonic())
+        return "no_writer"
+
+    world = _World(_volume, recreate=no_writer)
+    await world.started()
+    world.write(_RESET, [("VA", 0, 900)])
+    lost = world.log.records[(_RESET, f"inc:{world.log.count[_RESET]}")].delta_file
+    assert lost is not None
+    (_volume / lost).unlink()
+    await world.follower.catch_up()
+    async with asyncio.timeout(10):
+        while not asks:
+            await asyncio.sleep(0.01)
+    await asyncio.sleep(0.6)
+    assert 2 <= len(asks) < 10, f"asked {len(asks)} times in 0.6 s"
+    assert _RESET in world.follower.status().waiting_for_file
+    assert world.l3.statements[_RESET] == 0
+    world.follower.stop()
+
+
 async def test_a_reload_from_the_volume_that_fails_looks_again_only_after_a_doubling_wait(
     _volume: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

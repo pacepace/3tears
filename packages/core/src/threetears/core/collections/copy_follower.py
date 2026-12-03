@@ -1340,6 +1340,11 @@ class _FileWait:
     #: for a load's unconfirmed file judged here with no writer (:meth:`CopyFollower._confirmed_here`), the head of the
     #: table's log it was judged to: walked again only once the head moves
     judged_to: str | None = None
+    #: the writer's answers in a row that ask again (``no_writer``, ``failed``), and the monotonic time before which it
+    #: is not asked again: each such answer doubles the wait from ``file_poll_seconds`` to the longest of
+    #: ``retry_waits`` (:meth:`CopyFollower._file_looked`); the file itself is still looked for at every poll
+    asks: int = 0
+    ask_after: float = 0.0
 
     def say(self) -> str:
         """the wait, for the status.
@@ -4363,7 +4368,13 @@ class CopyFollower:
                         reach, why = await self._look_for(table, wait)
                     answer = wait.answer
                     judged_to = wait.judged_to
-                    if reach is None and self._recreate is not None and wait.answer not in _ANSWERED:
+                    asked = (
+                        reach is None
+                        and self._recreate is not None
+                        and wait.answer not in _ANSWERED
+                        and time.monotonic() >= wait.ask_after
+                    )
+                    if asked:
                         answer = await self._ask(table, wait)
                     if reach is None and wait.why == UNCONFIRMED_FILE_WAIT and answer in _NO_WRITER_ANSWERS:
                         # no writer confirms it: judged here, from the full loaded and the log, never L3
@@ -4372,7 +4383,9 @@ class CopyFollower:
                             answer = _SUPERSEDED
                     async with self._lock:
                         await self._drained()
-                        answered = self._file_looked(table, wait, reach, why, answer, judged_to) or answered
+                        answered = (
+                            self._file_looked(table, wait, reach, why, answer, judged_to, asked_now=asked) or answered
+                        )
                 if not answered:
                     return False
 
@@ -4387,6 +4400,8 @@ class CopyFollower:
         why: str,
         answer: str | None,
         judged_to: str | None = None,
+        *,
+        asked_now: bool = False,
     ) -> bool:
         """what a look at a waited-for file found, judged by the owner: discarded when the wait was ended or replaced
         meanwhile (a reset's full replaced the table), else the file's reach heard and the wait ended, or the wait
@@ -4404,6 +4419,8 @@ class CopyFollower:
         :ptype answer: str | None
         :param judged_to: the head of the log a load's unconfirmed file was judged to here, if it was
         :ptype judged_to: str | None
+        :param asked_now: whether this look asked the writer (``answer`` is its answer)
+        :ptype asked_now: bool
         :return: whether the writer answered this look so that the files are read again at once
         :rtype: bool
         """
@@ -4421,6 +4438,12 @@ class CopyFollower:
             return False
         asked = answer != wait.answer
         new = replace(wait, why=why, answer=answer, judged_to=judged_to if judged_to is not None else wait.judged_to)
+        if asked_now and answer in _NO_WRITER_ANSWERS:
+            # asked again only after a wait doubling with each such answer in a row. Why (sweep C2, 2026-12-03): with no
+            # writer, or a writer whose recreation failed (its F1 read of the file's keys from L3, done again on each
+            # ask), every copy asked again at every file poll (5 s), for as long as the wait lasted
+            pause = min(max(self._file_poll_seconds, self._retry_waits[1]), self._file_poll_seconds * 2**wait.asks)
+            new = replace(new, asks=wait.asks + 1, ask_after=time.monotonic() + pause)
         answered = asked and new.watch and answer in _ANSWERED
         recovering = new.watch or new.why == "record_missing"
         covered = answer == "covered"
