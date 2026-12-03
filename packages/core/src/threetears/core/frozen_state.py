@@ -4,7 +4,9 @@ An owner (a copy follower, a fold, a registry) keeps small per-table or per-stat
 which tables wait, why, at what mark. Each such value is a read-only snapshot (a :class:`~types.MappingProxyType`, a
 ``frozenset``, a tuple), and a change builds the next snapshot and assigns it in one statement. A reader holding the old
 snapshot (a status, a coroutine across an await, a thread handed it) never sees it change under it. Each is per table
-or per state, never per key (per-key state is Arrow), so rebuilding one is cheap.
+or per state, never per key (per-key state is Arrow), so rebuilding one is cheap. A map that does grow with keys or
+rows (a standing set of rows held by key) is a :class:`SortedMap`: a persistent B-tree, so a change makes anew only its
+key's path, log n, and a snapshot handed out still never changes.
 
 The same shape over weak references (in place of ``weakref.WeakSet`` / ``WeakKeyDictionary`` /
 ``WeakValueDictionary``) is :mod:`threetears.observe.frozen_weak`, where every 3tears package can reach it.
@@ -15,15 +17,19 @@ threetears.core.collections (shared_arrow importing that package is a cycle; sec
 
 from __future__ import annotations
 
-from collections.abc import Iterable, Iterator, Mapping
+from bisect import bisect_left, bisect_right
+from collections.abc import Callable, ItemsView, Iterable, Iterator, Mapping, Sequence, ValuesView
 from dataclasses import dataclass
+from itertools import chain
 from types import MappingProxyType
 from typing import Any, Final
 
 __all__ = [
     "EMPTY",
+    "SortedMap",
     "frozen",
     "logged",
+    "sorted_map",
     "with_chunk",
     "with_entries",
     "with_entry",
@@ -49,7 +55,8 @@ def frozen[K, V](entries: Mapping[K, V] | Iterable[tuple[K, V]] = ()) -> Mapping
 
 
 def with_entry[K, V](mapping: Mapping[K, V], key: K, value: V) -> Mapping[K, V]:
-    """``mapping`` with ``key`` set to ``value``, as a new read-only snapshot (a :class:`_LoggedMap` stays one).
+    """``mapping`` with ``key`` set to ``value``, as a new read-only snapshot (a :class:`SortedMap` or
+    :class:`_LoggedMap` stays one).
 
     :param mapping: the snapshot
     :ptype mapping: Mapping
@@ -60,7 +67,7 @@ def with_entry[K, V](mapping: Mapping[K, V], key: K, value: V) -> Mapping[K, V]:
     :return: the new snapshot
     :rtype: Mapping
     """
-    if isinstance(mapping, _LoggedMap):
+    if isinstance(mapping, (_LoggedMap, SortedMap)):
         return mapping.set(key, value)
     return MappingProxyType({**mapping, key: value})
 
@@ -127,7 +134,7 @@ def with_entries[K, V](mapping: Mapping[K, V], entries: Mapping[K, V]) -> Mappin
 
 def without_entry[K, V](mapping: Mapping[K, V], key: K) -> Mapping[K, V]:
     """``mapping`` without ``key``, as a new read-only snapshot (the same one when it holds no ``key``; a
-    :class:`_LoggedMap` stays one).
+    :class:`SortedMap` or :class:`_LoggedMap` stays one).
 
     :param mapping: the snapshot
     :ptype mapping: Mapping
@@ -138,7 +145,7 @@ def without_entry[K, V](mapping: Mapping[K, V], key: K) -> Mapping[K, V]:
     """
     if key not in mapping:
         return mapping
-    if isinstance(mapping, _LoggedMap):
+    if isinstance(mapping, (_LoggedMap, SortedMap)):
         return mapping.unset(key)
     return MappingProxyType({held: value for held, value in mapping.items() if held != key})
 
@@ -308,6 +315,296 @@ class _LoggedMap[K, V](Mapping[K, V]):
         if key not in self:
             return self
         return self._with(key, _Slot(_REMOVED, False, True), self._size - 1)
+
+
+#: the most keys one node of a :class:`SortedMap` holds. A change copies one node a level, so at 100,000 keys (three
+#: levels) it copies at most about 3 x 64 keys and children, made by tuple slicing in C
+_NODE_MAX: Final = 64
+
+#: the fewest keys a node but the root keeps after a removal: one left with fewer is joined with its neighbour (and the
+#: two split again when together they are too many), so the tree stays about log64(n) levels deep
+_NODE_MIN: Final = _NODE_MAX // 4
+
+
+@dataclass(frozen=True, slots=True, eq=False)
+class _Node:
+    """one node of a :class:`SortedMap`, never changed once made: a change makes new nodes on its path and shares the
+    rest with the snapshot before.
+
+    :ivar keys: a leaf's keys, in order; an inner node's children's lowest keys, in order
+    :ivar values: a leaf's values, one a key; an inner node's children, one a key
+    :ivar leaf: whether this is a leaf
+    """
+
+    keys: tuple[Any, ...]
+    values: tuple[Any, ...]
+    leaf: bool
+
+
+#: the empty tree's root
+_EMPTY_LEAF: Final = _Node((), (), True)
+
+
+def _child_at(node: _Node, key: object) -> int:
+    """which child of an inner node ``key`` belongs under: the last whose lowest key is at or below it (the first when
+    it is below all)."""
+    return max(bisect_right(node.keys, key) - 1, 0)
+
+
+def _halves(node: _Node) -> tuple[_Node, ...]:
+    """``node`` as it is, or as two halves once it holds more than :data:`_NODE_MAX`."""
+    parts: tuple[_Node, ...] = (node,)
+    if len(node.keys) > _NODE_MAX:
+        half = len(node.keys) // 2
+        parts = (
+            _Node(node.keys[:half], node.values[:half], node.leaf),
+            _Node(node.keys[half:], node.values[half:], node.leaf),
+        )
+    return parts
+
+
+def _spliced(node: _Node, start: int, stop: int, parts: tuple[_Node, ...]) -> _Node:
+    """an inner node with its children ``start:stop`` replaced by ``parts`` (none of them empty)."""
+    return _Node(
+        (*node.keys[:start], *(part.keys[0] for part in parts), *node.keys[stop:]),
+        (*node.values[:start], *parts, *node.values[stop:]),
+        False,
+    )
+
+
+def _set_in(node: _Node, key: object, value: object) -> tuple[tuple[_Node, ...], bool]:
+    """``node`` with ``key`` set: itself made anew, or two halves when it grew past :data:`_NODE_MAX`, and whether the
+    key is new under it."""
+    if node.leaf:
+        at = bisect_left(node.keys, key)
+        found = at < len(node.keys) and node.keys[at] == key
+        rest = at + 1 if found else at
+        made = _Node((*node.keys[:at], key, *node.keys[rest:]), (*node.values[:at], value, *node.values[rest:]), True)
+        added = not found
+    else:
+        at = _child_at(node, key)
+        parts, added = _set_in(node.values[at], key, value)
+        made = _spliced(node, at, at + 1, parts)
+    return _halves(made), added
+
+
+def _unset_in(node: _Node, key: object) -> _Node:
+    """``node`` without ``key``, which it holds: it may come back with fewer than :data:`_NODE_MIN` keys, or none (its
+    parent then joins it to a neighbour, or drops it)."""
+    if node.leaf:
+        at = bisect_left(node.keys, key)
+        made = _Node((*node.keys[:at], *node.keys[at + 1 :]), (*node.values[:at], *node.values[at + 1 :]), True)
+    else:
+        at = _child_at(node, key)
+        child = _unset_in(node.values[at], key)
+        made = _spliced(node, at, at + 1, (child,) if child.keys else ())
+        if child.keys and len(child.keys) < _NODE_MIN and len(made.values) > 1:
+            # too few: joined with a neighbour, and the two split again when together they are too many
+            left = at - 1 if at > 0 else at
+            first, second = made.values[left], made.values[left + 1]
+            joined = _Node((*first.keys, *second.keys), (*first.values, *second.values), first.leaf)
+            made = _spliced(made, left, left + 2, _halves(joined))
+    return made
+
+
+def _leaves(node: _Node) -> Iterator[_Node]:
+    """the leaves under ``node``, in key order."""
+    if node.leaf:
+        yield node
+    else:
+        for child in node.values:
+            yield from _leaves(child)
+
+
+def _items_from(node: _Node, low: object) -> Iterator[tuple[Any, Any]]:
+    """the entries under ``node`` whose key is at or past ``low``, in key order, reading only the path to ``low`` and
+    what follows it."""
+    if node.leaf:
+        at = bisect_left(node.keys, low)
+        yield from zip(node.keys[at:], node.values[at:], strict=True)
+    else:
+        for child in node.values[_child_at(node, low) :]:
+            yield from _items_from(child, low)
+
+
+def _packed(keys: Sequence[Any], values: Sequence[Any], *, leaf: bool) -> list[_Node]:
+    """``keys`` and ``values`` (in key order) as the fewest nodes of at most :data:`_NODE_MAX` each, sized evenly so
+    each holds at least half that when there are two or more (none when there are no keys)."""
+    count = max(-(-len(keys) // _NODE_MAX), 1)
+    bounds = [len(keys) * part // count for part in range(count + 1)]
+    return [
+        _Node(tuple(keys[start:stop]), tuple(values[start:stop]), leaf)
+        for start, stop in zip(bounds, bounds[1:], strict=False)
+    ]
+
+
+class _SortedItems[K, V](ItemsView[K, V]):
+    """a :class:`SortedMap`'s entries, walked leaf by leaf (not a lookup a key)."""
+
+    def __init__(self, tree: SortedMap[K, V]) -> None:
+        super().__init__(tree)
+        self.tree = tree
+
+    def __iter__(self) -> Iterator[tuple[K, V]]:
+        return chain.from_iterable(zip(leaf.keys, leaf.values, strict=True) for leaf in _leaves(self.tree.root))
+
+
+class _SortedValues[K, V](ValuesView[V]):
+    """a :class:`SortedMap`'s values, walked leaf by leaf."""
+
+    def __init__(self, tree: SortedMap[K, V]) -> None:
+        super().__init__(tree)
+        self.tree = tree
+
+    def __iter__(self) -> Iterator[V]:
+        return chain.from_iterable(leaf.values for leaf in _leaves(self.tree.root))
+
+
+@dataclass(frozen=True, slots=True, eq=False)
+class SortedMap[K, V](Mapping[K, V]):
+    """a read-only snapshot of a map that grows with rows or keys, in key order: a persistent B-tree. A change makes
+    anew only the nodes on its key's path (about log64(n), each of at most :data:`_NODE_MAX` keys) and shares every
+    other node with the snapshot before, so a reader holding that snapshot never sees it change, and a change costs
+    log n whatever the map's size or how long it has been changing. What it stores is its live keys and the nodes
+    above them: nothing it let go is kept.
+
+    Its keys must be ordered against each other (one type, or tuples of such); a lookup of a key of another type
+    raises ``TypeError`` where a dict would answer it is absent. Iteration is in key order.
+    :func:`with_entry` and :func:`without_entry` keep one a ``SortedMap``; :meth:`items_from` reads a range.
+
+    Why: a map replaced whole on every change copies every key a change (the hub measured about 8 ms a key added to a
+    standing set of 100,000 rows, design-connection-fence-off-the-loop O8a). The log-structured map beside it
+    (:class:`_LoggedMap`, a stack of dict chunks merged while no larger, each at most 4,096 keys) copied a bounded number a
+    change, but its chunks of 4,096 never merged again: over 100,000 keys, 200,000 random sets and unsets left it 50
+    chunks and 271,990 stored slots for 125,224 live keys, both growing for as long as it changed (2026-12-03).
+    """
+
+    root: _Node = _EMPTY_LEAF
+    _size: int = 0
+
+    def _leaf_at(self, key: object) -> tuple[_Node, int]:
+        """the leaf ``key`` belongs in, and its place there (-1 when it is not held)."""
+        node = self.root
+        while not node.leaf:
+            node = node.values[_child_at(node, key)]
+        at = bisect_left(node.keys, key)
+        held = at < len(node.keys) and node.keys[at] == key
+        return node, at if held else -1
+
+    def __getitem__(self, key: K) -> V:
+        leaf, at = self._leaf_at(key)
+        if at < 0:
+            raise KeyError(key)
+        value: V = leaf.values[at]
+        return value
+
+    def __contains__(self, key: object) -> bool:
+        return self._leaf_at(key)[1] >= 0
+
+    def get(self, key: K, default: Any = None) -> Any:
+        """``key``'s value, or ``default`` when it is not held: one walk, no exception.
+
+        :param key: the key
+        :ptype key: Any
+        :param default: what to answer when it is not held
+        :ptype default: Any
+        :return: the value, or ``default``
+        :rtype: Any
+        """
+        leaf, at = self._leaf_at(key)
+        return leaf.values[at] if at >= 0 else default
+
+    def __iter__(self) -> Iterator[K]:
+        return chain.from_iterable(leaf.keys for leaf in _leaves(self.root))
+
+    def __len__(self) -> int:
+        return self._size
+
+    def items(self) -> ItemsView[K, V]:
+        """the entries, in key order.
+
+        :return: a view of them
+        :rtype: ItemsView
+        """
+        return _SortedItems(self)
+
+    def values(self) -> ValuesView[V]:
+        """the values, in their keys' order.
+
+        :return: a view of them
+        :rtype: ValuesView
+        """
+        return _SortedValues(self)
+
+    def items_from(self, low: K) -> Iterator[tuple[K, V]]:
+        """the entries whose key is at or past ``low``, in key order: a range read, log n to its start. A tuple key's
+        leading part as ``low`` starts at the first key under it.
+
+        :param low: where to start
+        :ptype low: Any
+        :return: the entries from there on
+        :rtype: Iterator[tuple]
+        """
+        return _items_from(self.root, low)
+
+    def set(self, key: K, value: V) -> SortedMap[K, V]:
+        """this map with ``key`` set to ``value``.
+
+        :param key: the key
+        :ptype key: Any
+        :param value: its value
+        :ptype value: Any
+        :return: the new snapshot
+        :rtype: SortedMap
+        """
+        parts, added = _set_in(self.root, key, value)
+        root = parts[0] if len(parts) == 1 else _Node(tuple(part.keys[0] for part in parts), parts, False)
+        return SortedMap(root, self._size + 1 if added else self._size)
+
+    def unset(self, key: K) -> SortedMap[K, V]:
+        """this map without ``key`` (the same one when it holds no ``key``).
+
+        :param key: the key
+        :ptype key: Any
+        :return: the new snapshot
+        :rtype: SortedMap
+        """
+        made = self
+        if key in self:
+            root = _unset_in(self.root, key)
+            while not root.leaf and len(root.values) == 1:
+                root = root.values[0]
+            made = SortedMap(root if root.keys else _EMPTY_LEAF, self._size - 1)
+        return made
+
+
+def _as_is(key: Any) -> Any:  # noqa: ANN401 -- any key the map holds
+    """a key as its own sort key."""
+    return key
+
+
+def sorted_map[K, V](
+    entries: Mapping[K, V] | Iterable[tuple[K, V]] = (), *, order: Callable[[K], Any] | None = None
+) -> SortedMap[K, V]:
+    """a :class:`SortedMap` of ``entries`` (a key given twice keeps its last value, as a dict does), built in one pass
+    over them once sorted: every node made once, not one change a key (100,000 entries one change at a time took
+    663 ms CPU against 204 ms built so, 2026-12-03).
+
+    :param entries: a mapping, or its (key, value) pairs
+    :ptype entries: Mapping | Iterable[tuple]
+    :param order: what to sort the keys by, when it is cheaper to compare than the keys and orders them exactly as
+        they compare (a UUID's ``int``: 100,000 keys of two UUIDs sorted in 394 ms by the UUIDs' own comparison, a
+        Python call each, and in 122 ms by their ints); None sorts the keys themselves
+    :ptype order: Callable[[K], Any] | None
+    :return: the snapshot
+    :rtype: SortedMap
+    """
+    whole = dict(entries)
+    keys = sorted(whole, key=order if order is not None else _as_is)
+    level = _packed(keys, list(map(whole.__getitem__, keys)), leaf=True)
+    while len(level) > 1:
+        level = _packed([node.keys[0] for node in level], level, leaf=False)
+    return SortedMap(level[0] if keys else _EMPTY_LEAF, len(whole))
 
 
 def logged[K, V](entries: Mapping[K, V] | Iterable[tuple[K, V]] = ()) -> _LoggedMap[K, V]:
