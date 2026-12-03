@@ -462,6 +462,19 @@ def _runs_backend(
     )
 
 
+def _merge_bound(sizes: Sequence[int], columns: int) -> int:
+    """``arrow_keys.merged_order``'s bound over runs of ``sizes`` rows: the two shortest merged first, the shorter
+    of each pair's rows searched in the longer, ``ceil(log2(longer + 1))`` probes and one more each, every key column,
+    and four end compares a pair."""
+    runs = sorted(sizes)
+    bound = 0
+    while len(runs) > 1:
+        shorter, longer = runs[0], runs[1]
+        bound += (shorter * (math.ceil(math.log2(longer + 1)) + 1) + 4) * columns
+        runs = sorted([shorter + longer, *runs[2:]])
+    return bound
+
+
 def _shuffled(rows: pa.Table) -> pa.Table:
     return rows.take(pa.array(np.random.default_rng(3).permutation(rows.num_rows)))
 
@@ -620,9 +633,11 @@ class TestEveryWriterMarksOrder:
         finally:
             await backend.close()
 
-    async def test_a_tier_merge_whose_tiers_do_not_ascend_says_nothing(self, store: SharedArrowStore) -> None:
-        """the same merge of a table keyed with its run after its candidate: each tier in key order, the merge of
-        them in run order is not, and its part says nothing (the keyed read then refuses it)."""
+    async def test_a_tier_merge_whose_tiers_do_not_ascend_is_merged_in_key_order(self, store: SharedArrowStore) -> None:
+        """the same merge of a table keyed with its run after its candidate: each tier in key order, their keys
+        interleaved. Written one after another (before 2026-12-02) the merged part was not in key order and said
+        nothing, and the keyed read refused it; merged by key (``arrow_keys.merged_order``) it is in key order and
+        says so, its keys read by binary search, and the merge compared the tiers' keys, never sorted them."""
         key = ("state", "candidate_id", "run_id")
         rule = PartRule("runs", key, scope_column="state", run_column="run_id")
         backend = _runs_backend(store, rule, merges=ByCount())
@@ -632,7 +647,47 @@ class TestEveryWriterMarksOrder:
             merged = await backend.merge()
             assert merged is not None
             marks = _marks(store, "runs")
-            assert marks[merged.into] is False
+            assert marks[merged.into] is True
+            assert marks == _ordered(store, "runs", key)
+            bound = _merge_bound([40] * len(merged.parts), len(key))
+            assert 0 < merged.compared <= bound, (merged.compared, bound)
+            assert merged.reordered == 0
+            current = store.current
+            assert current is not None
+            asked = pa.table(
+                {
+                    "state": ["VA", "VA"],
+                    "candidate_id": pa.array([3, 39], pa.int64()),
+                    "run_id": pa.array([2, 5], pa.int64()),
+                }
+            )
+            read = keyed_version_rows(store.root, current.name, rule, asked)
+            assert sorted(read.rows["votes"].to_pylist()) == [2, 5]
+        finally:
+            await backend.close()
+
+    async def test_a_tier_merge_repairs_a_tier_that_does_not_say_it_is_in_order_alone(
+        self, store: SharedArrowStore
+    ) -> None:
+        """a version holding a tier written without the mark (before every writer ordered its parts): the merge puts
+        that tier in key order alone (its rows, no other part's), then merges it with the rest by key."""
+        key = ("state", "candidate_id", "run_id")
+        rule = PartRule("runs", key, scope_column="state", run_column="run_id")
+        backend = _runs_backend(store, rule, merges=ByCount())
+        try:
+            for run in range(1, 13):
+                await backend.apply([ChangePage(ROWS, "runs", _run_rows("VA", run, 40))])
+            current = store.current
+            assert current is not None
+            first = min(held_parts(store.root, current.name, "runs"))
+            unmarked = _shuffled(_run_rows("VA", 1, 40))
+            store.publish("old-1", {"runs": Parts(schema=RUN_SCHEMA, parts={first: unmarked})}, base=current.name)
+            assert _marks(store, "runs")[first] is False
+            merged = await backend.merge()
+            assert merged is not None and first in merged.parts
+            assert (merged.reordered, merged.reordered_rows) == (1, 40)
+            marks = _marks(store, "runs")
+            assert marks[merged.into] is True
             assert marks == _ordered(store, "runs", key)
         finally:
             await backend.close()
