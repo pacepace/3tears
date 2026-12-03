@@ -524,6 +524,49 @@ async def test_a_start_whose_look_meets_a_volume_error_on_the_manifests_looks_ag
     assert l3.statements == 0
 
 
+async def test_a_start_whose_stage_of_the_full_meets_a_volume_error_looks_again_and_loads_the_full(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Flips if a volume error (EIO) raised while a copy's start stages the full (a part's read) fails the start rather
+    than counting one more failed look: the copy looks again at the volume's pace and loads the full, never reading
+    L3."""
+    _full(tmp_path, 1, VA=3)
+    real_stage = VolumeFulls.stage
+    failed: list[int] = []
+
+    async def stage(self: VolumeFulls, *args: Any, **kwargs: Any) -> Any:
+        if not failed:
+            failed.append(errno.EIO)
+            raise OSError(errno.EIO, "Input/output error", os.fspath(tmp_path / ".fulls" / "parts"))
+        return await real_stage(self, *args, **kwargs)
+
+    monkeypatch.setattr(VolumeFulls, "stage", stage)
+    l3, backend, registry = _L3(), _backend(), CollectionRegistry()
+    registry.follow_generation(_TABLE)
+
+    async def generation(table: str) -> str:
+        return "inc:5"
+
+    published = PublishedCopy(backend)
+    follower = CopyFollower(
+        registry,
+        [_FOLLOWED],
+        published,
+        l3,
+        settled=lambda: asyncio.sleep(0, result=0),
+        generation=generation,
+        changes=None,
+        stamp_table="scope_epochs",
+        fulls=VolumeFulls(tmp_path, [_FOLLOWED], poll_seconds=0.01),
+        queries=published.queries,
+    )
+    assert await asyncio.wait_for(follower.start(), 5) is False
+    assert failed == [errno.EIO], "the volume's error was met by the stage"
+    assert follower.status().phase is FollowerPhase.FOLLOWING
+    assert _held(backend) == [("VA", i, 1) for i in range(3)]
+    assert l3.statements == 0
+
+
 async def test_a_full_without_every_opted_in_table_is_waited_on(tmp_path: Path) -> None:
     """Flips if a copy loads a full that lacks one of its opted-in tables (that table would then have to be read whole
     from L3)."""
