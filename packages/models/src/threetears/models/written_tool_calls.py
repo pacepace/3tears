@@ -40,7 +40,7 @@ import ast
 import json
 import re
 from collections.abc import Iterable, Sequence
-from typing import Any
+from typing import Any, Final
 
 from langchain_core.messages import AIMessage, AIMessageChunk, ToolCall
 from langchain_core.messages.tool import tool_call, tool_call_chunk
@@ -52,6 +52,7 @@ from threetears.models.tool_name_validation import is_valid_tool_name
 from threetears.observe import get_logger
 
 __all__ = [
+    "MAX_WRITTEN_CALLS",
     "WRITTEN_CALL_OPENERS",
     "bound_tool_names",
     "has_written_tool_call",
@@ -64,6 +65,12 @@ __all__ = [
 ]
 
 _logger = get_logger(__name__)
+
+#: The most distinct calls one reply may write and have run. A model stuck repeating itself writes
+#: thousands until its output runs out (4357 copies of one call, in samhla on 2026-12-03, whose
+#: results then overflowed every later call's context); past this many, none is run and the caller
+#: asks the model again.
+MAX_WRITTEN_CALLS: Final = 64
 
 # ``<function=NAME>``: the name is any run of non-space, non-``>`` characters.
 _FUNCTION_OPEN_RE = re.compile(r"<\s*function\s*=\s*([^>\s]+)\s*>", re.IGNORECASE)
@@ -428,22 +435,43 @@ def bound_tool_names(tools: Iterable[Any]) -> list[str]:
 def resolved_written_calls(text: str, bound_names: Sequence[str]) -> list[ToolCall] | None:
     """The calls written in ``text``, each under its bound tool's name; ``None`` unless all resolve.
 
+    A call written again with the same arguments is one call: a reply means each call once, and a
+    model repeating itself writes the same one over and over. More than :data:`MAX_WRITTEN_CALLS`
+    distinct calls is a runaway, not a plan: none is returned, so nothing runs.
+
     :param text: the model's reply text
     :ptype text: str
     :param bound_names: the names of the tools the call was made with
     :ptype bound_names: Sequence[str]
-    :return: the calls, or ``None`` when there are none or any names a tool that was not bound
+    :return: the calls, or ``None`` when there are none, any names a tool that was not bound, or
+        there are more than :data:`MAX_WRITTEN_CALLS`
     :rtype: list[ToolCall] | None
     """
     calls = parse_written_tool_calls(text)
     if not calls or not bound_names:
         return None
     resolved: list[ToolCall] = []
+    seen: set[tuple[str, str]] = set()
     for call in calls:
         name = match_bound_tool_name(call["name"], bound_names)
         if name is None or not is_valid_tool_name(name):
             return None
+        key = (name, json.dumps(call["args"], sort_keys=True, default=str))
+        if key in seen:
+            continue
+        seen.add(key)
         resolved.append({**call, "name": name})
+    if len(resolved) < len(calls):
+        _logger.warning(
+            "the model wrote the same tool call more than once; each runs once",
+            extra={"extra_data": {"written": len(calls), "distinct": len(resolved)}},
+        )
+    if len(resolved) > MAX_WRITTEN_CALLS:
+        _logger.warning(
+            "the model wrote more tool calls than one reply may run; none runs",
+            extra={"extra_data": {"distinct": len(resolved), "max": MAX_WRITTEN_CALLS}},
+        )
+        return None
     return resolved
 
 

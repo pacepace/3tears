@@ -15,6 +15,7 @@ from langchain_core.messages import AIMessage, AIMessageChunk
 from langchain_core.tools import tool
 
 from threetears.models.written_tool_calls import (
+    MAX_WRITTEN_CALLS,
     WRITTEN_CALL_OPENERS,
     bound_tool_names,
     has_written_tool_call,
@@ -393,3 +394,39 @@ class TestBracketedCalls:
         promoted = promote_written_tool_calls(message, ["send_request"])
         assert [c["name"] for c in promoted] == ["send_request"]
         assert message.tool_calls and message.content == "I'm sending that to the dev agent now."
+
+
+class TestARunawayReply:
+    """samhla, 2026-12-03: a reply on the subscription route wrote one call 4357 times until its output
+    ran out; every copy ran, and their results overflowed every later call's context."""
+
+    @staticmethod
+    def _invoke(name: str, **params: str) -> str:
+        body = "".join(f'<parameter name="{k}">{v}</parameter>' for k, v in params.items())
+        return f'<invoke name="{name}">{body}</invoke>\n'
+
+    def test_the_same_call_written_again_runs_once(self) -> None:
+        text = self._invoke("bank", sheet="a") + self._invoke("gpu_status") * 500 + self._invoke("list_jobs")
+        message = AIMessage(content=text)
+        calls = promote_written_tool_calls(message, ["bank", "gpu_status", "list_jobs"])
+        assert [c["name"] for c in calls] == ["bank", "gpu_status", "list_jobs"]
+        assert len(message.tool_calls) == 3
+
+    def test_the_same_tool_with_other_arguments_is_another_call(self) -> None:
+        text = (
+            self._invoke("look_up", q="ferry")
+            + self._invoke("look_up", q="harbour")
+            + self._invoke("look_up", q="ferry")
+        )
+        calls = promote_written_tool_calls(AIMessage(content=text), ["look_up"])
+        assert [c["args"] for c in calls] == [{"q": "ferry"}, {"q": "harbour"}]
+
+    def test_past_the_cap_nothing_runs(self) -> None:
+        text = "".join(self._invoke("look_up", q=str(i)) for i in range(MAX_WRITTEN_CALLS + 1))
+        message = AIMessage(content=text)
+        assert promote_written_tool_calls(message, ["look_up"]) == []
+        assert message.tool_calls == [] and message.content == text, "left as written, for the caller to ask again"
+
+    def test_at_the_cap_every_call_runs(self) -> None:
+        text = "".join(self._invoke("look_up", q=str(i)) for i in range(MAX_WRITTEN_CALLS))
+        assert len(promote_written_tool_calls(AIMessage(content=text), ["look_up"])) == MAX_WRITTEN_CALLS
