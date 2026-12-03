@@ -40,6 +40,7 @@ __all__ = [
     "AUTH_SQLSTATES",
     "DriverAuthError",
     "DriverConnectError",
+    "DriverConnectionWaitError",
     "DriverCredentialPausedError",
     "DriverMissingCredentialError",
     "DriverPoolBusyError",
@@ -107,6 +108,16 @@ class DriverPoolBusyError(Exception):
 
     Nothing ran. Not a statement timeout (the warehouse never saw the statement) and not a login
     failure: the host is busy, and the same query may succeed a moment later.
+    """
+
+
+class DriverConnectionWaitError(DriverPoolBusyError):
+    """a statement waited out its whole deadline for one of the driver's own open connections (its connection
+    semaphore, sized to ``connection_cache_size``) and none came free.
+
+    Nothing ran: the warehouse never saw the statement. A :class:`DriverPoolBusyError`, so a host that answers a
+    busy pool ``DATASOURCE_BUSY`` answers this the same; its own type and message name the semaphore, so an operator
+    tells "this worker's connections were all held" from a busy borrowed pool or a statement that timed out.
     """
 
 

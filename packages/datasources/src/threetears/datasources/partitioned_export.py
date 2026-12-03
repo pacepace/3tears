@@ -11,8 +11,11 @@ at a time, so a caller holds one part's rows at a time and not the relation's.
 (:func:`~threetears.datasources.export_read.export_part`):
 
 - every part is fingerprinted, in ONE grouped ask, before the export and again after it; a part
-  whose fingerprint moved is refused, so the files are one state of every part;
-- the warehouse wrote as many rows as the parts count together;
+  whose fingerprint moved is exported again alone (after a wait that doubles; the parts that held
+  still keep their files), and one still moving on the third export refuses the read, so the files
+  are one state of every part;
+- the warehouse wrote as many rows as the parts count together (each part held to the manifest's
+  count of it when some moved);
 - the manifest is the export's own, every file it lists sits in its own part's directory under the
   export's prefix in the bucket the caller reads, it names no part that was not asked for, and the
   rows it counts for each part are that part's count.
@@ -40,7 +43,7 @@ from __future__ import annotations
 
 import asyncio
 import json
-from collections.abc import AsyncGenerator, Awaitable, Callable, Mapping, Sequence
+from collections.abc import AsyncGenerator, Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any, Final
 from urllib.parse import unquote
@@ -68,9 +71,11 @@ from threetears.datasources.export_read import (
     export_select,
 )
 from threetears.datasources.query_client import (
+    CHANGED_READ_ATTEMPTS,
     DatasourceExportResult,
     DatasourceQueryClient,
     RelationFingerprintResult,
+    _before_reading_again,
     column_names,
     plain_columns,
 )
@@ -235,23 +240,21 @@ async def export_partitions(
         raise ValueError(f"the partition column {partition_by!r} must be one of the columns read")
     where_in = None if parts is None else {partition_by: list(parts)}
 
-    async def grouped() -> dict[str | None, RelationFingerprintResult]:
+    async def grouped(scope: Mapping[str, Sequence[str]] | None) -> dict[str | None, RelationFingerprintResult]:
         return await client.relation_fingerprint_groups(
-            datasource_name, relation=relation, key=plain_columns(columns), group_by=partition_by, where_in=where_in
+            datasource_name,
+            relation=relation,
+            key=plain_columns(columns),
+            group_by=partition_by,
+            where_in=None if scope is None else {column: list(values) for column, values in scope.items()},
         )
 
-    before = await grouped()
-    select = export_select(relation, columns, where_in=where_in)
-    # an ask that ends in no answer (a cancel while it was in flight among them) is deleted before it is raised
-    result = await _asked_export(
-        client,
-        datasource_name,
-        client.export(datasource_name, select, destination=destination, partition_by=partition_by),
-        destination=destination,
-        what=relation,
-    )
-    # from here every way out deletes the export, refused or read, failed or stopped: no copy of
-    # warehouse rows outlives the load (delete after load, Pace's ruling)
+    before = await grouped(where_in)
+    # every export asked, at its destination: each is deleted on the way out, whatever the way (delete after load)
+    exports: list[tuple[DatasourceExportResult, str]] = []
+    # the proven parts' files, wherever their export put them, and the rows each part holds (function-local)
+    files: dict[str | None, list[_ManifestFile]] = {}
+    held: dict[str | None, int] = {}
     read = 0
     asked: list[str | None] = []
     refused: IncompleteExportError | None = None
@@ -259,21 +262,66 @@ async def export_partitions(
     pending: asyncio.Task[list[dict[str, Any]]] | None = None
     try:
         try:
-            files = await _proven(
-                client,
-                store,
-                result,
-                before,
-                grouped,
-                bucket=bucket,
-                destination=destination,
-                relation=relation,
-                partition_by=partition_by,
-            )
+            # a part that moved while it was exported is exported again ALONE, after a wait that doubles, up to
+            # CHANGED_READ_ATTEMPTS exports in all; the parts that held still keep their files. WHY (sweep R28): one
+            # moved part used to refuse the whole export, and the caller redid the whole UNLOAD
+            wanting, scope = before, where_in
+            for attempt in range(1, CHANGED_READ_ATTEMPTS + 1):
+                at = destination if attempt == 1 else f"{destination}-again{attempt}"
+                select = export_select(relation, columns, where_in=scope)
+                # an ask that ends in no answer (a cancel while it was in flight among them) is deleted before it is
+                # raised
+                result = await _asked_export(
+                    client,
+                    datasource_name,
+                    client.export(datasource_name, select, destination=at, partition_by=partition_by),
+                    destination=at,
+                    what=relation,
+                )
+                exports.append((result, at))
+                after = await grouped(scope)
+                proven, moved = await _proven(
+                    store,
+                    result,
+                    wanting,
+                    after,
+                    bucket=bucket,
+                    destination=at,
+                    relation=relation,
+                    partition_by=partition_by,
+                )
+                files.update(proven)
+                held.update({value: wanting[value].row_count for value in wanting if value not in moved})
+                if not moved:
+                    break
+                if attempt == CHANGED_READ_ATTEMPTS or None in moved:
+                    # still moving on the last export, or a NULL part (no literal names it): refused, as always
+                    raise IncompleteExportError(
+                        f"{relation}: {len(moved)} part(s) of {partition_by} changed while they were exported "
+                        f"({sorted(str(v) for v in moved)[:10]}); the export is not one state of them"
+                    )
+                log.warning(
+                    "parts changed while they were exported; exporting those parts again",
+                    extra={
+                        "extra_data": {
+                            "datasource": datasource_name,
+                            "relation": relation,
+                            "parts": sorted(str(v) for v in moved)[:10],
+                            "moved": len(moved),
+                            "attempt": attempt,
+                            "attempts": CHANGED_READ_ATTEMPTS,
+                        }
+                    },
+                )
+                await _before_reading_again(attempt)
+                # what the next export must find unchanged: each moved part as the fingerprint after this one found it
+                again = sorted((v for v in moved if v is not None), key=str)
+                wanting = {value: after[value] for value in again if value in after}
+                scope = {partition_by: again}
         except IncompleteExportError as exc:
             refused = exc
             raise
-        asked = sorted(set(before) | set(parts or ()), key=lambda value: (value is not None, value or ""))
+        asked = sorted(set(held) | set(parts or ()), key=lambda value: (value is not None, value or ""))
 
         def start(value: str | None) -> asyncio.Task[list[dict[str, Any]]]:
             keys = [file.object_name for file in files.get(value, [])]
@@ -284,10 +332,11 @@ async def export_partitions(
         for index, value in enumerate(asked):
             current, pending = pending, (start(asked[index + 1]) if index + 1 < len(asked) else None)
             rows = await current if current is not None else []
-            held = before[value].row_count if value in before else 0
-            if len(rows) != held:
+            count = held.get(value, 0)
+            if len(rows) != count:
                 refused = IncompleteExportError(
-                    f"{relation} {partition_by}={value}: the export's files hold {len(rows)} rows, the part holds {held}"
+                    f"{relation} {partition_by}={value}: the export's files hold {len(rows)} rows, the part holds "
+                    f"{count}"
                 )
                 raise refused
             read += len(rows)
@@ -301,19 +350,14 @@ async def export_partitions(
                 pending.cancel()
                 await asyncio.wait({pending})
         finally:
-            # a cancel landing while the part read ahead stops still deletes the export
-            deleted = await _delete_after_load(
+            deleted = await _delete_all(
                 client,
                 datasource_name,
-                result,
-                destination=destination,
+                exports,
                 what=relation,
                 refused=refused,
                 unwinding=unwinding,
-                refusal_detail={
-                    "warehouse_rows": result.row_count,
-                    "parts": {str(v): [f.row_count, f.digest] for v, f in before.items()},
-                },
+                refusal_detail={"parts": {str(v): [f.row_count, f.digest] for v, f in before.items()}},
             )
         if refused is None and unwinding is None:
             log.info(
@@ -325,61 +369,108 @@ async def export_partitions(
                         "partition_by": partition_by,
                         "parts": len(asked),
                         "rows": read,
-                        "object_prefix": result.object_prefix,
+                        "exports": len(exports),
+                        "object_prefix": exports[0][0].object_prefix if exports else None,
                         "versions_deleted": deleted,
                     }
                 },
             )
 
 
-async def _proven(
+async def _delete_all(
     client: DatasourceQueryClient,
+    datasource_name: str,
+    exports: Sequence[tuple[DatasourceExportResult, str]],
+    *,
+    what: str,
+    refused: IncompleteExportError | None,
+    unwinding: BaseException | None,
+    refusal_detail: Mapping[str, Any],
+) -> int | None:
+    """delete every export a read asked (:func:`_delete_after_load` each), each tried whatever the one before did.
+
+    An ask that ended in no answer was deleted where it was asked (:func:`_asked_export`), so only answered ones are
+    deleted here. The first delete that failed with nothing else unwinding is raised once every other was tried.
+
+    :return: the versions deleted, summed; None when a delete failed under an unwinding error
+    :rtype: int | None
+    :raises ExportNotDeletedError: when a delete failed and nothing else is unwinding
+    """
+    total: int | None = 0
+    failed: BaseException | None = None
+    for result, at in exports:
+        try:
+            deleted = await _delete_after_load(
+                client,
+                datasource_name,
+                result,
+                destination=at,
+                what=what,
+                refused=refused,
+                unwinding=unwinding,
+                refusal_detail={"warehouse_rows": result.row_count, **refusal_detail},
+            )
+        except BaseException as exc:  # prawduct:allow prawduct/broad-except -- each export deleted, then raised
+            # NOSILENT: the first failure is raised once every other export was tried
+            failed = failed or exc
+            continue
+        total = None if deleted is None or total is None else total + deleted
+    if failed is not None:
+        raise failed
+    return total
+
+
+async def _proven(
     store: ExportStore,
     result: DatasourceExportResult,
     before: Mapping[str | None, RelationFingerprintResult],
-    grouped: Callable[[], Awaitable[dict[str | None, RelationFingerprintResult]]],
+    after: Mapping[str | None, RelationFingerprintResult],
     *,
     bucket: str,
     destination: str,
     relation: str,
     partition_by: str,
-) -> dict[str | None, list[_ManifestFile]]:
-    """every proof an export must pass before its first part is handed back; its parts' files.
+) -> tuple[dict[str | None, list[_ManifestFile]], list[str | None]]:
+    """every proof an export must pass before its first part is handed back: the files of each part that held still
+    between ``before`` and ``after``, and the parts that moved (to be exported again; their files are not used).
 
-    :return: part -> its files
-    :rtype: dict[str | None, list[_ManifestFile]]
+    With no part moved, the warehouse's count must be the parts' count; with some moved, the parts that held still
+    are each held to the manifest's count of them, and their files to their count when read.
+
+    :return: part -> its files, for the parts that held still; and the parts that moved
+    :rtype: tuple[dict[str | None, list[_ManifestFile]], list[str | None]]
     :raises IncompleteExportError: naming the proof that failed
     """
     if not result.object_prefix.endswith(f"/{destination}/"):
         raise IncompleteExportError(
             f"the hub answered an export at {result.object_prefix!r}, not the destination {destination!r} asked for"
         )
-    moved = _moved(before, await grouped())
-    if moved:
-        raise IncompleteExportError(
-            f"{relation}: {len(moved)} part(s) of {partition_by} changed while they were exported "
-            f"({sorted(str(v) for v in moved)[:10]}); the export is not one state of them"
-        )
-    expected = sum(fingerprint.row_count for fingerprint in before.values())
-    if result.row_count != expected:
-        raise IncompleteExportError(
-            f"{relation}: the warehouse exported {result.row_count} rows, the parts hold {expected}"
-        )
+    moved = _moved(before, after)
+    if not moved:
+        expected = sum(fingerprint.row_count for fingerprint in before.values())
+        if result.row_count != expected:
+            raise IncompleteExportError(
+                f"{relation}: the warehouse exported {result.row_count} rows, the parts hold {expected}"
+            )
     _check_export_location(result, bucket=bucket)
     files: dict[str | None, list[_ManifestFile]] = {}
     if result.row_count > 0:
         files = _partition_files(json.loads(await _read_object(store, result.manifest_path)), result, partition_by)
-    stray = [value for value in files if value not in before]
+    stray = [value for value in files if value not in before and value not in moved]
     if stray:
         raise IncompleteExportError(f"{relation}: the export holds parts no fingerprint counted: {stray[:10]}")
+    kept: dict[str | None, list[_ManifestFile]] = {}
     for value, part_files in files.items():
+        if value in moved:
+            continue
         counted = _counted_total(part_files)
         if counted is not None and counted != before[value].row_count:
             raise IncompleteExportError(
                 f"{relation} {partition_by}={value}: the manifest counts {counted} rows, the part holds "
                 f"{before[value].row_count}"
             )
-    return files
+        kept[value] = part_files
+    return kept, moved
 
 
 @dataclass(frozen=True)
