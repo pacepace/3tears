@@ -354,8 +354,8 @@ async def test_a_new_template_launched_after_borrowing_lands_its_own_spend_insid
 # =============================================================================
 
 #: The most runs the pricer names in one grouped count of which runs hold a priced result. A host's store may read every
-#: result of every run a count names (Discodon's reads each path out of each result's whole document), so one count over
-#: a scope's whole history passed Discodon's statement timeout, and both ``launch_estimate`` and ``run_launch`` failed.
+#: result of every run a count names (a store that reads each path out of each result's whole document does), so one count over
+#: a scope's whole history passed a host's statement timeout, and both ``launch_estimate`` and ``run_launch`` failed.
 PROBE_BATCH = 8
 
 
@@ -380,8 +380,11 @@ def _unpriced_run(storage: EvalStorage, template_id: str, model: str, **run_fiel
     return run.id
 
 
-def _probes(counting: CountingStore) -> list[list[str]]:
-    """The runs each grouped count named, in order, refusing a count over the whole scope."""
+def _probes(counting: CountingStore, *, engine_only: bool = False) -> list[list[str]]:
+    """The runs each grouped count named, in order, refusing a count over the whole scope. On the engine's path a count
+    is a key read of its runs' results, then their rows a page at a time, so its key read names what it counts."""
+    if engine_only:
+        return [list(runs) for runs in counting.result_key_runs]
     assert None not in counting.grouped_runs, "a grouped count read every result in the scope"
     return [list(runs or []) for runs in counting.grouped_runs]
 
@@ -427,32 +430,25 @@ def _priced_among(
         host, counting, new = _among_unpriced_siblings(n_unpriced, engine_only=engine_only, with_a_match=with_a_match)
         counting.calls.clear()
         counting.grouped_runs.clear()
+        counting.result_key_runs.clear()
         priced[n_unpriced] = history_launch_pricer(host)(_quote(new.id))
         reads[n_unpriced] = list(counting.calls)
-        probes[n_unpriced] = _probes(counting)
+        probes[n_unpriced] = _probes(counting, engine_only=engine_only)
     return priced, reads, probes
 
 
-def _the_farthest_priced_run_is_found_reading_each_closer_run_once_in_bounded_batches(
-    reads: dict[int, list[str]], probes: dict[int, list[list[str]]]
-) -> None:
-    """Every candidate is an unpriced run differing in one condition (one per unpriced sibling, one more per unpriced
-    sibling on the closest) but the priced one, which differs in two: each is asked about once, a batch at a time, the
-    priced one last. Nothing but those counts grows with the siblings."""
-    for n_unpriced, batches in probes.items():
-        assert len(_counted_once_each_in_bounded_batches(batches)) == 2 * n_unpriced + 1
-    assert [call for call in reads[5] if call != "grouped"] == [call for call in reads[50] if call != "grouped"], (
-        "what the arm reads beside its bounded counts grew with its unpriced siblings"
-    )
-
-
 @pytest.mark.parametrize("engine_only", [False, True], ids=["store-path", "engine-path"])
-def test_an_unpriced_arm_reads_and_says_the_same_however_many_unpriced_siblings_the_scope_holds(
+def test_an_unpriced_arm_names_its_closest_priced_sibling_run_alike_among_5_or_50_reading_each_closer_run_once(
     engine_only: bool,
 ) -> None:
     """Each unpriced sibling run had its results read in search of a priced one, a read of results per run per arm:
-    about 53 ms a sibling run on Discodon's store. Which runs hold a priced result is a grouped count, asked a bounded
-    batch at a time, closest first, and the reason the arm is unpriced, closest priced run and all, reads as it did."""
+    about 53 ms a sibling run on a host's document store. Which runs hold a priced result is a grouped count, asked a bounded
+    batch at a time, closest first, and the reason the arm is unpriced, closest priced run and all, reads as it did.
+
+    Every candidate is an unpriced run differing in one condition (one per unpriced sibling, one more per unpriced
+    sibling on the closest) but the priced one, which differs in two: each is asked about once, a batch at a time, the
+    priced one last, on either path. On the store's path nothing but those counts grows with the siblings; on the
+    engine's a count is a key read and a read per page of its rows, so its reads grow with the batches too."""
     priced, reads, probes = _priced_among(engine_only=engine_only, with_a_match=False)
 
     launched = f"on {MODEL!r} at cassette mode 'off', judged by None, simulator None and apparatus settings {{}}"
@@ -470,14 +466,20 @@ def test_an_unpriced_arm_reads_and_says_the_same_however_many_unpriced_siblings_
             ),
         )
     ), priced[5].basis
+    for n_unpriced, batches in probes.items():
+        assert len(_counted_once_each_in_bounded_batches(batches)) == 2 * n_unpriced + 1, n_unpriced
     if not engine_only:
-        _the_farthest_priced_run_is_found_reading_each_closer_run_once_in_bounded_batches(reads, probes)
+        assert [call for call in reads[5] if call != "grouped"] == [call for call in reads[50] if call != "grouped"], (
+            "what the arm reads beside its bounded counts grew with its unpriced siblings"
+        )
 
 
 @pytest.mark.parametrize("engine_only", [False, True], ids=["store-path", "engine-path"])
-def test_a_borrowed_price_reads_and_reads_out_the_same_however_many_unpriced_siblings_the_scope_holds(
+def test_a_borrowed_price_reads_out_alike_among_5_or_50_unpriced_siblings_and_asks_nothing_of_their_runs(
     engine_only: bool,
 ) -> None:
+    """Which unmatched sibling runs are priced only names the closest for an arm nothing prices: an arm a sibling
+    prices asks nothing of them, and reads the same however many unpriced siblings the scope holds."""
     priced, reads, probes = _priced_among(engine_only=engine_only, with_a_match=True)
 
     assert priced[5] == priced[50], (priced[5], priced[50])
@@ -485,14 +487,14 @@ def test_a_borrowed_price_reads_and_reads_out_the_same_however_many_unpriced_sib
     assert priced[5].basis.startswith(
         f"borrowed from template 'persona_match' ('persona_match'), {2 * len(SIBLING_CASES)} result(s): "
     ), priced[5].basis
-    if not engine_only:
-        _the_farthest_priced_run_is_found_reading_each_closer_run_once_in_bounded_batches(reads, probes)
+    assert probes == {5: [], 50: []}, "an arm a sibling prices counted the runs that do not match it"
+    assert reads[5] == reads[50], "what the arm reads grew with its unpriced siblings"
 
 
 def _a_near_priced_run_among_a_far_history(n_far: int) -> tuple[Any, CountingStore, EvalTemplate, str]:
     """A new template with no history of its own, a sibling whose one priced run differs from the arm in its candidate
     model alone, and ``n_far`` siblings each with a priced and an unpriced run differing in that and the cassette
-    mode: Discodon's shape, hundreds of runs of same-kind siblings, none launched as the arm will be."""
+    mode: a host's shape, hundreds of runs of same-kind siblings, none launched as the arm will be."""
     counting = CountingStore()
     storage = EvalStorage(counting)
     host, _client = toyhost_launch_host(storage=storage)
@@ -507,7 +509,7 @@ def _a_near_priced_run_among_a_far_history(n_far: int) -> tuple[Any, CountingSto
 
 
 def test_the_closest_priced_sibling_run_is_found_in_one_bounded_count_however_long_the_scopes_history() -> None:
-    """One count over every candidate run named every result of a scope's sibling history, and on Discodon's store ran
+    """One count over every candidate run named every result of a scope's sibling history, and on a host's document store ran
     past its statement timeout. The closest priced run is asked about first, so the count that finds it is the only
     one, its size the batch's however many siblings the scope holds."""
     priced: dict[int, ArmPrice] = {}
@@ -543,6 +545,38 @@ def test_the_closest_of_several_siblings_priced_runs_is_the_one_named_the_first_
         "here)"
     ), basis
     assert "'persona_a'" not in basis and "'persona_c'" not in basis, basis
+
+
+def test_the_search_stops_at_the_middle_batch_holding_the_closest_priced_run_and_asks_about_no_later_batch() -> None:
+    """Two batches of runs differing in one condition, all unpriced; then the closest priced run, differing in two,
+    first in the third; then two batches of priced runs differing in three. The third count finds it, and no run of
+    the last two batches is asked about, priced though each is."""
+    counting = CountingStore()
+    storage = EvalStorage(counting)
+    host, _client = toyhost_launch_host(storage=storage)
+    new = _template(storage, "persona_new")
+    nearer = _template(storage, "persona_a").id
+    for _run in range(2 * PROBE_BATCH):
+        _unpriced_run(storage, nearer, "m-other")
+    _ran_on(storage, _template(storage, "persona_b").id, "m-other", cassette_mode="replay")
+    for _run in range(PROBE_BATCH - 1):
+        _unpriced_run(storage, _template(storage, "persona_c").id, "m-other", cassette_mode="replay")
+    for _run in range(2 * PROBE_BATCH):
+        _ran_on(storage, _template(storage, "persona_d").id, "m-other", cassette_mode="replay", overlays={"x": 1})
+    runs = storage.query_eval_runs(TOYHOST_SCOPE)
+    [closest] = [run.id for run in runs if run.template_id == "persona_b"]
+    farther = {run.id for run in runs if run.template_id == "persona_d"}
+    counting.grouped_runs.clear()
+
+    basis = _unpriced(history_launch_pricer(host.eval_host)(_quote(new.id)), new)
+
+    probes = _probes(counting)
+    assert [len(batch) for batch in probes] == [PROBE_BATCH] * 3, [len(batch) for batch in probes]
+    assert closest in probes[2] and not farther & set(_counted_once_each_in_bounded_batches(probes))
+    assert basis.endswith(
+        f"; template 'persona_b' ('persona_b')'s priced runs differ in candidate model ('m-other' there, {MODEL!r} "
+        "here), cassette mode ('replay' there, 'off' here)"
+    ), basis
 
 
 def test_with_no_priced_sibling_run_every_run_is_asked_about_once_in_bounded_batches_and_none_is_named() -> None:

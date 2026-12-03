@@ -84,18 +84,22 @@ class EngineOnlyStore(DocumentStore):
 
 
 class CountingStore(InMemoryDocumentStore):
-    """The reference store, naming each read it is asked for, in order (``calls``), and the runs each grouped read
-    names, in order (``grouped_runs``: its ``eval_run_id`` predicate, or ``None`` for a read of the whole scope)."""
+    """The reference store, naming each read it is asked for, in order (``calls``), and the runs each read of results
+    over several runs names, in order: each grouped read's ``eval_run_id`` predicate, or ``None`` for a read of the
+    whole scope (``grouped_runs``), and each key read's (``result_key_runs``), as the engine's path groups them."""
 
     def __init__(self) -> None:
         super().__init__()
         self.calls: list[str] = []
         self.grouped_runs: list[list[str] | None] = []
+        self.result_key_runs: list[list[str]] = []
 
     def by_doc_type(
         self, doc_type: str, scope_id: str, *, field_in: Mapping[str, Sequence[Any]] | None = None, **kwargs: Any
     ) -> list[dict[str, Any]]:
         self.calls.append("by_doc_type")
+        if doc_type == "eval_result" and field_in is not None and "eval_run_id" in field_in:
+            self.result_key_runs.append([str(run) for run in field_in["eval_run_id"]])
         return super().by_doc_type(doc_type, scope_id, field_in=field_in, **kwargs)
 
     def get_many(self, doc_type: str, doc_ids: Sequence[str], scope_id: str, **kwargs: Any) -> list[dict[str, Any]]:

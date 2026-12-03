@@ -15,7 +15,8 @@ one statement.
 The candidate runs are now ordered by fewest differences from the arm (read off each run's own document, ties kept in
 listing order). They are asked about eight at a time, and the read stops at the first batch that holds a priced run.
 Each statement names at most eight runs. Where nothing is priced, every run is still asked about once, eight at a time.
-A priced arm's figure, band and basis are unchanged.
+Sibling runs are asked about only when no sibling prices the arm, since only that answer names the closest run. A
+priced arm's figure, band and basis are unchanged.
 
 **Changed (owner ruling, 2026-12-03):** an arm that no sibling prices names only the one sibling whose priced run
 comes closest to its launch. Before, it named every sibling that held a priced run.
@@ -23,4 +24,8 @@ comes closest to its launch. Before, it named every sibling that held a priced r
 ## Consumer note
 
 No API change. A host whose arm reads unpriced now sees one "template X's priced runs differ in …" clause where it saw
-one per sibling. A host reading launch prices on a large scope no longer pays a read of the scope's history per arm.
+one per sibling. An arm that reads unpriced now asks which candidate runs are priced in counts of at most eight runs,
+closest first, and stops at the first count that finds one. It asks about every candidate only when none is priced. An
+arm that its own history, an earlier revision or a matching sibling prices makes no such count over sibling runs.
+An earlier revision that does not price the arm is still asked about the same way, in the same bounded counts, as
+the walk passes it.

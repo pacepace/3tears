@@ -39,9 +39,11 @@ or a store-side index, is not the fix (the first only moves the limit, and every
   grouped call names at most the batch size, the reads stop at the first batch holding the closest priced run, and the
   price and basis are equal for 5 and 50 siblings.
 
-**Decisions made mid-build:** batch size 8 (the constant's comment says why). Owner ruling 2026-12-03, relayed by the main session: "Yes to your recommendations": option B (the basis names only the single closest priced sibling run), and #1317's contract restated as above. Recording on each run whether it was priced is left as a backlog item.
+**Decisions made mid-build:** batch size 8 (the constant's comment says why). The sibling search runs only when no sibling prices the arm, since only that path names the closest run (review rev-20261203T130306Z-8db7cc7e, W2). Owner ruling 2026-12-03, relayed by the main session: "Yes to your recommendations": option B (the basis names only the single closest priced sibling run), and #1317's contract restated as above. Recording on each run whether it was priced is left as a backlog item.
 
-**Level:** High. Prod repro and cause are confirmed in code; two contract changes await the owner.
+- The engine names no host (evals host-vocabulary ceiling 0): the batch constant's comment and the tests describe "a store that reads each path out of each result's whole document", not the host that reported it. Pool run of the fixed tree: 65,595 passed; the 3 failures were this wording (fixed) and two that predate the branch (`test_api_growth_requires_a_minor_bump::test_the_workspace_declares_an_honest_version` and `test_changelog_names_consumer_changes::…ledger…`, failing on other trees the same day: release and tag state, not this fix).
+
+**Level:** High. Prod repro and cause are confirmed in code; the owner approved both contract changes on 2026-12-03 (Decisions).
 
 ## Build Chunks
 
