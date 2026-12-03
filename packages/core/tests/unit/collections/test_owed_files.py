@@ -8,12 +8,14 @@ from __future__ import annotations
 import asyncio
 import json
 from pathlib import Path
+from typing import Any
 
 import pytest
 
 pa = pytest.importorskip("pyarrow")
 
 from threetears.core.collections.copy_follower import FollowedTable  # noqa: E402
+from threetears.core.collections.registry import CollectionRegistry  # noqa: E402
 from threetears.core.collections.delta_files import read_delta_key_rows  # noqa: E402
 from threetears.core.collections.delta_list import (  # noqa: E402
     _decoded_entry,
@@ -315,3 +317,69 @@ async def test_an_owed_clear_past_the_log_is_written_from_its_list_entry_alone(t
         await workers.close()
     read = read_delta_key_rows(tmp_path / _OWED, state_column="race", table=_TABLE)
     assert read.confirmed and read.prefixes == ({},)
+
+
+# --- C: every reader waits on an owed reset, keeping what it holds, then applies it from the file ---------------------
+
+
+class _Copy:
+    """a derived cache taking files (a copy), recording what the registry told it, in order."""
+
+    def __init__(self, registry: CollectionRegistry) -> None:
+        self.said: list[tuple[str, Any]] = []
+        registry.register_derived_cache(
+            _TABLE,
+            on_row=lambda message: self.said.append(("row", list(message.ids))),
+            on_table_dropped=lambda: self.said.append(("dropped", None)),
+            on_partition=lambda partition: self.said.append(("partition", dict(partition))),
+            on_table_reset=lambda token: self.said.append(("reset", token)),
+            on_file_prefixes=lambda prefixes, epoch: self.said.append(
+                ("cleared", ([dict(p) for p in prefixes], epoch))
+            ),
+            on_keys=lambda keys, epoch: self.said.append(("keys", (keys.num_rows, epoch))),
+        )
+
+
+async def test_a_reader_waits_at_an_owed_reset_keeping_what_it_holds_and_applies_it_once_written(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Flips if a catch-up meeting a reset whose file its owner still owes drops or reloads the table, or applies a
+    later write before the reset (the reset's clear would then wipe it), or does not move on by itself once the owner
+    has written the file: then it must apply the clear, then the later write, in order, reading nothing else."""
+    monkeypatch.setenv("THREETEARS_DELTA_FILES_DIR", str(tmp_path))
+    source, recreator, _ = await _owned(tmp_path)
+    registry = CollectionRegistry()
+    copy = _Copy(registry)
+    registry.follow_generation(_TABLE)
+    before = await source.advance_with_change(_TABLE, [ChangedRow(ids=["r0", "0"])])
+    await registry.catch_up_generation(_TABLE, before, changes=source)
+    reset = await advance_recording(source, _TABLE, None, reason="reset", owed_delta_file=_OWED, owed_kind="cleared")
+    after = await source.advance_with_change(_TABLE, [ChangedRow(ids=["r1", "1"])])
+    copy.said.clear()
+
+    await registry.catch_up_generation(_TABLE, after, changes=source)
+    assert copy.said == [], "waiting: nothing applied past the owed reset, and the table is not dropped"
+    assert registry.generation_marks.recorded(_TABLE) == before
+    await registry.catch_up_generation(_TABLE, after, changes=source)
+    assert copy.said == [], "still waiting while the file is not written"
+
+    record = await source.change(_TABLE, str(reset))
+    assert record is not None and await recreator.confirm_owed(_TABLE, record) == "recreated"
+    await registry.catch_up_generation(_TABLE, after, changes=source)
+    assert copy.said == [("cleared", ([{}], reset)), ("keys", (0, reset)), ("keys", (1, after))]
+    assert registry.generation_marks.recorded(_TABLE) == after
+
+
+async def test_an_owed_reset_handed_straight_to_the_registry_is_never_a_drop(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Flips if ``apply_epoch_change`` given an owed reset whose file is not written drops the table (the old path for
+    a reset naming a file it cannot have): it applies nothing and the catch-up waits on it."""
+    monkeypatch.setenv("THREETEARS_DELTA_FILES_DIR", str(tmp_path))
+    registry = CollectionRegistry()
+    copy = _Copy(registry)
+    owed = read_epoch_change_body(
+        epoch_change_body(_TABLE, None, reason="reset", owed_delta_file=_OWED, owed_kind="cleared"), _TABLE, "inc:3"
+    )
+    await registry.apply_epoch_change(owed)
+    assert copy.said == []

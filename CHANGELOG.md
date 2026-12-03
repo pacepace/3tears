@@ -53,6 +53,21 @@ oldest record). The owner reads F first; above `s_min`, or not readable, the fil
 (`recreated_partial`) and a keys reader treats the table's keys as unknown. Not built here: holding cleanup's floor
 below the oldest unconfirmed owed bracket (the keeper's), which would close it.
 
+**New:** every reader waits, then applies; nothing reloads or rebuilds for an owed record.
+
+- Registry catch-up: an owed reset whose file is not written yet stops the walk there (`OWED_FILE_WAIT`, behind
+  reason `owed_file`), keeping what the cache holds (the change before it, complete), and the next pass applies it
+  once the file reads confirmed. `apply_epoch_change` never drops a table for an owed reset not yet written. With no
+  delta volume mounted the record applies as before. Owed rows and keys-only owed records apply through the paths
+  they already had (row messages; a copy asks the owner for a file it lacks).
+- The fold: `DeltaFolds.confirm_owed_by(confirmer)` (`OwedConfirmer`, a `DeltaRecreator`) has the writer write
+  each owed file its walks meet: the start walk (`_relearn`) and the durable list's walk while running
+  (`_advance_list`). Both are the existing keyed `changes_after` reads of the table's records from the full's floor
+  or the list's head, so finding owed records adds no log read; each owed file costs one footer open to see it is
+  unwritten. An owed reset is folded from its file, never started fresh; an owed `keys` file is recovered by key
+  (`keys_only_file`). With no confirmer the table is set aside holding its data, never rebuilt, and folds once
+  the owner's file is written (`DeltaFolds.keys_confirmed` for a keys file).
+
 **Upgrade (expand only):** an older reader ignores both fields and reads the record as before (a reset naming no file,
 keys unknown, or its rows): it never waits on, or opens, a file not yet written. An older source is handed neither
 and records the change naming no file.

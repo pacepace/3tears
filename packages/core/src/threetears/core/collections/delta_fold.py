@@ -162,7 +162,7 @@ from contextlib import aclosing
 from dataclasses import dataclass, replace
 from pathlib import Path
 from types import MappingProxyType
-from typing import Annotated, Any, Final, Literal
+from typing import Annotated, Any, Final, Literal, Protocol
 
 from threetears.observe import contain, get_logger
 from threetears.observe.metrics import counter, gauge, histogram
@@ -249,9 +249,27 @@ import pyarrow.ipc as pa_ipc
 
 from threetears.core.arrow_keys import key_codes
 
-__all__ = ["DeltaFolds", "FoldedTable", "RebuildConcurrency"]
+__all__ = ["DeltaFolds", "FoldedTable", "OwedConfirmer", "RebuildConcurrency"]
 
 log = get_logger(__name__)
+
+
+class OwedConfirmer(Protocol):
+    """what writes an owed delta file (``EpochChange.delta_file_owed``) from its record, as its table's owner:
+    :meth:`~threetears.core.collections.delta_recreate.DeltaRecreator.confirm_owed`."""
+
+    async def confirm_owed(self, table: str, record: EpochChange) -> str:
+        """write the file the record names owed, marked confirmed; idempotent.
+
+        :param table: the table
+        :ptype table: str
+        :param record: the record naming it
+        :ptype record: EpochChange
+        :return: the answer (``recreated``, ``present``, ``pending``, ``no_bracket``)
+        :rtype: str
+        """
+        ...
+
 
 #: a round's outcome: ``folded`` (a full published), ``nothing_due`` (no state reached half its part), ``no_full`` (no
 #: full on the volume holds the table yet: the writer's rebuild publishes one), ``stale`` (a later writer's term is
@@ -582,11 +600,13 @@ class _LostFile:
 
 @dataclass(frozen=True, slots=True)
 class _Confirmed:
-    """a failed load request's file the writer confirmed from L3 (:meth:`DeltaFolds.confirmed`, ruling C)."""
+    """a failed load request's file the writer confirmed from L3 (:meth:`DeltaFolds.confirmed`, ruling C); or an
+    owed keys-only file its owner wrote (:meth:`DeltaFolds.keys_confirmed`, ``keys_only``)."""
 
     table: str
     file: str
     epoch: str
+    keys_only: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -802,6 +822,8 @@ class DeltaFolds:
         #: each (table, file) a restarted writer's walk left out as a failed load request's file not yet confirmed from
         #: L3: never folded until confirmed, so every full lists it open (decision 53), and a recovery reads it
         self._unconfirmed: tuple[tuple[str, str], ...] = ()
+        #: what writes the owed files its tables' records name (:meth:`confirm_owed_by`); None sets them aside
+        self._owed: OwedConfirmer | None = None
         self._term: int | None = None
         #: each (delta file, state) share not folded yet, the deltas named as parts, the covered deltas not deleted
         self._pending: tuple[_Share, ...] = ()
@@ -1229,7 +1251,23 @@ class DeltaFolds:
                     name, "log_lost", detail=f"first missing {walk.first_missing}, records naming no file {unnamed[:5]}"
                 )
                 continue
-            keys_only = [change.token for change in walk.changes if change.delta_file_keys_only]
+            # an owed file (written by its owner, this writer): written now when a confirmer is set, before the walk is
+            # judged, so the start applies it as any file; else set aside below until it is written (no rebuild owed)
+            try:
+                await self._confirm_owed(name, walk.changes)
+            except Exception as error:  # prawduct:allow prawduct/broad-except -- an owed file not written now stays set aside; the list's walk writes it next round
+                contain(error, log=log, what="the writer's start could not write an owed delta file; set aside")
+            owed = [
+                change.delta_file
+                for change in walk.changes
+                if change.delta_file_owed is not None and change.delta_file is not None
+            ]
+            owed_waiting = set(await asyncio.to_thread(_not_confirmed, self.root, name, owed)) if owed else set()
+            keys_only = [
+                change.token
+                for change in walk.changes
+                if change.delta_file_keys_only and change.delta_file not in owed_waiting
+            ]
             if keys_only:
                 # a keys-only file (lost-write recovery's, a log restore's) names keys without their rows: never folded
                 # as rows (its columns but the key are null). The recovery by key reads the keys it names (and every
@@ -1560,6 +1598,64 @@ class DeltaFolds:
         """
         self._post(_Confirmed(table=table, file=file, epoch=epoch))
 
+    def keys_confirmed(self, table: str, *, file: str, epoch: str) -> None:
+        """an owed keys-only file (``EpochChange.delta_file_owed``, kind ``keys``) its owner wrote, marked confirmed
+        (``delta_recreate.DeltaRecreator.confirm_owed`` tells it): never folded as rows (its columns but the key are
+        null); the table is owed a recovery by key, which reads the keys it names and their current rows from L3 by
+        key, as for any keys-only file the start re-learns. Never waits, never raises for a fold.
+
+        :param table: the table
+        :ptype table: str
+        :param file: the file, under the root
+        :ptype file: str
+        :param epoch: the epoch whose record names it
+        :ptype epoch: str
+        :return: nothing
+        :rtype: None
+        """
+        self._post(_Confirmed(table=table, file=file, epoch=epoch, keys_only=True))
+
+    def confirm_owed_by(self, confirmer: OwedConfirmer) -> None:
+        """name what writes the owed files this fold's tables' records name (``delta_recreate.DeltaRecreator``, built
+        after the fold, which it tells): the fold hands it each owed record its start walk and its durable list's walk
+        meet, so the owner writes them without any reader asking. Unset, owed records are set aside until confirmed
+        (a copy's ask reaches the recreator).
+
+        :param confirmer: what writes them
+        :ptype confirmer: OwedConfirmer
+        :return: nothing
+        :rtype: None
+        """
+        self._owed = confirmer
+
+    async def _confirm_owed(self, name: str, changes: Sequence[EpochChange]) -> None:
+        """hand each owed record of ``changes`` (``EpochChange.delta_file_owed``) not yet confirmed to the confirmer;
+        each file once, by its newest record. Nothing when none is set.
+
+        :param name: the table
+        :ptype name: str
+        :param changes: the table's records, as a walk read them by key
+        :ptype changes: Sequence[EpochChange]
+        :return: nothing
+        :rtype: None
+        :raises Exception: what the confirmer raised: the caller's walk is read again from the same place
+        """
+        if self._owed is None:
+            return
+        owed: dict[str, EpochChange] = {}  # function-local: each owed file's newest record
+        for change in changes:
+            if change.delta_file_owed is not None and change.delta_file is not None:
+                owed[change.delta_file] = change
+        if not owed:
+            return
+        waiting = await asyncio.to_thread(_not_confirmed, self.root, name, list(owed))
+        for file in waiting:
+            answer = await self._owed.confirm_owed(name, owed[file])
+            log.info(
+                "the owner found an owed delta file in its tables' records and wrote it",
+                extra={"extra_data": {"table": name, "file": file, "epoch": owed[file].token, "answer": answer}},
+            )
+
     def _apply_confirmed(self, confirmed: _Confirmed) -> None:
         """the owner's part of :meth:`confirmed`: the file queued once, at its record's epoch.
 
@@ -1571,6 +1667,10 @@ class DeltaFolds:
         table, file, token = confirmed.table, confirmed.file, confirmed.epoch
         # confirmed from L3: queued below (or learned by the start), so no longer waiting (decision 53's open)
         self._unconfirmed = tuple(item for item in self._unconfirmed if item != (table, file))
+        if confirmed.keys_only and table in self.tables:
+            # an owed keys-only file: its keys' rows are read from L3 by key (the recovery), never folded as rows
+            self._owe_recovery(table, "keys_only_file", detail=f"an owed keys-only file written: {file} at {token}")
+            return
         if table not in self.tables:
             log.warning(
                 "a confirmed load request's file is of a table the writer does not fold; it is never folded",
@@ -2132,6 +2232,9 @@ class DeltaFolds:
         if split_generation_token(through) is not None and newest > int(through.rpartition(":")[2]):
             walk = await changes.changes_after(name, through, now)
             if walk.complete:
+                # the owner hears an owed file as its list follows its tables' records by key (no other read): written
+                # before the list moves past it, so a failed write is met again by the next round's walk
+                await self._confirm_owed(name, walk.changes)
                 entries = [delta_list_entry(position + index, change) for index, change in enumerate(walk.changes, 1)]
             elif walk.reason == "aged_out":
                 entries = [delta_list_gap(position + 1, through, now)]
