@@ -1395,12 +1395,31 @@ def _wait_states(table: FollowedTable, wait: _FileWait) -> frozenset[str] | None
     """
     if wait.reach == "keys":
         return frozenset()
-    if wait.reach != "prefixes" or not wait.prefixes or table.scope is None:
+    if wait.reach != "prefixes":
+        return None
+    return _prefix_states(table, wait.prefixes)
+
+
+def _prefix_states(table: FollowedTable, prefixes: Sequence[Mapping[str, str]]) -> frozenset[str] | None:
+    """the states some key prefixes of ``table`` name, each prefix naming its state column; None when one names none,
+    there are none, or the table has no scope: then they may reach every state.
+
+    A load's or a clear's prefixes are every row its change wrote, so these states are complete for it: what a wait for
+    its full reloads (:func:`_reload_states`) and what a wait for its file holds back (:func:`_wait_states`).
+
+    :param table: the table
+    :ptype table: FollowedTable
+    :param prefixes: the prefixes
+    :ptype prefixes: Sequence[Mapping[str, str]]
+    :return: the states, as scopes; or None
+    :rtype: frozenset[str] | None
+    """
+    if not prefixes or table.scope is None:
         return None
     column = table.scope[0]
-    if any(column not in prefix for prefix in wait.prefixes):
+    if any(column not in prefix for prefix in prefixes):
         return None
-    return frozenset(table.scope_of(prefix[column]) for prefix in wait.prefixes)
+    return frozenset(table.scope_of(prefix[column]) for prefix in prefixes)
 
 
 @dataclass(frozen=True, slots=True)
@@ -3165,7 +3184,12 @@ class CopyFollower:
                 extra={"extra_data": {"table": table, "prefix": dict(partition), "waits_for_full": waits}},
             )
             if waits:
-                self._wait_for_reload(table, "partition_refused", None, keep=True)
+                # only the states the prefix names are reloaded from the full, when it names its state column and the
+                # key holds it (_reload_states); else the whole table. Why (sweep C7, 2026-12-03): every refused prefix
+                # reloaded the whole table from the full, though a load's prefix is every row its change wrote
+                self._wait_for_reload(
+                    table, "partition_refused", None, keep=True, scopes=_prefix_states(self._tables[table], (partition,))
+                )
             return
         if self._states[table].full_after is not None:
             # a load into the table a reset left: read once its full is reloaded (no pass takes it meanwhile)

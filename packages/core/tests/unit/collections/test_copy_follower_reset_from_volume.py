@@ -1928,6 +1928,42 @@ async def test_a_refused_prefix_record_naming_no_file_is_counted_as_a_partition_
     world.follower.stop()
 
 
+async def test_a_refused_prefix_record_reloads_only_the_state_its_prefix_names_from_the_full(
+    _volume: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Flips if a copy refusing an opted-in table's prefix record naming no delta file (an older writer's load of VA)
+    reloads the whole table from the writer's full: the prefix names its state, every row the load wrote, so VA's part
+    alone is loaded (sweep C7, 2026-12-03), the copy ends equal to L3, and nothing reads L3."""
+    world = _World(_volume)
+    read = _parts_read(monkeypatch, world)
+    await world.started()
+    read.clear()
+    world.l3.put(_RESET, [("VA", 0, 700), ("VA", 7, 707)])
+    world.log.unfiled(_RESET, [{"state": "VA"}])
+    world.lock.commit("state:VA")
+    await world.follower.catch_up()
+    assert _RESET in world.follower.status().waiting_for_full
+    # an IL write after it, held while the table waits, which the full holds too (past the refused record's epoch)
+    world.write(_RESET, [("IL", 9, 909)])
+    await world.follower.catch_up()
+    publish_full_manifest(
+        world.volume,
+        term=2,
+        tables={
+            _RESET: _entry(world.volume, _RESET, world.l3.held(_RESET), f"inc:{world.log.count[_RESET]}"),
+            _OTHER: _entry(world.volume, _OTHER, world.l3.held(_OTHER), f"inc:{world.log.count[_OTHER]}"),
+        },
+    )
+
+    await world.reloaded(_RESET)
+    assert await world.follower.catch_up()
+
+    assert read == ["state:VA"], "only the refused prefix's state's part is read off the volume"
+    assert world.same()
+    assert world.l3.statements[_RESET] == 0
+    world.follower.stop()
+
+
 # --- the reload from the volume: reached only while a table waits, within its budget (Pace 2026-11-26) --------------
 
 
