@@ -23,7 +23,8 @@ the caller's own small tables of a page's default view, which the live chain lis
 :class:`~threetears.core.process_workers.ProcessWorkers`; the rows cross through the caller's
 :class:`~threetears.core.shared_arrow.SharedArrowStore` hand-off (:meth:`~threetears.core.shared_arrow.SharedArrowStore.
 hand`: written with the interpreter lock released, mapped read-only by the worker), never pickled. The serving process
-only hands and waits; the hand-off is released whichever way the job ends.
+only hands and waits; the hand-off is released whichever way the call ends, a cancel at any of its awaits included
+(the call ends only once it is).
 
 **Rows already in shared memory are lent, never copied again.** A caller whose rows are a worker's result it claimed
 (a :class:`~threetears.core.shared_arrow.MappedSegment`) gives them as :class:`SegmentRows`: the writer's worker maps
@@ -343,7 +344,15 @@ class FileSetWriter:
         lent = _lent({name: table for name, table in tables.items() if isinstance(table, SegmentRows)})
         handed: HandedTables | None = None
         if plain_tables:
-            handed = await asyncio.to_thread(self._handoff.hand, plain_tables)
+            # the hand runs on a thread a cancel cannot stop: a caller cancelled meanwhile waits for it, and for the
+            # release of what it made, before the cancel goes on. Awaited bare, the cancel left at once and the
+            # hand-off the thread then made was never released: held in the store's room until the process ended
+            handing = asyncio.ensure_future(asyncio.to_thread(self._handoff.hand, plain_tables))
+            if await _waited_out(handing):
+                if handing.exception() is None:
+                    await self._release(handing.result())
+                raise asyncio.CancelledError
+            handed = handing.result()
         try:
             plain = (
                 None if handed is None else (handed.root, handed.handoff_id, tuple(handed.tables), int(handed.nbytes))
@@ -351,8 +360,19 @@ class FileSetWriter:
             raw = await self._workers.run(job, *args, plain, lent, *after)
         finally:
             if handed is not None:
-                await asyncio.to_thread(self._handoff.release, handed)
+                await self._release(handed)
         return FileSetVersion.decode(raw)
+
+    async def _release(self, handed: HandedTables) -> None:
+        """release a hand-off on a thread, to its end: a caller cancelled meanwhile waits for it, then the cancel goes
+        on (:func:`_waited_out`), so a writer's call never returns, however it ends, with its hand-off unreleased. A
+        worker still mapping it (its caller cancelled mid-job) keeps its files until it lets go
+        (:meth:`~threetears.core.shared_arrow.SharedArrowStore.release`)."""
+        releasing = asyncio.ensure_future(asyncio.to_thread(self._handoff.release, handed))
+        cancelled = await _waited_out(releasing)
+        releasing.result()
+        if cancelled:
+            raise asyncio.CancelledError
 
     async def write_full(
         self,
@@ -614,6 +634,19 @@ def _crossing_positions(spec: FileSetSpec, what: str, given: Mapping[str, str] |
             if not 0 < len(text) <= _POSITION_TEXT_MAX:
                 raise ValueError(f"{where}: a {part} is 1 to {_POSITION_TEXT_MAX} characters, got {len(text)}")
     return tuple(sorted(given.items()))
+
+
+async def _waited_out(work: asyncio.Future[Any]) -> bool:
+    """wait for ``work`` (a thread's, which a cancel cannot stop) to end, through any cancel of the waiter; whether one
+    came. ``asyncio.wait``, not ``shield``: it never cancels ``work`` and never raises its error, which the caller reads
+    from ``work``; a caller told of a cancel raises it once it has let go what ``work`` made."""
+    cancelled = False
+    while not work.done():
+        try:
+            await asyncio.wait({work})
+        except asyncio.CancelledError:
+            cancelled = True
+    return cancelled
 
 
 def _lent(tables: Mapping[str, SegmentRows]) -> LentRows:
