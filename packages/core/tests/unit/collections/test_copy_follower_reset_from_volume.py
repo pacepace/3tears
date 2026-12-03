@@ -1968,6 +1968,33 @@ async def test_a_refused_prefix_record_naming_no_file_is_counted_as_a_partition_
     world.follower.stop()
 
 
+async def test_a_reload_from_the_volume_that_fails_looks_again_only_after_a_doubling_wait(
+    _volume: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Flips if a waiting table's reload that fails (here every try: the volume fails the read) is tried again at the
+    volume's poll (10 ms here) instead of after a wait doubling from the first of ``retry_waits`` (1 s): each try
+    stages the table or its states from the volume again (sweep C10, 2026-12-03). The status says it looks again."""
+    world = _World(_volume)
+    await world.started()
+    tries: list[str] = []
+
+    async def failing(table: str, *args: Any) -> bool:
+        tries.append(table)
+        raise OSError("the volume failed the read")
+
+    monkeypatch.setattr(world.follower, "_reload_from_volume", failing)
+    world.log.unfiled(_RESET, [{"state": "VA"}])
+    world.lock.commit("state:VA")
+    await world.follower.catch_up()
+    async with asyncio.timeout(10):
+        while not tries:
+            await asyncio.sleep(0.01)
+    await asyncio.sleep(0.5)
+    assert tries == [_RESET], f"tried {len(tries)} times inside the first wait"
+    assert "looking again in 1 s" in world.follower.status().waiting_for_full[_RESET]
+    world.follower.stop()
+
+
 async def test_a_refused_prefix_record_reloads_only_the_state_its_prefix_names_from_the_full(
     _volume: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

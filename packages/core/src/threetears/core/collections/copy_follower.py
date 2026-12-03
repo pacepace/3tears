@@ -3570,8 +3570,12 @@ class CopyFollower:
         fulls = self._fulls
         if fulls is None:
             return  # only a follower starting from the volume waits for a full
+        #: failed looks in a row: each waits longer before the next (doubling from the first of ``retry_waits`` to the
+        #: longest); a look that finds no full yet keeps the volume's own pace
+        failed = 0
 
         async def looked() -> bool:
+            nonlocal failed
             if self._status.phase is FollowerPhase.STOPPED:
                 return True
             try:
@@ -3596,17 +3600,25 @@ class CopyFollower:
                 if not done:
                     await self._ask_for_states(table)
                     await self._ask_for_recovery(table)
+                failed = 0
                 return done
             except asyncio.CancelledError:
                 raise
             except Exception as exc:  # noqa: BLE001 - one failed look leaves the copy as it was; the next looks again
                 contain(exc, log=log, what="a copy follower could not reload a waiting table from the volume's full")
-                short = f"the reload failed ({type(exc).__name__}: {exc}); looking again"
+                failed += 1
+                first, longest = self._retry_waits
+                pause = min(longest, max(first, fulls.poll_seconds) * 2 ** (failed - 1))
+                short = f"the reload failed ({type(exc).__name__}: {exc}); looking again in {pause:g} s"
             async with self._lock:
                 await self._drained()
                 if self._states[table].full_after is None:
                     return True
                 self._say_short_of_full(table, short)
+            # Why (sweep C10, 2026-12-03): a reload that failed (a volume error, a part missing, a failed swap) was
+            # tried again every poll_seconds (1 s) with no backoff, each try staging the table or its states from the
+            # volume again
+            await asyncio.sleep(pause)
             return False
 
         # the platform's never-give-up loop (threetears.observe), at the volume's own pace: a look every poll_seconds
