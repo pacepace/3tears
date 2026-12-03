@@ -307,6 +307,27 @@ def test_the_broker_s_reader_refuses_a_field_it_could_not_record(value: Any, mat
         read_copy_prefixes(value)
 
 
+class _Counted(dict[str, str]):
+    """a prefix that counts each time it is compared to another."""
+
+    compared = 0
+
+    def __eq__(self, other: object) -> bool:
+        _Counted.compared += 1
+        return super().__eq__(other)
+
+
+def test_the_broker_s_reader_names_a_repeated_prefix_once_without_comparing_it_to_every_other() -> None:
+    """Flips if the reader finds a repeat by searching the prefixes already named: the hub checks the field on its
+    event loop, and that search held the loop 0.7 s at 5,000 prefixes. A repeat is one lookup, whatever the count."""
+    _Counted.compared = 0
+    copy = [_Counted(office_key=f"VA-{n}", run_id="7") for n in range(2_000)]
+    again = [_Counted(run_id="7", office_key=f"VA-{n}") for n in range(2_000)]  # the same prefixes, columns reordered
+    read = read_copy_prefixes({_TABLE: {"copy": copy + again, "reach": [{"office_key": "VA-G"}]}})
+    assert read[_TABLE]["copy"] == [{"office_key": f"VA-{n}", "run_id": "7"} for n in range(2_000)]
+    assert _Counted.compared == 0
+
+
 def test_the_field_is_named_on_the_wire_as_the_hub_reads_it() -> None:
     """Flips if the request field's name changes under the hub, which imports it."""
     assert COPY_PREFIXES_FIELD == "copy_prefixes"
