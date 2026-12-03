@@ -456,6 +456,39 @@ Rolling (expand only, nothing new on the wire): a 0.96.6 pod beside a hub with `
 0.96.6 pod beside a hub without it sends today's `INSERT`, counted; a 0.96.5 pod sends today's `INSERT` to any hub.
 The pod reads `write_arrow` from every `tx.begin` reply, so it never sends a hub the fields it does not read.
 
+### core: tables with jsonb and vector columns go through the hub's Arrow write door too
+
+**Changed:** to a hub whose `tx.begin` reply says `write_arrow_json_vector: true`, a table with a jsonb or vector column
+is no longer declined by the Arrow write door. `upsert_many` (`DO UPDATE`, `DO NOTHING`, a raising table's plain copy, a
+versioned table's append), `copy_many` (`save_rows(..., copy=True)`), `mark_gone`'s appended gone markers and
+`arrow_write_plan` (`save_arrow`, `delete_arrow`) send it as an Arrow `l3.tx.copy`, each such column an Arrow `string`
+(never `large_string`, never in `json_columns`) holding the text today's `INSERT` binds: jsonb
+`json.dumps(transport_param(encode_jsonb(v)), default=json_default)`, vector `encode_vector(v)`, an Arrow null exactly
+where that is None (so the jsonb text `"null"` is SQL NULL, as today). The hub casts the text to the column's type, the
+input function the `INSERT`'s `::jsonb` / `::text::public.vector` reached, so rows land or are refused exactly as
+before. Why: the owner's ruling of 2026-12-03, that no table is left writing through a workaround because the door
+lacked these types. This supersedes "a jsonb or vector column" among the declines in the section above.
+
+Costs, measured (Apple M-series, CPython 3.14, CPU per 1,000 rows, on the copy build thread taking turns with the
+loop): `save_rows`' jsonb values of ~250 bytes, 6.6 ms for the whole Arrow build (6.2 ms before, as a JSON column);
+vector(1024) already text, 28 ms, no value converted. `save_arrow` converts a value at a time, counted as the slow path
+`arrow_copy.converted_column`, only where no Arrow kernel gives the same text: jsonb given as text (8.9 ms: today's
+`INSERT` re-encodes it, `json.loads` then `json.dumps`), as a struct or list (6.3 ms), and a vector given as a list of
+floats (643 ms: Python's `repr` of each float; Arrow's own float-to-text writes `1e-7`, `-0`, `1` where Python writes
+`1e-07`, `-0.0`, `1.0`, which pgvector could parse to another float32, so it is not used). A vector given as text, and
+a column of nulls, are laid out by Arrow alone.
+
+**Added:** `WRITE_ARROW_JSON_VECTOR_FIELD`, `NO_JSON_VECTOR_DOOR`, `text_cast_array`, `text_cast_type` in
+`threetears.core.backends.arrow_copy`; `ArrowWritePlan.text_cast`; `copy_rows_arrow(text_cast=)`,
+`planned_write_table(text_cast=, loop=)`; `_ProxyConnection.write_arrow_json_vector` and
+`copy_records_to_table(text_cast=)`. A plain copy or an append with such a column goes only as Arrow: one whose Arrow is
+past a request is cut in halves until each part fits (the JSON copy refuses those columns); an upsert's is
+`ArrowWriteDoorClosedError`, as any other, and goes as the `INSERT`.
+
+Rolling (expand only): the field is read at every `tx.begin`; a missing one is false. A 0.96.6 pod beside a hub without
+it sends such a table as today's `INSERT`, counted `sql.upsert_many_statement` with its own reason
+(`NO_JSON_VECTOR_DOOR`); `save_arrow` falls back to `save_rows` as before. Nothing for a consumer to change.
+
 ### ci: pull requests into `release/0.96.x` run the checks
 
 **Changed:** `ci.yml` runs on pull requests into `release/0.96.x`, the 0.96 maintenance line cut from v0.96.5, and
