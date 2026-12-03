@@ -291,16 +291,20 @@ def test_an_owed_file_s_record_names_no_copy_only_prefix() -> None:
     """Flips if a record may name a file its table's owner owes (``EpochChange.delta_file_owed``) beside copy-only
     prefixes: the writer's ``_confirm_owed`` hands such a record to the confirmer, which reads no copy prefix of it. A
     copy prefix is the clear of the commit's own file, so a record whose file is owed (unconfirmed) is refused one."""
-    owed = {
-        "table": "proj",
-        "token": "inc:2",
-        "whole_table": True,
-        "prefixes": [{"state": "TX"}],
-        "delta_file": "proj/v6-owed.arrow",
-        "delta_file_unconfirmed": True,
-        "delta_file_owed": OWED_KEYS,
-        "delta_file_keys_only": True,
-    }
-    assert EpochChange(**owed).delta_file_owed == OWED_KEYS, "the owed record alone is valid"
+
+    def owed(copy_prefixes: list[dict[str, str]] | None = None) -> EpochChange:
+        return EpochChange(
+            table="proj",
+            token="inc:2",
+            whole_table=True,
+            prefixes=[{"state": "TX"}],
+            delta_file="proj/v6-owed.arrow",
+            delta_file_unconfirmed=True,
+            delta_file_owed=OWED_KEYS,
+            delta_file_keys_only=True,
+            copy_prefixes=copy_prefixes,
+        )
+
+    assert owed().delta_file_owed == OWED_KEYS, "the owed record alone is valid"
     with pytest.raises(ValueError, match="copy prefixes only beside its own delta file"):
-        EpochChange(**owed, copy_prefixes=[{"state": "TX", "race": "pres"}])
+        owed([{"state": "TX", "race": "pres"}])
