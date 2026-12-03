@@ -578,6 +578,17 @@ of principals and pod-sessions by key and hands the text to a worker (design-con
 a list of Arrow scalars, a Python object a key, unchunked and not a value asyncpg encodes. The no-whole-reads rule
 judges a call as the `read_keyed` it sends. Nothing for a consumer to change; existing callers are untouched.
 
+### nats: `build_permissions` takes the namespace it derives a grant in
+
+**Added:** `build_permissions(..., ns=None)`. Given `ns`, every subject, bucket and stream of the grant is built in it
+and the process-wide namespace (`get_default_namespace`) is never read, so the grant is a pure function of the
+arguments: byte-equal to what the process default gives for that namespace, and nothing of another. For the hub's grant
+derivation in its worker process, which no longer has to guard against a worker that resolved a different namespace.
+Omitted, the process default as before. Under it, the same optional keyword: `namespace=` on each `Subjects` builder the
+grant uses that lacked one (51 of them, `agent_register` through `workspaces_create`), `ns=` on `retired_subscriptions`
+and on `threetears.nats.result_delivery.result_stream_name`. Nothing for a consumer to change; existing callers are
+untouched.
+
 ### core: a jsonb value's bytes, datetimes, UUIDs and Decimals are stored in one form at every depth
 
 **Fixed:** `encode_jsonb` (and so `normalize_write_value` of a jsonb column) gives a dict or list value's platform
