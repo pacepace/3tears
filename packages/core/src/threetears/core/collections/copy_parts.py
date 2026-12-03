@@ -83,6 +83,8 @@ __all__ = [
     "PartRule",
     "part_rules",
     "part_name",
+    "part_scope",
+    "parts_by_scope",
     "parts_of_keys",
     "scope_of_part",
     "tier_of",
@@ -467,6 +469,42 @@ def scope_of_part(name: str) -> str | None:
             raw += text[at].encode()
             at += 1
     return raw.decode()
+
+
+def part_scope(part: str) -> str | None:
+    """the one scope value (a state, say) a part of a copy table holds, whatever form its name takes: a part per
+    value (:func:`part_name`) and a per-run tier of one (:func:`tier_part`) name it; :data:`WHOLE_PART`, a pack and a
+    hashed name hold any number of values (their rows' scope column says which), so None.
+
+    **Why here.** Which form a part's name takes is this module's; a reader that wants a scope's parts had to
+    compose :func:`tier_of` and :func:`scope_of_part` itself, and the reports pod did so twice (audit 2026-12-02).
+
+    :param part: the part's name
+    :ptype part: str
+    :return: the value's text, or None for a part of many
+    :rtype: str | None
+    """
+    if part == WHOLE_PART:
+        return None
+    tier = tier_of(part)
+    return scope_of_part(part if tier is None else tier[0])
+
+
+def parts_by_scope[T](parts: Mapping[str, T]) -> dict[str | None, dict[str, T]]:
+    """a table's parts split by the scope value each holds (:func:`part_scope`), each kept as given (a file, a
+    table); the parts of many (:data:`WHOLE_PART`, packs, hashed names) together under None. A reader of one scope
+    reads its own parts and those under None, whose rows its scope column then sorts.
+
+    :param parts: part name -> anything (a table's part files, :class:`~threetears.core.shared_arrow.TableParts`'
+        ``parts``)
+    :ptype parts: Mapping[str, T]
+    :return: scope value, or None -> part name -> as given, both in name order
+    :rtype: dict[str | None, dict[str, T]]
+    """
+    split: dict[str | None, dict[str, T]] = {}
+    for part in sorted(parts):
+        split.setdefault(part_scope(part), {})[part] = parts[part]
+    return split
 
 
 def _part_names(texts: pa.Array) -> pa.Array:
