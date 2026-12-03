@@ -372,7 +372,7 @@ class TestFailureAndCancellation:
         leaves its statement handed to the connection's next one."""
         hub = hubs()
         hub.protocol.hold = asyncio.Event()
-        task = asyncio.create_task(run(hub.conn, _INSERT, ("a", "{}")))
+        task: asyncio.Future[Any] = asyncio.ensure_future(run(hub.conn, _INSERT, ("a", "{}")))
         await hub.protocol.running.wait()
         assert hub.ledger.open_writes == 1
         task.cancel()
