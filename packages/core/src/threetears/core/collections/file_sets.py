@@ -348,10 +348,12 @@ class FileSetWriter:
             # release of what it made, before the cancel goes on. Awaited bare, the cancel left at once and the
             # hand-off the thread then made was never released: held in the store's room until the process ended
             handing = asyncio.ensure_future(asyncio.to_thread(self._handoff.hand, plain_tables))
-            if await _waited_out(handing):
+            try:
+                await _wait_out(handing)
+            except asyncio.CancelledError:
                 if handing.exception() is None:
                     await self._release(handing.result())
-                raise asyncio.CancelledError
+                raise
             handed = handing.result()
         try:
             plain = (
@@ -365,14 +367,16 @@ class FileSetWriter:
 
     async def _release(self, handed: HandedTables) -> None:
         """release a hand-off on a thread, to its end: a caller cancelled meanwhile waits for it, then the cancel goes
-        on (:func:`_waited_out`), so a writer's call never returns, however it ends, with its hand-off unreleased. A
+        on (:func:`_wait_out`), so a writer's call never returns, however it ends, with its hand-off unreleased. A
         worker still mapping it (its caller cancelled mid-job) keeps its files until it lets go
         (:meth:`~threetears.core.shared_arrow.SharedArrowStore.release`)."""
         releasing = asyncio.ensure_future(asyncio.to_thread(self._handoff.release, handed))
-        cancelled = await _waited_out(releasing)
+        try:
+            await _wait_out(releasing)
+        except asyncio.CancelledError:
+            releasing.result()
+            raise
         releasing.result()
-        if cancelled:
-            raise asyncio.CancelledError
 
     async def write_full(
         self,
@@ -636,17 +640,17 @@ def _crossing_positions(spec: FileSetSpec, what: str, given: Mapping[str, str] |
     return tuple(sorted(given.items()))
 
 
-async def _waited_out(work: asyncio.Future[Any]) -> bool:
-    """wait for ``work`` (a thread's, which a cancel cannot stop) to end, through any cancel of the waiter; whether one
-    came. ``asyncio.wait``, not ``shield``: it never cancels ``work`` and never raises its error, which the caller reads
-    from ``work``; a caller told of a cancel raises it once it has let go what ``work`` made."""
-    cancelled = False
-    while not work.done():
-        try:
-            await asyncio.wait({work})
-        except asyncio.CancelledError:
-            cancelled = True
-    return cancelled
+async def _wait_out(work: asyncio.Future[Any]) -> None:
+    """wait for ``work`` (a thread's, which a cancel cannot stop) to end, through any cancel of the waiter, then raise
+    that cancel, if one came. ``asyncio.wait``, not ``shield``: it never cancels ``work`` and never raises its error,
+    which the caller reads from ``work``; a caller catches the cancel only to let go what ``work`` made, and re-raises
+    it. Each further cancel while waiting nests one more wait, so the cancel always leaves, and only once ``work`` has
+    ended."""
+    try:
+        await asyncio.wait({work})
+    except asyncio.CancelledError:
+        await _wait_out(work)
+        raise
 
 
 def _lent(tables: Mapping[str, SegmentRows]) -> LentRows:
