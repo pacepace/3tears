@@ -113,7 +113,7 @@ L3, and the file stays on the volume until every copy is past the record's epoch
 
 ### core: a load the hub answers busy is sent again; a count mismatch names each file
 
-**Added:** `LOAD_FILES_BUSY_ERROR_CODE` (`LOAD_FILES_BUSY`), the hub's answer to an `l3.load_files` request that
+**Added:** the pod handles `LOAD_FILES_BUSY`, the hub's answer to an `l3.load_files` request that
 queued on its broker past its whole wait: nothing ran. The pod sends the same request again unchanged after a wait of
 `LOAD_BUSY_FIRST_WAIT_SECONDS` (1 s), doubling to `LOAD_BUSY_MAX_WAIT_SECONDS` (30 s), each logged at WARNING, its waits
 together within the request's own wait; past that it raises as any refusal, its answer saying nothing landed. Rolling: a

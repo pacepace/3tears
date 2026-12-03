@@ -133,7 +133,6 @@ if TYPE_CHECKING:
 
 __all__ = [
     "CONSTRAINT_VIOLATION_ERROR_CODE",
-    "LOAD_FILES_BUSY_ERROR_CODE",
     "DATA_VERSION_NOT_READY_ERROR_CODE",
     "CHANGED_ROWS_FIELD",
     "DATA_VERSION_SUPERSEDED_ERROR_CODE",
@@ -243,9 +242,9 @@ CONSTRAINT_VIOLATION_ERROR_CODE = "CONSTRAINT_VIOLATION"
 #: waits, doubling from :data:`LOAD_BUSY_FIRST_WAIT_SECONDS`, and sends it again unchanged, its waits together within the
 #: request's own wait; past that it raises as any refusal, its answer saying nothing landed (hub sweep row H4,
 #: 2026-12-03). A hub before it never answers it
-LOAD_FILES_BUSY_ERROR_CODE: Final = "LOAD_FILES_BUSY"
+_LOAD_FILES_BUSY_ERROR_CODE: Final = "LOAD_FILES_BUSY"
 
-#: the first wait before a load answered :data:`LOAD_FILES_BUSY_ERROR_CODE` is sent again; each next doubles, to
+#: the first wait before a load answered :data:`_LOAD_FILES_BUSY_ERROR_CODE` is sent again; each next doubles, to
 #: :data:`LOAD_BUSY_MAX_WAIT_SECONDS`
 LOAD_BUSY_FIRST_WAIT_SECONDS: float = 1.0
 LOAD_BUSY_MAX_WAIT_SECONDS: Final = 30.0
@@ -1670,7 +1669,7 @@ class NatsProxyL3Backend:
         # names the request's delta file unconfirmed), and the caller is told the rows it committed, each file's, and,
         # from a hub that names it, exactly what of a stopped request landed (sweep rows R1, R2, R21: 2026-12-03)
         answer = _load_answer(response, len(files))
-        if response.get("error_code") == LOAD_FILES_BUSY_ERROR_CODE and answer.outcome is None and not answer.rows:
+        if response.get("error_code") == _LOAD_FILES_BUSY_ERROR_CODE and answer.outcome is None and not answer.rows:
             # the hub's word for nothing ran: no row landed and no record names the request
             answer = LoadAnswer(rows=0, files=answer.files, outcome=_BUSY_OUTCOME)
         note_load_answer(answer.rows, files=answer.files, outcome=answer.outcome)
@@ -1693,7 +1692,7 @@ class NatsProxyL3Backend:
         self, subject: str, payload: dict[str, Any], wait: float, detail: Mapping[str, Any]
     ) -> dict[str, Any]:
         """send one ``l3.load_files`` request and return the broker's reply; a reply of
-        :data:`LOAD_FILES_BUSY_ERROR_CODE` (nothing ran) is waited out, doubling, and the same request sent again
+        :data:`_LOAD_FILES_BUSY_ERROR_CODE` (nothing ran) is waited out, doubling, and the same request sent again
         unchanged while the waits together stay within the request's own wait. Never a new export, never anything
         unconfirmed: nothing ran.
 
@@ -1713,7 +1712,7 @@ class NatsProxyL3Backend:
         pause = LOAD_BUSY_FIRST_WAIT_SECONDS
         while True:
             response = await self.nats_request(subject, payload, timeout_s=wait)
-            busy = not response.get("success", False) and response.get("error_code") == LOAD_FILES_BUSY_ERROR_CODE
+            busy = not response.get("success", False) and response.get("error_code") == _LOAD_FILES_BUSY_ERROR_CODE
             if not busy or waited + pause > wait:
                 return response
             _logger.warning(
