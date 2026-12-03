@@ -1,0 +1,133 @@
+---
+artifact: build-plan
+version: 2
+scope: test-cacheability
+branch: chore/test-cacheability
+base: develop
+working-branches: []
+last_validated: 2026-12-03
+depends_on:
+  - artifact: architecture
+governed_by:
+  - artifact: architecture
+    dispositions:
+      - "a package imports only what its pyproject declares → conforms: no new imports cross a package boundary"
+      - "every persisted entity id is a UUIDv7 → inapplicable because no id source changes here (that is build-plan-ambient.md)"
+      - "NATS, KV, L2-scope, epoch, tier-parity, pricing norms → inapplicable because the plan changes test configuration and import-time reads only"
+  - artifact: project-preferences
+    dispositions:
+      - "tests are contracts; never weaken a test → conforms: tests move where a read happens, never what they assert"
+      - "leading underscores are a stability contract → conforms"
+      - "a failure reaches the caller or is recorded → conforms"
+partition: "serial, main session (Opus): three small chunks sharing .testament.toml and the root conftest; a delegate's brief would be longer than the edit"
+---
+
+# Build plan: test cacheability, phase 0
+
+## Goals
+
+**Response taken:** Ask, in one batch. The owner answered on 2026-12-03 (`.prawduct/owner-rulings.md`): "Yes phase 0 and
+1 now ... no hacks, aim for plumbing testability". This plan is phase 0. Phase 1, the ambient owners, is
+`build-plan-ambient.md` on `feat/ambient`.
+
+**Product:** Remove the causes that block caching for every test in a process, and the one setting that splits the
+cache key for every suite. The sources:
+- testament's unit-suite cacheability report at b29d875aa (6,715 of 64,446 cacheable);
+- its answers of 2026-12-03 (relayed in `.prawduct/.handoff-notes.md`);
+- prawduct's `determinism-scan`: 43 import-time sites (P4) and 1 tool-state finding (P6).
+
+**Architecture:**
+- **Release tags.** `[git] tags` joins the environment key of every suite, so each release tag starts every suite's
+  cache over, and two machines with different tags share nothing. Only the tests that read this checkout's release
+  tags get them, in a suite of their own; no other suite ships tags (testament guide, "A suite with its own tags").
+- **Import-time reads.** A read at import or in a hook moves into the fixture or test that needs it.
+  - It does not route through `threetears.ambient`: that lands in phase 1. Moving the read out of process scope is
+    the fix here; pinning it is phase 1's.
+  - *Inferred:* the src-side import-time reads named by the report are lazy-initialisation fixes. One example is the
+    argon2 dummy hash at import of `threetears.iam.passwords`.
+- **Hypothesis.** Its example database moves out of the checkout (P6). Testament warns that hypothesis seeds
+  `random` per example, so `@given` tests likely stay uncacheable either way. Measure one on the pool before
+  converting anything.
+
+**Out of scope:**
+- everything in `build-plan-ambient.md`;
+- the 62 P3 sites (fakes and helpers reading the clock), which are phase 2 on the ambient owners;
+- the loop-stall guard's thread clock, a testament recorder fix.
+
+**Decisions made mid-build:** (none yet)
+
+**Level:** High. Each cause is named with its site, and testament's guide gives the tags syntax.
+
+## Build Chunks
+
+### Chunk 01: Release tags ship only to the tests that read them
+
+- **Description:** find the tests that read THIS checkout's release tags. Candidates:
+  - `tests/enforcement/test_api_growth_requires_a_minor_bump.py`, `test_public_api_has_a_caller.py` and
+    `test_web_packages_follow_the_family_version.py`;
+  - `packages/evals/tests/test_api_tiers.py` and `test_api_surface.py`, through `public_surface.py`;
+  - `packages/enforcement/tests/release/*` only where they read the real repo, not a scratch one.
+
+  Then:
+  - mark them (a `release_tags` marker registered in the root conftest);
+  - add a `release` suite with `[suites.release.git] tags = ["v[0-9]*"]`;
+  - drop the project-level `[git]`;
+  - deselect the marker from every other suite's command.
+- **Depends on:** none
+- **Deliverables:**
+  - the marker and the suite;
+  - `scripts/test.sh` and `scripts/ci-unit-pool.sh` run the release suite where they run the default suite;
+  - CI runs it;
+  - `docs/testing.md` names it;
+  - a guard test (the shape of `test_integration_suite_selection.py`) fails when a test that reads a tag lacks the
+    marker.
+- **Tests:** the guard test; it must trip on a test reading a tag without the marker (a scratch case confirmed once)
+- **Acceptance criteria:** the default suite's run ships no tags; the release suite passes on the pool; every tag
+  reader carries the marker
+- **Done when:**
+  1. Acceptance criteria met; the chunk's inner-loop run passes
+  2. Committed as `chore(test-cacheability): … (Chunk 01)`
+
+### Chunk 02: Nothing reads the clock or randomness at import or in a hook
+
+- **Description:** move to the test or fixture that needs it each of:
+  - every `determinism-scan` `test-clock-import` site;
+  - the process-scope causes the report names: OpenTelemetry's `ServiceInstanceIdResourceDetector` reached from a
+    hook (find which plugin or conftest builds a Resource at configure); argon2's hash at import of
+    `threetears.iam.passwords`; `test_bundle_key_order._shuffled` at import; `test_epoch_scopes` and
+    `test_caller_on_the_context` at import.
+
+  A src-side site becomes lazy, computed on first use.
+- **Depends on:** none
+- **Deliverables:** those sites moved
+- **Tests:** none new. Each moved site's own tests still pass, and lazy src initialisation keeps its existing tests.
+- **Acceptance criteria:** `determinism-scan` reports zero `test-clock-import`; the touched tests pass on the pool
+- **Done when:**
+  1. Acceptance criteria met; the chunk's inner-loop run passes
+  2. Committed as `chore(test-cacheability): … (Chunk 02)`
+
+### Chunk 03: Hypothesis keeps its state out of the checkout, and its cacheability is known
+
+- **Description:**
+  - point hypothesis' example database outside the checkout (a settings profile loaded in the root conftest, or
+    `HYPOTHESIS_STORAGE_DIRECTORY` in the testament env and test.sh);
+  - run one `@given` test on the pool and read its cache note;
+  - if entropy shows, record it in Decisions, then either convert the property tests to splitmix64 draws over fixed
+    cases (testament's `tests/draws.py` pattern, every seed a literal) or declare them `uncacheable` with a why.
+- **Depends on:** none
+- **Type:** cumulative-final
+- **Deliverables:** the database moved; the measured result and its disposition
+- **Acceptance criteria:**
+  - `determinism-scan` reports no tool-state finding;
+  - every `@given` test is cacheable or declared;
+  - a full unit run on the pool, read with `testament cacheability --offline`, shows none of the causes named in 02
+    and no tags in the default suite's key;
+  - the before and after counts are recorded in Decisions.
+- **Done when:**
+  1. Acceptance criteria met; the declared suite runs once and is recorded (the boundary run)
+  2. Committed as `chore(test-cacheability): … (Chunk 03)`, then `/prawduct:critic cumulative` run and blocking
+     findings resolved
+
+## Governance Checkpoints
+
+A short plan: chunk 03's cumulative review is every chunk's review. The PR follows when the owner asks.
