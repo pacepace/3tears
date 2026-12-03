@@ -6,6 +6,51 @@ packages (bumped in lock-step).
 
 ## Unreleased
 
+### core, epoch: the owed-files gate is asked by the table's relation, never its bare name; a lost window is announced a relation at a time
+
+**Changed (unreleased API, changed outright):** `owners_write_owed` is now `Callable[[RestoredTable], bool]` on
+`announce_window`, `WriteBackstop` and `EpochGenerationSource`. It was `Callable[[str], bool]`, asked with the bare
+table name. Owners keep their tables in schemas of their own, so two owners can have a table of the same name. Under a
+bare name, one owner's "yes" made owed records for the other owner too. That owner never writes the file, and its
+readers would wait on it for ever. The gate is now asked with the relation as its restore declaration names it
+(`threetears.core.collections.table_restore.RestoredTable`: `schema`, `table`, `tenancy`). Every producer passes the
+relation it read:
+
+| producer | asked with |
+| --- | --- |
+| lost-write window (`WriteBackstop.recover_pass`, `announce_window(why="recovery")`) | each relation of the window, from `restored_tables` |
+| migration window and its retries (`WriteBackstop.announce_window`, `_retry_window`, `_retry_table`) | the same, held to the run's schema |
+| a parent's foreign-key children (the hub's cascade, `announce_window(tables=...)`) | each child relation the caller passes |
+| log restore (`EpochGenerationSource.finish_restore`) | `NotedChange.declared`, the relation `TableChanges` read the change from |
+| direct advance (`advance_with_change(owed_delta_file=, owed_kind=)`) | no gate: the caller names the file and the tenant (its schema) itself |
+
+- `NotedChange.declared: RestoredTable | None` (new field, default `None`) is the relation the change came from.
+  `table_resets`, `run_marker_changes` and `TableChanges` set it on every change. If a change names no relation, no
+  owner is asked about it and its record names no owed file.
+- Each gate serves one database (the backstop's pool, the source's `database`), so the database is the gate's own
+  binding and is not passed to it.
+
+**Fixed:** `announce_window` merged same-named tables from different schemas into one announcement.
+`_switched_tables` groups relations by bare name. `_announce_table_window` then read every relation of that name
+in one `_changes_of`. It recorded every schema's rows as one advance with one owed file name, so `advance_with_change`
+split that advance into per-tenant records that shared the file and its `part` count across owners' keys. Neither owner,
+reading its own key, could find the whole change. Also, when one relation held more rows than one record can name,
+the read stopped there: the next schema's run deleted, or its reset, in the window was never read or recorded, and
+every tenant got a keys-unknown bracket instead. A window is now read and recorded one relation at a time. Each
+relation's rows, whole changes, brackets and owed files are its own; tenants come from that relation alone.
+Non-owed records under each tenant key are the same as before: rows were already split by tenant. A schema whose
+rows fit in one record now gets them named rather than bracketed. One known cost: a table no class declares
+(trigger-only), found in several schemas with too many rows in more than one, gets one `_all` bracket per such schema
+where it got one before.
+
+**Consumers (the hub):** pass `Callable[[RestoredTable], bool]` to `generation_source_for(owners_write_owed=)` /
+`wire_generation_source(owners_write_owed=)` (into `EpochGenerationSource` and `CascadingEpochGenerationSource`, whose
+`_cascade_owed` goes to `announce_window`) and to `build_write_backstop(owners_write_owed=)`. Answer by the relation's
+schema, the owner's space (`relation.schema`), the same flag `writes_owed_files` the hub's own resets already use per
+schema. Tests that built `NotedChange` for an owed restore now name `declared=`.
+
+**Upgrade:** no stored form changes; the records written are the ones described above. This API is not released yet.
+
 ### core, epoch: a reader of a lost log is carried onto the restored log's delta list; while it is restored it waits
 
 **New:** `EpochLogExtent.continues` has a third answer, `LogRestoring(lost=...)` (typed, in `epoch_change`): the log
@@ -103,7 +148,8 @@ below the oldest unconfirmed owed bracket (the keeper's), which would close it.
   the owner's file is written (`DeltaFolds.keys_confirmed` for a keys file).
 
 **New:** the producers in 3tears name owed files, each gated per table on its owner's declaration
-(`owners_write_owed: Callable[[str], bool] | None`, default `None`: today's records). `owed_delta_file_name(table)`
+(`owners_write_owed: Callable[[RestoredTable], bool] | None`, asked by relation, see the section above; default
+`None`: today's records). `owed_delta_file_name(table)`
 mints a fresh name (`<table>/owed-<hex>.arrow`).
 
 - Lost writes (`announce_window(owners_write_owed=)`, `WriteBackstop(owners_write_owed=)`): each advance names an

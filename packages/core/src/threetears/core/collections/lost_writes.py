@@ -30,13 +30,21 @@ run marker, :mod:`~threetears.core.ddl.run_markers`) is re-recorded whole by its
 module records, and only for the window's own deletes.
 
 **Owed files** (``owners_write_owed``). For a table whose owner declared it writes owed files (the capability is the
-owner's, so the caller says it per table; ``None``, the default, is today's records), each advance names an owed file
+owner's, so the caller says it per relation: asked with the relation as its restore declaration names it, schema,
+table and tenancy, never the bare name two owners' schemas may share; ``None``, the default, is today's records), each
+advance names an owed file
 (:mod:`~threetears.core.collections.epoch_change`) its owner writes by key, so no reader meets keys unknown or reloads:
 named rows and a run deleted (its prefixes) owe a ``keys`` file, a reset a ``cleared`` one, and a window of too many
 rows a ``keys`` file of the window's bracket ``[s_min, s_max]`` (:func:`~threetears.core.collections.epoch_reads
 .epoch_range`, the bracket the owner reads by the restore index's range read). The whole changes are recorded first
 then: a reader applies the clear, then reads every named key's current row, so a row written after a reset in the
 window stays (a reset recorded after it would clear it again).
+
+**One relation at a time.** Owners keep their tables in schemas of their own, so two schemas may hold a table of one
+name. A window is read and recorded a relation at a time (:func:`_announce_table_window`): each relation's rows, its
+whole changes and its owed files are its own, never one advance shared across owners, so one owner's owed file is
+never named by another owner's records, and a relation of too many rows never stops another's whole changes from being
+read.
 
 **What a table is switched on by.** Its epoch: every table whose writes advance a generation carries ``epoch BIGINT
 NOT NULL`` (:func:`tables_switched_by_epoch`), versioned or stamped, its restore index declaring it in the catalog
@@ -370,9 +378,11 @@ async def _announce_table_window(
     until: datetime,
     relations: Sequence[RestoredTable],
     schema: str | None = None,
-    owed: bool = False,
+    owed: Callable[[RestoredTable], bool] | None = None,
 ) -> _TableAnnounced:
-    """advance ``table`` once for each change its rows stamped in the window name; nothing when there are none.
+    """advance ``table`` once for each change its rows stamped in the window name; nothing when there are none. Each
+    relation of the name (one a schema holding it) is read and recorded on its own (module docstring, "One relation at
+    a time").
 
     :param pool: the L3 pool
     :ptype pool: SqlConnection
@@ -390,29 +400,77 @@ async def _announce_table_window(
     :ptype relations: Sequence[RestoredTable]
     :param schema: the one schema the window's writes ran in (a migration run's); ``None`` for any
     :ptype schema: str | None
-    :param owed: the table's owner writes owed files: each advance names one (module docstring), whole changes first
-    :ptype owed: bool
+    :param owed: whether a relation's owner writes owed files: each advance of a relation it answers yes for names one
+        (module docstring), whole changes first; ``None`` names none
+    :ptype owed: Callable[[RestoredTable], bool] | None
     :return: what was recorded
     :rtype: _TableAnnounced
     :raises GenerationUnavailableError: when an advance failed; the advances before it stand
     """
     held = [relation for relation in relations if schema is None or relation.schema == schema]
-    if not held:
-        return _TableAnnounced(table=table, tokens=(), records=())
-    tenants = recovery_tenants(
-        table,
-        held[0].tenancy,
-        [relation.schema for relation in relations],
-        platform_schema=notes_schema,
-        schema=schema,
-    )
     tokens: list[str | None] = []
     records: list[Mapping[str, Any]] = []
+    for relation in held:
+        await _announce_relation_window(
+            pool,
+            generation_source=generation_source,
+            notes_schema=notes_schema,
+            relation=relation,
+            since=since,
+            until=until,
+            owed=owed is not None and owed(relation),
+            tokens=tokens,
+            records=records,
+        )
+    return _TableAnnounced(table=table, tokens=tuple(tokens), records=tuple(records))
+
+
+async def _announce_relation_window(
+    pool: SqlConnection,
+    *,
+    generation_source: GenerationSource,
+    notes_schema: str,
+    relation: RestoredTable,
+    since: datetime,
+    until: datetime,
+    owed: bool,
+    tokens: list[str | None],
+    records: list[Mapping[str, Any]],
+) -> None:
+    """advance one relation once for each change its rows stamped in the window name, adding each token and record.
+
+    :param pool: the L3 pool
+    :ptype pool: SqlConnection
+    :param generation_source: advances the table
+    :ptype generation_source: GenerationSource
+    :param notes_schema: the platform schema
+    :ptype notes_schema: str
+    :param relation: the relation
+    :ptype relation: RestoredTable
+    :param since: the window's start
+    :ptype since: datetime
+    :param until: the window's end
+    :ptype until: datetime
+    :param owed: the relation's owner writes owed files: each advance names one (module docstring), whole changes first
+    :ptype owed: bool
+    :param tokens: each advance's token, added to (function-local to the caller)
+    :ptype tokens: list[str | None]
+    :param records: what each advance recorded, added to (function-local to the caller)
+    :ptype records: list[Mapping[str, Any]]
+    :return: nothing
+    :rtype: None
+    :raises GenerationUnavailableError: when an advance failed; the advances before it stand
+    """
+    table = relation.table
+    # the relation's own tenants: its schema's (``schema`` is the relation's, so no other schema's tenant is named)
+    tenants = recovery_tenants(
+        table, relation.tenancy, [relation.schema], platform_schema=notes_schema, schema=relation.schema
+    )
     advances = await _changes_of(
         pool,
         platform_schema=notes_schema,
         table=table,
-        relations=held,
+        relations=[relation],
         since=since,
         until=until,
         tenants=tenants,
@@ -450,9 +508,9 @@ async def _announce_table_window(
                 "bracket": None if advance.noted_between is None else [t.isoformat() for t in advance.noted_between],
                 "whole": None if whole is None else {"reason": whole.reason, "prefixes": len(whole.prefixes)},
                 "owed": owed_kind,
+                "schema": relation.schema,
             }
         )
-    return _TableAnnounced(table=table, tokens=tuple(tokens), records=tuple(records))
 
 
 @dataclass(frozen=True)
@@ -477,7 +535,7 @@ async def announce_window(
     why: str,
     schema: str | None = None,
     tables: Mapping[str, tuple[RestoredTable, ...]] | None = None,
-    owners_write_owed: Callable[[str], bool] | None = None,
+    owners_write_owed: Callable[[RestoredTable], bool] | None = None,
 ) -> _WindowAnnounced:
     """advance every switched table the window's change notes name, each from its own notes.
 
@@ -500,9 +558,11 @@ async def announce_window(
     :ptype schema: str | None
     :param tables: the switched tables (:func:`_switched_tables`); ``None`` reads them
     :ptype tables: Mapping[str, tuple[RestoredTable, ...]] | None
-    :param owners_write_owed: whether a table's owner declared it writes owed files (module docstring), so its
-        advances name them; ``None``, the default, names none (today's records)
-    :ptype owners_write_owed: Callable[[str], bool] | None
+    :param owners_write_owed: whether a relation's owner declared it writes owed files (module docstring), so its
+        advances name them. Asked with each relation as its restore declaration names it (schema, table, tenancy),
+        never the bare name; the pool is one database, so the gate is built for it. ``None``, the default, names none
+        (today's records)
+    :ptype owners_write_owed: Callable[[RestoredTable], bool] | None
     :return: what was done
     :rtype: _WindowAnnounced
     """
@@ -524,7 +584,7 @@ async def announce_window(
                 until=until,
                 relations=relations,
                 schema=schema,
-                owed=owners_write_owed is not None and owners_write_owed(table),
+                owed=owners_write_owed,
             )
         # prawduct:allow prawduct/broad-except -- one table that cannot be advanced is reported and retried by the caller; the rest are announced
         except Exception as exc:
@@ -710,9 +770,10 @@ class WriteBackstop:
     :ptype recover: bool
     :param clock: wall-clock seconds since the epoch
     :ptype clock: Callable[[], float]
-    :param owners_write_owed: whether a table's owner declared it writes owed files, so a window's advances of it
-        name them (:func:`announce_window`); ``None``, the default, names none (today's records)
-    :ptype owners_write_owed: Callable[[str], bool] | None
+    :param owners_write_owed: whether a relation's owner declared it writes owed files, so a window's advances of it
+        name them (:func:`announce_window`): asked with the relation (schema, table, tenancy) of this database;
+        ``None``, the default, names none (today's records)
+    :ptype owners_write_owed: Callable[[RestoredTable], bool] | None
     """
 
     def __init__(
@@ -728,7 +789,7 @@ class WriteBackstop:
         beat_seconds: float = _BEAT_SECONDS,
         stale_seconds: float = _STALE_SECONDS,
         clock: Callable[[], float] = time.time,
-        owners_write_owed: Callable[[str], bool] | None = None,
+        owners_write_owed: Callable[[RestoredTable], bool] | None = None,
     ) -> None:
         if stale_seconds <= beat_seconds:
             raise ValueError("a writer is stale only after more than one beat was missed")
@@ -886,7 +947,7 @@ class WriteBackstop:
                 until=until,
                 relations=relations,
                 schema=schema,
-                owed=self._owed is not None and self._owed(table),
+                owed=self._owed,
             )
 
         return again
