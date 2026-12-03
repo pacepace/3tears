@@ -17,6 +17,7 @@ from threetears.nats import KV_KEY_SCOPE_GRAMMAR, Subjects
 from threetears.nats.errors import PublishError
 from threetears.core.keyed import WholeReads
 from threetears.core.collections.delta_files import (
+    OWN_DELTA_SAVES,
     DeltaFileUnreadableError,
     DeltaKeys,
     delta_files_root,
@@ -1413,6 +1414,8 @@ class CollectionRegistry:
         A copy still waiting for the same file under the load's intent record is told it is read here
         (``on_file_read``), so that wait ends too, with no ask. Why: every copy held the load's states and asked the
         writer every few seconds until it confirmed the file, for a load that wrote nothing (cobalt prod 2026-12-03).
+        The process that saved the file and kept it for this record (``OWN_DELTA_SAVES``) hands it to its fold's
+        orphan sweep here: no record needs its rows, and nothing else would ever delete it (sweep row R2's leak).
         An outcome absent, not read whole, naming rows committed or a COMMIT in doubt: as above.
 
         :param change: a whole-table record of key prefixes naming its file unconfirmed
@@ -1427,11 +1430,20 @@ class CollectionRegistry:
         outcome = change.load_outcome
         if outcome is not None and outcome.nothing_landed:
             self._tell_file_read(change)
+            # the process that saved the file kept it for this record alone: an orphan now, for its fold's sweep
+            orphaned = OWN_DELTA_SAVES.record_landed_nothing(change.delta_file)
             _unconfirmed_files_landed_nothing().labels(table=change.table).inc()
             log.warning(
                 "a failed load request's epoch says nothing of it landed: nothing is applied and nothing waits for "
                 "the writer",
-                extra={"extra_data": {"table": change.table, "epoch": change.token, "file": change.delta_file}},
+                extra={
+                    "extra_data": {
+                        "table": change.table,
+                        "epoch": change.token,
+                        "file": change.delta_file,
+                        "orphaned": orphaned,
+                    }
+                },
             )
             return True
         reach = await self._file_reach(change)

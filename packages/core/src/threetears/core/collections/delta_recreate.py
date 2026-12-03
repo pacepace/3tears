@@ -42,8 +42,14 @@ is answered ``present``; one lost or unreadable (its keys were only in it) goes 
 **A stopped load known to have landed nothing** (``EpochChange.load_outcome``, the hub's outcome beside the unconfirmed
 file; sweep rows H2 and F1, 2026-12-03). When the record says no row committed and no COMMIT was in doubt, there is
 nothing to read: the writer writes the file again under its name empty, marked confirmed, reading nothing from L3 and
-not even the file (one lost or unreadable is no recovery either), tells its fold, and answers ``recreated``; the copies
-then apply it, which changes nothing. Before it every stopped load's file, 0 rows committed included, was confirmed by
+not even the file (one lost or unreadable is no recovery either), and answers ``recreated``; the copies then apply it,
+which changes nothing. Only a copy built before the rule asks (a copy now applies such a record as no change). The
+fold is not told: the file holds nothing to fold (of a table with a scope it shares no state, so no round ever covered
+or deleted it), and the writer's fold never waits for such a file (``DeltaFolds``). The file is handed to this
+process's orphan sweep instead (``OWN_DELTA_SAVES.orphaned``), so nothing of the load stays on the volume where the
+fold deletes; a copy that finds it swept before it read it asks again and is answered the same way. Why (sweep row
+R2's leak, 2026-12-03): told to the fold, the file raced the sweep of the request's own file, and a round that took a
+swept file would fail every retry. Before it every stopped load's file, 0 rows committed included, was confirmed by
 reading every key of the request from L3 by key (cobalt prod 2026-12-03). Any other outcome (rows committed, a COMMIT
 in doubt) or none (a hub or record before the field) is confirmed from L3 as above: the file is sorted by key across
 the request's files, so which of its rows are the stopped file's is not known from it.
@@ -104,6 +110,7 @@ from threetears.observe.metrics import counter
 from threetears.core.collections.complete_copy import DEFAULT_PAGE_SIZE
 from threetears.core.collections.copy_follower import FollowedTable, typed_text
 from threetears.core.collections.delta_files import (
+    OWN_DELTA_SAVES,
     DeltaFileUnreadableError,
     TableDelta,
     _first_written,
@@ -760,8 +767,8 @@ class DeltaRecreator:
 
     async def _confirm_empty(self, table: FollowedTable, request: _Request, root: Path) -> _Outcome:
         """confirm a stopped load's file whose record says nothing of it landed (module docstring): written again under
-        its name empty, marked confirmed, reading nothing from L3; the fold told. A file already confirmed is answered
-        ``present`` and left alone.
+        its name empty, marked confirmed, reading nothing from L3; handed to the orphan sweep, never to the fold. A file
+        already confirmed is answered ``present`` and left alone.
 
         :param table: the table
         :ptype table: FollowedTable
@@ -797,8 +804,8 @@ class DeltaRecreator:
                 }
             },
         )
-        if self._folds is not None:
-            self._folds.confirmed(table.name, file=request.file, epoch=request.epoch)
+        # holds nothing: never the fold's (module docstring); the sweep deletes it where the fold deletes
+        OWN_DELTA_SAVES.orphaned([request.file])
         return _Outcome.RECREATED
 
     async def _recover(self, table: FollowedTable, request: _Request, why: str) -> _Outcome:

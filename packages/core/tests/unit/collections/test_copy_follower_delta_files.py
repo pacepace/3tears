@@ -1978,6 +1978,87 @@ async def test_a_pods_failed_load_request_writes_no_record_of_its_own(
     delta_files.OWN_DELTA_SAVES.swept([name])
 
 
+class _StoppedRecordStore(_UnansweredStore):
+    """a pod's load request the hub stops with nothing landed, its record (naming the file unconfirmed) heard by this
+    process's registry before the reply when ``heard_first``."""
+
+    def __init__(self, l3: _L3, volume: Path, registry: CollectionRegistry, *, heard_first: bool) -> None:
+        super().__init__(l3, volume, _stopped(stopped_file=0))
+        self.registry = registry
+        self.heard_first = heard_first
+
+    async def load_files(self, table: str, files: Sequence[LoadFile], **kwargs: Any) -> LoadResult:
+        named = named_delta_files().get(table)
+        if self.heard_first and named is not None:
+            await self.registry.apply_epoch_change(_stopped_record(named, _STOPPED_OUTCOME))
+        return await super().load_files(table, files, **kwargs)
+
+
+#: the record's outcome of a load stopped in its first file's first transaction (``_NOTHING_LANDED``'s)
+_STOPPED_OUTCOME: dict[str, int | None] = {
+    "rows_committed": 0,
+    "whole_files": 0,
+    "stopped_file": 0,
+    "stopped_file_rows": 0,
+    "rows_in_doubt": 0,
+    "not_started_from": 1,
+}
+
+
+def _stopped_record(file: str, outcome: Mapping[str, int | None] | None) -> EpochChange:
+    """the hub's record of a stopped load request, naming its file unconfirmed beside ``outcome``."""
+    return EpochChange(
+        table=_TABLE,
+        token="inc:2",
+        whole_table=True,
+        prefixes=[{"state": "VA"}],
+        delta_file=file,
+        delta_file_unconfirmed=True,
+        unconfirmed_outcome=None if outcome is None else dict(outcome),
+    )
+
+
+@pytest.mark.parametrize("record", ["heard_first", "heard_after", "no_outcome"])
+async def test_a_pods_kept_file_of_a_load_that_landed_nothing_is_swept_once_its_record_says_so(
+    _volume: Path, record: str
+) -> None:
+    """Flips if a pod keeps for ever the delta file of a load request that stopped with nothing landed (a file begun, 0
+    committed, none in doubt: sweep row R2's leak). Kept for the hub's record that names it unconfirmed, it was never
+    confirmed (no copy asks for a record saying nothing landed), never folded, so never deleted. Once that record says
+    nothing landed, heard before or after the reply, the file is an orphan and the sweep leaves nothing of the load on
+    the volume. A record that says no outcome (a hub whose 3tears records none) keeps it, for the writer's confirm."""
+    registry = CollectionRegistry()
+    registry.set_generation_source(_PodSource())
+    results = _Results(registry, DefaultCoreConfig(), None)
+    store = _StoppedRecordStore(_L3(), _volume, registry, heard_first=record == "heard_first")
+    results.l3_pool = store
+    file, rows = _export(store, "https://bucket/va-0.parquet", [_row("VA", 100, 1, "new", _LATER)])
+    with pytest.raises(RuntimeError):
+        await results.load_files(
+            [file],
+            columns=[name for name in _NAMES if name != "state"],
+            constants={"state": "VA"},
+            delta=LoadDelta(rows=[rows]),
+        )
+    ((name, saved),) = store.loads
+    assert name is not None and saved
+    if record != "heard_first":
+        assert name not in delta_files.OWN_DELTA_SAVES.orphans, "kept for its record until it is heard"
+        await registry.apply_epoch_change(_stopped_record(name, None if record == "no_outcome" else _STOPPED_OUTCOME))
+    orphan = record != "no_outcome"
+    assert (name in delta_files.OWN_DELTA_SAVES.orphans) is orphan
+    swept = delta_files.sweep_orphan_delta_files(
+        _volume, orphans=delta_files.OWN_DELTA_SAVES.orphans, named=(), retention="delete"
+    )
+    delta_files.OWN_DELTA_SAVES.swept(swept)
+    assert (_volume / name).exists() is not orphan, "nothing of the load is left on the volume"
+    # another process's record of the same shape touches no file this process does not hold
+    assert not delta_files.OWN_DELTA_SAVES.record_landed_nothing(f"{_TABLE}/another.arrow")
+    if not orphan:  # this process's state left as it was found
+        assert delta_files.OWN_DELTA_SAVES.record_landed_nothing(name)
+        delta_files.OWN_DELTA_SAVES.swept([name])
+
+
 def _refused() -> float:
     return REGISTRY.get_sample_value("copy_follower_partition_refused_total", {"table": _TABLE}) or 0.0
 
@@ -2300,7 +2381,8 @@ async def test_a_stopped_load_that_landed_nothing_is_confirmed_empty_with_no_l3_
     swept file sends the table to a recovery by key, or if the copy applies the request's own rows (L3 never took them).
     The copy applies nothing, waits for nothing and asks nothing (sweep row H2: every copy held the load's states and
     asked the writer every few seconds); asked anyway (a copy built before the rule), the writer writes the file again
-    empty and confirmed, reading nothing from L3, and tells its fold."""
+    empty and confirmed, reading nothing from L3, and hands it to its orphan sweep, never to its fold (sweep row R2's
+    leak: told to the fold it raced the sweep, and folded it shares no state, so nothing ever deleted it)."""
     monkeypatch.setattr(copy_follower, "FILE_POLL_SECONDS", 0.01, raising=False)
     answers, folds = list[str](), _Confirmed()
     world, writer_l3, recreator = _intent_world(None, answers, folds)
@@ -2330,7 +2412,11 @@ async def test_a_stopped_load_that_landed_nothing_is_confirmed_empty_with_no_l3_
     assert writer_l3.statements == 0
     assert read_delta_file_keys(_volume / file).confirmed
     assert read_delta_file(_volume / file).changes == []
-    assert answers[-1] == "recreated" and folds.told == [(_TABLE, file, stopped)]
+    assert answers[-1] == "recreated" and folds.told == [], "the fold is never told: the file holds nothing"
+    assert file in delta_files.OWN_DELTA_SAVES.orphans, "the writer's own empty file is the sweep's"
+    swept = delta_files.sweep_orphan_delta_files(_volume, orphans=[file], named=(), retention="delete")
+    delta_files.OWN_DELTA_SAVES.swept(swept)
+    assert not (_volume / file).exists(), "nothing of the load is left where the fold deletes"
 
 
 async def test_a_stopped_load_that_landed_nothing_ends_the_wait_for_its_intent_with_no_ask(

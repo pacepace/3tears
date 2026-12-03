@@ -1324,7 +1324,8 @@ class DeltaFolds:
                 # sweep rows H2, F1 and F4, 2026-12-03) changed no row: never folded (its file holds rows L3 never
                 # took) and never waited for, so no full lists it open, no state is held back for it and no recovery
                 # reads it. Confirmed empty already (the writer's answer to an ask), it is folded below as any
-                # confirmed file, holding nothing; confirmed after this, the writer tells the fold as for any
+                # confirmed file, holding nothing; confirmed after this, it is handed to the orphan sweep, never to
+                # the fold (delta_recreate's "A stopped load known to have landed nothing")
                 landed_nothing = [file for file in waiting if _landed_nothing(newest[file])]
                 if landed_nothing:
                     log.warning(

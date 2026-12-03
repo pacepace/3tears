@@ -4582,6 +4582,9 @@ class SchemaBackedCollection(BaseCollection[EntityT], Generic[EntityT]):
                 # the request names its file: the broker's epoch record of it does, and so does this process's own
                 # advance on a direct pool (decision 11: saved before the request's commits)
                 landed = False
+                # kept for the broker's record though its answer says nothing of it landed: an orphan once that
+                # record says so too (OWN_DELTA_SAVES.record_landed_nothing; sweep row R2's leak)
+                nothing_landed = False
                 try:
                     with (
                         naming_delta_files(named),
@@ -4606,6 +4609,7 @@ class SchemaBackedCollection(BaseCollection[EntityT], Generic[EntityT]):
                             if named:
                                 # kept (named by an unconfirmed record), or an orphan for the sweep
                                 landed = await self._after_failed_request(named, reach, answers, exc)
+                                nothing_landed = landed and bool(answers) and answers[-1].nothing_landed
                             raise
                         may_have_landed[sent] = result.row_count > 0
                         if delta is not None:
@@ -4622,8 +4626,9 @@ class SchemaBackedCollection(BaseCollection[EntityT], Generic[EntityT]):
                 finally:
                     if named:
                         # a request that failed is kept when a record names its file unconfirmed (the writer confirms
-                        # it from L3), else an orphan for the sweep
-                        OWN_DELTA_SAVES.settled(list(named.values()), landed=landed)
+                        # it from L3), else an orphan for the sweep; one whose answer says nothing landed is kept
+                        # only until its record says so too
+                        OWN_DELTA_SAVES.settled(list(named.values()), landed=landed, nothing_landed=nothing_landed)
                 if on_commit is not None and named:
                     # only here, after the request and its advance landed: a request that raised hands nothing
                     _hand_commit(on_commit, named, {**reply_generations_since(before), **advanced})
@@ -4705,7 +4710,10 @@ class SchemaBackedCollection(BaseCollection[EntityT], Generic[EntityT]):
           file begun (its first transaction may have written the load's intent record before its COMMIT failed). Only
           an outcome naming no file begun and nothing landed, or a hub naming no outcome and no row committed (today's
           reading), makes it an orphan (sweep row R2, 2026-12-03: an intent or a COMMIT in doubt with 0 rows committed
-          named a file this process swept, and the writer's confirm of it became a recovery by key).
+          named a file this process swept, and the writer's confirm of it became a recovery by key). A file kept so
+          whose answer says nothing landed (none committed, none in doubt: a file begun) becomes an orphan once the
+          record says the same (:meth:`~threetears.core.collections.delta_files._OwnDeltaSaves.record_landed_nothing`,
+          heard by the registry): no record can need its rows then, and nothing else would ever delete it.
         - A pod with no answer (a cancel, a lost reply): no record is written here; the broker records the request if
           it goes on to commit (decision 26). Counted and logged.
 
