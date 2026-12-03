@@ -6,6 +6,44 @@ packages (bumped in lock-step).
 
 ## Unreleased
 
+### core: a file set version can clear key prefixes, applied before its rows
+
+**New:** `FileSetWriter.write_version(..., cleared={table: [prefixes, ...]})` says that every key of a table starting
+with given values is gone: each prefix the key's first `k` columns, one a row (`arrow_keys.checked_prefixes`' form,
+any leading slice, several per table, `pyarrow.Table` or `SegmentRows`), or a table of no column for the empty prefix
+(every row of the table cleared: a reset, the change's own rows after it). A version applies its clears, then its
+deletes, then its upserts. For a change that removed a key range whose keys are no longer in the caller's copy, so no
+delete marker can name them, and repaired as that change alone, never by a new full.
+
+**Format (expand):** in a delta or bundle, before a table's rows stream, one stream per prefix width, schema metadata
+`{table, clears: "true"}`, its columns the key's first `k` columns as declared, one prefix a row, sorted, each once; the
+empty prefix is a stream of no column and no row, `{table, clears: "all"}`. The rows stream is unchanged. A file with a
+clear is listed as `md` / `mb1` / `mb2` (a bundle over one is marked too; `FILE_SET_KINDS` names every kind), and a
+`live.json` or record naming a marked file is format 2. A chain with no clear is written exactly as before (format 1,
+the same bytes). Bundles and a full rebuilt by merge fold clears in order: a newer file's clears remove the older
+files' rows and markers under them, the fold carries every clear before its rows, and the empty prefix holds every
+other.
+
+**Changed:** a key both deleted and written in one version is written (deletes apply before upserts); before, the
+write was refused.
+
+**Old readers:** the SDK's `files.ts` from before this refuses a listing with a kind it does not know, the whole cut
+(`reportFiles` answers null), so such a page stays on the rows it is served until a newer full drops the marked file
+from the chain; a 3tears writer from before this refuses a format-2 `live.json` (`_read_json`), so it can never bundle
+or cover past a marked file. Order: the SDK's web-report (it reads `md`/`mb1`/`mb2` and applies clears) and this 3tears
+on every pod writing or serving the set, then the caller passes `cleared`; the server of the files must accept the
+three kinds (`FILE_SET_KINDS`).
+
+**Cost:** a clear's file is the version's rows plus one small stream per width: a 200-row write-back of one cleared
+group, in a cut whose other table holds 100,000 rows, is 5,888 bytes (5,496 for the same rows without the clear, 392
+for the prefix stream; the empty prefix's stream 160); the cut's full is 1.81 MB. Shared vectors
+(`packages/core/tests/unit/collections/file_set_clears_vectors.json`, the writer's bytes and the truth) are read by
+the SDK's `web-report` tests from a copy.
+
+**Consumers:** the reports pod's update files (`src/aibots_reports/pod/update_files.py`) pass `cleared`;
+`src/aibots_reports/pod/file_tools.py` serves the three marked kinds (its own `FILE_KINDS` lacks them; take
+`FILE_SET_KINDS`).
+
 ### core: every row of a group, read by key from a copy's parts
 
 **New:** `arrow_keys.rows_at_prefixes(held, prefixes, key, casts=...)` finds every row whose key starts with an asked
