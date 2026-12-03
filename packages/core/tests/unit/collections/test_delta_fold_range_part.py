@@ -10,6 +10,7 @@ worker process, its rows and version as they were, and every copy that asks shar
 from __future__ import annotations
 
 import asyncio
+import inspect
 import json
 import logging
 from collections.abc import AsyncIterator
@@ -276,10 +277,12 @@ class _InProcess:
     owed a rebuild (its ``fresh``): what a round meets when a copy's ask lands while the table's rebuild is owed."""
 
     async def run(self, fn: Any, *args: Any) -> Any:
-        called = list(args)
-        if called[14]:
-            called[8] = (_TABLE,)
-        return fn(*called)
+        # bound by name, never by position: a reordered parameter of fold_round cannot change what is set or read
+        assert fn is fold_round, f"only fold rounds run on this worker, got {fn!r}"
+        called = inspect.signature(fn).bind(*args)
+        if called.arguments.get("ranging"):
+            called.arguments["fresh"] = (_TABLE,)
+        return fn(*called.args, **called.kwargs)
 
     async def close(self) -> None:
         return None

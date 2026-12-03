@@ -531,7 +531,7 @@ taken from the notes) is no longer needed once this lands, since nothing expires
     alone, which dropped a piece whose highest run was not one still to load.
     **Amended (Pace, 2026-12-03): the hold is bounded, a state at a time.** Stale is acceptable, missing never, and
     nothing waits for ever. The hold ended only at a cut, a refusal or `unranged`, while the copy applied no log change
-    to any table (`_run_pass` takes `_back_fill` while any state waits). Three writers held it for ever: a 0.96.5
+    to any table (`CopyFollower.catch_up` takes `_back_fill` while any state waits). Three writers held it for ever: a 0.96.5
     writer whose `DeltaRecreator` has no `fulls` wired (or does not list the table) refuses the full's ask with
     `_RefusedError`, which the forward frames back and the copy hears as `failed`, never as an older writer (reports
     wires `fulls=` on main and develop, so not reports' case); a 0.96.6 writer whose fold rounds keep failing answers

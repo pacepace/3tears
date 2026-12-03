@@ -362,7 +362,10 @@ run range (`FullPart.cut_by_run`, new).
 doubling waits up to and including the first at the longest of `retry_waits`, with `RETRY_WAITS` 8 asks over 123 s.
 Not cut by then (a writer answering `failed`, `no_writer` or `ranging` every time, or a 0.96.5 writer with no `fulls`
 wired, whose refusal the copy hears as `failed`), the state's part loads whole as for an older writer, counted
-`why=gave_up` once and said in one WARNING naming each state, its runs, its asks and the last answer. While any state
+`why=gave_up` once and said in one WARNING naming each state, its runs, its asks, the last answer and what happened
+to it (`planned`: `whole`, or `nothing_owed` when the current full holds no row of the state: L3 held none at that
+full's version, and the log's catch-up applies every change since). That no-part line is a WARNING, no longer an ERROR
+saying runs were not back filled: none are owed. A stopped copy sets the held gauge to 0. While any state
 is held the copy applies no log change; the bound caps that too. The writer answers every ask a round takes: a skipped
 ask (its table owed a rebuild, no such table or part, a round that published nothing) is said at INFO with why and
 counted `skipped`, no longer `rewrite`; `rewrite` is counted when the round rewrote the part. An asked state the same

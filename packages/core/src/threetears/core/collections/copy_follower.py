@@ -5595,7 +5595,8 @@ class CopyFollower:
         :ptype part: FullPart | None
         :param lost: the state's runs still to load (``volume_fulls.START_PLAN_SCHEMA``)
         :ptype lost: pyarrow.Table
-        :return: the plan, none of it newest; None when the current full holds no part of the state (said at ERROR)
+        :return: the plan, none of it newest; None when the current full holds no part of the state: no older run of
+            it is owed (said at WARNING, the why at the line)
         :rtype: pyarrow.Table | None
         :raises FileNotFoundError: when the part is not on the volume
         """
@@ -5608,9 +5609,21 @@ class CopyFollower:
             )
         )
         if found is None:
-            log.error(
-                "a copy's back fill met a part a newer full swept, and the current full holds no part of its state "
-                "it can take runs from; its older runs are not back filled",
+            # WHY nothing is owed, so nothing is missing (2026-12-03, traced through delta_fold): every manifest a
+            # writer publishes carries every table of the one before (``dict(current.tables)`` in each publisher), and
+            # a fold round always leaves a part for a state it folds (empty when its rows were deleted). A state has
+            # NO part only when L3 held no row of it the keep rule keeps at the newer full's version: a rebuild from L3
+            # (``_parts_of_rows``), a recovery that replaced the state (decision 31), or a reset published empty. So
+            # every run ``lost`` names was deleted (or reset) after the full the copy started from. The copy's log
+            # catch-up starts at that full's marks, after this back fill (never a gap: a lost epoch leaves the copy
+            # behind until the log is put back), and applies each of those changes: a delete of a row the copy never
+            # loaded takes nothing, and every row written since comes through the log. Loading the older runs would
+            # only load rows the log then deletes. Tested: test_copy_start_newest_first, a state a newer full holds no
+            # part of, at the hold's bound.
+            log.warning(
+                "a copy's back fill met a part a newer full swept, and the current full holds no row of its state: "
+                "L3 held none at that full's version (deleted, reset, or rebuilt without it), so no older run of it "
+                "is owed; the log's catch-up from the start's full applies every change since",
                 extra={"extra_data": {"table": name, "scope": scope, "runs": lost.num_rows}},
             )
             return None
@@ -5781,6 +5794,9 @@ class CopyFollower:
                                     "runs": int(lost.num_rows),
                                     "asks": bounded[0],
                                     "last_answer": bounded[1],
+                                    # what happened to it: its part loaded whole, or nothing, the current full holding
+                                    # no row of it (no older run owed, _whole_part_runs says why)
+                                    "planned": "whole" if found is not None else "nothing_owed",
                                 }
                             )
                     else:
@@ -5790,8 +5806,10 @@ class CopyFollower:
                 moved.append(((table, scope), found))
             if given:
                 log.warning(
-                    "the writer did not cut swept states' parts by run within the hold's bound: each is loaded whole, "
-                    "as for an older writer (stale, never missing), and the copy's log catch-up waits no longer for it",
+                    "the writer did not cut swept states' parts by run within the hold's bound: each state's "
+                    "'planned' says what happened to it: 'whole', its part loaded whole as for an older writer (stale, "
+                    "never missing); 'nothing_owed', the current full holds no row of it, so no older run is owed. "
+                    "The copy's log catch-up waits no longer for them",
                     extra={"extra_data": {"states": given, "waiting": len(self._range_waits) - len(given)}},
                 )
             if not moved:
@@ -9423,6 +9441,8 @@ class CopyFollower:
         if self._range_task is not None:
             self._range_task.cancel()
             self._range_task = None
+        # a stopped copy holds no state for the writer's cut: its gauge reads 0, never the count at the stop
+        self._set_range_waits(frozen())
         self._status.phase = FollowerPhase.STOPPED
 
     # --- reading ---------------------------------------------------------------------------------

@@ -926,3 +926,100 @@ async def test_the_hold_s_bound_is_a_state_s_own_and_a_state_cut_meanwhile_is_re
         )
         assert part.cut_by_run
         _ends_holding_the_full(world)
+
+
+class _EmptiedAtBound(_NeverCuts):
+    """a writer that never cuts a held part (every ask ``failed``) and, at the bound's ask of the first state asked,
+    publishes a newer full holding no part of that state: L3 held no row of it at that full's version (its rows
+    deleted, a reset, a rebuild without it). The state emptied is kept."""
+
+    def __init__(self, volume: Path) -> None:
+        super().__init__(volume, "failed")
+        self.emptied: str | None = None
+
+    async def ranged_part(self, table: str, scope: str) -> str:
+        answer = await super().ranged_part(table, scope)
+        if scope == self.first and sum(1 for _, _, asked in self.asks if asked == scope) == _SHORT_BOUND:
+            await asyncio.to_thread(self._empty, table, scope)
+            self.emptied = scope
+        return answer
+
+    def _empty(self, table: str, scope: str) -> None:
+        manifest = current_full_manifest(self.volume)
+        assert manifest is not None
+        entry = manifest.tables[table]
+        kept = FullTable(version=entry.version, parts=tuple(part for part in entry.parts if part.scope != scope))
+        publish_full_manifest(self.volume, term=1, tables={**manifest.tables, table: kept})
+
+
+class _NoPart(logging.Handler):
+    """the copy's lines saying the current full holds no row of a held state, with their levels."""
+
+    def __init__(self) -> None:
+        super().__init__(logging.INFO)
+        self.levels: list[int] = []
+
+    def emit(self, record: logging.LogRecord) -> None:
+        said = record.getMessage()
+        if "a newer full swept" in said and (
+            "holds no part of its state" in said or "holds no row of its state" in said
+        ):
+            self.levels.append(record.levelno)
+
+
+async def test_the_give_up_warning_says_what_happened_to_each_state_when_the_current_full_holds_no_part_of_one(
+    _volume: Path,
+) -> None:
+    """Flips if the hold's give-up WARNING says a state was loaded whole when the current full holds no part of it
+    (no older run of it is owed: L3 held no row of it at that full's version), or that path is said at ERROR as data
+    lost: each state given up on is named with what happened to it, ``whole`` or ``nothing_owed``; the state with no
+    part is not counted a fallback; the held gauge is back at 0, and every other state ends holding every row."""
+    cutter = _EmptiedAtBound(_volume)
+    gave_up = _GaveUp()
+    no_part = _NoPart()
+    logger = logging.getLogger(copy_follower.__name__)
+    logger.addHandler(gave_up)
+    logger.addHandler(no_part)
+    before = _fallbacks("gave_up")
+    try:
+        async with _World(_volume, recreate=cutter, retry_waits=_SHORT_WAITS) as world:
+            lost, _staged, _passes = await _swept_unranged_and_caught_up(world, _volume, pause=0.002)
+            states = sorted({f"state:{state}" for state, _ in lost})
+            assert len(states) >= 2, f"two states must wait: {states}"
+            assert cutter.emptied == states[0], (cutter.emptied, states)
+            assert len(gave_up.records) == 1, f"{len(gave_up.records)} WARNINGs: one a hold"
+            planned = {each["scope"]: each["planned"] for each in getattr(gave_up.records[0], "extra_data")["states"]}
+            assert planned == {scope: "nothing_owed" if scope == states[0] else "whole" for scope in states}, planned
+            assert no_part.levels == [logging.WARNING], f"the no-part line's levels: {no_part.levels}"
+            assert _fallbacks("gave_up") - before == len(states) - 1, "a state with no part loads nothing: no fallback"
+            assert _held_gauge() == 0
+            emptied = states[0].removeprefix("state:")
+            held = world.held()
+            for table in _TABLES:
+                truth = _truth(table.name)
+                keep = pc.not_equal(truth["state"], emptied)
+                mine = pc.not_equal(held[table.name]["state"], emptied)
+                assert _keys(held[table.name].filter(mine), table) == _keys(truth.filter(keep), table), (
+                    f"{table.name}: a state other than the emptied one ends short"
+                )
+    finally:
+        logger.removeHandler(gave_up)
+        logger.removeHandler(no_part)
+
+
+async def test_a_copy_stopped_while_states_wait_for_the_writer_s_cut_reads_0_on_the_held_gauge(
+    _volume: Path,
+) -> None:
+    """Flips if a copy stopped while swept states wait for the writer's cut leaves
+    ``copy_follower_ranged_part_held_states`` at the count it held: a stopped copy holds no state."""
+    cutter = _NeverCuts(_volume, "failed")
+    async with _World(_volume, recreate=cutter, retry_waits=(30.0, 60.0)) as world:
+        await world.follower.catch_up()
+        assert "back filling" in world.follower.status().detail, "the back fill ended before the sweep"
+        await asyncio.to_thread(_swept_lsf, _volume, _OLDER_ORDER)
+        for _ in range(200):
+            await world.follower.catch_up()
+            if _held_gauge() > 0:
+                break
+        assert _held_gauge() > 0, "no state waited for the writer's cut"
+    assert _held_gauge() == 0, f"the stopped copy's gauge reads {_held_gauge()}"
