@@ -1,0 +1,322 @@
+"""the two reads a maker of changes sized to the change needs from the pipeline's delta files: each commit's file of a
+table between two positions, from the epoch log (never a directory listing); and a file's moved keys, states, delete
+flags and cleared prefixes, decoding no other column.
+
+Why: the reports' browser delta is made from the pipeline's delta files, sized to the change
+(``design-frontend-full-and-delta-loads.md``, "Rework: how the browser files are made"). The contract this pins:
+
+- the range read answers each record of the table in the range, oldest first, from-exclusive and to-inclusive, with
+  its file, whether it is confirmed, superseded, whole-table and a reset; a range past the log's retention says
+  ``aged_out`` and holds no records, a range with a gap says ``incomplete`` and holds none; it walks the log once,
+  over the range alone, and lists no directory;
+- the keys read answers only the key columns, the state column and the delete flag, typed, and the prefixes; a payload
+  column is never decoded (a payload made invalid under a good checksum still reads); a bad trailer is refused.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import os
+import pickle
+from collections.abc import Sequence
+from pathlib import Path
+from typing import Any
+
+import pytest
+
+pa = pytest.importorskip("pyarrow")
+pa_ipc = pytest.importorskip("pyarrow.ipc")
+
+from threetears.core.collections.delta_files import (  # noqa: E402
+    DeltaFileUnreadableError,
+    TableDelta,
+    read_delta_key_rows,
+    read_delta_table,
+    write_delta_file,
+)
+from threetears.core.collections.epoch_change import (  # noqa: E402
+    RESET_REASON,
+    ChangedRow,
+    EpochChange,
+    EpochWalk,
+    delta_file_range,
+    delta_file_ranges,
+)
+from threetears.core.collections.schema_backed import BIGINT_TYPE, STRING_TYPE, Column, rail_arrow_types  # noqa: E402
+
+_T, _OTHER = "results", "tallies"
+_INC = "inc"
+
+# --- the range read ------------------------------------------------------------------------------------------------
+
+
+class _Log:
+    """an epoch log keeping every table's records at one sequence, as the broker's does (a table's epochs have other
+    tables' between them), its oldest ``first`` held (retention took the ones before). Counts each read and every
+    record a walk touched."""
+
+    def __init__(self) -> None:
+        self.records: dict[int, EpochChange] = {}
+        self.seq = 0
+        self.first = 1
+        self.lost: set[int] = set()
+        self.walks: list[tuple[str, str, str]] = []
+        self.single_reads = 0
+        self.touched: list[int] = []
+
+    def token(self, seq: int) -> str:
+        return f"{_INC}:{seq}"
+
+    def add(self, table: str, **fields: Any) -> str:
+        self.seq += 1
+        token = self.token(self.seq)
+        self.records[self.seq] = EpochChange(table=table, token=token, **fields)
+        return token
+
+    def commit(self, table: str, file: str | None, keys: Sequence[str] = ("VA", "1")) -> str:
+        return self.add(table, rows=[ChangedRow(ids=list(keys))], delta_file=file)
+
+    async def change(self, table_name: str, token: str) -> EpochChange | None:
+        self.single_reads += 1
+        record = self.records.get(int(token.rpartition(":")[2]))
+        return record if record is not None and record.table == table_name else None
+
+    async def changes_after(self, table_name: str, after: str, upto: str) -> EpochWalk:
+        self.walks.append((table_name, after, upto))
+        low, high = int(after.rpartition(":")[2]), int(upto.rpartition(":")[2])
+        complete = self.first <= low + 1
+        changes = []
+        for seq in range(max(low + 1, self.first), high + 1):
+            self.touched.append(seq)
+            if seq in self.lost:
+                complete = False
+                continue
+            record = self.records.get(seq)
+            if record is not None and record.table == table_name:
+                changes.append(record)
+        if not complete:
+            reason = "aged_out" if self.first > low + 1 else "record_missing"
+            return EpochWalk(changes=tuple(changes), complete=False, first_missing=self.token(low + 1), reason=reason)
+        return EpochWalk(changes=tuple(changes), complete=True)
+
+
+async def test_the_range_read_answers_the_tables_records_in_order_after_one_position_and_up_to_another() -> None:
+    """Flips if the range includes the record at ``after`` or leaves out the one at ``upto``, answers another table's
+    record, or answers them out of commit order: a browser delta would repeat a commit, miss one, or apply two in the
+    wrong order."""
+    log = _Log()
+    files = [f"{_T}/v{n}-a.arrow" for n in range(1, 6)]
+    tokens = []
+    for file in files:
+        tokens.append(log.commit(_T, file))
+        log.commit(_OTHER, f"{_OTHER}/x{len(tokens)}.arrow")
+    answer = await delta_file_range(log, _T, tokens[0], tokens[3])
+    assert answer.outcome == "complete" and answer.reason is None
+    assert [record.token for record in answer.records] == tokens[1:4]
+    assert [record.file for record in answer.records] == files[1:4]
+    assert all(record.confirmed and not record.whole_table and not record.reset for record in answer.records)
+    empty = await delta_file_range(log, _T, tokens[2], tokens[2])
+    assert empty.outcome == "complete" and empty.records == ()
+
+
+async def test_a_reset_a_load_and_a_commit_too_big_to_list_are_each_named_for_what_they_are() -> None:
+    """Flips if a reset reads as an ordinary commit (a reader would extend a chain over a table whose old files no
+    longer describe it), a load's key prefixes read as a reset (a full where a delta does), or a commit too big to list
+    is not marked (its keys are only in its file)."""
+    log = _Log()
+    start = log.commit(_T, f"{_T}/a.arrow")
+    reset = log.add(_T, whole_table=True, reason=RESET_REASON)
+    older = log.add(_T, whole_table=True)
+    load = log.add(_T, whole_table=True, prefixes=[{"state": "IL"}], delta_file=f"{_T}/load.arrow")
+    big = log.add(_T, keys_unknown=True, delta_file=f"{_T}/big.arrow")
+    records = {record.token: record for record in (await delta_file_range(log, _T, start, big)).records}
+    assert records[reset].reset and records[reset].whole_table and records[reset].file is None
+    assert records[older].reset, "an older writer's whole table naming no reach is a reset"
+    assert records[load].whole_table and not records[load].reset and records[load].file == f"{_T}/load.arrow"
+    assert records[big].keys_unknown and not records[big].whole_table and records[big].file == f"{_T}/big.arrow"
+
+
+async def test_an_unconfirmed_file_is_named_unconfirmed_and_an_intent_superseded_in_the_range_is_marked() -> None:
+    """Flips if a load's unconfirmed file reads as confirmed (a browser delta made from rows L3 may never have taken),
+    or an intent that a later record in the range names the file of is not marked superseded (a reader would stop
+    before it for ever, as the copies once waited on 1,627 such intents)."""
+    log = _Log()
+    start = log.commit(_T, f"{_T}/a.arrow")
+    prefixes = [{"state": "IL"}]
+    intent = log.add(
+        _T,
+        whole_table=True,
+        prefixes=prefixes,
+        delta_file=f"{_T}/load.arrow",
+        delta_file_unconfirmed=True,
+        unconfirmed_writer="write-ledger.hub.1",
+    )
+    landed = log.add(_T, whole_table=True, prefixes=prefixes, delta_file=f"{_T}/load.arrow")
+    failed = log.add(
+        _T, whole_table=True, prefixes=prefixes, delta_file=f"{_T}/failed.arrow", delta_file_unconfirmed=True
+    )
+    records = {record.token: record for record in (await delta_file_range(log, _T, start, failed)).records}
+    assert not records[intent].confirmed and records[intent].superseded
+    assert records[landed].confirmed and not records[landed].superseded
+    assert not records[failed].confirmed and not records[failed].superseded, "a reader stops before it"
+
+
+async def test_a_range_past_the_logs_retention_says_aged_out_and_one_with_a_gap_says_incomplete_holding_nothing() -> (
+    None
+):
+    """Flips if a range whose start the log's retention passed answers the records it still holds (a browser delta
+    made from part of the change), or raises a bare error rather than saying ``aged_out``; or a range with a lost
+    record answers around the gap."""
+    log = _Log()
+    tokens = [log.commit(_T, f"{_T}/f{n}.arrow") for n in range(6)]
+    log.first = 4
+    aged = await delta_file_range(log, _T, tokens[1], tokens[5])
+    assert aged.outcome == "aged_out" and aged.records == () and aged.reason == "aged_out"
+    assert aged.first_missing == tokens[2]
+    log.first = 1
+    log.lost = {4}
+    gap = await delta_file_range(log, _T, tokens[1], tokens[5])
+    assert gap.outcome == "incomplete" and gap.records == () and gap.reason == "record_missing"
+
+
+async def test_the_range_read_walks_the_log_once_over_the_range_alone_and_lists_no_directory(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """Flips if the range read lists a directory (the volume's, or any), reads a record one at a time, or touches a
+    record outside the range asked: the work would be the log's or the volume's size, not the change's."""
+    log = _Log()
+    tokens = [log.commit(_T, f"{_T}/f{n}.arrow") for n in range(10)]
+
+    def listed(*_: Any, **__: Any) -> Any:
+        raise AssertionError("a directory was listed")
+
+    for name in ("listdir", "scandir", "walk"):
+        monkeypatch.setattr(os, name, listed)
+    for name in ("iterdir", "glob", "rglob"):
+        monkeypatch.setattr(Path, name, listed)
+    monkeypatch.setenv("THREETEARS_DELTA_FILES_DIR", str(tmp_path))
+    answer = await delta_file_range(log, _T, tokens[2], tokens[5])
+    assert [record.token for record in answer.records] == tokens[3:6]
+    assert log.walks == [(_T, tokens[2], tokens[5])], "one walk of the range"
+    assert log.single_reads == 0
+    assert log.touched == [4, 5, 6], "no record outside the range read"
+
+
+async def test_several_tables_are_read_each_over_its_own_positions() -> None:
+    """Flips if the tables' ranges are mixed up or answered out of the order given."""
+    log = _Log()
+    ours = [log.commit(_T, f"{_T}/f{n}.arrow") for n in range(3)]
+    theirs = [log.commit(_OTHER, f"{_OTHER}/f{n}.arrow") for n in range(3)]
+    answers = await delta_file_ranges(log, {_OTHER: (theirs[0], theirs[2]), _T: (ours[1], ours[2])})
+    assert [answer.table for answer in answers] == [_OTHER, _T]
+    assert [record.file for record in answers[0].records] == [f"{_OTHER}/f1.arrow", f"{_OTHER}/f2.arrow"]
+    assert [record.file for record in answers[1].records] == [f"{_T}/f2.arrow"]
+
+
+# --- the keys-only read --------------------------------------------------------------------------------------------
+
+_COLUMNS = (
+    Column(name="state", column_type=STRING_TYPE),
+    Column(name="geo_id", column_type=BIGINT_TYPE),
+    Column(name="votes", column_type=BIGINT_TYPE),
+    Column(name="payload", column_type=STRING_TYPE),
+)
+_TYPES = rail_arrow_types(_COLUMNS)
+_PAYLOAD = "Z" * 200_000
+
+
+def _row(state: str, geo_id: int, votes: int, payload: str = "small") -> dict[str, Any]:
+    return {"state": state, "geo_id": geo_id, "votes": votes, "payload": payload}
+
+
+def _poisoned(path: Path) -> None:
+    """make the payload's text invalid UTF-8 under a good checksum: a reader that decodes and validates the payload
+    column fails; one that never decodes it does not."""
+    body = path.read_bytes()[: -(32 + len(b"3tsha256"))]
+    at = body.index(_PAYLOAD[:1000].encode())
+    poisoned = body[:at] + b"\xff\xfe" + body[at + 2 :]
+    path.write_bytes(poisoned + hashlib.sha256(poisoned).digest() + b"3tsha256")
+
+
+def test_the_keys_read_decodes_only_the_key_state_and_delete_columns_never_the_payload(tmp_path: Path) -> None:
+    """Flips if the keys read decodes a column it does not answer: a file whose payload column is made invalid under a
+    good checksum still reads (the full read refuses it), and the answer holds the three columns asked alone, a small
+    share of the file's bytes."""
+    delta = TableDelta(name=_T, types=_TYPES, key=("state", "geo_id"))
+    delta.rows([_row("VA", n, n, _PAYLOAD) for n in range(20)], ["state", "geo_id", "votes", "payload"])
+    name = write_delta_file(tmp_path, delta, "big")
+    _poisoned(tmp_path / name)
+    with pytest.raises(DeltaFileUnreadableError):
+        read_delta_table(tmp_path / name, table=_T)
+    read = read_delta_key_rows(tmp_path / name, state_column="state", table=_T)
+    assert read.rows.column_names == ["state", "geo_id", "_3tears_deleted"]
+    assert read.rows.num_rows == 20
+    assert read.rows.nbytes < (tmp_path / name).stat().st_size / 1000
+
+
+def test_the_keys_read_answers_each_rows_key_state_and_delete_flag_typed_in_the_files_order(tmp_path: Path) -> None:
+    """Flips if a delete reads as a write (the browser would keep a deleted row), a key's rows are reordered (its last
+    word is lost), or the keys come back as text rather than typed as the copy holds them (no read by key would match)."""
+    delta = TableDelta(name=_T, types=_TYPES, key=("state", "geo_id"))
+    delta.rows([_row("VA", 2, 20), _row("IL", 1, 10)], ["state", "geo_id", "votes"])
+    delta.deletes([("VA", 2), ("VA", 9)])
+    name = write_delta_file(tmp_path, delta, "mixed")
+    read = read_delta_key_rows(tmp_path / name, state_column="state", table=_T)
+    assert read.table == _T and read.write == "mixed" and read.key == ("state", "geo_id") and not read.confirmed
+    assert read.rows.schema.field("geo_id").type == pa.int64()
+    assert read.rows.to_pylist() == [
+        {"state": "IL", "geo_id": 1, "_3tears_deleted": False},
+        {"state": "VA", "geo_id": 2, "_3tears_deleted": False},
+        {"state": "VA", "geo_id": 2, "_3tears_deleted": True},
+        {"state": "VA", "geo_id": 9, "_3tears_deleted": True},
+    ]
+    assert read.prefixes == ()
+
+
+def test_a_table_keyed_without_its_state_has_its_deletes_state_from_the_scope_column(tmp_path: Path) -> None:
+    """Flips if, for a table whose key does not name the state (decision 27's ``delta_scope``), the keys read leaves the
+    state column out or a delete marker comes back stateless: the maker could not tell which state's cut a delete
+    belongs to."""
+    delta = TableDelta(name=_T, types=_TYPES, key=("geo_id",), scope_column="state")
+    delta.rows([_row("VA", 1, 10)], ["state", "geo_id", "votes"])
+    delta.deletes([(7,)], scope="IL")
+    name = write_delta_file(tmp_path, delta, "scoped")
+    read = read_delta_key_rows(tmp_path / name, state_column="state", table=_T)
+    assert read.rows.column_names == ["geo_id", "state", "_3tears_deleted"]
+    assert read.rows.to_pylist() == [
+        {"geo_id": 1, "state": "VA", "_3tears_deleted": False},
+        {"geo_id": 7, "state": "IL", "_3tears_deleted": True},
+    ]
+    keys_only = read_delta_key_rows(tmp_path / name, state_column=None, table=_T)
+    assert keys_only.rows.column_names == ["geo_id", "_3tears_deleted"]
+
+
+def test_the_keys_read_answers_the_files_prefix_clears_and_pickles_for_a_worker(tmp_path: Path) -> None:
+    """Flips if a load's or a clear's prefixes are not answered (the maker would keep every row the load replaced), or
+    the answer cannot cross a process boundary (the read runs in a worker process)."""
+    delta = TableDelta(name=_T, types=_TYPES, key=("state", "geo_id"))
+    delta.clears([{"state": "IL"}])
+    delta.rows([_row("IL", 100, 1)], ["state", "geo_id", "votes"])
+    name = write_delta_file(tmp_path, delta, "load")
+    read = read_delta_key_rows(tmp_path / name, state_column="state", table=_T)
+    assert read.prefixes == ({"state": "IL"},)
+    assert pickle.loads(pickle.dumps(read)) == read  # noqa: S301 - the test's own bytes
+
+
+def test_the_keys_read_refuses_a_bad_trailer_another_tables_file_and_a_missing_state_column(tmp_path: Path) -> None:
+    """Flips if a damaged file (one byte flipped), another table's file, or a state column the file lacks reads as a
+    change rather than :class:`DeltaFileUnreadableError`."""
+    delta = TableDelta(name=_T, types=_TYPES, key=("state", "geo_id"))
+    delta.rows([_row("VA", 1, 10)], ["state", "geo_id", "votes"])
+    name = write_delta_file(tmp_path, delta, "flipped")
+    path = tmp_path / name
+    damaged = bytearray(path.read_bytes())
+    damaged[len(damaged) // 2] ^= 0xFF
+    path.write_bytes(bytes(damaged))
+    with pytest.raises(DeltaFileUnreadableError, match="checksum"):
+        read_delta_key_rows(path, state_column="state", table=_T)
+    good = tmp_path / write_delta_file(tmp_path, delta, "good")
+    with pytest.raises(DeltaFileUnreadableError):
+        read_delta_key_rows(good, state_column="state", table=_OTHER)
+    with pytest.raises(DeltaFileUnreadableError):
+        read_delta_key_rows(good, state_column="join_state_code", table=_T)

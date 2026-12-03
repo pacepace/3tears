@@ -98,7 +98,7 @@ import re
 
 from collections.abc import Iterable, Mapping, Sequence
 from datetime import UTC, datetime, timedelta
-from typing import TYPE_CHECKING, Any, Final, Protocol, runtime_checkable
+from typing import TYPE_CHECKING, Any, Final, Literal, Protocol, runtime_checkable
 
 from dataclasses import dataclass
 
@@ -119,6 +119,10 @@ __all__ = [
     "WholeReach",
     "key_text",
     "ChangedRow",
+    "DeltaFileRange",
+    "DeltaFileRecord",
+    "delta_file_range",
+    "delta_file_ranges",
     "EpochChange",
     "EpochChangeReader",
     "EpochLogExtent",
@@ -788,6 +792,145 @@ async def walk_by_count(reader: EpochChangeReader, table_name: str, after: str, 
             continue
         changes.append(change)
     return EpochWalk(changes=tuple(changes), complete=missing is None, first_missing=missing)
+
+
+@dataclass(frozen=True, slots=True)
+class DeltaFileRecord:
+    """one commit's record of one table, as a reader of its delta files needs it: which file, and whether it may be
+    read as the change yet.
+
+    Nothing here says whether the writer recreated the file (``delta_recreate``): a recreate rewrites it under the same
+    name and changes no record, so the log cannot tell. A failed load's file rewritten from L3 is told by the file
+    itself (:attr:`~threetears.core.collections.delta_files.DeltaKeyRows.confirmed`).
+
+    :ivar token: the epoch, ``{incarnation}:{N}``
+    :ivar file: the commit's delta file, under the delta files' directory (``<table>/<write id>.arrow``); None when the
+        record names none (a table that does not opt in, an older writer's record, quiet-time cleanup's)
+    :ivar confirmed: False when the record names its file unconfirmed (a load that may have failed part way, or its
+        intent before its first commit): the file may hold rows L3 never took, so a reader stops before it, unless
+        :attr:`superseded`
+    :ivar superseded: a load's intent record that a later record in the same range names the file of
+        (:func:`superseded_intents`): that later record alone applies it, so a reader skips this one and waits for nobody
+    :ivar whole_table: the record reaches the whole table: a reset, or a load's or a clear's key prefixes (which its
+        file names, as :attr:`~threetears.core.collections.delta_files.DeltaKeyRows.prefixes`)
+    :ivar reset: the record is an operator's reset (:data:`RESET_REASON`), or an older writer's whole table naming no
+        reach: the table's old files no longer describe it, so a reader starts again from a full
+    :ivar keys_unknown: a commit too big to list its rows in the record: its keys are only in its file
+    """
+
+    token: str
+    file: str | None
+    confirmed: bool
+    superseded: bool
+    whole_table: bool
+    reset: bool
+    keys_unknown: bool
+
+
+@dataclass(frozen=True, slots=True)
+class DeltaFileRange:
+    """every commit's record of one table after one position and up to another, in commit order; or why the log cannot
+    give them all (:func:`delta_file_range`).
+
+    :ivar table: the table
+    :ivar after: the position the range starts after (exclusive)
+    :ivar upto: the position it ends at (inclusive)
+    :ivar outcome: ``complete``: :attr:`records` is every record in the range; ``aged_out``: the log's retention
+        (:data:`EPOCH_CHANGE_MAX_AGE`) has passed ``after``, so a reader starts again from a full; ``incomplete``: the
+        log may be missing a record in the range for another reason (:attr:`reason`). Anything but ``complete`` holds
+        no records: a reader never makes a change around a gap it cannot place
+    :ivar records: the records, oldest first; empty unless :attr:`outcome` is ``complete``
+    :ivar reason: why not complete: the walk's reason (``record_missing`` and the registry's other behind reasons,
+        :data:`threetears.core.collections.registry.BEHIND_REASONS`); None when complete
+    :ivar first_missing: the oldest epoch known or suspected missing; None when complete
+    """
+
+    table: str
+    after: str
+    upto: str
+    outcome: Literal["complete", "aged_out", "incomplete"]
+    records: tuple[DeltaFileRecord, ...] = ()
+    reason: str | None = None
+    first_missing: str | None = None
+
+
+async def delta_file_range(reader: EpochChangeReader, table: str, after: str, upto: str) -> DeltaFileRange:
+    """each commit's delta file of ``table`` after ``after`` (exclusive) and up to ``upto`` (inclusive), in commit
+    order, from the epoch log: one walk of the table's own records in that range (:meth:`EpochChangeReader.changes_after`,
+    the follower's ``mine+1 .. head`` read), by key; never a directory listing, nothing outside the range, nothing from
+    the volume or L3.
+
+    Why (the reports' browser delta, ``design-frontend-full-and-delta-loads.md``, "Rework: how the browser files are
+    made"): a cut at position H, made by a pod whose copy holds position P, is extended by the commits from H to P, each
+    its own file. A file's name carries a uuid, so only its record finds it; and a copy coalesces epochs into one pass,
+    so it cannot say which files a pass applied. The range read names them, so the work is sized to the change.
+
+    A commit too large for one record is several consecutive records naming the same file: each is answered, and a
+    reader reads the file once. A load's intent record superseded within the range is marked so (:func:`superseded_intents`).
+
+    :param reader: the epoch change log
+    :ptype reader: EpochChangeReader
+    :param table: the table
+    :ptype table: str
+    :param after: the position the range starts after, ``{incarnation}:{N}``
+    :ptype after: str
+    :param upto: the position it ends at, under the same incarnation
+    :ptype upto: str
+    :return: the records, or why the log cannot give them all
+    :rtype: DeltaFileRange
+    :raises GenerationUnavailableError: when the log cannot be read
+    """
+    if after == upto:
+        return DeltaFileRange(table=table, after=after, upto=upto, outcome="complete")
+    walk = await reader.changes_after(table, after, upto)
+    if not walk.complete:
+        return DeltaFileRange(
+            table=table,
+            after=after,
+            upto=upto,
+            outcome="aged_out" if walk.reason == "aged_out" else "incomplete",
+            reason=walk.reason,
+            first_missing=walk.first_missing,
+        )
+    superseded = superseded_intents(walk.changes)
+    return DeltaFileRange(
+        table=table,
+        after=after,
+        upto=upto,
+        outcome="complete",
+        records=tuple(
+            DeltaFileRecord(
+                token=change.token,
+                file=change.delta_file,
+                confirmed=not change.delta_file_unconfirmed,
+                superseded=change.token in superseded,
+                whole_table=change.whole_table,
+                reset=change.whole_table
+                and (change.reason == RESET_REASON or (not change.prefixes and change.partition is None)),
+                keys_unknown=change.keys_unknown,
+            )
+            for change in walk.changes
+        ),
+    )
+
+
+async def delta_file_ranges(
+    reader: EpochChangeReader, ranges: Mapping[str, tuple[str, str]]
+) -> tuple[DeltaFileRange, ...]:
+    """:func:`delta_file_range` for several tables, each its own positions (a table's epochs are its own), read
+    together.
+
+    :param reader: the epoch change log
+    :ptype reader: EpochChangeReader
+    :param ranges: each table, onto ``(after, upto)``
+    :ptype ranges: Mapping[str, tuple[str, str]]
+    :return: each table's range, in the order given
+    :rtype: tuple[DeltaFileRange, ...]
+    :raises GenerationUnavailableError: when the log cannot be read
+    """
+    return tuple(
+        await asyncio.gather(*(delta_file_range(reader, table, after, upto) for table, (after, upto) in ranges.items()))
+    )
 
 
 @dataclass(frozen=True, slots=True)
