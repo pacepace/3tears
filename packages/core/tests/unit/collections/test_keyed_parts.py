@@ -37,7 +37,7 @@ from threetears.core.collections.copy_parts import (
 )
 from threetears.core.collections.copy_reload import ReloadLane
 from threetears.core.collections.delta_files import ORDERED_METADATA
-from threetears.core.collections.keyed_parts import keyed_rows
+from threetears.core.collections.keyed_parts import MisshapenTableError, keyed_rows
 from threetears.core.cache.duckdb import STAGE_PREFIX, DuckDBBackend, StagedChange
 from threetears.core.collections.copy_follower import FollowedTable
 from threetears.core.collections.schema_backed import BIGINT_TYPE, STRING_TYPE, Column
@@ -797,3 +797,159 @@ class TestAStartedPodHoldsOnlyMarkedParts:
         located = PartRule("votes", ("county", "precinct"), scope_column="state", locator="county")
         with pytest.raises(ValueError, match="keyed without its scope column"):
             PublishedCopy(DuckDBBackend(), rules={"votes": located})
+
+
+# -- a table not in its rule's shape is refused, never answered absent ------------------------------------------------
+#
+# Why (reported 2026-12-02): the reports browser's delta turns an absent key into a DELETE of the browser's row. A
+# table left in another shape than its rule names (a rule change: still one whole part, tiered or not by run, cut by
+# another column) named the asked key's part from the rule, found no such part, and answered the key absent: good rows
+# deleted. Absent must mean the right part was searched and the key is not in it.
+
+
+def _whole(path: Path, *states: str) -> dict[str, Path]:
+    """the table held as one whole part (``copy_parts.WHOLE_PART``), as a table under no scope is."""
+    return {"all": _written(path, _marked(pa.concat_tables([_state_rows(state, 50) for state in states])))}
+
+
+def _tiers_of(root: Path, state: str) -> dict[str, Path]:
+    """a state's rows of the per-run table in two tiers by run."""
+    parts: dict[str, Path] = {}
+    for first, last in ((1, 2), (3, 3)):
+        rows = pa.concat_tables([_run_rows(state, run, 10) for run in range(first, last + 1)])
+        name = tier_part(state, 0 if first == last else 1, first, last)
+        parts[name] = _written(root / f"{name}.arrow", _marked(rows, _RUN_KEY))
+    return parts
+
+
+_RUN_ASKED = pa.Table.from_pylist(
+    [{"state": "VA", "run_id": 3, "candidate_id": 4}], schema=pa.schema([RUN_SCHEMA.field(c) for c in _RUN_KEY])
+)
+
+
+class TestAWrongShapeIsRefusedNeverAbsent:
+    def test_a_table_still_one_whole_part_under_a_rule_that_cuts_it(self, tmp_path: Path) -> None:
+        """Before: the key's part ``VA`` is not held, so the key held in ``all`` was answered absent."""
+        parts = _whole(tmp_path / "all.arrow", "VA", "NC")
+        with pytest.raises(MisshapenTableError, match="one whole part") as refused:
+            keyed_rows(parts, BY_STATE, _keys(_key("VA", 7)), SCHEMA)
+        assert refused.value.table == "votes" and refused.value.rule == BY_STATE
+        assert "all" in refused.value.found
+
+    def test_a_table_cut_by_scope_under_a_rule_that_holds_it_whole(self, tmp_path: Path) -> None:
+        whole_rule = PartRule("votes", _KEY)
+        parts = {
+            state: _written(tmp_path / f"{state}.arrow", _marked(_state_rows(state, 50))) for state in ("VA", "NC")
+        }
+        with pytest.raises(MisshapenTableError, match="whole") as refused:
+            keyed_rows(parts, whole_rule, _keys(_key("VA", 7)), SCHEMA)
+        assert refused.value.rule == whole_rule
+
+    def test_a_per_run_table_not_cut_by_run(self, tmp_path: Path) -> None:
+        """the rule tiers it (it crossed the floor), the copy still holds a part a state."""
+        rows = pa.concat_tables([_run_rows("VA", run, 10) for run in (1, 2, 3)])
+        parts = {"VA": _written(tmp_path / "VA.arrow", _marked(rows, _RUN_KEY))}
+        with pytest.raises(MisshapenTableError, match="not cut by run"):
+            keyed_rows(parts, BY_RUN, _RUN_ASKED, RUN_SCHEMA)
+
+    def test_a_tiered_table_under_a_rule_that_does_not_cut_by_run(self, tmp_path: Path) -> None:
+        """Before: ``VA`` is not held (its tiers are) and the rule names no run, so the key was answered absent."""
+        by_state = PartRule("runs", _RUN_KEY, scope_column="state")
+        with pytest.raises(MisshapenTableError, match="cut by run"):
+            keyed_rows(_tiers_of(tmp_path, "VA"), by_state, _RUN_ASKED, RUN_SCHEMA)
+
+    def test_a_table_of_tiers_and_scope_parts_at_once(self, tmp_path: Path) -> None:
+        parts = dict(_tiers_of(tmp_path, "VA"))
+        parts["NC"] = _written(tmp_path / "NC.arrow", _marked(_run_rows("NC", 1, 10), _RUN_KEY))
+        with pytest.raises(MisshapenTableError):
+            keyed_rows(parts, BY_RUN, _RUN_ASKED, RUN_SCHEMA)
+
+    def test_a_table_cut_by_another_column_than_the_rules(self, tmp_path: Path) -> None:
+        """Before: cut by county, the key's state names no held part and was answered absent, nothing mapped. Now
+        one held part's first row is read and its state names another part: refused."""
+        rows = pa.concat_tables([_state_rows("VA", 300), _state_rows("NC", 300)])
+        parts: dict[str, Path] = {}
+        for county in pc.unique(rows["county"]).to_pylist():
+            held = rows.filter(pc.equal(rows["county"], county))
+            parts[str(county)] = _written(tmp_path / f"{county}.arrow", _marked(held))
+        with pytest.raises(MisshapenTableError, match="first row") as refused:
+            keyed_rows(parts, BY_STATE, _keys(_key("VA", 7)), SCHEMA)
+        assert refused.value.table == "votes"
+
+    def test_a_part_holding_another_scopes_rows(self, tmp_path: Path) -> None:
+        parts = {"VA": _written(tmp_path / "VA.arrow", _marked(_state_rows("NC", 50)))}
+        with pytest.raises(MisshapenTableError, match="NC"):
+            keyed_rows(parts, BY_STATE, _keys(_key("VA", 7)), SCHEMA)
+
+    def test_a_tier_holding_runs_outside_its_name(self, tmp_path: Path) -> None:
+        name = tier_part("VA", 0, 3, 3)
+        parts = {name: _written(tmp_path / "tier.arrow", _marked(_run_rows("VA", 9, 10), _RUN_KEY))}
+        with pytest.raises(MisshapenTableError, match="run"):
+            keyed_rows(parts, BY_RUN, _RUN_ASKED, RUN_SCHEMA)
+
+    def test_a_table_whose_columns_lack_the_rules_scope(self, tmp_path: Path) -> None:
+        """the rule cuts by a column the table's columns file does not hold."""
+        rule = PartRule("votes", (*_KEY, "district"), scope_column="district")
+        parts = {"VA": _written(tmp_path / "VA.arrow", _marked(_state_rows("VA", 50)))}
+        asked = pa.table(
+            {"state": ["VA"], "county": ["00000"], "precinct": pa.array([7], pa.int64()), "district": ["VA"]}
+        )
+        with pytest.raises(MisshapenTableError, match="district"):
+            keyed_rows(parts, rule, asked, SCHEMA)
+
+    def test_a_located_table_with_no_locator(self, tmp_path: Path) -> None:
+        """Before: no locator part, so every key named no part and was answered absent."""
+        rows = _tally_rows(0, 40, "VA")
+        parts = {"VA": _written(tmp_path / "VA.arrow", _marked(rows, BY_GEO.key))}
+        with pytest.raises(MisshapenTableError, match="locator"):
+            keyed_rows(parts, BY_GEO, pa.table({"geo_id": pa.array([3], pa.int64())}), TALLY_SCHEMA, located=[])
+
+    def test_a_locator_naming_a_part_the_table_does_not_hold(self, tmp_path: Path) -> None:
+        """Before: the locator placed geo 3 in ``VA``, the table holds ``NC`` alone: answered absent."""
+        parts = {"NC": _written(tmp_path / "NC.arrow", _marked(_tally_rows(100, 40, "NC"), BY_GEO.key))}
+        located = [_marked(Locator().extended(BY_GEO, _tally_rows(0, 40, "VA")).located, _LOCATED_KEY)]
+        with pytest.raises(MisshapenTableError, match="VA"):
+            keyed_rows(parts, BY_GEO, pa.table({"geo_id": pa.array([3], pa.int64())}), TALLY_SCHEMA, located=located)
+
+    def test_a_right_shape_answers_absent_after_checking_one_first_row(self, tmp_path: Path) -> None:
+        """the contract that stays: in the rule's shape, a key whose scope no part holds is absent, the shape proven
+        by one held part's first row (one part mapped for it, counted), and a key in its part is found."""
+        parts = {
+            state: _written(tmp_path / f"{state}.arrow", _marked(_state_rows(state, 50))) for state in ("VA", "NC")
+        }
+        read = keyed_rows(parts, BY_STATE, _keys(_key("ZZ", 7)), SCHEMA)
+        assert read.absent.to_pylist() == [_key("ZZ", 7)]
+        assert read.counts.parts_mapped == 0 and read.counts.sampled == 1
+        read = keyed_rows(parts, BY_STATE, _keys(_key("ZZ", 7), _key("VA", 7)), SCHEMA)
+        assert read.rows["votes"].to_pylist() == [7]
+        assert read.counts.parts_mapped == 1 and read.counts.sampled == 0
+
+
+class TestAVersionInAnotherShapeIsRefused:
+    async def test_a_copy_cut_by_state_read_by_a_tiering_rule(self, store: SharedArrowStore) -> None:
+        """a rule change ahead of the copy: the reader's rule tiers the table, the copy holds a part a state."""
+        backend = _runs_backend(store, PartRule("runs", _RUN_KEY, scope_column="state"))
+        try:
+            await backend.apply([ChangePage(ROWS, "runs", _run_rows("VA", 3, 10))])
+            current = store.current
+            assert current is not None
+            with pytest.raises(MisshapenTableError, match="not cut by run"):
+                keyed_version_rows(store.root, current.name, BY_RUN, _RUN_ASKED)
+        finally:
+            await backend.close()
+
+    async def test_a_copy_recut_in_tiers_read_by_the_old_rule(self, store: SharedArrowStore) -> None:
+        """Before: the old rule named ``VA``, the copy holds its tiers, and a held key was answered absent."""
+        old = PartRule("runs", _RUN_KEY, scope_column="state")
+        backend = _runs_backend(store, old)
+        try:
+            await backend.apply([ChangePage(ROWS, "runs", _run_rows("VA", run, 10)) for run in (1, 2, 3)])
+            backend.use_rules({"runs": BY_RUN})
+            assert await backend.merge() is not None
+            current = store.current
+            assert current is not None
+            assert keyed_version_rows(store.root, current.name, BY_RUN, _RUN_ASKED).rows.num_rows == 1
+            with pytest.raises(MisshapenTableError, match="cut by run"):
+                keyed_version_rows(store.root, current.name, old, _RUN_ASKED)
+        finally:
+            await backend.close()

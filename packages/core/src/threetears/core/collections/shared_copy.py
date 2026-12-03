@@ -158,6 +158,7 @@ from threetears.core.collections.copy_parts import (
     pack_name,
     part_name,
     parts_of_keys,
+    shape_mismatch,
     tier_of,
     tier_part,
 )
@@ -1769,13 +1770,7 @@ def _packed_cut(rule: PartRule, rows: pa.Table, tables: _Tables) -> tuple[Mappin
 def _misshapen(rule: PartRule, held: Collection[str]) -> bool:
     """whether a table's held parts are not the shape its rule names now (it crossed the size floor, say). A split
     table's packs are its shape at every rule but one part."""
-    if not held:
-        return False
-    if not rule.split:
-        return set(held) != {WHOLE_PART}
-    own = [part for part in held if not is_pack(part)]
-    tiered = [tier_of(part) is not None for part in own]
-    return WHOLE_PART in held or (bool(own) and any(tiered) != (rule.run_column is not None)) or len(set(tiered)) > 1
+    return shape_mismatch(rule, held) is not None
 
 
 def _packing_due(sizes: Mapping[str, int], below: int, target: int) -> tuple[int, int, tuple[str, ...]]:
