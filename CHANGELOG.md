@@ -6,6 +6,59 @@ packages (bumped in lock-step).
 
 ## Unreleased
 
+### core: a reset names its delta file, so readers following by key apply it instead of starting again
+
+**Changed:** a reset of a table that opts in to delta files now owes a file like any commit. The file holds the clear,
+written as the one empty prefix (`[{}]`, in the existing prefix form), then the rows the reset's transaction wrote
+after it. The reset's epoch record names that file. A reset with no rows owes a clear-only file. Why: study of unknown
+keys (2026-12-02), cause 2. A reset's record named no file, so every reader following by key met "keys unknown" there
+and every copy reloaded the table whole.
+
+- `reset_table` (on a `CallerTransaction`) records the clear (`CallerTransaction.record_reset`) before the rows it
+  appends. `_owed_deltas` no longer drops reset tables, and it refuses a reset whose clear was not recorded.
+- `reset()` (`TRUNCATE`) saves a clear-only file before the `TRUNCATE` and names it only once the `TRUNCATE` ran. A
+  failed one names none. On the rail, `l3.truncate` carries the file in `delta_files`.
+- `delta_range_keys` answers **known** across a reset whose file says the clear. A reset naming no file still answers
+  unknown `reset`. A reset naming a file the reader did not read answers `file_unread`.
+- The registry applies a reset naming its file from that file. Its own L1 and scans drop the table by name. A copy
+  (`on_file_prefixes`) is told the clear and then the file's keys. A cache that takes no file is told the reset as
+  before. If the file cannot be had or does not say the clear, the reset is applied as before (a reload).
+- The copy follower applies the clear as a whole staged change: the parts are replaced by name, never read and never
+  enumerated. The reset's keys are then merged onto nothing. Counted in `copy_follower_resets_from_file_total`. Nothing
+  is read from L3 and no whole reload happens.
+- The fold treats a delta clearing the whole table as replacing the part by name: the part is not read, and only the
+  deltas from the clear on are folded. A restarted writer re-learns a reset naming its file like any commit; only one
+  naming no file starts the table fresh. `start_fresh(at=)` after the writer's own reset rebuilds nothing when the
+  reset's file is told or already folded (`delta_fold_rebuilds_total{outcome="from_file"}`). A file at the reset's own
+  token is no longer covered by an empty full.
+
+**Bound:** a reset's file is at most an ordinary commit file of the same rows plus 16 bytes. `[{}]` against `[]` is
+two bytes of schema metadata, written twice in the IPC file and padded to 8 each time.
+
+**New:** `TableDelta.clears_table()`, `CallerTransaction.record_reset(collection)`.
+
+**Upgrade (expand only):**
+
+- An older reader (0.96) reading a new record reads `reason: "reset"` first and reloads as before.
+- A new reader reading an older record (no file) reloads as before.
+- A record written during an upgrade, by a new pod through an older hub broker, names no file and is read as before.
+  The saved file is then an orphan for the sweep.
+
+**Not covered:**
+
+- A log restore's reset (`table_restore.table_resets`) still names no file. It has no rows of the reset's transaction
+  to write (study cause 5).
+- Lost-write recovery's whole-table changes still name no file. A recovered file would need the rows, not the keys
+  alone.
+
+**Consumers:**
+
+- The hub broker must name the file it is handed on a reset's record. It already takes `delta_files` on `l3.tx.commit`;
+  pass it through on the `table_resets` advance and on `l3.truncate`. Until then, a pod on the broker path writes reset
+  records naming no file, read as before.
+- A product calling `start_fresh(table, why="reset", at=...)` after its own `reset_table` keeps working. Once its
+  records name the file, that call rebuilds nothing.
+
 ### core: a change's apply orders, matches and stamps the parts it writes at the cost of the change
 
 **Changed:** a held part a change rewrites is no longer hashed for the change's keys, sorted when a new key lands in
