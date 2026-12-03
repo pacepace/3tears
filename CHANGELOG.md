@@ -6,6 +6,24 @@ packages (bumped in lock-step).
 
 ## Unreleased
 
+### core: the first checkpoint after a start that read L3 whole holds the derived tables
+
+**Fixed:** after a start not wholly from a checkpoint (no checkpoint, a table left out of it, or a start from the
+delta-files volume), the copy's first pass asked for a checkpoint before its whole settle published. That write
+pinned the copy with the derived tables still empty and wrote them so. Later writes rewrite a derived table only in
+the scopes a change touched, so a quiet scope was never repaired. A replica started wholly from any of those
+checkpoints served no derived row of that scope. Now no checkpoint is due while the whole settle is due, and the
+follower asks for one as soon as the settle publishes. That write plans the derived tables whole over the settled
+copy, as the first write did before. Nothing extra is read.
+
+**Consumers:** none. A copy whose checkpoint holds its derived tables (reports without the delta-files volume) gets
+them whole in its first checkpoint. A copy started from the volume never starts wholly from a checkpoint and settles
+every scope again, as before.
+
+**Upgrade:** a checkpoint written before this fix may still hold derived scopes empty. Forget those derived tables
+(`CopyCheckpoints.forget`): the next start loads every other table from the checkpoint, settles the copy whole, and
+its first checkpoint writes the derived tables whole.
+
 ### core: a derived table kept across scopes, replaced by key
 
 **New** (Pace 2026-12-03, ruling B: "3tears gains calculated (derived) tables kept across states"): a copy's derived

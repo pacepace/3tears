@@ -5258,6 +5258,9 @@ class CopyFollower:
         await backend.settle_whole()
         self._count_derived_keys()
         self._whole_settle = False
+        if self._checkpoints is not None:
+            # the checkpoint held back while the settle was due (_checkpoint_if_due's why), now over the settled copy
+            self._checkpoint_if_due()
         log.info(
             "the copy settled whole after its start: its derived tables hold every scope",
             extra={"extra_data": {"seconds": round(time.monotonic() - began, 3)}},
@@ -5844,6 +5847,17 @@ class CopyFollower:
         assert self._checkpoints is not None  # noqa: S101 -- narrowed by the callers
         if self._checkpointing is not None and not self._checkpointing.done():
             return  # the write's end asks again
+        if self._whole_settle:
+            # WHY (2026-12-03, test_copy_stages.py::
+            # test_a_replica_started_from_the_first_checkpoint_after_a_whole_read_holds_every_derived_row): after a
+            # start not wholly from a checkpoint, the first pass's checkpoint was started before the whole settle
+            # published (the settle runs after the pass, seconds in the apply worker), so its write pinned the copy
+            # with the derived tables empty and wrote them so; later writes rewrite a derived table only in the scopes
+            # a change touched, so a quiet scope was never repaired, and a replica started wholly from any of those
+            # checkpoints served no derived row of it. None is due until the settle has published; _settled_whole
+            # asks for it then. Nothing extra is read: the followed tables' whole touch is still counted, so that
+            # write plans the derived tables whole over the settled copy, as the first write did before
+            return
         if self._checkpoints.due():
             self._checkpointing = asyncio.create_task(self._write_checkpoint())
             self._checkpointing.add_done_callback(self._checkpoint_done)
