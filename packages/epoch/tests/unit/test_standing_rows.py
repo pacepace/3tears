@@ -7,6 +7,7 @@ written between the two is read by key, not missed until a restart.
 from __future__ import annotations
 
 import asyncio
+import tracemalloc
 from collections.abc import Mapping
 from typing import Any
 from uuid import UUID, uuid4
@@ -426,3 +427,41 @@ async def test_a_failing_on_change_is_contained_and_the_set_keeps_following() ->
         await rows.settled()
     assert await rows.count() == 2
     assert len(calls) == 2
+
+
+@pytest.mark.loop_stall_limit(
+    seconds=0.75,
+    why=(
+        "the set's cold read of 100,000 rows is one turn of the loop: each row judged and keyed, then the held map "
+        "sorted and built in one pass (about 0.34 s CPU at 100,000 two-UUID keys, 2026-12-03); this test measures the "
+        "followed changes after it, each a few KB"
+    ),
+)
+async def test_one_followed_change_to_a_large_set_costs_its_key_not_the_set() -> None:
+    """Flips if one followed change to a set of 100,000 standing rows (a row added, one re-read unchanged, one let go)
+    allocates as if it copied what is held: replaced whole, each change built a new map of every held key (7.9-8.7 MB
+    at peak a change at this size), where a change makes anew only its key's path (10-63 KB at peak with its read;
+    both measured 2026-12-03)."""
+    size = 100_000
+    # the table is made off the loop: 100,000 rows' setup is the test's, not a turn of the set's
+    db = await asyncio.to_thread(lambda: _FakeAgentsDb([_agent() for _ in range(size)]))
+    rows = _set(db, _Cold(db))
+    assert await rows.count() == size
+    kept, leaving = (dict(db.rows[key]) for key in list(db.rows)[size // 3 : size // 3 + 2])
+    joining = _agent()
+    db.rows[(joining["customer_id"], joining["id"])] = joining
+    db.rows[(leaving["customer_id"], leaving["id"])]["is_deleted"] = True
+    allocated: list[int] = []
+    tracemalloc.start()
+    try:
+        for row in (joining, kept, leaving):
+            tracemalloc.reset_peak()
+            before = tracemalloc.get_traced_memory()[0]
+            rows.rows.on_row(_TABLE, _changed(row))
+            await rows.settled()
+            allocated.append(tracemalloc.get_traced_memory()[1] - before)
+    finally:
+        tracemalloc.stop()
+    assert await rows.count() == size
+    assert (joining["customer_id"], joining["id"]) in await rows.keys(lambda row: True)
+    assert all(each < 512 * 1024 for each in allocated), f"bytes at peak a change (add, replace, remove): {allocated}"

@@ -627,6 +627,23 @@ private names in `threetears.core.utils._asyncpg_internals`). Same signatures; e
 Nothing for a consumer to change. The hub's `statement_bound.py` and `typed_params.py` move to it after taking 0.96.6,
 for writes and reads with no transaction as well as inside one.
 
+### epoch: a standing set's change costs its key, not the set
+
+**Fixed:** `StandingRows` held its rows as a map replaced whole on every followed change, so one added, re-read or let-go
+row copied every held key: at 100,000 rows 9.3 ms CPU and 7.9-8.7 MB at peak a change, at 10,000 rows 0.3-0.7 ms
+(median of 7). It now holds them as a `SortedMap` (below): a change makes anew only its key's path, 5-8 us and 10-63 KB
+at peak (its read included) at both sizes, and a snapshot taken before a change still never sees it. `keys()` reads the
+held keys in order instead of sorting them at every question (1.6 ms at 100,000, from 350 ms), and a slice a load or a
+clear reaches is found as a range of the held keys instead of a walk of every one. The cold read sorts once as it builds
+the map: 336 ms CPU at 100,000 two-UUID keys, from 147 ms (UUIDs sorted by their ints, 394 ms by their own comparison).
+`held()` answers its rows in key order. Nothing for a consumer to change.
+
+**Added:** `SortedMap` and `sorted_map(entries, order=)` in `threetears.core.frozen_state`: a read-only map that grows
+with rows or keys, as a persistent B-tree (nodes of at most 64), read in key order, with `items_from(low)` for a range.
+A change makes anew at most a small multiple of log2(n) keys and children (at most 179 at 100,000 keys over 3,000
+random changes); what it stores is its live keys and the nodes above them, however long it changes. `with_entry` and
+`without_entry` keep one a `SortedMap`. Its keys must be ordered against each other.
+
 ### ci: pull requests into `release/0.96.x` run the checks
 
 **Changed:** `ci.yml` runs on pull requests into `release/0.96.x`, the 0.96 maintenance line cut from v0.96.5, and
