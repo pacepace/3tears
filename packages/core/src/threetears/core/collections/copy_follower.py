@@ -7249,7 +7249,7 @@ class CopyFollower:
         no longer on the volume -- putting back what each held to be read again by key. Every other table keeps its
         stage, and the next pass tops it up as after any pass. When nothing names what was lost, every stage is
         forgotten, as before: kept, a stage the backend cannot apply fails every pass (the copy froze on its last
-        version until a restart, 0.9x, e7bb455b1).
+        version until a restart while its status said running, 0.9x, 2026-11-13).
 
         Why (sweep C13, 2026-12-03): every table's stage was forgotten, kept stages of up to
         :data:`KEPT_STAGE_ROWS` rows a table among them, and read again from files and L3. A backend whose apply
