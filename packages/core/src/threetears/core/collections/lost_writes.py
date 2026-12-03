@@ -46,6 +46,7 @@ from collections.abc import Callable, Iterable, Mapping, Sequence
 from contextlib import AbstractAsyncContextManager
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
+from types import MappingProxyType
 from typing import Any, Final, Protocol
 
 from uuid import uuid7
@@ -93,6 +94,12 @@ _STALE_SECONDS: Final = 30.0
 #: the KV key prefix a writer's beat is kept under, then its database (the ring's schema) and its process: the key
 #: scope a tool pod opted in to delta files is granted to read them by, so the two never drift
 _BEAT_PREFIX: Final = WRITER_BEAT_KEY_SCOPE
+
+#: the longest a dead writer whose window failed in part waits before its next try: the wait doubles from one beat
+#: (:data:`_BEAT_SECONDS`) a failure, up to this. Why (sweep F21, 2026-12-03): a table that kept failing had every pass
+#: (each beat) announce the whole window again, every other table of it too: each such advance costs every follower a
+#: re-read of the window's keys, and a window holding a run deleted a whole reload of that table by every copy
+_RECOVERY_RETRY_MAX_SECONDS: Final = 60.0
 
 #: the lease one recoverer holds for a pass, and how long a dead holder's hold lasts
 _LEASE_KEY: Final = "write-ledger-recovery"
@@ -599,6 +606,23 @@ class _WriterBeat:
 
 
 @dataclass(frozen=True)
+class _Retrying:
+    """a dead writer's window this recoverer announced in part: what it is not announced again for, and when it is
+    tried next.
+
+    :ivar revision: the beat key's revision it was read at: a key written since is another window, tried whole
+    :ivar landed: the tables advanced (or holding no note in the window) by an earlier try: never announced again
+    :ivar failures: the tries that left a table failed
+    :ivar next_at: the earliest clock (wall seconds) of its next try
+    """
+
+    revision: int
+    landed: frozenset[str]
+    failures: int
+    next_at: float
+
+
+@dataclass(frozen=True)
 class _RecoveryPass:
     """what one recovery pass did.
 
@@ -606,12 +630,14 @@ class _RecoveryPass:
     :ivar live: writers whose beat was fresh
     :ivar recovered: dead writers whose window was announced and whose key was deleted
     :ivar failed: dead writers whose window could not be announced in full; kept for the next pass
+    :ivar waiting: dead writers whose window failed in part before, not tried this pass: their wait is not over
     """
 
     skipped: bool = False
     live: int = 0
     recovered: tuple[str, ...] = ()
     failed: tuple[str, ...] = ()
+    waiting: tuple[str, ...] = ()
 
 
 async def _drop_leftover_write_mark_triggers(
@@ -760,6 +786,11 @@ class WriteBackstop:
         self._beat_seconds = beat_seconds
         self._stale_seconds = stale_seconds
         self._clock = clock
+        #: each dead writer's window announced in part by this recoverer, by its beat key: replaced whole by the
+        #: recovery pass (its one writer), never changed in place. Held in this process only: a recoverer that takes
+        #: the lease over without it announces the window whole once, as before (a table advanced twice costs its
+        #: followers a re-read, never a miss)
+        self._retrying: Mapping[str, _Retrying] = MappingProxyType({})
         # the passes, each its own loop; a failed pass is logged and the next one runs
         self._loops = [
             # the first beat runs at once, in the loop, not in start(): the hub declares the leases bucket, and a
@@ -932,7 +963,10 @@ class WriteBackstop:
         live = 0
         recovered: list[str] = []
         failed: list[str] = []
+        waiting: list[str] = []
         switched: dict[str, tuple[RestoredTable, ...]] | None = None
+        # function-local: this pass's view of the windows announced in part, set whole on the backstop at its end
+        retrying: dict[str, _Retrying] = {}
         for key in await bucket.list_keys(prefix=prefix):
             entry = await bucket.get_entry(key=key)
             if entry is None:
@@ -946,9 +980,18 @@ class WriteBackstop:
             if (now - beat.beat_at).total_seconds() <= self._stale_seconds:
                 live += 1
                 continue
+            before = self._retrying.get(key)
+            if before is not None and before.revision != revision:
+                before = None
+            if before is not None and now.timestamp() < before.next_at:
+                # its last try failed in part: tried again once its wait is over, never at every pass
+                retrying[key] = before
+                waiting.append(beat.process)
+                continue
             since, until = beat.window(now)
             if switched is None:
                 switched = await _switched_tables(self._pool)
+            landed = frozenset() if before is None else before.landed
             done = await announce_window(
                 self._pool,
                 generation_source=self._source,
@@ -956,13 +999,35 @@ class WriteBackstop:
                 since=since,
                 until=until,
                 why="recovery",
-                tables=switched,
+                # only the tables an earlier try left failed: one advanced already is never announced again for it
+                tables={table: relations for table, relations in switched.items() if table not in landed},
             )
             if done.failed:
-                # kept: the next pass announces the window again (a table advanced twice costs its followers a re-read
-                # of the window's keys, never a miss)
+                # kept, and tried again after a wait doubling a failure up to _RECOVERY_RETRY_MAX_SECONDS: only the
+                # tables that failed, over the window as it is then (each table's advance covers the window up to
+                # its own try, as one whole recovery's does)
+                failures = 1 if before is None else before.failures + 1
+                wait = min(self._beat_seconds * 2 ** (failures - 1), _RECOVERY_RETRY_MAX_SECONDS)
+                retrying[key] = _Retrying(
+                    revision=revision,
+                    landed=landed | frozenset(table for table in switched if table not in done.failed),
+                    failures=failures,
+                    next_at=now.timestamp() + wait,
+                )
                 failed.append(beat.process)
                 _RECOVERIES.labels(outcome="failed").inc()
+                log.warning(
+                    "a dead writer's window was announced in part: the tables that failed are tried again after a wait",
+                    extra={
+                        "extra_data": {
+                            "process": beat.process,
+                            "failed": sorted(done.failed),
+                            "landed": len(retrying[key].landed),
+                            "failures": failures,
+                            "wait_seconds": wait,
+                        }
+                    },
+                )
                 continue
             await bucket.delete(key=key, revision=revision)
             recovered.append(beat.process)
@@ -979,9 +1044,11 @@ class WriteBackstop:
                     }
                 },
             )
+        # a key recovered, deleted or written again since is forgotten: only this pass's windows in part are kept
+        self._retrying = MappingProxyType(retrying)
         _WRITERS.labels(state="live").set(live)
-        _WRITERS.labels(state="stale").set(len(failed))
-        return _RecoveryPass(live=live, recovered=tuple(recovered), failed=tuple(failed))
+        _WRITERS.labels(state="stale").set(len(failed) + len(waiting))
+        return _RecoveryPass(live=live, recovered=tuple(recovered), failed=tuple(failed), waiting=tuple(waiting))
 
     async def drop_leftover_write_mark_triggers(self) -> list[str]:
         """take down write-mark triggers an older replica put back mid-roll (:func:`_drop_leftover_write_mark_triggers`).

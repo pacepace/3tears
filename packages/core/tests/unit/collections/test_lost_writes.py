@@ -169,7 +169,67 @@ async def test_a_window_that_cannot_be_announced_keeps_the_key_for_the_next_pass
     failed = await holder.recover_pass()
     assert failed.failed == ("writer",) and failed.recovered == ()
     source.failing = False
+    clock.at += 5  # past the first wait (one beat): a failed window is tried again after it, never at once (F21)
     assert (await holder.recover_pass()).recovered == ("writer",)
+
+
+class _TwoTablesPool(_Pool):
+    """the database: both tables declared, each holding a row written as the dead writer's window began."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.declared = {STAMPED: RUNS, VERSIONED: RESULTS}
+        self.version("CA", "run1", "c1", int(_START * 1000) << 15)
+
+
+class _OneTableFailing(_Source):
+    """a recording source whose advances of ``failing_table`` fail while it is set."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.failing_table: str | None = None
+
+    async def advance_with_change(
+        self,
+        table_name: str,
+        rows: Sequence[ChangedRow] | None,
+        *,
+        keys_unknown: bool = False,
+        tenant: str | None = None,
+        prefixes: Sequence[Any] | None = None,
+        reason: str | None = None,
+    ) -> str:
+        if table_name == self.failing_table:
+            raise GenerationUnavailableError("the epoch bucket is away")
+        return await super().advance_with_change(table_name, rows, keys_unknown=keys_unknown)
+
+
+async def test_a_window_announced_in_part_waits_then_announces_only_the_tables_that_failed() -> None:
+    """Flips if a dead writer's window that failed for one table is announced again at the very next pass (no wait),
+    or if a later try announces again a table that already advanced (sweep F21: each such advance costs every follower
+    a re-read of the window's keys, a run deleted in it a whole reload by every copy), or if the wait never ends."""
+    nats, pool, source = FakeNatsClient(), _TwoTablesPool(), _OneTableFailing()
+    clock = _Clock()
+    writer = _backstop(nats, "writer", _Clock(), source, pool, WriteLedger(clock=clock))
+    holder = _backstop(nats, "holder", clock, source, pool, WriteLedger(clock=clock))
+    await writer.beat()
+    clock.at += _STALE + 1
+    source.failing_table = STAMPED
+
+    first = await holder.recover_pass()
+    assert first.failed == ("writer",)
+    assert [record[0] for record in source.records] == [VERSIONED]
+
+    source.failing_table = None
+    clock.at += 1  # the next pass, inside the first wait (one beat)
+    early = await holder.recover_pass()
+    assert [record[0] for record in source.records] == [VERSIONED], "tried again at once, before its wait"
+    assert early.waiting == ("writer",) and early.recovered == ()
+
+    clock.at += 5
+    done = await holder.recover_pass()
+    assert done.recovered == ("writer",)
+    assert [record[0] for record in source.records] == [VERSIONED, STAMPED], "a table that advanced was announced again"
 
 
 async def test_a_replica_that_finds_the_recovery_lease_held_does_nothing() -> None:
