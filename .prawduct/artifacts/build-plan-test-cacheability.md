@@ -95,7 +95,7 @@ cache key for every suite. The sources:
 - 03 (second review): test.sh's exit is defined once, in `docs/testing.md` ("test.sh's verdict over the suites it ran"), and computed by one function from each suite's status and what the run sent it. Two fix rounds on the same three fold sites each traded one masking case for another (a no-verdict read as 5, a judged failure turned green), so the missing definition was the defect.
 - 03 (second review): a run that collected nothing in every suite stays 5 even when each suite's own expectation would forgive it (a `-k` matching nothing over marked files); node ids are judged at test granularity by the shared mark reader, so a node naming an unmarked test in a marked file asks nothing of the release suite. An `--area` run sends the release suite the marked files in the areas it names. With no writable user cache directory, hypothesis keeps its default (the checkout, git-ignored) rather than erroring at import or warning on every property test.
 - 03 (final review): test.sh's verdict is pytest's own rule over the run's suites, taken as one session: a failure wins, then no verdict (2), then 5 only when every suite collected nothing, else 0. It replaces the per-suite "expected to collect" inference of the two lines above (and the mark reader's test-level `--release-tag-paths`), deleted: after one round that inference was wrong in four new ways, and the union rule is the one pytest already applies to a session.
-- 03 (final review): Hypothesis keeps no example database (`database=None` in the profile the root conftest loads), replacing the move of its storage directory to the user's cache (deleted): no saved examples means no run replays what an earlier one found (P6), in the checkout, in HOME or across worktrees. A failing example worth keeping is pinned with `@example`. The 14 `@given` tests stay declared uncacheable, for Hypothesis's own clock read.
+- 03 (final review): Hypothesis keeps no example database (`database=None` in the profile the root conftest loads), replacing the move of its storage directory to the user's cache (deleted): no saved examples means no run replays what an earlier one found (P6), in the checkout, in HOME or across worktrees. A failing example worth keeping is pinned with `@example`. The 14 `@given` tests stay declared uncacheable, for Hypothesis's own clock read. Hypothesis still writes its constants cache and Unicode table under the git-ignored `.hypothesis/` in the checkout; both derive from the source, not from earlier runs' results, so neither can change an outcome.
 - 03 (final review): the guard's relative-import resolution is deleted, since no walked module imports relatively and the branch had no test; a walked module that starts to fails the walk by name.
 - Boundary measurement (main session 2026-12-03): the full unit run at tree 80dbc6784 (recorded as evidence: 64,469
   passed, 0 failed) gives, by `testament cacheability --offline`, 11,151 of 64,517 cacheable and 19 declared. The
@@ -153,7 +153,7 @@ cache key for every suite. The sources:
   1. Acceptance criteria met; the chunk's inner-loop run passes
   2. Committed as `chore(test-cacheability): … (Chunk 02)`
 
-### Chunk 03: Hypothesis keeps its state out of the checkout, and its cacheability is known
+### Chunk 03: Hypothesis replays no earlier run's examples, and its cacheability is known
 
 - **Description:**
   - point hypothesis' example database outside the checkout (a settings profile loaded in the root conftest, or
