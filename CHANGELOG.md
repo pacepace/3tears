@@ -22,7 +22,8 @@ Six names a consumer calls changed inside; none changed its signature, so a 0.96
 - `SchemaBackedCollection.save_rows` and `delete_rows` (reports' `storage.py`): same signatures. To a hub that announces
   `write_arrow` (every hub since 2026-11-15), a bulk upsert and a versioned table's gone markers go through the hub's
   Arrow write door instead of a multi-row `INSERT` (below). Nothing to change; a replay that refuses slow paths sees
-  `sql.upsert_many_statement` only for a write the door declines.
+  `sql.upsert_many_statement` only for a write the door declines, and the new site `sql.mark_gone_statement` only for
+  gone markers sent to a hub without the door.
 
 One answer is new to a caller of `l3.load_files` (reports' `pod/refresh/parts.py`): `LoadFilesBusyError` (below). On it
 nothing ran: no file fetched, no row committed, no record written. The caller sends the same request again after a wait
@@ -455,6 +456,33 @@ A JSON copy never carries the conflict fields.
 Rolling (expand only, nothing new on the wire): a 0.96.6 pod beside a hub with `write_arrow` upserts through the door; a
 0.96.6 pod beside a hub without it sends today's `INSERT`, counted; a 0.96.5 pod sends today's `INSERT` to any hub.
 The pod reads `write_arrow` from every `tx.begin` reply, so it never sends a hub the fields it does not read.
+
+### core: a bulk write handed no transaction goes through the door too; a batch past one request is halved; each slow write is counted once
+
+**Changed:** `SqlL3Backend.upsert_many` handed no transaction (`conn=None`) on the L3 rail runs in a transaction of the
+store's own: `tx.begin`, every batch through the hub's Arrow write door, `tx.commit` naming the rows' lowest stamp; a
+failure rolls it back. Before, each batch went as the multi-row `INSERT` on `l3.query`, its own commit. **What changes
+for a caller:** a failure now lands none of the write's rows, where earlier batches stayed. The one such caller, the
+L2-first saver (`SchemaBackedCollection.save_many_to_store`), relies on no part landing: on any failure it saves the
+window again an epoch at a time, a carry being safe repeated. The session runs under the backend's statement timeout,
+the one each `l3.query` statement ran under. Rows the door declines whatever the hub (a jsonb or vector column, a tenant
+move, no pyarrow) open no transaction and go as before; a hub without `write_arrow` gets the `INSERT` inside the
+transaction, counted. A request-bound connection and a direct pool are unchanged. Why: Pace, 2026-12-03, a big write
+outside a transaction left on the `INSERT` is a time bomb.
+
+**Changed:** a batch whose Arrow is past one request (the batches are cut by the copy's JSON measure, and Arrow lays out
+some rows wider) is halved and each half sent through the door in turn, in the caller's order, until a piece fits or one
+row remains. Only one row whose Arrow alone is past the request goes as the `INSERT`, counted.
+
+**Added:** the slow-path site `sql.mark_gone_statement`: a versioned table's gone markers sent on the rail as the
+multi-row `INSERT` (a hub without the door, no pyarrow, a jsonb or vector key column), counted as the bulk upsert's is.
+The `INSERT` needs no pyarrow. A versioned table's gone markers handed no transaction are refused before anything is
+sent, as before (`UntouchedScopesError`: their scopes are touched only in a `CallerTransaction`).
+
+**Fixed:** `SchemaBackedCollection.save_arrow` falling back to `save_rows` counted `schema_backed.save_arrow` and then
+the write counted `sql.upsert_many_statement`: one slow write, counted twice. It now counts its own only where the write
+it falls back to counts nothing itself (`ArrowWritingStore.counts_slow_write`, new on `SqlL3Backend`): the count stays
+where the cause is known, with its reason. A replay that refuses slow paths sees one site per slow write.
 
 ### ci: pull requests into `release/0.96.x` run the checks
 

@@ -4169,12 +4169,18 @@ class SchemaBackedCollection(BaseCollection[EntityT], Generic[EntityT]):
                 conn=conn,
             )
         if arrow_store is None or plan is None:
-            # no door for these rows: today's write, the rows read into Python off the loop
-            slow_path(
-                "schema_backed.save_arrow",
-                rows.num_rows,
-                "the store writes no arrow" if arrow_store is None else "no arrow write plan for these columns",
-            )
+            # no door for these rows: today's write, the rows read into Python off the loop. Counted once, where the
+            # cause is known: a write the store counts itself (the bulk INSERT, sql.upsert_many_statement, or a copy's
+            # JSON rows) is not counted here too
+            copies = copy or self._appends_by_copy(store, dict.fromkeys(stamped.column_names))
+            if arrow_store is None or not arrow_store.counts_slow_write(
+                self.table_name, stamped.column_names, copy=copies, conn=conn
+            ):
+                slow_path(
+                    "schema_backed.save_arrow",
+                    rows.num_rows,
+                    "the store writes no arrow" if arrow_store is None else "no arrow write plan for these columns",
+                )
             return await self.save_rows(
                 await asyncio.to_thread(arrow_python_rows, rows), conn=conn, copy=copy, max_rows=max_rows
             )

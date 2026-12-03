@@ -145,11 +145,13 @@ class ArrowWriteDoorClosedError(ValueError):
     request. The caller writes them another way (an upsert's ``INSERT``); a ``ValueError``, as the refusal it replaces.
 
     :ivar reason: why, short, for the caller's slow-path count
+    :ivar past_budget: the door is open and only these rows' Arrow is past one request: fewer of them may fit
     """
 
-    def __init__(self, message: str, *, reason: str) -> None:
+    def __init__(self, message: str, *, reason: str, past_budget: bool = False) -> None:
         super().__init__(message)
         self.reason = reason
+        self.past_budget = past_budget
 
 
 def arrow_copy_available() -> bool:

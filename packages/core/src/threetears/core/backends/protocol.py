@@ -467,6 +467,23 @@ class ArrowWritingStore(Protocol):
         """
         ...
 
+    def counts_slow_write(self, table: str, columns: Sequence[str], *, copy: bool, conn: Any) -> bool:
+        """whether rows of these columns written as Python values on ``conn`` (the bulk upsert, or with ``copy`` the
+        bulk copy) take a slow path the write counts itself, so a caller falling back to it counts none of its own.
+
+        :param table: the table; its schema must be registered
+        :ptype table: str
+        :param columns: the rows' columns
+        :ptype columns: Sequence[str]
+        :param copy: the rows go as a copy, not an upsert
+        :ptype copy: bool
+        :param conn: the caller's connection, its transaction open
+        :ptype conn: Any
+        :return: whether it does
+        :rtype: bool
+        """
+        ...
+
     async def write_arrow(
         self, table: str, rows: Any, plan: ArrowWritePlan, *, conn: Any, max_rows: int | None = None
     ) -> int:
