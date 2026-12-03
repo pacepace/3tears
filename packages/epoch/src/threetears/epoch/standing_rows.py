@@ -30,13 +30,14 @@ rebuilds from :meth:`StandingRows.held` when it moved.
 from __future__ import annotations
 
 import asyncio
+from itertools import takewhile
 from collections.abc import Awaitable, Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any, Final
 from uuid import UUID
 
 from threetears.core.collections.registry import CollectionRegistry
-from threetears.core.frozen_state import EMPTY, frozen, with_entry, without_entry
+from threetears.core.frozen_state import SortedMap, sorted_map
 from threetears.core.keyed import KeyBatch, read_keyed
 from threetears.observe import contain, get_logger
 
@@ -56,6 +57,24 @@ OnChange = Callable[[tuple[Any, ...], Mapping[str, Any] | None, Mapping[str, Any
 
 #: how a change note's key value (always text) is made the key column's value, by the column's SQL type
 _PARSE: Final[Mapping[str, Callable[[str], Any]]] = {"uuid": UUID, "text": str, "bigint": int, "integer": int}
+
+
+def _sort_order(key_types: Sequence[str]) -> Callable[[tuple[Any, ...]], tuple[Any, ...]] | None:
+    """what the cold read's keys are sorted by when the held map is built: a UUID column by its ``int``, the order UUIDs
+    compare in without a Python call a comparison (100,000 keys of two UUIDs sorted in 394 ms by the UUIDs, 122 ms by
+    their ints, 2026-12-03); None when no column is a UUID (text and integers compare in C already).
+
+    :param key_types: each key column's SQL type, in key order
+    :ptype key_types: Sequence[str]
+    :return: the sort key, or None
+    :rtype: Callable[[tuple[Any, ...]], tuple[Any, ...]] | None
+    """
+    uuids = tuple(kind == "uuid" for kind in key_types)
+
+    def order(key: tuple[Any, ...]) -> tuple[Any, ...]:
+        return tuple(part.int if uuid else part for uuid, part in zip(uuids, key, strict=True))
+
+    return order if any(uuids) else None
 
 
 @dataclass(frozen=True)
@@ -168,9 +187,14 @@ class StandingRows:
         self._loaded = False
         self._following = False
         self._since: dict[str, str | None] | None = None
-        # read-only snapshots replaced whole on a change (decision 41): a standing set is small and changes rarely
-        # (active agents, customers, pods), so a change rebuilds it whole; what failed a read is a handful at most
-        self._held: Mapping[tuple[Any, ...], dict[str, Any]] = EMPTY
+        # a read-only snapshot a change replaces (decision 41), as a persistent B-tree in key order: a change makes
+        # anew only its key's path, so it costs log n however large the set. Replaced whole, a change copied every key:
+        # CPU time a change, median of 7 (2026-12-03, frozen_state.SortedMap's why): at 10,000 rows 333 us an add,
+        # 712 us a removal; at 100,000 rows 9.3 ms an add, 8.9 ms a replace, 8.9 ms a removal. Now 5-8 us each at
+        # both sizes. The cold read builds it in one pass once sorted (204 ms at 100,000 two-UUID keys, nearly all the
+        # sort, against 663 ms one set a row); keys() then reads it in order (1.8 ms) where it sorted every key on
+        # every question (146 ms). What failed a read is a handful at most
+        self._held: SortedMap[tuple[Any, ...], dict[str, Any]] = sorted_map()
         self._missed: frozenset[tuple[Any, ...]] = frozenset()
         #: slices whose read failed, each as its prefix's items: read again before the next question, as a missed row is
         self._missed_slices: tuple[tuple[tuple[str, str], ...], ...] = ()
@@ -266,8 +290,8 @@ class StandingRows:
         async with self._lock:
             await self._settle()
             if where is None:
-                return sorted(self._held)
-            return sorted(key for key, row in self._held.items() if where(row))
+                return list(self._held)
+            return [key for key, row in self._held.items() if where(row)]
 
     async def count(self, where: Callable[[Mapping[str, Any]], bool] | None = None) -> int:
         """how many rows stand; ``where`` narrows them by their held columns.
@@ -342,7 +366,10 @@ class StandingRows:
         if not self._following:
             self._since = await cold_read_generations(self._generations, (standing.table,))
         rows = await self._cold()
-        self._held = frozen((standing.key_of(row), dict(row)) for row in rows if standing.member(row))
+        self._held = sorted_map(
+            ((standing.key_of(row), dict(row)) for row in rows if standing.member(row)),
+            order=_sort_order(standing.key_types),
+        )
         self._missed = frozenset()
         self._missed_slices = ()
         self._loaded = True
@@ -382,10 +409,7 @@ class StandingRows:
         # what is held is the key and held columns, as the cold read holds them, so a row re-read unchanged is no change
         stands = row is not None and standing.member(row)
         after = {column: row[column] for column in standing.columns} if row is not None and stands else None
-        if after is not None:
-            self._held = with_entry(self._held, key, after)
-        else:
-            self._held = without_entry(self._held, key)
+        self._held = self._held.set(key, after) if after is not None else self._held.unset(key)
         if self._on_change is not None and before != after:
             # a task: it runs once the lock this read holds is let go, so it may ask the set; settled() waits for it
             self._rows.spawn(self._tell(key, before, after), f"{self._name}-on-change")
@@ -499,8 +523,9 @@ class StandingRows:
             columns=standing.columns,
         )
         found = {standing.key_of(row): row for row in rows}
-        # the rows held under the slice: what is held is the set's own (a few thousand standing rows at most)
-        under = [key for key in self._held if key[:width] == values]
+        # the rows held under the slice, read as a range of the held keys from the prefix on (log n to its start, then
+        # the slice's own rows), never a walk of every held key
+        under = [key for key, _row in takewhile(lambda item: item[0][:width] == values, self._held.items_from(values))]
         for key in sorted({*under, *found}):
             self._hold(key, found.get(key))
 
