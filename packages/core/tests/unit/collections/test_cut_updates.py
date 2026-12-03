@@ -19,6 +19,7 @@ exactly, in every shape the reports product meets.
 from __future__ import annotations
 
 import asyncio
+import json
 from collections.abc import AsyncIterator, Mapping, Sequence
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
@@ -31,7 +32,7 @@ import pyarrow.compute as pc
 import pyarrow.ipc as pa_ipc
 import pytest
 from prometheus_client import REGISTRY
-from threetears.core.collections.cut_claims import CutKey, Outcome
+from threetears.core.collections.cut_claims import CutKey, Outcome, Recorded, cut_lease_key, reaches
 from threetears.core.collections.epoch_change import RESET_REASON, ChangedRow
 from threetears.core.collections.file_set_files import file_set_dir, read_live_positions
 from threetears.core.collections.file_sets import (
@@ -53,10 +54,13 @@ from threetears.nats.kv import KvBucketLike
 from threetears.core.collections.cut_updates import (
     CannotAdvanceKind,
     CutUpdate,
+    SetUpdate,
     UpdatePass,
     Wrote,
+    set_position_key,
     update_cut,
     update_cuts,
+    update_set,
 )
 
 from .test_moved_keys import _SCOPES, _UNSCOPED, _Asks, _Log, _write
@@ -1132,3 +1136,224 @@ async def test_a_prefix_over_a_column_held_as_text_compared_by_value_cannot_adva
     (stuck,) = done.write.cannot_advance
     assert stuck.kind is CannotAdvanceKind.PREFIX_UNSAYABLE and "held as text" in stuck.why
     assert _files(volume, "VA", "md") == [] and _files(volume, "VA", "d") == []
+
+
+# -- one read per set ------------------------------------------------------------------------------------------------
+#
+# Real time throughout: the cuts' leases are real 3tears leases over the in-memory bucket, with their real TTL (30 s),
+# and a held cut is held by a lease the test takes and lets go itself. No virtual clock runs beside the real worker
+# processes, so a slow machine cannot jump a lease's expiry past work still being done.
+
+#: the set's cuts: four scopes, the unscoped cut
+_SET_CUTS: Final = ("VA", "S07", "S01", "S02", _UNSCOPED)
+
+
+@pytest.fixture
+async def positions() -> FakeKvBucket:
+    """the sets' positions' bucket (memory, as the repo's buckets are), one a test."""
+    return await FakeNatsClient().kv_bucket(name="file-set-positions")
+
+
+async def _set_up(volume: _Volume, night_parts: dict[str, pa.Table], cuts: Sequence[str] = _SET_CUTS) -> None:
+    """each cut's first file at the volume's start, as the cold start leaves them."""
+    writer = volume.writer()
+    for cut in cuts:
+        await _full(writer, _spec(cut), night_parts[cut], volume.start)
+
+
+async def _stored(positions: FakeKvBucket) -> dict[str, str] | None:
+    """the set's position as its key holds it; None when absent."""
+    entry = await positions.get_entry(key=set_position_key(_SET))
+    return None if entry is None else dict(json.loads(entry[0]))
+
+
+async def _hold_at(positions: FakeKvBucket, position: Mapping[str, str]) -> None:
+    await positions.put(key=set_position_key(_SET), value=json.dumps(dict(position)).encode())
+
+
+async def _set_pass(
+    pool: SharedArrowPool,
+    lists: ProcessWorkers,
+    volume: _Volume,
+    copy: _Copy,
+    positions: FakeKvBucket,
+    pod: str,
+    cuts: Sequence[str] = _SET_CUTS,
+) -> SetUpdate:
+    at = _at(pool, lists, volume, copy)
+    with copy.store.lease(at.copy.version):
+        return await update_set(
+            cast(KvBucketLike, positions),
+            volume.lease(pod),
+            volume.writer(),
+            at,
+            [_spec(cut) for cut in cuts],
+            concurrency=2,
+        )
+
+
+def _by_cut(done: SetUpdate) -> dict[str, CutUpdate]:
+    return {update.outcome.cut.cut: update for update in done.updates}
+
+
+def _deltas(volume: _Volume, cut: str) -> list[list[tuple[str, int]]]:
+    """the keys each of a cut's delta files holds, in the order written."""
+    return [_keys(_tables_in(path)[_RESULTS]) for path in _files(volume, cut, "d")]
+
+
+def _rederived_count() -> float:
+    return REGISTRY.get_sample_value("file_set_position_rederived_total") or 0.0
+
+
+async def test_one_change_naming_one_cut_of_five_reads_the_changes_once_and_writes_that_cut_alone(
+    pool: SharedArrowPool,
+    lists: ProcessWorkers,
+    volume: _Volume,
+    copy: _Copy,
+    positions: FakeKvBucket,
+    night_parts: dict[str, pa.Table],
+) -> None:
+    """Flips if a set's pass reads the changes once a cut (every cut behind reading the commits that moved only
+    another), claims or writes a cut the changes did not name, or leaves the set's position behind: one change in VA
+    against five cuts is one read of one delta file, one cut claimed and written, its keys taken from the set's read;
+    the set's position moves to the copy's; the next change, in S07, is read from there, never the first again."""
+    await _set_up(volume, night_parts)
+    await _hold_at(positions, volume.start)
+    volume.commit(_RESULTS, _results_delta([("VA", _MOVED_GEO[0])]))
+    first = await _set_pass(pool, lists, volume, copy, positions, "pod-a")
+    first_stored, first_head = await _stored(positions), volume.log.head()
+    volume.commit(_RESULTS, _results_delta([("S07", _S07_GEO)]))
+    second = await _set_pass(pool, lists, volume, copy, positions, "pod-b")
+    second_stored, second_head = await _stored(positions), volume.log.head()
+    print(f"the set's read: {first.read_costs}; VA's pass: {_by_cut(first)['VA'].write}")  # noqa: T201
+    for done, cut, geo, stored, head in (
+        (first, "VA", _MOVED_GEO[0], first_stored, first_head),
+        (second, "S07", _S07_GEO, second_stored, second_head),
+    ):
+        assert not done.rederived and done.listings_read == 0
+        assert done.named == (cut,), "a cut the changes did not name was claimed"
+        assert done.read_costs.delta_files_read == 1, "the set's read is the new commit's file, once"
+        (update,) = done.updates
+        assert update.outcome.outcome is Outcome.ADVANCED and update.write is not None
+        assert update.write.wrote is Wrote.WRITTEN and not update.write.own_read
+        costs = update.write.costs
+        assert costs.delta_files_read == 0 and costs.list_blocks_read == 0, "the cut read the changes again"
+        assert costs.delta_list_cost.jobs == 0 and costs.moved_keys_cost.jobs == 0
+        assert costs.rows_written == 1 and costs.files_written == 1 and costs.l3_requests == 0
+        assert done.advanced and done.reached is not None
+        assert reaches(Recorded(reached=done.reached), dict.fromkeys(_SOURCES, head))
+        assert stored == dict(done.reached)
+        assert _deltas(volume, cut) == [[(cut, geo)]]
+    assert second.start == first.reached, "the second pass did not read from where the first left the set"
+    for cut in ("S01", "S02", _UNSCOPED):
+        assert _files(volume, cut, "d") == [], "a cut no change named was written"
+
+
+async def test_two_pods_in_one_pass_never_advance_the_sets_position_past_a_held_cut(
+    pool: SharedArrowPool,
+    lists: ProcessWorkers,
+    volume: _Volume,
+    copy: _Copy,
+    positions: FakeKvBucket,
+    night_parts: dict[str, pa.Table],
+) -> None:
+    """Flips if a pass moves the set's position past a change a cut it could not claim has not taken (a third process
+    holds VA's lease), whichever of two pods passing together writes last, or if the other named cut is written twice:
+    S07 is written once, VA by neither, and the set stays where it was. Once VA is free, a pass writes VA alone (S07,
+    already at the copy's position, skips the change it has) and the set moves to the copy's position."""
+    await _set_up(volume, night_parts, ("VA", "S07"))
+    await _hold_at(positions, volume.start)
+    volume.commit(_RESULTS, _results_delta([("VA", _MOVED_GEO[0]), ("S07", _S07_GEO)]))
+    holder = await volume.lease("pod-x").hold(
+        cut_lease_key(CutKey(_SET, "VA")), ttl=timedelta(seconds=30), renew_every=timedelta(seconds=10)
+    )
+    async with holder:
+        a, b = await asyncio.gather(
+            _set_pass(pool, lists, volume, copy, positions, "pod-a", ("VA", "S07")),
+            _set_pass(pool, lists, volume, copy, positions, "pod-b", ("VA", "S07")),
+        )
+        held_at = await _stored(positions)
+    for done in (a, b):
+        assert done.named == ("VA", "S07")
+        assert _by_cut(done)["VA"].outcome.outcome is Outcome.HELD_ELSEWHERE
+        assert not done.advanced and done.reached == done.start, "a pod moved the set past the held cut"
+    s07 = sorted(_by_cut(done)["S07"].outcome.outcome for done in (a, b))
+    assert Outcome.ADVANCED in s07 and s07.count(Outcome.ADVANCED) == 1, s07
+    assert held_at == dict(volume.start), "the set's position moved past VA's change while VA was held"
+    assert _deltas(volume, "S07") == [[("S07", _S07_GEO)]] and _deltas(volume, "VA") == []
+    after = await _set_pass(pool, lists, volume, copy, positions, "pod-a", ("VA", "S07"))
+    by_cut = _by_cut(after)
+    assert by_cut["VA"].outcome.outcome is Outcome.ADVANCED
+    assert by_cut["S07"].outcome.outcome is Outcome.CURRENT and by_cut["S07"].write is None
+    assert after.advanced and after.reached is not None
+    assert reaches(Recorded(reached=after.reached), dict.fromkeys(_SOURCES, volume.log.head()))
+    assert _deltas(volume, "VA") == [[("VA", _MOVED_GEO[0])]] and _deltas(volume, "S07") == [[("S07", _S07_GEO)]]
+
+
+async def test_a_lost_set_position_is_rederived_from_the_cuts_and_no_change_is_missed_or_applied_twice(
+    pool: SharedArrowPool,
+    lists: ProcessWorkers,
+    volume: _Volume,
+    copy: _Copy,
+    positions: FakeKvBucket,
+    night_parts: dict[str, pa.Table],
+) -> None:
+    """Flips if a set whose key is absent is read from anywhere but its cuts' own listings, goes uncounted, misses a
+    change or applies one twice: the key absent from the first pass, it is re-derived (five listings read) and VA's
+    first change written; the key lost again after it, the second pass re-derives the lowest cut's position (before
+    VA's first change), VA reads its own range from its listing and writes its second change alone, S07 takes its
+    change from the set's read, and every file holds exactly its change."""
+    await _set_up(volume, night_parts)
+    counted = _rederived_count()
+    volume.commit(_RESULTS, _results_delta([("VA", _MOVED_GEO[0])]))
+    first = await _set_pass(pool, lists, volume, copy, positions, "pod-a")
+    assert first.rederived and first.listings_read == len(_SET_CUTS)
+    assert first.start == dict(volume.start), "re-derived from anywhere but the cuts' listings"
+    assert first.named == ("VA",) and first.advanced
+    await positions.delete(key=set_position_key(_SET))
+    volume.commit(_RESULTS, _results_delta([("VA", _MOVED_GEO[1]), ("S07", _S07_GEO)]))
+    second = await _set_pass(pool, lists, volume, copy, positions, "pod-b")
+    assert second.rederived and second.listings_read == len(_SET_CUTS)
+    assert second.start == dict(volume.start), "the lowest cut's position is the set's: S07 and the rest stood there"
+    assert _rederived_count() == counted + 2, "a re-derived position was not counted"
+    assert second.named == ("VA", "S07")
+    by_cut = _by_cut(second)
+    va, s07 = by_cut["VA"].write, by_cut["S07"].write
+    assert va is not None and s07 is not None
+    assert va.wrote is Wrote.WRITTEN and va.own_read, "VA, past the set's position, did not read from its own"
+    assert va.costs.rows_written == 1 and va.costs.delta_files_read == 1, "VA read or wrote its first change again"
+    assert s07.wrote is Wrote.WRITTEN and not s07.own_read and s07.costs.rows_written == 1
+    assert _deltas(volume, "VA") == [[("VA", _MOVED_GEO[0])], [("VA", _MOVED_GEO[1])]]
+    assert _deltas(volume, "S07") == [[("S07", _S07_GEO)]]
+    for cut in ("S01", "S02", _UNSCOPED):
+        assert _files(volume, cut, "d") == []
+    stored = await _stored(positions)
+    assert stored is not None and reaches(Recorded(reached=stored), dict.fromkeys(_SOURCES, volume.log.head()))
+
+
+async def test_a_cut_already_past_a_change_skips_it_and_the_set_still_moves(
+    pool: SharedArrowPool,
+    lists: ProcessWorkers,
+    volume: _Volume,
+    copy: _Copy,
+    positions: FakeKvBucket,
+    night_parts: dict[str, pa.Table],
+) -> None:
+    """Flips if a cut whose own listing already holds a change the set's read names writes it again, or holds the
+    set's position back: VA, brought to the copy's position by its own pass, is current (no file, nothing read for it);
+    S07 is written from the set's read; the set's position moves to the copy's."""
+    await _set_up(volume, night_parts, ("VA", "S07"))
+    await _hold_at(positions, volume.start)
+    volume.commit(_RESULTS, _results_delta([("VA", _MOVED_GEO[0]), ("S07", _S07_GEO)]))
+    with copy.store.lease(copy.version):
+        alone = await update_cut(volume.lease("pod-a"), volume.writer(), _at(pool, lists, volume, copy), _spec("VA"))
+    assert alone.outcome.outcome is Outcome.ADVANCED
+    done = await _set_pass(pool, lists, volume, copy, positions, "pod-b", ("VA", "S07"))
+    by_cut = _by_cut(done)
+    assert by_cut["VA"].outcome.outcome is Outcome.CURRENT and by_cut["VA"].write is None
+    s07 = by_cut["S07"].write
+    assert s07 is not None and s07.wrote is Wrote.WRITTEN and not s07.own_read
+    assert done.advanced and done.reached is not None
+    assert reaches(Recorded(reached=done.reached), dict.fromkeys(_SOURCES, volume.log.head()))
+    assert _deltas(volume, "VA") == [[("VA", _MOVED_GEO[0])]], "VA took its change twice"
+    assert _deltas(volume, "S07") == [[("S07", _S07_GEO)]]

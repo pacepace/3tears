@@ -6,6 +6,27 @@ packages (bumped in lock-step).
 
 ## Unreleased
 
+### core: one read of the new changes per file set, from the set's position in NATS
+
+**New:** `threetears.core.collections.cut_updates.update_set` (the owner's decision of 2026-12-03): a pass over a
+whole set reads the set's position (meaning "every cut is at least this far") from its NATS key by one KV read, reads
+the new changes' keys ONCE for the set from there, names the cuts they are filed under through the sources'
+`CutRule`, and claims and writes those cuts alone, each under its lease. A cut already past a change skips it (it
+reads its own range from its listing); a cut at the copy's position is current. The set's position advances by
+compare-and-set to the lowest position every named cut reached: a cut held by another process, lost, failed, that
+cannot advance or that has no file holds it back; cuts the changes did not name do not. A losing compare-and-set
+merges with the position found (the higher per table) and writes again; a position is never lowered. A lost key is
+re-derived from the cuts' own listings (one `live.json` read a cut, no data read), counted in
+`file_set_position_rederived_total`. `SetUpdate` (what the pass read, named, wrote and left the set at, and
+`read_costs`, the set's one read), `set_position_key` and `SET_POSITION_PREFIX`. `CutWrite` gains `own_read`, and
+its `reached` is now also set for `Wrote.NOTHING_MOVED` (where the keys read reached; the listing unmoved).
+
+**Consumers (the reports product):** to run one read per report set, call `update_set(positions, lease, writer, at,
+specs, concurrency=..., key_prefix=BROWSER_CUT_LEASE_PREFIX)` with every cut of the set, over a positions bucket the
+pod declares as its other buckets: memory storage, R3, no TTL. `update_cuts` stays for a pass over named cuts.
+
+**Upgrade:** none. A set with no key yet has it re-derived from its cuts' listings on its first pass.
+
 ### core: the update pass, the fourth stage of file sets that follow a copy (from the reports product)
 
 **New:** `threetears.core.collections.cut_updates`: one claimed cut's next file, written from what moved since its

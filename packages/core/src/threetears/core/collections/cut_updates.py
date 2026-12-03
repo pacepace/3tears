@@ -52,12 +52,38 @@ caller for the same cut gets ``Outcome.HELD_ELSEWHERE`` having read nothing and 
 blocks, parts mapped, values compared and rows taken, files, bytes and rows written, the L3 requests sent while it ran
 (0), and every worker job's CPU and added memory by stage.
 
+**One read per set** (:func:`update_set`, the owner's decision of 2026-12-03). A pass over a whole set keeps one
+position for the set, meaning "every cut is at least this far", in a NATS key changed only by compare-and-set
+(:func:`set_position_key`). It reads the set's position by key (one KV read), reads the new changes' keys ONCE for the
+set from there (one ``moved_keys`` read, its costs :attr:`SetUpdate.read_costs`), names the cuts those keys and
+cleared prefixes are filed under through the sources' ``CutRule`` (a delete of no scope every scope cut, a prefix of no
+scope every cut but the shared one), and claims and writes those cuts alone, each under its lease as above. A cut the
+changes did not name is not claimed, its listing not read: nothing of the range is its, so it holds nothing back.
+
+*Each cut's own listed position stays the truth.* A named cut whose listing stands at or before the set's position
+takes its keys from the set's one read (nothing between named it, or the set's position would not have passed it),
+and its version starts from its own listing. A cut already past the set's position on some table (it advanced while
+another cut held the set back) skips what it already has: it reads its own range from where it stands, per table
+(:attr:`CutWrite.own_read`, counted). A cut at or past the copy's position is current and does nothing.
+
+*The set's position advances by compare-and-set* to the lowest position every named cut reached, per table: a cut
+another process holds, one whose work failed or was lost, one that cannot advance by its keys and one with no file
+hold it at the position the pass read; a table whose keys are unknown stays where it was; a table whose range stopped
+short reaches its stop. A position is never lowered: when the compare-and-set finds another process's position, the
+two are merged by the higher position per table (each is a true "at least" on its own), and written again.
+
+*A lost set position is re-derived* from the cuts' own listings (``FileSetWriter.live_positions``: one ``live.json``
+read a cut, no data file opened), the lowest per table, written with create-only, and counted
+(``file_set_position_rederived_total``, and :attr:`SetUpdate.rederived`). A cut stands at or past every change its
+files hold, so nothing is missed; a cut past the re-derived position skips what it has, so nothing is applied twice.
+
 Nothing here knows who reads a page: work is caused by a data change, never by a page load.
 """
 
 from __future__ import annotations
 
-from collections.abc import Sequence
+import json
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, replace
 from datetime import datetime
 from enum import StrEnum
@@ -73,34 +99,48 @@ from threetears.core.collections.cut_claims import (
     CutOutcome,
     CutPosition,
     CutStanding,
+    Outcome,
     Recorded,
+    reaches,
+    standing_of,
 )
 from threetears.core.collections.cut_update_costs import CutUpdateCosts, Making, making
 from threetears.core.collections.epoch_change import EpochChangeReader
 from threetears.core.collections.file_sets import FileSetSpec, FileSetVersion, FileSetWriter, SegmentRows
 from threetears.core.collections.moved_keys import (
+    CUT_COLUMN,
+    EVERY_CUT,
+    EVERY_SCOPE_CUT,
+    CutRule,
     FileAsk,
     JobPool,
     KeysVerdict,
     MovedKeys,
     MovedSource,
+    listed_at,
     moved_keys,
 )
 from threetears.core.collections.moved_rows import PREFIX_UNSAYABLE, CopyAt, MovedRows, RowsVerdict, moved_rows
 from threetears.core.coordination import KVLease
 from threetears.core.frozen_state import EMPTY, frozen
 from threetears.core.process_workers import ProcessWorkers
+from threetears.nats.kv import KvBucketLike
 from threetears.observe import get_logger
+from threetears.observe.metrics import counter
 
 __all__ = [
+    "SET_POSITION_PREFIX",
     "CannotAdvance",
     "CannotAdvanceKind",
     "CutUpdate",
     "CutWrite",
+    "SetUpdate",
     "UpdatePass",
     "Wrote",
+    "set_position_key",
     "update_cut",
     "update_cuts",
+    "update_set",
     "write_cut_update",
 ]
 
@@ -169,7 +209,9 @@ class CutWrite:
         read of the changes' keys is the set's, :attr:`SetUpdate.read_costs`, never a cut's)
     :ivar version: the version's record, for :attr:`Wrote.WRITTEN`; None otherwise
     :ivar start: the positions the file starts from (the listing's), for :attr:`Wrote.WRITTEN`
-    :ivar reached: the positions it reaches, for :attr:`Wrote.WRITTEN`: what the next pass starts from
+    :ivar reached: the positions it reaches, for :attr:`Wrote.WRITTEN`: what the next pass starts from; for
+        :attr:`Wrote.NOTHING_MOVED`, the positions the keys read reached (where the cut stands in content, its listing
+        unmoved: what a set's pass, :func:`update_set`, advances the set's position by); None otherwise
     :ivar cannot_advance: each table that cannot be advanced by its keys, for :attr:`Wrote.CANNOT_ADVANCE`
     :ivar own_read: on a set's pass, the cut read its own range (it stood past the set's position) instead of the
         set's one read; False otherwise
@@ -392,10 +434,12 @@ async def _pass(
                 own_read=start is not None,
             )
         else:
+            nothing_moved = answer.wrote is Wrote.NOTHING_MOVED
             answer = CutWrite(
                 cut,
                 answer.wrote,
                 made.costs(counted, [] if rows is None else [rows]),
+                reached={name: table.recorded for name, table in moved.tables.items()} if nothing_moved else None,
                 cannot_advance=answer.cannot_advance,
                 own_read=start is not None,
             )
@@ -541,3 +585,384 @@ async def update_cut(
     """
     (one,) = await update_cuts(lease, writer, at, [spec], concurrency=1, key_prefix=key_prefix)
     return one
+
+
+# -- one read per set --------------------------------------------------------------------------------------------------
+
+#: the set positions' keys' leading token (:func:`set_position_key`), so a set's position is never another key of the
+#: bucket it is kept in
+SET_POSITION_PREFIX: Final = "file-set-position"
+
+#: how many times a pass writes the set's position again after a compare-and-set lost to another process's: each loss
+#: is another process's newer position, merged in, so a second try nearly always lands; past this many the position
+#: stays as the other processes left it (each a true "at least") and the next pass, a data change's, moves it
+_POSITION_TRIES: Final = 8
+
+#: set positions found absent from their key and re-derived from the cuts' own listings (one ``live.json`` a cut)
+_REDERIVED = counter(
+    "file_set_position_rederived_total",
+    description="file sets whose position (every cut at least this far) was absent from its NATS key and was "
+    "re-derived from the cuts' own listings, one live.json read a cut, no data read",
+)
+
+
+def set_position_key(set_name: str, prefix: str = SET_POSITION_PREFIX) -> str:
+    """the NATS key holding a set's position: ``<prefix>.<set segments>`` (the set's ``/`` as the key's ``.``).
+
+    :param set_name: the file set's name (``/``-separated plain segments)
+    :ptype set_name: str
+    :param prefix: the key's leading token (:data:`SET_POSITION_PREFIX`)
+    :ptype prefix: str
+    :return: the key
+    :rtype: str
+    """
+    return ".".join((prefix, *set_name.split("/")))
+
+
+@dataclass(frozen=True, slots=True)
+class SetUpdate:
+    """one pass over a whole set (:func:`update_set`), as it ended.
+
+    :ivar set_name: the set
+    :ivar start: the set's position the pass read from (its key's, or re-derived); None when no cut of the set has a
+        file (nothing to read from: each cut's first file is a full)
+    :ivar rederived: the set's key was absent and :attr:`start` was re-derived from the cuts' own listings
+    :ivar listings_read: the cuts' listings read to re-derive it (one ``live.json`` a cut; 0 when the key held it)
+    :ivar named: the cuts the changes' keys and cleared prefixes are filed under, in the order given: the cuts claimed
+    :ivar updates: each named cut's claim and pass, in :attr:`named`' order
+    :ivar reached: the set's position after the pass, as the pass left its key (its own, merged with another
+        process's, or another process's); None with :attr:`start`
+    :ivar advanced: this pass moved the set's key
+    :ivar read_costs: the set's one read of the changes' keys (``moved_keys``: list blocks, delta files and key rows);
+        no read when the set was already at the copy's position
+    """
+
+    set_name: str
+    start: CutPosition | None
+    rederived: bool
+    listings_read: int
+    named: tuple[str, ...]
+    updates: tuple[CutUpdate, ...]
+    reached: CutPosition | None
+    advanced: bool
+    read_costs: CutUpdateCosts
+
+
+def _order(position: str, incarnation: str) -> tuple[bool, int, bool]:
+    """a position's place among a table's positions: one of another incarnation than the copy's first (it stands
+    before the log was replaced), then by count, then one recording its list place after one without (the same
+    token, read faster)."""
+    token, place = listed_at(position)
+    held, _, count = token.rpartition(":")
+    return held == incarnation, int(count), place is not None
+
+
+def _incarnation(wanted: CutPosition, table: str) -> str:
+    return listed_at(wanted[table])[0].rpartition(":")[0]
+
+
+def _lowest(positions: Sequence[CutPosition], tables: Sequence[str], wanted: CutPosition) -> CutPosition:
+    """per table, the lowest of the positions that name it (:func:`_order`); a table none names is left out."""
+    lowest: dict[str, str] = {}
+    for table in tables:
+        named = [position[table] for position in positions if table in position]
+        if named:
+            lowest[table] = min(named, key=lambda each: _order(each, _incarnation(wanted, table)))
+    return lowest
+
+
+def _highest(one: CutPosition, other: CutPosition, wanted: CutPosition) -> dict[str, str]:
+    """per table of ``one``, the higher of the two (:func:`_order`): two true "at least"s make a truer one."""
+    return {
+        table: max(position, other.get(table, position), key=lambda each: _order(each, _incarnation(wanted, table)))
+        for table, position in one.items()
+    }
+
+
+def _past(listed: str, position: str) -> bool:
+    """whether a cut's listed position is strictly past the set's: the same incarnation, a higher count."""
+    held, _, held_count = listed_at(listed)[0].rpartition(":")
+    at, _, count = listed_at(position)[0].rpartition(":")
+    return held == at and int(held_count) > int(count)
+
+
+def _own_start(listed: CutPosition, position: CutPosition) -> CutPosition | None:
+    """where a named cut reads from: None when the set's one read serves it (its listing at or before the set's
+    position on every table: nothing between named it); otherwise, per table, its own listing where it is past the
+    set's and the set's elsewhere, so it skips what it already has."""
+    start = {table: listed[table] if _past(listed[table], at) else at for table, at in position.items()}
+    return None if start == dict(position) else start
+
+
+def _encoded(position: CutPosition) -> bytes:
+    return json.dumps(dict(sorted(position.items())), separators=(",", ":")).encode()
+
+
+async def _read_position(
+    positions: KvBucketLike, key: str, tables: Sequence[str]
+) -> tuple[CutPosition | None, int | None]:
+    """the set's position by its key (one KV read) and the entry's revision; the position None when the key is absent
+    or names no position for a table of the pass (a source table added to the set), the revision None when absent."""
+    entry = await positions.get_entry(key=key)
+    if entry is None:
+        return None, None
+    value, revision = entry
+    held = json.loads(value)
+    if not all(isinstance(held.get(table), str) for table in tables):
+        return None, revision
+    return frozen({table: held[table] for table in tables}), revision
+
+
+async def _rederived(
+    writer: FileSetWriter, set_name: str, specs: Mapping[str, FileSetSpec], at: UpdatePass
+) -> tuple[CutPosition | None, int]:
+    """the set's position from the cuts' own listings (``live.json`` alone, a cut): per table, the lowest any cut
+    records. A cut with no file is left out (its first file is a full, made from the copy at its own time); None when
+    no cut has one."""
+    listed: list[CutPosition] = []
+    for cut in specs:
+        standing = standing_of(await writer.live_positions(set_name, cut))
+        if isinstance(standing, Recorded):
+            listed.append(standing.reached)
+    tables = tuple(at.wanted)
+    lowest = _lowest(listed, tables, at.wanted)
+    return (frozen(lowest) if listed and len(lowest) == len(tables) else None), len(specs)
+
+
+def _named(moved: MovedKeys, specs: Mapping[str, FileSetSpec], rule: CutRule, every: bool) -> tuple[str, ...]:
+    """the set's cuts the read's keys and cleared prefixes are filed under, in the set's order: a key's own cut, every
+    scope cut for a delete of no scope (``EVERY_SCOPE_CUT``), every cut but the shared one for a prefix of no scope
+    (``EVERY_CUT``); every cut for a set cut whole. Read off each table's cut counts and filed clears (a row a cut,
+    never a key). A table whose keys are unknown names none: its position stays where it was."""
+    names: set[str] = set()
+    for table in moved.tables.values():
+        if table.verdict is KeysVerdict.UNKNOWN:
+            continue
+        filed: list[str] = []
+        for groups in (table.cut_counts, table.clears):
+            if groups is not None and groups.num_rows:
+                filed += [str(cut) for cut in groups.column(CUT_COLUMN).unique().to_pylist()]
+        for cut in filed:
+            if every:
+                names.update(specs)
+            elif cut == EVERY_SCOPE_CUT:
+                names.update(name for name in specs if name not in (rule.unscoped, rule.shared))
+            elif cut == EVERY_CUT:
+                names.update(name for name in specs if name != rule.shared)
+            elif cut in specs:
+                names.add(cut)
+    return tuple(name for name in specs if name in names)
+
+
+def _rule(at: UpdatePass) -> CutRule:
+    """the set's one cut rule (every source's ``MovedSource.cuts``).
+
+    :raises ValueError: when the sources file their keys by different rules
+    """
+    rules = {source.cuts for source in at.sources}
+    if len(rules) != 1:
+        raise ValueError(f"a set's sources file their keys by one cut rule, not {len(rules)}")
+    return next(iter(rules))
+
+
+def _set_name(cuts: Sequence[FileSetSpec]) -> str:
+    """the one set the cuts are of.
+
+    :raises ValueError: when they are of none or of several
+    """
+    names = {spec.set_name for spec in cuts}
+    if len(names) != 1:
+        raise ValueError(f"a set's pass is over the cuts of one set, not {len(names)}")
+    return next(iter(names))
+
+
+def _held_at(position: CutPosition, moved: MovedKeys, updates: Sequence[CutUpdate], wanted: CutPosition) -> CutPosition:
+    """the set's position after the pass: per table, the lowest of what the read reached (where the table stays put
+    when its keys are unknown) and where each named cut stands in content. A cut advanced stands at its version's
+    reach, one with nothing moved at its read's, a current one holds nothing back; a cut held elsewhere, lost, failed,
+    that cannot advance or that has no file holds the table at the position the pass read. Never below it."""
+    stands: list[CutPosition] = [
+        {
+            name: position[name] if table.verdict is KeysVerdict.UNKNOWN else table.recorded
+            for name, table in moved.tables.items()
+            if name in position
+        }
+    ]
+    for update in updates:
+        outcome = update.outcome.outcome
+        if outcome is Outcome.CURRENT:
+            continue
+        write = update.write
+        moved_on = outcome in (Outcome.ADVANCED, Outcome.UNCHANGED) and write is not None and write.reached is not None
+        stands.append(write.reached if moved_on and write is not None and write.reached is not None else position)
+    lowest = _lowest(stands, tuple(position), wanted)
+    return frozen(_highest(lowest, position, wanted))
+
+
+async def _stored(
+    positions: KvBucketLike,
+    key: str,
+    revision: int | None,
+    start: CutPosition,
+    reached: CutPosition,
+    wanted: CutPosition,
+) -> tuple[CutPosition, bool]:
+    """the set's position written by compare-and-set at the revision the pass read (create-only when the key was
+    absent); on a loss, merged with the position found by the higher per table and written again, until it lands or
+    the position found already holds it. The position as the key now holds it, and whether this pass wrote it."""
+    value, at = dict(reached), revision
+    if value == dict(start):
+        return start, False
+    for _ in range(_POSITION_TRIES):
+        if at is None:
+            landed = await positions.create(key=key, value=_encoded(value))
+        else:
+            landed = await positions.update(key=key, value=_encoded(value), revision=at)
+        if landed is not None:
+            return frozen(value), True
+        found, at = await _read_position(positions, key, tuple(value))
+        if found is not None:
+            merged = _highest(value, found, wanted)
+            if merged == dict(found):
+                return found, False
+            value = merged
+    log.warning(
+        "file set: the set's position lost every compare-and-set this pass; the next pass moves it",
+        extra={"extra_data": {"key": key, "tries": _POSITION_TRIES}},
+    )
+    return start, False
+
+
+async def _start_of(
+    positions: KvBucketLike,
+    key: str,
+    writer: FileSetWriter,
+    set_name: str,
+    specs: Mapping[str, FileSetSpec],
+    at: UpdatePass,
+) -> tuple[CutPosition | None, int | None, bool, int]:
+    """the set's position the pass reads from and its key's revision: its key's (one KV read), or, absent, re-derived
+    from the cuts' listings and created (another process's, when it created the key first). Whether it was
+    re-derived, and the listings read."""
+    tables = tuple(at.wanted)
+    position, revision = await _read_position(positions, key, tables)
+    if position is not None:
+        return position, revision, False, 0
+    position, listings = await _rederived(writer, set_name, specs, at)
+    _REDERIVED.inc()
+    log.warning(
+        "file set: the set's position was absent from its key; re-derived from the cuts' own listings",
+        extra={"extra_data": {"set": set_name, "key": key, "listings_read": listings, "position": position}},
+    )
+    if position is None:
+        return None, revision, True, listings
+    if revision is None:
+        created = await positions.create(key=key, value=_encoded(position))
+    else:
+        created = await positions.update(key=key, value=_encoded(position), revision=revision)
+    if created is None:
+        # another process wrote the key first: its position is as true, and its revision the one to advance from
+        found, revision = await _read_position(positions, key, tables)
+        return (position if found is None else found), revision, True, listings
+    return position, created, True, listings
+
+
+async def update_set(
+    positions: KvBucketLike,
+    lease: KVLease,
+    writer: FileSetWriter,
+    at: UpdatePass,
+    cuts: Sequence[FileSetSpec],
+    *,
+    concurrency: int,
+    key_prefix: str = CUT_LEASE_PREFIX,
+    position_prefix: str = SET_POSITION_PREFIX,
+) -> SetUpdate:
+    """one pass over a whole set: the set's position read by key, the new changes' keys read ONCE from it, the cuts
+    they name claimed and written (each under its lease, at most ``concurrency`` at once, each from its own listing),
+    and the set's position advanced by compare-and-set to the lowest every named cut reached.
+
+    The key's bucket is the caller's, declared as the repo's buckets are: memory storage, replicated (R3), no TTL.
+    Nothing else is kept: the cuts' listings stay the truth, and a lost key is re-derived from them.
+
+    :param positions: the bucket the sets' positions are kept in
+    :ptype positions: KvBucketLike
+    :param lease: the process's lease over its leases bucket (the cuts' claims)
+    :ptype lease: KVLease
+    :param writer: the file-set writer over the volume
+    :ptype writer: FileSetWriter
+    :param at: what the pass reads from
+    :ptype at: UpdatePass
+    :param cuts: every cut of the set, in the order to try them
+    :ptype cuts: Sequence[FileSetSpec]
+    :param concurrency: the most cuts this process works on at once
+    :ptype concurrency: int
+    :param key_prefix: the claims' lease keys' leading token
+    :ptype key_prefix: str
+    :param position_prefix: the set position's key's leading token (:func:`set_position_key`)
+    :ptype position_prefix: str
+    :return: what the pass read, named, wrote and left the set's position at
+    :rtype: SetUpdate
+    :raises ValueError: when the cuts are not of one set, the sources not of one cut rule, or ``concurrency`` below one
+    :raises GenerationUnavailableError: when the epoch log cannot be read
+    :raises DeltaListMismatchError: when a durable list disagrees with the set's position
+    :raises SharedArrowFullError: when the store has no room for the keys
+    :raises BrokenProcessPool: when a worker died
+    """
+    set_name, rule = _set_name(cuts), _rule(at)
+    specs = {spec.cut: spec for spec in cuts}
+    key = set_position_key(set_name, position_prefix)
+    position, revision, rederived, listings = await _start_of(positions, key, writer, set_name, specs, at)
+    nothing = SetUpdate(set_name, position, rederived, listings, (), (), position, False, _NO_COSTS)
+    if position is None or reaches(Recorded(reached=position), at.wanted):
+        return nothing
+    async with making(at.pool) as made:
+        moved = await moved_keys(
+            made.pool,
+            at.reader,
+            _sources(at),
+            position,
+            at.wanted,
+            at.delta_root,
+            list_workers=at.list_workers,
+            asks=at.asks,
+        )
+    try:
+        read_costs = made.costs(moved, [])
+        named = _named(moved, specs, rule, at.every)
+        done: dict[CutKey, CutWrite] = {}
+
+        async def advance(cut: CutKey, standing: CutStanding) -> CutPosition | None:
+            written = CutWrite(cut, Wrote.NO_FILE, _NO_COSTS)
+            if isinstance(standing, Recorded):
+                start = _own_start(standing.reached, position)
+                async with making(at.pool) as tally:
+                    shared = moved if start is None else None
+                    written = await _pass(at, writer, specs[cut.cut], cut, standing, tally, shared, start)
+            done[cut] = _logged(written)
+            return _advanced_to(written)
+
+        claims = CutClaims(lease, listing=writer, advance=advance, key_prefix=key_prefix)
+        outcomes = await claims.advance_behind(
+            [(CutKey(set_name, cut), at.wanted) for cut in named], concurrency=concurrency
+        )
+    finally:
+        if moved.segment is not None:
+            moved.segment.close()
+    updates = tuple(CutUpdate(outcome, done.get(outcome.cut)) for outcome in outcomes)
+    reached, advanced = await _stored(
+        positions, key, revision, position, _held_at(position, moved, updates, at.wanted), at.wanted
+    )
+    log.info(
+        "file set: one read for the set",
+        extra={
+            "extra_data": {
+                "set": set_name,
+                "named": list(named),
+                "outcomes": [update.outcome.outcome.value for update in updates],
+                "advanced": advanced,
+                "rederived": rederived,
+            }
+        },
+    )
+    return SetUpdate(set_name, position, rederived, listings, named, updates, reached, advanced, read_costs)
