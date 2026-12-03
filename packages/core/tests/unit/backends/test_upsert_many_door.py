@@ -261,7 +261,8 @@ async def test_the_callers_row_order_is_kept() -> None:
 @pytest.mark.parametrize(
     ("table", "rows", "why"),
     [
-        pytest.param("docs", [{"id": "a", "doc": {"k": 1}}], "a jsonb or vector column", id="jsonb"),
+        # a hub that announced no write_arrow_json_vector (test_json_vector_door.py: one that did takes it)
+        pytest.param("docs", [{"id": "a", "doc": {"k": 1}}], "a jsonb column", id="jsonb-without-json-vector"),
         pytest.param(
             "moving_widgets",
             [
