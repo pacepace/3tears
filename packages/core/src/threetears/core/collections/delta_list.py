@@ -1,0 +1,730 @@
+"""a durable list of each table's epoch records that name delta files, kept as long as the files: read by position.
+
+**Why** (``design-frontend-full-and-delta-loads.md``, "Recovery", rule 5, and "What the recovery table needs from 3tears
+to be true", item B). The epoch log is the only thing that names a commit's delta file, and the log is kept 24 hours
+(:data:`~threetears.core.collections.epoch_change.EPOCH_CHANGE_MAX_AGE`) while the files are kept for good. A consumer
+further back than the log was answered ``aged_out``, and everything downstream answered that with a whole rebuild. An
+election runs for months: a consumer three months behind must read exactly as one a minute behind. So the writer keeps,
+beside the delta files, the list of every record of each table, in the log's order, for as long as the files.
+
+**Numbered by the list, not by the log** (owner, 2026-12-02, option E). A token's count is the log stream's sequence,
+shared by every table (``threetears.epoch.generation``: "A table's sequences are not consecutive"), so no block name
+can be computed from a token. The list numbers its own entries: position ``K`` (1, 2, 3, ...), dense and only ever
+increasing per table and incarnation, assigned by the one writer (the fold, under the write lease) as it adds entries
+in log order. A consumer holds its place as a :class:`DeltaListPosition`: the token it has handled through and the
+list position of the table's last record at or before it.
+
+**Layout.** ``<root>/<table>/records/<incarnation>/<K // 128>.json``: block ``b`` holds positions ``b * 128`` to
+``b * 128 + 127`` (block 0 from position 1). A full block never changes; the open block (the newest, not full) is
+replaced whole (temporary name, flushed, renamed) once per fold round that adds to it. Block 0 also names where the
+list starts (``starts_after``: the list holds every record of the table after that token). JSON, not Arrow: a block
+is at most 128 small entries (about 230 bytes each, 30 KB a block at most), read whole and never column-picked, and
+the time index of the file sets (``file_set_files``) is kept the same way; no data row and no key is ever in it.
+
+**An entry** is one record's immutable facts: its position, its token, its delta file (or none), whether it names its
+file unconfirmed, whether it is a load's intent record (names its writer's beat), whole-table, reset, keys-unknown,
+quiet-time cleanup, and its commit's lowest row epoch (``s_min``). ``s_max`` is a named field always ``null``: the record
+does not carry it (the writer's ``ScopeEpochs`` knows it just before COMMIT; recording it means adding it to the epoch
+record the committing writer appends). Nothing in an entry can change after it is written: a file confirmed later is
+confirmed in the file itself (``DeltaKeyRows.confirmed``), and an intent superseded is superseded by a later entry
+naming its file. Both are derived when a range is read, by the same rules the log path applies
+(:func:`~threetears.core.collections.epoch_change.superseded_intents`), so an entry is written once, final.
+
+**A gap entry.** When the writer's walk of the log finds records it never heard already gone (the writer was down past
+the log's retention), the list says so exactly: one entry ``{gap_after: L, token: U}``, "the records of the table in
+(L, U] are not known", and carries on after U. A reader whose range reaches into a gap is answered ``list_gap``, never
+a guess. No durable thing but the log names a record's token, so nothing can fill a gap; see "crash" below.
+
+**Reads by name.** A range read after position ``K_H`` opens block ``(K_H + 1) // 128`` and each next one while the
+block it read was full, and stops at the first entry whose token is past the reader's copy position P: for R entries,
+at most ``ceil(R / 128) + 1`` blocks, whatever the table's history. No directory is listed, no index file read. Only
+the writer's restart and a consumer's one-time adoption of a position look for the newest block, by name (doubling,
+then halving: about ``2 * log2(blocks)`` existence checks).
+
+**Crash between a commit and its entry.** The writer saves a commit's delta file, commits, then the record is
+appended to the log; the list entry is written by a later fold round, which walks the log by key from the list's last
+token. A writer that dies after the commit and before the round loses nothing: the next round (its own after a
+restart, or the next lease holder's) walks from the list's last token again and writes the entry, exactly. A file
+saved for a commit that never landed has no record, so the list never names it. The one case no walk can mend is a
+record that left the log before any walk heard it (the writer down longer than the log's retention): the record's token
+was only in the log, so that span is written as a gap entry (above), typed, never approximated.
+
+**Kept as long as the files** (:data:`~threetears.core.collections.delta_files.DeltaRetention`). Kept, nothing is ever
+deleted. Deleting, the fold's own delete step (``DeltaFolds._delete_covered``) also removes, in the same step, each
+full block, oldest first, whose every named file is gone, and moves ``floor.json`` past it; a range read reaching
+below the floor is answered ``thinned``.
+
+**What a pre-change range gets.** A list is started, at the writer's first round after this change, after the oldest
+record the log still holds (the log's front): every record the log holds is backfilled from the log, by key, exactly.
+Records older than that have no record anywhere: a delta file carries no token, so no listing of the volume could put
+one in order among the tokens. A range starting before a list's ``starts_after`` is answered ``before_list``; a table
+with no list yet, ``no_list``. Both typed, neither ``aged_out``.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import re
+from collections.abc import Mapping, Sequence
+from dataclasses import dataclass
+from pathlib import Path
+from typing import TYPE_CHECKING, Any, Final
+
+from threetears.core.collections.epoch_change import (
+    RESET_REASON,
+    DeltaFileRange,
+    DeltaFileRecord,
+    EpochChange,
+    EpochChangeReader,
+)
+from threetears.core.collections.generation import split_generation_token
+from threetears.core.utils.atomic_write import atomic_write_sync
+
+if TYPE_CHECKING:
+    from threetears.core.process_workers import ProcessWorkers
+
+__all__ = [
+    "DeltaListAt",
+    "DeltaListMismatchError",
+    "DeltaListPosition",
+    "DeltaListRange",
+    "append_delta_list_job",
+    "delta_file_ranges_at",
+    "delta_list_entry",
+    "delta_list_gap",
+    "delta_list_head_job",
+    "delta_list_position",
+    "thin_delta_list_job",
+]
+
+#: the entries a block holds: a block's name says where it starts and ends. 128 as the file sets' time index
+#: (``file_set_files._TIMES_BLOCK``): one block is a single small read, and a range of R records reads
+#: ceil(R / 128) + 1 of them
+_BLOCK: Final = 128
+
+_FORMAT: Final = 1
+_RECORDS: Final = "records"
+_FLOOR: Final = "floor.json"
+_SUFFIX: Final = ".json"
+_TABLE_NAME: Final = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
+_SAFE_NAME: Final = re.compile(r"^[A-Za-z0-9_.-]+$")
+
+#: an entry as it crosses to and from a worker: (position, token, file, unconfirmed, intent, whole_table, reset,
+#: keys_unknown, cleanup, s_min, s_max, gap_after). A gap entry has no file, every flag False, and ``gap_after`` set
+_Entry = tuple[int, str, "str | None", bool, bool, bool, bool, bool, bool, "int | None", "int | None", "str | None"]
+
+
+class DeltaListMismatchError(ValueError):
+    """a list entry is not what its position or the reader's position says it is: a block holding a position out of
+    its place, or a reader's position whose token disagrees with the list's entries there. Never a guess: the reader
+    stops."""
+
+
+@dataclass(frozen=True, slots=True)
+class DeltaListPosition:
+    """where a consumer stands in one table's list: the token it has handled every record through, and the list
+    position of the table's last record at or before that token (0: none yet).
+
+    :ivar token: the epoch, ``{incarnation}:{N}``: a record's, or a quiet mark past the table's last record
+    :ivar position: the list position of the table's last record at or before :attr:`token`
+    """
+
+    token: str
+    position: int
+
+
+@dataclass(frozen=True, slots=True)
+class DeltaListRange:
+    """one table's range read by position (:func:`delta_file_ranges_at`).
+
+    :ivar span: the range as :func:`~threetears.core.collections.epoch_change.delta_file_ranges` answers it, each record
+        with its list :attr:`~threetears.core.collections.epoch_change.DeltaFileRecord.position`; ``incomplete`` with a
+        list reason (``no_list``, ``before_list``, ``list_gap``, ``thinned``, ``list_behind_log``, ``incarnation``)
+        where the list cannot give it, never ``aged_out``
+    :ivar reached: where the consumer stands once it has handled :attr:`span`: ``(upto, position of the last record at or
+        before upto)``; None unless the span is complete
+    :ivar blocks_read: the list blocks opened (an absent one tried counts)
+    """
+
+    span: DeltaFileRange
+    reached: DeltaListPosition | None
+    blocks_read: int
+
+
+@dataclass(frozen=True, slots=True)
+class DeltaListAt:
+    """a token's list position, or why there is none (:func:`delta_list_position`).
+
+    :ivar position: the position; None when :attr:`reason` says why not
+    :ivar reason: ``no_list``, ``before_list``, ``list_gap``, ``thinned``, ``list_behind_log``, ``incarnation`` or a
+        log walk's reason; None when found
+    """
+
+    position: DeltaListPosition | None
+    reason: str | None = None
+
+
+def _incarnation_dir(incarnation: str) -> str:
+    """the incarnation as a directory name: itself when it is plain (letters, digits, ``_ . -``, not starting ``x-``),
+    else ``x-`` and its UTF-8 as hex. One to one, so two incarnations never share a list."""
+    if _SAFE_NAME.match(incarnation) and not incarnation.startswith("x-") and incarnation not in {".", ".."}:
+        return incarnation
+    return "x-" + incarnation.encode().hex()
+
+
+def _list_dir(root: Path, table: str, incarnation: str) -> Path:
+    if not _TABLE_NAME.match(table):
+        raise ValueError(f"a delta list's table is a plain name, not {table!r}")
+    return root / table / _RECORDS / _incarnation_dir(incarnation)
+
+
+def _block_path(root: Path, table: str, incarnation: str, block: int) -> Path:
+    """the path of one block of a table's list: ``<root>/<table>/records/<incarnation>/<block>.json``.
+
+    :param root: the delta files' root
+    :ptype root: Path
+    :param table: the table
+    :ptype table: str
+    :param incarnation: the log's incarnation the list is of
+    :ptype incarnation: str
+    :param block: the block, a position over :data:`_BLOCK`
+    :ptype block: int
+    :return: the path
+    :rtype: Path
+    :raises ValueError: when the table is not a plain name
+    """
+    return _list_dir(root, table, incarnation) / f"{block}{_SUFFIX}"
+
+
+def _block_last(block: int) -> int:
+    return block * _BLOCK + _BLOCK - 1
+
+
+def _block_first(block: int) -> int:
+    return max(block * _BLOCK, 1)
+
+
+def _seq(token: str) -> int:
+    parsed = split_generation_token(token)
+    if parsed is None:
+        raise ValueError(f"not a generation token: {token!r}")
+    return parsed[1]
+
+
+def delta_list_entry(position: int, change: EpochChange) -> _Entry:
+    """one record's entry at ``position``: its immutable facts (module docstring, "An entry").
+
+    :param position: its list position
+    :ptype position: int
+    :param change: the record, as the log gives it
+    :ptype change: EpochChange
+    :return: the entry, plain data
+    :rtype: tuple
+    """
+    reset = change.whole_table and (change.reason == RESET_REASON or (not change.prefixes and change.partition is None))
+    return (
+        position,
+        change.token,
+        change.delta_file,
+        change.delta_file_unconfirmed,
+        change.unconfirmed_writer is not None,
+        change.whole_table,
+        reset,
+        change.keys_unknown,
+        change.cleanup_floor is not None,
+        change.s_min,
+        None,
+        None,
+    )
+
+
+def delta_list_gap(position: int, after: str, upto: str) -> _Entry:
+    """a gap entry at ``position``: the table's records in ``(after, upto]`` are not known (module docstring).
+
+    :param position: its list position
+    :ptype position: int
+    :param after: the last token the list holds every record through
+    :ptype after: str
+    :param upto: the token the list carries on after
+    :ptype upto: str
+    :return: the entry, plain data
+    :rtype: tuple
+    """
+    return (position, upto, None, False, False, False, False, False, False, None, None, after)
+
+
+_FIELDS: Final = (
+    "k",
+    "token",
+    "file",
+    "unconfirmed",
+    "intent",
+    "whole_table",
+    "reset",
+    "keys_unknown",
+    "cleanup",
+    "s_min",
+    "s_max",
+    "gap_after",
+)
+
+
+def _encoded_entry(entry: Sequence[Any]) -> dict[str, Any]:
+    return dict(zip(_FIELDS, entry, strict=True))
+
+
+def _decoded_entry(body: Mapping[str, Any]) -> _Entry:
+    return (
+        int(body["k"]),
+        str(body["token"]),
+        body["file"],
+        bool(body["unconfirmed"]),
+        bool(body["intent"]),
+        bool(body["whole_table"]),
+        bool(body["reset"]),
+        bool(body["keys_unknown"]),
+        bool(body["cleanup"]),
+        body["s_min"],
+        body["s_max"],
+        body["gap_after"],
+    )
+
+
+def _read_block(path: Path, block: int) -> tuple[list[_Entry], str | None] | None:
+    """a block's entries and (block 0) where the list starts; None when absent. Each entry's position is checked
+    against its place. Blocking."""
+    try:
+        raw = path.read_bytes()
+    except FileNotFoundError:  # NOSILENT: absent; the caller says what that means (the list's end, thinned, none)
+        return None
+    body = json.loads(raw)
+    if body.get("format") != _FORMAT or int(body.get("block", -1)) != block:
+        raise DeltaListMismatchError(f"{path}: not block {block} of a delta list of format {_FORMAT}")
+    entries = [_decoded_entry(item) for item in body["entries"]]
+    for offset, entry in enumerate(entries):
+        if entry[0] != _block_first(block) + offset:
+            raise DeltaListMismatchError(f"{path}: position {entry[0]} at place {_block_first(block) + offset}")
+    return entries, body.get("starts_after")
+
+
+def _write_block(path: Path, block: int, entries: Sequence[Sequence[Any]], starts_after: str | None) -> int:
+    body: dict[str, Any] = {"format": _FORMAT, "block": block, "entries": [_encoded_entry(e) for e in entries]}
+    if block == 0:
+        body["starts_after"] = starts_after
+    data = json.dumps(body, sort_keys=True, separators=(",", ":")).encode()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    atomic_write_sync(path, data, mode=0o644)
+    return len(data)
+
+
+def _floor(directory: Path) -> int:
+    try:
+        return int(json.loads((directory / _FLOOR).read_bytes())["floor"])
+    except FileNotFoundError:  # NOSILENT: never thinned: the list starts at block 0
+        return 0
+
+
+def append_delta_list_job(
+    root: str, table: str, incarnation: str, starts_after: str, entries: Sequence[Sequence[Any]]
+) -> tuple[int, int]:
+    """add ``entries`` to the table's list, each in its block; the worker's job (blocking, file I/O and JSON).
+
+    Each block touched is read, the new entries appended after its last, and written whole (temporary name, flushed,
+    renamed). An entry the block already holds at its position (another holder of the lease wrote it, or this round is
+    a retry) must be the same, and is not written again. ``entries`` may be empty to start a list: block 0 is then
+    written naming ``starts_after``.
+
+    :param root: the delta files' root
+    :ptype root: str
+    :param table: the table
+    :ptype table: str
+    :param incarnation: the log's incarnation
+    :ptype incarnation: str
+    :param starts_after: where a list started now starts (block 0's ``starts_after``); ignored once it exists
+    :ptype starts_after: str
+    :param entries: the new entries, positions consecutive
+    :ptype entries: Sequence[tuple]
+    :return: (files written, bytes written)
+    :rtype: tuple[int, int]
+    :raises DeltaListMismatchError: when a block holds a different entry at a position, or the new entries do not
+        follow its last
+    """
+    base = Path(root)
+    written = 0
+    size = 0
+    by_block: dict[int, list[Sequence[Any]]] = {}  # function-local: the new entries, by block
+    for entry in entries:
+        by_block.setdefault(int(entry[0]) // _BLOCK, []).append(entry)
+    if not by_block:
+        path = _block_path(base, table, incarnation, 0)
+        if _read_block(path, 0) is None:
+            return 1, _write_block(path, 0, [], starts_after)
+        return 0, 0
+    for block, new in sorted(by_block.items()):
+        path = _block_path(base, table, incarnation, block)
+        held = _read_block(path, block)
+        present, start = ([], starts_after) if held is None else (list(held[0]), held[1])
+        fresh: list[Sequence[Any]] = []
+        for entry in new:
+            place = int(entry[0]) - _block_first(block)
+            if place < len(present):
+                if tuple(present[place]) != tuple(entry):
+                    raise DeltaListMismatchError(
+                        f"{path}: position {entry[0]} holds {present[place]!r}, not {tuple(entry)!r}"
+                    )
+                continue
+            if place != len(present) + len(fresh):
+                raise DeltaListMismatchError(f"{path}: position {entry[0]} does not follow the block's last")
+            fresh.append(entry)
+        if not fresh:
+            continue
+        size += _write_block(path, block, [*present, *fresh], start)
+        written += 1
+    return written, size
+
+
+def delta_list_head_job(root: str, table: str, incarnation: str) -> tuple[int, str, str | None, int] | None:
+    """the newest entry of the table's list: (its position, its token, where the list starts, the newest block); None
+    when the table has no list of this incarnation. Found by name: the floor's block, then doubling and halving on the
+    block number (about ``2 * log2(blocks)`` existence checks), never a listing. Blocking.
+
+    :param root: the delta files' root
+    :ptype root: str
+    :param table: the table
+    :ptype table: str
+    :param incarnation: the log's incarnation
+    :ptype incarnation: str
+    :return: (position, token, starts_after, block) or None; a list holding no entry yet answers position 0 and its
+        ``starts_after`` as the token
+    :rtype: tuple[int, str, str | None, int] | None
+    """
+    base = Path(root)
+    directory = _list_dir(base, table, incarnation)
+    floor = _floor(directory)
+    if not _block_path(base, table, incarnation, floor).is_file():
+        return None
+    low, step = floor, 1
+    while _block_path(base, table, incarnation, low + step).is_file():
+        low, step = low + step, step * 2
+    high = low + step  # absent
+    while high - low > 1:
+        middle = (low + high) // 2
+        if _block_path(base, table, incarnation, middle).is_file():
+            low = middle
+        else:
+            high = middle
+    held = _read_block(_block_path(base, table, incarnation, low), low)
+    if held is None:
+        return None
+    entries, start = held
+    starts = start if low == 0 else _starts_after(base, table, incarnation, floor)
+    if not entries:
+        if starts is None:
+            raise DeltaListMismatchError(f"{table}: an empty block {low} of a list that names no start")
+        return 0, starts, starts, low
+    return entries[-1][0], entries[-1][1], starts, low
+
+
+def _starts_after(base: Path, table: str, incarnation: str, floor: int) -> str | None:
+    if floor > 0:
+        return None  # block 0 thinned: the list's start is below the floor, and a read there is answered thinned
+    held = _read_block(_block_path(base, table, incarnation, 0), 0)
+    return None if held is None else held[1]
+
+
+def _read_list_job(
+    root: str, table: str, incarnation: str, after_token: str, after_position: int, upto: str
+) -> tuple[str, tuple[_Entry, ...], int, bool, str | None]:
+    """the table's entries after ``after_position`` up to the first whose token is past ``upto``; the worker's job
+    (blocking). Opens block ``(after_position + 1) // 128``, and the next while the one read was full.
+
+    :param root: the delta files' root
+    :ptype root: str
+    :param table: the table
+    :ptype table: str
+    :param incarnation: the log's incarnation
+    :ptype incarnation: str
+    :param after_token: the reader's token
+    :ptype after_token: str
+    :param after_position: the reader's position
+    :ptype after_position: int
+    :param upto: the reader's copy position, a token
+    :ptype upto: str
+    :return: (status, entries, blocks opened, whether the list ended before ``upto``, the gap's ``gap_after``).
+        Status ``ok``, ``no_list``, ``before_list``, ``thinned`` or ``list_gap``
+    :rtype: tuple[str, tuple, int, bool, str | None]
+    :raises DeltaListMismatchError: when the list's entries disagree with the reader's position
+    """
+    base = Path(root)
+    high, mine = _seq(upto), _seq(after_token)
+    block = (after_position + 1) // _BLOCK
+    found: list[_Entry] = []
+    opened = 0
+    first = True
+    while True:
+        held = _read_block(_block_path(base, table, incarnation, block), block)
+        opened += 1
+        if held is None:
+            if not first:
+                return "ok", tuple(found), opened, True, None
+            directory = _list_dir(base, table, incarnation)
+            if block < _floor(directory):
+                return "thinned", (), opened + 1, False, None
+            if block == 0:
+                return "no_list", (), opened + 1, False, None
+            # the reader's position is past the list's newest block: the list has not reached it yet
+            return "ok", (), opened + 1, True, None
+        entries, start = held
+        if first and block == 0 and after_position == 0:
+            if start is None or mine < _seq(start):
+                return "before_list", (), opened, False, None
+        for entry in entries:
+            if entry[0] == after_position and _seq(entry[1]) > mine:
+                raise DeltaListMismatchError(
+                    f"{table}: position {after_position} is the record at {entry[1]}, past the reader's {after_token}"
+                )
+            if entry[0] <= after_position:
+                continue
+            if entry[0] == after_position + 1 and _seq(entry[1]) <= mine:
+                raise DeltaListMismatchError(
+                    f"{table}: position {entry[0]} is the record at {entry[1]}, at or before the reader's "
+                    f"{after_token} at position {after_position}"
+                )
+            if entry[11] is not None:
+                if _seq(entry[11]) >= high:
+                    return "ok", tuple(found), opened, False, None
+                return "list_gap", tuple(found), opened, False, entry[11]
+            if _seq(entry[1]) > high:
+                return "ok", tuple(found), opened, False, None
+            found.append(entry)
+        first = False
+        if not entries or entries[-1][0] < _block_last(block):
+            return "ok", tuple(found), opened, True, None
+        block += 1
+
+
+def _search_job(root: str, table: str, incarnation: str, seq: int, low: int, high: int) -> tuple[str, int]:
+    """the position of the table's last record at or before ``seq``, by halving on blocks ``low..high`` (each holding
+    entries in token order); (status, position): ``ok``, ``list_gap`` (``seq`` falls in a gap). Blocking."""
+    base = Path(root)
+
+    def first_seq(block: int) -> tuple[int, list[_Entry]]:
+        held = _read_block(_block_path(base, table, incarnation, block), block)
+        if held is None or not held[0]:
+            raise DeltaListMismatchError(f"{table}: block {block} of the list is absent or empty below its newest")
+        return _seq(held[0][0][1]), held[0]
+
+    while low < high:
+        middle = (low + high + 1) // 2
+        if first_seq(middle)[0] <= seq:
+            low = middle
+        else:
+            high = middle - 1
+    start, entries = first_seq(low)
+    position = entries[0][0] - 1 if start > seq else entries[0][0]
+    for entry in entries:
+        if _seq(entry[1]) > seq:
+            if entry[11] is not None and _seq(entry[11]) < seq:
+                return "list_gap", 0
+            break
+        position = entry[0]
+    return "ok", position
+
+
+async def delta_list_position(
+    reader: EpochChangeReader, root: Path, table: str, token: str, *, workers: ProcessWorkers
+) -> DeltaListAt:
+    """the list position of a token-only position: the one-time step a consumer takes to hold (token, position).
+
+    A token at or before the list's newest entry is found in the list itself, by halving on its blocks (by name; about
+    ``log2(blocks)`` reads): exact whatever its age. A token past it (the list not yet written that far) is counted
+    from the newest entry by a walk of the log by key, which must be complete; the list's entries for those records,
+    once written, are checked against it by every later read.
+
+    :param reader: the epoch change log
+    :ptype reader: EpochChangeReader
+    :param root: the delta files' root
+    :ptype root: Path
+    :param table: the table
+    :ptype table: str
+    :param token: the consumer's token
+    :ptype token: str
+    :param workers: the worker processes the list's blocks are read in
+    :ptype workers: ProcessWorkers
+    :return: the position, or why there is none
+    :rtype: DeltaListAt
+    :raises GenerationUnavailableError: when the log cannot be read
+    :raises DeltaListMismatchError: when the list's blocks are not in order
+    """
+    parsed = split_generation_token(token)
+    if parsed is None:
+        raise ValueError(f"not a generation token: {token!r}")
+    incarnation, seq = parsed
+    head = await workers.run(delta_list_head_job, str(root), table, incarnation)
+    if head is None:
+        return DeltaListAt(None, "no_list")
+    head_position, head_token, starts_after, head_block = head
+    if starts_after is not None and seq < _seq(starts_after):
+        return DeltaListAt(None, "before_list")
+    if seq <= _seq(head_token):
+        floor = await workers.run(_floor_job, str(root), table, incarnation)
+        status, position = await workers.run(_search_job, str(root), table, incarnation, seq, floor, head_block)
+        if status != "ok":
+            return DeltaListAt(None, status)
+        if floor > 0 and position < floor * _BLOCK:
+            return DeltaListAt(None, "thinned")
+        return DeltaListAt(DeltaListPosition(token=token, position=position))
+    walk = await reader.changes_after(table, head_token, token)
+    if not walk.complete:
+        return DeltaListAt(None, "list_behind_log" if walk.reason == "aged_out" else walk.reason)
+    return DeltaListAt(DeltaListPosition(token=token, position=head_position + len(walk.changes)))
+
+
+def _floor_job(root: str, table: str, incarnation: str) -> int:
+    """the list's oldest kept block (``floor.json``; 0 when never thinned). Blocking."""
+    return _floor(_list_dir(Path(root), table, incarnation))
+
+
+#: one record's facts for a range: (position, token, file, unconfirmed, intent, whole_table, reset, keys_unknown,
+#: cleanup)
+_Fact = tuple[int, str, "str | None", bool, bool, bool, bool, bool, bool]
+
+
+def _records(facts: Sequence[_Fact]) -> tuple[DeltaFileRecord, ...]:
+    """the range's typed records, an intent superseded within the range marked so: the rule of
+    :func:`~threetears.core.collections.epoch_change.superseded_intents`, over the same records."""
+    last: dict[str, int] = {}  # function-local: each file's last index in the range
+    for index, fact in enumerate(facts):
+        if fact[2] is not None:
+            last[fact[2]] = index
+    return tuple(
+        DeltaFileRecord(
+            token=fact[1],
+            file=fact[2],
+            confirmed=not fact[3],
+            superseded=fact[4] and fact[2] is not None and last.get(fact[2], index) > index,
+            whole_table=fact[5],
+            reset=fact[6],
+            keys_unknown=fact[7],
+            cleanup=fact[8],
+            position=fact[0],
+        )
+        for index, fact in enumerate(facts)
+    )
+
+
+def _incomplete(
+    table: str, after: DeltaListPosition, upto: str, reason: str, opened: int, missing: str | None = None
+) -> DeltaListRange:
+    span = DeltaFileRange(
+        table=table,
+        after=after.token,
+        upto=upto,
+        outcome="incomplete",
+        reason=reason,
+        first_missing=missing or after.token,
+    )
+    return DeltaListRange(span=span, reached=None, blocks_read=opened)
+
+
+async def _range_at(
+    reader: EpochChangeReader, root: Path, table: str, after: DeltaListPosition, upto: str, workers: ProcessWorkers
+) -> DeltaListRange:
+    low, high = split_generation_token(after.token), split_generation_token(upto)
+    if low is None or high is None or low[0] != high[0]:
+        return _incomplete(table, after, upto, "incarnation", 0)
+    if low[1] >= high[1]:
+        span = DeltaFileRange(table=table, after=after.token, upto=upto, outcome="complete")
+        return DeltaListRange(span=span, reached=after, blocks_read=0)
+    status, entries, opened, ended, gap_after = await workers.run(
+        _read_list_job, str(root), table, low[0], after.token, after.position, upto
+    )
+    if status == "list_gap":
+        missing = f"{low[0]}:{_seq(gap_after) + 1}" if gap_after is not None else None
+        return _incomplete(table, after, upto, "list_gap", opened, missing)
+    if status != "ok":
+        return _incomplete(table, after, upto, status, opened)
+    facts: list[_Fact] = [entry[:9] for entry in entries]
+    position = entries[-1][0] if entries else after.position
+    if ended:
+        start = entries[-1][1] if entries else after.token
+        if _seq(start) < high[1]:
+            walk = await reader.changes_after(table, start, upto)
+            if not walk.complete:
+                reason = "list_behind_log" if walk.reason == "aged_out" else walk.reason
+                return _incomplete(table, after, upto, reason, opened, walk.first_missing)
+            for change in walk.changes:
+                position += 1
+                facts.append(delta_list_entry(position, change)[:9])
+    span = DeltaFileRange(table=table, after=after.token, upto=upto, outcome="complete", records=_records(facts))
+    return DeltaListRange(span=span, reached=DeltaListPosition(token=upto, position=position), blocks_read=opened)
+
+
+async def delta_file_ranges_at(
+    reader: EpochChangeReader,
+    root: Path,
+    ranges: Mapping[str, tuple[DeltaListPosition, str]],
+    *,
+    workers: ProcessWorkers,
+) -> tuple[DeltaListRange, ...]:
+    """each table's delta-file records after a list position up to a copy position, from the durable list, then the
+    log for what the list has not reached yet: the same typed records
+    :func:`~threetears.core.collections.epoch_change.delta_file_ranges` answers, each with its list position, and the
+    position the consumer stands at once it has handled them. Whatever the range's age: never ``aged_out`` for a range
+    the list holds.
+
+    Cost: ``ceil(R / 128) + 1`` list blocks for R records the list holds, by name, in a worker; one walk of the log by
+    key for the records past the list's newest entry, if any.
+
+    :param reader: the epoch change log
+    :ptype reader: EpochChangeReader
+    :param root: the delta files' root
+    :ptype root: Path
+    :param ranges: each table, onto (the consumer's position, its copy position as a token)
+    :ptype ranges: Mapping[str, tuple[DeltaListPosition, str]]
+    :param workers: the worker processes the blocks are read in
+    :ptype workers: ProcessWorkers
+    :return: each table's range, in the order given
+    :rtype: tuple[DeltaListRange, ...]
+    :raises GenerationUnavailableError: when the log cannot be read
+    :raises DeltaListMismatchError: when the list disagrees with a consumer's position
+    """
+    return tuple(
+        await asyncio.gather(
+            *(_range_at(reader, root, table, after, upto, workers) for table, (after, upto) in ranges.items())
+        )
+    )
+
+
+def thin_delta_list_job(root: str, table: str, incarnation: str) -> tuple[int, int]:
+    """remove each full block, oldest first, whose every named file is gone, and move ``floor.json`` past it, the floor
+    written before the block goes; the fold's delete step calls it when it deleted files (``retention="delete"``).
+    The newest block is never removed. Cost: the floor block's named files checked on the volume by name (at most 128),
+    and each block removed. Blocking.
+
+    :param root: the delta files' root
+    :ptype root: str
+    :param table: the table
+    :ptype table: str
+    :param incarnation: the log's incarnation
+    :ptype incarnation: str
+    :return: (blocks removed, the floor)
+    :rtype: tuple[int, int]
+    """
+    base = Path(root)
+    directory = _list_dir(base, table, incarnation)
+    head = delta_list_head_job(root, table, incarnation)
+    floor = _floor(directory)
+    if head is None:
+        return 0, floor
+    removed = 0
+    while floor < head[3]:
+        held = _read_block(_block_path(base, table, incarnation, floor), floor)
+        if held is not None and any(entry[2] is not None and (base / entry[2]).exists() for entry in held[0]):
+            break
+        atomic_write_sync(directory / _FLOOR, json.dumps({"floor": floor + 1}).encode(), mode=0o644)
+        _block_path(base, table, incarnation, floor).unlink(missing_ok=True)
+        floor += 1
+        removed += 1
+    return removed, floor
