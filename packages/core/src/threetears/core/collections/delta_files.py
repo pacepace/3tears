@@ -1799,7 +1799,7 @@ def read_delta_key_rows(path: Path, *, state_column: str | None, table: str | No
     if not _PYARROW:
         raise ImportError("a delta file needs pyarrow: install 3tears[snapshot]")
     with _decoding(path):
-        body = _checked_ipc(path)
+        body = _checked_ipc(path)[0]
         schema = pa_ipc.open_file(pa.BufferReader(body)).schema
         metadata = schema.metadata or {}
         named, write = _checked_metadata(path, metadata, table)
