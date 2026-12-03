@@ -19,7 +19,9 @@ counts too.
 **A lost log's reload is counted when it lands, as what it was** (sweep C6, 2026-12-03). The copy reloads only the parts
 of the writer's recovered full it does not already hold as they are, which it knows only once the full is published:
 :data:`LOST_LOG` when it reloaded every part, :data:`LOST_LOG_PARTS` when it reloaded some (the number in its WARNING
-line), nothing when it reloaded none. While it waits, the copy's status says so (``waiting_for_full``).
+line), nothing when it reloaded none. While it waits, the copy's status says so (``waiting_for_full``). A table whose
+change notes name a whole-table write it cannot walk past is reloaded and counted the same way, as :data:`NOTES_WHOLE`
+or :data:`NOTES_WHOLE_PARTS` (sweep R12, 2026-12-03).
 """
 
 from __future__ import annotations
@@ -28,13 +30,28 @@ from typing import Final
 
 from threetears.core.keyed import WholeReads
 
-__all__ = ["LOST_FILE", "LOST_LOG", "LOST_LOG_PARTS", "LOST_WRITES", "WHOLE_RELOADS"]
+__all__ = [
+    "LOST_FILE",
+    "LOST_LOG",
+    "LOST_LOG_PARTS",
+    "LOST_WRITES",
+    "NOTES_WHOLE",
+    "NOTES_WHOLE_PARTS",
+    "WHOLE_RELOADS",
+]
 
 #: the copy can no longer walk the table's epoch log from its mark (replaced, a record gone, aged out)
 LOST_LOG: Final = "lost_log"
 
 #: as :data:`LOST_LOG`, but the writer's recovered full moved only some of the table's parts, and only those reloaded
 LOST_LOG_PARTS: Final = "lost_log_parts"
+
+#: the copy is behind on the table and its change notes name a whole-table write (a reset, a file load, a large copy)
+#: whose reach they cannot say: reloaded from a full at or past the generation it read
+NOTES_WHOLE: Final = "notes_whole"
+
+#: as :data:`NOTES_WHOLE`, but that full moved only some of the table's parts, and only those reloaded
+NOTES_WHOLE_PARTS: Final = "notes_whole_parts"
 
 #: a delta file the copy waited for never comes (lost, or swept by a fold because a full covers it)
 LOST_FILE: Final = "lost_file"
@@ -54,6 +71,10 @@ WHOLE_RELOADS: Final = WholeReads(
         LOST_LOG: "the copy cannot walk the table's epoch log from its mark: reloaded from the writer's recovered full",
         LOST_LOG_PARTS: "the copy cannot walk the table's epoch log from its mark: only the parts the writer's "
         "recovered full moved were reloaded from it, their number said at WARNING",
+        NOTES_WHOLE: "the change notes since the table was last current name a whole-table write whose reach they "
+        "cannot say: reloaded from the writer's full at or past the generation the copy read",
+        NOTES_WHOLE_PARTS: "as notes_whole, but only the parts that full moved were reloaded from it, their number said "
+        "at WARNING",
         LOST_FILE: "a delta file the copy waited for never comes: reloaded from a full holding its change",
         LOST_WRITES: "a dead writer's window held a whole change (a reset, a run deleted): the backstop recorded it again",
         "held_past_cap": "a table waiting for a delta file held more changes than its cap: reloaded from the next full",

@@ -190,7 +190,14 @@ from threetears.core.collections.epoch_change import EVERY_STATE, EpochChangeRea
 from threetears.core.collections.generation import split_generation_token
 from threetears.core.collections.registry import UNCONFIRMED_FILE_WAIT, CacheInvalidationMessage, WantedFile
 from threetears.core.collections.scope_epochs import ScopeEpochs
-from threetears.core.collections.whole_reloads import LOST_FILE, LOST_LOG, LOST_LOG_PARTS, WHOLE_RELOADS
+from threetears.core.collections.whole_reloads import (
+    LOST_FILE,
+    LOST_LOG,
+    LOST_LOG_PARTS,
+    NOTES_WHOLE,
+    NOTES_WHOLE_PARTS,
+    WHOLE_RELOADS,
+)
 from threetears.core.collections.shared_copy import part_runs_job
 from threetears.core.collections.volume_fulls import (
     START_PLAN_ORDER,
@@ -298,10 +305,22 @@ _LOG_LOST: Final = frozenset({"replaced", "record_missing", "record_lost", "aged
 
 #: each why a copy waits for the writer's full under (:attr:`_FullAfter.why`): a reset, a schema change, a lost epoch
 #: log, a lost delta file or one a fold swept because a full covers it, more held than the cap while a table waited for
-#: a file, a partition the copy refused
+#: a file, a partition the copy refused, change notes naming a whole-table write the copy cannot walk past
 _ReloadWhy = Literal[
-    "lost epoch log", "reset", "schema_change", "file_lost", "file_covered", "held_past_cap", "partition_refused"
+    "lost epoch log",
+    "reset",
+    "schema_change",
+    "file_lost",
+    "file_covered",
+    "held_past_cap",
+    "partition_refused",
+    "notes_whole",
 ]
+
+#: the waits whose full is reloaded only as far as it moved (:meth:`CopyFollower._recovered_parts_moved`), the table's
+#: mark and every state's version taken from it, and counted once it lands, as what it reloaded
+#: (:meth:`CopyFollower._count_recovered`): a lost log's recovered full, and the full past a whole-table note
+_RECOVERED_WHYS: Final[frozenset[_ReloadWhy]] = frozenset({"lost epoch log", "notes_whole"})
 
 
 def _counted_why(why: _ReloadWhy) -> str:
@@ -320,6 +339,8 @@ def _counted_why(why: _ReloadWhy) -> str:
             return LOST_LOG
         case "file_lost" | "file_covered":
             return LOST_FILE
+        case "notes_whole":
+            return NOTES_WHOLE
         case "reset" | "schema_change" | "held_past_cap" | "partition_refused":
             return why
 
@@ -3485,7 +3506,9 @@ class CopyFollower:
         self._say_full_reach(table, after)
         self._look_for_full(table, after.why)
 
-    def _count_recovered(self, table: str, entry: FullTable, moved: frozenset[str] | None) -> None:
+    def _count_recovered(
+        self, table: str, entry: FullTable, moved: frozenset[str] | None, why: _ReloadWhy = "lost epoch log"
+    ) -> None:
         """count a lost log's reload once it landed, as what it reloaded (``collection_whole_reloads_total``): ``lost_log``
         when it reloaded every part of the recovered full, ``lost_log_parts`` when only some (their number said at
         WARNING), nothing when none (the copy held every part as it is). Why (sweep C6, 2026-12-03): counted as the wait
@@ -3497,19 +3520,23 @@ class CopyFollower:
         :ptype entry: FullTable
         :param moved: the states reloaded (:meth:`_recovered_parts_moved`); None for every one
         :ptype moved: frozenset[str] | None
+        :param why: the wait's why, one of :data:`_RECOVERED_WHYS`: a full past a whole-table note counts
+            ``notes_whole`` and ``notes_whole_parts`` the same way (sweep R12)
+        :ptype why: _ReloadWhy
         :return: nothing
         :rtype: None
         """
+        whole, some = (NOTES_WHOLE, NOTES_WHOLE_PARTS) if why == "notes_whole" else (LOST_LOG, LOST_LOG_PARTS)
         if moved is None:
-            WHOLE_RELOADS.count(LOST_LOG, table=table)
+            WHOLE_RELOADS.count(whole, table=table)
             return
         parts = sum(1 for part in entry.parts if part.scope in moved)
         if not parts:
             return
         if parts == len(entry.parts):
-            WHOLE_RELOADS.count(LOST_LOG, table=table)
+            WHOLE_RELOADS.count(whole, table=table)
             return
-        WHOLE_RELOADS.count(LOST_LOG_PARTS, detail={"parts": parts, "of": len(entry.parts)}, table=table)
+        WHOLE_RELOADS.count(some, detail={"parts": parts, "of": len(entry.parts)}, table=table)
 
     def _count_reload(self, table: str, why: _ReloadWhy) -> None:
         """count the whole reload a wait for ``table``'s full makes (``collection_whole_reloads_total``), said at
@@ -3603,12 +3630,92 @@ class CopyFollower:
         """
         if self._fulls is None or table not in self._fulls.tables:
             return False
-        if self._states[table].full_after is not None:
+        waiting = self._states[table].full_after
+        if waiting is not None and not self._lost_log_ends_wait(waiting, token):
             return True
         if token is None:
             return False  # no generation names the log read now: nothing to wait for yet; behind, as before
         self._wait_for_recovery(table, reason, token)
         return True
+
+    @staticmethod
+    def _lost_log_ends_wait(waiting: _FullAfter, token: str | None) -> bool:
+        """whether a lost log replaces ``waiting`` by the wait for the writer's recovered full: a wait past a
+        whole-table note (``notes_whole``) for a full at a generation of an incarnation the log is no longer under. The
+        writer's recovery publishes the table under the incarnation read now, never one at that generation, so the
+        wait would never end; a full of the new log holds every commit of the lost one, the whole note's among them.
+
+        :param waiting: the wait the table holds
+        :ptype waiting: _FullAfter
+        :param token: the table's generation as read now, None when its store holds none
+        :ptype token: str | None
+        :return: whether the wait is replaced
+        :rtype: bool
+        """
+        if waiting.why != "notes_whole" or token is None or waiting.token is None:
+            return False
+        return token.rpartition(":")[0] != waiting.token.rpartition(":")[0]
+
+    def _waits_out_whole_notes(self, table: str, token: str | None) -> bool:
+        """whether ``table``, behind with change notes that name a whole-table write (``notes_whole``), waits for a
+        full rather than counting behind: a table that starts from the volume does (:meth:`_wait_for_whole_notes`),
+        once a generation was read; one already waiting goes on waiting. Any other stays behind, as before.
+
+        :param table: the table
+        :ptype table: str
+        :param token: the table's generation as read this pass, None when its store holds none
+        :ptype token: str | None
+        :return: whether it waits for a full
+        :rtype: bool
+        """
+        if self._fulls is None or table not in self._fulls.tables:
+            return False
+        if self._states[table].full_after is not None:
+            return True
+        if token is None:
+            return False
+        self._wait_for_whole_notes(table, token)
+        return True
+
+    def _wait_for_whole_notes(self, table: str, token: str) -> None:
+        """the copy is behind on an opted-in table, and the change notes since it was last current name a whole-table
+        write whose reach they cannot say (``notes_whole``, sweep row R12): every commit up to ``token``, the generation
+        it read this pass, may have changed what is unknown. Never read from L3: the copy waits for a full holding the
+        table at or past ``token`` (``inclusive``), asks the writer to fold every state of it to there
+        (:meth:`_ask_for_states`), and reloads the table alone from it (:meth:`_reload_from_volume`): only the parts it
+        does not already hold as they are (:meth:`_recovered_parts_moved`), its mark the full's, from which the next
+        catch-up walks the log and ends the behind. What it heard and had not applied is held, and put back over the
+        full, less what the full already holds. The copy keeps serving the table as it held it, and keeps following
+        every other table.
+
+        Why: the copy's mark does not move while behind, so every pass got the same answer and only a restart or a
+        reload ever ended it. Why ``token`` and not the copy's mark (as a lost log's wait): a full past the mark but
+        before the whole note would be taken, its version adopted, and the walk would meet the same hole again.
+
+        Why no incarnation (:attr:`_FullAfter.incarnation`): with one, a change heard of a newer incarnation while it
+        waits would be judged held by a full of this one and dropped; a lost log replaces this wait instead
+        (:meth:`_lost_log_ends_wait`).
+
+        :param table: the table
+        :ptype table: str
+        :param token: the table's generation as read this pass
+        :ptype token: str
+        :return: nothing
+        :rtype: None
+        """
+        after = _FullAfter(why="notes_whole", token=token, inclusive=True)
+        log.warning(
+            "a followed table that opts in to delta files is behind, and its change notes name a whole-table write: it "
+            "is reloaded from the writer's full at or past the generation read, never from L3; the copy serves it as "
+            "it held it meanwhile",
+            extra={"extra_data": {"table": table, "full_after": token}},
+        )
+        # counted once its reload lands, as what it reloaded (_count_recovered); a stage is put back as the keys it
+        # held, which are held with the rest of what was heard
+        self._forget_tables_now([table])
+        self._put(table, replace(self._states[table], whole=None, full_after=after))
+        self._say_full_reach(table, after)
+        self._look_for_full(table, after.why)
 
     async def _reload_when_published(self, table: str) -> None:
         """look for a full holding ``table`` at or past its reset every ``poll_seconds`` until one is published, then
@@ -3788,7 +3895,8 @@ class CopyFollower:
                 return False
             # a lost log's recovered full: only the parts the copy does not already hold as they are are loaded (sweep
             # C6); None: every part
-            entry = manifest.tables[table] if after.why == "lost epoch log" and manifest is not None else None
+            # a full past a whole-table note likewise (sweep R12)
+            entry = manifest.tables[table] if after.why in _RECOVERED_WHYS and manifest is not None else None
             moved = self._recovered_parts_moved(table, entry) if entry is not None and states is None else None
             if moved is not None:
                 states = moved
@@ -3859,7 +3967,7 @@ class CopyFollower:
                     # reload's, whether every part was loaded or only those the copy did not hold
                     swapped, done = await self._swap_in_full(table, found, after, entry=entry, states=moved)
                     if swapped:
-                        self._count_recovered(table, entry, moved)
+                        self._count_recovered(table, entry, moved, after.why)
                 elif states is None:
                     swapped, done = await self._swap_in_full(table, found, after)
                 else:
@@ -3925,6 +4033,10 @@ class CopyFollower:
         (:meth:`_held_past_cap`). Asked at every look until the full is reloaded; a writer older than 0.96.1 answers as
         for a full it holds, and the copy asks again. Never L3.
 
+        A wait past a whole-table note (``notes_whole``, :meth:`_wait_for_whole_notes`) asks the same for every state,
+        at the generation it waits for: the fold marks a part current only once it is asked or quiet, so the full at or
+        past that generation may otherwise never come (sweep R12).
+
         :param table: the table
         :ptype table: str
         :return: nothing
@@ -3932,7 +4044,7 @@ class CopyFollower:
         """
         asks = self._recreate
         after = self._states[table].full_after
-        if not isinstance(asks, _StatesRecreate) or after is None or after.why != "held_past_cap":
+        if not isinstance(asks, _StatesRecreate) or after is None or after.why not in ("held_past_cap", "notes_whole"):
             return
         if after.judge is not None or after.token is None:
             return  # its states are named first (_judge_held_states)
@@ -3950,8 +4062,17 @@ class CopyFollower:
         if answer != self._states_asked.get(table):
             self._states_asked = with_entry(self._states_asked, table, answer)
             log.warning(
-                "a copy waiting for the full of the states it held past its cap asked the writer to fold them",
-                extra={"extra_data": {"table": table, "states": len(states), "at": after.token, "answer": answer}},
+                "a copy waiting for the full of some states of a table (held past its cap, or past a whole-table note "
+                "in its change notes) asked the writer to fold them",
+                extra={
+                    "extra_data": {
+                        "table": table,
+                        "why": after.why,
+                        "states": len(states),
+                        "at": after.token,
+                        "answer": answer,
+                    }
+                },
             )
 
     async def _ask_for_recovery(self, table: str) -> None:
@@ -5531,6 +5652,10 @@ class CopyFollower:
                     resolved = await self._registry.resolve_behind_from_notes(name, self._current_at[name], token)
                     await self._drained()
                     reason = resolved if resolved is not None else self._registry.behind_reason(name)
+                    if reason == "notes_whole" and self._waits_out_whole_notes(name, token):
+                        # sweep R12: the table waits for a full at or past the generation read, and holds no other
+                        # table back
+                        continue
                 if reason is not None:
                     # the registry's reason (BEHIND_REASONS): the status and collection_epoch_behind_total say the same
                     behind[name] = reason
