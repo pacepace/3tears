@@ -171,6 +171,8 @@ from threetears.core.collections.keyed_parts import (
     KeyedCounts,
     KeyedRows,
     LocatedValues,
+    PrefixRows,
+    keyed_prefix_rows,
     keyed_rows,
     located_values,
 )
@@ -196,6 +198,7 @@ from threetears.observe.metrics import counter, gauge
 
 __all__ = [
     "INDEX_PREFIXES",
+    "KEYED_PREFIX_TABLES",
     "KEYED_READ_TABLES",
     "KEYS",
     "LEAVE",
@@ -226,7 +229,9 @@ __all__ = [
     "apply_job",
     "file_name",
     "held_parts",
+    "keyed_prefix_rows_job",
     "keyed_rows_job",
+    "keyed_version_prefix_rows",
     "keyed_version_rows",
     "part_files_page",
 ]
@@ -291,6 +296,11 @@ INDEX_PREFIXES: Final = (_LOCATED_PREFIX, _PACKED_PREFIX)
 #: the name a keyed read's asked keys are handed to its worker under (:func:`keyed_rows_job`), and the names of its
 #: answer's tables in the job's result: the rows found, then the absent keys
 KEYED_READ_TABLES: Final = ("__keyed_keys", "rows", "absent")
+
+#: the name a keyed range read's asked prefixes are handed to its worker under (:func:`keyed_prefix_rows_job`), and the
+#: names of its answer's tables in the job's result: the groups' rows, which prefix each run answers, then the prefixes
+#: matching nothing
+KEYED_PREFIX_TABLES: Final = ("__keyed_prefixes", "rows", "runs", "absent")
 
 #: the highest level a tier merge names: a tier's name holds its level, and the store takes a part name of 128
 #: characters at most (``copy_parts.tier_part``: a scope's name of 96 and 30 more for levels under 100)
@@ -1071,26 +1081,132 @@ def keyed_version_rows(
     :rtype: KeyedRows
     :raises LookupError: when the version holds no such table in parts
     """
-    files = version_files(root, version)
-    table = rule.table
-    schema_file = files.get(file_name(table, ""))
-    if schema_file is None:
-        raise LookupError(f"the copy's version {version} holds no table {table!r} in parts")
-    with pa.memory_map(str(schema_file.path), "r") as source:
-        schema = ipc.open_file(source).schema.remove_metadata()
+    files, schema = _keyed_table(root, version, rule)
     located = rule.locator is not None and rule.scope_column not in keys.column_names
     return keyed_rows(
-        _parts_of(files, table),
+        _parts_of(files, rule.table),
         rule,
         keys,
         schema,
         columns=columns,
-        located=[_map(path) for _, path in sorted(_parts_of(files, f"{_LOCATED_PREFIX}{table}").items())]
-        if located
-        else None,
-        packs=_index_of(files, table) if rule.split else None,
+        located=_located_parts(files, rule.table) if located else None,
+        packs=_index_of(files, rule.table) if rule.split else None,
         casts=casts,
     )
+
+
+def _keyed_table(root: Path | str, version: str, rule: PartRule) -> tuple[Mapping[str, VersionFile], pa.Schema]:
+    """a version's files and ``rule.table``'s columns (its columns file's schema), for a keyed read.
+
+    :raises LookupError: when the version holds no such table in parts
+    """
+    files = version_files(root, version)
+    schema_file = files.get(file_name(rule.table, ""))
+    if schema_file is None:
+        raise LookupError(f"the copy's version {version} holds no table {rule.table!r} in parts")
+    with pa.memory_map(str(schema_file.path), "r") as source:
+        schema = ipc.open_file(source).schema.remove_metadata()
+    return files, schema
+
+
+def _located_parts(files: Mapping[str, VersionFile], table: str) -> list[pa.Table]:
+    """a table's locator parts, mapped, in part-name order."""
+    return [_map(path) for _, path in sorted(_parts_of(files, f"{_LOCATED_PREFIX}{table}").items())]
+
+
+def keyed_version_prefix_rows(
+    root: Path | str,
+    version: str,
+    rule: PartRule,
+    prefixes: pa.Table,
+    *,
+    columns: Sequence[str] | None = None,
+    casts: Mapping[str, str] = EMPTY,
+) -> PrefixRows:
+    """every row of ``rule.table`` in ``version`` whose key starts with an asked prefix (``keyed_parts.
+    keyed_prefix_rows``): the version's manifest read for its file names, the table's packs index and, for a prefix
+    holding a table's locator column but not its scope column, its locator parts mapped and searched by value; the
+    parts that can hold each group searched at both ends of its run, never read whole. Blocking and CPU: in a worker
+    (:func:`keyed_prefix_rows_job`). Hold the version (a lease) while it runs, and while the answer's rows are read:
+    they are slices of the version's part files.
+
+    :param root: the store's directory
+    :ptype root: Path | str
+    :param version: the version
+    :ptype version: str
+    :param rule: the table's rule
+    :ptype rule: PartRule
+    :param prefixes: the asked prefixes: the key's first ``k`` columns, no other
+    :ptype prefixes: pa.Table
+    :param columns: the columns answered; None for every column
+    :ptype columns: Sequence[str] | None
+    :param casts: as ``keyed_parts.keyed_rows``
+    :ptype casts: Mapping[str, str]
+    :return: the groups' rows, which prefix each run answers, the prefixes matching nothing, what the read cost
+    :rtype: PrefixRows
+    :raises LookupError: when the version holds no such table in parts
+    """
+    files, schema = _keyed_table(root, version, rule)
+    asked = set(prefixes.column_names)
+    located = rule.locator is not None and rule.scope_column not in asked and rule.locator in asked
+    return keyed_prefix_rows(
+        _parts_of(files, rule.table),
+        rule,
+        prefixes,
+        schema,
+        columns=columns,
+        located=_located_parts(files, rule.table) if located else None,
+        packs=_index_of(files, rule.table) if rule.split else None,
+        casts=casts,
+    )
+
+
+def keyed_prefix_rows_job(
+    context: JobContext,
+    root: str,
+    version: str,
+    rule: PartRule,
+    columns: tuple[str, ...] | None = None,
+    casts: tuple[tuple[str, str], ...] = (),
+) -> KeyedCounts:
+    """a keyed range read in a worker of a ``shared_arrow.SharedArrowPool`` (:func:`keyed_version_prefix_rows`): the
+    asked prefixes handed as ``KEYED_PREFIX_TABLES[0]``, the groups' rows, their runs and the prefixes matching nothing
+    written into the job's result as ``KEYED_PREFIX_TABLES[1]``, ``[2]`` and ``[3]``, which the caller maps
+    (``JobResult.segment``, zero-copy) and closes. Run it with ``read=False`` (it maps the parts that can hold the
+    groups alone, never the version) while the caller holds a lease on ``version``, and a result slot
+    (``result_bytes`` or ``result_pieces``) the groups' rows fit in.
+
+    :param context: the job's handed prefixes and result slot
+    :ptype context: JobContext
+    :param root: the store's directory
+    :ptype root: str
+    :param version: the version, leased by the caller
+    :ptype version: str
+    :param rule: the table's rule
+    :ptype rule: PartRule
+    :param columns: the columns answered; None for every column
+    :ptype columns: tuple[str, ...] | None
+    :param casts: each key column's SQL type, ``(column, type)`` pairs, as ``keyed_parts.keyed_rows``
+    :ptype casts: tuple[tuple[str, str], ...]
+    :return: what the read cost (the rows are in the result)
+    :rtype: KeyedCounts
+    :raises ValueError: when the job is handed no prefixes or given no result slot
+    """
+    prefixes_name, rows_name, runs_name, absent_name = KEYED_PREFIX_TABLES
+    if context.tables is None or prefixes_name not in context.tables.tables or context.result is None:
+        raise ValueError("a keyed range read is handed its prefixes and writes into a result slot")
+    read = keyed_version_prefix_rows(
+        root, version, rule, context.tables.tables[prefixes_name], columns=columns, casts=dict(casts)
+    )
+    with context.result.writing() as step:
+        step(
+            {
+                rows_name: read.rows.combine_chunks(),
+                runs_name: read.runs.combine_chunks(),
+                absent_name: read.absent.combine_chunks(),
+            }
+        )
+    return read.counts
 
 
 def keyed_rows_job(
