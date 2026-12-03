@@ -3361,21 +3361,20 @@ class CopyFollower:
             return
         if keep and waiting is not None:
             # the full waited for must cover every change it waits for: the scopes of each, or the whole table once
-            # any one's are not known
-            # a wait whose forgotten keys' states are not yet named reaches the whole table
-            reach = (
-                None
-                if waiting.scopes is None or scopes is None or waiting.judge is not None
-                else waiting.scopes | scopes
-            )
-            after = replace(after, scopes=reach)
+            # any one's are not known. A wait past the held cap whose forgotten keys' states are not yet named keeps
+            # them to name (its judge): they join the union once named (_judge_held_states). Why (sweep C4,
+            # 2026-12-03): such a wait merged with a lost or covered file's reloaded the whole table, though both
+            # waits' states were known or still to be named from keys it held
+            reach = None if waiting.scopes is None or scopes is None else waiting.scopes | scopes
+            judge = waiting.judge if reach is not None else None
+            after = replace(after, scopes=reach, judge=judge)
             if waiting.token is not None and after.token is not None:
                 have, new = split_generation_token(waiting.token), split_generation_token(after.token)
                 if have is not None and new is not None and have[0] == new[0] and have[1] >= new[1]:
                     # the full it waits for already holds the newer epoch: the bar is never lowered. Its why is the
                     # newest heard (a lost file the writer then answered covered waits as ``file_covered``): the status
                     # says it ahead of every look's text (:meth:`_say_short_of_full`)
-                    after = replace(waiting, why=why, scopes=reach, judge=None)
+                    after = replace(waiting, why=why, scopes=reach, judge=judge)
         log.warning(
             "a followed table that opts in to delta files was reset or recreated: it is reloaded from the writer's "
             "full on the volume once published, never read from L3; the copy serves it as it held it meanwhile",

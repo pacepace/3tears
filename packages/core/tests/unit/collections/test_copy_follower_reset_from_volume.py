@@ -2339,6 +2339,68 @@ async def test_a_table_past_its_held_cap_waits_for_and_asks_for_only_the_states_
     assert world.l3.statements[_RESET] == 0
 
 
+async def test_a_lost_file_merged_into_a_held_past_cap_wait_whose_states_are_not_yet_named_reloads_only_their_states(
+    _volume: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Flips if a lost file's wait merged into a wait past the held cap, before the states the keys it forgot touch are
+    named, widens the reload to the whole table (sweep C4, 2026-12-03): both waits' states are known (the lost file's
+    record names VA complete) or still to be named (the forgotten keys are VA's), so only VA's part is loaded, the full
+    judged by it alone, and the copy ends equal to L3, reading nothing from L3."""
+    monkeypatch.setattr(copy_follower, "HELD_WHILE_WAITING_CAP", 3)
+    real = copy_follower.CopyFollower._judge_held_states  # noqa: SLF001 -- holds the naming of the forgotten states
+    named = asyncio.Event()
+
+    async def judged_later(self: Any, table: str) -> None:
+        # the forgotten keys' states are named only once the lost file's wait has merged into the held cap's
+        await named.wait()
+        await real(self, table)
+
+    monkeypatch.setattr(copy_follower.CopyFollower, "_judge_held_states", judged_later)
+    world = _World(_volume, recreate=_StatesAsks())
+    await world.started()
+    _intent(world, _RESET, "VA", [("VA", 50, 5)])
+    await world.follower.catch_up()
+    for geo in range(1, 5):
+        world.write(_RESET, [("VA", geo, 900 + geo)])
+        await world.follower.catch_up()
+    assert "held_past_cap" in world.follower.status().waiting_for_full[_RESET]
+    _too_big(world, _RESET, [("VA", 0, 300)], [], ["state:VA", EVERY_STATE_NAMED])
+    await world.follower.catch_up()
+    assert "file_lost" in world.follower.status().waiting_for_full[_RESET], world.follower.status()
+    named.set()
+    for _ in range(500):
+        if world.follower.status().full_reach.get(_RESET) == ("state:VA",):
+            break
+        await asyncio.sleep(0.01)
+    assert world.follower.status().full_reach.get(_RESET) == ("state:VA",), "the merged wait reloads the whole table"
+
+    newest = f"inc:{world.log.count[_RESET]}"
+    held = world.l3.held(_RESET)
+    publish_full_manifest(
+        _volume,
+        term=2,
+        tables={
+            _RESET: FullTable(
+                version=newest,
+                parts=(
+                    write_full_part(_volume, _RESET, "state:VA", _part_rows([r for r in held if r[0] == "VA"]), newest),
+                    write_full_part(
+                        _volume, _RESET, "state:IL", _part_rows([("IL", i, 20 + i) for i in range(4)]), "inc:1"
+                    ),
+                ),
+            )
+        },
+    )
+    read = _parts_read(monkeypatch, world)
+    await world.reloaded(_RESET)
+    assert await world.follower.catch_up()
+    assert read == ["state:VA"], read
+    assert world.same(_RESET)
+    assert _RESET not in world.follower.status().waiting_for_file
+    assert world.l3.statements[_RESET] == 0
+    world.follower.stop()
+
+
 # --- a start from the full stages and applies a table at a time (0.96.1) ----------------------------------------------
 
 
