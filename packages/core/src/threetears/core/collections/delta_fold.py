@@ -2058,8 +2058,13 @@ class DeltaFolds:
                 (state.incarnation, state.first_seq, state.last_seq),
                 tuple((name, newest.get(name, 0)) for name in judged),
                 busy,
-                tuple(name for name in judged if name not in self._refolded and not self._outside_round(name)),
+                tuple(name for name in judged if name not in self._refolded),
                 await self._pinned_fulls(),
+                tuple(
+                    (self.tables[name].plain(), tuple(sorted(files)))
+                    for name in judged
+                    if name not in self._refolded and (files := self._outside_round(name))
+                ),
             )
         except asyncio.CancelledError:
             raise
@@ -2102,7 +2107,8 @@ class DeltaFolds:
         copy's ask does (:meth:`fold_states`): the round folds its open deltas from the volume files in the worker and
         marks its part current (:func:`_current_parts`), and the quiet pass after that round moves the table's full to
         the log's head when nothing of it was written since. Asked once per table until the next commit told or quiet
-        pass interval (:attr:`_refolded`), and never while the table has a file outside the round.
+        pass interval (:attr:`_refolded`). A table with a file outside the round is asked only the states that file
+        does not reach (:func:`quiet_round` leaves the rest out), whose parts can be marked current past it.
 
         WHY (Pace, 2026-12-02, option A, fold side): decision 10 folds a state only once its deltas reach half its
         part, and :func:`_quiet_entry` moves a full only when nothing of its table was written after its floor. A state
@@ -2116,16 +2122,12 @@ class DeltaFolds:
         :return: nothing
         :rtype: None
         """
-        # a table with a file no round carries (a commit not ended, a file waiting to be confirmed) is never asked:
-        # _current_parts would not mark its parts, and the round would fold for nothing
+        # a table with a file no round carries (a commit not ended, a file waiting to be confirmed) is asked only the
+        # states it does not reach (quiet_round): _current_parts marks those, and never one it reaches (sweep F10)
         asked = tuple(
             (name, frozenset(scopes))
             for name, scopes in stale
-            if scopes
-            and name not in self._refolded
-            and name not in self._fresh
-            and name not in self._recover
-            and not self._outside_round(name)
+            if scopes and name not in self._refolded and name not in self._fresh and name not in self._recover
         )
         if not asked:
             return
@@ -4512,6 +4514,7 @@ def quiet_round(
     busy: tuple[str, ...],
     askable: tuple[str, ...] = (),
     pinned: tuple[str, ...] | None = (),
+    outside: tuple[tuple[tuple[Any, ...], tuple[str, ...]], ...] = (),
 ) -> tuple[Any, ...]:
     """the writer's quiet pass over the current full, in a worker process (:meth:`DeltaFolds._advance_quiet`): each
     judged table the log vouches unchanged since its oldest version, and not open, moved to the log's head; one
@@ -4539,6 +4542,10 @@ def quiet_round(
     :param pinned: the full manifests live copies read now (``CopyPositions.pinned_fulls``), read by the owner before
         this round: every file one names is kept; None (the beats could not be read) deletes no file of the fulls
     :ptype pinned: tuple[str, ...] | None
+    :param outside: each askable table with files outside the round, ``(its FoldedTable.plain(), the files)``: a stale
+        state those files reach is never asked (its part cannot be marked past them, :func:`_current_parts`), the
+        others are; none asked when their states cannot be read
+    :ptype outside: tuple
     :return: ``(outcome, manifest, moved, aged, stale)``: ``"advanced"``, ``"quiet"``, ``"refold"``, ``"stale"`` or
         ``"no_full"``;
         the manifest published (or the current one); the tables moved; the tables whose full the log aged past; each
@@ -4557,6 +4564,7 @@ def quiet_round(
     moved: list[str] = []
     aged: list[str] = []
     stale: list[tuple[str, tuple[str, ...]]] = []
+    open_of = {plain[0]: (Folding.of(plain), files) for plain, files in outside}
     for name, seq in newest:
         entry = current.tables.get(name)
         if entry is None:
@@ -4569,6 +4577,9 @@ def quiet_round(
             moved.append(name)
         elif name in askable:
             scopes = _stale_scopes(entry, incarnation, first_seq, last_seq)
+            if scopes and name in open_of:
+                reached = _outside_reach(base, open_of[name][0], open_of[name][1], entry)
+                scopes = () if reached is None else tuple(scope for scope in scopes if scope not in reached)
             if scopes:
                 stale.append((name, scopes))
     if stale:
@@ -4879,7 +4890,12 @@ def fold_round(
         folded.append((table, scope, how, new_part.rows))
         folded_shares.update(state_shares)
     unfolded = [share for share in shares if share not in folded_shares]
-    moved = _current_parts(tables_now, forced_of, shares, unfolded, outside_of, skip={*fresh, *renewed})
+    reach = {
+        table: _outside_reach(base, config[table], files, current.tables[table])
+        for table, files in outside_of.items()
+        if files and table in forced_of and table in config and table in current.tables
+    }
+    moved = _current_parts(tables_now, forced_of, shares, unfolded, reach, skip={*fresh, *renewed})
     if not folded and not moved:
         # an orphan is no file a share, a part or the full names: swept by name, as after a publish
         unnamed = {share[2] for share in shares} | set(reused) | set(doomed) | current.files()
@@ -4930,20 +4946,60 @@ def fold_round(
     return answer("folded", published.name, folded=folded, deleted=len(deleted), swept=swept)
 
 
+def _outside_reach(base: Path, table: Folding, files: Sequence[str], entry: FullTable) -> frozenset[str] | None:
+    """the states ``files``, a table's files outside the round (:meth:`DeltaFolds._outside_round`), reach, as a round
+    would share them (:func:`_shares`: their rows' states, and each prefix they clear); None when that is not known: a
+    file not on the volume (a save not yet renamed to its name) or unreadable, or a table with no scope. Read in the
+    worker, only for a table a part of which is asked to be marked current.
+
+    :param base: the delta files' root
+    :ptype base: Path
+    :param table: the table
+    :ptype table: Folding
+    :param files: the files, under the root
+    :ptype files: Sequence[str]
+    :param entry: the table's entry in the current full: the states a prefix with no scope column reaches
+    :ptype entry: FullTable
+    :return: the states, as scopes, or None
+    :rtype: frozenset[str] | None
+    """
+    held = {part.scope: 1 for part in entry.parts}
+    reached: set[str] = set()
+    for file in files:
+        try:
+            shares = _shares(base, table, file, "", held)
+        except Exception as error:  # prawduct:allow prawduct/broad-except -- a file whose states cannot be read reaches every state: no part is marked past it, the rule before (logged)
+            log.warning(
+                "a delta file outside the fold's round could not be read for its states: no part of its table is "
+                "marked current past it",
+                extra={"extra_data": {"table": table.name, "file": file, "error": repr(error)}},
+            )
+            return None
+        for share in shares:
+            if share[1] is None:
+                return None
+            reached.add(share[1])
+    return frozenset(reached)
+
+
 def _current_parts(
     tables: dict[str, FullTable],
     forced: Mapping[str, frozenset[str]],
     shares: Sequence[_Share],
     unfolded: Sequence[_Share],
-    outside: Mapping[str, Sequence[str]],
+    outside: Mapping[str, frozenset[str] | None],
     *,
     skip: Collection[str],
 ) -> int:
     """mark each part a copy asked for (``forced``) current to the newest change of its table the fold was told, in
     ``tables`` (function-local to the round): a state with no share left unfolded holds every change of it told up to
-    then, every other state's change told being of another state. Never for a table with a file outside the round (a
-    commit not yet ended, a file waiting to be confirmed): its states are not known here, and the copy asks again at
-    its next look.
+    then, every other state's change told being of another state. Never a state a file outside the round reaches (a
+    commit not yet ended, a file waiting to be confirmed, :func:`_outside_reach`), as for a share left unfolded; never
+    any state of a table whose such file's states are not known. The copy asks again at its next look.
+
+    WHY by state (sweep F10, 2026-12-03): the whole table was left while any such file was open, so one long open file
+    (a failed load's, waiting to be confirmed) kept every other state's part at its version, and the quiet pass's
+    refold could not move them: the table's floor aged past the log's retention, and a recovery by key was owed.
 
     Why (0.96.1, cobalt prod 2026-12-01): a part keeps the version of its state's newest change folded, so a state no
     load wrote lately kept lsf_county_projections' oldest version below the bar of a copy past its held cap, and its
@@ -4967,9 +5023,9 @@ def _current_parts(
     moved = 0
     for table, states in forced.items():
         entry = tables.get(table)
-        if entry is None or table in skip or outside.get(table):
+        if entry is None or table in skip or (table in outside and outside[table] is None):
             continue
-        left = {share[1] for share in unfolded if share[0] == table}
+        left = {share[1] for share in unfolded if share[0] == table} | (outside.get(table) or frozenset())
         told = _newest(table, [entry.version, *(share[3] for share in shares if share[0] == table)])
         head = split_generation_token(told)
         parts: list[FullPart] = []

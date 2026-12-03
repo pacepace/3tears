@@ -3437,6 +3437,63 @@ async def test_a_trickle_written_states_part_never_falls_behind_the_logs_retenti
     await folds.close()
 
 
+async def test_a_file_open_of_one_state_never_lets_the_other_states_parts_fall_behind_the_logs_retention(
+    tmp_path: Path, workers: ProcessWorkers
+) -> None:
+    """Flips if a file outside the fold's round (a save whose commit has not ended, or a failed load's file waiting to
+    be confirmed) of one state stops the quiet pass's refold of every state of its table (sweep F10): the other
+    states' parts keep their versions while the log moves on, the table's floor ages past the retention, and a
+    recovery by key is owed. Those states are refolded and marked current; the open file stays open, never claimed."""
+    bus, source = await _aged_out_log()
+    l3, folds = _l3(), _folds(tmp_path, workers)
+    await folds.start(l3, source, changes=EpochGenerationReader(bus), version=12)
+    writer = _Writer(tmp_path, _votes_schema(), folds)
+    writer.version = 13
+    log = bus.change_log(EPOCH_CHANGES_BUCKET)
+
+    async def commit(rows: Sequence[Mapping[str, Any]]) -> str:
+        file = writer.save(rows)
+        first = rows[0]
+        token = await source.advance_with_change(
+            "votes", [ChangedRow(ids=[first["state"], str(first["geo_id"])])], delta_file=file
+        )
+        folds.committed({"votes": file}, {"votes": token}, version=writer.version, in_flight_from=None)
+        await folds.wait()
+        return token
+
+    await commit(_votes("GA", range(2000), 4))
+    await commit(_votes("TX", range(5), 9))
+    # a save of NC, its commit not ended for the whole test: a file outside every round
+    opened = writer.save(_votes("NC", range(3), 1))
+    assert OWN_DELTA_SAVES.saving(["votes"], Path(opened).stem) == [opened]
+    recovered = _any_recovery()
+    try:
+        for window in range(4):
+            for each in range(6):
+                await source.advance_with_change("elsewhere", [ChangedRow(ids=[f"w{window}e{each}"])])
+            await commit(_votes("GA", range(window, window + 1), 50 + window))
+            state = await log.state()
+            assert state is not None
+            log.age_out(state.last_seq - 4)
+            state = await log.state()
+            assert state is not None
+            floor = _floor_seq(tmp_path, "votes")
+            assert floor >= state.first_seq, (
+                f"window {window}: the full's lowest part version {floor} fell behind the log's oldest epoch "
+                f"{state.first_seq} while one file of NC was open"
+            )
+        manifest = current_full_manifest(tmp_path)
+        assert manifest is not None
+        assert not manifest.tables["votes"].covers(opened), "the open file is never claimed folded"
+        assert _part(tmp_path, "votes", "state:NC") is None, "the open file is never folded"
+    finally:
+        OWN_DELTA_SAVES.settled([opened], landed=False)
+    assert _any_recovery() == recovered, "no recovery by key owed"
+    held = {(row["state"], row["geo_id"]): row["votes"] for row in _held(tmp_path, "votes")}
+    assert [held[("GA", geo)] for geo in range(4)] == [50, 51, 52, 53]
+    await folds.close()
+
+
 # --- the copy's columns, written in the fold's worker (FoldedTable.store, FoldedTable.computed) -----------------------
 
 
