@@ -6,6 +6,18 @@ packages (bumped in lock-step).
 
 ## Unreleased
 
+### core: a copy still reads the old whole-table record until 0.98.0
+
+**Fixed:** 0.97.0's contract step had deleted the copy's read of the whole-table record naming no reach
+(`legacy_whole_record`) and read it as a schema change instead. A hub older than 0.96.4 still announces a migration in
+that form during a roll, so the read is back as 0.96.5 has it: `CopyFollower` reads the table again whole under the
+`rolling_upgrade` read and counts it `copy_follower_whole_reads_total{why="legacy_whole_record"}`, a checkpoint writes
+it whole under the same kind, and the DuckDB and shared-copy applies empty the table under it. Every declaration names
+`until="0.98.0"`, and `no_whole_reads` refuses them from that release. Why: a release reads what the release before it
+writes, during a roll (the owner's rolling-upgrade ruling of 2026-11-12), and a 0.97.0 copy can follow a 0.96.3 hub.
+Until 0.98.0 a table this process drops whole itself is counted `legacy_whole_record` too, and a partition on columns no
+key leads is read whole again rather than refused, both as 0.96.x does.
+
 ### models: OpenRouter `max_retries=0` is one attempt, and the retry contract is documented
 
 **Fixed:** `create_openrouter_chat(..., max_retries=0)` retried a 5XX for up to an hour. `langchain-openrouter`
