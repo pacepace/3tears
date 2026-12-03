@@ -541,6 +541,46 @@ async def test_a_lost_file_of_a_commit_too_big_to_list_reloads_only_its_named_st
     world.follower.stop()
 
 
+async def test_a_loads_covered_file_reloads_only_the_states_its_prefixes_name_from_the_full(
+    _volume: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Flips if a copy whose load's delta file is gone (the writer answers ``covered``: a fold that deletes took it)
+    reloads the whole table from the full: the load's record names its prefix (VA), every row it wrote, though no
+    scopes, so VA's part alone is loaded (sweep C3, 2026-12-03); the copy ends equal to L3, and nothing reads L3."""
+    world = _World(_volume, recreate=_covered)
+    read = _parts_read(monkeypatch, world)
+    await world.started()
+    read.clear()
+    world.l3.put(_RESET, [("VA", 0, 600), ("VA", 8, 608)])
+    token = world.log._next(_RESET)
+    world.log.records[(_RESET, token)] = EpochChange(
+        table=_RESET, token=token, whole_table=True, prefixes=[{"state": "VA"}], delta_file=f"{_RESET}/gone-load.arrow"
+    )
+    world.lock.commit("state:VA")
+    await world.follower.catch_up()
+    publish_full_manifest(
+        world.volume,
+        term=2,
+        tables={
+            _RESET: _entry(world.volume, _RESET, world.l3.held(_RESET), token),
+            _OTHER: _entry(world.volume, _OTHER, world.l3.held(_OTHER), f"inc:{world.log.count[_OTHER]}"),
+        },
+    )
+    for _ in range(500):
+        if _RESET in world.follower.status().waiting_for_full or world.same(_RESET):
+            break
+        await asyncio.sleep(0.01)
+
+    await world.reloaded(_RESET)
+    assert await world.follower.catch_up()
+
+    assert read == ["state:VA"], "only the load's state's part is read off the volume"
+    assert world.same()
+    assert world.l3.statements[_RESET] == 0
+    assert _RESET not in world.follower.status().waiting_for_file
+    world.follower.stop()
+
+
 async def test_a_gone_files_record_whose_states_are_not_known_complete_reloads_the_whole_table(
     _volume: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

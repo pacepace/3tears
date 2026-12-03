@@ -1400,6 +1400,24 @@ def _wait_states(table: FollowedTable, wait: _FileWait) -> frozenset[str] | None
     return _prefix_states(table, wait.prefixes)
 
 
+def _complete_states(table: FollowedTable, wait: _FileWait) -> frozenset[str] | None:
+    """every state a waited-for file's commit wrote, when known: the scopes its record names complete, or, for a load's
+    or a clear's record (which names none), the states its prefixes name (:func:`_prefix_states`); None otherwise.
+    What a wait for the full that covers the file reloads, and what ends the file's wait once those states' parts hold
+    its epoch.
+
+    :param table: the table
+    :ptype table: FollowedTable
+    :param wait: the wait
+    :ptype wait: _FileWait
+    :return: the states, as scopes; or None
+    :rtype: frozenset[str] | None
+    """
+    if wait.scopes is not None or wait.reach != "prefixes":
+        return wait.scopes
+    return _prefix_states(table, wait.prefixes)
+
+
 def _prefix_states(table: FollowedTable, prefixes: Sequence[Mapping[str, str]]) -> frozenset[str] | None:
     """the states some key prefixes of ``table`` name, each prefix naming its state column; None when one names none,
     there are none, or the table has no scope: then they may reach every state.
@@ -4114,7 +4132,7 @@ class CopyFollower:
         floor = split_generation_token(found.marks[table])
         for name, wait in tuple(state.file_waits.items()):
             # a wait ends only when the parts hold its epoch and it named every state its commit wrote among them
-            reach = _reload_states(followed, wait.scopes)
+            reach = _reload_states(followed, _complete_states(followed, wait))
             if reach is not None and reach <= states and _held_by_full(wait.epoch, floor, after):
                 self._file_read(table, name, why=f"the full's parts of its states hold epoch {wait.epoch}")
         self._say_waiting_for_full(table, None)
@@ -4397,8 +4415,15 @@ class CopyFollower:
             # deletes took it): the file never comes, a full at or past its epoch holds its change. Never L3
             new = replace(new, watch=False)
             self._put(table, replace(self._states[table], file_waits=with_entry(waits, wait.file, new)))
+            # the states the full reloads: those the record names complete, or a load's or a clear's, the states its
+            # prefixes name (every row its change wrote). Why (sweep C3, 2026-12-03): a load's or a clear's record
+            # names no scopes, so its covered or lost file reloaded the whole table from the full
             self._wait_for_reload(
-                table, "file_covered" if covered else "file_lost", wait.epoch, keep=True, scopes=wait.scopes
+                table,
+                "file_covered" if covered else "file_lost",
+                wait.epoch,
+                keep=True,
+                scopes=_complete_states(self._tables[table], wait),
             )
         else:
             self._put(table, replace(self._states[table], file_waits=with_entry(waits, wait.file, new)))
