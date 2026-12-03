@@ -310,6 +310,9 @@ class _Rows(logging.Handler):
         super().__init__()
         self.newest = 0
         self.back_fill = 0
+        #: back fill steps said, and the rows the last one said were left (None before any)
+        self.steps = 0
+        self.left: int | None = None
 
     def emit(self, record: logging.LogRecord) -> None:
         extra = getattr(record, "extra_data", None)
@@ -318,6 +321,8 @@ class _Rows(logging.Handler):
                 self.newest += int(extra["segment_rows"])
             else:
                 self.back_fill += int(extra["segment_rows"])
+                self.steps += 1
+                self.left = int(extra["left"])
 
 
 def _free_bytes() -> int:
@@ -441,7 +446,8 @@ async def test_a_start_at_prods_shape_timed_phase_by_phase(tmp_path: Path, monke
                 hooks=copy_hooks.CountedTableRows(path=str(tmp_path / "hooks-said"), sources=("lsf_feed_race",)),
                 preload=(copy_hooks.__name__,),
             )
-            remove.append(shared._root)  # noqa: SLF001 -- the measure times the follower's own phases
+            # the store's files: what holds the copy's bytes
+            remove.append(Path(shared.store.root))
             l3, log, lock = _L3(), _Log(), _Scopes()
             registry = CollectionRegistry()
             for table in _TABLES:
@@ -461,16 +467,22 @@ async def test_a_start_at_prods_shape_timed_phase_by_phase(tmp_path: Path, monke
                 drift_workers=COPY_WORKERS,
                 queries=shared.queries,
             )
-            apply_from_full = follower._apply_from_full  # noqa: SLF001 -- the measure times the follower's own phases
+            # each phase timed at the front doors the follower is handed: its backend (shared.copy) and its fulls.
+            # A start applies the full a table at a time, each one change of one table (apply_staged); a pass during
+            # the back fill is one back fill step (it says so in a ``segment_rows`` line, below); a whole settle is
+            # the backend's settle_whole
+            apply_staged = shared.copy.apply_staged
+            starting = False
 
-            async def applied(change: Any) -> Any:
-                phase = "newest-first applies" if change.table in _PER_RUN else "non-run tables"
-                return await phases.timed(phase, apply_from_full)(change)
+            async def applied(changes: Any, **kwargs: Any) -> Any:
+                if not starting or len(changes) != 1:
+                    return await apply_staged(changes, **kwargs)
+                phase = "newest-first applies" if changes[0].table in _PER_RUN else "non-run tables"
+                return await phases.timed(phase, apply_staged)(changes, **kwargs)
 
-            monkeypatch.setattr(follower, "_apply_from_full", applied)
+            monkeypatch.setattr(shared.copy, "apply_staged", applied)
             monkeypatch.setattr(fulls, "start_plan", phases.timed("start plans", fulls.start_plan))
-            monkeypatch.setattr(follower, "_back_fill", phases.timed("back fill steps", follower._back_fill))  # noqa: SLF001 -- the measure times the follower's own phases
-            monkeypatch.setattr(follower, "_settled_whole", phases.timed("whole settles", follower._settled_whole))  # noqa: SLF001 -- the measure times the follower's own phases
+            monkeypatch.setattr(shared.copy, "settle_whole", phases.timed("whole settles", shared.copy.settle_whole))
             backend = shared.copy.backend
             for logger in loggers:
                 logger.addHandler(rows)
@@ -485,16 +497,22 @@ async def test_a_start_at_prods_shape_timed_phase_by_phase(tmp_path: Path, monke
             await shared.started()
             phases.now = "start: staging"
             began = time.monotonic()
+            starting = True
             await follower.start()
+            starting = False
             started = time.monotonic() - began
             ready = started if is_ready() else None
             passes = 0
             while True:
                 passes += 1
-                await phases.timed("passes", follower.catch_up)()
+                steps, pass_began = rows.steps, time.monotonic()
+                caught_up = await phases.timed("passes", follower.catch_up)()
+                if rows.steps > steps:
+                    phases.add("back fill steps", time.monotonic() - pass_began)
                 if ready is None and is_ready():
                     ready = time.monotonic() - began
-                if ready is not None and not follower._backfill:  # noqa: SLF001 -- the measure times the follower's own phases
+                # back filled: its last step left no rows, or a pass caught up (a start with nothing to back fill)
+                if ready is not None and (rows.left == 0 or caught_up):
                     break
                 assert passes < 2_000, f"not ready and back filled after {passes} passes"
             done = time.monotonic() - began
