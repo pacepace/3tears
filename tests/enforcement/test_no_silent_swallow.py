@@ -73,11 +73,6 @@ _SLOW_BY_DESIGN = (
         "packages/core/src/threetears/core/collections/quiet_cleanup.py:QuietCleanup._clean_scope",
         "one row's values a batch, the paging cursor (the batch's last row), never the batch's rows",
     ),
-    (
-        "packages/core/src/threetears/core/collections/file_set_files.py:write_file_set_first_job",
-        "no fallback: the branch is a first view's one write (no record of it yet), in the worker process, and the "
-        "file already there is the fast answer; the record's JSON is one small file, never rows",
-    ),
 )
 
 _CONFIG = NoSilentSwallowConfig(

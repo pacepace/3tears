@@ -7,6 +7,7 @@ record carries its commit's lowest row epoch (``s_min``) the same way (``design-
 
 from __future__ import annotations
 
+import asyncio
 import json
 
 from threetears.core.backends.broker_generation import naming_commit_s_min
@@ -88,3 +89,47 @@ async def test_a_commit_that_stamped_no_row_epoch_appends_no_s_min() -> None:
     written = await source.advance_with_change(_TABLE, [ChangedRow(ids=["k1"])])
     raw = (await bus.change_log(EPOCH_CHANGES_BUCKET).at(int(written.rpartition(":")[2]))).value  # type: ignore[union-attr]
     assert "s_min" not in json.loads(raw)
+
+
+async def test_concurrent_commits_of_a_table_interleave_and_each_record_names_its_place_in_its_own() -> None:
+    """Flips if a commit's records stop naming their place among its records naming its file (``part``: index, count;
+    a later one where the first went, ``part_from``), which is how the writer rebuilding a lost file finds every one of
+    them. The records of two commits of one table appended at once are interleaved in the log (nothing holds a table's
+    appends together), so their place in the log alone cannot say where a commit's records end."""
+    bus = FakeNatsClient()
+    source = EpochGenerationSource(bus, database="platform")
+    await source.start_log()
+    start = await source.read(_TABLE) or f"{(await source.log_state()).incarnation}:0"  # type: ignore[union-attr]
+    other = f"{_TABLE}/fedcba9876543210fedcba9876543210.arrow"
+    rows = [ChangedRow(ids=[f"{i:06d}" + "k" * 200]) for i in range(3_000)]
+    await asyncio.gather(
+        source.advance_with_change(_TABLE, rows, delta_file=_FILE),
+        source.advance_with_change(_TABLE, rows, delta_file=other),
+    )
+    head = await source.read(_TABLE)
+    assert head is not None
+    walk = await EpochGenerationReader(bus).changes_after(_TABLE, start, head)
+    files = [change.delta_file or "" for change in walk.changes]
+    assert files != sorted(files), "the two commits' records are interleaved"
+    for file in (_FILE, other):
+        mine = [change for change in walk.changes if change.delta_file == file]
+        first = int(mine[0].token.rpartition(":")[2])
+        assert [change.part for change in mine] == [(index, len(mine)) for index in range(len(mine))]
+        assert [change.part_from for change in mine] == [None] + [first] * (len(mine) - 1)
+
+
+async def test_a_one_record_commit_naming_a_file_is_its_only_part_and_one_naming_none_names_no_part() -> None:
+    """Flips if a commit of one record naming a delta file does not say it is the whole commit (``(0, 1)``), so the
+    writer rebuilding its file would walk the log for parts that do not exist; or if a record naming no file, which no
+    rebuild reads, carries a part."""
+    bus = FakeNatsClient()
+    source = EpochGenerationSource(bus)
+    await source.start_log()
+    reader = EpochGenerationReader(bus)
+    named = await reader.change(
+        _TABLE, await source.advance_with_change(_TABLE, [ChangedRow(ids=["k1"])], delta_file=_FILE)
+    )
+    plain = await source.advance_with_change(_TABLE, [ChangedRow(ids=["k2"])])
+    raw = (await bus.change_log(EPOCH_CHANGES_BUCKET).at(int(plain.rpartition(":")[2]))).value  # type: ignore[union-attr]
+    assert named is not None and (named.part, named.part_from) == ((0, 1), None)
+    assert "part" not in json.loads(raw)

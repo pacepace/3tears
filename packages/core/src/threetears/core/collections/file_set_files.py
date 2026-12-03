@@ -1097,12 +1097,14 @@ def write_file_set_first_job(
     # never given, so the two cannot disagree
     reached = _pairs_of(record, _REACHED_KEY)
     side = directory / _FIRSTS / f"{version}.json"
-    if not side.exists():
-        with _given(handoff, lent) as given:
-            rows = {name: given[handed].combine_chunks() for name, handed in tables}
-            entry = _positioned(_saved(directory, "first", version, version, rows), None, reached)
-        body = {"format": _RECORD_FORMAT, "version": str(version), "first": entry}
-        _write_once(side, json.dumps(body, sort_keys=True).encode())
+    if side.exists():
+        # the version's first view is written: it stands, and is the answer
+        return json.dumps(_with_first(directory, record), sort_keys=True)
+    with _given(handoff, lent) as given:
+        rows = {name: given[handed].combine_chunks() for name, handed in tables}
+        entry = _positioned(_saved(directory, "first", version, version, rows), None, reached)
+    body = {"format": _RECORD_FORMAT, "version": str(version), "first": entry}
+    _write_once(side, json.dumps(body, sort_keys=True).encode())
     return json.dumps(_with_first(directory, record), sort_keys=True)
 
 

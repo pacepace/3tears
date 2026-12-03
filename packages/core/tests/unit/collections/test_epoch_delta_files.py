@@ -34,9 +34,11 @@ from threetears.core.collections.delta_files import DeltaFileRefusedError
 from threetears.core.testing.delta_files import read_delta_file
 from threetears.core.collections.epoch_change import (
     ChangedRow,
+    EpochChange,
     advance_recording,
     changed_row_runs,
     check_delta_file,
+    epoch_body_from,
     epoch_change_body,
     read_epoch_change_body,
 )
@@ -134,6 +136,60 @@ def test_a_full_run_of_rows_still_fits_its_record_with_the_longest_name() -> Non
     name = f"{table}/{'w' * 32}.arrow"
     for run in runs:
         epoch_change_body(table, run, database="platform", delta_file=name)
+
+
+def test_a_record_names_its_place_among_its_commits_records_and_a_full_run_still_fits() -> None:
+    """Flips if a record's place among its commit's records naming its file (``part``), or a later one's first record's
+    sequence (``part_from``, added once that record is appended), is not stored and read back; if adding either pushes
+    a run ``changed_row_runs`` filled, with the longest file name, past the record bound; or if a reader built before
+    the fields cannot read the record."""
+    table = "t" * 63
+    rows = [ChangedRow(ids=[f"{i:06d}" + "k" * 200]) for i in range(3_000)]
+    runs = changed_row_runs(table, rows)
+    name = f"{table}/{'w' * 32}.arrow"
+    first = epoch_change_body(table, runs[0], database="platform", delta_file=name, part=(0, len(runs)))
+    later = epoch_body_from(
+        epoch_change_body(table, runs[-1], database="platform", delta_file=name, part=(len(runs) - 1, len(runs))),
+        (1 << 63) - 1,
+    )
+    read = read_epoch_change_body(later, table, "i:9")
+    assert (read.part, read.part_from) == ((len(runs) - 1, len(runs)), (1 << 63) - 1)
+    assert [row.ids for row in read.rows] == [row.ids for row in runs[-1]]
+    assert (
+        read_epoch_change_body(first, table, "i:1").part,
+        read_epoch_change_body(first, table, "i:1").part_from,
+    ) == (
+        (0, len(runs)),
+        None,
+    )
+    assert len(later) <= 256 * 1024
+    assert _OlderBody.model_validate_json(later).database == "platform"
+
+
+@pytest.mark.parametrize(
+    ("part", "part_from", "file"),
+    [((0, 1), None, None), ((1, 1), None, _FILE), ((-1, 2), None, _FILE), ((0, 2), 4, _FILE), (None, 4, _FILE)],
+    ids=["no-file", "index-past-count", "negative-index", "first-names-a-first", "no-part"],
+)
+def test_a_place_that_is_none_among_a_commits_records_is_refused(
+    part: tuple[int, int] | None, part_from: int | None, file: str | None
+) -> None:
+    """Flips if a record may name a place among its commit's records naming a file it does not name, an index outside
+    its count, or a first record's sequence on a record that is no later part: a rebuild trusting it would be told the
+    commit is whole when it is not."""
+    with pytest.raises(ValueError, match="part"):
+        EpochChange(
+            table="results", token="i:5", rows=[ChangedRow(ids=["a"])], delta_file=file, part=part, part_from=part_from
+        )
+
+
+def test_a_later_parts_first_sequence_is_added_once_and_only_as_a_sequence() -> None:
+    """Flips if the first record's sequence can be added twice, or as no sequence."""
+    body = epoch_change_body("results", [ChangedRow(ids=["a"])], delta_file=_FILE, part=(1, 2))
+    with pytest.raises(ValueError, match="part_from"):
+        epoch_body_from(body, 0)
+    with pytest.raises(ValueError, match="part_from"):
+        epoch_body_from(epoch_body_from(body, 3), 3)
 
 
 class _Source:
