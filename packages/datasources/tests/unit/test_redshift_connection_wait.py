@@ -92,9 +92,11 @@ class _Warehouse:
         return conn
 
 
-def _driver() -> RedshiftDriver:
+def _driver(**kwargs: Any) -> RedshiftDriver:
     """a driver with ONE connection, so a second statement waits on the semaphore.
 
+    :param kwargs: the driver's other arguments (its wait's notice threshold, its meter)
+    :ptype kwargs: Any
     :return: the driver
     :rtype: RedshiftDriver
     """
@@ -111,6 +113,7 @@ def _driver() -> RedshiftDriver:
             query_timeout_seconds=60,
         ),
         datasource_name="wait-test",
+        **kwargs,
     )
 
 
@@ -167,18 +170,16 @@ async def test_the_wait_counts_against_the_statements_timeout() -> None:
 
 
 @pytest.mark.asyncio
-async def test_a_long_wait_is_logged_with_how_many_were_ahead_and_measured(
-    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
-) -> None:
+async def test_a_long_wait_is_logged_with_how_many_were_ahead_and_measured(caplog: pytest.LogCaptureFixture) -> None:
     """a wait past the notice threshold logs while it waits and when it ends, and every wait is a metric sample."""
-    monkeypatch.setattr(driver_module, "_CONNECTION_WAIT_NOTICE_SECONDS", 0.2)
     samples: list[tuple[float, dict[str, Any]]] = []
     histogram = MagicMock()
     histogram.record = MagicMock(side_effect=lambda value, attributes: samples.append((value, attributes)))
-    monkeypatch.setattr(driver_module, "_get_connection_wait_histogram", lambda: histogram)
+    meter = MagicMock()
+    meter.create_histogram = MagicMock(return_value=histogram)
     warehouse = _Warehouse()
     with patch(_CONNECT, side_effect=warehouse.connect):
-        driver = _driver()
+        driver = _driver(connection_wait_notice_seconds=0.2, meter=meter)
         holder = await _holding(driver, warehouse)
         try:
             caplog.set_level(logging.WARNING, logger=driver_module.log.name)

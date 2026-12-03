@@ -13,9 +13,11 @@ packages (bumped in lock-step).
 queued behind the worker's other reads waited minutes unseen (2026-12-02: 1,000-row exports took 205-246 s). The wait
 now counts against the statement's deadline (`timeout_seconds`, or `query_timeout_seconds` when it names none); past
 it the statement is refused `DriverConnectionWaitError` and nothing runs. It is a `DriverPoolBusyError`, so a host that
-answers a busy pool `DATASOURCE_BUSY` answers it the same. A wait past 5 s is logged at WARNING while it waits and when
-it ends, with how many statements were ahead. Every wait is one sample of the `datasource.driver.connection.wait`
-histogram (seconds), `outcome` `acquired` or `expired`.
+answers a busy pool `DATASOURCE_BUSY` answers it the same. A wait past 5 s (`RedshiftDriver(connection_wait_notice_seconds=)`) is logged at
+WARNING while it waits and when it ends, with how many statements were ahead. Every wait is one sample of the
+`datasource.driver.connection.wait` histogram (seconds), `outcome` `acquired` or `expired`. `RedshiftDriver(meter=)`
+makes this histogram and the `cancelled_on_leave` counter below on a meter of the caller's; by default the drivers'
+shared one.
 
 **Fixed:** a statement's `SET LOCAL statement_timeout` was the caller's whole timeout, set after the connection wait,
 the login and the session setup, so a statement could run on in the warehouse after its caller left. It is now what is

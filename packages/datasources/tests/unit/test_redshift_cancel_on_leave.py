@@ -146,9 +146,11 @@ class _Warehouse:
             return [text for what, _pid, text in self.events if what == "sql"]
 
 
-def _driver() -> RedshiftDriver:
+def _driver(meter: Any = None) -> RedshiftDriver:
     """a driver with one connection and an export configured.
 
+    :param meter: the meter its own instruments are made on (:func:`_counted`); None for the drivers' shared one
+    :ptype meter: Any
     :return: the driver
     :rtype: RedshiftDriver
     """
@@ -167,20 +169,27 @@ def _driver() -> RedshiftDriver:
         ),
         datasource_name="leave-test",
         cancel_timeout_seconds=2.0,
+        meter=meter,
     )
 
 
-def _counted(monkeypatch: pytest.MonkeyPatch) -> list[dict[str, Any]]:
-    """the ``cancelled_on_leave`` counts the driver makes, captured.
+def _counted() -> tuple[Any, list[dict[str, Any]]]:
+    """a meter to hand the driver (``RedshiftDriver(meter=)``), and the ``cancelled_on_leave`` counts made on it.
 
-    :return: each count's attributes, as it is made
-    :rtype: list[dict[str, Any]]
+    :return: the meter, and each count's attributes, as it is made
+    :rtype: tuple[Any, list[dict[str, Any]]]
     """
     counts: list[dict[str, Any]] = []
-    counter = MagicMock()
-    counter.add = MagicMock(side_effect=lambda _n, attributes: counts.append(attributes))
-    monkeypatch.setattr(driver_module, "_get_cancelled_on_leave_counter", lambda: counter, raising=False)
-    return counts
+    meter = MagicMock()
+
+    def counter(*, name: str, **_kwargs: Any) -> Any:
+        instrument = MagicMock()
+        if name == "datasource.driver.statement.cancelled_on_leave":
+            instrument.add = MagicMock(side_effect=lambda _n, attributes: counts.append(attributes))
+        return instrument
+
+    meter.create_counter = MagicMock(side_effect=counter)
+    return meter, counts
 
 
 async def _leave(task: asyncio.Task[Any], warehouse: _Warehouse) -> None:
@@ -197,14 +206,14 @@ async def _leave(task: asyncio.Task[Any], warehouse: _Warehouse) -> None:
 
 @pytest.mark.asyncio
 async def test_a_left_export_is_terminated_on_the_warehouse_before_its_socket_closes_and_counted(
-    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+    caplog: pytest.LogCaptureFixture,
 ) -> None:
     """an UNLOAD whose caller left: pg_terminate_backend of its pid from another session, then the close; counted."""
-    counts = _counted(monkeypatch)
+    meter, counts = _counted()
     warehouse = _Warehouse()
     caplog.set_level(logging.WARNING, logger=driver_module.log.name)
     with patch(_CONNECT, side_effect=warehouse.connect):
-        driver = _driver()
+        driver = _driver(meter)
         try:
             task = asyncio.ensure_future(driver.unload(_HOLD, "lsf/x", timeout_seconds=30))
             await _leave(task, warehouse)
@@ -224,15 +233,13 @@ async def test_a_left_export_is_terminated_on_the_warehouse_before_its_socket_cl
 
 
 @pytest.mark.asyncio
-async def test_a_left_statement_with_no_pid_is_a_warning_and_counted(
-    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
-) -> None:
+async def test_a_left_statement_with_no_pid_is_a_warning_and_counted(caplog: pytest.LogCaptureFixture) -> None:
     """with no pid read at open nothing can reach the statement on the warehouse: said at WARNING, counted no_pid."""
-    counts = _counted(monkeypatch)
+    meter, counts = _counted()
     warehouse = _Warehouse(read_pids=False)
     caplog.set_level(logging.WARNING, logger=driver_module.log.name)
     with patch(_CONNECT, side_effect=warehouse.connect):
-        driver = _driver()
+        driver = _driver(meter)
         try:
             task = asyncio.ensure_future(driver.fetch(_HOLD, timeout_seconds=30))
             await _leave(task, warehouse)
@@ -246,12 +253,12 @@ async def test_a_left_statement_with_no_pid_is_a_warning_and_counted(
 
 
 @pytest.mark.asyncio
-async def test_a_left_streamed_read_is_terminated_on_the_warehouse(monkeypatch: pytest.MonkeyPatch) -> None:
+async def test_a_left_streamed_read_is_terminated_on_the_warehouse() -> None:
     """fetch_iter's statement whose caller left is terminated on the warehouse, not only its socket closed."""
-    counts = _counted(monkeypatch)
+    meter, counts = _counted()
     warehouse = _Warehouse()
     with patch(_CONNECT, side_effect=warehouse.connect):
-        driver = _driver()
+        driver = _driver(meter)
 
         async def _stream() -> None:
             async for _row in driver.fetch_iter(_HOLD):

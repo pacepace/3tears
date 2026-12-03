@@ -801,7 +801,7 @@ def _get_cancellation_failed_counter() -> Any:
     return result
 
 
-def _get_cancelled_on_leave_counter() -> Any:
+def _get_cancelled_on_leave_counter(meter: Any = None) -> Any:
     """fetch-or-create the ``datasource.driver.statement.cancelled_on_leave`` counter.
 
     one count per statement its caller left while it was sent (the caller's task was cancelled: its wait expired,
@@ -811,28 +811,33 @@ def _get_cancelled_on_leave_counter() -> Any:
     reach it on the warehouse). WHY: a statement left running fills the warehouse's queue for every caller after it
     (sweep R29), so how many we leave, and how many we could not stop, is measured, not assumed.
 
+    :param meter: the meter a driver was handed (``RedshiftDriver(meter=)``), the counter made on it; None for the
+        drivers' shared meter, the counter made once
+    :ptype meter: Any
     :return: OTel Counter (or None if OTel isn't installed)
     :rtype: Any
     """
+
+    def _build(on: Any) -> Any:
+        """
+        creates this instrument on ``on``.
+
+        :param on: the meter
+        :ptype on: Any
+        :return: the new OTel instrument
+        :rtype: Any
+        """
+        return on.create_counter(
+            name="datasource.driver.statement.cancelled_on_leave",
+            description="statements cancelled on the warehouse because their caller left, by outcome",
+        )
+
+    if meter is not None:
+        return _build(meter)
     result: Any = None
     if _OTEL_METRICS:
         key = ("redshift", "datasource.driver.statement.cancelled_on_leave")
-
-        def _build() -> Any:
-            """
-            creates this instrument on the drivers' meter.
-
-            :return: the new OTel instrument
-            :rtype: Any
-            """
-            meter = _drivers_meter()
-            instrument = meter.create_counter(
-                name="datasource.driver.statement.cancelled_on_leave",
-                description="statements cancelled on the warehouse because their caller left, by outcome",
-            )
-            return instrument
-
-        result = _instrument_cache.get(key, _build)
+        result = _instrument_cache.get(key, lambda: _build(_drivers_meter()))
     return result
 
 
@@ -937,35 +942,40 @@ def _get_executor_saturation_gauge() -> Any:
     return result
 
 
-def _get_connection_wait_histogram() -> Any:
+def _get_connection_wait_histogram(meter: Any = None) -> Any:
     """fetch-or-create the ``datasource.driver.connection.wait`` histogram.
 
     one sample per statement that asked for one of the driver's own connections: the seconds it waited on the
     connection semaphore, with ``outcome`` ``acquired`` or ``expired`` (its deadline ran out first, nothing ran).
 
+    :param meter: the meter a driver was handed (``RedshiftDriver(meter=)``), the histogram made on it; None for the
+        drivers' shared meter, the histogram made once
+    :ptype meter: Any
     :return: OTel Histogram (or None if OTel isn't installed)
     :rtype: Any
     """
+
+    def _build(on: Any) -> Any:
+        """
+        creates this instrument on ``on``.
+
+        :param on: the meter
+        :ptype on: Any
+        :return: the new OTel instrument
+        :rtype: Any
+        """
+        return on.create_histogram(
+            name="datasource.driver.connection.wait",
+            description="seconds a statement waited for one of the driver's open connections",
+            unit="s",
+        )
+
+    if meter is not None:
+        return _build(meter)
     result: Any = None
     if _OTEL_METRICS:
         key = ("redshift", "datasource.driver.connection.wait")
-
-        def _build() -> Any:
-            """
-            creates this instrument on the drivers' meter.
-
-            :return: the new OTel instrument
-            :rtype: Any
-            """
-            meter = _drivers_meter()
-            instrument = meter.create_histogram(
-                name="datasource.driver.connection.wait",
-                description="seconds a statement waited for one of the driver's open connections",
-                unit="s",
-            )
-            return instrument
-
-        result = _instrument_cache.get(key, _build)
+        result = _instrument_cache.get(key, lambda: _build(_drivers_meter()))
     return result
 
 
@@ -1236,6 +1246,8 @@ class RedshiftDriver(Driver):
         connect_guard: ConnectGuard | None = None,
         cancel_timeout_seconds: float = _CANCEL_TIMEOUT_SECONDS,
         on_page: Callable[[int], None] | None = None,
+        connection_wait_notice_seconds: float = _CONNECTION_WAIT_NOTICE_SECONDS,
+        meter: Any = None,
     ) -> None:
         """capture config; build bridge + cache; register finalize. no I/O.
 
@@ -1254,11 +1266,19 @@ class RedshiftDriver(Driver):
         :param on_page: told the rows each ``FETCH FORWARD`` page of a :meth:`fetch_within` read asks for, as it is
             sent (an operator's or a test's count of the pages a read costs); ``None`` tells no one
         :ptype on_page: Callable[[int], None] | None
+        :param connection_wait_notice_seconds: how long a statement waits for one of the driver's connections before
+            the wait is logged; the production default is the module's notice threshold
+        :ptype connection_wait_notice_seconds: float
+        :param meter: the OTel meter this driver's own instruments (``datasource.driver.statement.cancelled_on_leave``,
+            ``datasource.driver.connection.wait``) are made on; None for the drivers' shared meter, as every other
+        :ptype meter: Any
         :return: nothing
         :rtype: None
         """
         self._config = config
         self._on_page = on_page
+        self._connection_wait_notice_seconds = connection_wait_notice_seconds
+        self._meter = meter
         self._connect_guard = connect_guard
         self._cancel_timeout_seconds = cancel_timeout_seconds
         # bridge sized from config -- the enforcement test catches
@@ -1808,7 +1828,7 @@ class RedshiftDriver(Driver):
         checkout.poisoned = True
         cancel_fired = _get_cancellation_fired_counter()
         cancel_failed = _get_cancellation_failed_counter()
-        left = _get_cancelled_on_leave_counter()
+        left = _get_cancelled_on_leave_counter(self._meter)
         pid = self._backend_pids.get(checkout.conn)
         if pid is None:
             outcome = "no_pid"
@@ -2029,7 +2049,7 @@ class RedshiftDriver(Driver):
         line -- unseen, while the caller's own deadline ran out (sweep H6). Now the wait counts against the
         statement's deadline: past it, the statement is refused :class:`DriverConnectionWaitError` (nothing ran, so
         the host answers ``DATASOURCE_BUSY`` and the caller may ask again). A wait past
-        :data:`_CONNECTION_WAIT_NOTICE_SECONDS` is logged while it waits and when it ends, with how many were ahead,
+        ``connection_wait_notice_seconds`` (:data:`_CONNECTION_WAIT_NOTICE_SECONDS` by default) is logged while it waits and when it ends, with how many were ahead,
         and every wait is one sample of ``datasource.driver.connection.wait``.
 
         :param bound_seconds: the most it may wait: the statement's deadline
@@ -2039,7 +2059,8 @@ class RedshiftDriver(Driver):
         :raises DriverConnectionWaitError: when no permit came free within ``bound_seconds``
         """
         semaphore = self._connection_semaphore
-        histogram = _get_connection_wait_histogram()
+        histogram = _get_connection_wait_histogram(self._meter)
+        notice_seconds = self._connection_wait_notice_seconds
         attributes = {"driver_type": "redshift", "datasource_name": self._datasource_name}
         if not semaphore.locked():
             # a free connection: no wait, and none to name
@@ -2053,10 +2074,10 @@ class RedshiftDriver(Driver):
         noticed = False
         try:
             try:
-                async with asyncio.timeout(min(bound_seconds, _CONNECTION_WAIT_NOTICE_SECONDS)):
+                async with asyncio.timeout(min(bound_seconds, notice_seconds)):
                     await semaphore.acquire()
             except TimeoutError:
-                if bound_seconds <= _CONNECTION_WAIT_NOTICE_SECONDS:
+                if bound_seconds <= notice_seconds:
                     raise
                 noticed = True
                 log.warning(
@@ -2099,7 +2120,7 @@ class RedshiftDriver(Driver):
         waited = time.monotonic() - started
         if histogram is not None:
             histogram.record(waited, attributes={**attributes, "outcome": "acquired"})
-        if noticed or waited >= _CONNECTION_WAIT_NOTICE_SECONDS:
+        if noticed or waited >= notice_seconds:
             log.warning(
                 "a statement waited for one of this driver's warehouse connections",
                 extra={
