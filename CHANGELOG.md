@@ -6,6 +6,20 @@ packages (bumped in lock-step).
 
 ## Unreleased
 
+### What a consumer must do at 0.96.6: nothing beyond taking it
+
+Four names a consumer calls changed inside; none changed its signature, so a 0.96.5 caller runs as it is:
+
+- `CopyFollower` (reports' `pod/followed_copy.py`): same constructor and methods. It sends one ask, never waited on,
+  for a stopped load whose record says nothing landed (a 0.96.5 writer mid-roll answers it as any ask); a failed
+  pass waits its backoff however often it is poked; a volume error is never read as a gone file (below).
+- `DeltaRecreator` (reports' `pod/writer_holding.py`): same constructor. A stopped load whose record says nothing landed
+  is confirmed empty, reading nothing from L3.
+- `WriteBackstop` (the hub's `common/write_backstop.py` and the gateway): same constructor. A dead writer's window that
+  failed in part is tried again for its failed tables only, after a doubling wait; its run deleted record names each
+  prefix's delete epoch.
+- `apply_job` (no caller outside 3tears yet): one INFO line timing a change's derived pages after its settle hooks.
+
 ### datasources: the Redshift driver bounds a statement's wait for a connection, ends a statement its caller left, and labels every statement
 
 **Fixed:** a statement waited for one of the driver's own connections (its semaphore, sized to
@@ -311,6 +325,18 @@ under an 8 GiB memory guard.
 refused with `ReloadStale` and read again from the volume. The shared copy now applies it under the rule now, as a
 change: the scope values' held rows deleted by key, the staged rows upserted. Cost: the scope values' own held rows,
 read for their keys. `ReloadStale` is no longer raised; it stays for callers that name it.
+
+### core: a volume error is never read as a gone file
+
+**Fixed:** the copy, the fold and the fulls looked a file up with `Path.is_file` / `is_dir` / `exists`, which answer
+False on any `OSError` (Python 3.13+), so during a volume outage (EIO, ESTALE) a file still there acted as gone: a
+copy's back fill replanned parts still on the volume from the current full; an apply that met a missing file forgot the
+stage of every table whose file could not be looked up, and read its change again; the writer's list of fulls' files to
+delete dropped a pinned or previous manifest and listed the parts a live copy reads; the manifests directory read as no
+full published; a recovery's listing of leftover delta files left a file or a table's directory out. Only "no such
+file" (`FileNotFoundError`, `NotADirectoryError`) is gone now (`threetears.core.collections.volume_lookup`). Any other
+error raises: the copy's pass and the fold's round take their doubling wait with plan and stages kept, the recovery is
+tried again, and the list of fulls' files to delete is empty that round, logged at WARNING.
 
 ### ci: pull requests into `release/0.96.x` run the checks
 
