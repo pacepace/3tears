@@ -38,7 +38,7 @@ from threetears.core.collections.delta_files import (  # noqa: E402
 )
 from threetears.core.testing.delta_files import apply_delta_row, read_delta_file
 from threetears.core.testing.keyed_statements import bound_values
-from threetears.core.collections import delta_files, delta_fold  # noqa: E402
+from threetears.core.collections import delta_files, delta_fold, volume_lookup  # noqa: E402
 from threetears.core.testing.delta_copies import NO_COPIES, SetCopies  # noqa: E402
 from threetears.core.collections.delta_copy_beats import CopyBeat, CopyBeats  # noqa: E402
 from threetears.core.coordination.lease import KVLease  # noqa: E402
@@ -1512,7 +1512,7 @@ async def test_a_volume_error_after_a_rebuild_published_keeps_the_rebuild_and_ne
     )
     previous = current_full_manifest(tmp_path)
     assert previous is not None and l3.statements == Counter({"votes": 1, "runs": 1})
-    looked_up = delta_fold.file_on_volume
+    looked_up = volume_lookup.file_on_volume
 
     def outage(path: Path) -> bool:
         if path.name == previous.name:
@@ -3318,7 +3318,7 @@ async def test_a_failed_recovery_waits_its_backoff_however_many_commits_come_and
     )
     writer.folds = folds
     outage = [True]
-    looked_up = delta_fold.directory_on_volume
+    looked_up = volume_lookup.directory_on_volume
 
     def directory(path: Path) -> bool:
         if outage[0] and path == tmp_path / "votes":

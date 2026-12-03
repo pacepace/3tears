@@ -2457,7 +2457,7 @@ class DeltaFolds:
         :rtype: float
         """
         first, longest = self._retry_waits
-        return min(longest, first * 2 ** min(failures - 1, 32))
+        return float(min(longest, first * 2 ** min(failures - 1, 32)))
 
     def _rechecked(self, *, failed: bool) -> None:
         """after the recheck's rebuilds and recoveries: one that failed (each logged and counted where it failed) owes
