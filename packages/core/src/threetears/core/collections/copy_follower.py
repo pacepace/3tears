@@ -386,6 +386,16 @@ _FILE_WAITS = counter(
     label_names=("table", "why"),
 )
 
+#: resets a copy applied from their delta file (the clear, then the reset's rows), by table: each empties the copy's
+#: table by replacing its parts, no row of the old table read and no key of it enumerated, and stages the reset's rows;
+#: never a reload (study of unknown keys, 2026-12-02, cause 2)
+_EMPTIED_BY_RESET_FILE = counter(
+    "copy_follower_resets_from_file_total",
+    description="resets a copy follower applied from their delta file: the table's parts replaced, the reset's rows "
+    "staged, nothing reloaded",
+    label_names=("table",),
+)
+
 #: the copy's requests to the writer to recreate a delta file, by table and outcome: ``recreated``, ``present`` (the
 #: writer found it whole), ``recovering`` (a commit too big to list: the writer recovers the table, decision 28),
 #: ``no_writer`` (no lease holder answered: asked again), ``failed`` (the writer's recreation raised: asked again)
@@ -1884,6 +1894,10 @@ class _TableState:
     :ivar parked: for a table whose load waits hold only their own states (:meth:`CopyFollower._light_holds`), the
         batch a pass put back of those states' keys (compared by identity): a pass takes it again only beside something
         heard since, or once the waits change, so a wait never makes every pass an empty apply. None: none parked
+    :ivar emptied: the epoch of a reset heard from its delta file (the clear, the one empty prefix) and not yet staged:
+        the next pass empties the copy's table (its parts replaced by name, no row of the old table read) and stages the
+        keys heard after it onto nothing (:meth:`CopyFollower._clear_heard`). Everything heard before it was let go
+        when it was heard. None: no reset is due
     """
 
     heard: tuple[Any, ...] = ()
@@ -1896,6 +1910,7 @@ class _TableState:
     held_count: int | None = None
     whole_left_out: Mapping[str, int] = field(default_factory=frozen)
     parked: Any = None
+    emptied: str | None = None
 
     @property
     def waiting(self) -> bool:
@@ -1914,7 +1929,14 @@ class _TableState:
         :return: whether it is current
         :rtype: bool
         """
-        return not self.heard and not self.partitions and self.whole is None and not self.cleared and not self.waiting
+        return (
+            not self.heard
+            and not self.partitions
+            and self.whole is None
+            and not self.cleared
+            and not self.waiting
+            and self.emptied is None
+        )
 
     def heard_after(self, batch: Any, count: int) -> _TableState:
         """this state with ``batch`` heard after what it heard.
@@ -2406,6 +2428,10 @@ class CopyFollower:
         self._staged_touched: Mapping[str, tuple[Any, ...]] = frozen()
         #: the tables staged whole, and why: put back to be read again only when their stage is forgotten
         self._staged_whole: Mapping[str, str] = frozen()
+        #: the tables whose stage empties them for a reset heard from its delta file, onto the reset's epoch: their
+        #: keys are staged onto nothing (never the copy's old rows), and a forgotten stage puts the reset back due
+        #: (:attr:`_TableState.emptied`), never a whole read
+        self._staged_emptied: Mapping[str, str] = frozen()
         #: each table's working state (:class:`_TableState`): its keys and partitions heard, its whole read due, its
         #: prefixes cleared, what it waits for, and the scopes its staged whole read left out; replaced whole, one
         #: record a table, in one assignment (:meth:`_put`)
@@ -3055,8 +3081,69 @@ class CopyFollower:
         state = self._states[table]
         if state.whole is not None and state.full_after is None:
             return  # the whole read to come covers it
+        if any(not prefix for prefix in prefixes):
+            self._emptied_heard(table, epoch)
+            return
         cleared = (*state.cleared, (epoch, tuple(frozen(prefix) for prefix in prefixes)))
         self._put(table, replace(state, cleared=cleared))
+
+    def _emptied_heard(self, table: str, epoch: str) -> None:
+        """a reset heard from its delta file (the clear, the one empty prefix) at ``epoch`` (the owner's): the table
+        holds nothing older, so everything heard of it before (keys, partitions, prefixes cleared, and any stage of them)
+        is let go, and the next pass empties the copy's table and stages the keys heard after it onto nothing
+        (:meth:`_stage`). The registry tells the file's keys right after the clear, so every key heard from here is of
+        the reset or later.
+
+        Why (study of unknown keys, 2026-12-02, cause 2): a reset's record named no file, so a copy reloaded the table
+        whole from the writer's full. Now its file names the change, and the copy's work is the reset's own rows: its
+        parts of the table are replaced by name, no row of the old table read, no key of it enumerated.
+
+        A table waiting for a delta file or for its full when the reset arrives keeps the reset as before (a reload
+        from the volume at or past the reset): what it holds is judged against that full, and a wait is no time to
+        empty it.
+
+        :param table: the table
+        :ptype table: str
+        :param epoch: the reset's epoch
+        :ptype epoch: str
+        :return: nothing
+        :rtype: None
+        """
+        if self._states[table].waiting:
+            log.info(
+                "a followed table waiting for a file or its full was reset: it is reloaded from the volume at or past the "
+                "reset, as before",
+                extra={"extra_data": {"table": table, "epoch": epoch}},
+            )
+            if self._fulls is not None and table in self._fulls.tables:
+                self._wait_for_reload(table, "reset", epoch)
+            else:
+                self._put(table, replace(self._states[table], whole="reset"))
+                self._read_whole(table, "reset")
+            return
+        # whatever an earlier pass staged of it is of the old table: forgotten, never applied
+        self._forget_tables_now([table])
+        state = self._states[table]
+        if state.whole is not None:
+            return  # a whole read staged and now due again reads the table past the reset: it covers it
+        self._put(
+            table,
+            replace(
+                state,
+                heard=(),
+                heard_count=0,
+                partitions=(),
+                cleared=(),
+                parked=None,
+                emptied=epoch,
+            ),
+        )
+        _EMPTIED_BY_RESET_FILE.labels(table=table).inc()
+        log.info(
+            "a followed table was reset and its reset names its delta file: the copy's table is emptied and the reset's "
+            "rows applied from the file, never reloaded",
+            extra={"extra_data": {"table": table, "epoch": epoch, "let_go_keys": state.heard_count}},
+        )
 
     def _file_wanted(self, table: str, file: WantedFile) -> None:
         """an epoch's delta file the registry could not apply (the owner's): the table waits for it (decision 29).
@@ -5017,6 +5104,7 @@ class CopyFollower:
             self._staged_scope_rows = frozen()
             self._staged_touched = frozen()
             self._staged_whole = frozen()
+            self._staged_emptied = frozen()
             self._let_go_of_left_out()
             self._staged_scopes = frozen()
             self._partitions_staged = frozen()
@@ -5075,7 +5163,7 @@ class CopyFollower:
         if state.whole is not None:
             return True
         if not state.waiting:
-            return bool(state.heard or state.partitions or state.cleared)
+            return bool(state.heard or state.partitions or state.cleared or state.emptied is not None)
         light = self._light_holds(name)
         if light is None:
             return False
@@ -6137,16 +6225,21 @@ class CopyFollower:
             # back queued, and a whole read staged is due again: the table's state in one replacement
             back = self._staged_heard.get(name, ())
             why = self._staged_whole.get(name)
+            emptied = self._staged_emptied.get(name)
             state = self._states[name]
             if back:
                 state = state.heard_ahead(back, sum(batch.num_rows for batch in back))
             state = replace(state, partitions=(*state.partitions, *self._partitions_staged.get(name, ())))
-            if why is not None:
+            if emptied is not None:
+                # a reset from its file: due again as a reset (the keys after it put back above), never a whole read
+                state = replace(state, emptied=emptied if state.emptied is None else state.emptied)
+            elif why is not None:
                 state = replace(state, whole=why if state.whole is None else state.whole, whole_left_out=frozen())
             self._put(name, state)
             self._staged_heard = without_entry(self._staged_heard, name)
             self._partitions_staged = without_entry(self._partitions_staged, name)
             self._staged_whole = without_entry(self._staged_whole, name)
+            self._staged_emptied = without_entry(self._staged_emptied, name)
             self._dropping = self._dropping | {f"{STAGE_PREFIX}{name}__rows", f"{STAGE_PREFIX}{name}__keys"}
 
     def _stages_lost(self) -> None:
@@ -6233,6 +6326,22 @@ class CopyFollower:
         for name, table in self._tables.items():
             rows_stage = f"{STAGE_PREFIX}{name}__rows"
             keys_stage = f"{STAGE_PREFIX}{name}__keys"
+            emptied = self._states[name].emptied
+            if emptied is not None and name not in whole:
+                # a reset heard from its delta file (_emptied_heard): the change empties the copy's table (the apply
+                # replaces its parts by name, no row of the old table read), and the keys heard after the reset, staged
+                # below onto nothing (_held_arrow), are its rows. Marked whole under the declaration the apply already
+                # makes for a reset's rows replacing the table (copy_stages.apply_staged: cold_start, "a cold start's
+                # or an operator's reset's complete rows"); nothing is read whole here
+                self._put(name, replace(self._states[name], emptied=None))
+                self._staged = with_entry(
+                    self._staged,
+                    name,
+                    StagedChange(table=name, key=table.key, whole=True, whole_kind="cold_start"),
+                )
+                self._staged_whole = with_entry(self._staged_whole, name, "reset")
+                self._staged_emptied = with_entry(self._staged_emptied, name, emptied)
+                self._staged_scopes = with_entry(self._staged_scopes, name, frozenset())
             if name in whole:
                 self._reading = name
                 await self._forget_tables([name])
@@ -6945,7 +7054,9 @@ class CopyFollower:
         """
         types = self._reads[table.name].types
         schema = pa.schema(list(types.items()))
-        if not keys.num_rows:
+        if not keys.num_rows or table.name in self._staged_emptied:
+            # a table this change empties for a reset (_emptied_heard) holds no row before it: its keys merge onto
+            # nothing, as L3 inserted them after the reset's marker
             return schema.empty_table()
         mine = await self._copy.rows_of_keys(table, table.key, keys, [column.name for column in table.columns])
         return await asyncio.to_thread(rail_typed, mine, types, schema)
