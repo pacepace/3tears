@@ -5328,13 +5328,18 @@ class CopyFollower:
             lost = plan.filter(pc.equal(plan.column("file"), file))
             scope = lost.column("scope")[0].as_py()
             part = None if entry is None else next((held for held in entry.parts if held.scope == scope), None)
-            # a part whose runs are not ranges of it (an older writer's order) is planned as one range of all its rows
-            # (run -1, said at WARNING by part_plan): loaded whole, its rows every run's. Why: it answered None here,
-            # and the state's runs still to load were dropped with an ERROR, missing from the copy until a restart or a
-            # reload. Its rows are the current full's, at or past those the back fill loaded, and the newest runs it
-            # holds again are the rows the copy already serves, so loading them over the copy takes nothing away
+            # planned as a start plans a part (start_plan): a part whose runs are not ranges of it (an older writer's
+            # order) as one range of all its rows (run -1, said at WARNING), its rows every run's. Why: planned by its
+            # runs alone it answered None here, and the state's runs still to load were dropped with an ERROR, missing
+            # from the copy until a restart or a reload. Its rows are the current full's, at or past those the back
+            # fill loaded, and the newest runs it holds again are rows the copy already serves: loading them over the
+            # copy takes nothing away
             found = (
-                None if part is None else await fulls.part_plan(fulls.tables[name], part, self._part_runs, whole=True)
+                None
+                if part is None or entry is None
+                else await fulls.start_plan(
+                    fulls.tables[name], FullTable(version=entry.version, parts=(part,)), self._part_runs
+                )
             )
             if found is None:
                 log.error(
