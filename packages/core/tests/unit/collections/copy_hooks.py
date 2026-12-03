@@ -43,6 +43,92 @@ class StateTotals:
 
 
 @dataclass(frozen=True, slots=True)
+class TouchedTotals:
+    """derives the total votes of each state the change touched (``AppliedTables.touched``) alone: one row of
+    :data:`TOTALS` a touched state, every other row left as held."""
+
+    def derive(self, applied: AppliedTables) -> Sequence[ChangePage]:
+        """the totals of the touched states' results parts.
+
+        :param applied: what the change did
+        :ptype applied: AppliedTables
+        :return: one rows page of totals, or none
+        :rtype: Sequence[ChangePage]
+        """
+        parts = applied.parts.get("results", {})
+        states = sorted(state for state in applied.touched or () if state in parts)
+        votes = [pc.sum(parts[state]["votes"]).as_py() or 0 for state in states]
+        rows = pa.table({"state": pa.array(states, pa.string()), "votes": pa.array(votes, pa.int64())})
+        return [ChangePage(ROWS, TOTALS, rows)] if states else []
+
+
+@dataclass(frozen=True, slots=True)
+class TotalsReplacedWhole:
+    """:class:`StateTotals`' pages, replacing :data:`TOTALS` whole (a change may not, for a table kept across scopes)."""
+
+    def derive(self, applied: AppliedTables) -> DerivedPages:
+        """the totals, the table replaced whole.
+
+        :param applied: what the change did
+        :ptype applied: AppliedTables
+        :return: the totals, whole
+        :rtype: DerivedPages
+        """
+        return DerivedPages(pages=tuple(StateTotals().derive(applied)), whole=frozenset({TOTALS}))
+
+
+#: a derived table kept across scopes: each scope's items counted in 7 buckets (``item % 7``), 357 rows for 51 scopes
+COUNTS = "counts"
+COUNTS_SCHEMA = pa.schema([pa.field("scope", pa.string()), pa.field("bucket", pa.int64()), pa.field("n", pa.int64())])
+
+
+@dataclass(frozen=True, slots=True)
+class BucketCounts:
+    """derives :data:`COUNTS` rows of the (scope, bucket) keys the change's ``items`` rows name alone, counted over the
+    touched scopes' rows as the change leaves them."""
+
+    def derive(self, applied: AppliedTables) -> Sequence[ChangePage]:
+        """the counts of the keys the change named.
+
+        :param applied: what the change did
+        :ptype applied: AppliedTables
+        :return: one rows page of counts, or none
+        :rtype: Sequence[ChangePage]
+        """
+        changed = applied.rows.get("items")
+        if changed is None or not changed.num_rows:
+            return []
+        held = applied.table("items", scopes=applied.touched)
+        counted = (
+            pa.table({"scope": held["scope"], "bucket": pc.cast(_bucket(held["item"]), pa.int64())})
+            .group_by(["scope", "bucket"])
+            .aggregate([([], "count_all")])
+        )
+        named = pc.unique(_named_bucket(changed["scope"], _bucket(changed["item"])))
+        rows = counted.filter(pc.is_in(_named_bucket(counted["scope"], counted["bucket"]), value_set=named))
+        return [
+            ChangePage(
+                ROWS,
+                COUNTS,
+                pa.table(
+                    {"scope": rows["scope"], "bucket": rows["bucket"], "n": pc.cast(rows["count_all"], pa.int64())},
+                    schema=COUNTS_SCHEMA,
+                ),
+            )
+        ]
+
+
+def _bucket(items: pa.ChunkedArray) -> pa.ChunkedArray:
+    """each item's bucket: ``item % 7``."""
+    return pc.subtract(items, pc.multiply(pc.divide(items, 7), 7))
+
+
+def _named_bucket(scopes: pa.ChunkedArray, buckets: pa.ChunkedArray) -> pa.ChunkedArray:
+    """each (scope, bucket) as one text, ``scope:bucket``."""
+    return pc.binary_join_element_wise(scopes, pc.cast(buckets, pa.string()), ":")
+
+
+@dataclass(frozen=True, slots=True)
 class WaitFor:
     """holds each change in the apply worker until a file exists: a lane's change applying as long as a test wants.
 

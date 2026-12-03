@@ -922,6 +922,181 @@ async def test_a_derived_table_with_no_scope_is_refused_by_name() -> None:
         _derived_checkpoints(copy, _Store(), _Pointers(), "a", _totals())
 
 
+def _kept_needles(bound: int) -> FollowedTable:
+    """``needles`` kept across scopes: no scope, at most ``bound`` rows (``FollowedTable.across_scopes``)."""
+    return FollowedTable(name=_NEEDLES, key=_VOTES_KEY, columns=_tables()[0].columns, across_scopes=bound)
+
+
+def _needle_keys(*keys: tuple[str, int]) -> Any:
+    """``needles``' keys as the copy's publish names them (``Applied.derived_keys``): its key columns as text."""
+    return _key_table(_VOTES_KEY, [(state, str(geo_id)) for state, geo_id in keys])
+
+
+async def test_a_derived_table_kept_across_scopes_is_taken_and_its_bound_is_held_at_follow() -> None:
+    """Flips if a derived table declaring across_scopes is refused for its missing scope, or if a bound past one part,
+    or across_scopes on a followed table, is taken."""
+    copy = _Copy()
+    _derived_checkpoints(copy, _Store(), _Pointers(), "a", _kept_needles(40))
+    with pytest.raises(ValueError, match=r"\['needles'\] are kept across scopes past the 40 rows"):
+        _derived_checkpoints(copy, _Store(), _Pointers(), "a", _kept_needles(41))
+    kept_votes = FollowedTable(name=_VOTES, key=_VOTES_KEY, columns=_tables()[0].columns, across_scopes=5)
+    checkpoints = CopyCheckpoints(
+        name="copy",
+        tables=[kept_votes, _kept_needles(5)],
+        backend=copy.backend,
+        store=_Store(),
+        pointers=_Pointers(),
+        retire=_Store().retire,
+        owner="a",
+    )
+    with pytest.raises(ValueError, match=r"followed tables \['votes'\] declare across_scopes"):
+        checkpoints.follow([_VOTES])
+    with pytest.raises(ValueError, match="declares no scope and a positive row bound"):
+        FollowedTable(
+            name=_NEEDLES, key=_VOTES_KEY, columns=_tables()[0].columns, scope=("state", "s:"), across_scopes=5
+        )
+
+
+async def test_a_change_of_one_key_of_a_table_kept_across_scopes_patches_that_row_alone() -> None:
+    """Flips if a change of one key of a table kept across scopes reads it whole, rewrites it by scope, loses or keeps
+    stale any other row, or if a start from the checkpoint does not load the same rows."""
+    store, pointers = _Store(), _Pointers()
+    copy = _Copy()
+    copy.put(_VOTES, _votes(_state("VA", 5) + _state("IL", 5)), "v1", 1)
+    copy.put(_NEEDLES, _votes(_state("VA", 5) + _state("IL", 5)), "n", 1)
+    checkpoints = _derived_checkpoints(copy, store, pointers, "a", _kept_needles(40))
+    first = await checkpoints.write(copy.read)
+    assert first is not None
+    assert [part[1] for part in first.tables[_NEEDLES].parts] == [None]  # one part, no scope
+    # one IL vote moves; its derived row (IL, 3) with it, and one VA row deleted: the copy names those two keys
+    copy.put(_VOTES, _votes(_state("VA", 5) + [("IL", i, 9 if i == 3 else 1) for i in range(5)]), "v2", 2)
+    derived = [row for row in _state("VA", 5) if row[1] != 4] + [("IL", i, 9 if i == 3 else 1) for i in range(5)]
+    _derive(copy, derived)
+    checkpoints.applied(1, {_VOTES: frozenset({"state:IL"})})
+    checkpoints.applied(0, {_NEEDLES: frozenset()}, {_NEEDLES: _needle_keys(("IL", 3), ("VA", 4))})
+    copy.statements.clear()
+    second = await checkpoints.write(copy.read)
+    assert second is not None
+    assert not _whole_reads(copy, _NEEDLES)
+    # the one statement on needles is the keyed read of the two keys (run_joined: the keys bound, no scope column)
+    needles = [sql for sql, _ in copy.statements if '"needles"' in sql]
+    assert len(needles) == 1 and "IN (SELECT" in needles[0], needles
+    (name, scope, rows), *_ = second.tables[_NEEDLES].parts
+    assert scope is None and rows == 9 and name != first.tables[_NEEDLES].parts[0][0]
+    loaded = _Copy()
+    late = _derived_checkpoints(loaded, store, pointers, "b", _kept_needles(40))
+    staged = await late.stage()
+    assert staged.missing == {}
+    loaded.load(staged)
+    assert loaded.held(_NEEDLES) == copy.held(_NEEDLES) == sorted(derived)
+    # nothing derived since: its part is named again, nothing read
+    copy.statements.clear()
+    checkpoints.applied(1, {_VOTES: frozenset({"state:VA"})})
+    third = await checkpoints.write(copy.read)
+    assert third is not None and third.tables[_NEEDLES].parts == second.tables[_NEEDLES].parts
+    assert not [sql for sql, _ in copy.statements if '"needles"' in sql]
+
+
+async def test_a_table_kept_across_scopes_past_its_bound_is_refused_by_name() -> None:
+    """Flips if a checkpoint writes a table kept across scopes holding more rows than it declares, or loads one written
+    past this version's bound."""
+    store, pointers = _Store(), _Pointers()
+    copy = _Copy()
+    copy.put(_VOTES, _votes(_state("VA", 5)), "v1", 1)
+    copy.put(_NEEDLES, _votes(_state("VA", 5)), "n", 1)
+    with pytest.raises(ValueError, match="needles holds 5 rows, over the 4 it is kept across scopes at"):
+        await _derived_checkpoints(copy, store, pointers, "a", _kept_needles(4)).write(copy.read)
+    assert not pointers.entries and not store.objects
+    assert await _derived_checkpoints(copy, store, pointers, "a", _kept_needles(5)).write(copy.read) is not None
+    staged = await _derived_checkpoints(_Copy(), store, pointers, "b", _kept_needles(4)).stage()
+    assert staged.missing == {_NEEDLES: COLD_START}
+
+
+class _CountingStore(_Store):
+    """an Object Store counting the objects read back and the bytes put."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.gets: list[str] = []
+        self.put_bytes = 0
+
+    async def get(self, name: str) -> bytes:
+        self.gets.append(name)
+        return await super().get(name)
+
+    async def put(self, name: str, data: bytes) -> None:
+        self.put_bytes += len(data)
+        await super().put(name, data)
+
+
+async def test_a_table_kept_across_scopes_costs_its_part_not_the_copy() -> None:
+    """Flips if a change of one key of a table kept across scopes costs anything that grows with the copy beside it:
+    a 1,000,000-row followed table in 51 scopes and a 357-row table kept across scopes (7 rows of each scope). The
+    write reads one object back (the part), reads one row of the copy by key, puts one object of 357 rows, and runs no
+    statement on the followed table; a start reads that one object for it."""
+    states = [f"S{n:02d}" for n in range(51)]
+    store, pointers = _CountingStore(), _Pointers()
+    copy = _Copy()
+    # the setup's own work (a 1,000,000-row table built and put) off the loop, as a follower's apply is
+    await asyncio.to_thread(_put_big, copy, states)
+    copy.put(_NEEDLES, _votes([(state, i, 1) for state in states for i in range(7)]), "n", 1)
+
+    def made(owner: str, on: _Copy) -> Any:
+        checkpoints = CopyCheckpoints(
+            name="copy",
+            tables=[_tables()[0], _kept_needles(500)],
+            backend=on.backend,
+            store=store,
+            pointers=pointers,
+            retire=store.retire,
+            owner=owner,
+        )
+        checkpoints.follow([_VOTES])
+        return checkpoints
+
+    checkpoints = made("a", copy)
+    assert await checkpoints.write(copy.read) is not None
+    changed = [(state, i, 5 if (state, i) == ("S17", 3) else 1) for state in states for i in range(7)]
+    copy.put(_NEEDLES, _votes(changed), "n", 2)
+    checkpoints.applied(0, {_NEEDLES: frozenset()}, {_NEEDLES: _needle_keys(("S17", 3))})
+    store.gets.clear()
+    puts, put_bytes = store.puts, store.put_bytes
+    copy.statements.clear()
+    written = await checkpoints.write(copy.read)
+    assert written is not None
+    assert [name for name in store.gets if f"/{_NEEDLES}/" in name] == store.gets and len(store.gets) == 1
+    assert store.puts - puts == 1  # the one part; every votes part named again
+    assert store.put_bytes - put_bytes < 16_384  # 357 rows of three columns, compressed
+    assert [part[2] for part in written.tables[_NEEDLES].parts] == [357]
+    assert not [sql for sql, _ in copy.statements if '"votes"' in sql or " votes " in sql]
+    assert not _whole_reads(copy, _NEEDLES)
+    # a start: the needles part is one object of 357 rows, beside the followed table's own parts
+    loaded = _Copy()
+    store.gets.clear()
+    staged = await made("b", loaded).stage()
+    assert staged.missing == {}
+    assert len([name for name in store.gets if f"/{_NEEDLES}/" in name]) == 1
+    await asyncio.to_thread(loaded.load, staged)
+    assert loaded.held(_NEEDLES) == copy.held(_NEEDLES)
+
+
+def _put_big(copy: _Copy, states: Sequence[str]) -> None:
+    """1,000,000 ``votes`` rows across ``states``, put in ``copy``."""
+    per_state = 1_000_000 // len(states) + 1
+    copy.put(
+        _VOTES,
+        pa.table(
+            {
+                "state": pa.array([state for state in states for _ in range(per_state)][:1_000_000], pa.string()),
+                "geo_id": pa.array([i for _ in states for i in range(per_state)][:1_000_000], pa.int64()),
+                "votes": pa.array([1] * 1_000_000, pa.int64()),
+            }
+        ),
+        "v1",
+        1,
+    )
+
+
 async def test_a_table_with_no_scope_over_one_part_is_refused_by_name() -> None:
     store, pointers = _Store(), _Pointers()
     copy = _Copy()

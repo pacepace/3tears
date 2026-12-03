@@ -79,7 +79,7 @@ from threetears.core.collections.shared_copy import (
     SharedCopyBackend,
     part_files_page,
 )
-from threetears.core.frozen_state import EMPTY, with_entry, without_entries
+from threetears.core.frozen_state import EMPTY, frozen, with_entry, without_entries
 from threetears.interfaces.keyed.rows import DeclaredKey
 from threetears.observe import get_logger
 
@@ -155,6 +155,9 @@ class SharedCopyStages:
         #: the next place a change's first page takes (``ChangePage.places``): rising, so the changes a reload's watch
         #: keeps stay in order when applied over it together. On the loop alone
         self._places = 0
+        #: each table kept across scopes the publishes since :meth:`take_derived_keys` last took them derived rows of,
+        #: onto the key batches they named (``Applied.derived_keys``): replaced whole, on the loop alone
+        self._derived_keys: Mapping[str, tuple[pa.Table, ...]] = EMPTY
 
     @property
     def backend(self) -> SharedCopyBackend:
@@ -192,7 +195,36 @@ class SharedCopyStages:
         :rtype: None
         """
         if self._backend.store.current is None:
-            await self._lane.apply(())
+            self._heard(await self._lane.apply(()))
+
+    def _heard(self, applied: Applied | None) -> Applied | None:
+        """count a publish's keys of the tables kept across scopes (``Applied.derived_keys``) for
+        :meth:`take_derived_keys`. On the loop.
+
+        :param applied: what a publish published; None for none
+        :ptype applied: Applied | None
+        :return: ``applied``
+        :rtype: Applied | None
+        """
+        if applied is not None and applied.derived_keys:
+            held = dict(self._derived_keys)  # function-local: the snapshot replaced whole below
+            for table, keys in applied.derived_keys.items():
+                held[table] = (*held.get(table, ()), keys)
+            self._derived_keys = frozen(held)
+        return applied
+
+    def take_derived_keys(self) -> Mapping[str, pa.Table]:
+        """the keys each table kept across scopes (``FollowedTable.across_scopes``) had rows derived, replaced or
+        deleted by since the last call, by every publish of this copy (a change's, a reload's, a whole settle's), and
+        forget them: what the follower's checkpoint patches each such table's one part by. On the loop: called by the
+        follower right after the apply that published them, no await between.
+
+        :return: each such table and its keys (its key columns as text, a key perhaps more than once), read-only;
+            empty for none
+        :rtype: Mapping[str, pyarrow.Table]
+        """
+        taken, self._derived_keys = self._derived_keys, EMPTY
+        return frozen((table, pa.concat_tables(batches)) for table, batches in sorted(taken.items()))
 
     # -- staging: on a thread, the stages replaced whole --------------------------------------------------------------
 
@@ -625,6 +657,7 @@ class SharedCopyStages:
                 pages.extend(rows.pages)
         first, self._places = self._places, self._places + len(pages)
         applied = await self._lane.apply(_joined(pages, first), whole=whole, mark=mark)
+        self._heard(applied)
         self._dropped(names)
         return int(applied.rows)
 
@@ -652,7 +685,7 @@ class SharedCopyStages:
         :rtype: Applied | None
         :raises ValueError: as ``SharedCopyBackend.settle_whole``
         """
-        return await self._lane.settle_whole()
+        return self._heard(await self._lane.settle_whole())
 
     async def _published(self, prepared: _Prepared, names: frozenset[str], mark: int | None) -> int:
         """a prepared reload's publish, with ``mark``; its stages dropped however it ends (its pages went with it)."""
@@ -661,6 +694,7 @@ class SharedCopyStages:
         try:
             try:
                 applied = await asyncio.shield(prepared.reload.publish(mark))
+                self._heard(applied)
             except asyncio.CancelledError:
                 raise
             except Exception as exc:

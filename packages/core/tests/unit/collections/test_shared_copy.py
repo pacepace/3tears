@@ -407,6 +407,105 @@ class TestShapeAndHooks:
             await backend.close()
 
 
+class TestATableKeptAcrossScopes:
+    """A derived table kept across scopes (``PartRule.across_scopes``: no scope, at most a declared bound of rows) is
+    replaced by key: each publish names the keys its derived pages or let-go touched (``Applied.derived_keys``), the
+    apply refuses a change leaving it past its bound or replacing it whole, and its one part is the change's only
+    write of it, whatever the size of the tables it is derived from."""
+
+    async def test_a_change_names_the_keys_it_derived_and_leaves_every_other_row(self, store: SharedArrowStore) -> None:
+        """Flips if a publish does not name exactly the keys its derived pages wrote, or changes another row."""
+        backend = await _backend(
+            store,
+            ("results", SCHEMA, BY_STATE),
+            (copy_hooks.TOTALS, copy_hooks.TOTALS_SCHEMA, PartRule(copy_hooks.TOTALS, ("state",), across_scopes=5)),
+            hooks=copy_hooks.TouchedTotals(),
+            preload=(copy_hooks.__name__,),
+        )
+        try:
+            rows = _rows(2_000, 1)
+            first = await backend.apply([ChangePage(ROWS, "results", rows)])
+            assert first.derived_keys[copy_hooks.TOTALS].column("state").to_pylist() == sorted(_STATES.to_pylist())
+            before = _version_rows(store, copy_hooks.TOTALS, copy_hooks.TOTALS_SCHEMA)
+            va = rows.filter(pc.equal(rows["state"], "VA"))
+            second = await backend.apply([ChangePage(KEYS, "results", va.slice(0, 10).select(_KEY))])
+            assert dict(second.derived_keys) == {copy_hooks.TOTALS: second.derived_keys[copy_hooks.TOTALS]}
+            assert second.derived_keys[copy_hooks.TOTALS].column("state").to_pylist() == ["VA"]
+            assert second.parts[copy_hooks.TOTALS] == {WHOLE_PART: True}
+            after = _version_rows(store, copy_hooks.TOTALS, copy_hooks.TOTALS_SCHEMA)
+            unchanged = pc.not_equal(before["state"], "VA")
+            assert after.filter(pc.not_equal(after["state"], "VA")).equals(before.filter(unchanged))
+            # a change the hooks derive nothing of the table from names none
+            assert not (await backend.apply([])).derived_keys
+        finally:
+            await backend.close()
+
+    async def test_a_change_past_the_bound_or_replacing_it_whole_is_refused(self, store: SharedArrowStore) -> None:
+        """Flips if the apply publishes the table past its declared bound, or lets a change replace it whole."""
+        bounded = await _backend(
+            store,
+            ("results", SCHEMA, BY_STATE),
+            (copy_hooks.TOTALS, copy_hooks.TOTALS_SCHEMA, PartRule(copy_hooks.TOTALS, ("state",), across_scopes=4)),
+            hooks=copy_hooks.StateTotals(),
+            preload=(copy_hooks.__name__,),
+        )
+        try:
+            with pytest.raises(
+                ValueError, match="totals is kept across scopes at most 4 rows; this change leaves it 5"
+            ):
+                await bounded.apply([ChangePage(ROWS, "results", _rows(2_000, 1))])
+            assert store.current is None or not _version_rows(store, copy_hooks.TOTALS, copy_hooks.TOTALS_SCHEMA)
+        finally:
+            await bounded.close()
+        whole = await _backend(
+            SharedArrowStore(store.root.parent / "whole", max_bytes=1 << 30),
+            ("results", SCHEMA, BY_STATE),
+            (copy_hooks.TOTALS, copy_hooks.TOTALS_SCHEMA, PartRule(copy_hooks.TOTALS, ("state",), across_scopes=5)),
+            hooks=copy_hooks.TotalsReplacedWhole(),
+            preload=(copy_hooks.__name__,),
+        )
+        try:
+            with pytest.raises(
+                ValueError, match=r"\['totals'\] are kept across scopes: a change replaces their rows by key"
+            ):
+                await whole.apply([ChangePage(ROWS, "results", _rows(100, 1))])
+        finally:
+            await whole.close()
+
+    async def test_a_let_go_names_its_keys_or_is_refused(self, store: SharedArrowStore) -> None:
+        """Flips if a let-go of the table's rows by its key is not named among the publish's keys, or one matching on
+        other columns than its key is taken (its keys would be unknown to a checkpoint patching by key)."""
+        rule = PartRule(copy_hooks.TOTALS, ("state",), across_scopes=5)
+        totals = pa.table({"state": ["VA", "PA"], "votes": [1, 2]}, schema=copy_hooks.TOTALS_SCHEMA)
+        by_key = await _backend(
+            store,
+            ("results", SCHEMA, BY_STATE),
+            (copy_hooks.TOTALS, copy_hooks.TOTALS_SCHEMA, rule),
+            hooks=copy_hooks.LetsGoWith(copy_hooks.TOTALS, ("state",), (("VA",),), when="results"),
+            preload=(copy_hooks.__name__,),
+        )
+        try:
+            await by_key.apply([ChangePage(ROWS, copy_hooks.TOTALS, totals)])
+            applied = await by_key.apply([ChangePage(ROWS, "results", _rows(10, 1))])
+            assert applied.derived_keys[copy_hooks.TOTALS].column("state").to_pylist() == ["VA"]
+        finally:
+            await by_key.close()
+        by_votes = await _backend(
+            SharedArrowStore(store.root.parent / "votes", max_bytes=1 << 30),
+            ("results", SCHEMA, BY_STATE),
+            (copy_hooks.TOTALS, copy_hooks.TOTALS_SCHEMA, rule),
+            hooks=copy_hooks.LetsGoWith(copy_hooks.TOTALS, ("votes",), ((1,),), when="results"),
+            preload=(copy_hooks.__name__,),
+        )
+        try:
+            with pytest.raises(
+                ValueError, match=r"a let-go of it names its whole key \['state'\], missing \['state'\]"
+            ):
+                await by_votes.apply([ChangePage(ROWS, "results", _rows(10, 1))])
+        finally:
+            await by_votes.close()
+
+
 def _failures(why: str) -> float:
     return REGISTRY.get_sample_value("shared_copy_apply_failures_total", {"why": why}) or 0.0
 
@@ -1244,5 +1343,44 @@ class TestAChangeCostsItsOwnRowsAtAMillion:
                 for path in held_parts(store.root, current.name, table).values():
                     written = _held(path)
                     assert arrow_keys.states_key_order(written.schema, key), (table, path)
+        finally:
+            await backend.close()
+
+
+class TestATableKeptAcrossScopesCostsItsPartNotTheCopy:
+    """A change of one key of a derived table kept across scopes (357 rows: 7 a scope of 51) beside a 1,000,000-row
+    table writes that table's one part and the change's one scope part, and names the one key: nothing it writes
+    grows with the copy."""
+
+    async def test_one_key_changed_beside_a_million_rows_writes_one_part_of_it_and_names_one_key(
+        self, store: SharedArrowStore, million_items: pa.Table
+    ) -> None:
+        """Flips if a one-key change rewrites more than its scope's part of the copy and the kept table's one part,
+        names other keys than its own, or leaves the kept table past its 357 rows."""
+        backend = await _backend(
+            store,
+            ("items", _ITEMS, PartRule("items", ("scope", "item"), scope_column="scope")),
+            (
+                copy_hooks.COUNTS,
+                copy_hooks.COUNTS_SCHEMA,
+                PartRule(copy_hooks.COUNTS, ("scope", "bucket"), across_scopes=400),
+            ),
+            hooks=copy_hooks.BucketCounts(),
+            preload=(copy_hooks.__name__,),
+        )
+        try:
+            first = await backend.apply([ChangePage(ROWS, "items", million_items)], whole={"items"})
+            assert first.derived_keys[copy_hooks.COUNTS].num_rows == 357
+            held = million_items.slice(17 * _PER + 3, 1)
+            changed = pa.table({"scope": held["scope"], "item": held["item"], "n": pa.array([-1], pa.int64())})
+            applied = await backend.apply([ChangePage(ROWS, "items", changed)])
+            bucket = held["item"][0].as_py() % 7
+            keys = applied.derived_keys[copy_hooks.COUNTS]
+            assert list(zip(keys["scope"].to_pylist(), keys["bucket"].to_pylist(), strict=True)) == [
+                ("P17", str(bucket))
+            ]
+            assert applied.parts == {"items": {"P17": True}, copy_hooks.COUNTS: {WHOLE_PART: True}}
+            counts = _version_rows(store, copy_hooks.COUNTS, copy_hooks.COUNTS_SCHEMA)
+            assert counts.num_rows == 357
         finally:
             await backend.close()

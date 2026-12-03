@@ -654,20 +654,60 @@ class CopyCheckpoints:
         beside a derived one: a change of a followed table with no scope may reach every scope derived from it, and
         nothing finer than a whole read of the derived tables (a steady-state whole read) would answer it.
 
+        **Kept across scopes** (Pace 2026-12-03, ruling B: "3tears gains calculated (derived) tables kept across
+        states"). A derived table that declares :attr:`FollowedTable.across_scopes` (no scope, at most that many rows)
+        is taken: its rows are replaced by key, and the backend names the keys each publish derived rows of
+        (``Applied.derived_keys``), which the follower counts here (:meth:`applied`). A write patches its one part by
+        those keys alone, as a followed table with no scope is patched (:meth:`_patch`): the copy's rows of the keys
+        read by key, the part's other rows kept. Its bound must fit one part (``part_rows``), so it is never cut.
+
+        What a change of one row in such a table of N rows costs (N at most its bound):
+
+        - apply: the copy's one part of it rewritten (N rows, ``shared_copy``: a one-part table is rewritten whole
+          by a change to it); refused when the change leaves more than the bound (``PartRule.across_scopes``);
+        - checkpoint: the old part read back from the Object Store (N rows, one object), the copy's rows of the one
+          key read by key (one row), and the part written again (N rows, one object); no other table's part touched
+          by it, no whole read of the copy, no L3 read;
+        - restart: its one part loaded with the followed tables' (N rows, one object), when every followed table
+          loaded from the same checkpoint (as every derived table);
+        - another pod's follower: derives its own from the followed tables' change it applies; nothing crosses pods.
+
+        Why the whole part on each stage, and not a part per key: the declared bound (refused past it at the apply and
+        here) holds the part to N rows, so every stage costs the declaration, never the copy (a 1,000,000-row copy
+        beside it costs it nothing: ``test_copy_checkpoint.py::
+        test_a_table_kept_across_scopes_costs_its_part_not_the_copy``), and one object a table keeps a start's
+        object count where it is (file count bounds the copy's start).
+
         :param names: the followed tables
         :ptype names: Iterable[str]
         :return: nothing
         :rtype: None
-        :raises ValueError: when a derived table declares no scope, or a followed table declares none while a table
-            is derived
+        :raises ValueError: when a derived table declares no scope and is not kept across scopes, a followed table
+            declares none while a table is derived, a followed table declares itself kept across scopes, or a table
+            kept across scopes is bounded past one part
         """
         followed = frozenset(names)
         derived = sorted(t.name for t in self._tables if t.name not in followed)
-        unscoped = sorted(t.name for t in self._tables if t.name not in followed and t.scope is None)
+        unscoped = sorted(
+            t.name for t in self._tables if t.name not in followed and t.scope is None and t.across_scopes is None
+        )
         if unscoped:
             raise ValueError(
                 f"derived tables {unscoped} declare no scope: a checkpoint could rewrite them only whole; give each "
-                "the scope its rows are derived by (FollowedTable.scope)"
+                "the scope its rows are derived by (FollowedTable.scope), or keep it across scopes with its row bound "
+                "(FollowedTable.across_scopes)"
+            )
+        kept_followed = sorted(t.name for t in self._tables if t.name in followed and t.across_scopes is not None)
+        if kept_followed:
+            raise ValueError(
+                f"followed tables {kept_followed} declare across_scopes: only a derived table is kept across scopes "
+                "(its keys named by the copy's own publishes); a followed table's are named by its epochs"
+            )
+        over = sorted(t.name for t in self._tables if t.across_scopes is not None and t.across_scopes > self._part_rows)
+        if over:
+            raise ValueError(
+                f"tables {over} are kept across scopes past the {self._part_rows} rows one checkpoint part holds: "
+                "a table kept across scopes is one part, patched by key; lower its bound or give it a scope"
             )
         unscoped_followed = sorted(t.name for t in self._tables if t.name in followed and t.scope is None)
         if derived and unscoped_followed:
@@ -761,6 +801,11 @@ class CopyCheckpoints:
                 continue
             if entry.digest != self._digests[table.name]:
                 missing[table.name] = SCHEMA_CHANGE
+                continue
+            if table.across_scopes is not None and entry.rows > table.across_scopes:
+                # written under a larger bound (another code version's): never loaded past this one's; its owner
+                # derives it again, as any derived table no checkpoint gives
+                missing[table.name] = COLD_START
                 continue
             stage = f"{STAGE_PREFIX}{table.name}__rows"
             if await self._stage_table(table, newest, stage):
@@ -1011,6 +1056,10 @@ class CopyCheckpoints:
             kinds = {taken.kinds[name] for name in whole}
             kind = next(k for k in ("cold_start", "schema_change", "rolling_upgrade") if k in kinds)
             return _Plan(table, None, why=_WHOLE_TOUCH, kind=kind)
+        if table.across_scopes is not None:
+            # kept across scopes: its one part patched by the keys the copy's publishes derived rows of since (follow's
+            # why), named again when none
+            return _Plan(table, prior, keys=_touched_keys(taken.keys.get(table.name, ()), table.key))
         # each touched scope named as the derived table names it: a followed table may name the same value with its
         # own prefix (an LSF table's ``lsf:state:IL`` beside a panel's ``state:IL``), and a scope kept in the followed
         # table's naming never matched a derived part, so the checkpoint kept that part stale
@@ -1200,7 +1249,7 @@ class CopyCheckpoints:
         return tuple(part for scope in order for part in [*kept, *fresh] if (part[1] or "") == scope)
 
     def _refuse_unscoped(self, table: FollowedTable, parts: Sequence[tuple[str, str | None, int]]) -> None:
-        """a table with no scope must fit one part, which a write patches by key.
+        """a table with no scope must fit one part, which a write patches by key; one kept across scopes its bound too.
 
         :raises ValueError: when it does not
         """
@@ -1208,6 +1257,12 @@ class CopyCheckpoints:
             raise ValueError(
                 f"{table.name} holds {sum(p[2] for p in parts)} rows, over the {self._part_rows} one part holds, and "
                 "declares no scope: give it the scope its rows belong to (FollowedTable.scope)"
+            )
+        rows = sum(p[2] for p in parts)
+        if table.across_scopes is not None and rows > table.across_scopes:
+            raise ValueError(
+                f"{table.name} holds {rows} rows, over the {table.across_scopes} it is kept across scopes at "
+                "(FollowedTable.across_scopes): raise its bound, or give it a scope"
             )
 
     async def _patch(

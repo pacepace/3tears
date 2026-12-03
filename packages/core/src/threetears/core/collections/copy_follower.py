@@ -1488,8 +1488,20 @@ class FollowedTable:
     #: no model's newest run waits for the back fill (``copy_parts.newest_runs``). None: the table loads whole at the
     #: start
     runs: tuple[str, ...] | None = None
+    #: a table the copy derives (never followed) kept across scopes, at most this many rows: it declares no scope, its
+    #: rows are replaced by key (the keys a change's derived pages name, ``shared_copy.Applied.derived_keys``), never
+    #: whole and never per scope, and its checkpoint part is patched by those keys alone
+    #: (``copy_checkpoint.CopyCheckpoints.follow``). The bound is enforced: the apply refuses a change leaving it over
+    #: (``copy_parts.PartRule.across_scopes``), the checkpoint refuses one over its part's rows. None: the table is
+    #: followed, or derived by its scope
+    across_scopes: int | None = None
 
     def __post_init__(self) -> None:
+        if self.across_scopes is not None and (self.scope is not None or self.across_scopes < 1):
+            raise ValueError(
+                f"{self.name}: a table kept across scopes declares no scope and a positive row bound; got scope "
+                f"{self.scope!r} and bound {self.across_scopes!r}"
+            )
         if self.runs is not None:
             if len(self.runs) < 2:
                 raise ValueError(f"{self.name}: runs names its run column and its time column, then any newest by")
@@ -2289,6 +2301,19 @@ class PreparesStaged(Protocol):
         their :meth:`FollowerBackend.apply_staged` is a short swap; dropping their stages lets go what it prepared.
         Raises ``LookupError`` when the stages are gone, as the apply does. A coroutine on the event loop, as the
         apply."""
+        ...
+
+
+@runtime_checkable
+class _DerivesKeys(Protocol):
+    """a :class:`FollowerBackend` whose copy derives tables kept across scopes (``FollowedTable.across_scopes``) and
+    names the keys each publish derived rows of (``copy_stages.SharedCopyStages`` over ``shared_copy``'s
+    ``Applied.derived_keys``): the follower counts them for its checkpoint, which patches each such table's one part
+    by them alone. A backend without it derives no such table."""
+
+    def take_derived_keys(self) -> Mapping[str, Any]:
+        """each table kept across scopes and the keys its rows were derived by since the last call (Arrow, its key
+        columns as text), forgotten once taken. On the event loop."""
         ...
 
 
@@ -4062,7 +4087,7 @@ class CopyFollower:
             return self._stale_full(table, found)
         self._mark += 1
         mark = self._mark
-        rows = await self._backend.apply_staged(found.changes, mark=mark)
+        rows = await self._apply_staged(found.changes, mark=mark)
         # the reload's own bookkeeping, before anything that arrived during the apply is judged
         self._applied_mark = mark
         self._registry.generation_marks.adopt_generation(table, floor)
@@ -4154,7 +4179,7 @@ class CopyFollower:
             return False, False
         self._mark += 1
         mark = self._mark
-        rows = await self._backend.apply_staged(found.changes, mark=mark)
+        rows = await self._apply_staged(found.changes, mark=mark)
         self._applied_mark = mark
         held = self._state_versions.get(table)
         if held is not None:
@@ -4800,7 +4825,7 @@ class CopyFollower:
             return False
         followed_missing = {name: why for name, why in staged.missing.items() if name in self._tables}
         self._mark += 1
-        await self._backend.apply_staged(staged.changes, mark=self._mark)
+        await self._apply_staged(staged.changes, mark=self._mark)
         self._applied_mark = self._mark
         # the loaded tables' marks alone: a table still to be read whole has no mark a checkpoint may record
         self._stamp(self._mark, staged.stamp, staged.marks)
@@ -4866,7 +4891,7 @@ class CopyFollower:
         async with self._lock:
             await self._drained()
             self._mark += 1
-            await self._backend.apply_staged([change], mark=self._mark)
+            await self._apply_staged([change], mark=self._mark)
 
     async def _load_full(self, full: StagedFull, staged: Any) -> bool:
         """:meth:`_start_from_volume`'s load of the full and the checkpoint, as the owner (under the pass lock).
@@ -4890,7 +4915,7 @@ class CopyFollower:
             if name not in marks
         }
         self._mark += 1
-        await self._backend.apply_staged(changes, mark=self._mark)
+        await self._apply_staged(changes, mark=self._mark)
         self._applied_mark = self._mark
         self._stamp(self._mark, None, marks)
         self._current_marks = frozen(marks)
@@ -5059,7 +5084,7 @@ class CopyFollower:
                 return False
             try:
                 self._mark += 1
-                await self._backend.apply_staged([change], mark=self._mark)
+                await self._apply_staged([change], mark=self._mark)
             except BaseException:
                 await asyncio.to_thread(self._backend.drop_stage, *(stage for stage in (change.rows,) if stage))
                 raise
@@ -5231,6 +5256,7 @@ class CopyFollower:
         assert isinstance(backend, _SettlesWhole)  # noqa: S101 -- due only for a backend that settles whole
         began = time.monotonic()
         await backend.settle_whole()
+        self._count_derived_keys()
         self._whole_settle = False
         log.info(
             "the copy settled whole after its start: its derived tables hold every scope",
@@ -5506,7 +5532,7 @@ class CopyFollower:
             # stages died with the worker holding them: then the change is read again
             try:
                 try:
-                    rows = await self._backend.apply_staged(list(self._staged.values()), mark=mark)
+                    rows = await self._apply_staged(list(self._staged.values()), mark=mark)
                 except BaseException:
                     if touching is not None:
                         touching.cancel()
@@ -5748,6 +5774,40 @@ class CopyFollower:
             listener(label)
         self._checkpoint_when_due(0, {}, {}, {})
         return True
+
+    async def _apply_staged(self, changes: Sequence[StagedChange], *, mark: int | None = None) -> int:
+        """apply ``changes`` on the backend (:meth:`FollowerBackend.apply_staged`), then count the keys the publish
+        derived rows of in the tables kept across scopes (:meth:`_count_derived_keys`), with no await between.
+
+        :param changes: each table's change
+        :ptype changes: Sequence[StagedChange]
+        :param mark: the change's mark
+        :ptype mark: int | None
+        :return: the rows applied
+        :rtype: int
+        """
+        rows = await self._backend.apply_staged(changes, mark=mark)
+        self._count_derived_keys()
+        return rows
+
+    def _count_derived_keys(self) -> None:
+        """count, for the next checkpoint, the keys the backend's publishes since the last count derived rows of in the
+        tables kept across scopes (:class:`_DerivesKeys`): each such table's one part is patched by them alone,
+        never read whole and never per scope (``copy_checkpoint.CopyCheckpoints.applied``). No rows are counted: what
+        makes a checkpoint due is the followed tables' change.
+
+        :return: nothing
+        :rtype: None
+        """
+        backend = self._backend
+        if not isinstance(backend, _DerivesKeys):
+            return
+        keys = backend.take_derived_keys()
+        if self._checkpoints is None or not keys:
+            return
+        held = {name: found for name, found in keys.items() if name in self._checkpoints.table_names}
+        if held:
+            self._checkpoints.applied(0, {name: frozenset() for name in held}, held)
 
     def _checkpoint_when_due(
         self,
