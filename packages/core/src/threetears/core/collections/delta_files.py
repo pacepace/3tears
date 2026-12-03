@@ -59,7 +59,9 @@ as the file holds it, the prefix's width beside them, ``arrow_keys.prefix_table_
 and the fold apply such a file as L3 took it: every row they hold under each prefix leaves first, then the file's rows
 and delete markers are applied. Same result as L3, no L3 read, no delete marker a row. A reset names the one empty
 prefix, ``{}``, the whole table (:meth:`TableDelta.clears_table`; width 0 as read): its file is the clear, then the
-rows its transaction wrote after it.
+rows its transaction wrote after it. For a table keyed without its state, the file also names the state each prefix
+was cleared in, when its writer's caller named one (:data:`_PREFIX_SCOPES_METADATA`, read as
+``arrow_keys.PREFIX_SCOPE``), as a delete marker carries its state (decision 27).
 
 **Saved before the commit, under a unique name, atomically.** The file is written under a temporary name in its
 table's directory, flushed to disk, then renamed to its own name, and the directory flushed: a reader that opens the
@@ -192,6 +194,18 @@ _WRITTEN_METADATA: Final = b"threetears.delta.written"
 #: the file's schema metadata: the key prefixes it clears before its rows apply, a JSON list of objects, each the
 #: leading key columns and their values as text (:func:`_prefix_text`); an empty list when it clears none
 _PREFIXES_METADATA: Final = b"threetears.delta.prefixes"
+#: the file's schema metadata, beside :data:`_PREFIXES_METADATA` on a file of a table keyed without its scope whose
+#: writer named the scope of a prefix it cleared (``delete_prefixes(delta_scope=)``, :meth:`TableDelta.clears`): a JSON
+#: object, ``{"column": <the table's delta_scope column>, "values": [...]}``, ``values`` one a prefix in the same order,
+#: each the scope's text (``key_text``) or null where none was named. One prefix cleared in two scopes is named twice,
+#: once a scope. Absent when no prefix names a scope; a reader built before it ignores it (each reads the metadata by
+#: key) and clears each prefix as before, so the format's version stays.
+#:
+#: Why (the owner's decision, 2026-12-03, on a race cleared with nothing written back): a prefix of the key of a table
+#: keyed without its scope names no scope, so a reader filing clears by scope (``moved_keys``) sent it to every cut.
+#: The writer knows the scope where it clears (its caller names it, as it names a delete's, decision 27; no row is
+#: read), so the file says it and the reader reads it off the file, nothing more read
+_PREFIX_SCOPES_METADATA: Final = b"threetears.delta.prefix_scopes"
 #: the file's schema metadata: the format's version
 _FORMAT_METADATA: Final = b"threetears.delta.format"
 #: the file's schema metadata, on a file the writer wrote again from L3 for a failed load request (ruling C of
@@ -485,6 +499,10 @@ class TableDelta:
     :ivar state_scope: the state each row and delete marker is of, as the writer's seqlock names it,
         ``(column, prefix)`` (:attr:`~threetears.core.collections.schema_backed.TableSchema.delta_state_scope`): what
         :meth:`named_states` reads off the delta; None when the table declares none
+    :ivar prefix_scopes: beside :attr:`prefixes`, one a prefix in the same order, the scope its writer cleared it in
+        as text (``key_text``), for a table keyed without its scope (:attr:`scope_column`); None where none was named.
+        Empty while no prefix is cleared. A prefix cleared in two scopes is in :attr:`prefixes` twice, once a scope
+        (:data:`_PREFIX_SCOPES_METADATA`)
     """
 
     name: str
@@ -496,6 +514,7 @@ class TableDelta:
     prefixes: tuple[dict[str, str], ...] = ()
     scope_column: str | None = None
     state_scope: tuple[str, str] | None = None
+    prefix_scopes: tuple[str | None, ...] = ()
 
     def named_states(self) -> frozenset[str] | None:
         """every state the delta's rows and delete markers are of, as scopes (``prefix + str(value)``, the form a
@@ -537,31 +556,50 @@ class TableDelta:
             return None
         return frozenset(f"{prefix}{value}" for value in values)
 
-    def clears(self, prefixes: Sequence[Mapping[str, Any]]) -> None:
-        """add key prefixes the write cleared: every row under each left L3 before the rows the delta holds went in.
+    def clears(self, prefixes: Sequence[Mapping[str, Any]], *, scope: Any = None) -> None:
+        """add key prefixes the write cleared: every row under each left L3 before the rows the delta holds went in,
+        and, for a table keyed without its scope, the scope the write cleared them in (:attr:`prefix_scopes`).
 
         A prefix cleared after rows were recorded would clear them too, which no file can say (its prefixes apply
-        before its rows), so it is refused.
+        before its rows), so it is refused. Each (prefix, scope) is recorded once: the same prefix cleared in two
+        scopes is two entries.
+
+        **Where the scope is known**: where the write clears, from its caller, as a delete's is
+        (:meth:`deletes`, decision 27): a key-prefix delete reads no row back, so the writer itself cannot tell the
+        rows' scope, and its caller (a write of one scope's change) names it. None leaves it unknown: a reader then
+        takes the prefix as of every scope, as before.
 
         :param prefixes: each prefix, the leading key columns and their values
         :ptype prefixes: Sequence[Mapping[str, Any]]
+        :param scope: the scope the prefixes were cleared in, the value of :attr:`scope_column` in their rows; None for
+            none named
+        :ptype scope: Any
         :return: nothing
         :rtype: None
-        :raises ValueError: when rows were recorded first, or a prefix names a column that does not lead the key
+        :raises ValueError: when rows were recorded first, a prefix names a column that does not lead the key, or a
+            scope is named for a table whose key names it (or that declares no scope column)
         """
         if self.parts and prefixes:
             raise ValueError(
                 f"{self.name}: key prefixes cleared after rows were written in one delta; a delta file's prefixes "
                 f"clear before its rows, so clear them first"
             )
+        if scope is not None and self.scope_column is None:
+            raise ValueError(
+                f"{self.name}: a prefix clear named the scope {scope!r}, but the table declares no delta_scope (its key "
+                f"names the scope, or it names none): no prefix of its file would carry it"
+            )
+        said = None if scope is None else key_text(scope)
         for prefix in prefixes:
             named = _prefix_text(prefix)
             if not named or set(named) != set(self.key[: len(named)]):
                 raise ValueError(f"{self.name}: {dict(prefix)} is not a key prefix of {list(self.key)}")
             if self.prefixes == ({},):
                 continue  # within the whole table's clear (clears_table): a reset's run markers beside it
-            if named not in self.prefixes:
+            scopes = self.prefix_scopes or (None,) * len(self.prefixes)
+            if (named, said) not in zip(self.prefixes, scopes, strict=True):
                 self.prefixes = (*self.prefixes, named)
+                self.prefix_scopes = (*scopes, said)
 
     def clears_table(self) -> None:
         """record that the write cleared the whole table first: a reset (``reset_table``'s marker, ``reset``'s
@@ -585,6 +623,7 @@ class TableDelta:
                 f"before any row of its transaction"
             )
         self.prefixes = ({},)
+        self.prefix_scopes = (None,)  # the whole table: every scope's rows
 
     def rows(self, rows: Sequence[Mapping[str, Any]], written: Written) -> None:
         """add rows written, each keyed by column, and the columns their write set.
@@ -718,6 +757,8 @@ class TableDelta:
             confirmed=confirmed,
             recreated_at=recreated_at,
             recreated_partial=recreated_partial,
+            prefix_scopes=self.prefix_scopes,
+            scope_column=self.scope_column,
         )
 
 
@@ -876,6 +917,8 @@ def build_file_table(
     confirmed: bool = False,
     recreated_at: datetime | None = None,
     recreated_partial: bool = False,
+    prefix_scopes: Sequence[str | None] = (),
+    scope_column: str | None = None,
 ) -> Any:
     """a delta file's table from its segments (:meth:`TableDelta.segments`): each typed as the table's columns, its
     rows marked deleted or not and each naming the columns its write set, joined, put in key order (a key's rows in the
@@ -904,11 +947,18 @@ def build_file_table(
     :ptype recreated_at: datetime | None
     :param recreated_partial: beside ``recreated_at``, mark it partial (:data:`_RECREATED_PARTIAL_METADATA`)
     :ptype recreated_partial: bool
+    :param prefix_scopes: beside ``prefixes``, the scope each was cleared in as text, or None
+        (:attr:`TableDelta.prefix_scopes`); empty for none named. Written (:data:`_PREFIX_SCOPES_METADATA`) when one is
+        named
+    :ptype prefix_scopes: Sequence[str | None]
+    :param scope_column: the table's ``delta_scope`` column, which the scopes are values of; needed when one is named
+    :ptype scope_column: str | None
     :return: the file's table
     :rtype: pyarrow.Table
     :raises ImportError: without pyarrow
     :raises ValueError: when a write names a column the table does not have, a load's rows are not as many as its
-        files hold, ``recreated_at`` is naive, or ``recreated_partial`` is given without it
+        files hold, ``recreated_at`` is naive, or ``recreated_partial`` is given without it; when ``prefix_scopes``
+        name a scope but are not one a prefix, or name no ``scope_column`` of the table outside its key
     """
     if not _PYARROW:
         raise ImportError("a delta file needs pyarrow: install 3tears[snapshot]")
@@ -916,6 +966,12 @@ def build_file_table(
         raise ValueError(f"{name}: a recreate's time must name its zone, not {recreated_at!r}")
     if recreated_partial and recreated_at is None:
         raise ValueError(f"{name}: only a recreated file is marked partial")
+    scoped = any(scope is not None for scope in prefix_scopes)
+    if scoped and (len(prefix_scopes) != len(prefixes) or scope_column not in types or scope_column in key):
+        raise ValueError(
+            f"{name}: a cleared prefix's scope is one a prefix, a value of the table's delta_scope column outside its "
+            f"key: {len(prefix_scopes)} scopes for {len(prefixes)} prefixes, column {scope_column!r}"
+        )
     order = {column: position for position, column in enumerate(types)}
     sets: dict[tuple[str, ...], int] = {}
 
@@ -964,6 +1020,8 @@ def build_file_table(
         _PREFIXES_METADATA: json.dumps(list(prefixes)).encode(),
         _FORMAT_METADATA: _DELTA_FORMAT,
     }
+    if scoped:
+        metadata[_PREFIX_SCOPES_METADATA] = json.dumps({"column": scope_column, "values": list(prefix_scopes)}).encode()
     if confirmed:
         metadata[_CONFIRMED_METADATA] = _CONFIRMED_FROM_L3
     if recreated_at is not None:
@@ -1250,7 +1308,7 @@ def _checked_metadata(path: Path, metadata: Mapping[bytes, bytes], table: str | 
     return named, write
 
 
-def file_prefixes(schema: Any) -> Any:
+def file_prefixes(schema: Any, scope_column: str | None = None) -> Any:
     """the key prefixes a delta file clears before its rows (:data:`_PREFIXES_METADATA`), typed: one table of the
     declared ``arrow_keys.prefix_table_schema`` (each key column typed as the file's ``schema`` holds it, null past the
     prefix's width, then ``arrow_keys.PREFIX_WIDTH``), one row a prefix in the order the file names them; the empty
@@ -1262,13 +1320,24 @@ def file_prefixes(schema: Any) -> Any:
     (:func:`_prefix_text`), so every file written before reads so and a reader built before reads every file written
     since; the typing is the reader's.
 
+    **The scope a prefix was cleared in** (``scope_column``, a table keyed without its scope): read off the file's
+    :data:`_PREFIX_SCOPES_METADATA`, the writer's word, typed as the file holds ``scope_column`` (text for a keys-only
+    file, which holds no such column), as ``arrow_keys.PREFIX_SCOPE``; null for a prefix whose writer named none, and
+    every prefix of a file naming none. Nothing is read beyond the metadata already decoded: no row, no column.
+
     :param schema: the file's schema, its metadata with it (its key columns among its fields)
     :ptype schema: pyarrow.Schema
+    :param scope_column: the table's ``delta_scope`` column (outside its key), to answer each prefix's scope in; None,
+        or a key column, for none (a prefix of a table keyed with its scope names it by its width)
+    :ptype scope_column: str | None
     :return: the prefixes
     :rtype: pyarrow.Table
     :raises KeyError: when the metadata names no key or no prefixes, or a key column the schema lacks (raised as
         unreadable by :func:`_decoding`)
-    :raises DeltaFileUnreadableError: when a prefix is not a leading slice of the key
+    :raises DeltaFileUnreadableError: when a prefix is not a leading slice of the key, or the scopes are not one a
+        prefix
+    :raises ValueError: when the file's scopes are of another column than ``scope_column`` (a reader's definition the
+        writer does not match)
     :raises pyarrow.ArrowInvalid: when a prefix's text does not cast to its column's type (raised as unreadable by
         :func:`_decoding`)
     """
@@ -1280,7 +1349,12 @@ def file_prefixes(schema: Any) -> Any:
         if at < 0:
             raise KeyError(f"the file has no key column {column!r}")
         fields.append(schema.field(at))
-    declared = prefix_table_schema(fields)
+    scoped = scope_column is not None and scope_column not in key
+    scope_type: Any = None
+    if scoped:
+        at = schema.get_field_index(scope_column)
+        scope_type = schema.field(at).type if at >= 0 else pa.string()
+    declared = prefix_table_schema(fields, scope_type)
     # function-local: the metadata's JSON, a list of a few small objects, gone when the typed columns are made
     named = json.loads(metadata[_PREFIXES_METADATA])
     widths: list[int] = []
@@ -1292,7 +1366,36 @@ def file_prefixes(schema: Any) -> Any:
         pa.array([prefix.get(column) for prefix in named], pa.string()).cast(field.type)
         for column, field in zip(key, fields, strict=True)
     ]
-    return pa.Table.from_arrays([*columns, pa.array(widths, pa.int32())], schema=declared)
+    if scoped:
+        columns.append(_prefix_scopes(metadata, len(named), scope_column).cast(scope_type))
+    return pa.Table.from_arrays(
+        [*columns[: len(key)], pa.array(widths, pa.int32()), *columns[len(key) :]], schema=declared
+    )
+
+
+def _prefix_scopes(metadata: Mapping[bytes, bytes], count: int, scope_column: Any) -> Any:
+    """each of a file's ``count`` cleared prefixes' scope as text (:data:`_PREFIX_SCOPES_METADATA`), null where its
+    writer named none; every one null when the file names none.
+
+    :raises DeltaFileUnreadableError: when the scopes are not a list of texts, one a prefix
+    :raises ValueError: when they are of another column than ``scope_column``
+    """
+    if _PREFIX_SCOPES_METADATA not in metadata:
+        return pa.nulls(count, pa.string())
+    said = json.loads(metadata[_PREFIX_SCOPES_METADATA])
+    values = said.get("values") if isinstance(said, dict) else None
+    if (
+        not isinstance(values, list)
+        or len(values) != count
+        or any(not isinstance(v, (str, type(None))) for v in values)
+    ):
+        raise DeltaFileUnreadableError(f"the cleared prefixes' scopes {said!r} are not one text or null a prefix")
+    if said.get("column") != scope_column:
+        raise ValueError(
+            f"the file's cleared prefixes name scopes of {said.get('column')!r}; the reader's scope column is "
+            f"{scope_column!r}"
+        )
+    return pa.array(values, pa.string())
 
 
 class _HashingSink:
@@ -1729,7 +1832,10 @@ class DeltaKeyRows:
     :ivar prefixes: the key prefixes the write cleared before its rows, typed (:func:`file_prefixes`, the declared
         ``arrow_keys.prefix_table_schema``): one row a prefix in the file's order, each key column typed as
         :attr:`rows` holds it (null past the prefix's width), then ``arrow_keys.PREFIX_WIDTH`` (``int32``: how many
-        leading key columns it names; 0 the empty prefix, every row of the table); no row when it clears none. Every
+        leading key columns it names; 0 the empty prefix, every row of the table); no row when it clears none. For a
+        :attr:`state_column` outside the key (a table keyed without its state), then ``arrow_keys.PREFIX_SCOPE``, typed
+        as :attr:`rows` holds that column: the state the writer cleared each prefix in, null where it named none (a
+        reader files such a prefix as of every state); a prefix cleared in two states is a row each. Every
         row the reader holds under one is gone, and the file lists none of them. ``arrow_keys.prefix_widths`` splits
         it into one table a width, the form a range read and ``FileSetWriter.write_version(cleared=)`` take (which
         also takes it whole)
@@ -1804,7 +1910,8 @@ def read_delta_key_rows(path: Path, *, state_column: str | None, table: str | No
         metadata = schema.metadata or {}
         named, write = _checked_metadata(path, metadata, table)
         key = tuple(json.loads(metadata[_KEY_METADATA]))
-        prefixes = file_prefixes(schema)
+        # a table keyed without its state: each prefix's state as its writer named it, off the metadata just read
+        prefixes = file_prefixes(schema, state_column)
         keys_only = is_keys_only(metadata)
         # a keys-only file holds the key columns alone: a state column outside the key is not in it, read as unknown
         stateless = keys_only and state_column is not None and state_column not in key

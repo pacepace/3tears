@@ -160,7 +160,8 @@ def _planned(deltas: Mapping[str, TableDelta]) -> tuple[tuple[tuple[Any, ...], .
 
     :param deltas: table -> its delta
     :ptype deltas: Mapping[str, TableDelta]
-    :return: each table's ``(name, key, schema IPC, defaults, prefixes, segments)``; the large tables, read-only
+    :return: each table's ``(name, key, schema IPC, defaults, prefixes, segments, (prefix scopes, scope column))``;
+        the large tables, read-only
     :rtype: tuple[tuple, Mapping[str, pyarrow.Table]]
     """
     large: dict[str, Any] = {}
@@ -200,6 +201,8 @@ def _planned(deltas: Mapping[str, TableDelta]) -> tuple[tuple[tuple[Any, ...], .
                 tuple(delta.defaults.items()),
                 tuple(tuple(prefix.items()) for prefix in delta.prefixes),
                 tuple(segments),
+                # beside the prefixes: the scope each was cleared in (text or None, a few a commit) and its column
+                (tuple(delta.prefix_scopes), delta.scope_column),
             )
         )
     return tuple(plans), MappingProxyType(large)
@@ -368,7 +371,7 @@ def save_delta_job(
     mapped = None if handoff is None else HandedTables(*handoff).mapped()
     try:
         handed = {} if mapped is None else mapped.tables
-        for name, key, schema_bytes, defaults, prefixes, segments in plans:
+        for name, key, schema_bytes, defaults, prefixes, segments, (prefix_scopes, scope_column) in plans:
             schema = pa_ipc.read_schema(pa.py_buffer(schema_bytes))
             types = {field.name: field.type for field in schema}
             resolved: list[tuple[Any, ...]] = []
@@ -383,7 +386,15 @@ def save_delta_job(
                     plain = list(written) if not written or isinstance(written[0], str) else [list(w) for w in written]
                     resolved.append((kind, _resolved(source, handed), plain))
             table = build_file_table(
-                name, types, key, dict(defaults), [dict(prefix) for prefix in prefixes], resolved, write_id
+                name,
+                types,
+                key,
+                dict(defaults),
+                [dict(prefix) for prefix in prefixes],
+                resolved,
+                write_id,
+                prefix_scopes=prefix_scopes,
+                scope_column=scope_column,
             )
             saved.append((name, write_table_file(base, name, write_id, table)))
     except BaseException:

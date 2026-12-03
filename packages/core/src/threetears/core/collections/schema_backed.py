@@ -5138,7 +5138,9 @@ class SchemaBackedCollection(BaseCollection[EntityT], Generic[EntityT]):
             return 0
         return await self.delete_rows(doomed, conn=conn)
 
-    async def delete_prefixes(self, prefixes: Sequence[Mapping[str, Any]], *, conn: Any) -> int:
+    async def delete_prefixes(
+        self, prefixes: Sequence[Mapping[str, Any]], *, conn: Any, delta_scope: Any = None
+    ) -> int:
         """delete every row of some key prefixes on a caller's transaction, in statements whose count and cost do not
         grow with the rows already held: what a load does when whole runs, or whole parts, are gone from its source.
 
@@ -5167,18 +5169,32 @@ class SchemaBackedCollection(BaseCollection[EntityT], Generic[EntityT]):
 
         **A table that opts in to delta files** (:attr:`TableSchema.delta_files`): the commit's delta file names the
         prefixes and no rows (:meth:`CallerTransaction.record_prefixes`), saved before the commit and named in its
-        epoch record; a copy and the fold delete their own rows under each, with no L3 read (decision 23).
+        epoch record; a copy and the fold delete their own rows under each, with no L3 read (decision 23). For a table
+        whose key does not name a row's state (:attr:`TableSchema.delta_scope`), the caller names the state it clears
+        the prefixes in (``delta_scope``), as a delete names its keys' state (:meth:`delete_rows`, decision 27): the
+        delete reads no row back, so only the caller knows it. The file carries it beside each prefix, and a reader
+        filing clears by state (``moved_keys``) files the clear into that state's cut alone; a clear naming none is
+        taken as of every state, as before.
 
         :param prefixes: the key prefixes to delete, each the key's leading columns and their values
         :ptype prefixes: Sequence[Mapping[str, Any]]
         :param conn: the caller's connection, its transaction opened by :class:`CallerTransaction`
         :ptype conn: Any
+        :param delta_scope: for a table whose key does not name a row's state, the state of every row under the
+            prefixes (the value of :attr:`TableSchema.delta_scope` in their rows); None for none named
+        :ptype delta_scope: Any
         :return: the rows deleted
         :rtype: int
         :raises ValueError: when no :class:`CallerTransaction` is open on ``conn``; when the collection has no durable
             store, its store cannot delete by prefix, or it defers its L3 writes; when a prefix does not lead the key;
-            when the transaction wrote rows of the table by key
+            when the transaction wrote rows of the table by key; when ``delta_scope`` is given for a table that
+            declares no :attr:`TableSchema.delta_scope` (before any statement)
         """
+        if delta_scope is not None and self.schema.delta_scope is None:
+            raise ValueError(
+                f"{type(self).__name__}.delete_prefixes: {self.table_name} declares no delta_scope (its key names the "
+                f"state, or it names none), so no prefix of its delta file carries the state {delta_scope!r}"
+            )
         transaction = CallerTransaction.join(conn, writer=f"{type(self).__name__}.delete_prefixes")
         store = self._durable_store()
         if store is None:
@@ -5204,7 +5220,7 @@ class SchemaBackedCollection(BaseCollection[EntityT], Generic[EntityT]):
         transaction.enroll_prefixes(self, reach, marker_epoch=marking.get("epoch"))
         # a table that opts in to delta files: the commit's file names the prefixes, which a copy and the fold clear
         # from their own rows (decision 23); no row is listed, so L3 is never read for them
-        transaction.record_prefixes(self, prefixes)
+        transaction.record_prefixes(self, prefixes, scope=delta_scope)
         deleted = await store.delete_prefixes(
             self.table_name, [dict(prefix) for prefix in prefixes], conn=conn, **marking
         )

@@ -70,7 +70,7 @@ import numpy as np
 import numpy.typing as npt
 import pyarrow as pa
 import pyarrow.compute as pc
-from threetears.core.arrow_keys import PREFIX_WIDTH, distinct_keys
+from threetears.core.arrow_keys import PREFIX_SCOPE, PREFIX_WIDTH, distinct_keys
 from threetears.core.collections.delta_files import DeltaFileUnreadableError, DeltaKeyRows, read_delta_key_rows
 from threetears.core.collections.delta_list import (
     DeltaListPosition,
@@ -397,7 +397,8 @@ class MovedTable:
     :ivar prefix_cuts: the cut each of :attr:`prefixes` is filed under, in their rows' order, as :attr:`clears` files
         it: an Arrow string array (a few a commit, as :attr:`prefixes` are); None when none
     :ivar clears_unplaced: of :attr:`prefixes`, those naming a locator value (:attr:`MovedSource.locator`) but no scope whose
-        scope no key of the range says (a clear with no row of the locator value written back in the range): filed under
+        scope neither the file (its writer named none, ``arrow_keys.PREFIX_SCOPE``) nor a key of the range says (a clear
+        with no row of the locator value written back in the range): filed under
         :data:`EVERY_CUT`, as a prefix naming no locator value is. Counted (``CutUpdateCosts.clears_every_cut``)
     """
 
@@ -543,10 +544,17 @@ def clears_of_cut(clears: pa.Table, cut: str, rule: CutRule, *, every: bool = Fa
 def _prefix_cuts(prefixes: pa.Table, source: MovedSource, keys: pa.Table | None) -> tuple[pa.Array, pa.Array]:
     """the cut each cleared prefix is filed under, as :func:`_with_cuts` files a key: a shared table's under
     the shared cut; a table of no scope's under the unscoped cut; a prefix naming the scope under that scope
-    (the unscoped cut's own value is the unscoped cut); one naming a locator value (:attr:`MovedSource.locator`) and no scope under the locator value's
+    (the unscoped cut's own value is the unscoped cut); for a table keyed without its scope, one its writer cleared in
+    a scope under that scope (the file's word, ``arrow_keys.PREFIX_SCOPE``: :func:`_cleared_in`); one naming a locator
+    value (:attr:`MovedSource.locator`) and no scope under the locator value's
     cut when the range's own keys say it (:func:`_located_cuts`); every other under :data:`EVERY_CUT`. Arrow compute
     over the typed prefixes (a column is named by a prefix when its place in the key is under the prefix's width,
     :func:`_named_by`) and the range's distinct keys (``keys``, :func:`_distinct`'s; None for none).
+
+    **Why the file's scope** (the owner's decision, 2026-12-03): a race cleared with nothing written back has no key
+    in the range to place it, so it went to every cut (52 files at night size for one race). The writer names the
+    scope where it clears, the file carries it, and it is read here off the prefixes already read: the clear goes to
+    one cut, nothing more read.
 
     :return: each prefix's cut, and whether it names a locator value whose scope the keys do not say (filed every cut)
     """
@@ -556,8 +564,9 @@ def _prefix_cuts(prefixes: pa.Table, source: MovedSource, keys: pa.Table | None)
         return pa.repeat(pa.scalar(source.cuts.shared, pa.string()), count), nowhere
     if source.scope_column is None:
         return pa.repeat(pa.scalar(source.cuts.unscoped, pa.string()), count), nowhere
-    # a scope named the unscoped cut's own value is the unscoped cut's by its name (the unscoped cut)
-    named = _named_by(prefixes, source, source.scope_column)
+    # a scope named the unscoped cut's own value is the unscoped cut's by its name (the unscoped cut); a table keyed
+    # without its scope: the scope its writer cleared the prefix in, off the file
+    named = pc.coalesce(_named_by(prefixes, source, source.scope_column), _cleared_in(prefixes))
     if source.locator is None or source.locator not in source.key:
         filed: pa.Array = pc.fill_null(named, pa.scalar(EVERY_CUT, pa.string()))
         return filed, nowhere
@@ -566,6 +575,16 @@ def _prefix_cuts(prefixes: pa.Table, source: MovedSource, keys: pa.Table | None)
     # a prefix naming a locator value and no scope whose scope no key of the range says: every cut, counted
     unplaced: pa.Array = pc.and_(pc.is_null(placed), pc.is_valid(located))
     return pc.fill_null(placed, pa.scalar(EVERY_CUT, pa.string())), unplaced
+
+
+def _cleared_in(prefixes: pa.Table) -> pa.Array:
+    """each prefix's scope as its writer named it in the file (``arrow_keys.PREFIX_SCOPE``, 3tears
+    ``DeltaKeyRows.prefixes`` of a table keyed without its scope), as text; null where it named none, and every one
+    for prefixes carrying no scope. Read off the prefixes already read: no row, no file more."""
+    if PREFIX_SCOPE not in prefixes.column_names:
+        return pa.nulls(prefixes.num_rows, pa.string())
+    said: pa.Array = pc.cast(prefixes[PREFIX_SCOPE], pa.string()).combine_chunks()
+    return said
 
 
 def _named_by(prefixes: pa.Table, source: MovedSource, column: str) -> pa.Array:
@@ -600,7 +619,9 @@ def _located_cuts(located: pa.Array, source: MovedSource, keys: pa.Table | None)
     (nothing written back) cannot be placed this way: the copy no longer holds the locator value's rows. 3tears' locator read
     (``KeyedRead(located=True)``) answers a value's part at one version, the pass's; the version the cut advances from,
     whose locator surely held the locator value, is not held by the pass (only the copy's version at the position reached is
-    leased, and a superseded version nobody holds is retired at once), so it is filed every cut and counted."""
+    leased, and a superseded version nobody holds is retired at once). Such a clear is placed by the scope its writer
+    named in the file (:func:`_cleared_in`, the owner's decision of 2026-12-03); only one whose writer named none is
+    filed every cut and counted."""
     unknown = pa.nulls(len(located), pa.string())
     if keys is None or not keys.num_rows or source.locator is None:
         return unknown

@@ -35,7 +35,8 @@ import pytest
 pa = pytest.importorskip("pyarrow")
 pa_ipc = pytest.importorskip("pyarrow.ipc")
 
-from threetears.core.arrow_keys import PREFIX_WIDTH, prefix_table_schema, prefix_widths  # noqa: E402
+from threetears.core.arrow_keys import PREFIX_SCOPE, PREFIX_WIDTH, prefix_table_schema, prefix_widths  # noqa: E402
+from threetears.core.collections.delta_save import save_in_worker  # noqa: E402
 from threetears.core.collections.delta_files import (  # noqa: E402
     DeltaFileUnreadableError,
     DeltaKeyRows,
@@ -394,6 +395,91 @@ def test_a_cleared_prefix_of_an_instant_and_a_boolean_reads_typed(tmp_path: Path
     read = read_delta_key_rows(tmp_path / name, state_column=None, table=_T)
     assert read.prefixes.schema.field("date_at").type == pa.timestamp("us", tz="UTC")
     assert read.prefixes.to_pylist() == [{"open": True, "date_at": at, PREFIX_WIDTH: 2}]
+
+
+def _race_clear(scopes: Sequence[str | None]) -> TableDelta:
+    """a table keyed without its state (by ``geo_id``, its state in ``state``): race 7 cleared in each of ``scopes``,
+    race 8 cleared naming none, nothing written back."""
+    delta = TableDelta(name=_T, types=_TYPES, key=("geo_id",), scope_column="state")
+    for scope in scopes:
+        delta.clears([{"geo_id": 7}], scope=scope)
+    delta.clears([{"geo_id": 8}])
+    return delta
+
+
+def test_a_cleared_prefix_carries_the_scope_its_writer_named_typed_beside_it(tmp_path: Path) -> None:
+    """Flips if the scope a writer cleared a prefix in (a table keyed without its scope, ``delete_prefixes
+    (delta_scope=)``) is lost between the writer and the keys read (a reader filing clears by scope would send a race
+    cleared with nothing written back into every cut), is not typed as the file holds the scope column, is told from
+    "named none" by anything but a null, or one prefix cleared in two scopes is read as one: it is a row a (prefix,
+    scope). The bytes the scope costs the writer are its metadata entry alone: the same clear naming no scope writes
+    the file without it, every older reader reads either, and the format's version stays."""
+    delta = _race_clear(["VA", "IL", "VA"])
+    assert delta.prefixes == ({"geo_id": "7"}, {"geo_id": "7"}, {"geo_id": "8"}), "a (prefix, scope) once"
+    assert delta.prefix_scopes == ("VA", "IL", None)
+    name = write_delta_file(tmp_path, delta, "scoped")
+    read = read_delta_key_rows(tmp_path / name, state_column="state", table=_T)
+    assert read.prefixes.schema == prefix_table_schema([pa.field("geo_id", pa.int64())], pa.string())
+    assert read.prefixes.schema.field(PREFIX_SCOPE).nullable
+    assert read.prefixes.to_pylist() == [
+        {"geo_id": 7, PREFIX_WIDTH: 1, PREFIX_SCOPE: "VA"},
+        {"geo_id": 7, PREFIX_WIDTH: 1, PREFIX_SCOPE: "IL"},
+        {"geo_id": 8, PREFIX_WIDTH: 1, PREFIX_SCOPE: None},
+    ]
+    assert read.rows.num_rows == 0, "nothing written back: no key row"
+    # split by width for a range read or a file set's clear, the scope is no key column
+    (one,) = prefix_widths(read.prefixes)
+    assert one.column_names == ["geo_id"]
+    # a reader asking no scope column, or whose state is a key column, gets the prefixes as before
+    plain = read_delta_key_rows(tmp_path / name, state_column=None, table=_T)
+    assert PREFIX_SCOPE not in plain.prefixes.column_names
+    assert read_delta_table(tmp_path / name, table=_T).prefixes.equals(plain.prefixes)
+    # a reader whose scope column is not the writer's is a definition that does not match: raised, never guessed
+    with pytest.raises(ValueError, match="scope column"):
+        read_delta_key_rows(tmp_path / name, state_column="votes", table=_T)
+    # on disk: the prefixes as before, the scopes beside them; the format's version unchanged
+    trailer = 32 + len(b"3tsha256")
+    schema = pa_ipc.open_file(pa.BufferReader((tmp_path / name).read_bytes()[:-trailer])).schema
+    assert schema.metadata[b"threetears.delta.prefixes"] == b'[{"geo_id": "7"}, {"geo_id": "7"}, {"geo_id": "8"}]'
+    assert schema.metadata[b"threetears.delta.prefix_scopes"] == (b'{"column": "state", "values": ["VA", "IL", null]}')
+    assert schema.metadata[b"threetears.delta.format"] == b"4"
+    # what the scope costs the writer: the same clears naming no scope, and the bytes between them
+    unscoped = TableDelta(name=_T, types=_TYPES, key=("geo_id",), scope_column="state")
+    unscoped.clears([{"geo_id": 7}])
+    unscoped.clears([{"geo_id": 8}])
+    named = TableDelta(name=_T, types=_TYPES, key=("geo_id",), scope_column="state")
+    named.clears([{"geo_id": 7}], scope="VA")
+    named.clears([{"geo_id": 8}])
+    bare = (tmp_path / write_delta_file(tmp_path, unscoped, "bare")).stat().st_size
+    scoped = (tmp_path / write_delta_file(tmp_path, named, "one-scope")).stat().st_size
+    assert b"prefix_scopes" not in (tmp_path / write_delta_file(tmp_path, unscoped, "bare-2")).read_bytes()
+    # measured 2026-12-03: 208 bytes (the entry's key and JSON, in the IPC schema at the file's head and again in its
+    # footer, padded to 8): no row, no column, no read
+    assert 0 < scoped - bare <= 256, f"one scope named costs its metadata entry alone, {scoped - bare} bytes"
+
+
+def test_a_scope_is_refused_where_no_prefix_could_carry_it_and_a_reset_names_none(tmp_path: Path) -> None:
+    """Flips if a scope named for a table whose key names the scope (or that declares no scope column) is taken (no
+    prefix of its file would carry it), if a clear after rows is taken, or a reset's empty prefix carries a scope (it
+    clears every scope's rows)."""
+    keyed = TableDelta(name=_T, types=_TYPES, key=("state", "geo_id"))
+    with pytest.raises(ValueError, match="declares no delta_scope"):
+        keyed.clears([{"state": "VA"}], scope="VA")
+    assert keyed.prefixes == () and keyed.prefix_scopes == ()
+    reset = TableDelta(name=_T, types=_TYPES, key=("geo_id",), scope_column="state")
+    reset.clears_table()
+    reset.clears([{"geo_id": 7}], scope="VA")  # within the whole table's clear
+    assert reset.prefixes == ({},) and reset.prefix_scopes == (None,)
+    read = read_delta_key_rows(tmp_path / write_delta_file(tmp_path, reset, "reset"), state_column="state", table=_T)
+    assert read.clears_table and read.prefixes.to_pylist() == [{"geo_id": None, PREFIX_WIDTH: 0, PREFIX_SCOPE: None}]
+
+
+async def test_the_worker_save_writes_the_scopes_as_the_thread_save_does(tmp_path: Path) -> None:
+    """Flips if the save a write runs in a worker process (``delta_save``: the plan crosses as plain data) drops the
+    scopes a write's clears named, so a file saved there reads every prefix as of every scope."""
+    saved = await save_in_worker(tmp_path, {_T: _race_clear(["VA"])}, "worker")
+    read = read_delta_key_rows(tmp_path / saved[_T], state_column="state", table=_T)
+    assert read.prefixes.column(PREFIX_SCOPE).to_pylist() == ["VA", None]
 
 
 def test_the_keys_read_refuses_a_bad_trailer_another_tables_file_and_a_missing_state_column(tmp_path: Path) -> None:

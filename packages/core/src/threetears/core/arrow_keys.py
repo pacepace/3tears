@@ -50,6 +50,7 @@ __all__ = [
     "KeysAt",
     "MergedOrder",
     "NullKeyError",
+    "PREFIX_SCOPE",
     "PREFIX_WIDTH",
     "PartNotInKeyOrderError",
     "PrefixesAt",
@@ -883,13 +884,25 @@ class KeyPrefixError(ValueError):
 #: the column of a table of key prefixes of several widths (:func:`prefix_table_schema`): how many of the key's leading
 #: columns each prefix names. 0 is the empty prefix: every key of the table (a reset)
 PREFIX_WIDTH: Final = "_3tears_prefix_width"
+#: the column of a table of key prefixes (:func:`prefix_table_schema`) naming the scope each prefix was cleared in, for
+#: a table keyed without its scope (its ``delta_scope`` column, typed as the table holds it): the writer's word, as a
+#: delete marker carries its state (decision 27). Null where the writer named none (a reset's empty prefix, a recreated
+#: file, a clear whose caller named no scope): the scope is unknown, never "no scope". Never a key column: a table's
+#: prefixes split by width (:func:`prefix_widths`) leave it out
+PREFIX_SCOPE: Final = "_3tears_prefix_scope"
 
 
-def prefix_table_schema(key: Sequence[pa.Field]) -> pa.Schema:
+def prefix_table_schema(key: Sequence[pa.Field], scope: pa.DataType | None = None) -> pa.Schema:
     """the declared schema of key prefixes of any width, one a row: each key column, in key order, typed as the table
-    holds it and nullable, then :data:`PREFIX_WIDTH` (``int32``, never null). A prefix of width ``k`` holds the key's
+    holds it and nullable, then :data:`PREFIX_WIDTH` (``int32``, never null), then, when ``scope`` is given,
+    :data:`PREFIX_SCOPE` (that type, nullable). A prefix of width ``k`` holds the key's
     first ``k`` columns' values and a null in every column after them, so a value of a named column is never told
     from an unnamed one by a null: the width says it.
+
+    **The scope** (2026-12-03, the owner's decision on a race cleared with nothing written back): a prefix of the key
+    of a table keyed without its scope names no scope, so a reader filing clears by scope sent it to every cut. The
+    writer names the scope it cleared the prefix in (``delete_prefixes(delta_scope=)``), the file carries it, and the
+    reader files the clear into that one cut. One prefix cleared in two scopes is two rows, one a (prefix, scope).
 
     **Why** (a delta file's cleared prefixes, 2026-12-03): a file clears prefixes of several widths at once (a state's
     part, a run's markers, the empty prefix of a reset); answered as text dicts, every reader converted them itself.
@@ -898,18 +911,30 @@ def prefix_table_schema(key: Sequence[pa.Field]) -> pa.Schema:
 
     :param key: the key's columns, in key order, each typed as the table holds it
     :ptype key: Sequence[pa.Field]
+    :param scope: the scope column's type, for a table keyed without its scope; None for no :data:`PREFIX_SCOPE`
+    :ptype scope: pa.DataType | None
     :return: the schema
     :rtype: pa.Schema
     """
     return pa.schema(
-        [*(field.with_nullable(True) for field in key), pa.field(PREFIX_WIDTH, pa.int32(), nullable=False)]
+        [
+            *(field.with_nullable(True) for field in key),
+            pa.field(PREFIX_WIDTH, pa.int32(), nullable=False),
+            *(() if scope is None else (pa.field(PREFIX_SCOPE, scope, nullable=True),)),
+        ]
     )
+
+
+def _prefix_key(prefixes: pa.Table) -> list[str]:
+    """the key columns of a table of prefixes (:func:`prefix_table_schema`): every column but :data:`PREFIX_WIDTH` and
+    :data:`PREFIX_SCOPE`."""
+    return [column for column in prefixes.column_names if column not in (PREFIX_WIDTH, PREFIX_SCOPE)]
 
 
 def prefix_widths(prefixes: pa.Table) -> tuple[pa.Table, ...]:
     """a table of key prefixes of several widths (:func:`prefix_table_schema`), one table a width, widths ascending:
     width ``k``'s prefixes in their order, of the key's first ``k`` columns alone (a filter by the width, then a select:
-    no value respelled or cast). Width 0, the empty prefix, is a table of no column holding its rows (every key of the
+    no value respelled or cast; :data:`PREFIX_SCOPE` left out). Width 0, the empty prefix, is a table of no column holding its rows (every key of the
     table). A table without :data:`PREFIX_WIDTH` is one width already and is answered as it is. Arrow compute over the
     prefixes (a few a change), never a Python object a prefix.
 
@@ -920,7 +945,7 @@ def prefix_widths(prefixes: pa.Table) -> tuple[pa.Table, ...]:
     """
     if PREFIX_WIDTH not in prefixes.column_names:
         return (prefixes,)
-    key = [column for column in prefixes.column_names if column != PREFIX_WIDTH]
+    key = _prefix_key(prefixes)
     widths = prefixes.column(PREFIX_WIDTH)
     found: list[pa.Table] = []
     for width in sorted(pc.unique(widths).to_pylist()):
@@ -938,7 +963,7 @@ def _of_one_width(prefixes: pa.Table) -> pa.Table:
     """
     if PREFIX_WIDTH not in prefixes.column_names:
         return prefixes
-    key = [column for column in prefixes.column_names if column != PREFIX_WIDTH]
+    key = _prefix_key(prefixes)
     widths = pc.unique(prefixes.column(PREFIX_WIDTH)).to_pylist()
     if len(widths) > 1 or (widths and widths[0] < 1):
         raise KeyPrefixError(
