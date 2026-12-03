@@ -63,29 +63,36 @@ from threetears.core.collections.cut_updates import (
     update_set,
 )
 
-from .test_moved_keys import _SCOPES, _UNSCOPED, _Asks, _Log, _write
-from .test_moved_rows import (
-    _LSF,
-    _RACES,
-    _RACES_SCHEMA,
-    _RESULTS,
-    _RESULTS_SCHEMA,
-    _RULES,
-    _SCHEMAS,
-    _SCOPE,
-    _SOURCES,
-    _TABLES,
-    _bound,
-    _Copy,
-    _lsf_delta,
-    _marked,
-    _order_said,
-    _races_delta,
-    _races_part,
-    _results_delta,
-    _results_part,
-    night_parts,
+from packages.core.tests.unit.collections.moved_keys_world import (
+    RESULTS_TABLE,
+    SCOPE_COLUMN,
+    SCOPES,
+    UNSCOPED,
+    MovedLog,
+    NamedAsks,
+    written_file,
 )
+from packages.core.tests.unit.collections.moved_rows_world import (
+    LSF_TABLE,
+    NightCopy,
+    PART_RULES,
+    RACES_SCHEMA,
+    RACES_TABLE,
+    RESULTS_SCHEMA,
+    SCHEMAS,
+    SET_TABLES,
+    SOURCES,
+    key_ordered,
+    lsf_delta,
+    order_said,
+    races_delta,
+    races_part,
+    results_delta,
+    results_part,
+    search_bound,
+)
+
+from .test_moved_rows import night_parts
 
 __all__ = ["night_parts"]
 
@@ -93,9 +100,9 @@ _T0: Final = datetime(2026, 11, 3, 23, 0, tzinfo=UTC)
 #: the set every cut here is of
 _SET: Final = "items"
 #: the 5 VA rows that move: row ``n`` of the night is the ``n % 51``-th scope's
-_VA: Final = _SCOPES.index("VA")
-_MOVED_GEO: Final = tuple(_VA + len(_SCOPES) * n for n in (3, 70, 500, 9_000, 19_000))
-_S07_GEO: Final = 7 * len(_SCOPES) + _SCOPES.index("S07")
+_VA: Final = SCOPES.index("VA")
+_MOVED_GEO: Final = tuple(_VA + len(SCOPES) * n for n in (3, 70, 500, 9_000, 19_000))
+_S07_GEO: Final = 7 * len(SCOPES) + SCOPES.index("S07")
 #: the pools a pass runs jobs on: the reading stages', the lists' and the writer's
 _POOL: Final = "cut-updates-test"
 _LISTS: Final = "cut-updates-lists"
@@ -163,8 +170,8 @@ async def setting_up() -> AsyncIterator[ProcessWorkers]:
 
 
 @pytest.fixture
-def copy(store: SharedArrowStore, night_parts: dict[str, pa.Table]) -> _Copy:
-    return _Copy(store, night_parts)
+def copy(store: SharedArrowStore, night_parts: dict[str, pa.Table]) -> NightCopy:
+    return NightCopy(store, night_parts)
 
 
 class _CountingWriter(FileSetWriter):
@@ -194,7 +201,7 @@ class _Volume:
     def __init__(
         self,
         root: Path,
-        log: _Log,
+        log: MovedLog,
         bucket: FakeKvBucket,
         store: SharedArrowStore,
         writing: ProcessWorkers,
@@ -219,8 +226,8 @@ class _Volume:
         """a pipeline commit: its delta file, its epoch record, and the writer's fold into the durable lists (the
         commit listed as a gap with ``gap``: the writer was down past the log's retention)."""
         self.written += 1
-        token = self.log.commit(table, _write(self.root, delta, f"u{self.written}"))
-        self.log.fold(self.root, list(_SOURCES), gap=int(token.rpartition(":")[2]) if gap else None)
+        token = self.log.commit(table, written_file(self.root, delta, f"u{self.written}"))
+        self.log.fold(self.root, list(SOURCES), gap=int(token.rpartition(":")[2]) if gap else None)
         return token
 
 
@@ -233,32 +240,32 @@ def _spec(cut: str, **tiering: Any) -> FileSetSpec:
     definition, here ``test_moved_rows``' tables)."""
     tables = {
         table: FileSetTable(
-            schema=pa.schema([_SCHEMAS[table].field(column) for column in columns]), key=key, kind="newest"
+            schema=pa.schema([SCHEMAS[table].field(column) for column in columns]), key=key, kind="newest"
         )
-        for table, (columns, key) in _TABLES.items()
+        for table, (columns, key) in SET_TABLES.items()
     }
     return FileSetSpec(set_name=_SET, cut=cut, tables=tables, **tiering)
 
 
 def _cut_rows(spec: FileSetSpec, part: pa.Table) -> pa.Table:
     """a cut's results rows as the file-set table declares them."""
-    schema = spec.tables[_RESULTS].schema
+    schema = spec.tables[RESULTS_TABLE].schema
     return part.select(schema.names).cast(schema)
 
 
 async def _full(writer: FileSetWriter, spec: FileSetSpec, part: pa.Table, reached: Mapping[str, str]) -> FileSetVersion:
     """the cut's first file, as the cold start leaves it: its results rows, the other tables empty, reaching the
     cut's position."""
-    return await writer.write_full(spec, 0, {_RESULTS: _cut_rows(spec, part)}, data_time=_T0, reached=reached)
+    return await writer.write_full(spec, 0, {RESULTS_TABLE: _cut_rows(spec, part)}, data_time=_T0, reached=reached)
 
 
 def _at(
     pool: SharedArrowPool,
     lists: ProcessWorkers,
     volume: _Volume,
-    copy: _Copy,
+    copy: NightCopy,
     version: str | None = None,
-    asks: _Asks | None = None,
+    asks: NamedAsks | None = None,
 ) -> UpdatePass:
     """a pass to the log's head, over the copy at ``version`` (its first by default); ``asks`` the writer's side of a
     named ask (none was to be asked, by default)."""
@@ -267,10 +274,10 @@ def _at(
         reader=volume.log,
         delta_root=volume.root,
         list_workers=lists,
-        asks=cast(FileAsk, _Asks() if asks is None else asks),
-        sources=tuple(_SOURCES.values()),
+        asks=cast(FileAsk, NamedAsks() if asks is None else asks),
+        sources=tuple(SOURCES.values()),
         copy=copy.at(version),
-        wanted=dict.fromkeys(_SOURCES, volume.log.head()),
+        wanted=dict.fromkeys(SOURCES, volume.log.head()),
         data_time=_T0 + timedelta(minutes=volume.log.seq),
     )
 
@@ -298,7 +305,7 @@ def _tables_in(path: Path) -> dict[str, pa.Table]:
 
 
 def _keys(rows: pa.Table) -> list[tuple[str, int]]:
-    return sorted(zip(rows[_SCOPE].to_pylist(), rows["geo_id"].to_pylist(), strict=True))
+    return sorted(zip(rows[SCOPE_COLUMN].to_pylist(), rows["geo_id"].to_pylist(), strict=True))
 
 
 def _files(volume: _Volume, cut: str, kind: str) -> list[Path]:
@@ -310,9 +317,9 @@ def _files(volume: _Volume, cut: str, kind: str) -> list[Path]:
 async def volume(tmp_path: Path, store: SharedArrowStore, writing: ProcessWorkers) -> AsyncIterator[_Volume]:
     """a light log: one record a source table before the cut's position (no night load: the night-size cost tests
     have their own)."""
-    log = _Log()
+    log = MovedLog()
     # each table's record before the cut's position: a full records its token alone (no list place)
-    start = {table: log.add(table, rows=[ChangedRow(ids=["x"])]) for table in _SOURCES}
+    start = {table: log.add(table, rows=[ChangedRow(ids=["x"])]) for table in SOURCES}
     yield _Volume(tmp_path / "delta", log, await _bucket(), store, writing, start)
 
 
@@ -324,7 +331,7 @@ async def _warmed(
     lists: ProcessWorkers,
     writing: ProcessWorkers,
     store: SharedArrowStore,
-    copy: _Copy,
+    copy: NightCopy,
     version: str,
     unscoped: pa.Table,
     root: Path,
@@ -336,27 +343,27 @@ async def _warmed(
     Why: a worker's first run of a stage's code adds memory that is the code's and not the data's; the writer's too.
     Warmed on 10 rows, a stage that loaded or built a whole part or table would leave at most 10 rows' memory to
     reuse, so the change's figure still shows such a load in full."""
-    log = _Log()
-    log.commit(_RESULTS, _write(root, _results_delta([(_UNSCOPED, 0)]), "w0"))
-    log.fold(root, list(_SOURCES))
-    start = {table: log.at(log.head()) if table == _RESULTS else log.head() for table in _SOURCES}
+    log = MovedLog()
+    log.commit(RESULTS_TABLE, written_file(root, results_delta([(UNSCOPED, 0)]), "w0"))
+    log.fold(root, list(SOURCES))
+    start = {table: log.at(log.head()) if table == RESULTS_TABLE else log.head() for table in SOURCES}
     volume = _Volume(root, log, await _bucket(), store, writing, start)
-    spec = _spec(_UNSCOPED)
+    spec = _spec(UNSCOPED)
     writer = volume.writer()
     await _full(writer, spec, unscoped, start)
-    volume.commit(_RESULTS, _results_delta([(_UNSCOPED, 1)], clears=[{_SCOPE: _UNSCOPED}]))
+    volume.commit(RESULTS_TABLE, results_delta([(UNSCOPED, 1)], clears=[{SCOPE_COLUMN: UNSCOPED}]))
     done = await update_cut(volume.lease("warm"), writer, _at(pool, lists, volume, copy, version), spec)
     assert done.write is not None and done.write.wrote is Wrote.WRITTEN, "the warm-up wrote its version"
 
 
 @pytest.fixture
-def night(tmp_path: Path) -> tuple[_Log, Path]:
+def night(tmp_path: Path) -> tuple[MovedLog, Path]:
     """the epoch log with the night's million-row load committed, on the volume and in the durable lists: set up off
     the event loop (a sync fixture)."""
     root = tmp_path / "night"
-    log = _Log()
-    log.commit(_RESULTS, _write(root, night_load(_RESULTS), "v0-night"))
-    log.fold(root, list(_SOURCES))
+    log = MovedLog()
+    log.commit(RESULTS_TABLE, written_file(root, night_load(RESULTS_TABLE), "v0-night"))
+    log.fold(root, list(SOURCES))
     return log, root
 
 
@@ -366,10 +373,10 @@ async def test_a_five_key_change_at_night_size_writes_one_file_the_changes_size_
     writing: ProcessWorkers,
     setting_up: ProcessWorkers,
     store: SharedArrowStore,
-    copy: _Copy,
+    copy: NightCopy,
     record: str,
     night_parts: dict[str, pa.Table],
-    night: tuple[_Log, Path],
+    night: tuple[MovedLog, Path],
     tmp_path: Path,
 ) -> None:
     """Flips if writing the cut's update grows with the night or the cut and not the change: a 5-row move in VA
@@ -377,14 +384,14 @@ async def test_a_five_key_change_at_night_size_writes_one_file_the_changes_size_
     far below the cut's whole file, read what the earlier stages assert, and send no L3 statement anywhere."""
     log, root = night
     spec = _spec("VA")
-    start = {table: log.at(log.head()) if table == _RESULTS else log.head() for table in _SOURCES}
+    start = {table: log.at(log.head()) if table == RESULTS_TABLE else log.head() for table in SOURCES}
     volume = _Volume(root, log, await _bucket(), store, writing, start)
     writer = volume.writer()
     whole = await _full(FileSetWriter(root, workers=setting_up, handoff=store), spec, night_parts["VA"], start)
-    volume.commit(_RESULTS, _results_delta([("VA", geo) for geo in _MOVED_GEO]))
+    volume.commit(RESULTS_TABLE, results_delta([("VA", geo) for geo in _MOVED_GEO]))
     at = _at(pool, lists, volume, copy)
     with copy.store.lease(at.copy.version):
-        await _warmed(pool, lists, writing, store, copy, at.copy.version, night_parts[_UNSCOPED], tmp_path / "warm")
+        await _warmed(pool, lists, writing, store, copy, at.copy.version, night_parts[UNSCOPED], tmp_path / "warm")
         done = await update_cut(volume.lease("pod-a"), writer, at, spec)
     yardstick = await calibrated(pool)
     written_yardstick = await calibrated_in(writing)
@@ -410,16 +417,16 @@ async def test_a_five_key_change_at_night_size_writes_one_file_the_changes_size_
     assert costs.bytes_written <= 4 << 10, "a 5-row delta (the plain file and its gzip) is a few KiB"
     assert costs.bytes_written * 500 < _bytes_of(whole), "a whole-cut write is hundreds of times this (726 measured)"
     assert costs.delta_files_read == 1, "the commit in range, not the night's load"
-    assert costs.list_blocks_read == len(_SOURCES)
+    assert costs.list_blocks_read == len(SOURCES)
     assert costs.rows_read == 5 + 5 and costs.parts_read == 1
-    assert costs.values_compared <= _bound(5, night_parts["VA"].num_rows, 2)
+    assert costs.values_compared <= search_bound(5, night_parts["VA"].num_rows, 2)
     assert costs.moved_keys_cost.jobs == 1 and costs.moved_rows_cost.jobs == 1 and costs.write_cost.jobs == 1
-    assert costs.delta_list_cost.jobs == 3 + len(_SOURCES), "a search for each token-only cut place, a range a table"
+    assert costs.delta_list_cost.jobs == 3 + len(SOURCES), "a search for each token-only cut place, a range a table"
     assert costs.bytes_handed == 0, "the keys are lent where the moved keys' job wrote them, never copied"
     assert_costs_the_change(costs, yardstick, change, night_parts["VA"].nbytes, writer=written_yardstick)
     # the file says what it covers: from the listing's positions to the ones the keys reached
     assert read_live_positions(root, spec.set_name, "VA") == FileSetPositions(start=start, reached=write.reached)
-    assert write.reached is not None and write.reached[_RESULTS] == log.at(log.head())
+    assert write.reached is not None and write.reached[RESULTS_TABLE] == log.at(log.head())
 
 
 async def test_one_scopes_part_cleared_and_200_rows_written_back_at_night_size_costs_the_rows_and_the_prefix(
@@ -428,10 +435,10 @@ async def test_one_scopes_part_cleared_and_200_rows_written_back_at_night_size_c
     writing: ProcessWorkers,
     setting_up: ProcessWorkers,
     store: SharedArrowStore,
-    copy: _Copy,
+    copy: NightCopy,
     record: str,
     night_parts: dict[str, pa.Table],
-    night: tuple[_Log, Path],
+    night: tuple[MovedLog, Path],
     tmp_path: Path,
 ) -> None:
     """Flips if a prefix clear costs more than its change: VA's part of the results table cleared and 200 rows
@@ -440,7 +447,7 @@ async def test_one_scopes_part_cleared_and_200_rows_written_back_at_night_size_c
     send no L3 statement anywhere."""
     log, root = night
     spec = _spec("VA")
-    start = {table: log.at(log.head()) if table == _RESULTS else log.head() for table in _SOURCES}
+    start = {table: log.at(log.head()) if table == RESULTS_TABLE else log.head() for table in SOURCES}
     volume = _Volume(root, log, await _bucket(), store, writing, start)
     writer = volume.writer()
     va = night_parts["VA"]
@@ -448,13 +455,17 @@ async def test_one_scopes_part_cleared_and_200_rows_written_back_at_night_size_c
     back = va["geo_id"].to_numpy()[:200].tolist()
     rewritten = _rewritten(va, back, [], amount=-1)
     newer = copy.publish(
-        {_RESULTS: Parts(_order_said(_RESULTS_SCHEMA, _RULES[_RESULTS].key), {**night_parts, "VA": rewritten})},
+        {
+            RESULTS_TABLE: Parts(
+                order_said(RESULTS_SCHEMA, PART_RULES[RESULTS_TABLE].key), {**night_parts, "VA": rewritten}
+            )
+        },
         base=copy.version,
     )
-    volume.commit(_RESULTS, _results_delta([("VA", geo) for geo in back], clears=[{_SCOPE: "VA"}]))
+    volume.commit(RESULTS_TABLE, results_delta([("VA", geo) for geo in back], clears=[{SCOPE_COLUMN: "VA"}]))
     at = _at(pool, lists, volume, copy, newer)
     with copy.store.lease(newer):
-        await _warmed(pool, lists, writing, store, copy, newer, night_parts[_UNSCOPED], tmp_path / "warm")
+        await _warmed(pool, lists, writing, store, copy, newer, night_parts[UNSCOPED], tmp_path / "warm")
         done = await update_cut(volume.lease("pod-a"), writer, at, spec)
     yardstick = await calibrated(pool)
     written_yardstick = await calibrated_in(writing)
@@ -478,18 +489,18 @@ async def test_one_scopes_part_cleared_and_200_rows_written_back_at_night_size_c
     assert costs.bytes_written <= 13 << 10, "the 200 rows' 12,067 bytes and the prefix's 525 (measured), and no more"
     assert costs.bytes_written * 50 < _bytes_of(whole), "a whole-cut write is tens of times this (86 measured)"
     assert costs.delta_files_read == 1, "the commit in range, not the night's load"
-    assert costs.list_blocks_read == len(_SOURCES)
+    assert costs.list_blocks_read == len(SOURCES)
     assert costs.rows_read == 200 + 200 and costs.parts_read == 1, "the commit's key rows and VA's rows alone"
-    assert costs.values_compared <= _bound(200, va.num_rows, 2)
+    assert costs.values_compared <= search_bound(200, va.num_rows, 2)
     assert costs.moved_keys_cost.jobs == 1 and costs.moved_rows_cost.jobs == 1 and costs.write_cost.jobs == 1
-    assert costs.delta_list_cost.jobs == 3 + len(_SOURCES), "a search for each token-only cut place, a range a table"
+    assert costs.delta_list_cost.jobs == 3 + len(SOURCES), "a search for each token-only cut place, a range a table"
     assert costs.bytes_handed == 0, "the keys are lent where the moved keys' job wrote them, never copied"
     assert_costs_the_change(costs, yardstick, change, va.nbytes, writer=written_yardstick)
-    assert write.reached is not None and write.reached[_RESULTS] == log.at(log.head())
+    assert write.reached is not None and write.reached[RESULTS_TABLE] == log.at(log.head())
 
 
 async def test_a_pass_moving_three_tables_is_two_jobs_and_hands_no_byte(
-    pool: SharedArrowPool, lists: ProcessWorkers, volume: _Volume, copy: _Copy, night_parts: dict[str, pa.Table]
+    pool: SharedArrowPool, lists: ProcessWorkers, volume: _Volume, copy: NightCopy, night_parts: dict[str, pa.Table]
 ) -> None:
     """Flips if a pass's jobs grow with the tables that moved (one keyed read a table, a second job for a trim), or the
     serving process copies the keys it hands a read: VA's results, newest-rows and locator-keyed (trimmed) tables
@@ -497,9 +508,9 @@ async def test_a_pass_moving_three_tables_is_two_jobs_and_hands_no_byte(
     spec = _spec("VA")
     writer = volume.writer()
     await _full(writer, spec, night_parts["VA"], volume.start)
-    volume.commit(_RESULTS, _results_delta([("VA", geo) for geo in _MOVED_GEO]))
-    volume.commit(_LSF, _lsf_delta([("VA", 2, "VA-S")]))
-    volume.commit(_RACES, _races_delta([("VA-G", "VA")]))
+    volume.commit(RESULTS_TABLE, results_delta([("VA", geo) for geo in _MOVED_GEO]))
+    volume.commit(LSF_TABLE, lsf_delta([("VA", 2, "VA-S")]))
+    volume.commit(RACES_TABLE, races_delta([("VA-G", "VA")]))
     at = _at(pool, lists, volume, copy)
     with copy.store.lease(at.copy.version):
         done = await update_cut(volume.lease("pod-a"), writer, at, spec)
@@ -529,16 +540,16 @@ def _jobs_run(pools: Sequence[str]) -> int:
 
 
 async def test_every_worker_job_a_pass_runs_is_counted_in_exactly_one_stage(
-    pool: SharedArrowPool, lists: ProcessWorkers, volume: _Volume, copy: _Copy, night_parts: dict[str, pa.Table]
+    pool: SharedArrowPool, lists: ProcessWorkers, volume: _Volume, copy: NightCopy, night_parts: dict[str, pa.Table]
 ) -> None:
     """Flips if a job of the pass is left out of its costs or counted twice: the jobs the pass's three pools ran, by
     their own count, equal the stages' jobs summed, and each stage ran some."""
     spec = _spec("VA")
     writer = volume.writer()
     await _full(writer, spec, night_parts["VA"], volume.start)
-    volume.commit(_RESULTS, _results_delta([("VA", geo) for geo in _MOVED_GEO]))
-    volume.commit(_LSF, _lsf_delta([("VA", 2, "VA-S")]))
-    volume.commit(_RACES, _races_delta([("VA-G", "VA")]))
+    volume.commit(RESULTS_TABLE, results_delta([("VA", geo) for geo in _MOVED_GEO]))
+    volume.commit(LSF_TABLE, lsf_delta([("VA", 2, "VA-S")]))
+    volume.commit(RACES_TABLE, races_delta([("VA-G", "VA")]))
     at = _at(pool, lists, volume, copy)
     pools = (_POOL, _LISTS, _WRITER)
     before = _jobs_run(pools)
@@ -560,7 +571,7 @@ async def test_applying_the_file_to_the_cuts_rows_gives_the_copys_new_rows_delet
     pool: SharedArrowPool,
     lists: ProcessWorkers,
     volume: _Volume,
-    copy: _Copy,
+    copy: NightCopy,
     night_parts: dict[str, pa.Table],
 ) -> None:
     """Flips if the file a reader applies does not take the cut's rows to the copy's: a row changed, one gone and one
@@ -571,15 +582,16 @@ async def test_applying_the_file_to_the_cuts_rows_gives_the_copys_new_rows_delet
     amount = pc.if_else(pc.is_in(kept["geo_id"], pa.array(changed, pa.int64())), -1, kept["amount"])
     kept = kept.set_column(kept.schema.get_field_index("amount"), "amount", amount)
     added = va.slice(0, 1).set_column(1, "geo_id", pa.array([new], pa.int64()))
-    newer_va = _marked(pa.concat_tables([kept, added]), _RULES[_RESULTS].key)
+    newer_va = key_ordered(pa.concat_tables([kept, added]), PART_RULES[RESULTS_TABLE].key)
     newer = copy.publish(
-        {_RESULTS: Parts(_order_said(_RESULTS_SCHEMA, _RULES[_RESULTS].key), {"VA": newer_va})}, base=copy.version
+        {RESULTS_TABLE: Parts(order_said(RESULTS_SCHEMA, PART_RULES[RESULTS_TABLE].key), {"VA": newer_va})},
+        base=copy.version,
     )
     # a full rebuilt by merge at this version, so the reader's apply is 3tears' own and its answer a file to read
     spec = _spec("VA", full_share=1e-9)
     writer = volume.writer()
     await _full(writer, spec, va, volume.start)
-    volume.commit(_RESULTS, _results_delta([("VA", geo) for geo in (*changed, *gone, new)]))
+    volume.commit(RESULTS_TABLE, results_delta([("VA", geo) for geo in (*changed, *gone, new)]))
     at = _at(pool, lists, volume, copy, newer)
     with copy.store.lease(newer):
         done = await update_cut(volume.lease("pod-a"), writer, at, spec)
@@ -588,15 +600,15 @@ async def test_applying_the_file_to_the_cuts_rows_gives_the_copys_new_rows_delet
     assert set(entries) == {"d", "full"}
     directory = file_set_dir(volume.root, spec.set_name, "VA")
     delta = _tables_in(directory / entries["d"]["name"])
-    assert set(delta) == {_RESULTS}, "only the table that changed, as the format says"
-    marked = delta[_RESULTS].filter(delta[_RESULTS]["_deleted"])
+    assert set(delta) == {RESULTS_TABLE}, "only the table that changed, as the format says"
+    marked = delta[RESULTS_TABLE].filter(delta[RESULTS_TABLE]["_deleted"])
     assert _keys(marked) == sorted(("VA", geo) for geo in gone)
-    upserted = delta[_RESULTS].filter(pc.invert(delta[_RESULTS]["_deleted"]))
+    upserted = delta[RESULTS_TABLE].filter(pc.invert(delta[RESULTS_TABLE]["_deleted"]))
     assert _keys(upserted) == sorted(("VA", geo) for geo in (*changed, new))
-    applied = _tables_in(directory / entries["full"]["name"])[_RESULTS]
+    applied = _tables_in(directory / entries["full"]["name"])[RESULTS_TABLE]
     expected = _cut_rows(spec, newer_va)
-    assert applied.sort_by([(_SCOPE, "ascending"), ("geo_id", "ascending")]).equals(
-        expected.sort_by([(_SCOPE, "ascending"), ("geo_id", "ascending")]).combine_chunks()
+    assert applied.sort_by([(SCOPE_COLUMN, "ascending"), ("geo_id", "ascending")]).equals(
+        expected.sort_by([(SCOPE_COLUMN, "ascending"), ("geo_id", "ascending")]).combine_chunks()
     )
 
 
@@ -604,19 +616,19 @@ async def test_applying_the_file_to_the_cuts_rows_gives_the_copys_new_rows_delet
 
 
 async def test_two_passes_start_where_the_listing_says_write_nothing_twice_and_one_file_covers_two_commits(
-    pool: SharedArrowPool, lists: ProcessWorkers, volume: _Volume, copy: _Copy, night_parts: dict[str, pa.Table]
+    pool: SharedArrowPool, lists: ProcessWorkers, volume: _Volume, copy: NightCopy, night_parts: dict[str, pa.Table]
 ) -> None:
     """Flips if a pass starts from anywhere but the listing, reads a commit an earlier pass wrote, writes a file per
     commit, or writes when its listing already reaches the copy."""
     spec = _spec("VA")
     writer = volume.writer()
     await _full(writer, spec, night_parts["VA"], volume.start)
-    volume.commit(_RESULTS, _results_delta([("VA", _MOVED_GEO[0]), ("VA", _MOVED_GEO[1])]))
+    volume.commit(RESULTS_TABLE, results_delta([("VA", _MOVED_GEO[0]), ("VA", _MOVED_GEO[1])]))
     with copy.store.lease(copy.version):
         first = await update_cut(volume.lease("pod-a"), writer, _at(pool, lists, volume, copy), spec)
         # two commits after it: one key moved, one key the copy does not hold (a delete)
-        volume.commit(_RESULTS, _results_delta([("VA", _MOVED_GEO[2])]))
-        volume.commit(_RESULTS, _results_delta([("VA", 1_000_000_007)]))
+        volume.commit(RESULTS_TABLE, results_delta([("VA", _MOVED_GEO[2])]))
+        volume.commit(RESULTS_TABLE, results_delta([("VA", 1_000_000_007)]))
         # a fresh writer and lease, as another pod: nothing carried over in memory
         second = await update_cut(volume.lease("pod-b"), volume.writer(), _at(pool, lists, volume, copy), spec)
         third = await update_cut(volume.lease("pod-a"), writer, _at(pool, lists, volume, copy), spec)
@@ -636,13 +648,13 @@ async def test_two_passes_start_where_the_listing_says_write_nothing_twice_and_o
 
 
 async def test_of_two_callers_for_one_cut_one_writes_and_the_other_reads_nothing(
-    pool: SharedArrowPool, lists: ProcessWorkers, volume: _Volume, copy: _Copy, night_parts: dict[str, pa.Table]
+    pool: SharedArrowPool, lists: ProcessWorkers, volume: _Volume, copy: NightCopy, night_parts: dict[str, pa.Table]
 ) -> None:
     """Flips if both callers of one cut write, or the one without the claim reads its listing, the delta files or the
     copy: it answers "held elsewhere" with nothing read and nothing written."""
     spec = _spec("VA")
     await _full(volume.writer(), spec, night_parts["VA"], volume.start)
-    volume.commit(_RESULTS, _results_delta([("VA", geo) for geo in _MOVED_GEO]))
+    volume.commit(RESULTS_TABLE, results_delta([("VA", geo) for geo in _MOVED_GEO]))
     a, b = volume.writer(), volume.writer()
     at = _at(pool, lists, volume, copy)
     with copy.store.lease(copy.version):
@@ -665,13 +677,13 @@ async def _together(*calls: Any) -> list[CutUpdate]:
 
 
 async def test_several_cuts_are_written_in_one_pass(
-    pool: SharedArrowPool, lists: ProcessWorkers, volume: _Volume, copy: _Copy, night_parts: dict[str, pa.Table]
+    pool: SharedArrowPool, lists: ProcessWorkers, volume: _Volume, copy: NightCopy, night_parts: dict[str, pa.Table]
 ) -> None:
     """Flips if a pass over several cuts writes one and not the others, or one cut's rows into another's file."""
     writer = volume.writer()
     for cut in ("VA", "S07"):
         await _full(writer, _spec(cut), night_parts[cut], volume.start)
-    volume.commit(_RESULTS, _results_delta([("VA", _MOVED_GEO[0]), ("S07", _S07_GEO)]))
+    volume.commit(RESULTS_TABLE, results_delta([("VA", _MOVED_GEO[0]), ("S07", _S07_GEO)]))
     with copy.store.lease(copy.version):
         done = await update_cuts(
             volume.lease("pod-a"), writer, _at(pool, lists, volume, copy), [_spec("VA"), _spec("S07")], concurrency=2
@@ -680,18 +692,18 @@ async def test_several_cuts_are_written_in_one_pass(
     for update, cut, geo in zip(done, ("VA", "S07"), (_MOVED_GEO[0], _S07_GEO), strict=True):
         assert update.write is not None and update.write.costs.rows_written == 1
         (path,) = _files(volume, cut, "d")
-        assert _keys(_tables_in(path)[_RESULTS]) == [(cut, geo)]
+        assert _keys(_tables_in(path)[RESULTS_TABLE]) == [(cut, geo)]
 
 
 async def test_the_claims_lease_prefix_is_the_callers(
-    pool: SharedArrowPool, lists: ProcessWorkers, volume: _Volume, copy: _Copy, night_parts: dict[str, pa.Table]
+    pool: SharedArrowPool, lists: ProcessWorkers, volume: _Volume, copy: NightCopy, night_parts: dict[str, pa.Table]
 ) -> None:
     """Flips if the claim's lease key ignores the caller's prefix (a product's claims would collide with another
     lease's key in a shared bucket, or move off the key they always were): a cut held under the caller's prefix is
     held elsewhere for a caller with that prefix, and free for one with the default."""
     spec = _spec("VA")
     await _full(volume.writer(), spec, night_parts["VA"], volume.start)
-    volume.commit(_RESULTS, _results_delta([("VA", _MOVED_GEO[0])]))
+    volume.commit(RESULTS_TABLE, results_delta([("VA", _MOVED_GEO[0])]))
     holder = volume.lease("pod-x")
     held = await holder.hold(f"product-cut.{_SET}.VA", ttl=timedelta(seconds=30), renew_every=timedelta(seconds=10))
     at = _at(pool, lists, volume, copy)
@@ -710,9 +722,9 @@ async def _unchanged(
     pool: SharedArrowPool,
     lists: ProcessWorkers,
     volume: _Volume,
-    copy: _Copy,
+    copy: NightCopy,
     version: str | None = None,
-    asks: _Asks | None = None,
+    asks: NamedAsks | None = None,
 ) -> CutUpdate:
     """a pass over VA's cut that must write nothing: its outcome, the listing checked unmoved."""
     spec = _spec("VA")
@@ -729,11 +741,11 @@ async def _unchanged(
 
 
 async def test_nothing_moved_for_the_cut_writes_nothing_and_says_so(
-    pool: SharedArrowPool, lists: ProcessWorkers, volume: _Volume, copy: _Copy, night_parts: dict[str, pa.Table]
+    pool: SharedArrowPool, lists: ProcessWorkers, volume: _Volume, copy: NightCopy, night_parts: dict[str, pa.Table]
 ) -> None:
     """Flips if a pass whose commits moved only another cut writes an empty file or bumps the version."""
     await _full(volume.writer(), _spec("VA"), night_parts["VA"], volume.start)
-    volume.commit(_RESULTS, _results_delta([("S07", _S07_GEO)]))
+    volume.commit(RESULTS_TABLE, results_delta([("S07", _S07_GEO)]))
     done = await _unchanged(pool, lists, volume, copy)
     assert done.write is not None and done.write.wrote is Wrote.NOTHING_MOVED
     # the commit's keys were read (it names another cut's): the cost a set's one read removes (``update_set``)
@@ -741,54 +753,57 @@ async def test_nothing_moved_for_the_cut_writes_nothing_and_says_so(
 
 
 async def test_a_table_whose_keys_are_unknown_writes_nothing_of_any_table_and_names_why(
-    pool: SharedArrowPool, lists: ProcessWorkers, volume: _Volume, copy: _Copy, night_parts: dict[str, pa.Table]
+    pool: SharedArrowPool, lists: ProcessWorkers, volume: _Volume, copy: NightCopy, night_parts: dict[str, pa.Table]
 ) -> None:
     """Flips if a reset table's cut is rebuilt here, read from the copy, or left out of a version that writes the
     other tables: nothing is written, and the table that cannot advance is named and counted."""
     await _full(volume.writer(), _spec("VA"), night_parts["VA"], volume.start)
-    volume.log.add(_RESULTS, whole_table=True, reason=RESET_REASON)
-    volume.commit(_LSF, _lsf_delta([("VA", 1, "VA-G")]))
+    volume.log.add(RESULTS_TABLE, whole_table=True, reason=RESET_REASON)
+    volume.commit(LSF_TABLE, lsf_delta([("VA", 1, "VA-G")]))
     done = await _unchanged(pool, lists, volume, copy)
     assert done.write is not None and done.write.wrote is Wrote.CANNOT_ADVANCE
     (need,) = done.write.cannot_advance
-    assert (need.table, need.kind, need.why) == (_RESULTS, CannotAdvanceKind.KEYS_UNKNOWN, "reset")
+    assert (need.table, need.kind, need.why) == (RESULTS_TABLE, CannotAdvanceKind.KEYS_UNKNOWN, "reset")
     assert need.cut == CutKey(_SET, "VA") and need.upto == volume.log.head()
     assert done.write.costs.parts_read == 0, "the copy was read for a pass that could write nothing"
     assert done.write.costs.cannot_advance == {"reset": 1} and done.write.costs.waiting == {}
 
 
 async def test_a_table_the_copy_refuses_to_read_by_key_writes_nothing_and_names_it(
-    pool: SharedArrowPool, lists: ProcessWorkers, volume: _Volume, copy: _Copy, night_parts: dict[str, pa.Table]
+    pool: SharedArrowPool, lists: ProcessWorkers, volume: _Volume, copy: NightCopy, night_parts: dict[str, pa.Table]
 ) -> None:
     """Flips if a part not marked in key order lets the other tables' rows be written without it."""
     unmarked = copy.publish(
-        {_RESULTS: Parts(_RESULTS_SCHEMA, {"VA": night_parts["VA"].replace_schema_metadata(None)})}, base=copy.version
+        {RESULTS_TABLE: Parts(RESULTS_SCHEMA, {"VA": night_parts["VA"].replace_schema_metadata(None)})},
+        base=copy.version,
     )
     await _full(volume.writer(), _spec("VA"), night_parts["VA"], volume.start)
-    volume.commit(_RESULTS, _results_delta([("VA", _MOVED_GEO[0])]))
-    volume.commit(_LSF, _lsf_delta([("VA", 1, "VA-G")]))
+    volume.commit(RESULTS_TABLE, results_delta([("VA", _MOVED_GEO[0])]))
+    volume.commit(LSF_TABLE, lsf_delta([("VA", 1, "VA-G")]))
     done = await _unchanged(pool, lists, volume, copy, unmarked)
     assert done.write is not None and done.write.wrote is Wrote.CANNOT_ADVANCE
     (need,) = done.write.cannot_advance
     assert (
-        need.table == _RESULTS and need.kind is CannotAdvanceKind.COPY_REFUSED and "PartNotInKeyOrderError" in need.why
+        need.table == RESULTS_TABLE
+        and need.kind is CannotAdvanceKind.COPY_REFUSED
+        and "PartNotInKeyOrderError" in need.why
     )
     assert done.write.costs.cannot_advance == {"PartNotInKeyOrderError": 1}
 
 
 async def test_a_final_list_reason_writes_nothing_reads_nothing_from_the_copy_and_is_counted(
-    pool: SharedArrowPool, lists: ProcessWorkers, volume: _Volume, copy: _Copy, night_parts: dict[str, pa.Table]
+    pool: SharedArrowPool, lists: ProcessWorkers, volume: _Volume, copy: NightCopy, night_parts: dict[str, pa.Table]
 ) -> None:
     """Flips if a range the durable list can never give (a gap) is waited on, read from the copy, written around or
     written whole in its place: the typed answer names it, nothing is written, the copy is not read, and the pass
     counts it by reason."""
     await _full(volume.writer(), _spec("VA"), night_parts["VA"], volume.start)
-    volume.commit(_RESULTS, _results_delta([("VA", _MOVED_GEO[0])]), gap=True)
-    volume.commit(_LSF, _lsf_delta([("VA", 1, "VA-G")]))
+    volume.commit(RESULTS_TABLE, results_delta([("VA", _MOVED_GEO[0])]), gap=True)
+    volume.commit(LSF_TABLE, lsf_delta([("VA", 1, "VA-G")]))
     done = await _unchanged(pool, lists, volume, copy)
     assert done.write is not None and done.write.wrote is Wrote.CANNOT_ADVANCE
     (stuck,) = done.write.cannot_advance
-    assert (stuck.table, stuck.kind, stuck.why) == (_RESULTS, CannotAdvanceKind.KEYS_UNKNOWN, "list_gap")
+    assert (stuck.table, stuck.kind, stuck.why) == (RESULTS_TABLE, CannotAdvanceKind.KEYS_UNKNOWN, "list_gap")
     costs = done.write.costs
     assert costs.parts_read == 0 and costs.values_compared == 0, "the copy was read for a pass that could write nothing"
     assert costs.files_written == 0 and costs.rows_written == 0
@@ -796,7 +811,7 @@ async def test_a_final_list_reason_writes_nothing_reads_nothing_from_the_copy_an
 
 
 async def test_a_record_the_log_does_not_hold_yet_advances_the_cut_to_the_list_and_the_next_pass_writes_the_rest(
-    pool: SharedArrowPool, lists: ProcessWorkers, volume: _Volume, copy: _Copy, night_parts: dict[str, pa.Table]
+    pool: SharedArrowPool, lists: ProcessWorkers, volume: _Volume, copy: NightCopy, night_parts: dict[str, pa.Table]
 ) -> None:
     """Flips if a record the log does not hold yet stops the cut where it stood, makes the table one that cannot
     advance, or is skipped: the first pass writes the keys the list holds before it and reaches the list's last
@@ -805,27 +820,27 @@ async def test_a_record_the_log_does_not_hold_yet_advances_the_cut_to_the_list_a
     spec = _spec("VA")
     writer = volume.writer()
     await _full(writer, spec, night_parts["VA"], volume.start)
-    listed = volume.commit(_RESULTS, _results_delta([("VA", _MOVED_GEO[0])]))
+    listed = volume.commit(RESULTS_TABLE, results_delta([("VA", _MOVED_GEO[0])]))
     # a commit whose record the log does not hold yet, and one after it
     volume.written += 1
-    held = volume.log.commit(_RESULTS, _write(volume.root, _results_delta([("VA", _MOVED_GEO[1])]), "u-held"))
+    held = volume.log.commit(RESULTS_TABLE, written_file(volume.root, results_delta([("VA", _MOVED_GEO[1])]), "u-held"))
     volume.log.missing.add(int(held.rpartition(":")[2]))
-    volume.commit(_RESULTS, _results_delta([("VA", _MOVED_GEO[2])]))
+    volume.commit(RESULTS_TABLE, results_delta([("VA", _MOVED_GEO[2])]))
     with copy.store.lease(copy.version):
         first = await update_cut(volume.lease("pod-a"), writer, _at(pool, lists, volume, copy), spec)
         volume.log.missing.clear()
-        volume.log.fold(volume.root, list(_SOURCES))
+        volume.log.fold(volume.root, list(SOURCES))
         second = await update_cut(volume.lease("pod-b"), volume.writer(), _at(pool, lists, volume, copy), spec)
     assert first.write is not None and first.write.wrote is Wrote.WRITTEN
-    assert first.write.reached is not None and first.write.reached[_RESULTS] == volume.log.at(listed)
+    assert first.write.reached is not None and first.write.reached[RESULTS_TABLE] == volume.log.at(listed)
     assert first.write.costs.rows_written == 1 and first.write.costs.waiting == {"record_missing": 1}
     assert first.write.costs.cannot_advance == {}
     assert second.write is not None and second.write.wrote is Wrote.WRITTEN
     assert second.write.start == first.write.reached, "the second pass did not start where the first reached"
     assert second.write.costs.rows_written == 2 and second.write.costs.waiting == {}
-    assert second.write.reached is not None and second.write.reached[_RESULTS] == volume.log.at(volume.log.head())
+    assert second.write.reached is not None and second.write.reached[RESULTS_TABLE] == volume.log.at(volume.log.head())
     (one, two) = _files(volume, "VA", "d")
-    assert {tuple(_keys(_tables_in(path)[_RESULTS])) for path in (one, two)} == {
+    assert {tuple(_keys(_tables_in(path)[RESULTS_TABLE])) for path in (one, two)} == {
         (("VA", _MOVED_GEO[0]),),
         (("VA", _MOVED_GEO[1]), ("VA", _MOVED_GEO[2])),
     }
@@ -863,15 +878,15 @@ def _same_rows(applied: pa.Table, expected: pa.Table, key: Sequence[str]) -> boo
 def _rewritten(base: pa.Table, kept: Sequence[int], new: Sequence[int], amount: int) -> pa.Table:
     """a scope's results part after a clear of the scope and rows written back: ``kept`` of its geo ids again and
     ``new`` ones, every one with ``amount``, in key order and saying so."""
-    scope = base[_SCOPE][0].as_py()
+    scope = base[SCOPE_COLUMN][0].as_py()
     geo = np.asarray([*kept, *new], dtype=np.int64)
-    rows = _results_part(scope, geo)
+    rows = results_part(scope, geo)
     rows = rows.set_column(rows.schema.get_field_index("amount"), "amount", pa.array(np.full(len(geo), amount)))
-    return _marked(rows, _RULES[_RESULTS].key)
+    return key_ordered(rows, PART_RULES[RESULTS_TABLE].key)
 
 
 async def _pass(
-    pool: SharedArrowPool, lists: ProcessWorkers, volume: _Volume, copy: _Copy, version: str, spec: FileSetSpec
+    pool: SharedArrowPool, lists: ProcessWorkers, volume: _Volume, copy: NightCopy, version: str, spec: FileSetSpec
 ) -> CutUpdate:
     with copy.store.lease(version):
         return await update_cut(volume.lease("pod-a"), volume.writer(), _at(pool, lists, volume, copy, version), spec)
@@ -884,32 +899,36 @@ def _written(done: CutUpdate) -> FileSetVersion:
 
 
 async def test_a_prefix_naming_the_cuts_scope_is_written_with_the_rows_under_it_and_applies_to_the_copys_rows(
-    pool: SharedArrowPool, lists: ProcessWorkers, volume: _Volume, copy: _Copy, night_parts: dict[str, pa.Table]
+    pool: SharedArrowPool, lists: ProcessWorkers, volume: _Volume, copy: NightCopy, night_parts: dict[str, pa.Table]
 ) -> None:
     """Flips if a commit that cleared VA's part and wrote 200 rows back is not written as that clear and those rows,
     if the clear reaches another scope's cut, or if the version applied by 3tears' own merge is not exactly VA's rows
     in the newer copy: 150 of its rows again with new values and 50 new, every other row of VA's gone."""
     va = night_parts["VA"]
-    kept, new = va["geo_id"].to_numpy()[:150].tolist(), [2_000_000_000 + n * len(_SCOPES) for n in range(50)]
+    kept, new = va["geo_id"].to_numpy()[:150].tolist(), [2_000_000_000 + n * len(SCOPES) for n in range(50)]
     newer_va = _rewritten(va, kept, new, amount=-7)
     newer = copy.publish(
-        {_RESULTS: Parts(_order_said(_RESULTS_SCHEMA, _RULES[_RESULTS].key), {**night_parts, "VA": newer_va})},
+        {
+            RESULTS_TABLE: Parts(
+                order_said(RESULTS_SCHEMA, PART_RULES[RESULTS_TABLE].key), {**night_parts, "VA": newer_va}
+            )
+        },
         base=copy.version,
     )
-    specs = {cut: _spec(cut, full_share=1e-9) for cut in ("VA", "S07", _UNSCOPED)}
+    specs = {cut: _spec(cut, full_share=1e-9) for cut in ("VA", "S07", UNSCOPED)}
     writer = volume.writer()
     for cut, spec in specs.items():
-        await _full_of(writer, spec, {_RESULTS: night_parts[cut]}, volume.start)
-    volume.commit(_RESULTS, _results_delta([("VA", geo) for geo in (*kept, *new)], clears=[{_SCOPE: "VA"}]))
+        await _full_of(writer, spec, {RESULTS_TABLE: night_parts[cut]}, volume.start)
+    volume.commit(RESULTS_TABLE, results_delta([("VA", geo) for geo in (*kept, *new)], clears=[{SCOPE_COLUMN: "VA"}]))
     done = await _pass(pool, lists, volume, copy, newer, specs["VA"])
     record = _written(done)
     assert done.write is not None
     assert done.write.costs.prefixes_written == 1 and done.write.costs.rows_written == 200
     assert [entry["kind"] for entry in record.written] == ["md", "full"], "a delta carrying a clear is listed marked"
-    applied = _applied(volume, specs["VA"], record)[_RESULTS]
-    assert _same_rows(applied, _as_files(specs["VA"], _RESULTS, newer_va), _RULES[_RESULTS].key)
+    applied = _applied(volume, specs["VA"], record)[RESULTS_TABLE]
+    assert _same_rows(applied, _as_files(specs["VA"], RESULTS_TABLE, newer_va), PART_RULES[RESULTS_TABLE].key)
     # another scope's cut and the unscoped cut: the prefix names VA, and no key of theirs moved
-    for cut in ("S07", _UNSCOPED):
+    for cut in ("S07", UNSCOPED):
         other = await _pass(pool, lists, volume, copy, newer, specs[cut])
         assert other.outcome.outcome is Outcome.UNCHANGED and other.write is not None
         assert other.write.wrote is Wrote.NOTHING_MOVED and other.write.costs.prefixes_written == 0
@@ -917,58 +936,62 @@ async def test_a_prefix_naming_the_cuts_scope_is_written_with_the_rows_under_it_
 
 
 async def test_a_commit_of_two_runs_dropping_the_older_from_the_copy_only_writes_the_newer_and_the_drop(
-    pool: SharedArrowPool, lists: ProcessWorkers, volume: _Volume, copy: _Copy, night_parts: dict[str, pa.Table]
+    pool: SharedArrowPool, lists: ProcessWorkers, volume: _Volume, copy: NightCopy, night_parts: dict[str, pa.Table]
 ) -> None:
     """Flips if a commit that wrote two runs of one group into VA and dropped the older from the copy only (the drop
     applies after the commit's rows: the owner's decision of 2026-12-03) gives VA's cut anything but the newer run's
     row and the older run's clear, or the version applied by 3tears' own merge is not exactly VA's rows in the copy
     that dropped it: the night's VA rows and the newer run's."""
     va = night_parts["VA"]
-    older, newer_geo = 1_000_000_000 + _VA, 1_000_000_000 + _VA + len(_SCOPES)
+    older, newer_geo = 1_000_000_000 + _VA, 1_000_000_000 + _VA + len(SCOPES)
     added = va.slice(0, 1).set_column(1, "geo_id", pa.array([newer_geo], pa.int64()))
-    newer_va = _marked(pa.concat_tables([va, added]), _RULES[_RESULTS].key)
+    newer_va = key_ordered(pa.concat_tables([va, added]), PART_RULES[RESULTS_TABLE].key)
     newer = copy.publish(
-        {_RESULTS: Parts(_order_said(_RESULTS_SCHEMA, _RULES[_RESULTS].key), {**night_parts, "VA": newer_va})},
+        {
+            RESULTS_TABLE: Parts(
+                order_said(RESULTS_SCHEMA, PART_RULES[RESULTS_TABLE].key), {**night_parts, "VA": newer_va}
+            )
+        },
         base=copy.version,
     )
     spec = _spec("VA", full_share=1e-9)
     writer = volume.writer()
-    await _full_of(writer, spec, {_RESULTS: va}, volume.start)
-    two_runs = _results_delta([("VA", older), ("VA", newer_geo)])
-    two_runs.copy_clears([{_SCOPE: "VA", "geo_id": older}])
-    volume.commit(_RESULTS, two_runs)
+    await _full_of(writer, spec, {RESULTS_TABLE: va}, volume.start)
+    two_runs = results_delta([("VA", older), ("VA", newer_geo)])
+    two_runs.copy_clears([{SCOPE_COLUMN: "VA", "geo_id": older}])
+    volume.commit(RESULTS_TABLE, two_runs)
     done = await _pass(pool, lists, volume, copy, newer, spec)
     record = _written(done)
     assert done.write is not None
     assert done.write.costs.prefixes_written == 1 and done.write.costs.rows_written == 1, "the drop and the newer row"
-    applied = _applied(volume, spec, record)[_RESULTS]
-    assert _same_rows(applied, _as_files(spec, _RESULTS, newer_va), _RULES[_RESULTS].key)
+    applied = _applied(volume, spec, record)[RESULTS_TABLE]
+    assert _same_rows(applied, _as_files(spec, RESULTS_TABLE, newer_va), PART_RULES[RESULTS_TABLE].key)
     assert older not in applied["geo_id"].to_pylist()
 
 
 async def test_a_prefix_naming_no_scope_reaches_every_scope_cut_and_the_unscoped_and_applies_exactly(
-    pool: SharedArrowPool, lists: ProcessWorkers, volume: _Volume, copy: _Copy, night_parts: dict[str, pa.Table]
+    pool: SharedArrowPool, lists: ProcessWorkers, volume: _Volume, copy: NightCopy, night_parts: dict[str, pa.Table]
 ) -> None:
     """Flips if a clear by locator value on a table keyed without its scope (the prefix names no scope) misses a cut
     that holds rows under it, or the version applied by 3tears' merge is not the cut's rows in the newer copy: VA's
     item ``VA-G`` cleared, nothing written back, so no key of the range says its scope; VA's cut loses it, IL's and the
     unscoped cut take the same clear and keep every row they hold, and each pass counts the clear filed every cut."""
-    located = {"VA": _races_part("VA", ["VA-G", "VA-H"]), "IL": _races_part("IL", ["IL-G", "MOVED"])}
+    located = {"VA": races_part("VA", ["VA-G", "VA-H"]), "IL": races_part("IL", ["IL-G", "MOVED"])}
     newer_located = {**located, "VA": located["VA"].filter(pc.not_equal(located["VA"]["item_key"], "VA-G"))}
     newer = copy.publish(
         {
-            _RACES: Parts(
-                _order_said(_RACES_SCHEMA, _RULES[_RACES].key),
-                {scope: _marked(rows, _RULES[_RACES].key) for scope, rows in newer_located.items()},
+            RACES_TABLE: Parts(
+                order_said(RACES_SCHEMA, PART_RULES[RACES_TABLE].key),
+                {scope: key_ordered(rows, PART_RULES[RACES_TABLE].key) for scope, rows in newer_located.items()},
             )
         },
         base=copy.version,
     )
-    specs = {cut: _spec(cut, full_share=1e-9) for cut in ("VA", "IL", _UNSCOPED)}
+    specs = {cut: _spec(cut, full_share=1e-9) for cut in ("VA", "IL", UNSCOPED)}
     writer = volume.writer()
     for cut, spec in specs.items():
-        await _full_of(writer, spec, {_RACES: located.get(cut, _races_part(cut, []))}, volume.start)
-    volume.commit(_RACES, _races_delta([], clears=[{"item_key": "VA-G"}]))
+        await _full_of(writer, spec, {RACES_TABLE: located.get(cut, races_part(cut, []))}, volume.start)
+    volume.commit(RACES_TABLE, races_delta([], clears=[{"item_key": "VA-G"}]))
     for cut, spec in specs.items():
         done = await _pass(pool, lists, volume, copy, newer, spec)
         record = _written(done)
@@ -976,27 +999,27 @@ async def test_a_prefix_naming_no_scope_reaches_every_scope_cut_and_the_unscoped
         # no key of the item in the range says its scope (nothing written back): filed every cut, and counted
         assert done.write.costs.clears_every_cut == 1, cut
         assert done.write.costs.rows_written == 0 and done.write.costs.parts_read == 0, "a clear read the copy"
-        applied = _applied(volume, spec, record)[_RACES]
-        expected = _as_files(spec, _RACES, newer_located.get(cut, _races_part(cut, [])))
-        assert _same_rows(applied, expected, _RULES[_RACES].key), cut
+        applied = _applied(volume, spec, record)[RACES_TABLE]
+        expected = _as_files(spec, RACES_TABLE, newer_located.get(cut, races_part(cut, [])))
+        assert _same_rows(applied, expected, PART_RULES[RACES_TABLE].key), cut
 
 
 def _located_rewritten(amount: int) -> tuple[dict[str, pa.Table], dict[str, pa.Table]]:
     """the copy's locator-keyed parts, and the same after VA's item ``VA-G`` is cleared and written back with
     ``amount`` (its scope's part alone changed)."""
-    located = {"VA": _races_part("VA", ["VA-G", "VA-H"]), "IL": _races_part("IL", ["IL-G", "MOVED"])}
+    located = {"VA": races_part("VA", ["VA-G", "VA-H"]), "IL": races_part("IL", ["IL-G", "MOVED"])}
     va = located["VA"]
     again = pc.if_else(pc.equal(va["item_key"], "VA-G"), amount, va["amount"])
     newer = {**located, "VA": va.set_column(va.schema.get_field_index("amount"), "amount", again)}
     return located, newer
 
 
-def _publish_located(copy: _Copy, rows: Mapping[str, pa.Table]) -> str:
+def _publish_located(copy: NightCopy, rows: Mapping[str, pa.Table]) -> str:
     return copy.publish(
         {
-            _RACES: Parts(
-                _order_said(_RACES_SCHEMA, _RULES[_RACES].key),
-                {scope: _marked(part, _RULES[_RACES].key) for scope, part in rows.items()},
+            RACES_TABLE: Parts(
+                order_said(RACES_SCHEMA, PART_RULES[RACES_TABLE].key),
+                {scope: key_ordered(part, PART_RULES[RACES_TABLE].key) for scope, part in rows.items()},
             )
         },
         base=copy.version,
@@ -1004,7 +1027,7 @@ def _publish_located(copy: _Copy, rows: Mapping[str, pa.Table]) -> str:
 
 
 async def test_one_items_clear_writes_one_file_in_its_scopes_cut_and_the_other_cuts_read_nothing(
-    pool: SharedArrowPool, lists: ProcessWorkers, volume: _Volume, copy: _Copy
+    pool: SharedArrowPool, lists: ProcessWorkers, volume: _Volume, copy: NightCopy
 ) -> None:
     """Flips if a clear by locator value on a locator-keyed table, its item written back in the same commit, writes a
     clear into every scope cut and the unscoped cut, or another cut reads the copy for it: VA's item ``VA-G`` cleared
@@ -1012,11 +1035,11 @@ async def test_one_items_clear_writes_one_file_in_its_scopes_cut_and_the_other_c
     copy and written nothing."""
     located, newer_located = _located_rewritten(amount=77)
     newer = _publish_located(copy, newer_located)
-    specs = {cut: _spec(cut) for cut in ("VA", "IL", _UNSCOPED)}
+    specs = {cut: _spec(cut) for cut in ("VA", "IL", UNSCOPED)}
     writer = volume.writer()
     for cut, spec in specs.items():
-        await _full_of(writer, spec, {_RACES: located.get(cut, _races_part(cut, []))}, volume.start)
-    volume.commit(_RACES, _races_delta([("VA-G", "VA")], clears=[{"item_key": "VA-G"}]))
+        await _full_of(writer, spec, {RACES_TABLE: located.get(cut, races_part(cut, []))}, volume.start)
+    volume.commit(RACES_TABLE, races_delta([("VA-G", "VA")], clears=[{"item_key": "VA-G"}]))
     done = {cut: await _pass(pool, lists, volume, copy, newer, spec) for cut, spec in specs.items()}
     va = done["VA"].write
     assert va is not None
@@ -1025,7 +1048,7 @@ async def test_one_items_clear_writes_one_file_in_its_scopes_cut_and_the_other_c
     assert [entry["kind"] for entry in va.version.written] == ["md"]
     assert va.costs.files_written == 1 and va.costs.prefixes_written == 1 and va.costs.rows_written == 1
     assert va.costs.clears_every_cut == 0, "the item's scope was said by its key in the range"
-    for cut in ("IL", _UNSCOPED):
+    for cut in ("IL", UNSCOPED):
         other = done[cut]
         assert other.outcome.outcome is Outcome.UNCHANGED and other.write is not None, cut
         assert other.write.wrote is Wrote.NOTHING_MOVED, cut
@@ -1038,7 +1061,7 @@ async def test_one_items_clear_writes_one_file_in_its_scopes_cut_and_the_other_c
 
 
 async def test_one_items_clear_applies_exactly_in_its_scopes_cut_and_leaves_another_scopes_untouched(
-    pool: SharedArrowPool, lists: ProcessWorkers, volume: _Volume, copy: _Copy
+    pool: SharedArrowPool, lists: ProcessWorkers, volume: _Volume, copy: NightCopy
 ) -> None:
     """Flips if the version an item's clear and its row written back make, applied by 3tears' own merge, is not
     exactly VA's locator-keyed rows in the newer copy, or IL's cut (which holds rows of other items) is touched."""
@@ -1047,13 +1070,13 @@ async def test_one_items_clear_applies_exactly_in_its_scopes_cut_and_leaves_anot
     specs = {cut: _spec(cut, full_share=1e-9) for cut in ("VA", "IL")}
     writer = volume.writer()
     for cut, spec in specs.items():
-        await _full_of(writer, spec, {_RACES: located[cut]}, volume.start)
+        await _full_of(writer, spec, {RACES_TABLE: located[cut]}, volume.start)
     before = await writer.live_positions(_SET, "IL")
     fulls = _files(volume, "IL", "full")
-    volume.commit(_RACES, _races_delta([("VA-G", "VA")], clears=[{"item_key": "VA-G"}]))
+    volume.commit(RACES_TABLE, races_delta([("VA-G", "VA")], clears=[{"item_key": "VA-G"}]))
     record = _written(await _pass(pool, lists, volume, copy, newer, specs["VA"]))
-    applied = _applied(volume, specs["VA"], record)[_RACES]
-    assert _same_rows(applied, _as_files(specs["VA"], _RACES, newer_located["VA"]), _RULES[_RACES].key)
+    applied = _applied(volume, specs["VA"], record)[RACES_TABLE]
+    assert _same_rows(applied, _as_files(specs["VA"], RACES_TABLE, newer_located["VA"]), PART_RULES[RACES_TABLE].key)
     assert applied.filter(pc.equal(applied["item_key"], "VA-G"))["amount"].to_pylist() == [-5]
     other = await _pass(pool, lists, volume, copy, newer, specs["IL"])
     assert other.write is not None and other.write.wrote is Wrote.NOTHING_MOVED
@@ -1066,7 +1089,7 @@ async def test_several_commits_in_one_version_apply_in_their_order_whichever_com
     pool: SharedArrowPool,
     lists: ProcessWorkers,
     volume: _Volume,
-    copy: _Copy,
+    copy: NightCopy,
     night_parts: dict[str, pa.Table],
     clear_first: bool,
 ) -> None:
@@ -1079,26 +1102,30 @@ async def test_several_commits_in_one_version_apply_in_their_order_whichever_com
     # clear first: [clear VA + 2 rows back, 1 row] -> 3 rows; rows first: [1 row, clear VA + 2 rows back] -> 2 rows
     newer_va = _rewritten(va, back, [alone] if clear_first else [], amount=-3)
     newer = copy.publish(
-        {_RESULTS: Parts(_order_said(_RESULTS_SCHEMA, _RULES[_RESULTS].key), {**night_parts, "VA": newer_va})},
+        {
+            RESULTS_TABLE: Parts(
+                order_said(RESULTS_SCHEMA, PART_RULES[RESULTS_TABLE].key), {**night_parts, "VA": newer_va}
+            )
+        },
         base=copy.version,
     )
     spec = _spec("VA", full_share=1e-9)
-    await _full_of(volume.writer(), spec, {_RESULTS: va}, volume.start)
-    cleared = _results_delta([("VA", geo) for geo in back], clears=[{_SCOPE: "VA"}])
-    one = _results_delta([("VA", alone)])
+    await _full_of(volume.writer(), spec, {RESULTS_TABLE: va}, volume.start)
+    cleared = results_delta([("VA", geo) for geo in back], clears=[{SCOPE_COLUMN: "VA"}])
+    one = results_delta([("VA", alone)])
     for delta in (cleared, one) if clear_first else (one, cleared):
-        volume.commit(_RESULTS, delta)
+        volume.commit(RESULTS_TABLE, delta)
     done = await _pass(pool, lists, volume, copy, newer, spec)
     record = _written(done)
     assert done.write is not None and done.write.costs.delta_files_read == 2
     assert done.write.costs.files_written == 2, "one version: its delta and the full rebuilt from it"
-    applied = _applied(volume, spec, record)[_RESULTS]
-    assert _same_rows(applied, _as_files(spec, _RESULTS, newer_va), _RULES[_RESULTS].key)
+    applied = _applied(volume, spec, record)[RESULTS_TABLE]
+    assert _same_rows(applied, _as_files(spec, RESULTS_TABLE, newer_va), PART_RULES[RESULTS_TABLE].key)
     assert alone in applied["geo_id"].to_pylist() if clear_first else alone not in applied["geo_id"].to_pylist()
 
 
 async def test_a_reset_the_empty_prefix_and_its_rows_applies_to_exactly_those_rows_in_every_cut(
-    pool: SharedArrowPool, lists: ProcessWorkers, volume: _Volume, copy: _Copy, night_parts: dict[str, pa.Table]
+    pool: SharedArrowPool, lists: ProcessWorkers, volume: _Volume, copy: NightCopy, night_parts: dict[str, pa.Table]
 ) -> None:
     """Flips if a reset written as the empty prefix (every row of the table) then the rows written after it is not
     passed through as the empty prefix to every cut (the file built by hand: ``TableDelta.clears`` does not take the
@@ -1108,57 +1135,58 @@ async def test_a_reset_the_empty_prefix_and_its_rows_applies_to_exactly_those_ro
     back = va["geo_id"].to_numpy()[:3].tolist()
     newer_va = _rewritten(va, back, [], amount=-9)
     newer = copy.publish(
-        {_RESULTS: Parts(_order_said(_RESULTS_SCHEMA, _RULES[_RESULTS].key), {"VA": newer_va})}, base=copy.version
+        {RESULTS_TABLE: Parts(order_said(RESULTS_SCHEMA, PART_RULES[RESULTS_TABLE].key), {"VA": newer_va})},
+        base=copy.version,
     )
-    specs = {cut: _spec(cut, full_share=1e-9) for cut in ("VA", "S07", _UNSCOPED)}
+    specs = {cut: _spec(cut, full_share=1e-9) for cut in ("VA", "S07", UNSCOPED)}
     writer = volume.writer()
     for cut, spec in specs.items():
-        await _full_of(writer, spec, {_RESULTS: night_parts[cut]}, volume.start)
-    reset = _results_delta([("VA", geo) for geo in back])
+        await _full_of(writer, spec, {RESULTS_TABLE: night_parts[cut]}, volume.start)
+    reset = results_delta([("VA", geo) for geo in back])
     # the record a reset writes: the empty prefix (every row of the table) before the rows
     reset.prefixes = ({},)
-    volume.commit(_RESULTS, reset)
+    volume.commit(RESULTS_TABLE, reset)
     for cut, spec in specs.items():
         done = await _pass(pool, lists, volume, copy, newer, spec)
         record = _written(done)
         assert done.write is not None and done.write.costs.prefixes_written == 1, cut
-        applied = _applied(volume, spec, record)[_RESULTS]
-        expected = _as_files(spec, _RESULTS, newer_va if cut == "VA" else newer_va.slice(0, 0))
-        assert _same_rows(applied, expected, _RULES[_RESULTS].key), cut
+        applied = _applied(volume, spec, record)[RESULTS_TABLE]
+        expected = _as_files(spec, RESULTS_TABLE, newer_va if cut == "VA" else newer_va.slice(0, 0))
+        assert _same_rows(applied, expected, PART_RULES[RESULTS_TABLE].key), cut
 
 
 async def test_a_prefix_not_a_leading_slice_of_the_key_is_never_applied_and_its_file_is_asked_for(
-    pool: SharedArrowPool, lists: ProcessWorkers, volume: _Volume, copy: _Copy, night_parts: dict[str, pa.Table]
+    pool: SharedArrowPool, lists: ProcessWorkers, volume: _Volume, copy: NightCopy, night_parts: dict[str, pa.Table]
 ) -> None:
     """Flips if a prefix that cannot be said exactly in the file-set table's key (``geo_id`` alone, the second column
     of ``(scope_code, geo_id)``, a file 3tears' writer would refuse, made by hand) is widened, narrowed, or skipped:
     the range stops at its record as at any file it cannot read, the file is asked for by name, nothing is written,
     the cut stands, and the copy is not read."""
     await _full(volume.writer(), _spec("VA"), night_parts["VA"], volume.start)
-    odd = _results_delta([("VA", _MOVED_GEO[0])])
+    odd = results_delta([("VA", _MOVED_GEO[0])])
     odd.prefixes = ({"geo_id": str(_MOVED_GEO[1])},)
-    volume.commit(_RESULTS, odd)
-    asks = _Asks("pending")
+    volume.commit(RESULTS_TABLE, odd)
+    asks = NamedAsks("pending")
     done = await _unchanged(pool, lists, volume, copy, asks=asks)
     assert done.write is not None and done.write.wrote is Wrote.NOTHING_MOVED
     assert done.write.costs.waiting == {STOPPED_FILE_UNREAD: 1}, "the range did not stop at the file"
-    assert [table for table, _file, _token in asks.asked] == [_RESULTS], "the file was not asked for by name"
+    assert [table for table, _file, _token in asks.asked] == [RESULTS_TABLE], "the file was not asked for by name"
     assert done.write.costs.prefixes_written == 0 and done.write.costs.rows_written == 0
     assert done.write.costs.parts_read == 0, "the copy was read for a file that was not taken"
 
 
 async def test_a_prefix_over_a_column_held_as_text_compared_by_value_cannot_advance(
-    pool: SharedArrowPool, lists: ProcessWorkers, volume: _Volume, copy: _Copy, night_parts: dict[str, pa.Table]
+    pool: SharedArrowPool, lists: ProcessWorkers, volume: _Volume, copy: NightCopy, night_parts: dict[str, pa.Table]
 ) -> None:
     """Flips if a prefix over a key column the copy holds as text and spells canonically (``CopyAt.casts``) is
     written as the change record spelled it: the reader's rows are the copy's spelling, so the clear could miss them.
     Named, counted, nothing written."""
     await _full(volume.writer(), _spec("VA"), night_parts["VA"], volume.start)
-    volume.commit(_RESULTS, _results_delta([("VA", _MOVED_GEO[0])], clears=[{_SCOPE: "VA"}]))
+    volume.commit(RESULTS_TABLE, results_delta([("VA", _MOVED_GEO[0])], clears=[{SCOPE_COLUMN: "VA"}]))
     spec = _spec("VA")
     writer = volume.writer()
     at = _at(pool, lists, volume, copy)
-    at = replace(at, copy=replace(at.copy, casts={_RESULTS: {_SCOPE: "uuid"}}))
+    at = replace(at, copy=replace(at.copy, casts={RESULTS_TABLE: {SCOPE_COLUMN: "uuid"}}))
     with copy.store.lease(at.copy.version):
         done = await update_cut(volume.lease("pod-a"), writer, at, spec)
     assert done.outcome.outcome is Outcome.UNCHANGED and done.write is not None
@@ -1175,7 +1203,7 @@ async def test_a_prefix_over_a_column_held_as_text_compared_by_value_cannot_adva
 # processes, so a slow machine cannot jump a lease's expiry past work still being done.
 
 #: the set's cuts: four scopes, the unscoped cut
-_SET_CUTS: Final = ("VA", "S07", "S01", "S02", _UNSCOPED)
+_SET_CUTS: Final = ("VA", "S07", "S01", "S02", UNSCOPED)
 
 
 @pytest.fixture
@@ -1205,7 +1233,7 @@ async def _set_pass(
     pool: SharedArrowPool,
     lists: ProcessWorkers,
     volume: _Volume,
-    copy: _Copy,
+    copy: NightCopy,
     positions: FakeKvBucket,
     pod: str,
     cuts: Sequence[str] = _SET_CUTS,
@@ -1228,7 +1256,7 @@ def _by_cut(done: SetUpdate) -> dict[str, CutUpdate]:
 
 def _deltas(volume: _Volume, cut: str) -> list[list[tuple[str, int]]]:
     """the keys each of a cut's delta files holds, in the order written."""
-    return [_keys(_tables_in(path)[_RESULTS]) for path in _files(volume, cut, "d")]
+    return [_keys(_tables_in(path)[RESULTS_TABLE]) for path in _files(volume, cut, "d")]
 
 
 def _rederived_count() -> float:
@@ -1239,7 +1267,7 @@ async def test_one_change_naming_one_cut_of_five_reads_the_changes_once_and_writ
     pool: SharedArrowPool,
     lists: ProcessWorkers,
     volume: _Volume,
-    copy: _Copy,
+    copy: NightCopy,
     positions: FakeKvBucket,
     night_parts: dict[str, pa.Table],
 ) -> None:
@@ -1249,10 +1277,10 @@ async def test_one_change_naming_one_cut_of_five_reads_the_changes_once_and_writ
     the set's position moves to the copy's; the next change, in S07, is read from there, never the first again."""
     await _set_up(volume, night_parts)
     await _hold_at(positions, volume.start)
-    volume.commit(_RESULTS, _results_delta([("VA", _MOVED_GEO[0])]))
+    volume.commit(RESULTS_TABLE, results_delta([("VA", _MOVED_GEO[0])]))
     first = await _set_pass(pool, lists, volume, copy, positions, "pod-a")
     first_stored, first_head = await _stored(positions), volume.log.head()
-    volume.commit(_RESULTS, _results_delta([("S07", _S07_GEO)]))
+    volume.commit(RESULTS_TABLE, results_delta([("S07", _S07_GEO)]))
     second = await _set_pass(pool, lists, volume, copy, positions, "pod-b")
     second_stored, second_head = await _stored(positions), volume.log.head()
     print(f"the set's read: {first.read_costs}; VA's pass: {_by_cut(first)['VA'].write}")  # noqa: T201
@@ -1271,11 +1299,11 @@ async def test_one_change_naming_one_cut_of_five_reads_the_changes_once_and_writ
         assert costs.delta_list_cost.jobs == 0 and costs.moved_keys_cost.jobs == 0
         assert costs.rows_written == 1 and costs.files_written == 1 and costs.l3_requests == 0
         assert done.advanced and done.reached is not None
-        assert reaches(Recorded(reached=done.reached), dict.fromkeys(_SOURCES, head))
+        assert reaches(Recorded(reached=done.reached), dict.fromkeys(SOURCES, head))
         assert stored == dict(done.reached)
         assert _deltas(volume, cut) == [[(cut, geo)]]
     assert second.start == first.reached, "the second pass did not read from where the first left the set"
-    for cut in ("S01", "S02", _UNSCOPED):
+    for cut in ("S01", "S02", UNSCOPED):
         assert _files(volume, cut, "d") == [], "a cut no change named was written"
 
 
@@ -1283,7 +1311,7 @@ async def test_two_pods_in_one_pass_never_advance_the_sets_position_past_a_held_
     pool: SharedArrowPool,
     lists: ProcessWorkers,
     volume: _Volume,
-    copy: _Copy,
+    copy: NightCopy,
     positions: FakeKvBucket,
     night_parts: dict[str, pa.Table],
 ) -> None:
@@ -1293,7 +1321,7 @@ async def test_two_pods_in_one_pass_never_advance_the_sets_position_past_a_held_
     already at the copy's position, skips the change it has) and the set moves to the copy's position."""
     await _set_up(volume, night_parts, ("VA", "S07"))
     await _hold_at(positions, volume.start)
-    volume.commit(_RESULTS, _results_delta([("VA", _MOVED_GEO[0]), ("S07", _S07_GEO)]))
+    volume.commit(RESULTS_TABLE, results_delta([("VA", _MOVED_GEO[0]), ("S07", _S07_GEO)]))
     holder = await volume.lease("pod-x").hold(
         cut_lease_key(CutKey(_SET, "VA")), ttl=timedelta(seconds=30), renew_every=timedelta(seconds=10)
     )
@@ -1316,7 +1344,7 @@ async def test_two_pods_in_one_pass_never_advance_the_sets_position_past_a_held_
     assert by_cut["VA"].outcome.outcome is Outcome.ADVANCED
     assert by_cut["S07"].outcome.outcome is Outcome.CURRENT and by_cut["S07"].write is None
     assert after.advanced and after.reached is not None
-    assert reaches(Recorded(reached=after.reached), dict.fromkeys(_SOURCES, volume.log.head()))
+    assert reaches(Recorded(reached=after.reached), dict.fromkeys(SOURCES, volume.log.head()))
     assert _deltas(volume, "VA") == [[("VA", _MOVED_GEO[0])]] and _deltas(volume, "S07") == [[("S07", _S07_GEO)]]
 
 
@@ -1324,7 +1352,7 @@ async def test_a_lost_set_position_is_rederived_from_the_cuts_and_no_change_is_m
     pool: SharedArrowPool,
     lists: ProcessWorkers,
     volume: _Volume,
-    copy: _Copy,
+    copy: NightCopy,
     positions: FakeKvBucket,
     night_parts: dict[str, pa.Table],
 ) -> None:
@@ -1335,13 +1363,13 @@ async def test_a_lost_set_position_is_rederived_from_the_cuts_and_no_change_is_m
     change from the set's read, and every file holds exactly its change."""
     await _set_up(volume, night_parts)
     counted = _rederived_count()
-    volume.commit(_RESULTS, _results_delta([("VA", _MOVED_GEO[0])]))
+    volume.commit(RESULTS_TABLE, results_delta([("VA", _MOVED_GEO[0])]))
     first = await _set_pass(pool, lists, volume, copy, positions, "pod-a")
     assert first.rederived and first.listings_read == len(_SET_CUTS)
     assert first.start == dict(volume.start), "re-derived from anywhere but the cuts' listings"
     assert first.named == ("VA",) and first.advanced
     await positions.delete(key=set_position_key(_SET))
-    volume.commit(_RESULTS, _results_delta([("VA", _MOVED_GEO[1]), ("S07", _S07_GEO)]))
+    volume.commit(RESULTS_TABLE, results_delta([("VA", _MOVED_GEO[1]), ("S07", _S07_GEO)]))
     second = await _set_pass(pool, lists, volume, copy, positions, "pod-b")
     assert second.rederived and second.listings_read == len(_SET_CUTS)
     assert second.start == dict(volume.start), "the lowest cut's position is the set's: S07 and the rest stood there"
@@ -1355,17 +1383,17 @@ async def test_a_lost_set_position_is_rederived_from_the_cuts_and_no_change_is_m
     assert s07.wrote is Wrote.WRITTEN and not s07.own_read and s07.costs.rows_written == 1
     assert _deltas(volume, "VA") == [[("VA", _MOVED_GEO[0])], [("VA", _MOVED_GEO[1])]]
     assert _deltas(volume, "S07") == [[("S07", _S07_GEO)]]
-    for cut in ("S01", "S02", _UNSCOPED):
+    for cut in ("S01", "S02", UNSCOPED):
         assert _files(volume, cut, "d") == []
     stored = await _stored(positions)
-    assert stored is not None and reaches(Recorded(reached=stored), dict.fromkeys(_SOURCES, volume.log.head()))
+    assert stored is not None and reaches(Recorded(reached=stored), dict.fromkeys(SOURCES, volume.log.head()))
 
 
 async def test_a_cut_already_past_a_change_skips_it_and_the_set_still_moves(
     pool: SharedArrowPool,
     lists: ProcessWorkers,
     volume: _Volume,
-    copy: _Copy,
+    copy: NightCopy,
     positions: FakeKvBucket,
     night_parts: dict[str, pa.Table],
 ) -> None:
@@ -1374,7 +1402,7 @@ async def test_a_cut_already_past_a_change_skips_it_and_the_set_still_moves(
     S07 is written from the set's read; the set's position moves to the copy's."""
     await _set_up(volume, night_parts, ("VA", "S07"))
     await _hold_at(positions, volume.start)
-    volume.commit(_RESULTS, _results_delta([("VA", _MOVED_GEO[0]), ("S07", _S07_GEO)]))
+    volume.commit(RESULTS_TABLE, results_delta([("VA", _MOVED_GEO[0]), ("S07", _S07_GEO)]))
     with copy.store.lease(copy.version):
         alone = await update_cut(volume.lease("pod-a"), volume.writer(), _at(pool, lists, volume, copy), _spec("VA"))
     assert alone.outcome.outcome is Outcome.ADVANCED
@@ -1384,6 +1412,6 @@ async def test_a_cut_already_past_a_change_skips_it_and_the_set_still_moves(
     s07 = by_cut["S07"].write
     assert s07 is not None and s07.wrote is Wrote.WRITTEN and not s07.own_read
     assert done.advanced and done.reached is not None
-    assert reaches(Recorded(reached=done.reached), dict.fromkeys(_SOURCES, volume.log.head()))
+    assert reaches(Recorded(reached=done.reached), dict.fromkeys(SOURCES, volume.log.head()))
     assert _deltas(volume, "VA") == [[("VA", _MOVED_GEO[0])]], "VA took its change twice"
     assert _deltas(volume, "S07") == [[("S07", _S07_GEO)]]
