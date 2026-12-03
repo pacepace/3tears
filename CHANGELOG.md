@@ -18,6 +18,26 @@ writes, during a roll (the owner's rolling-upgrade ruling of 2026-11-12), and a 
 Until 0.98.0 a table this process drops whole itself is counted `legacy_whole_record` too, and a partition on columns no
 key leads is read whole again rather than refused, both as 0.96.x does.
 
+### core: a subscript write on a worker that has not loaded the row writes it, or raises
+
+**Fixed:** `BaseCollection.__setitem__` (`collection[key][field] = value`) wrote only to the L1 row it found; on a
+worker whose L1 did not hold the row it changed nothing and said nothing, so a field set on one of four workers was
+lost on the other three (a consumer's conversation time stayed hours stale). The setter now pulls the row through
+(L2, then L3) and writes it, and raises `KeyError` when no tier holds the key.
+
+**Consumers:** none to change; a write that was silently dropped now lands, and one for a key that exists nowhere
+raises instead of passing.
+
+### testing: a timing test is held to its own bare work on the same host, and a parallel run leaves timing tests out
+
+**Changed:** the copy-start budget tests (`test_copy_start_budget`, `test_copy_start_newest_first_budget`) bound a
+start at 17x its bare work (every file the night left read off the volume and each table put in key order, timed on
+the same host in the same run: `copy_start_world_support.bare_start`) instead of 2 minutes scaled by a single-threaded
+CPU probe, which judged the host: one dev host failed alone at 202 s and 256 s against 153 s. Measured alone on that
+host: 11.2x and 12.0x. The start's seconds are still printed and recorded beside the 2 minutes. A parallel run
+(`-n`) leaves `loop_timing` tests out and says how to run them alone (`tests/timing_suite.py`), guarded by
+`tests/enforcement/test_timing_suite_guard.py`.
+
 ### models: OpenRouter `max_retries=0` is one attempt, and the retry contract is documented
 
 **Fixed:** `create_openrouter_chat(..., max_retries=0)` retried a 5XX for up to an hour. `langchain-openrouter`
