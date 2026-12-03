@@ -2,12 +2,13 @@
 with given values gone, applied before the version's rows. What a browser rebuilds from the files is the truth through
 singles, bundles of one and two levels and a full rebuilt by merge; the file is listed under a marked kind and the
 chain's listing in format 2, so a reader from before clears refuses it; the bytes are the format's; the cost is the
-prefixes' and the rows', never another table's; and the shared vectors (``file_set_clears_vectors.json``, copied into
-the SDK's ``web-report/test``) hold, so the two readers agree.
+prefixes' and the rows', never another table's; and the shared vectors (``file_set_clears_vectors``, shipped in the wheel,
+:mod:`threetears.core.testing.shared_vectors`, and run by the SDK's ``web-report/test``) hold, so the two readers agree.
 
 The browser's reading is modelled here in plain Python (:func:`_apply`), from the format alone, so the writer's Arrow
 merges are checked against an independent reading of the same rule. Run this file as a script with
-``--write-vectors`` to write the vectors again after a deliberate change of format (then copy them to the SDK).
+``--write-vectors`` to write the vectors again after a deliberate change of format (raise their ``format`` when a key's
+meaning changes; the SDK takes them from the 3tears it installs).
 """
 
 from __future__ import annotations
@@ -38,8 +39,12 @@ from threetears.core.collections.file_sets import (
 from threetears.core.collections.file_set_files import file_set_dir
 from threetears.core.process_workers import ProcessWorkers
 from threetears.core.shared_arrow import SharedArrowStore
+from threetears.core.testing.shared_vectors import VECTORS_FORMATS, load_vectors, vectors_bytes
 
-_VECTORS = Path(__file__).with_name("file_set_clears_vectors.json")
+#: the vectors' source, where ``--write-vectors`` writes them; the tests read what the installed package ships
+_VECTORS = (
+    Path(__file__).resolve().parents[3] / "src/threetears/core/testing/shared_vectors/file_set_clears_vectors.json"
+)
 _T0 = datetime(2026, 11, 3, 23, 0, tzinfo=UTC)
 _TYPES = {"int64": pa.int64(), "string": pa.string()}
 #: what the served paths of a vector's files start with (``live_files``' ``url_prefix``)
@@ -163,6 +168,20 @@ _CASES: list[dict[str, Any]] = [
         "versions": [
             {"cleared": {"rows": [[{"g": 2}]]}, "rows": {"rows": [{"g": 2, "k": "n", "v": 400}]}},
             {"rows": {"rows": [{"g": 1, "k": "a", "v": 401}]}},
+        ],
+    },
+    {
+        # the full's first stream (``other``, first in name order) holds no row, and the clear-only version's rows
+        # stream holds none: each is one batch of no row, which a reader must take as that table's and read on
+        "name": "an empty table first in the full, then a version that only clears, then rows in both tables",
+        "tables": {"rows": _ROWS_TABLE, "other": _OTHER_TABLE},
+        "fan_out": 3,
+        "levels": 1,
+        "full_share": 1e9,
+        "full": {"rows": _grid([1, 2], "ab")},
+        "versions": [
+            {"cleared": {"rows": [[{}]]}},
+            {"rows": {"rows": [{"g": 6, "k": "a", "v": 600}], "other": [{"id": 1, "v": "o1"}]}},
         ],
     },
 ]
@@ -343,11 +362,16 @@ async def _vectors(writer: FileSetWriter, root: Path) -> dict[str, Any]:
         records = await _write_case(writer, case, set_name)
         cases.append(_case_vector(root, case, records, set_name))
     return {
+        "format": VECTORS_FORMATS["file_set_clears_vectors"],
         "about": (
-            "Shared vectors for file set versions that clear key prefixes: written by 3tears "
-            "packages/core/tests/unit/collections/test_file_set_clears.py (run it with --write-vectors), read by it "
-            "and by the SDK's web-report/test/localData.clears.test.ts, which holds a copy. Each case's files are the "
-            "writer's bytes, base64; expected is every table's rows after the last version, sorted by key."
+            "Shared vectors for file set versions that clear key prefixes. 3tears owns this file and ships it in its "
+            'wheel (threetears.core.testing.shared_vectors, load_vectors("file_set_clears_vectors")): written by '
+            "packages/core/tests/unit/collections/test_file_set_clears.py (run it with --write-vectors), which checks "
+            "on every run that 3tears' writer still writes these files and that they apply to expected; read by the "
+            "SDK's web-report/test/localData.clears.test.ts from the 3tears it installs. Each case's files are the "
+            "writer's bytes, base64; expected is every table's rows after the last version, sorted by key. Within a "
+            "version, cleared prefixes apply first, then deletes, then upserts, so a key both deleted and written "
+            "ends written."
         ),
         "cases": cases,
     }
@@ -375,10 +399,11 @@ async def test_the_shared_vectors_hold(writer: FileSetWriter, root: Path) -> Non
     """the vectors the SDK reads are the writer's own today (each file decodes to the same streams, the listings and
     the truth the same), and the files they hold, applied as the browser applies them, give the truth: from nothing
     through the live chain's plan, and through every single."""
-    held = json.loads(_VECTORS.read_text())
+    held = load_vectors("file_set_clears_vectors")
     made = await _vectors(writer, root)
+    assert {name: held[name] for name in ("format", "about")} == {name: made[name] for name in ("format", "about")}
     assert [case["name"] for case in held["cases"]] == [case["name"] for case in _CASES]
-    for kept, fresh in zip(held["cases"], made["cases"], strict=True):
+    for case, kept, fresh in zip(_CASES, held["cases"], made["cases"], strict=True):
         assert _decoded(kept["files"]) == _decoded(fresh["files"]), kept["name"]
         assert {name: kept[name] for name in ("expected", "full_path", "listing", "singles", "versions")} == {
             name: fresh[name] for name in ("expected", "full_path", "listing", "singles", "versions")
@@ -387,6 +412,38 @@ async def test_the_shared_vectors_hold(writer: FileSetWriter, root: Path) -> Non
         assert _rebuilt(kept, planned) == kept["expected"], kept["name"]
         singles = [kept["full_path"], *[entry["path"] for entry in kept["singles"]]]
         assert _rebuilt(kept, singles) == kept["expected"], kept["name"]
+        # the inputs the file names are the case's own, so a reader of the file sees what was written
+        assert {name: kept[name] for name in _INPUTS} == {name: case[name] for name in _INPUTS}, kept["name"]
+
+
+#: a case's inputs, held in the file as given
+_INPUTS = ("name", "tables", "fan_out", "levels", "full_share", "full", "versions")
+
+
+def test_the_shipped_vectors_are_the_source_written_by_write_vectors() -> None:
+    """the installed package's bytes are the source file's (an editable or a built install alike ships what
+    ``--write-vectors`` wrote), and the file ends in its newline, as written."""
+    assert vectors_bytes("file_set_clears_vectors") == _VECTORS.read_bytes()
+    assert (
+        _VECTORS.read_text(encoding="utf-8")
+        == json.dumps(load_vectors("file_set_clears_vectors"), indent=1, sort_keys=True) + "\n"
+    )
+
+
+async def test_an_empty_first_table_and_a_clear_only_version_hold_one_batch_each(
+    writer: FileSetWriter, root: Path
+) -> None:
+    """the vectors' empty-stream case: the full's empty ``other`` stream, first, and the clear-only version's empty
+    rows stream each hold one batch of no row; the reset's stream holds the key's columns and no row."""
+    case = _CASES[5]
+    records = await _write_case(writer, case, "empties")
+    vector = _case_vector(root, case, records, "empties")
+    full = base64.b64decode(vector["files"][vector["full_path"]])
+    assert _batches_per_stream(full) == [("other", 1, 0), ("rows", 1, 4)]
+    clear_only = base64.b64decode(vector["files"][vector["singles"][0]["path"]])
+    assert _batches_per_stream(clear_only) == [("rows", 1, 0), ("rows", 1, 0)]
+    assert [metadata for metadata, _ in _streams(clear_only)] == [{"table": "rows", "clears": "all"}, {"table": "rows"}]
+    assert vector["expected"] == {"other": [{"id": 1, "v": "o1"}], "rows": [{"g": 6, "k": "a", "v": 600}]}
 
 
 async def test_a_bundle_over_a_clear_then_an_upsert_under_it_is_its_singles(writer: FileSetWriter, root: Path) -> None:
@@ -656,7 +713,7 @@ async def _write_vectors() -> None:
             vectors = await _vectors(writer, root)
         finally:
             await workers.close()
-    _VECTORS.write_text(json.dumps(vectors, indent=1, sort_keys=True) + "\n")
+    _VECTORS.write_text(json.dumps(vectors, indent=1, sort_keys=True) + "\n", encoding="utf-8")
 
 
 if __name__ == "__main__":
