@@ -18,12 +18,16 @@ asked keys' parts (by scope, pack, locator, or a per-run table's tier by the key
 absent keys and `KeyedCounts(parts_mapped, compared, taken)`; `shared_copy.keyed_version_rows` reads it over a
 published version and `shared_copy.keyed_rows_job` runs it in a pool's worker (keys handed and rows answered as
 shared Arrow under `shared_copy.KEYED_READ_TABLES`). 5 keys over a 1,000,000-row, 51-part copy map 3 parts and
-compare at most 240 key values, where `CopyQueries.lookup` hashes 1,000,000 rows.
+compare at most 240 key values, where `CopyQueries.lookup` hashes 1,000,000 rows. A table keyed without its scope
+column finds each key's part by binary search over its locator's parts (`keyed_rows(located=...)`, the parts mapped;
+`KeyedCounts.located` counts the values compared), never a hash of the whole locator: 5 keys at 1,000,000 rows with a
+unique locator value a row compared 1,936 locator values (at most 4,080 over 51 parts), where the hash read 1,000,000.
 
 **Changed:** every part a copy writes (a change's apply, a whole change, a full loaded as it is, a reload, a let-go,
 a pack, a re-cut, a tier merge) now says in its schema metadata whether its rows are in key order, each key once,
 judged as it is written (a tier merge from its parts' marks and the keys at their boundaries); a mark a full's part
-carried in is never passed on unjudged.
+carried in is never passed on unjudged. A locator's parts are written in value order and marked so (a sort of the
+moved scope's own values, written only when its values moved).
 
 **Consumers:** additive. No pod holds a part written before this release: a store opened on a process start names
 nothing current (an earlier process's versions are kept only while its live workers map them, never served), so the

@@ -120,6 +120,26 @@ def _bound(asked: dict[str, int], rows: dict[str, int], columns: int) -> int:
     return sum(count * (math.ceil(math.log2(rows[part] + 1)) + 1) * columns for part, count in asked.items())
 
 
+#: a locator part's order: its value (``shared_copy`` writes and marks it so)
+_LOCATED_KEY = ("value",)
+TALLY_SCHEMA = pa.schema(
+    [pa.field("state", pa.string()), pa.field("geo_id", pa.int64()), pa.field("votes", pa.int64())]
+)
+#: a table keyed without its scope column, found through its locator (a unique geo_id: a locator value a row)
+BY_GEO = PartRule("tallies", ("geo_id",), scope_column="state", locator="geo_id")
+
+
+def _tally_rows(start: int, count: int, state: str | None = None) -> pa.Table:
+    """``count`` geo_ids from ``start``, each its own row; the state ``state``, else each geo_id's of the night's."""
+    geo = np.arange(start, start + count, dtype=np.int64)
+    per_state = -(-_ROWS // len(_STATES))
+    states = np.full(count, state) if state is not None else np.array(_STATES)[geo // per_state]
+    return pa.table(
+        {"state": pa.array(states, pa.string()), "geo_id": pa.array(geo, pa.int64()), "votes": pa.array(geo)},
+        schema=TALLY_SCHEMA,
+    )
+
+
 @pytest.fixture(scope="module")
 def night(tmp_path_factory: pytest.TempPathFactory) -> dict[str, Path]:
     """the night's copy as part files: 51 state parts in key order, 1,000,000 rows, each part saying so."""
@@ -187,6 +207,40 @@ class TestAKeyedReadCostsItsKeys:
         keys = _keys(*(_key("S11", at) for at in picked))
         part = ipc.open_file(pa.memory_map(str(night["S11"]))).read_all()
         assert keyed_rows(night, BY_STATE, keys, SCHEMA).rows.equals(rows_found(part, keys, _KEY).select(SCHEMA.names))
+
+
+@pytest.fixture(scope="module")
+def geo_night(tmp_path_factory: pytest.TempPathFactory) -> tuple[dict[str, Path], list[pa.Table]]:
+    """the night's size keyed without its scope column: 1,000,000 rows, a unique geo_id each, 51 state parts, and the
+    locator's 51 parts (a state's geo_ids each, in value order and saying so, as the copy writes them)."""
+    root = tmp_path_factory.mktemp("geo-night")
+    rows = _tally_rows(0, _ROWS)
+    parts: dict[str, Path] = {}
+    located: list[pa.Table] = []
+    for state in _STATES:
+        held = rows.filter(pc.equal(rows["state"], state))
+        parts[state] = _written(root / f"{state}.arrow", _marked(held, BY_GEO.key))
+        located.append(_marked(Locator().extended(BY_GEO, held).located, _LOCATED_KEY))
+    return parts, located
+
+
+class TestALocatorIsSearchedNotHashed:
+    def test_five_keys_through_the_locator_compare_log_values_a_locator_part(
+        self, geo_night: tuple[dict[str, Path], list[pa.Table]]
+    ) -> None:
+        """Before (2026-12-02): the keyed read found a key's part by hashing the whole locator (``parts_of_keys``'
+        ``index_in`` over every value): 5 keys at 1,000,000 rows read 1,000,000 locator values. Now each locator
+        part is searched by value: at most ``asked * sum(ceil(log2(rows + 1)) + 1)`` over the 51 parts (4,080)."""
+        parts, located = geo_night
+        asked = pa.table({"geo_id": pa.array([0, 19_607, 500_000, 999_999, 1_000_000], pa.int64())})
+        read = keyed_rows(parts, BY_GEO, asked, TALLY_SCHEMA, located=located)
+        assert sorted(read.rows["geo_id"].to_pylist()) == [0, 19_607, 500_000, 999_999]
+        assert read.absent.to_pylist() == [{"geo_id": 1_000_000}]
+        bound = asked.num_rows * sum(math.ceil(math.log2(part.num_rows + 1)) + 1 for part in located)
+        assert sum(part.num_rows for part in located) == _ROWS
+        assert 0 < read.counts.located <= bound == 4_080
+        assert read.counts.parts_mapped == 3
+        assert read.counts.compared <= _bound({"k": 4}, {"k": max(t.num_rows for t in located)}, 1)
 
 
 class TestOnlyTheAskedColumnsAreRead:
@@ -302,7 +356,7 @@ class TestKeyTypesAndShapes:
         )
         rule = PartRule("results", key, scope_column="state", locator="office_key")
         parts: dict[str, Path] = {}
-        locator = Locator()
+        located: list[pa.Table] = []
         for state, offices in (("VA", ["a", "b"]), ("NC", ["c"])):
             rows = pa.table(
                 {
@@ -313,12 +367,19 @@ class TestKeyTypesAndShapes:
                 schema=schema,
             )
             parts[state] = _written(tmp_path / f"{state}.arrow", _marked(rows, key))
-            locator = locator.extended(rule, rows)
+            located.append(_marked(Locator().extended(rule, rows).located, _LOCATED_KEY))
         asked = pa.table({"office_key": ["c", "a", "z"], "candidate_id": pa.array([4, 19, 0], pa.int64())})
-        read = keyed_rows(parts, rule, asked, schema, locator=locator)
+        read = keyed_rows(parts, rule, asked, schema, located=located)
         assert read.counts.parts_mapped == 2
+        assert 0 < read.counts.located <= 3 * sum(math.ceil(math.log2(part.num_rows + 1)) + 1 for part in located)
         assert sorted(read.rows["office_key"].to_pylist()) == ["a", "c"]
         assert read.absent.to_pylist() == [{"office_key": "z", "candidate_id": 0}]
+
+    def test_a_locator_part_not_in_value_order_is_refused(self, tmp_path: Path) -> None:
+        rule = PartRule("tallies", ("geo_id",), scope_column="state", locator="geo_id")
+        located = [Locator().extended(rule, _tally_rows(0, 40)).located]
+        with pytest.raises(PartNotInKeyOrderError):
+            keyed_rows({}, rule, pa.table({"geo_id": pa.array([3], pa.int64())}), TALLY_SCHEMA, located=located)
 
     def test_a_packed_scope_reads_its_pack(self, tmp_path: Path) -> None:
         pack = pack_name("AK")
@@ -480,6 +541,40 @@ class TestEveryWriterMarksOrder:
         finally:
             await reloads.close()
             await lane.close()
+            await backend.close()
+
+    async def test_a_locators_parts_are_written_in_value_order_and_marked(self, store: SharedArrowStore) -> None:
+        """``_write_locator``: a table keyed without its scope column keeps its locator a part a scope, each in value
+        order and saying so, after a first change and after one that adds and moves values; a keyed read by geo_id
+        alone then finds each key's part by searching the locator."""
+        backend = SharedCopyBackend(store, {"tallies": TALLY_SCHEMA}, {"tallies": BY_GEO})
+        located_table = "__located__tallies"
+        try:
+            await backend.apply(
+                [
+                    ChangePage(
+                        ROWS,
+                        "tallies",
+                        _shuffled(pa.concat_tables([_tally_rows(0, 300, "VA"), _tally_rows(300, 200, "NC")])),
+                    )
+                ]
+            )
+            await backend.apply([ChangePage(ROWS, "tallies", _shuffled(_tally_rows(450, 100, "VA")))])
+            assert _marks(store, located_table) == {"NC": True, "VA": True}
+            assert _ordered(store, located_table, _LOCATED_KEY) == {"NC": True, "VA": True}
+            assert _marks(store, "tallies") == {"NC": True, "VA": True}
+            current = store.current
+            assert current is not None
+            asked = pa.table({"geo_id": pa.array([7, 320, 460, 9_999], pa.int64())})
+            read = keyed_version_rows(store.root, current.name, BY_GEO, asked)
+            assert sorted(zip(read.rows["geo_id"].to_pylist(), read.rows["state"].to_pylist(), strict=True)) == [
+                (7, "VA"),
+                (320, "NC"),
+                (460, "VA"),
+            ]
+            assert read.absent.to_pylist() == [{"geo_id": 9_999}]
+            assert read.counts.parts_mapped == 2 and read.counts.located > 0
+        finally:
             await backend.close()
 
     async def test_a_let_go_marks_the_part_it_rewrites(self, store: SharedArrowStore) -> None:

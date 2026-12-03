@@ -5,9 +5,18 @@ look them up in a night-size copy. :meth:`~threetears.core.collections.copy_quer
 row of every part (``arrow_keys.rows_found``): 5 keys at 1M rows read 1M. The copy's apply by key
 (``arrow_keys.rows_named``) hashes every row of the part a key lands in: ~19,600 rows of one state's part for 5 keys.
 Here each key's part is named from the key itself (``copy_parts.parts_of_keys``; a per-run table's tier by the key's
-run, ``copy_parts.tier_of``; a packed scope's pack by the packs index), only those parts are mapped, and each is
-searched by binary search over its key columns (``arrow_keys.rows_at_keys``): the work is the asked keys', about
-``log2`` of a part's rows a key, and a column not asked for is never touched.
+run, ``copy_parts.tier_of``; a packed scope's pack by the packs index; a table keyed without its scope column by
+its locator), only those parts are mapped, and each is searched by binary search over its key columns
+(``arrow_keys.rows_at_keys``): the work is the asked keys', about ``log2`` of a part's rows a key, and a column not
+asked for is never touched.
+
+**The locator is searched, never hashed** (2026-12-02). A table keyed without its scope column names each key's part
+through its locator: a part a scope, each holding that scope's locator values (``shared_copy._write_locator``), so a
+value's part is the part of the locator that holds it. Hashing the whole locator to find 5 values read every value
+the copy holds (1,000,000 at a night of 1,000,000 rows keyed by a unique ``geo_id``). Each locator part is written in
+value order and marked (``shared_copy._Result.write``), so the values are found by binary search over each part in
+turn, a value no longer asked once found: at most ``asked * sum(ceil(log2(rows + 1)) + 1)`` over the locator's parts
+(4,080 for 5 keys over 51 parts of ~19,600 values), counted in :attr:`KeyedCounts.located`.
 
 **The order is the writer's word.** A part is searched only when its schema says it is in its key's order
 (``arrow_keys.KEY_ORDER_MARK``): the copy's writers set it where they find the rows so (``shared_copy``'s part
@@ -42,11 +51,14 @@ class KeyedCounts:
     :ivar parts_mapped: the part files mapped: the asked keys' parts, no other
     :ivar compared: the key values compared (``arrow_keys.KeysAt.compared``, over every part searched)
     :ivar taken: the rows taken
+    :ivar located: the locator values compared finding a key's part, for a table keyed without its scope column
+        (``arrow_keys.KeysAt.compared`` over the locator's parts); 0 otherwise
     """
 
     parts_mapped: int
     compared: int
     taken: int
+    located: int = 0
 
 
 @dataclass(frozen=True, slots=True)
@@ -94,6 +106,44 @@ def _tiers(parts: Mapping[str, Path]) -> dict[str, tuple[np.ndarray, np.ndarray,
     return by_scope
 
 
+#: a locator part's columns: the locator value (text), then its scope's part name
+_VALUE, _PART = Locator().located.schema.names
+
+
+def _located_names(rule: PartRule, keys: pa.Table, located: Sequence[pa.Table]) -> tuple[pa.Array, int]:
+    """each key's part through the table's locator parts (each a scope's values, in value order and saying so), by
+    binary search over each part in turn, a value no longer asked once found (a value is in one part at most); null
+    for a value no part holds. The locator values compared are counted.
+
+    :raises arrow_keys.PartNotInKeyOrderError: for a locator part that does not say it is in value order
+    """
+    if rule.locator is None:
+        raise ValueError(f"{rule.table}: a key without {rule.scope_column} is found through its locator")
+    column = keys.column(rule.locator)
+    values = pc.cast(column.combine_chunks() if isinstance(column, pa.ChunkedArray) else column, pa.string())
+    asked = pa.table({_VALUE: values})
+    open_ = np.arange(asked.num_rows, dtype=np.int64)
+    found: list[pa.Array] = []
+    where: list[np.ndarray] = []
+    compared = 0
+    for part in located:
+        if not len(open_):
+            break
+        hit = rows_at_keys(part, asked.take(pa.array(open_, pa.int64())), [_VALUE])
+        compared += hit.compared
+        got = hit.at >= 0
+        if got.any():
+            found.append(rows_taken(part, hit.at[got], [_PART]).column(0).combine_chunks())
+            where.append(open_[got])
+        open_ = open_[~got]
+    at = np.full(asked.num_rows, -1, dtype=np.int64)
+    if where:
+        at[np.concatenate(where)] = np.arange(sum(len(each) for each in where), dtype=np.int64)
+    joined = pa.concat_arrays(found) if found else pa.array([], pa.string())
+    names: pa.Array = joined.take(pa.array(at, pa.int64(), mask=at < 0))
+    return names, compared
+
+
 def _routed(names: pa.Array, packs: pa.Table | None) -> pa.Array:
     """each key's part with a packed scope's keys in its pack (the packs index: scope part name, pack), one hash
     lookup over the index (a row a packed scope), never over the table's rows."""
@@ -112,15 +162,15 @@ def keyed_rows(
     schema: pa.Schema,
     *,
     columns: Sequence[str] | None = None,
-    locator: Locator | None = None,
+    located: Sequence[pa.Table] | None = None,
     packs: pa.Table | None = None,
     casts: Mapping[str, str] = EMPTY,
 ) -> KeyedRows:
     """the rows of a copied table whose key ``keys`` names, read from the parts holding those keys alone, each
     searched by key (``arrow_keys.rows_at_keys``) and only the found rows taken, of ``columns`` alone.
 
-    Each key's part is its scope's (``copy_parts.parts_of_keys``; through ``locator`` for a table keyed without its
-    scope column), its pack's for a packed scope (``packs``), or for a per-run table cut in tiers the tier whose runs
+    Each key's part is its scope's (``copy_parts.parts_of_keys``; through ``located``, the locator's parts searched by
+    value, for a table keyed without its scope column), its pack's for a packed scope (``packs``), or for a per-run table cut in tiers the tier whose runs
     hold the key's run (``copy_parts.tier_of``). A key whose part the table does not hold, or whose run no tier
     holds, or with a null in it, is absent, its part never mapped. An asked key named twice finds its row once.
 
@@ -135,8 +185,9 @@ def keyed_rows(
     :ptype schema: pa.Schema
     :param columns: the columns answered, in order; None for every column of ``schema``
     :ptype columns: Sequence[str] | None
-    :param locator: the table's locator, for a table keyed without its scope column
-    :ptype locator: Locator | None
+    :param located: the table's locator parts, each mapped (a scope's locator values, in value order and saying so:
+        ``shared_copy`` writes them so), for a table keyed without its scope column
+    :ptype located: Sequence[pa.Table] | None
     :param packs: the table's packs index (each packed scope's part name, then its pack); None for none
     :ptype packs: pa.Table | None
     :param casts: each key column's SQL type, for a column held as text compared by value (as
@@ -145,7 +196,7 @@ def keyed_rows(
     :return: the rows, the absent keys, and what the read cost
     :rtype: KeyedRows
     :raises KeyError: for a key column ``keys`` lacks, or a column asked that the table does not hold
-    :raises arrow_keys.PartNotInKeyOrderError: for a part asked that does not say it is in key order
+    :raises arrow_keys.PartNotInKeyOrderError: for a part asked, or a locator part, that does not say it is in order
     :raises ValueError: for a table keyed without its scope column and no locator
     """
     key = list(rule.key)
@@ -166,7 +217,12 @@ def keyed_rows(
     # a key with a null names no part (a part's key holds none): absent, and kept out of the part's naming
     searched = np.flatnonzero(valid)
     named = asked if len(searched) == asked.num_rows else asked.take(pa.array(searched, pa.int64()))
-    names = parts_of_keys(rule, named, locator)
+    by_locator = rule.scope_column is not None and rule.scope_column not in named.column_names
+    located_compared = 0
+    if by_locator and located is not None:
+        names, located_compared = _located_names(rule, named, located)
+    else:
+        names = parts_of_keys(rule, named)
     names = _routed(names.combine_chunks() if isinstance(names, pa.ChunkedArray) else names, packs)
     tiers = _tiers(parts) if rule.run_column is not None else {}
     wanted: dict[str, np.ndarray] = {}
@@ -202,4 +258,4 @@ def keyed_rows(
     projected = pa.schema([schema.field(column) for column in answered])
     taken = pa.concat_tables([table.cast(projected) for table in found]) if found else projected.empty_table()
     absent = asked.take(pa.array(np.flatnonzero(at < 0), pa.int64()))
-    return KeyedRows(taken, absent, KeyedCounts(len(wanted), compared, taken.num_rows))
+    return KeyedRows(taken, absent, KeyedCounts(len(wanted), compared, taken.num_rows, located_compared))

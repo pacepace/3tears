@@ -1011,8 +1011,8 @@ def keyed_version_rows(
 ) -> KeyedRows:
     """the rows of ``rule.table`` in ``version`` whose key ``keys`` names, read from the asked keys' parts alone,
     each searched by key (``keyed_parts.keyed_rows``): the version's manifest read for its file names, the table's
-    packs index and, for a table keyed without its scope column, its locator parts mapped (a row a packed scope, a
-    row a locator value), and no other part. Blocking and CPU: in a worker (:func:`keyed_rows_job`). Hold the version
+    packs index (a row a packed scope) and, for a table keyed without its scope column, its locator parts mapped and
+    searched by value, and no other part. Blocking and CPU: in a worker (:func:`keyed_rows_job`). Hold the version
     (a lease) while it runs.
 
     :param root: the store's directory
@@ -1045,7 +1045,9 @@ def keyed_version_rows(
         keys,
         schema,
         columns=columns,
-        locator=_locator_of(files, table) if located else None,
+        located=[_map(path) for _, path in sorted(_parts_of(files, f"{_LOCATED_PREFIX}{table}").items())]
+        if located
+        else None,
         packs=_index_of(files, table) if rule.split else None,
         casts=casts,
     )
@@ -1590,6 +1592,10 @@ def _whole_run_parts(rule: PartRule, merges: _Merges, scopes: pa.Array, runs: pa
 _INDEX: Final = Locator().located.schema
 _INDEX_SCOPE: Final = _INDEX.names[0]
 _INDEX_PACK: Final = _INDEX.names[1]
+#: a locator part's order: by its value, each once (``_write_locator`` writes it so, and ``_Result.write`` marks it),
+#: so a keyed read finds a value's part by binary search over the locator's parts (``keyed_parts``), never a hash of
+#: every value
+_LOCATED_KEY: Final = (_INDEX_SCOPE,)
 
 
 def _index_of(files: Mapping[str, Any], table: str) -> pa.Table:
@@ -1872,7 +1878,7 @@ def _order_marked(rows: pa.Table, key: Sequence[str] | None) -> pa.Table:
 
     :param rows: the part's rows, one chunk a column
     :ptype rows: pa.Table
-    :param key: the table's key; None for a table of the copy's own (a locator, a packs index), never marked
+    :param key: the table's key (a locator's: its value, ``_LOCATED_KEY``); None for a packs index, never marked
     :ptype key: Sequence[str] | None
     :return: the rows, marked or not
     :rtype: pa.Table
@@ -2044,7 +2050,8 @@ class _Result:
         # every array (``_MAX_VERSION_FILES``' why); a pack's scopes, concatenated, were a batch a scope
         held = self.base.get(file_name(table, part))
         rule = self.rules.get(table)
-        marked = _order_marked(rows.combine_chunks(), None if rule is None else rule.key)
+        key = rule.key if rule is not None else _LOCATED_KEY if table.startswith(_LOCATED_PREFIX) else None
+        marked = _order_marked(rows.combine_chunks(), key)
         wrote = self.step({name: stamped(marked, None if held is None else held.path)})
         self.written_bytes += wrote
         self.sizes[(table, part)] = wrote
@@ -2863,7 +2870,9 @@ def _write_locator(
             pc.unique(was.filter(moved).drop_null()).to_pylist()
         )
     for part in sorted(affected):
-        rows = after.located.filter(pc.equal(placed, part))
+        # in value order: a keyed read searches a locator part by value (``_LOCATED_KEY``); a sort of the part's own
+        # values, written only for a part whose values moved
+        rows = after.located.filter(pc.equal(placed, part)).sort_by(_INDEX_SCOPE)
         if rows.num_rows:
             result.write(name, part, rows.combine_chunks())
         else:
