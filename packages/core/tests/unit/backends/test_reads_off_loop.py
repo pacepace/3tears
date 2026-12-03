@@ -28,7 +28,8 @@ from threetears.core.backends.nats_proxy import READ_ON_THREAD_BYTES, NatsProxyL
 from threetears.core.backends.protocol import L3AnswerCutError
 from threetears.core.exceptions import DataLayerUnavailableError
 from threetears.core.keyset import read_keyset_pages
-from threetears.core.testing.loop_lateness import Gap, cpu_gaps_while, longest_hold
+from threetears.core.testing.host_factor import HostFactor, limit_for
+from threetears.core.testing.loop_lateness import CouldNotMeasure, Gap, cpu_gaps_while, longest_hold
 
 #: the 11-03 state that held the loop: 33,786 rows
 _REAL = 33_786
@@ -312,13 +313,21 @@ class TestTheLoopRunsWhileARealSizeKeyedReadIsRead:
         one_pass, statements = await asyncio.to_thread(_read_steps, hub)
         # the old reads ran these steps on the loop, each reply's (up to 10 MB) in one stretch: held 190-215 ms (a
         # 10-core Apple host, 2026-11-16). Whatever a reply's size, the reads hold the loop no longer than a GIL switch
-        # interval, 5 ms. Held is counted in CPU, the loop's turn or the thread it waited on (cpu_gaps_while): a host's
-        # load lengthens the wall time of a gap, never what the process spent in it
-        bound = 0.005
+        # interval, 5 ms, on the reference host (host_factor's: an M4 reads 1.0-1.15 there). Held is counted in CPU,
+        # the loop's turn or the thread it waited on (cpu_gaps_while): a host's load lengthens the wall time of a gap,
+        # never what the process spent in it. But a slower host spends more CPU on the same stretch before the read's
+        # thread lets go of the interpreter lock: CI's fallback (serial on a shared 2-vCPU GitHub runner, where the
+        # same steps took 522.9 ms against 190-215 ms, ~2.5x) read 6.0 ms. So the bound is 5 ms x this host's factor
+        # (capped at 4x); on the reference host it stays 5 ms
+        reference = 0.005
         wall, held = longest_hold(await _read_gaps(hub, kept))
+        bound = limit_for(reference, await asyncio.to_thread(HostFactor().reading))
         assert kept and all(len(read.rows) == _REAL for read in kept)
-        assert held < bound, (
+        said = (
             f"the process spent {held * 1000:.1f} ms of CPU with the loop held ({wall * 1000:.1f} ms of wall) while "
             f"{_REAL:,} rows were read in {statements} statements (the per-reply steps take {one_pass * 1000:.1f} ms "
-            f"of CPU here)"
+            f"of CPU here), against {bound.told()}"
         )
+        if held >= bound.seconds and not bound.judgeable:
+            raise CouldNotMeasure(f"could not measure: this host is past the host factor's cap: {said}")
+        assert held < bound.seconds, said

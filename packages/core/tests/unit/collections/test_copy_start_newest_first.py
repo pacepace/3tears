@@ -1,0 +1,477 @@
+"""A copy that starts from the volume loads each per-run table newest first and works back, in segments bounded by
+size: never the whole table at once.
+
+Why (reports pod restart, a prod P1, 2026-12-01/02): a start loaded every table of the full whole before it served
+(lsf_projections 9,040,089 rows). The owner's design (Pace): "It means we load the newest first and work back / that is
+all", "we can't do a full load", "we loaded in segments based on size not on states"; serving early is fine "as long as
+the state data isn't partial"; stale is OK, missing is a P0.
+
+The world: two per-run tables (``FollowedTable.runs``) and one with no run column, three states, a part a state on the
+volume. A run's number does not order runs by time (its ``data_time`` does). ``lsf``: two offices' runs a state, office
+A's over geos 0-99, office B's over geos 100-159; the oldest of office B's runs also holds geos 160-169, which no other
+run does, so that old run holds those keys' newest rows. ``feed``: every run over the same 40 items. ``places``: no run
+column, loaded whole in the first step. Nothing is committed after the full, and nothing is read from L3.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import logging
+from collections.abc import Iterator, Sequence
+from pathlib import Path
+from types import SimpleNamespace
+from typing import Any
+
+import pytest
+
+pa = pytest.importorskip("pyarrow")
+pc = pytest.importorskip("pyarrow.compute")
+
+import numpy as np  # noqa: E402
+
+import threetears.core.collections.copy_follower as copy_follower  # noqa: E402
+from packages.core.tests.copy_workers_support import COPY_WORKERS  # noqa: E402
+from threetears.core.collections import CollectionRegistry  # noqa: E402
+from threetears.core.collections.copy_follower import CopyFollower, FollowedTable, PartialStamp  # noqa: E402
+from threetears.core.collections.epoch_change import EpochChange, EpochWalk, walk_by_count  # noqa: E402
+from threetears.core.collections.schema_backed import (  # noqa: E402
+    BIGINT_TYPE,
+    DATETIMETZ_TYPE,
+    STRING_TYPE,
+    Column,
+    rail_arrow_types,
+)
+from threetears.core.collections.volume_fulls import (  # noqa: E402
+    FullTable,
+    VolumeFulls,
+    current_full_manifest,
+    publish_full_manifest,
+    write_full_part,
+)
+from threetears.core.shared_arrow import read_version  # noqa: E402
+from threetears.core.testing.published_copy import SharedCopy  # noqa: E402
+
+_SCOPE = ("state", "state:")
+_LSF = FollowedTable(
+    name="lsf",
+    key=("state", "run_id", "geo_id"),
+    columns=(
+        Column(name="state", column_type=STRING_TYPE),
+        Column(name="run_id", column_type=BIGINT_TYPE),
+        Column(name="geo_id", column_type=BIGINT_TYPE),
+        Column(name="data_time", column_type=DATETIMETZ_TYPE),
+        Column(name="votes", column_type=BIGINT_TYPE),
+    ),
+    scope=_SCOPE,
+    delta_files=True,
+    runs=("run_id", "data_time"),
+)
+_FEED = FollowedTable(
+    name="feed",
+    key=("state", "run_id", "item"),
+    columns=(
+        Column(name="state", column_type=STRING_TYPE),
+        Column(name="run_id", column_type=BIGINT_TYPE),
+        Column(name="item", column_type=BIGINT_TYPE),
+        Column(name="data_time", column_type=DATETIMETZ_TYPE),
+        Column(name="note", column_type=BIGINT_TYPE),
+    ),
+    scope=_SCOPE,
+    delta_files=True,
+    runs=("run_id", "data_time"),
+)
+_PLACES = FollowedTable(
+    name="places",
+    key=("state", "geo_id"),
+    columns=(
+        Column(name="state", column_type=STRING_TYPE),
+        Column(name="geo_id", column_type=BIGINT_TYPE),
+        Column(name="name", column_type=BIGINT_TYPE),
+    ),
+    scope=_SCOPE,
+    delta_files=True,
+)
+_TABLES = (_LSF, _FEED, _PLACES)
+_PER_RUN = (_LSF, _FEED)
+
+_STATES = ("S0", "S1", "S2")
+_RUNS = 8
+#: each run's minute by its place: a run's number never orders it by time
+_MINUTES = (50, 10, 70, 80, 20, 30, 40, 60)
+#: a step's bound, scaled down with the world: the start reads the module's value
+_BOUND = 150
+
+
+@pytest.fixture(autouse=True)
+def _volume(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Iterator[Path]:
+    monkeypatch.setenv("THREETEARS_DELTA_FILES_DIR", str(tmp_path))
+    monkeypatch.setattr(copy_follower, "START_SEGMENT_ROWS", _BOUND)
+    yield tmp_path
+
+
+def _minute(state: int, run: int) -> int:
+    """a run's minute: each state's runs in another order by number."""
+    return _MINUTES[(run + state) % _RUNS]
+
+
+def _at(minute: int) -> str:
+    return f"2026-11-03T{20 + minute // 60:02d}:{minute % 60:02d}:00.000000+00:00"
+
+
+def _schema(table: FollowedTable) -> Any:
+    return pa.schema(list(rail_arrow_types(table.columns).items()))
+
+
+def _lsf_rows(state: int) -> Any:
+    """a state's runs of ``lsf``: odd runs office A (geos 0-99), even runs office B (geos 100-159), and office B's
+    oldest run also geos 160-169."""
+    b_runs = [run for run in range(1, _RUNS + 1) if run % 2 == 0]
+    oldest_b = min(b_runs, key=lambda run: _minute(state, run))
+    pieces = []
+    for run in range(1, _RUNS + 1):
+        geos = np.arange(0, 100) if run % 2 else np.arange(100, 160)
+        if run == oldest_b:
+            geos = np.concatenate([geos, np.arange(160, 170)])
+        pieces.append(
+            pa.table(
+                {
+                    "state": pa.array(np.full(len(geos), _STATES[state])),
+                    "run_id": pa.array(np.full(len(geos), run, dtype=np.int64)),
+                    "geo_id": pa.array(geos.astype(np.int64)),
+                    "data_time": pa.array([_at(_minute(state, run))] * len(geos)),
+                    "votes": pa.array(geos.astype(np.int64) + run * 1_000),
+                }
+            ).cast(_schema(_LSF))
+        )
+    return pa.concat_tables(pieces)
+
+
+def _feed_rows(state: int) -> Any:
+    pieces = []
+    for run in range(1, _RUNS + 1):
+        items = np.arange(40, dtype=np.int64)
+        pieces.append(
+            pa.table(
+                {
+                    "state": pa.array(np.full(40, _STATES[state])),
+                    "run_id": pa.array(np.full(40, run, dtype=np.int64)),
+                    "item": pa.array(items),
+                    "data_time": pa.array([_at(_minute(state, run))] * 40),
+                    "note": pa.array(items + run),
+                }
+            ).cast(_schema(_FEED))
+        )
+    return pa.concat_tables(pieces)
+
+
+def _places_rows(state: int) -> Any:
+    geos = np.arange(170, dtype=np.int64)
+    return pa.table(
+        {"state": pa.array(np.full(170, _STATES[state])), "geo_id": pa.array(geos), "name": pa.array(geos * 7)}
+    ).cast(_schema(_PLACES))
+
+
+_ROWS = {"lsf": _lsf_rows, "feed": _feed_rows, "places": _places_rows}
+
+
+def _truth(table: str) -> Any:
+    return pa.concat_tables([_ROWS[table](state) for state in range(len(_STATES))])
+
+
+def _newest_runs(table: FollowedTable) -> set[tuple[str, int]]:
+    """each (state, run) holding some key's newest row, by its time: what the first step must hold whole."""
+    rows = _truth(table.name)
+    rest = [column for column in table.key if column != "run_id"]
+    newest = rows.group_by(rest).aggregate([("data_time", "max")])
+    joined = rows.join(newest, rest)
+    held = joined.filter(pc.equal(joined["data_time"], joined["data_time_max"]))
+    return set(zip(held["state"].to_pylist(), held["run_id"].to_pylist(), strict=True))
+
+
+class _L3:
+    """L3, never read: every statement counted."""
+
+    def __init__(self) -> None:
+        self.statements = 0
+
+    async def answers_from_yugabyte(self) -> bool:
+        return False
+
+    async def fetch(self, sql: str, *params: Any) -> list[dict[str, Any]]:
+        if not sql.startswith("SELECT version()"):
+            self.statements += 1
+        return []
+
+
+class _Log:
+    """the tables' write generation: nothing committed after the full."""
+
+    async def current(self, table: str) -> str:
+        return "inc:1"
+
+    async def change(self, table_name: str, token: str) -> EpochChange | None:
+        return None
+
+    async def changes_of(self, table_name: str, tokens: Sequence[str]) -> tuple[EpochChange | None, ...]:
+        return tuple(None for _ in tokens)
+
+    async def changes_after(self, table_name: str, after: str, upto: str) -> EpochWalk:
+        return await walk_by_count(self, table_name, after, upto)
+
+
+class _Scopes:
+    def __init__(self) -> None:
+        self.epochs = {f"state:{state}": 1 for state in _STATES}
+
+    async def settled(self) -> Any:
+        return SimpleNamespace(version=1, epochs=dict(self.epochs), pending=frozenset())
+
+
+def _full(volume: Path) -> None:
+    """the writer's full: a part a state of each table, every part at inc:1. Blocking: the test's setup."""
+    tables = {}
+    for table in _TABLES:
+        parts = tuple(
+            write_full_part(
+                volume, table.name, f"state:{_STATES[state]}", _ROWS[table.name](state), "inc:1", key=table.key
+            )
+            for state in range(len(_STATES))
+        )
+        tables[table.name] = FullTable(version="inc:1", parts=parts)
+    publish_full_manifest(volume, term=1, tables=tables)
+
+
+class _Steps(logging.Handler):
+    """the rows each step of the start staged (a segment's line's ``segment_rows``)."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.rows: list[tuple[str, int]] = []
+
+    def emit(self, record: logging.LogRecord) -> None:
+        extra = getattr(record, "extra_data", None)
+        if isinstance(extra, dict) and "segment_rows" in extra:
+            self.rows.append((str(extra["table"]), int(extra["segment_rows"])))
+
+
+class _World:
+    def __init__(self, volume: Path) -> None:
+        self.volume = volume
+        self.l3, self.log, self.lock = _L3(), _Log(), _Scopes()
+        self.shared = SharedCopy(list(_TABLES))
+        registry = CollectionRegistry()
+        for table in _TABLES:
+            registry.follow_generation(table.name)
+        self.follower = CopyFollower(
+            registry,
+            list(_TABLES),
+            self.shared.copy,
+            self.l3,
+            settled=self.lock.settled,
+            generation=self.log.current,
+            changes=self.log,
+            page_size=50_000,
+            stamp_table="scope_epochs",
+            fulls=VolumeFulls(volume, list(_TABLES), poll_seconds=0.01),
+            drift_workers=COPY_WORKERS,
+            queries=self.shared.queries,
+        )
+        self.steps = _Steps()
+        self.loggers = [logging.getLogger(copy_follower.__name__), logging.getLogger(VolumeFulls.__module__)]
+        self.levels = [logger.level for logger in self.loggers]
+
+    async def __aenter__(self) -> _World:
+        await asyncio.to_thread(_full, self.volume)
+        for logger in self.loggers:
+            logger.addHandler(self.steps)
+            logger.setLevel(logging.INFO)
+        self.follower.register()
+        await self.shared.started()
+        await self.follower.start()
+        return self
+
+    async def __aexit__(self, *_: object) -> None:
+        for logger, level in zip(self.loggers, self.levels, strict=True):
+            logger.removeHandler(self.steps)
+            logger.setLevel(level)
+        self.follower.stop()
+        await self.shared.close()
+
+    def held(self) -> dict[str, Any]:
+        """each table's rows as the copy's current version holds them (what a reader reads)."""
+        current = self.shared.store.current
+        assert current is not None
+        with read_version(self.shared.store.root, current.name) as mapped:
+            return {table.name: mapped.tables[table.name].combine_chunks() for table in _TABLES}
+
+    def caught_up(self, caught: bool) -> bool:
+        status = self.follower.status()
+        stamp = status.stamp
+        return (
+            caught
+            and not isinstance(stamp, PartialStamp)
+            and getattr(stamp, "epochs", None) == self.lock.epochs
+            and not status.pending
+        )
+
+
+def _run_rows(rows: Any) -> dict[tuple[str, int], int]:
+    """each (state, run)'s rows held (a test's look, per run)."""
+    counted = rows.group_by(["state", "run_id"]).aggregate([("run_id", "count")])
+    return {
+        (state, run): count
+        for state, run, count in zip(
+            counted["state"].to_pylist(),
+            counted["run_id"].to_pylist(),
+            counted["run_id_count"].to_pylist(),
+            strict=True,
+        )
+    }
+
+
+def _keys(rows: Any, table: FollowedTable) -> set[tuple[Any, ...]]:
+    return set(zip(*(rows[column].to_pylist() for column in table.key), strict=True))
+
+
+async def test_a_start_loads_each_states_newest_runs_first_then_works_back_by_time_in_bounded_segments(
+    _volume: Path,
+) -> None:
+    """Flips if a start from the volume loads a per-run table whole before readers are let in, lets readers in before
+    every state's newest run of every key is held whole, back fills older runs other than newest to oldest by their
+    time, stages more than START_SEGMENT_ROWS in any step, ever takes a served row away, or ends without every run."""
+    async with _World(_volume) as world:
+        truth = {table.name: _truth(table.name) for table in _TABLES}
+        whole = {table.name: _run_rows(truth[table.name]) for table in _PER_RUN}
+        # (a) readers are let in (the start returned): every key's newest run of every state, whole; nothing older
+        first = world.held()
+        assert first["places"].num_rows == truth["places"].num_rows
+        for table in _PER_RUN:
+            newest = _newest_runs(table)
+            held = _run_rows(first[table.name])
+            assert {run: held.get(run, 0) for run in newest} == {run: whole[table.name][run] for run in newest}, (
+                f"{table.name}: a state's newest run is missing or partial once readers are let in"
+            )
+            older = {run: count for run, count in held.items() if run not in newest}
+            assert not older, (
+                f"{table.name}: the start held {sum(older.values())} rows of {len(older)} older runs before readers "
+                f"were let in: a full load, not newest first ({first[table.name].num_rows} of "
+                f"{truth[table.name].num_rows} rows)"
+            )
+        # then the back fill, a step a pass, while the copy serves
+        seen = [first]
+        for _ in range(200):
+            caught = await world.follower.catch_up()
+            seen.append(world.held())
+            if world.caught_up(caught):
+                break
+        assert world.l3.statements == 0
+        # (e) every run held at the end, each row as the full holds it
+        for table in _TABLES:
+            assert seen[-1][table.name].num_rows == truth[table.name].num_rows, f"{table.name} never held every run"
+            assert _keys(seen[-1][table.name], table) == _keys(truth[table.name], table)
+        # (c) no step staged more than the bound, and the per-run tables took more than one step
+        assert world.steps.rows, "no step of the start said how many rows it staged"
+        over = [step for step in world.steps.rows if step[1] > _BOUND]
+        assert not over, f"steps past the bound {_BOUND}: {over}"
+        for table in _PER_RUN:
+            assert sum(1 for name, _ in world.steps.rows if name == table.name) > 1
+        for before, after in zip(seen, seen[1:], strict=False):
+            for table in _PER_RUN:
+                grown = after[table.name].num_rows - before[table.name].num_rows
+                assert grown <= _BOUND, f"{table.name}: one back fill step applied {grown} rows (bound {_BOUND})"
+        # (d) no served row ever went away
+        for before, after in zip(seen, seen[1:], strict=False):
+            for table in _TABLES:
+                lost = _keys(before[table.name], table) - _keys(after[table.name], table)
+                assert not lost, f"{table.name}: {len(lost)} served rows went away between steps"
+
+        # (b) the older runs arrived newest to oldest by their time (a run cut by the bound arrives over steps)
+        def minute(run: tuple[str, int]) -> int:
+            return _minute(_STATES.index(run[0]), run[1])
+
+        for table in _PER_RUN:
+            started = set(_run_rows(seen[0][table.name]))
+            arrived: list[tuple[str, int]] = []
+            for version in seen[1:]:
+                new = [run for run in _run_rows(version[table.name]) if run not in arrived and run not in started]
+                arrived.extend(sorted(new, key=minute, reverse=True))
+            minutes = [minute(run) for run in arrived]
+            assert minutes == sorted(minutes, reverse=True), (
+                f"{table.name}: older runs arrived out of time order: {list(zip(arrived, minutes, strict=True))}"
+            )
+            assert len(arrived) + len(_newest_runs(table)) == len(whole[table.name])
+
+
+def _swept_lsf(volume: Path) -> None:
+    """a newer full that wrote ``lsf``'s parts again (the same rows, new files), and the sweep of the old ones: what a
+    fold and the cleanup after it leave while a copy is still back filling from the old parts. Blocking: on a thread."""
+    manifest = current_full_manifest(volume)
+    assert manifest is not None
+    old = manifest.tables[_LSF.name]
+    parts = tuple(
+        write_full_part(volume, _LSF.name, f"state:{_STATES[state]}", _lsf_rows(state), "inc:1", key=_LSF.key)
+        for state in range(len(_STATES))
+    )
+    publish_full_manifest(
+        volume, term=1, tables={**manifest.tables, _LSF.name: FullTable(version="inc:1", parts=parts)}
+    )
+    for part in old.parts:
+        for file in part.own_files():
+            (volume / file).unlink()
+
+
+class _Swept(logging.Handler):
+    """the back fill's lines saying it met a part a newer full swept."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.tables: list[str] = []
+
+    def emit(self, record: logging.LogRecord) -> None:
+        extra = getattr(record, "extra_data", None)
+        if "a newer full swept" in record.getMessage() and isinstance(extra, dict):
+            self.tables.append(str(extra.get("table")))
+
+
+async def test_a_back_fill_whose_parts_a_newer_full_swept_plans_again_and_ends_holding_every_row(
+    _volume: Path,
+) -> None:
+    """Flips if a back fill that meets a part a newer full swept from the volume (CopyFollower._replan) fails its
+    passes, ends short of any row the full holds, takes a served row away, or lets a reader see a state's newest run
+    partial: its runs still to load are taken from the newer full's part of the same state."""
+    swept = _Swept()
+    logger = logging.getLogger(copy_follower.__name__)
+    logger.addHandler(swept)
+    try:
+        async with _World(_volume) as world:
+            truth = {table.name: _truth(table.name) for table in _TABLES}
+            newest = _run_rows(truth["lsf"])
+            newest = {run: newest[run] for run in _newest_runs(_LSF)}
+            seen = [world.held()]
+            # one step of the back fill from the old parts, then the newer full and the sweep of lsf's old parts
+            await world.follower.catch_up()
+            seen.append(world.held())
+            assert "back filling" in world.follower.status().detail, "the back fill ended before the sweep"
+            await asyncio.to_thread(_swept_lsf, _volume)
+            for _ in range(200):
+                caught = await world.follower.catch_up()
+                seen.append(world.held())
+                if world.caught_up(caught):
+                    break
+            assert swept.tables and set(swept.tables) == {"lsf"}, (
+                f"the back fill never met a swept part: {swept.tables}"
+            )
+            for table in _TABLES:
+                assert seen[-1][table.name].num_rows == truth[table.name].num_rows, (
+                    f"{table.name}: {seen[-1][table.name].num_rows} rows held, the full holds {truth[table.name].num_rows}"
+                )
+                assert _keys(seen[-1][table.name], table) == _keys(truth[table.name], table)
+            for version in seen:
+                held = _run_rows(version["lsf"])
+                assert {run: held.get(run, 0) for run in newest} == newest, "a state's newest run was served partial"
+            for before, after in zip(seen, seen[1:], strict=False):
+                for table in _TABLES:
+                    lost = _keys(before[table.name], table) - _keys(after[table.name], table)
+                    assert not lost, f"{table.name}: {len(lost)} served rows went away between steps"
+    finally:
+        logger.removeHandler(swept)
