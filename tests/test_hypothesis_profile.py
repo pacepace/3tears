@@ -52,8 +52,9 @@ def test_a_test_without_hypothesis_is_not_declared(request: pytest.FixtureReques
 
 
 def test_hypothesis_keeps_its_state_outside_the_checkout() -> None:
-    """the root conftest names a storage directory outside the repository, so no run replays what an earlier one left
-    in the checkout's ``.hypothesis/``: the examples database, the constants cache and every other store live there."""
+    """the root conftest names a storage directory outside the repository, so Hypothesis's state (the examples
+    database, the constants cache, every other store) is no longer tool state in the checkout. It still persists, in a
+    directory every checkout on the machine shares."""
     examples = storage_directory("examples", intent_to_write=False).path.resolve()
     assert not examples.is_relative_to(_REPO_ROOT), examples
     assert examples.parent == Path(os.environ["HYPOTHESIS_STORAGE_DIRECTORY"]).resolve()

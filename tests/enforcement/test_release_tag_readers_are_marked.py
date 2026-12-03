@@ -13,19 +13,26 @@ fails or, worse, reads "no tag" and passes. So:
 - a ``release_tags`` test carries no mark that another suite owns (``integration``, ``loop_timing``, ``docker``,
   ``secrets``), which the ``release`` suite deselects and so would run it nowhere.
 
-**What counts as a tag reader.** Computed, not listed: a function of ``packages/evals/scripts`` that reaches
-``public_surface._git`` (every git call there reads a tag or a tagged tree of this checkout), and a function of
-``threetears.enforcement.release`` that reaches ``release_tags`` (it takes the repository's root, so a call counts
-only when an argument derives from the test module's own ``__file__``: the release tool's own tests read scratch
-repos under ``tmp_path``, which ship nothing). A test reaches a reader through its own body, a function or method of
-its module it calls, or a fixture of its module it requests; a fixture from a conftest is not followed. The read is
-static, so it errs wide: a test that stubs the git call out still counts, and the mark costs it only its place in
-the unit suite.
+**What counts as a tag reader.** Computed, not listed, from the three places that list tags:
+
+- a function of ``packages/evals/scripts`` that reaches ``public_surface._git`` (every git call there reads a tag or
+  a tagged tree of this checkout, whatever its arguments);
+- a function of ``scripts/check_changelog.py`` that reaches ``version_tags``, and one of
+  ``threetears.enforcement.release`` that reaches ``release_tags``. These take the repository's root, so a call
+  counts only when an argument derives from the test module's own ``__file__``: their own tests read scratch repos
+  under ``tmp_path``, which ship nothing.
+
+A test module reaches a script through a name bound to it: ``load_script("<script>.py")``, an import, or a loader of
+its own whose call, body or the constants it names spell ``<script>.py``. A test reaches a reader through its own
+body, a function or method of its module it calls, or a fixture of its module it requests; a fixture from a conftest
+is not followed. The read is static, so it errs wide: a test that stubs the git call out still counts, and the mark
+costs it only its place in the unit suite.
 """
 
 from __future__ import annotations
 
 import ast
+import functools
 import importlib.util
 import tomllib
 from collections.abc import Iterable
@@ -37,6 +44,7 @@ from threetears.enforcement.common.scan_cache import file_facts
 _REPO_ROOT = Path(__file__).resolve().parents[2]
 _MANIFEST = _REPO_ROOT / ".testament.toml"
 _EVALS_SCRIPTS = _REPO_ROOT / "packages" / "evals" / "scripts"
+_CHANGELOG_SCRIPT = _REPO_ROOT / "scripts" / "check_changelog.py"
 _RELEASE_SOURCE = _REPO_ROOT / "packages" / "enforcement" / "src" / "threetears" / "enforcement" / "release"
 _RELEASE_PACKAGE = "threetears.enforcement.release"
 _MARK = "release_tags"
@@ -105,13 +113,25 @@ def _reaching(modules: dict[str, ast.Module], seed: tuple[str, str]) -> set[tupl
     return found
 
 
+def _by_script(found: set[tuple[str, str]]) -> dict[str, frozenset[str]]:
+    by_script: dict[str, set[str]] = {}
+    for script, name in found:
+        by_script.setdefault(script, set()).add(name)
+    return {script: frozenset(names) for script, names in by_script.items()}
+
+
 def _evals_readers() -> dict[str, frozenset[str]]:
-    """each evals dev script's stem -> its functions that read a tag of this checkout."""
+    """each evals dev script's stem -> its functions that read a tag of this checkout, whatever their arguments."""
     modules = {path.stem: ast.parse(path.read_text(encoding="utf-8")) for path in sorted(_EVALS_SCRIPTS.glob("*.py"))}
-    by_module: dict[str, set[str]] = {}
-    for module, name in _reaching(modules, ("public_surface", "_git")):
-        by_module.setdefault(module, set()).add(name)
-    return {module: frozenset(names) for module, names in by_module.items()}
+    return _by_script(_reaching(modules, ("public_surface", "_git")))
+
+
+def _changelog_readers() -> dict[str, frozenset[str]]:
+    """``check_changelog``'s functions that read the release tags of the repository whose root they are handed."""
+    stem = _CHANGELOG_SCRIPT.stem
+    return _by_script(
+        _reaching({stem: ast.parse(_CHANGELOG_SCRIPT.read_text(encoding="utf-8"))}, (stem, "version_tags"))
+    )
 
 
 def _release_readers() -> frozenset[str]:
@@ -126,19 +146,33 @@ def _release_readers() -> frozenset[str]:
 
 
 class _Readers:
-    """the tag readers a test module can reach: the evals scripts' by stem, and the release tool's by name."""
+    """the tag readers a test module can reach.
 
-    def __init__(self, evals: dict[str, frozenset[str]], release: frozenset[str]) -> None:
-        self.evals = evals
+    :ivar bound: script stem -> readers of this checkout's tags whatever their arguments
+    :ivar rooted: script stem -> readers of the tags of the repository whose root they are handed
+    :ivar release: the release tool's readers by name, each handed a root
+    """
+
+    def __init__(
+        self, bound: dict[str, frozenset[str]], rooted: dict[str, frozenset[str]], release: frozenset[str]
+    ) -> None:
+        self.bound = bound
+        self.rooted = rooted
         self.release = release
+
+    @property
+    def scripts(self) -> frozenset[str]:
+        """every script stem holding a reader."""
+        return frozenset({*self.bound, *self.rooted})
 
     def mentioned_in(self, text: str) -> bool:
         """whether a module's text names a module holding a reader: the only files worth parsing."""
-        return _RELEASE_PACKAGE in text or any(stem in text for stem in self.evals)
+        return _RELEASE_PACKAGE in text or any(stem in text for stem in self.scripts)
 
 
+@functools.cache
 def _readers() -> _Readers:
-    return _Readers(_evals_readers(), _release_readers())
+    return _Readers(_evals_readers(), _changelog_readers(), _release_readers())
 
 
 # --- a test module's reads --------------------------------------------------------------------------------------
@@ -200,28 +234,50 @@ def _uses(key: str, function: ast.FunctionDef | ast.AsyncFunctionDef, defined: I
     return found
 
 
+def _strings(node: ast.AST) -> set[str]:
+    return {sub.value for sub in ast.walk(node) if isinstance(sub, ast.Constant) and isinstance(sub.value, str)}
+
+
+def _script_loaded_by(call: ast.Call, tree: ast.Module, scripts: Iterable[str]) -> str | None:
+    """the reader script a module-level call loads, when the call spells ``<script>.py``: in its arguments, or in the
+    body of the module's own loader it calls and the module-level constants that body names."""
+    spelled = _strings(call)
+    if isinstance(call.func, ast.Name):
+        loader = next((n for n in tree.body if isinstance(n, _FUNCTION) and n.name == call.func.id), None)
+        if loader is not None:
+            spelled |= _strings(loader)
+            named = {n.id for n in ast.walk(loader) if isinstance(n, ast.Name)}
+            for node in tree.body:
+                if isinstance(node, ast.Assign) and any(
+                    isinstance(t, ast.Name) and t.id in named for t in node.targets
+                ):
+                    spelled |= _strings(node.value)
+    return next((script for script in sorted(scripts) if any(s.endswith(f"{script}.py") for s in spelled)), None)
+
+
 def _tag_reads(tree: ast.Module, readers: _Readers) -> tuple[set[str], list[int]]:
-    """the tests of a module that reach a tag reader (``test_x`` or ``TestY::test_z``), and the lines of any read made
-    at import."""
-    aliases: dict[str, str] = {}  # a name bound to an evals script -> its stem
-    bare: dict[str, str] = {}  # a reader imported by name -> "evals" | "release"
+    """the tests of a module that reach a tag reader (``test_x`` or ``TestY::test_z``, the ones pytest collects), and
+    the lines of any read made at import."""
+    aliases: dict[str, str] = {}  # a name bound to a reader script -> its stem
+    bare: dict[str, str] = {}  # a reader imported by name -> "bound" | "rooted"
     for node in tree.body:
         if isinstance(node, ast.Assign) and isinstance(node.value, ast.Call):
-            loader, args = node.value.func, node.value.args
-            if isinstance(loader, ast.Name) and loader.id == "load_script" and args:
-                if isinstance(args[0], ast.Constant) and isinstance(args[0].value, str):
-                    for target in node.targets:
-                        if isinstance(target, ast.Name):
-                            aliases[target.id] = args[0].value.removesuffix(".py")
+            script = _script_loaded_by(node.value, tree, readers.scripts)
+            if script is not None:
+                for target in node.targets:
+                    if isinstance(target, ast.Name):
+                        aliases[target.id] = script
         elif isinstance(node, ast.ImportFrom) and node.module:
             for alias in node.names:
-                if alias.name in readers.evals.get(node.module, ()):
-                    bare[alias.asname or alias.name] = "evals"
+                if alias.name in readers.bound.get(node.module, ()):
+                    bare[alias.asname or alias.name] = "bound"
+                elif alias.name in readers.rooted.get(node.module, ()):
+                    bare[alias.asname or alias.name] = "rooted"
                 elif node.module.startswith(_RELEASE_PACKAGE) and alias.name in readers.release:
-                    bare[alias.asname or alias.name] = "release"
+                    bare[alias.asname or alias.name] = "rooted"
         elif isinstance(node, ast.Import):
             for alias in node.names:
-                if alias.name in readers.evals:
+                if alias.name in readers.scripts:
                     aliases[alias.asname or alias.name] = alias.name
     if not aliases and not bare:
         return set(), []
@@ -233,9 +289,13 @@ def _tag_reads(tree: ast.Module, readers: _Readers) -> tuple[set[str], list[int]
         if isinstance(callee, ast.Name):
             family = bare.get(callee.id)
         elif isinstance(callee, ast.Attribute) and isinstance(callee.value, ast.Name) and callee.value.id in aliases:
-            family = "evals" if callee.attr in readers.evals.get(aliases[callee.value.id], ()) else None
-        if family != "release":
-            return family == "evals"
+            script = aliases[callee.value.id]
+            if callee.attr in readers.bound.get(script, ()):
+                family = "bound"
+            elif callee.attr in readers.rooted.get(script, ()):
+                family = "rooted"
+        if family != "rooted":
+            return family == "bound"
         arguments = [*call.args, *(keyword.value for keyword in call.keywords)]
         return any(isinstance(n, ast.Name) and n.id in checkout for argument in arguments for n in ast.walk(argument))
 
@@ -255,7 +315,13 @@ def _tag_reads(tree: ast.Module, readers: _Readers) -> tuple[set[str], list[int]
             if key not in reaching and used & reaching:
                 reaching.add(key)
                 grew = True
-    return {key for key in reaching if key.rpartition("::")[2].startswith("test")}, at_import
+    return {key for key in reaching if _collected(key)}, at_import
+
+
+def _collected(key: str) -> bool:
+    """whether pytest collects the definition: a ``test*`` function, or a ``test*`` method of a ``Test*`` class."""
+    owner, _, name = key.rpartition("::")
+    return name.startswith("test") and (not owner or owner.startswith("Test"))
 
 
 # --- the tree ---------------------------------------------------------------------------------------------------
@@ -273,16 +339,19 @@ def _marks_of_each_test(path: Path, tree: ast.Module) -> dict[str, frozenset[str
     return {test: frozenset(marks) for test, marks in _MARK_READER.marks_by_test(tree).items()}
 
 
+@functools.cache
 def _marks_by_file() -> dict[str, dict[str, frozenset[str]]]:
     """each test file's tests and their marks, repo-relative, kept on disk by the file's bytes."""
     facts = file_facts(_marks_of_each_test, _test_files(), root=_REPO_ROOT)
     return {path.relative_to(_REPO_ROOT).as_posix(): marks for path, marks in facts.items()}
 
 
+@functools.cache
 def _reads_by_file() -> dict[str, tuple[set[str], list[int]]]:
     """each test file that reads a tag: its reading tests and any read at import, repo-relative.
 
-    Not kept on disk by the file's bytes: what reads depends on the readers' modules too.
+    Not kept on disk by the file's bytes: what reads depends on the readers' modules too. Walked once a process, for
+    every test here that reads it.
     """
     readers = _readers()
     found: dict[str, tuple[set[str], list[int]]] = {}
@@ -332,6 +401,13 @@ def test_the_walk_finds_the_readers_it_must_and_not_the_release_tool_s_scratch_r
         "test_a_corpus_a_tagged_tree_holds_is_refused_by_name"
         in (reads["packages/evals/tests/test_regenerate_core_fixtures.py"][0])
     )
+    # through check_changelog, loaded by the module's own loader, handed this checkout's root
+    assert (
+        "TestTheGate::test_the_check_reads_the_ledger_the_caller_gate_reads"
+        in (reads["tests/enforcement/test_changelog_names_consumer_changes.py"][0])
+    )
+    # the same module's scratch-repo tests are not
+    assert len(reads["tests/enforcement/test_changelog_names_consumer_changes.py"][0]) == 1
     assert not any(path.startswith("packages/enforcement/tests/release/") for path in reads), sorted(reads)
 
 
@@ -366,6 +442,29 @@ def test_a_scratch_repo(tmp_path: Path) -> None:
 
 def test_no_tag() -> None:
     assert surface.newest_release_tag(["v1.0.0"], "1.0.0") == "v1.0.0"
+
+
+_SCRIPT = _ROOT / "scripts" / "check_changelog.py"
+
+
+def _load():
+    return load_from(_SCRIPT)
+
+
+_CHECK = _load()
+
+
+def test_through_its_own_loader() -> None:
+    assert _CHECK.version_tags(_ROOT)
+
+
+def test_a_changelog_scratch_repo(tmp_path: Path) -> None:
+    assert not _CHECK.version_tags(tmp_path)
+
+
+class _Helper:
+    def test_not_collected(self) -> None:
+        assert release_tags(_ROOT)
 """
 
 
@@ -374,10 +473,11 @@ def test_an_unmarked_reader_trips_the_walk() -> None:
     function of the same script do not count."""
     source = ast.parse(_UNMARKED_READER)
     tests, at_import = _tag_reads(source, _readers())
-    assert tests == {"test_through_a_fixture", "test_through_a_helper"}
+    assert tests == {"test_through_a_fixture", "test_through_a_helper", "test_through_its_own_loader"}
     assert at_import == []
     marks = _MARK_READER.marks_by_test(source)
-    assert sorted(test for test in tests if _MARK not in marks[test]) == ["test_through_a_fixture"]
+    unmarked = sorted(test for test in tests if _MARK not in marks[test])
+    assert unmarked == ["test_through_a_fixture", "test_through_its_own_loader"]
 
 
 def test_a_read_at_import_is_found() -> None:

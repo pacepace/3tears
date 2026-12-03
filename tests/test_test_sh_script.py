@@ -96,6 +96,7 @@ def _run(
     testament: bool = True,
     env: dict[str, str] | None = None,
     testament_exit: int = 0,
+    suite_exits: dict[str, int] | None = None,
 ) -> _Run:
     """Run the staged script with recording stand-ins for ``uv`` and, optionally, ``testament``.
 
@@ -109,6 +110,8 @@ def _run(
     :ptype env: dict[str, str] | None
     :param testament_exit: the exit status the ``testament`` stand-in returns
     :ptype testament_exit: int
+    :param suite_exits: the exit status of ``testament run --suite <name>`` by suite, in place of ``testament_exit``
+    :ptype suite_exits: dict[str, int] | None
     :return: what the run did
     :rtype: _Run
     """
@@ -118,9 +121,11 @@ def _run(
     calls.unlink(missing_ok=True)
     for name in ("uv", "testament") if testament else ("uv",):
         stand_in = bin_dir / name
-        stand_in.write_text(
-            _RECORDER.format(calls=calls, end=_END_OF_CALL, code=testament_exit if name == "testament" else 0)
-        )
+        script = _RECORDER.format(calls=calls, end=_END_OF_CALL, code=testament_exit if name == "testament" else 0)
+        if name == "testament" and suite_exits:
+            cases = "".join(f'    "run --suite {suite}") exit {code} ;;\n' for suite, code in suite_exits.items())
+            script = script.replace("\nexit ", f'\ncase "$1 $2 $3" in\n{cases}esac\nexit ', 1)
+        stand_in.write_text(script)
         stand_in.chmod(0o755)
     # the mark reader's interpreter (test.sh runs scripts/integration_marks.py), wherever this host keeps it
     python = shutil.which("python3")
@@ -458,8 +463,63 @@ class TestTheReleaseSuiteRunsWhereTheUnitSuiteDoes:
         run = _run(repo, ["core", _EVALS_FILE, f"{marked}::test_tag", "-q"])
         assert run.calls == (
             (*_POOL, "--", _EVALS_FILE, f"{marked}::test_tag", "-q"),
-            ("testament", "run", "--suite", "release", "--", _EVALS_FILE, f"{marked}::test_tag", "-q"),
+            ("testament", "run", "--suite", "release", "--", f"{marked}::test_tag", "-q"),
         )
+
+    def test_only_the_marked_files_among_named_ones_reach_the_release_suite(self, repo: Path, marked: str) -> None:
+        """the unmarked file is the unit suite's alone: the release suite would collect it only to deselect it.
+
+        :param repo: the miniature repo root
+        :ptype repo: Path
+        :param marked: the marked file
+        :ptype marked: str
+        :return: nothing
+        :rtype: None
+        """
+        run = _run(repo, ["core", f"./{marked}", _EVALS_FILE, "-k", "tag"])
+        assert run.calls == (
+            (*_POOL, "--", f"./{marked}", _EVALS_FILE, "-k", "tag"),
+            ("testament", "run", "--suite", "release", "--", marked, "-k", "tag"),
+        )
+
+    def test_a_selection_of_release_tag_tests_alone_passes(self, repo: Path, marked: str) -> None:
+        """a node id naming a marked test leaves the unit suite nothing to collect (exit 5); the release suite runs it,
+        and its pass is the run's.
+
+        :param repo: the miniature repo root
+        :ptype repo: Path
+        :param marked: the marked file
+        :ptype marked: str
+        :return: nothing
+        :rtype: None
+        """
+        run = _run(repo, ["core", f"{marked}::test_tag"], suite_exits={"default": 5, "release": 0})
+        assert [call[3] for call in run.calls] == ["default", "release"]
+        assert run.returncode == 0, run.stderr
+
+    def test_a_release_failure_after_an_empty_unit_run_fails(self, repo: Path, marked: str) -> None:
+        """
+        :param repo: the miniature repo root
+        :ptype repo: Path
+        :param marked: the marked file
+        :ptype marked: str
+        :return: nothing
+        :rtype: None
+        """
+        run = _run(repo, ["core", f"{marked}::test_tag"], suite_exits={"default": 5, "release": 1})
+        assert run.returncode == 1, run.stderr
+
+    def test_nothing_collected_by_either_suite_stays_exit_5(self, repo: Path, marked: str) -> None:
+        """
+        :param repo: the miniature repo root
+        :ptype repo: Path
+        :param marked: the marked file
+        :ptype marked: str
+        :return: nothing
+        :rtype: None
+        """
+        run = _run(repo, ["core", marked, "-k", "nothing"], suite_exits={"default": 5, "release": 5})
+        assert run.returncode == 5, run.stderr
 
     def test_named_files_with_none_marked_run_no_release_suite(self, repo: Path, marked: str) -> None:
         """

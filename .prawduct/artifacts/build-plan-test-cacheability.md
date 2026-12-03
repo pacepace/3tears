@@ -8,12 +8,33 @@ working-branches: []
 last_validated: 2026-12-03
 depends_on:
   - artifact: architecture
+  - artifact: security-model
 governed_by:
   - artifact: architecture
     dispositions:
-      - "a package imports only what its pyproject declares → conforms: no new imports cross a package boundary"
-      - "every persisted entity id is a UUIDv7 → inapplicable because no id source changes here (that is build-plan-ambient.md)"
-      - "NATS, KV, L2-scope, epoch, tier-parity, pricing norms → inapplicable because the plan changes test configuration and import-time reads only"
+      - "every NATS KV bucket is memory-backed → inapplicable because no chunk opens or declares a bucket"
+      - "every package reaches NATS through NatsClient → inapplicable because no chunk adds a NATS call"
+      - "kv_key_scope_for is the only L2 key-scope producer → inapplicable because no chunk builds a key scope"
+      - "a KV bucket opens only through the reconcile primitive → inapplicable because no chunk opens a bucket"
+      - "a KV grant names the bucket its opener creates → inapplicable because no chunk changes a grant"
+      - "subject grants equal the subjects code uses → inapplicable because no chunk adds a subject"
+      - "every NATS receiver declares its sender posture → inapplicable because no chunk adds a receiver"
+      - "no code bypasses epochs or degrades quietly → inapplicable because no epoch path changes; only a test's constant time moves to a fixed offset"
+      - "every tier hands back what was written → inapplicable because no chunk changes what a tier stores"
+      - "every persisted entity id is a UUIDv7, never a uuid4 → conforms: no production id source changes (that is build-plan-ambient.md); the tests' new literal ids are principals and a built-in role, fixed as production's built-in roles are"
+      - "a package imports only what its pyproject declares → conforms: no import crosses a package boundary; the encode-splice test's cryptography import is core's own dependency"
+      - "pricing is the host's → inapplicable because this plan touches no pricing"
+  - artifact: security-model
+    dispositions:
+      - "a JWS is verified with a pinned algorithm → inapplicable because no verify path changes; the encode-splice test's keys come from fixed seeds and sign test tokens only"
+      - "every audit details key is classified → inapplicable because no chunk adds an audit key"
+      - "a session token carries identity, never roles → inapplicable because no chunk changes token content"
+      - "an admin grants only what they hold at every scope → inapplicable because no chunk touches grants"
+      - "an unowned namespace matches no caller → inapplicable because no chunk touches namespace matching"
+      - "erasure anonymizes audit rows, never deletes them → inapplicable because no chunk touches erasure"
+      - "a tool pod's identity comes from a verified token → inapplicable because no chunk touches pod identity"
+      - "the SSRF check runs on every request → inapplicable because no chunk touches fetches"
+      - "secrets are referenced, never held by value → conforms: iam's timing-equalization hash gets a fixed salt, which guards no secret (its value is no one's password); every real password hash keeps argon2's random salt"
   - artifact: project-preferences
     dispositions:
       - "tests are contracts; never weaken a test → conforms: tests move where a read happens, never what they assert"
@@ -69,6 +90,8 @@ cache key for every suite. The sources:
 - 03: hypothesis's whole storage directory (examples, the constants cache) moves out of the checkout through `HYPOTHESIS_STORAGE_DIRECTORY`, set in the root conftest to the user's cache directory: it covers every run (pool, shards, local) where a suite `env` or test.sh would not, and the temp directory would cost a `random` draw at import (`tempfile.gettempdir`).
 - 03: measured on the pool (`tests/test_hypothesis_profile.py::test_a_property_test_runs_under_it`, two runs): uncacheable as `clock` at hypothesis `core.py` `StateForActualGivenExecution.__init__` (`time.time`, unconditional in 6.168.5) before the move, and as that plus a `file` read of its storage after. No setting removes either, so the 14 `@given` tests are declared, not converted: the root conftest marks every Hypothesis test `uncacheable` with why (now `declared` on the pool). Converting them to fixed splitmix64 draws would give up generation and shrinking for 14 items; that is the owner's call.
 - 03: before: `determinism-scan` 12 `test-clock-import` + 1 tool-state (87 `test-clock-fake`, phase 2); testament's unit suite 6,715 of 64,446 cacheable at b29d875aa. After: the scan reports 0 `test-clock-import` and 0 tool-state (87 `test-clock-fake` unchanged); the unit suite's after count waits on the boundary run.
+- 03 (review): the changelog check is a third tag reader the guard now computes (`check_changelog.version_tags`, root-taking), and its real-CHANGELOG test joins the release suite; the suite also declares the check's git read and `scan_cache.tree_id` (a tag's tree) uncacheable, the tests' subject as for the other two sites.
+- 03 (review): the bundle key-order shuffle is keyed on each object's own keys, not on a count of earlier calls, so a test's order no longer depends on which tests ran before it in the process.
 - Boundary measurement (main session 2026-12-03): the full unit run at tree 80dbc6784 (recorded as evidence: 64,469
   passed, 0 failed) gives, by `testament cacheability --offline`, 11,151 of 64,517 cacheable and 19 declared. The
   baseline at b29d875aa was 6,715 of 64,446. The largest remaining cause is the loop-stall guard's thread CPU clock

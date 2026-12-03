@@ -306,6 +306,7 @@ class TestTheGate:
     def test_the_checked_from_commit_is_a_full_hash(self) -> None:
         assert re.fullmatch(r"[0-9a-f]{40}", _CHECK.CHECKED_FROM), _CHECK.CHECKED_FROM
 
+    @pytest.mark.release_tags
     def test_the_check_reads_the_ledger_the_caller_gate_reads(self) -> None:
         assert (_REPO_ROOT / _CHECK.LEDGER).is_file()
         assert (_REPO_ROOT / _CHECK.CHANGELOG).is_file()

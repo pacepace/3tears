@@ -149,10 +149,10 @@ platform = [
     "tests/integration/**",
 ]
 
-# The tests that read this checkout's release tags (`release_tags`): the API-growth gate and the public-API ledger
-# (tests/enforcement), and the evals surface's records and judge pins, read at the latest release's tree. A tag set
-# joins its suite's environment key, so the project ships none: each release tag would start every suite's cache
-# over, and two machines whose tags differ would share no results. This suite alone ships them
+# The tests that read this checkout's release tags (`release_tags`): the API-growth gate, the public-API ledger and the
+# changelog check (tests/enforcement), and the evals surface's records and judge pins, read at the latest release's
+# tree. A tag set joins its suite's environment key, so the project ships none: each release tag would start every
+# suite's cache over, and two machines whose tags differ would share no results. This suite alone ships them
 # (`[suites.release.git]`), and every other suite's command deselects the marker. Each tag reaches the runner as a
 # ref to its tree, with no history. `default_selection` is exactly the files that mark a test `release_tags`, so a
 # run collects nothing else; tests/enforcement/test_release_tag_readers_are_marked.py holds the list, and every
@@ -167,6 +167,7 @@ default_selection = [
     "packages/evals/tests/test_judge_identity_pins.py",
     "packages/evals/tests/test_regenerate_core_fixtures.py",
     "tests/enforcement/test_api_growth_requires_a_minor_bump.py",
+    "tests/enforcement/test_changelog_names_consumer_changes.py",
     "tests/enforcement/test_public_api_has_a_caller.py",
 ]
 
@@ -182,6 +183,14 @@ why = "reads this checkout's release tags and their trees, the subject of the ev
 [[suites.release.uncacheable]]
 site = "packages/enforcement/src/threetears/enforcement/release/versions.py:run_git"
 why = "reads this checkout's release tags and their trees, the subject of the API-growth gate and the public-API ledger"
+
+[[suites.release.uncacheable]]
+site = "scripts/check_changelog.py:_git_text"
+why = "reads this checkout's release tags, the subject of the changelog check's test against the real CHANGELOG"
+
+[[suites.release.uncacheable]]
+site = "tests/enforcement/scan_cache.py:tree_id"
+why = "names the tree a release tag points at, so the public-API ledger reads the baseline release's surface"
 
 # The integration suite: the tests marked `integration` that need only Postgres, NATS or S3, with those
 # services started inside the pool's container as child processes (threetears.core.testing.services),

@@ -98,6 +98,12 @@ is_test_path() {
     fi
     [ -d "$path" ]
 }
+# a test path's file, repo-relative: the part before any `::`, without a leading `./` or this repo's root
+test_file_of() {
+    local path="${1%%::*}"
+    path="${path#"$REPO_ROOT"/}"
+    printf '%s' "${path#./}"
+}
 TEST_PATHS=()
 takes_value=""
 for arg in ${EXTRA_ARGS+"${EXTRA_ARGS[@]}"}; do
@@ -284,13 +290,34 @@ if command -v testament >/dev/null 2>&1 && [ -z "${CI:-}" ] && [ "${TESTAMENT:-}
             done <<<"$marked_files"
             [ ${#release_args[@]} -gt 0 ] && release_args=(-- "${release_args[@]}" ${EXTRA_ARGS+"${EXTRA_ARGS[@]}"})
         elif [ ${#TEST_PATHS[@]} -gt 0 ]; then
+            # the named paths' marked files (a directory's among them), each narrowed to the node ids named into it,
+            # and the options; an unmarked file never reaches the release suite
             named=()
             for path in "${TEST_PATHS[@]}"; do
-                named+=("${path%%::*}")
+                named+=("$(test_file_of "$path")")
             done
             marked_files="$(python3 -I scripts/integration_marks.py --release-tags "${named[@]}")"
-            if [ -n "$marked_files" ]; then
-                release_args=(-- ${EXTRA_ARGS+"${EXTRA_ARGS[@]}"})
+            release_paths=()
+            while IFS= read -r marked; do
+                [ -n "$marked" ] || continue
+                narrowed=""
+                for path in "${TEST_PATHS[@]}"; do
+                    if [[ "$path" == *::* ]] && [ "$(test_file_of "$path")" = "$marked" ]; then
+                        release_paths+=("$path")
+                        narrowed=1
+                    fi
+                done
+                [ -n "$narrowed" ] || release_paths+=("$marked")
+            done <<<"$marked_files"
+            if [ ${#release_paths[@]} -gt 0 ]; then
+                release_args=(-- "${release_paths[@]}")
+                for arg in ${EXTRA_ARGS+"${EXTRA_ARGS[@]}"}; do
+                    is_path=""
+                    for path in "${TEST_PATHS[@]}"; do
+                        [ "$arg" = "$path" ] && is_path=1
+                    done
+                    [ -n "$is_path" ] || release_args+=("$arg")
+                done
             fi
         else
             release_args=(-- ${EXTRA_ARGS+"${EXTRA_ARGS[@]}"})
@@ -298,8 +325,15 @@ if command -v testament >/dev/null 2>&1 && [ -z "${CI:-}" ] && [ "${TESTAMENT:-}
         if [ ${#release_args[@]} -gt 0 ]; then
             release_status=0
             testament run --suite release "${release_args[@]}" || release_status=$?
-            # 5: a named node id or a -k left no release-tag test (pytest's "no tests collected")
-            [ "$release_status" -eq 5 ] && release_status=0
+            if [ "$release_status" -eq 5 ]; then
+                # a named node id or a -k left no release-tag test (pytest's "no tests collected")
+                release_status=0
+            elif [ "$unit_status" -eq 5 ] && [ "$pool_status" -eq 5 ] &&
+                { [ "$release_status" -eq 0 ] || [ "$release_status" -eq 1 ]; }; then
+                # the release suite collected and judged the run's tests, so every one it selected is a release-tag
+                # test, which the unit suite deselects: its "no tests collected" is no failure
+                pool_status=0
+            fi
             if [ "$release_status" -ne 0 ]; then
                 echo "test.sh: default suite exit ${pool_status}, release suite exit ${release_status}" >&2
                 [ "$pool_status" -eq 0 ] && pool_status=$release_status

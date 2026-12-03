@@ -47,10 +47,11 @@ from hypothesis import HealthCheck, is_hypothesis_test, settings
 os.environ["HF_HUB_OFFLINE"] = "1"
 
 # Hypothesis keeps its state (the examples it found, a cache of the source's constants) under ``.hypothesis/`` in the
-# working directory, the checkout, so a run would replay whatever earlier runs on this machine left there. It reads
+# working directory, the checkout, which a test run would then read and write as tool state inside the tree. It reads
 # this variable the first time a test reaches that state, so set here it moves all of it out of the checkout: to the
-# user's cache directory, never the temp one, whose first lookup (``tempfile.gettempdir``) draws from ``random``. A
-# directory already named in the environment is kept.
+# user's cache directory, never the temp one, whose first lookup (``tempfile.gettempdir``) draws from ``random``. The
+# state still persists, and one directory serves every checkout and worktree on the machine, so an example one run
+# saved can replay in another's. A directory already named in the environment is kept.
 os.environ.setdefault(
     "HYPOTHESIS_STORAGE_DIRECTORY",
     str(Path(os.environ.get("XDG_CACHE_HOME") or Path.home() / ".cache") / "3tears" / "hypothesis"),

@@ -18,7 +18,6 @@ from __future__ import annotations
 
 import gzip
 import hashlib
-import itertools
 import json
 from collections.abc import Callable
 from typing import Any
@@ -53,13 +52,13 @@ def reversed_order(keys: list[str]) -> list[str]:
 
 
 def _shuffled(seed: int) -> KeyOrder:
-    """A fresh arbitrary order for each object, the same every run: each call sorts its keys by a hash of the seed,
-    the call's number and the key. Drawn from no generator, so building one at collection reads no randomness."""
-    calls = itertools.count()
+    """An arbitrary order for each object, the same in every run and every selection: its keys sorted by a hash of
+    the seed, the object's keys as written and the key. Keyed on the object, never on how many objects came before, so
+    a test's order does not hang on which tests ran earlier in its process."""
 
     def order(keys: list[str]) -> list[str]:
-        call = next(calls)
-        return sorted(keys, key=lambda key: hashlib.sha256(f"{seed}:{call}:{key}".encode()).digest())
+        written = "\x00".join(keys)
+        return sorted(keys, key=lambda key: hashlib.sha256(f"{seed}\x00{written}\x00{key}".encode()).digest())
 
     return order
 
