@@ -427,14 +427,37 @@ async def test_a_message_bigger_than_the_fold_budget_is_clipped_for_the_summariz
     assert request.messages[1].content == "x" * 500, "the history keeps it whole"
 
 
-async def test_a_chunk_never_opens_on_a_tool_result() -> None:
-    store, model = _FakeSummaryStore(), _FailsOnCall()
-    call = AIMessage(content="", id="m1", tool_calls=[{"name": "t", "args": {}, "id": "c1"}])
-    result = ToolMessage(content="r" * 30, tool_call_id="c1", id="m2")
-    history: list[AnyMessage] = [_h(0, "q" * 25), call, result, _a(3, "a" * 25), _h(4, "z" * 25), _a(5), _h(6)]
-    sent, _ = await _run(_middleware(store, model, budget=30, fold_budget=30), history)
+def _parallel_calls(n: int) -> list[AnyMessage]:
+    """A question, one answer that makes ``n`` tool calls at once, their ``n`` results, a reply, a new question."""
+    calls = [{"name": "t", "args": {}, "id": f"c{i}"} for i in range(n)]
+    out: list[AnyMessage] = [_h(0, "q" * 10), AIMessage(content="", id="m1", tool_calls=calls)]
+    out += [ToolMessage(content="r" * 20, tool_call_id=f"c{i}", id=f"t{i}") for i in range(n)]
+    out += [_a(2, "done"), _h(3, "next")]
+    return out
 
-    assert not isinstance(sent[1], ToolMessage), "the window the model reads never opens on an orphaned result"
+
+async def test_one_call_with_many_results_is_split_across_summary_calls_and_stored_once() -> None:
+    """samhla, 2026-12-03: one answer made 4362 tool calls; their results alone were past the window."""
+    store, model = _FakeSummaryStore(), _Summarizer()
+    history = _parallel_calls(20)
+    sent, _ = await _run(_middleware(store, model, budget=10, fold_budget=100), history)
+
+    assert len(model.calls) > 3, "the run of results is split across calls"
+    for call in model.calls:
+        lines = [ln for ln in _transcript(call).split("\n\n") if not ln.startswith("System: Prior rolling")]
+        assert sum(len(ln.split(": ", 1)[1]) for ln in lines) <= 100
+    assert len(store.saves) == 1, "stored only at a cut no tool result follows"
+    assert not isinstance(sent[1], ToolMessage)
+
+
+async def test_a_failure_inside_a_run_of_results_stores_nothing_and_orphans_nothing() -> None:
+    store, model = _FakeSummaryStore(), _FailsOnCall()
+    model.fail_on = 3
+    history = _parallel_calls(20)
+    sent, _ = await _run(_middleware(store, model, budget=10, fold_budget=100), history)
+
+    assert store.saves == [], "no cut inside the results is ever stored"
+    assert sent == history, "with no summary stored the model reads the whole window"
 
 
 def test_the_fold_budget_must_be_positive() -> None:
