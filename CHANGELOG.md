@@ -6,184 +6,31 @@ packages (bumped in lock-step).
 
 ## Unreleased
 
-### core: a copy still reads the old whole-table record until 0.98.0
+## v0.97.0 -- 2026-12-03
 
-**Fixed:** 0.97.0's contract step had deleted the copy's read of the whole-table record naming no reach
-(`legacy_whole_record`) and read it as a schema change instead. A hub older than 0.96.4 still announces a migration in
-that form during a roll, so the read is back as 0.96.5 has it: `CopyFollower` reads the table again whole under the
-`rolling_upgrade` read and counts it `copy_follower_whole_reads_total{why="legacy_whole_record"}`, a checkpoint writes
-it whole under the same kind, and the DuckDB and shared-copy applies empty the table under it. Every declaration names
-`until="0.98.0"`, and `no_whole_reads` refuses them from that release. Why: a release reads what the release before it
-writes, during a roll (the owner's rolling-upgrade ruling of 2026-11-12), and a 0.97.0 copy can follow a 0.96.3 hub.
-Until 0.98.0 a table this process drops whole itself is counted `legacy_whole_record` too, and a partition on columns no
-key leads is read whole again rather than refused, both as 0.96.x does.
+### models, core: a model key pool, and a budget ledger every process shares
 
-### models: OpenRouter `max_retries=0` is one attempt, and the retry contract is documented
+**Added:** `threetears.models.key_pool`: a chat model run on 1..n API keys for one provider, each inside an
+operator-set budget per billing period, moved to the next key when the active one cannot serve, the move recorded in
+the pool's store so every process sharing it moves too (docs/model-key-pool.md). `KeyPoolMetrics` is its Prometheus
+exporter (`KeyPool(observer=metrics)`); a store's `snapshot` reports each open hold as a `ReservationSnapshot`; a
+reserve that reuses an id the account still holds raises `ReservationAlreadyOpen`. `threetears.core.coordination`'s
+`BudgetLedger` is the durable store: one compare-and-swap row per account, so concurrent reserves in any number of
+processes never together pass the budget, each won swap persisted to L3 before the call returns. Its tables come from
+core v009 (`coordination_ledger_accounts`, `coordination_documents`).
 
-**Fixed:** `create_openrouter_chat(..., max_retries=0)` retried a 5XX for up to an hour. `langchain-openrouter`
-(0.2.9) passes the `openrouter` SDK no retry setting at `0`, and the SDK (0.10.8) reads none as its own default, a
-backoff bounded by an hour. The factory now sends `retries=None` with each call at `max_retries=0` (in `model_kwargs`,
-unless the caller put a `retries` there), so a 5XX is sent once and raised. The docstring states the contract:
-`max_retries=n` is a backoff budget of `n * 150` seconds on a 5XX or a failed connection, not a count (the default `2`
-may retry one call for about 300 s), and a caller-passed `client=` owns its own retries, `max_retries` not applied.
-(#776, and #965 item 3)
+**Consumers:** a host that budgets keys builds a `KeyPool` and passes every process the same `BudgetLedger` (the
+default in-memory store budgets per process). A host running core's coordination migrations gets v009 on its next run;
+nothing to change otherwise.
 
-**Consumers:** a host that worked around this with `model_kwargs={"retries": None}` can drop it; it still works. A
-host passing its own `client=` sets that client's `retry_config`.
+### core: the write-mark contract step
 
-### models: an OpenRouter error mid-stream raises instead of ending the answer
+**Removed:** core v008 drops `collection_write_marks` (empty since v006) and its v004 index, and
+`WriteBackstop.drop_leftover_write_mark_triggers` is gone with it: by `WRITE_MARKS_CONTRACT_RELEASE` no replica older
+than 0.95 is left to write a mark.
 
-**Fixed:** OpenRouter reports a failure mid-stream as a chunk whose choice finishes with `"error"`, the failure in a
-top-level `error` object. `langchain-openrouter` (0.2.9) raises only when that chunk has no choices, so with the
-documented shape the stream ended and the caller took the text so far for the whole answer. The factory's model now
-raises `ModelProviderError` (provider `OpenRouter`, `status` the reported code, `detail` its message, `reason` its
-`error_type` when sent) on `stream`, `astream` and an `ainvoke` that streams, or `ModelRateLimitError` for a 429. A
-chunk finishing with `"error"` and no `error` object raises too (`reason="error"`). The no-choices shape still raises
-LangChain's own `ValueError`, as before. (#1311)
-
-**Consumers:** a caller that treated a short streamed answer as complete now gets the error; `is_provider_error`,
-`is_provider_answer` and `is_rate_limit` already classify it.
-
-### models: a capability override sets prompt-cache prices
-
-**Added:** `CapabilityOverride(cost_per_cache_read_token=..., cost_per_cache_write_token=...)`, applied by
-`get_capabilities` and `list_capabilities` like the other cost fields. Before, an override had no field for either, so
-a model priced only through `register_capability_override` carried no cache prices, and a cost function falling back
-to the input rate overcounted cache reads and undercounted cache writes. (#1315)
-
-**Consumers:** a host that prices a model through an override and sees cache traffic sets both fields.
-
-### enforcement: a gate that no erasure path deletes audit rows
-
-**Added:** the `threetears.enforcement.audit_row_deletes` domain (`AuditRowDeletesConfig`,
-`run_audit_row_deletes_enforcement`, `find_audit_row_delete_violations`, `collect_audit_row_deletes`, `AuditRowDelete`,
-`AuditRowDeleteScan`, `DEFAULT_DELETE_HELPERS`, `is_delete_shaped`), run over every package by
-`tests/enforcement/test_audit_rows_are_never_deleted_by_erasure.py`. It fails, naming the file, line and function,
-when any function but `prune_audit_events` deletes from `audit_events` (a `DELETE FROM` or `TRUNCATE` in SQL text, or
-a keyed delete helper naming the table, literally or through a module-level constant), and when a function on an
-erasure path (`erasure.py`, `anonymize.py`, `anonymize_audit_rows`, their callers, and what any of those call,
-resolved through imports) refers to `prune_audit_events`. `AuditRowDeletesConfig` refuses a `delete_helpers` name
-`is_delete_shaped` does not accept, since the walker reads only calls so named. Erasure anonymizes audit rows and never
-deletes them; the norm in `security-model.md` is now steady-state (pacepace/3tears#1313). Nothing changes for a
-consumer.
-
-**Added:** `threetears.enforcement.common.module_name`, `import_entries`, `import_bindings` and
-`module_string_constants`: how a scanned file reads as a module (its dotted name, its imports made absolute, its
-module-level string constants), shared by `audit_details` and `audit_row_deletes` instead of restated in each.
-`threetears.enforcement.audit_details.event_types.module_name` is the same function, re-exported.
-
-### core: the pool start's retry rule is public
-
-**Added:** `threetears.core.utils.is_retryable_connect_error(error) -> bool`, the rule
-`create_pool_with_startup_timeout` retries a failed connect by (it was the private `_is_retryable`): a timed-out,
-refused or dropped connect, a server starting, shutting down or out of connections or memory, and a resolver's
-`EAI_AGAIN` are retried; a wrong password, a missing database, a certificate that does not verify and a name that does
-not resolve are not. Pass it as `retry_on` to `threetears.observe.retry_bounded` to retry a single connect by the same
-rule as the pool start. **Consumers:** identity's `identity_core/db/connect.py` drops its restated `_is_transient` and
-retries its migration connect with `retry_on=is_retryable_connect_error` (pacepace/3tears#548).
-
-### core: speed tests bound work done, not the host's load (#1374)
-
-**Added:** `threetears.core.testing.calibrate.tree_cpu_seconds()`, the CPU this process and every process descended
-from it have spent, reaped ones included (`/proc` on Linux, `ps -A -S` elsewhere), and
-`best_tree_cpu_interleaved(bare, path, runs=)`, each side's least tree CPU over runs taken turn about, for a path whose
-work is spread over worker processes this process started. `best_seconds_interleaved` takes `between=`, an untimed
-awaitable run before each run of the pair. `threetears.core.testing.loop_lateness.cpu_gaps_while(work, every=)`, the gaps
-between an event loop's ticks while `work()`'s awaitable runs, each as a `Gap` (its wall seconds and the process's
-CPU seconds over it), and `longest_hold(gaps)`, the gap the process spent the most CPU over: a loop hold that a host's
-load cannot lengthen.
-
-**Changed:** four core speed tests that failed by runner and moment now measure what their bound is about:
-
-- `test_shared_arrow_publish_cost`: the publish, at N and 10N parts, and its bare write, on the publishing thread's
-  own CPU clock (it runs wholly on that thread), never "could not measure".
-- `test_copy_tier_bound`'s start bound: the tree's CPU of a tiered start against a start of the rows held whole, five
-  runs a side turn about; a host paging to disk no longer leaves it unmeasured.
-- `test_copy_follower_stage_speed`'s wire-speed bound: the pass's tree CPU plus its counted round trips to the log,
-  within 3.5x the bare wire work for the same rows (one bulk apply into a copy of the same night), measured in the
-  same run turn about, in place of a figure in seconds scaled by the host-factor probe.
-- `test_shared_arrow_claim_cost`: each run's claim and bare map files written for that run in the same moment, so
-  neither maps pages the host set aside; one run's files are held at a time, not 1.6 GB.
-
-### core: a long reply, a returning delete and a commit's settle no longer hold the event loop for milliseconds at a time
-
-**Fixed:** the work these already did on worker threads held the serving loop past a GIL switch interval (5 ms), in
-stretches the thread never handed it a turn in. Measured as the process's CPU while the loop waited, on a Linux host,
-33,786 rows each, quiet and with every core busy:
-
-- A reply read on a thread (`fetch`, `fetchrow`, `fetch_page`, a transaction's `tx.fetch`) was made text in one C call
-  before its decode took a turn: a 12 MB reply's pages faulted in, 3-9 ms, 26-30 ms with every core busy. It is now
-  made text and decoded a quarter megabyte at a time (`threetears.core.backends.json_in_turns.loads_in_turns`), with
-  `json.loads`' answer and, for a reply that is not JSON, its exact error. A keyed read now holds the loop 1.6 ms, a
-  refill 2.0 ms.
-- A returning delete's restated keys, and a commit's enrollments a restatement replaced, were freed whole by whichever
-  thread let go of them last (26-30 ms with every core busy); they are now emptied off the loop with the rest of the
-  settle. A key-led delete's per-column grouping is let go of a slice at a time
-  (`threetears.core.loop_turns.emptied_in_turns`). 3.6 ms held now.
-- A settle's change records were made on a thread that took no turns (11-18 ms with the collector held), and a shared
-  advance's records were freed on the loop as the settle returned (16-18 ms). The records are made taking turns, and
-  let go of off the loop: 10-11 ms held now with the collector held (one instance advancing; 6-11 ms for two sharing
-  an advance). Taking turns does not shorten the garbage collector's walk of the new records, one C call: a process
-  that leaves its collector running through a settle of this size is held by that walk, 30-40 ms for two instances
-  sharing an advance with the transaction's rows frozen out of its reach and about 215 ms with nothing frozen, before
-  this change and after it (measured 2026-12-02).
-
-Rows, values, order and errors are unchanged. Part of #1374.
-
-**Fixed:** a `SharedArrowPool` job given to a pool whose worker had died between jobs could fail with
-`BrokenProcessPool` though it never reached a worker, when the executor had not yet heard the death on its own thread.
-The pool now keeps its workers' process ids, and a pool one of whose workers' process is gone is replaced before the
-job is given, as `run()` says. Part of #1374.
-
-### web: @3tears/web-suggest, suggestions while typing (a pre-release)
-
-**Added:** a package for a page that suggests while someone types, and for the route that answers it, in any language.
-
-- A specification (`spec/spec.txt`) with JSON Schemas and recorded cases for the contract and the session.
-- `contract`, `session` and `picker` as ES modules, and `picker.bundle.js`, the three in one file with no dependencies.
-- `spec/check.py` (Python 3.12 or later, standard library only), which asks a host's own route the recorded questions
-  and says where an answer breaks the contract. It never prints what was typed or sent back.
-
-It may change until a second, different app uses it. Part of #1357.
-
-### nats, registry, core: a tool pod's own events reach the agents granted that pod, kept while they are away
-
-**Added:** a tool pod can publish events outside any call, on `Subjects.tool_pod_events(pod_id, event)`
-(`{ns}.tools.events.{pod_id}.{event}`; `pod_id` is the pod's `tool_pods.id`, canonicalised, and `event` is one token
-of letters, digits, `-` and `_`), with `Subjects.tool_pod_events_pod_wildcard(pod_id)` (`{ns}.tools.events.{pod_id}.*`)
-and `Subjects.tool_pod_events_wildcard()` (`{ns}.tools.events.>`). A tool pod's minted grant publishes its own subtree
-and no other pod's. The registry declares the `{ns}-tool-events` stream over the family at startup
-(`threetears.nats.tool_events`: `TOOL_EVENTS_STREAM_SUFFIX`, `TOOL_EVENTS_RETENTION_SECONDS`, `TOOL_EVENTS_MAX_BYTES`,
-`tool_events_stream_name()`, `tool_events_consumer_name()`), limits retention bounded by
-`THREETEARS_REGISTRY_TOOL_EVENTS_MAX_AGE` seconds and `THREETEARS_REGISTRY_TOOL_EVENTS_MAX_BYTES`
-(`threetears.registry.config.get_tool_events_max_age` / `get_tool_events_max_bytes`; seven days and 128 MiB by default,
-oldest first), on memory storage: a broker restart that takes every copy takes the stored events. The pod publishes with
-`NatsClient.jetstream_publish(..., headers={"Nats-Msg-Id": <its event id>})` and counts an event published once the
-`PubAck` arrives. **Added:** `build_permissions(..., tool_pod_event_grants: Sequence[str | UUID] | None = None)`, the
-`tool_pods.id` of each pod whose events an agent pod reads, as the operator declared them on the agent's row: each
-becomes one `JsCapability.STREAM_CONSUMER` grant on the stream filtered to that pod's subtree and pinned to the one
-consumer name `tool_events_consumer_name(agent_id, pod_id)`, so the agent creates that consumer (durable if it likes)
-with that filter in its create subject, reads nothing else, and no other agent can re-create it.
-**Added:** `JsResource.stream_consumer(..., consumer_name: str | None = None)` and
-`js_api_grants_for_stream(..., consumer_name=None)`: a consumer grant pinned to one name; `None` keeps any name. Refused
-(`ValueError`) for any other principal and for an id that is not a uuid. A host's auth callout passes it to enable
-the grant; omitted, nothing changes. The registry principal's grant names the stream; the L2 sizing declares its kind
-(`tool-events`, kept).
-
-**Fixed:** an agent pod's minted grant now subscribes its own `{ns}.tools.updates.{agent_id}.*` subtree
-(`Subjects.tools_updates_caller_subtree`, named with the authenticated agent id), so an agent that calls a tool
-through the registry with updates asked for receives the tool's progress and log entries. Before, the broker
-accepted the subscription and delivered nothing.
-
-**Fixed:** a tool's failure reaches a caller through the registry with its `content` and `metadata`, not only its
-`error_code` and `error`. **Added:** `ToolCallError(..., content: str = "", metadata: dict[str, Any] | None = None)`,
-read as `ToolCallError.content` and `ToolCallError.metadata`: the failed answer's, unchanged (`""` and `None` when it
-carried none, and on the client's own refusals and transport faults). `ToolCallError.error_code` is unchanged: a
-platform code, or `UNKNOWN` for a failure that names none. A tool's own code, outside `TOOL_RESULT_ERROR_CODES`, goes in
-its `ToolResult.metadata` (for example `{"error_code": "..."}`) and the caller reads it from `ToolCallError.metadata`.
-Before, the client raised with the code and message alone, so every tool-specific failure read as `UNKNOWN`.
-
-## v0.97.0 -- 2026-12-01
+**Consumers:** a host that called `WriteBackstop.drop_leftover_write_mark_triggers` (it found triggers only on a
+schema that skipped v006) deletes the call; v008 runs with the next coordination migration.
 
 ### models, langgraph: a tool call the model wrote as text runs
 
@@ -287,6 +134,7 @@ existing brokers and asks tables, is [docs/conversation-requests-design.md](docs
 - **An answer carries app details:** `RequestBroker.answer(..., details=)` stores the app's own part of an
   answer whole (answers v002 column `details`), and the `details` answer shape is a question answered
   entirely in the app's own form (checked by the app; value and words optional).
+
 ### agent-tools: `tool_search` with neither a query nor a family lists every tool
 
 **Added:** over a catalog with families (`group_of` given), `tool_search` called with no query and no family answers
@@ -297,6 +145,7 @@ so a listing never binds the whole catalog; the model searches for the one it wa
 The tool's description and the `query` field's say so. A catalog without families still needs a query.
 
 **Consumers:** a description held verbatim elsewhere (metallm's `tool_descriptions_manifest`) moves with the pin.
+
 ### mcp: a tool can answer bad input in its own shape, and a host can log every call
 
 **Added:** `McpTool(..., enforce_input_schema: bool = True)`. `False` makes the listed input schema advice to the
@@ -474,7 +323,7 @@ unregistered error code are bounded.
 
 **Added:** `threetears.mcp.resources`: `McpResource`, `McpResourceTemplate` (RFC 6570, read with the URI's
 variables), `ResourceRegistry`, `ResourceProvider`, `ResourceContent`, `RESOURCE_REFUSED`, all exported from
-`threetears.mcp` but the last. `McpServer(resources=...)` or `McpServer(resource_provider=...)` serves
+`threetears.mcp` but the last. A `ResourceReader` is the callable that reads a template's resource. `McpServer(resources=...)` or `McpServer(resource_provider=...)` serves
 `resources/list`, `resources/templates/list` and `resources/read`, each resource and template with a required
 permission: a listing holds what the caller may read. `resources/subscribe` and `resources/unsubscribe` in
 stateful mode, and resource URIs on a 2026-07-28 `subscriptions/listen` stream, which the server now checks
@@ -752,13 +601,13 @@ event stream (`requests.stream`) carries a recipient's rows to an agent, and `th
 that stream into a Claude Code session (following a mounted app's redirect to the slashed path, with its key, and
 saying when the stream answers with an error). `RequestBroker.unread` (`RequestStore.unread_deliveries`) is a
 recipient's inbox: the rows sent to it and not read yet, oldest first, each with its request. A sweep reads only the
-pending rows some channel here sends (`pending_deliveries(routed=)`): rows no channel sends no longer fill its limit.
+pending rows some channel here sends (`pending_deliveries(routed=)`): rows no channel sends no longer fill its limit. The store's collections are `ConversationRequestsCollection`, `RequestAnswersCollection` and `RequestDeliveriesCollection`; the stream is `stream_app`, its caller proved by an `Authenticate` callable.
 
 ### conversations: the turn line
 
 **Added:** `threetears.conversations.turnline`: a conversation runs one turn at a time; messages sent meanwhile wait,
 can be taken back until taken, and go together, in the order sent, as the next turn. Its store, collections and
-migration package, and the frames a page sends and reads (`turn_line_frames`).
+migration package, and the frames a page sends and reads (`turn_line_frames`). Its names: a turn's `Run` and the `TurnLineEvent` (kinds `TurnLineEventKind`) every `TurnLineListener` is told; `MemoryTurnLineStore` and `CollectionTurnLineStore` over `WaitingMessagesCollection`; `register_turn_line` for its migrations; `TurnLineFrameHandler` reads and answers a page's frames.
 
 ### models: the bracketed written tool call
 
@@ -774,7 +623,7 @@ so the thread's next model call is not refused for them.
 ### models: ComfyUI's queue
 
 **Added:** `ComfyUIClient.queued()` lists the queue with who queued each graph (`client_id`), the running one first;
-`interrupt()` stops the running graph (only a named one, when given); `delete_queued()` takes waiting graphs off.
+`interrupt()` stops the running graph (only a named one, when given); `delete_queued()` takes waiting graphs off. Each entry is a `QueuedGraph`.
 
 ### @3tears/web-chat
 
@@ -787,6 +636,227 @@ moment"), which `trusted()` does not catch. Seen in a port of this helper on ano
 now records a tick before it announces, so every moment after `__enter__` returns has a host tick under it.
 `test_the_host_has_ticked_before_it_says_it_is_ticking` pins that; on an idle host it fails on the old ticker. It
 runs apart from other load (`loop_timing`), as every test that starts a `HostTicker` does. No API change.
+
+### agent-acl: the package's tables admit a subtree grant and a group in a group
+
+**Fixed:** the evaluator resolves a `subtree` assignment (a namespace-name node and everything beneath it) and a
+`member_type='group'` membership (a group nested in a group), and the tables this package creates refused both rows:
+v001's `role_assignments_scope_type_check` admitted `namespace`, `type_customer` and `all`, and
+`group_members_member_type_check` admitted `user` and `agent`. A host on the package's own tables could store neither,
+so a grant on a project and the work beneath it had to be written one namespace at a time. agent-acl v012 replaces
+both checks with the full closed sets and adds `role_assignments_subtree_root_check`, which refuses a subtree root
+that is missing, empty, carries surrounding whitespace, or starts or ends with the separator (containment compares
+exactly, so such a root would cover nothing). The package's own integration tests no longer drop the member-type check
+to test nesting.
+
+**Changed:** `docs/adoption/agent-acl.md` and the package README state the model: the four scopes, the namespace
+tree, nested groups, the owner namespace, the person-and-agent intersection, the handing-down rule, and that a grant
+outlives its author. The README's wiring example called `evaluate_decision` with loaders it no longer takes, and its
+ownership and primary-key lines described an earlier schema.
+
+**Consumers:** a host on this package's tables gets v012 on its next migration run. No row written through v001's
+checks can fail it. A host that dropped or widened either check itself gets the package's closed sets back: v012
+replaces a check of the same name, and stops with a check violation if a stored row is outside them, so reconcile
+those rows first. A host whose own migrations create these tables (the hub) does not run this package's migrations
+and is unaffected. Write a nested membership only after
+`GroupMemberCollection.membership_would_cycle` answers false.
+
+### core: a copy still reads the old whole-table record until 0.98.0
+
+**Fixed:** 0.97.0's contract step had deleted the copy's read of the whole-table record naming no reach
+(`legacy_whole_record`) and read it as a schema change instead. A hub older than 0.96.4 still announces a migration in
+that form during a roll, so the read is back as 0.96.5 has it: `CopyFollower` reads the table again whole under the
+`rolling_upgrade` read and counts it `copy_follower_whole_reads_total{why="legacy_whole_record"}`, a checkpoint writes
+it whole under the same kind, and the DuckDB and shared-copy applies empty the table under it. Every declaration names
+`until="0.98.0"`, and `no_whole_reads` refuses them from that release. Why: a release reads what the release before it
+writes, during a roll (the owner's rolling-upgrade ruling of 2026-11-12), and a 0.97.0 copy can follow a 0.96.3 hub.
+Until 0.98.0 a table this process drops whole itself is counted `legacy_whole_record` too, and a partition on columns no
+key leads is read whole again rather than refused, both as 0.96.x does.
+
+### core: a subscript write on a worker that has not loaded the row writes it, or raises
+
+**Fixed:** `BaseCollection.__setitem__` (`collection[key][field] = value`) wrote only to the L1 row it found; on a
+worker whose L1 did not hold the row it changed nothing and said nothing, so a field set on one of four workers was
+lost on the other three (a consumer's conversation time stayed hours stale). The setter now pulls the row through
+(L2, then L3) and writes it, and raises `KeyError` when no tier holds the key.
+
+**Consumers:** none to change; a write that was silently dropped now lands, and one for a key that exists nowhere
+raises instead of passing.
+
+### testing: a timing test is held to its own bare work on the same host, and a parallel run leaves timing tests out
+
+**Changed:** the copy-start budget tests (`test_copy_start_budget`, `test_copy_start_newest_first_budget`) bound a
+start at 17x its bare work (every file the night left read off the volume and each table put in key order, timed on
+the same host in the same run: `copy_start_world_support.bare_start`) instead of 2 minutes scaled by a single-threaded
+CPU probe, which judged the host: one dev host failed alone at 202 s and 256 s against 153 s. Measured alone on that
+host: 11.2x and 12.0x. The start's seconds are still printed and recorded beside the 2 minutes. A parallel run
+(`-n`) leaves `loop_timing` tests out and says how to run them alone (`tests/timing_suite.py`), guarded by
+`tests/enforcement/test_timing_suite_guard.py`.
+
+### models: OpenRouter `max_retries=0` is one attempt, and the retry contract is documented
+
+**Fixed:** `create_openrouter_chat(..., max_retries=0)` retried a 5XX for up to an hour. `langchain-openrouter`
+(0.2.9) passes the `openrouter` SDK no retry setting at `0`, and the SDK (0.10.8) reads none as its own default, a
+backoff bounded by an hour. The factory now sends `retries=None` with each call at `max_retries=0` (in `model_kwargs`,
+unless the caller put a `retries` there), so a 5XX is sent once and raised. The docstring states the contract:
+`max_retries=n` is a backoff budget of `n * 150` seconds on a 5XX or a failed connection, not a count (the default `2`
+may retry one call for about 300 s), and a caller-passed `client=` owns its own retries, `max_retries` not applied.
+(#776, and #965 item 3)
+
+**Consumers:** a host that worked around this with `model_kwargs={"retries": None}` can drop it; it still works. A
+host passing its own `client=` sets that client's `retry_config`.
+
+### models: an OpenRouter error mid-stream raises instead of ending the answer
+
+**Fixed:** OpenRouter reports a failure mid-stream as a chunk whose choice finishes with `"error"`, the failure in a
+top-level `error` object. `langchain-openrouter` (0.2.9) raises only when that chunk has no choices, so with the
+documented shape the stream ended and the caller took the text so far for the whole answer. The factory's model now
+raises `ModelProviderError` (provider `OpenRouter`, `status` the reported code, `detail` its message, `reason` its
+`error_type` when sent) on `stream`, `astream` and an `ainvoke` that streams, or `ModelRateLimitError` for a 429. A
+chunk finishing with `"error"` and no `error` object raises too (`reason="error"`). The no-choices shape still raises
+LangChain's own `ValueError`, as before. (#1311)
+
+**Consumers:** a caller that treated a short streamed answer as complete now gets the error; `is_provider_error`,
+`is_provider_answer` and `is_rate_limit` already classify it.
+
+### models: a capability override sets prompt-cache prices
+
+**Added:** `CapabilityOverride(cost_per_cache_read_token=..., cost_per_cache_write_token=...)`, applied by
+`get_capabilities` and `list_capabilities` like the other cost fields. Before, an override had no field for either, so
+a model priced only through `register_capability_override` carried no cache prices, and a cost function falling back
+to the input rate overcounted cache reads and undercounted cache writes. (#1315)
+
+**Consumers:** a host that prices a model through an override and sees cache traffic sets both fields.
+
+### enforcement: a gate that no erasure path deletes audit rows
+
+**Added:** the `threetears.enforcement.audit_row_deletes` domain (`AuditRowDeletesConfig`,
+`run_audit_row_deletes_enforcement`, `find_audit_row_delete_violations`, `collect_audit_row_deletes`, `AuditRowDelete`,
+`AuditRowDeleteScan`, `DEFAULT_DELETE_HELPERS`, `is_delete_shaped`), run over every package by
+`tests/enforcement/test_audit_rows_are_never_deleted_by_erasure.py`. It fails, naming the file, line and function,
+when any function but `prune_audit_events` deletes from `audit_events` (a `DELETE FROM` or `TRUNCATE` in SQL text, or
+a keyed delete helper naming the table, literally or through a module-level constant), and when a function on an
+erasure path (`erasure.py`, `anonymize.py`, `anonymize_audit_rows`, their callers, and what any of those call,
+resolved through imports) refers to `prune_audit_events`. `AuditRowDeletesConfig` refuses a `delete_helpers` name
+`is_delete_shaped` does not accept, since the walker reads only calls so named. Erasure anonymizes audit rows and never
+deletes them; the norm in `security-model.md` is now steady-state (pacepace/3tears#1313). Nothing changes for a
+consumer.
+
+**Added:** `threetears.enforcement.common.module_name`, `import_entries`, `import_bindings` and
+`module_string_constants`: how a scanned file reads as a module (its dotted name, its imports made absolute, its
+module-level string constants), shared by `audit_details` and `audit_row_deletes` instead of restated in each.
+`threetears.enforcement.audit_details.event_types.module_name` is the same function, re-exported.
+
+### core: the pool start's retry rule is public
+
+**Added:** `threetears.core.utils.is_retryable_connect_error(error) -> bool`, the rule
+`create_pool_with_startup_timeout` retries a failed connect by (it was the private `_is_retryable`): a timed-out,
+refused or dropped connect, a server starting, shutting down or out of connections or memory, and a resolver's
+`EAI_AGAIN` are retried; a wrong password, a missing database, a certificate that does not verify and a name that does
+not resolve are not. Pass it as `retry_on` to `threetears.observe.retry_bounded` to retry a single connect by the same
+rule as the pool start. **Consumers:** identity's `identity_core/db/connect.py` drops its restated `_is_transient` and
+retries its migration connect with `retry_on=is_retryable_connect_error` (pacepace/3tears#548).
+
+### core: speed tests bound work done, not the host's load (#1374)
+
+**Added:** `threetears.core.testing.calibrate.tree_cpu_seconds()`, the CPU this process and every process descended
+from it have spent, reaped ones included (`/proc` on Linux, `ps -A -S` elsewhere), and
+`best_tree_cpu_interleaved(bare, path, runs=)`, each side's least tree CPU over runs taken turn about, for a path whose
+work is spread over worker processes this process started. `best_seconds_interleaved` takes `between=`, an untimed
+awaitable run before each run of the pair. `threetears.core.testing.loop_lateness.cpu_gaps_while(work, every=)`, the gaps
+between an event loop's ticks while `work()`'s awaitable runs, each as a `Gap` (its wall seconds and the process's
+CPU seconds over it), and `longest_hold(gaps)`, the gap the process spent the most CPU over: a loop hold that a host's
+load cannot lengthen.
+
+**Changed:** four core speed tests that failed by runner and moment now measure what their bound is about:
+
+- `test_shared_arrow_publish_cost`: the publish, at N and 10N parts, and its bare write, on the publishing thread's
+  own CPU clock (it runs wholly on that thread), never "could not measure".
+- `test_copy_tier_bound`'s start bound: the tree's CPU of a tiered start against a start of the rows held whole, five
+  runs a side turn about; a host paging to disk no longer leaves it unmeasured.
+- `test_copy_follower_stage_speed`'s wire-speed bound: the pass's tree CPU plus its counted round trips to the log,
+  within 3.5x the bare wire work for the same rows (one bulk apply into a copy of the same night), measured in the
+  same run turn about, in place of a figure in seconds scaled by the host-factor probe.
+- `test_shared_arrow_claim_cost`: each run's claim and bare map files written for that run in the same moment, so
+  neither maps pages the host set aside; one run's files are held at a time, not 1.6 GB.
+
+### core: a long reply, a returning delete and a commit's settle no longer hold the event loop for milliseconds at a time
+
+**Fixed:** the work these already did on worker threads held the serving loop past a GIL switch interval (5 ms), in
+stretches the thread never handed it a turn in. Measured as the process's CPU while the loop waited, on a Linux host,
+33,786 rows each, quiet and with every core busy:
+
+- A reply read on a thread (`fetch`, `fetchrow`, `fetch_page`, a transaction's `tx.fetch`) was made text in one C call
+  before its decode took a turn: a 12 MB reply's pages faulted in, 3-9 ms, 26-30 ms with every core busy. It is now
+  made text and decoded a quarter megabyte at a time (`threetears.core.backends.json_in_turns.loads_in_turns`), with
+  `json.loads`' answer and, for a reply that is not JSON, its exact error. A keyed read now holds the loop 1.6 ms, a
+  refill 2.0 ms.
+- A returning delete's restated keys, and a commit's enrollments a restatement replaced, were freed whole by whichever
+  thread let go of them last (26-30 ms with every core busy); they are now emptied off the loop with the rest of the
+  settle. A key-led delete's per-column grouping is let go of a slice at a time
+  (`threetears.core.loop_turns.emptied_in_turns`). 3.6 ms held now.
+- A settle's change records were made on a thread that took no turns (11-18 ms with the collector held), and a shared
+  advance's records were freed on the loop as the settle returned (16-18 ms). The records are made taking turns, and
+  let go of off the loop: 10-11 ms held now with the collector held (one instance advancing; 6-11 ms for two sharing
+  an advance). Taking turns does not shorten the garbage collector's walk of the new records, one C call: a process
+  that leaves its collector running through a settle of this size is held by that walk, 30-40 ms for two instances
+  sharing an advance with the transaction's rows frozen out of its reach and about 215 ms with nothing frozen, before
+  this change and after it (measured 2026-12-02).
+
+Rows, values, order and errors are unchanged. Part of #1374.
+
+**Fixed:** a `SharedArrowPool` job given to a pool whose worker had died between jobs could fail with
+`BrokenProcessPool` though it never reached a worker, when the executor had not yet heard the death on its own thread.
+The pool now keeps its workers' process ids, and a pool one of whose workers' process is gone is replaced before the
+job is given, as `run()` says. Part of #1374.
+
+### web: @3tears/web-suggest, suggestions while typing (a pre-release)
+
+**Added:** a package for a page that suggests while someone types, and for the route that answers it, in any language.
+
+- A specification (`spec/spec.txt`) with JSON Schemas and recorded cases for the contract and the session.
+- `contract`, `session` and `picker` as ES modules, and `picker.bundle.js`, the three in one file with no dependencies.
+- `spec/check.py` (Python 3.12 or later, standard library only), which asks a host's own route the recorded questions
+  and says where an answer breaks the contract. It never prints what was typed or sent back.
+
+It may change until a second, different app uses it. Part of #1357.
+
+### nats, registry, core: a tool pod's own events reach the agents granted that pod, kept while they are away
+
+**Added:** a tool pod can publish events outside any call, on `Subjects.tool_pod_events(pod_id, event)`
+(`{ns}.tools.events.{pod_id}.{event}`; `pod_id` is the pod's `tool_pods.id`, canonicalised, and `event` is one token
+of letters, digits, `-` and `_`), with `Subjects.tool_pod_events_pod_wildcard(pod_id)` (`{ns}.tools.events.{pod_id}.*`)
+and `Subjects.tool_pod_events_wildcard()` (`{ns}.tools.events.>`). A tool pod's minted grant publishes its own subtree
+and no other pod's. The registry declares the `{ns}-tool-events` stream over the family at startup
+(`threetears.nats.tool_events`: `TOOL_EVENTS_STREAM_SUFFIX`, `TOOL_EVENTS_RETENTION_SECONDS`, `TOOL_EVENTS_MAX_BYTES`,
+`tool_events_stream_name()`, `tool_events_consumer_name()`), limits retention bounded by
+`THREETEARS_REGISTRY_TOOL_EVENTS_MAX_AGE` seconds and `THREETEARS_REGISTRY_TOOL_EVENTS_MAX_BYTES`
+(`threetears.registry.config.get_tool_events_max_age` / `get_tool_events_max_bytes`; seven days and 128 MiB by default,
+oldest first), on memory storage: a broker restart that takes every copy takes the stored events. The pod publishes with
+`NatsClient.jetstream_publish(..., headers={"Nats-Msg-Id": <its event id>})` and counts an event published once the
+`PubAck` arrives. **Added:** `build_permissions(..., tool_pod_event_grants: Sequence[str | UUID] | None = None)`, the
+`tool_pods.id` of each pod whose events an agent pod reads, as the operator declared them on the agent's row: each
+becomes one `JsCapability.STREAM_CONSUMER` grant on the stream filtered to that pod's subtree and pinned to the one
+consumer name `tool_events_consumer_name(agent_id, pod_id)`, so the agent creates that consumer (durable if it likes)
+with that filter in its create subject, reads nothing else, and no other agent can re-create it.
+**Added:** `JsResource.stream_consumer(..., consumer_name: str | None = None)` and
+`js_api_grants_for_stream(..., consumer_name=None)`: a consumer grant pinned to one name; `None` keeps any name. Refused
+(`ValueError`) for any other principal and for an id that is not a uuid. A host's auth callout passes it to enable
+the grant; omitted, nothing changes. The registry principal's grant names the stream; the L2 sizing declares its kind
+(`tool-events`, kept).
+
+**Fixed:** an agent pod's minted grant now subscribes its own `{ns}.tools.updates.{agent_id}.*` subtree
+(`Subjects.tools_updates_caller_subtree`, named with the authenticated agent id), so an agent that calls a tool
+through the registry with updates asked for receives the tool's progress and log entries. Before, the broker
+accepted the subscription and delivered nothing.
+
+**Fixed:** a tool's failure reaches a caller through the registry with its `content` and `metadata`, not only its
+`error_code` and `error`. **Added:** `ToolCallError(..., content: str = "", metadata: dict[str, Any] | None = None)`,
+read as `ToolCallError.content` and `ToolCallError.metadata`: the failed answer's, unchanged (`""` and `None` when it
+carried none, and on the client's own refusals and transport faults). `ToolCallError.error_code` is unchanged: a
+platform code, or `UNKNOWN` for a failure that names none. A tool's own code, outside `TOOL_RESULT_ERROR_CODES`, goes in
+its `ToolResult.metadata` (for example `{"error_code": "..."}`) and the caller reads it from `ToolCallError.metadata`.
+Before, the client raised with the code and message alone, so every tool-specific failure read as `UNKNOWN`.
 
 ## v0.96.5 -- 2026-12-02
 

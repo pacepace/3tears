@@ -9,8 +9,9 @@ state's newest run, lets readers in, and back fills the other runs, newest to ol
 ``START_SEGMENT_ROWS``. ``results`` has no run column and loads whole, as before.
 
 Measured: seconds from start to readers let in, to every run held, to current with the delta files; the steps and the
-largest step's rows. The bound is the owner's, on the whole start, scaled by the host's measured factor as the
-loop_timing tests are: run alone on a quiet runner.
+largest step's rows. The bound is :data:`_START_FACTOR` times the start's bare work on the same host in the same run
+(:func:`copy_start_world_support.bare_start`), on the whole start; the start's own seconds are printed and recorded
+beside the owner's 2 minutes. A ``loop_timing`` test, run alone.
 """
 
 from __future__ import annotations
@@ -53,8 +54,8 @@ from packages.core.tests.copy_start_world_support import (  # noqa: E402
     RULES,
     RUN_ROWS,
     SCHEMAS,
-    START_SECONDS,
     STATES,
+    bare_start,
     held_rows,
     NightLog,
     results_offices,
@@ -71,8 +72,12 @@ from threetears.core.collections.volume_fulls import (  # noqa: E402
     publish_full_manifest,
     write_full_part,
 )
-from threetears.core.testing.host_factor import HostFactor, limit_for  # noqa: E402
+from threetears.core.testing.calibrate import budget_problem  # noqa: E402
 from threetears.core.testing.published_copy import SharedCopy  # noqa: E402
+
+#: the most times its bare work (:func:`bare_start`) the whole start may take, back fill included, start to current.
+#: Measured alone on one dev host 2026-12-03: 12.0x (107.3 s over 8.9 s); 17 is about 1.4x it.
+_START_FACTOR = 17.0
 
 #: the budget's tables, ``lsf_projections`` per run: its run column and the time that orders its runs
 _TABLES = (
@@ -239,6 +244,7 @@ async def test_a_newest_first_start_at_election_night_size_back_fills_and_is_cur
     for logger in loggers:
         logger.addHandler(steps)
         logger.setLevel(logging.INFO)
+    bare = await asyncio.to_thread(bare_start, _volume, _TABLES)
     try:
         follower.register()
         began = time.monotonic()
@@ -266,10 +272,9 @@ async def test_a_newest_first_start_at_election_night_size_back_fills_and_is_cur
                 break
             assert passes < 1_000, f"not current after {passes} passes: {status}"
         took = time.monotonic() - began
+        # the best of a take before the start and one after it: a busy moment in one only stretches that one
+        bare = min(bare, await asyncio.to_thread(bare_start, _volume, _TABLES))
         counts, loaded = await asyncio.to_thread(held_rows, shared.store)
-        host = HostFactor()
-        host.sample_if_due()
-        limit = limit_for(START_SECONDS, host.reading())
         back = [step for step in steps.steps[at_start:] if step[2] is not None]
         largest = max((rows for _, rows, _, _ in steps.steps), default=0)
         # this process's peak, not the copy's workers' (no helper reads a live worker's peak)
@@ -278,14 +283,14 @@ async def test_a_newest_first_start_at_election_night_size_back_fills_and_is_cur
         said = (
             f"readers in at {readers_in:.1f} s ({at_start} steps), back fill done at "
             f"{'never' if back_filled is None else f'{back_filled:.1f}'} s ({len(back)} steps), current at {took:.1f} s "
-            f"over {passes} passes (limit {limit.told()}); largest step {largest:,} rows (bound "
+            f"over {passes} passes, {took / bare:.1f}x its bare {bare:.1f} s (limit {_START_FACTOR:.0f}x); largest step {largest:,} rows (bound "
             f"{copy_follower.START_SEGMENT_ROWS:,}); test process peak RSS {peak_mib:,.0f} MiB; held {counts}"
         )
         print(said)
         record_property("readers_in_seconds", round(readers_in, 3))
         record_property("back_fill_done_seconds", None if back_filled is None else round(back_filled, 3))
         record_property("current_seconds", round(took, 3))
-        record_property("start_limit_seconds", round(limit.seconds, 3))
+        record_property("bare_seconds", round(bare, 3))
         record_property("steps_before_readers", at_start)
         record_property("back_fill_steps", len(back))
         record_property("largest_step_rows", largest)
@@ -295,7 +300,8 @@ async def test_a_newest_first_start_at_election_night_size_back_fills_and_is_cur
         assert l3.statements == 0, f"{said}: L3 read {l3.statements} times"
         assert back_filled is not None, f"{said}: never back filled to the last run"
         assert largest <= copy_follower.START_SEGMENT_ROWS, said
-        assert took <= limit.seconds, said
+        problem = budget_problem("start to current", took, bare, factor=_START_FACTOR)
+        assert problem is None, f"{problem}: {said}"
     finally:
         for logger, level in zip(loggers, levels, strict=True):
             logger.removeHandler(steps)

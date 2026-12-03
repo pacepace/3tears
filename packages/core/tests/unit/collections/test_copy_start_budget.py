@@ -15,8 +15,13 @@ Nothing is read from L3. The scale, stated:
   2,941 rows, an epoch and a file each, as an LSF load commits a state), 4,500,000 rows in 1,530 files; ``results``:
   15 of each state's 30 offices loaded again (2,876 rows each), 2,200,000 rows in 765 files. 6.7M rows, 2,295 epochs.
 
-The bound is :data:`START_SECONDS` on the reference host, scaled by the host's measured factor (as the loop_timing
-tests are): a ``loop_timing`` test, run alone on a quiet runner.
+The bound is :data:`_START_FACTOR` times the bare work (:func:`bare_start`: the night's files read off the volume and
+each table put in key order), timed on the same host in the same run, as :mod:`threetears.core.testing.calibrate`
+bounds a path. It was 2 minutes on the reference host scaled by a single-threaded CPU probe; this start is many
+threads, files and memory, which the probe does not measure, so the bound judged the host: on one dev host it failed
+alone at 202 s and 256 s against 153 s, and passed at 192 s when the probe read the host busier. The start's own
+seconds are still printed and recorded (``start_seconds``), the number to read against the 2 minutes on a
+pod's hardware. A ``loop_timing`` test, run alone.
 """
 
 from __future__ import annotations
@@ -50,9 +55,9 @@ from packages.core.tests.copy_start_world_support import (  # noqa: E402
     RULES,
     RUN_ROWS,
     SCHEMAS,
-    START_SECONDS,
     STATES,
     TABLES,
+    bare_start,
     NightLog,
     SettledScopes,
     UnreadL3,
@@ -74,8 +79,13 @@ from threetears.core.collections.volume_fulls import (  # noqa: E402
     publish_full_manifest,
     write_full_part,
 )
-from threetears.core.testing.host_factor import HostFactor, limit_for  # noqa: E402
+from threetears.core.testing.calibrate import budget_problem  # noqa: E402
 from threetears.core.testing.published_copy import SharedCopy  # noqa: E402
+
+#: the most times its bare work (:func:`bare_start`) a start may take, start to current. Measured alone on one dev host
+#: 2026-12-03: 11.2x (92.0 s over 8.2 s); the newest-first start 12.0x. 17 is about 1.4x the higher, so a host's load
+#: does not fail it and a start a third slower than it is does.
+_START_FACTOR = 17.0
 
 
 @pytest.fixture(autouse=True)
@@ -156,7 +166,8 @@ async def test_a_start_from_the_volume_at_election_night_size_is_current_within_
     _volume: Path, record_property: Callable[[str, object], None]
 ) -> None:
     """Flips if a copy starting from a full at election-night size plus every delta a night holds between folds takes
-    past 2 minutes (scaled by the host's factor) from its start to current, or reads L3, or holds other rows."""
+    past :data:`_START_FACTOR` times its bare work on this host from its start to current, or reads L3, or holds other
+    rows."""
     l3, log, lock = UnreadL3(), NightLog(), SettledScopes()
     expected = await asyncio.to_thread(_night, _volume, log, lock)
     shared = SharedCopy(list(TABLES), rules=dict(RULES), max_bytes=16 << 30)
@@ -177,6 +188,7 @@ async def test_a_start_from_the_volume_at_election_night_size_is_current_within_
         drift_workers=COPY_WORKERS,
         queries=shared.queries,
     )
+    bare = await asyncio.to_thread(bare_start, _volume, TABLES)
     try:
         follower.register()
         began = time.monotonic()
@@ -199,23 +211,24 @@ async def test_a_start_from_the_volume_at_election_night_size_is_current_within_
                 break
             assert passes < 1_000, f"not current after {passes} passes: {status}"
         took = time.monotonic() - began
+        # the best of a take before the start and one after it: a busy moment in one only stretches that one
+        bare = min(bare, await asyncio.to_thread(bare_start, _volume, TABLES))
         counts, loaded = await asyncio.to_thread(held_rows, shared.store)
-        host = HostFactor()
-        host.sample_if_due()
-        limit = limit_for(START_SECONDS, host.reading())
         said = (
-            f"start to current {took:.1f} s over {passes} passes (limit {limit.told()}): full "
+            f"start to current {took:.1f} s over {passes} passes, {took / bare:.1f}x its bare {bare:.1f} s (limit "
+            f"{_START_FACTOR:.0f}x): full "
             f"{STATES * (LSF_FULL_RUNS * RUN_ROWS + OFFICES * GEOS):,} rows, deltas "
             f"{STATES * (LSF_DELTA_RUNS * RUN_ROWS + RESULTS_DELTA_OFFICES * GEOS):,} rows in "
             f"{STATES * (LSF_DELTA_RUNS + RESULTS_DELTA_OFFICES):,} files; held {counts}"
         )
         print(said)
         record_property("start_seconds", round(took, 3))
-        record_property("start_limit_seconds", round(limit.seconds, 3))
+        record_property("bare_seconds", round(bare, 3))
         assert counts == expected, said
         assert loaded == STATES * RESULTS_DELTA_OFFICES * GEOS, said
         assert l3.statements == 0, f"{said}: L3 read {l3.statements} times"
-        assert took <= limit.seconds, said
+        problem = budget_problem("start to current", took, bare, factor=_START_FACTOR)
+        assert problem is None, f"{problem}: {said}"
     finally:
         follower.stop()
         await shared.close()
