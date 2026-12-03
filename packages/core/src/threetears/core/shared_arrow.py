@@ -4869,7 +4869,7 @@ def _release_private() -> int:
     then what it holds after (:func:`private_bytes`). Run in a worker after a job that peaked past its pool's bound,
     before the pool judges it.
 
-    Why (R23, sweep of 2026-12-03): a worker judged only by its peak had its pool replaced after every job that
+    Why (2026-12-03): a worker judged only by its peak had its pool replaced after every job that
     peaked, every back-fill step of a copy's start among them, and the fresh worker mapped the version again. A
     worker whose freed pages go back here holds no more than a fresh one, so it is kept; one that still holds past the
     bound after this is replaced as before. Where there is no ``/proc`` :func:`private_bytes` is the process's peak,

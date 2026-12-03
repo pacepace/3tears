@@ -5,6 +5,7 @@ Each takes the job's context first, as :class:`~threetears.core.shared_arrow.Sha
 
 from __future__ import annotations
 
+import gc
 import hashlib
 import os
 import subprocess
@@ -140,9 +141,11 @@ def read_on_signal(context: JobContext, table: str, column: str, signals: str) -
 
 
 def peaks_then_frees(context: JobContext, peak: int) -> int:
-    """a job whose worker's private memory reads ``peak`` until what it freed is handed back in place
-    (``shared_arrow._release_private``), and nothing after: a worker that peaked past its bound and gave it back. The
-    worker's ``private_bytes`` and ``_release_private`` are replaced in the worker, never the test's process.
+    """a job whose worker's private memory reads ``peak`` until what it freed is handed back in place, and nothing
+    after: a worker that peaked past its bound and gave it back. The release's first step is a full collection of
+    Python's cycles, so the hand-back is seen through ``gc.callbacks``: the worker's automatic collection is off until
+    that collection starts, so only an explicit ``gc.collect()`` (the release's) ends the peak. The worker's
+    ``private_bytes`` is replaced in the worker, never the test's process.
 
     :param peak: the private bytes read until the release
     :ptype peak: int
@@ -151,14 +154,15 @@ def peaks_then_frees(context: JobContext, peak: int) -> int:
     """
     released: list[bool] = []
     shared_arrow.private_bytes = lambda: 0 if released else peak
-    real = getattr(shared_arrow, "_release_private", None)
-    if real is not None:
 
-        def release() -> int:
+    def collecting(phase: str, info: dict[str, int]) -> None:
+        if phase == "start" and info["generation"] == 2:
             released.append(True)
-            return int(real())
+            gc.callbacks.remove(collecting)
+            gc.enable()
 
-        setattr(shared_arrow, "_release_private", release)  # noqa: B010 -- the private seam the test replaces in the worker
+    gc.disable()
+    gc.callbacks.append(collecting)
     return os.getpid()
 
 

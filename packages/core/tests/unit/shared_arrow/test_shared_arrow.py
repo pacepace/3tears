@@ -568,7 +568,7 @@ class TestThePool:
         self, store: SharedArrowStore
     ) -> None:
         """Flips if a worker whose job peaked past its bound has its pool replaced though it handed what it freed back
-        in place (R23, sweep of 2026-12-03): every back-fill step of a copy's start peaked, and each replaced the
+        in place (2026-12-03): every back-fill step of a copy's start peaked, and each replaced the
         worker, which then mapped the version again."""
         bounded = SharedArrowPool(store, workers=1, private_bytes=1 << 30, name="bounded")
         try:
