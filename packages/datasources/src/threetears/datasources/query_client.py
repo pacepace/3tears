@@ -122,7 +122,7 @@ __all__ = [
     "DatasourceQueryResponse",
     "DatasourceQueryResult",
     "CHANGED_READ_ATTEMPTS",
-    "CHANGED_READ_BACKOFF_SECONDS",
+    "before_reading_again",
     "IncompleteReadError",
     "RelationFingerprintRequest",
     "RelationFingerprintResult",
@@ -1867,11 +1867,11 @@ CHANGED_READ_ATTEMPTS: Final = 3
 #: the wait before the first re-read of a relation (or part) that changed while it was read; each later wait doubles
 #: (1 s, then 2 s). WHY: the re-read used to follow at once, so a read crossing an upload still in flight met the same
 #: upload again and spent its attempts inside it (sweep R26); a short, growing wait lets the upload land first
-CHANGED_READ_BACKOFF_SECONDS: float = 1.0
+_CHANGED_READ_BACKOFF_SECONDS: Final = 1.0
 
 
-async def _before_reading_again(attempt: int) -> None:
-    """wait before re-reading what changed while read ``attempt`` (from 1) ran: :data:`CHANGED_READ_BACKOFF_SECONDS`,
+async def before_reading_again(attempt: int) -> None:
+    """wait before re-reading what changed while read ``attempt`` (from 1) ran: :data:`_CHANGED_READ_BACKOFF_SECONDS`,
     doubled for each read after the first.
 
     :param attempt: the read that found the change, from 1
@@ -1879,7 +1879,7 @@ async def _before_reading_again(attempt: int) -> None:
     :return: nothing
     :rtype: None
     """
-    await asyncio.sleep(CHANGED_READ_BACKOFF_SECONDS * 2 ** (attempt - 1))
+    await asyncio.sleep(_CHANGED_READ_BACKOFF_SECONDS * 2 ** (attempt - 1))
 
 
 def _datasource_json_rows(reply: bytes, types: Mapping[str, Any]) -> Any:
@@ -2211,7 +2211,7 @@ async def _read_all(
             )
             # the part this proof names is the whole of what the fingerprint covers, so it is what is read again; after
             # a wait, so an upload in flight lands first
-            await _before_reading_again(attempt)
+            await before_reading_again(attempt)
     raise AssertionError("unreachable: the last attempt returns or raises")  # pragma: no cover
 
 

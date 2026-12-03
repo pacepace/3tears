@@ -38,7 +38,7 @@ from threetears.observe import get_logger
 from threetears.datasources.query_client import (
     CHANGED_READ_ATTEMPTS,
     RESULT_TOO_LARGE,
-    _before_reading_again,
+    before_reading_again,
     DatasourceQueryClient,
     DatasourceQueryError,
     IncompleteReadError,
@@ -820,7 +820,7 @@ async def _read_partitions(
                 break
             for part in sorted(again):
                 _log_read_again(relation, part, attempt, again[part])
-            await _before_reading_again(attempt)
+            await before_reading_again(attempt)
             pending = sorted(again)
         moved = sorted(again)[0]
         if again[moved] == "a page held more rows than it asked for":
@@ -937,7 +937,7 @@ async def _read_named_partitions(
                 raise over_full[pending[0]]
             for part in pending:
                 _log_read_again(relation, part, attempt, "a page held more rows than it asked for")
-            await _before_reading_again(attempt)
+            await before_reading_again(attempt)
         raise AssertionError("unreachable: the last attempt returns or raises")  # pragma: no cover
 
     for members in batches:

@@ -670,7 +670,7 @@ class TestOnlyThePartThatFailedIsReadAgain:
         async def wait(attempt: int) -> None:
             asked.append(attempt)
 
-        monkeypatch.setattr(partitioned_read, "_before_reading_again", wait, raising=False)
+        monkeypatch.setattr(partitioned_read, "before_reading_again", wait)
         return asked
 
     async def test_a_moved_part_is_read_again_alone_after_a_wait(self, waits: list[int]) -> None:

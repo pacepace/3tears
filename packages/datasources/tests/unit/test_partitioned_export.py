@@ -168,7 +168,7 @@ def waits(monkeypatch: pytest.MonkeyPatch) -> list[int]:
     async def wait(attempt: int) -> None:
         asked.append(attempt)
 
-    monkeypatch.setattr(partitioned_export, "_before_reading_again", wait, raising=False)
+    monkeypatch.setattr(partitioned_export, "before_reading_again", wait)
     return asked
 
 

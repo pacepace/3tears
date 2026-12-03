@@ -36,7 +36,6 @@ from uuid import uuid7
 import pydantic_core
 import pytest
 
-from threetears.datasources import query_client
 from threetears.datasources.drivers.sql_fragments import PlaceholderStyle, translate_placeholders
 from threetears.datasources.query_client import (
     RESULT_TOO_LARGE,
@@ -1082,7 +1081,6 @@ class TestARelationReadAgainWaitsFirst:
 
         # the re-read's wait is asyncio's sleep; nothing else this read awaits sleeps, so each call is one wait
         monkeypatch.setattr(asyncio, "sleep", sleep)
-        monkeypatch.setattr(query_client, "CHANGED_READ_BACKOFF_SECONDS", 0.25, raising=False)
         dataset = [_row(f"s{i:02d}", "2026-01") for i in range(6)]
         warehouse = _PagingWarehouse(dataset)
 
@@ -1094,8 +1092,8 @@ class TestARelationReadAgainWaitsFirst:
         with pytest.raises(IncompleteReadError):
             await _read(warehouse, page_size=2)
 
-        # three reads: a wait before the second and a doubled one before the third, none after the last
-        assert sleeps == [0.25, 0.5]
+        # three reads: a wait of 1 s before the second and a doubled one before the third, none after the last
+        assert sleeps == [1.0, 2.0]
 
 
 class TestARelationThatChangedUnderTheReadIsRefused:

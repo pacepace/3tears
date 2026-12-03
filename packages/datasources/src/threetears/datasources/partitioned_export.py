@@ -75,7 +75,7 @@ from threetears.datasources.query_client import (
     DatasourceExportResult,
     DatasourceQueryClient,
     RelationFingerprintResult,
-    _before_reading_again,
+    before_reading_again,
     column_names,
     plain_columns,
 )
@@ -313,7 +313,7 @@ async def export_partitions(
                         }
                     },
                 )
-                await _before_reading_again(attempt)
+                await before_reading_again(attempt)
                 # what the next export must find unchanged: each moved part as the fingerprint after this one found it
                 again = sorted((v for v in moved if v is not None), key=str)
                 wanting = {value: after[value] for value in again if value in after}

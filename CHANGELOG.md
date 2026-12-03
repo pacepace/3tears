@@ -41,7 +41,7 @@ warehouse's owner lists it as a query group.
 
 **Fixed:** `read_partitions` (and `read_partitions_arrow`) read a whole batch of parts again, at once, when one part's
 fingerprint moved or one of its pages came back over-full. Now only that part is read again, from fresh page starts,
-after a wait of `CHANGED_READ_BACKOFF_SECONDS` (1 s) doubled each read; the parts that held still are kept. Still three
+after a wait of 1 s doubled each read; the parts that held still are kept. Still three
 reads in all (`CHANGED_READ_ATTEMPTS`), and nothing of a batch is handed back until every part of it is proven. A read
 of named parts does the same for an over-full page. `read_all`'s re-read of a relation that changed waits the same way.
 
