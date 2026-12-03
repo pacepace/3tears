@@ -328,3 +328,67 @@ class TestScopeGateNode:
             scope_gate_node="tools.app.gate",
         )
         assert declaration.scope_gate_node == "tools.app.gate"
+
+
+class TestReport:
+    """the placeholder carrying a URL's report, and the node whose children are the reports a reader is granted."""
+
+    _TEMPLATE = "/x/{customer}/{scope}/{report}/rows"
+
+    def test_none_by_default(self) -> None:
+        declaration = RestAffordance(method="GET", path_template=self._TEMPLATE)
+        assert (declaration.report_param, declaration.report_node) == (None, None)
+
+    def test_it_is_declared_beside_the_scope_nodes(self) -> None:
+        declaration = RestAffordance(
+            method="GET",
+            path_template=self._TEMPLATE,
+            cache_max_age=5,
+            scope_node="tools.app.state",
+            scope_gate_node="tools.app.set",
+            report_param="report",
+            report_node="tools.app.report",
+        )
+        assert (declaration.report_param, declaration.report_node) == ("report", "tools.app.report")
+
+    @pytest.mark.parametrize(
+        ("param", "node"), [("report", None), (None, "tools.app.report")], ids=["param only", "node only"]
+    )
+    def test_the_two_are_declared_together(self, param: str | None, node: str | None) -> None:
+        with pytest.raises(RestAffordanceError, match="together or not at all"):
+            RestAffordance(method="GET", path_template=self._TEMPLATE, report_param=param, report_node=node)
+
+    def test_the_placeholder_must_be_in_the_template(self) -> None:
+        with pytest.raises(RestAffordanceError, match="'report_id' is not a placeholder"):
+            RestAffordance(
+                method="GET", path_template=self._TEMPLATE, report_param="report_id", report_node="tools.app.report"
+            )
+
+    def test_the_placeholder_is_not_the_version(self) -> None:
+        with pytest.raises(RestAffordanceError, match="cache_version_param"):
+            RestAffordance(
+                method="GET",
+                path_template="/x/{customer}/{scope}/{report}",
+                cache_version_param="report",
+                report_param="report",
+                report_node="tools.app.report",
+            )
+
+    @pytest.mark.parametrize("node", ["", ".", "tools..report", "tools.report.", " tools.report", "tools. report"])
+    def test_a_node_that_is_not_a_namespace_name_is_refused(self, node: str) -> None:
+        with pytest.raises(RestAffordanceError, match="report_node"):
+            RestAffordance(method="GET", path_template=self._TEMPLATE, report_param="report", report_node=node)
+
+    @pytest.mark.parametrize("node", ["tools.app.state", "tools.app.qualifier", "tools.app.set"])
+    def test_a_node_already_declared_as_a_scope_node_is_refused(self, node: str) -> None:
+        with pytest.raises(RestAffordanceError, match="report_node"):
+            RestAffordance(
+                method="GET",
+                path_template=self._TEMPLATE,
+                cache_max_age=5,
+                scope_node="tools.app.state",
+                scope_qualifier_node="tools.app.qualifier",
+                scope_gate_node="tools.app.set",
+                report_param="report",
+                report_node=node,
+            )

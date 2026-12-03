@@ -1,0 +1,47 @@
+{
+  "about": "The shared contract for a cache route that names its report, and for the every-state part, as data: 3tears (threetears.core.http_cache) runs every case here, and the hub (Python) and the edge Worker (TypeScript) are to run the same file. report_cases: whether a token's 'reports' claim admits the report a path names (report_admitted); a case with no 'claim' key is a token without the claim, which a report route refuses. claim_cases: the claim the hub mints from the reports a reader is granted (reports_claim). grant_cases: whether a reader of 'states' is granted the every-state part, given 'every' state beneath the node (every_state_granted). scope_cases: the existing edge scope check (every '-'-joined part of the URL's scope is one of the token's scopes; '*' admits any), unchanged, shown enforcing the every-state part.",
+  "reports_claim": "reports",
+  "every_state_part": "~~all",
+  "report_cases": [
+    {"about": "a report id carrying '-' is admitted whole", "template": "/enr/{customer}/{scope}/{report}/rows", "report_param": "report", "path": "/enr/c1/~A-va/race-detail/rows", "claim": ["race-detail", "summary"], "admitted": true},
+    {"about": "a report the claim does not name", "template": "/enr/{customer}/{scope}/{report}/rows", "report_param": "report", "path": "/enr/c1/~A-va/race-detail/rows", "claim": ["summary"], "admitted": false},
+    {"about": "a part of a granted id is not the id", "template": "/enr/{customer}/{scope}/{report}/rows", "report_param": "report", "path": "/enr/c1/~A-va/race/rows", "claim": ["race-detail"], "admitted": false},
+    {"about": "a route without a report is admitted without looking at the claim", "template": "/enr/{customer}/{scope}/index", "report_param": null, "path": "/enr/c1/va/index", "admitted": true},
+    {"about": "a route without a report ignores an empty claim too", "template": "/enr/{customer}/{scope}/index", "report_param": null, "path": "/enr/c1/va/index", "claim": [], "admitted": true},
+    {"about": "a token without the claim (minted before the hub upgrade) opens no report route", "template": "/enr/{customer}/{scope}/{report}/rows", "report_param": "report", "path": "/enr/c1/va/race-detail/rows", "admitted": false},
+    {"about": "a null claim is no claim", "template": "/enr/{customer}/{scope}/{report}/rows", "report_param": "report", "path": "/enr/c1/va/race-detail/rows", "claim": null, "admitted": false},
+    {"about": "a claim that is not a list is no claim", "template": "/enr/{customer}/{scope}/{report}/rows", "report_param": "report", "path": "/enr/c1/va/race-detail/rows", "claim": "race-detail", "admitted": false},
+    {"about": "an empty claim admits no report", "template": "/enr/{customer}/{scope}/{report}/rows", "report_param": "report", "path": "/enr/c1/va/race-detail/rows", "claim": [], "admitted": false},
+    {"about": "the every-state cut of a granted report", "template": "/enr/{customer}/{scope}/{report}/rows", "report_param": "report", "path": "/enr/c1/~A-~~all/race-detail/rows", "claim": ["race-detail"], "admitted": true},
+    {"about": "the report is compared raw: a percent-encoded segment is not the id", "template": "/enr/{customer}/{scope}/{report}/rows", "report_param": "report", "path": "/enr/c1/va/race%2Ddetail/rows", "claim": ["race-detail"], "admitted": false},
+    {"about": "a path of another shape is refused", "template": "/enr/{customer}/{scope}/{report}/rows", "report_param": "report", "path": "/enr/c1/va/race-detail", "claim": ["race-detail"], "admitted": false},
+    {"about": "a literal segment must match", "template": "/enr/{customer}/{scope}/{report}/rows", "report_param": "report", "path": "/enr/c1/va/race-detail/spec", "claim": ["race-detail"], "admitted": false},
+    {"about": "empty segments are dropped, as the route matcher drops them", "template": "/enr/{customer}/{scope}/{report}/rows", "report_param": "report", "path": "enr/c1/va/race-detail/rows/", "claim": ["race-detail"], "admitted": true},
+    {"about": "a non-string entry grants nothing", "template": "/enr/{customer}/{scope}/{report}/rows", "report_param": "report", "path": "/enr/c1/va/7/rows", "claim": [7], "admitted": false}
+  ],
+  "claim_cases": [
+    {"granted": ["summary", "race-detail", "summary"], "claim": ["race-detail", "summary"]},
+    {"granted": [], "claim": []},
+    {"granted": ["race_detail-2"], "claim": ["race_detail-2"]}
+  ],
+  "claim_refusals": ["", "a.b", "a/b", "a b", "a~b", "a%2Db"],
+  "grant_cases": [
+    {"about": "a reader of every state", "states": ["tn", "tx", "va"], "every": ["tn", "tx", "va"], "granted": true},
+    {"about": "a reader of more than the registered states still covers them", "states": ["tn", "tx", "va", "wy"], "every": ["tn", "tx", "va"], "granted": true},
+    {"about": "a reader of some states", "states": ["tn", "va"], "every": ["tn", "tx", "va"], "granted": false},
+    {"about": "a reader of no state", "states": [], "every": ["tn", "tx", "va"], "granted": false},
+    {"about": "a node with no state yet grants nothing", "states": ["tn"], "every": [], "granted": false},
+    {"about": "a qualified state is not the state", "states": ["tn.3f9a1c2b7e04", "va.3f9a1c2b7e04"], "every": ["tn", "va"], "granted": false}
+  ],
+  "scope_cases": [
+    {"about": "a reader granted the every-state part reads the national cut", "scopes": ["tn", "tx", "va", "~A", "~~all"], "scope": "~A-~~all", "admitted": true},
+    {"about": "a reader of some states asking for the every-state part", "scopes": ["tn", "va", "~A"], "scope": "~A-~~all", "admitted": false},
+    {"about": "the every-state part without the grant, ungated", "scopes": ["tn", "va"], "scope": "~~all", "admitted": false},
+    {"about": "the every-state part with the grant, ungated", "scopes": ["tn", "va", "~~all"], "scope": "~~all", "admitted": true},
+    {"about": "the grant does not open another set", "scopes": ["~A", "~~all"], "scope": "~B-~~all", "admitted": false},
+    {"about": "a token of every scope admits it, as it admits any", "scopes": ["*"], "scope": "~A-~~all", "admitted": true},
+    {"about": "the every-state part does not stand in for a state", "scopes": ["~A", "~~all"], "scope": "~A-va", "admitted": false},
+    {"about": "a gate named 'all' is not the every-state part", "scopes": ["~all", "~A"], "scope": "~A-~~all", "admitted": false},
+    {"about": "the name 'all' is not the every-state part", "scopes": ["all", "~A"], "scope": "~A-~~all", "admitted": false}
+  ]
+}

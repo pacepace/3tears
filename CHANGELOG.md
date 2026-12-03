@@ -6,6 +6,23 @@ packages (bumped in lock-step).
 
 ## Unreleased
 
+### core: a cache route names its report; a reserved part for every state
+
+**New:** `RestAffordance` takes `report_param` (the path placeholder carrying the report, e.g. `report`) and
+`report_node` (the namespace node whose children are the reports a reader may be granted), declared together or not
+at all; the placeholder must be in the template and is not the version placeholder. In `http_cache`:
+`REPORTS_CLAIM` (`"reports"`), the edge token claim naming a reader's reports, spelled by `reports_claim(ids)` (sorted,
+each once, ids of letters, digits, `_` and `-`); `report_admitted(path_template, report_param, path, claim)`, whether
+a token admits the report a path names (a route without a report is admitted without the claim; a token without the
+claim is refused by every report route); `EVERY_STATE_PART` (`~~all`), the national cut's scope part, granted by
+`every_state_granted(states, every)` only to a reader holding every state beneath the node. `gated_scope` and
+`split_gated_scope` accept the every-state part as a scope's only state part (`~A-~~all`). The shared cases are in
+`packages/core/tests/unit/report_access_cases.json`, for the hub and the cache Worker to run too.
+
+**Consumers:** additive. A declaration without the two fields, every existing scope and every existing token mean
+what they did. The hub adopts it by writing the claim and the grant into the cache token and carrying the two fields
+on its routes; the cache Worker by checking `report_admitted` on routes that declare a report.
+
 ### core: a copy's rows of a few keys read by binary search over its parts in key order
 
 **New:** `arrow_keys.rows_at_keys(held, keys, key, casts=...)` finds each asked key's row in a part in key order by

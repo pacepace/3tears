@@ -279,6 +279,18 @@ class RestAffordance(PathTemplateBinding):
         URL's scope, ``~s1-va`` (:func:`threetears.core.http_cache.gated_scope`), so the edge admits the
         URL only to a reader of that gate. ``None``: no gate. A dotted namespace name, no empty segment,
         neither of the other two nodes; only with ``scope_node``
+    :ivar report_param: with ``report_node``, the path placeholder carrying the report a URL reads
+        (``report``: ``/enr/{customer}/{scope}/{report}/rows``). The edge admits the URL only when the
+        reader's token names that report in its ``reports`` claim
+        (:func:`threetears.core.http_cache.report_admitted`), so one address serves every reader of the
+        report and nothing of the reader rides in it. Must be one of ``path_params`` and not
+        ``cache_version_param``. ``None`` (with ``report_node``): the route names no report, exactly as
+        before the field existed
+    :ivar report_node: with ``report_param``, the namespace node whose child tool nodes are the reports a
+        reader may be granted (``tools.enr.report``: a reader who can see ``tools.enr.report.race-detail.1-0``
+        is granted ``race-detail``); the hub lists them into the token's claim
+        (:func:`threetears.core.http_cache.reports_claim`). A dotted namespace name, no empty segment, none
+        of the scope nodes; declared with ``report_param`` or not at all
     """
 
     cache: CacheClass = CacheClass.INHERIT
@@ -287,6 +299,8 @@ class RestAffordance(PathTemplateBinding):
     scope_node: str | None = None
     scope_qualifier_node: str | None = None
     scope_gate_node: str | None = None
+    report_param: str | None = None
+    report_node: str | None = None
 
     def __post_init__(self) -> None:
         """normalize the method, then check everything knowable without a schema.
@@ -326,6 +340,40 @@ class RestAffordance(PathTemplateBinding):
             raise RestAffordanceError(msg)
         self._check_max_age()
         self._check_scope_nodes()
+        self._check_report()
+
+    def _check_report(self) -> None:
+        """refuse a report declaration the edge could not check against the URL.
+
+        :return: nothing
+        :rtype: None
+        :raises RestAffordanceError: when only one of ``report_param`` and ``report_node`` is declared, the
+            placeholder is absent from the path template or is the version placeholder, or the node is no
+            namespace name or repeats a scope node
+        """
+        param, node = self.report_param, self.report_node
+        problem: str | None = None
+        if (param is None) != (node is None):
+            problem = (
+                "report_param and report_node are declared together or not at all: the placeholder says where "
+                "the report rides in the URL, the node which reports a reader may be granted"
+            )
+        elif param is None or node is None:
+            problem = None
+        elif param not in self.path_params:
+            problem = (
+                f"report_param {param!r} is not a placeholder in the path template; the edge reads the report "
+                "from the URL, so it must ride in one segment of it"
+            )
+        elif param == self.cache_version_param:
+            problem = f"report_param {param!r} is already the cache_version_param; a report is not a version"
+        elif not node or any(not part or part != part.strip() for part in node.split(".")):
+            problem = f"report_node {node!r} is not a namespace name (dotted segments, none empty or padded)"
+        elif node in (self.scope_node, self.scope_qualifier_node, self.scope_gate_node):
+            # one node in two roles would make each child both a report and a state part (or a gate)
+            problem = f"report_node {node!r} is already declared as a scope node; a report node is a node of its own"
+        if problem is not None:
+            raise RestAffordanceError(f"REST affordance on {self.path_template!r}: {problem}")
 
     def _check_scope_nodes(self) -> None:
         """refuse a scope, qualifier or gate node that is no namespace name or lacks the scope node it needs.

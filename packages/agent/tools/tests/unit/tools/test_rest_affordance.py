@@ -467,3 +467,34 @@ class TestScopeGateNode:
         declaration = RegistrationManifest.model_validate_json(wire).tools[0].face_rest
         assert declaration is not None
         assert declaration.scope_gate_node == "tools.app.gate"
+
+
+class TestReport:
+    """a route's report placeholder and node ride the manifest to the hub, which lists the node's children into the
+    edge token's ``reports`` claim."""
+
+    async def test_it_round_trips_through_the_manifest(self) -> None:
+        class _ReportTool(_StubTool):
+            """a short-lived read whose URL names the report it reads."""
+
+            face_rest = RestAffordance(
+                method="GET",
+                path_template="/surveys/{survey_id}",
+                cache=CacheClass.AUTHENTICATED,
+                cache_max_age=5,
+                scope_node="tools.app.state",
+                report_param="survey_id",
+                report_node="tools.app.report",
+            )
+
+            def __init__(self) -> None:
+                super().__init__(name="test.rest_report", properties=_SURVEY_PROPERTIES)
+
+        mock_nc = AsyncMock()
+        server = _server(mock_nc)
+        server.register(_ReportTool())
+        await server.publish_registration()
+        wire = mock_nc.publish.await_args.kwargs["message"].model_dump_json()
+        declaration = RegistrationManifest.model_validate_json(wire).tools[0].face_rest
+        assert declaration is not None
+        assert (declaration.report_param, declaration.report_node) == ("survey_id", "tools.app.report")
