@@ -1552,16 +1552,35 @@ async def test_a_volume_error_sizing_a_rebuilt_full_keeps_the_rebuild_and_never_
     await folds.start(l3, _Generations({"votes": "inc:7", "runs": "inc:3"}), changes=_Log(), version=12)
     previous = current_full_manifest(tmp_path)
     assert previous is not None
+    # the volume fails once, on the first stat of a part the rebuilt full names: armed by the rebuild's lookup of the
+    # previous manifest, made after its publish and right before it sizes the new full's parts (the rebuild alone
+    # runs here, so its lookups and its sizing are this process's)
+    looked_up, stat = volume_lookup.file_on_volume, Path.stat
+    failing: set[Path] = set()
+    failed: list[Path] = []
 
-    def outage(*args: Any) -> tuple[tuple[str, int], ...]:
-        raise OSError(errno.EIO, "Input/output error", os.fspath(tmp_path / ".fulls" / "parts"))
+    def armed(path: Path) -> bool:
+        if path.name == previous.name and not failed:
+            current = current_full_manifest(tmp_path)
+            assert current is not None and current.name != previous.name, "armed only once the rebuild published"
+            failing.update(tmp_path / part.file for part in current.tables["votes"].parts)
+        return looked_up(path)
 
-    monkeypatch.setattr(delta_fold, "_full_bytes", outage)  # the rebuild alone runs here, its sizing with it
+    def outage(path: Path, *args: Any, **kwargs: Any) -> os.stat_result:
+        if path in failing:
+            failing.clear()
+            failed.append(path)
+            raise OSError(errno.EIO, "Input/output error", os.fspath(path))
+        return stat(path, *args, **kwargs)
+
+    monkeypatch.setattr(delta_fold, "file_on_volume", armed)
+    monkeypatch.setattr(Path, "stat", outage)
     rebuilt, errors = _rebuilds("schema_change"), _rebuild_volume_errors()
     folds.start_fresh("votes", why="schema_change")
     await folds.wait()
     current = current_full_manifest(tmp_path)
     assert current is not None and current.previous == previous.name, "the rebuild published"
+    assert len(failed) == 1, "the volume failed sizing a part of the rebuilt full"
     assert _rebuilds("schema_change") == rebuilt + 1, "the rebuild counted rebuilt, not failed"
     assert _rebuild_volume_errors() == errors + 1, "the volume's error counted"
     await _Writer(tmp_path, _runs_schema(_NewestRun), folds).commit(_runs("TX", "pres", range(9, 10)))
