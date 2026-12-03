@@ -42,10 +42,12 @@ window stays (a reset recorded after it would clear it again).
 
 **Only under the key the owner reads** (:func:`_under_owner_key`). The owner writes an owed file only from a record its
 own reader finds: ``PodTenants(schema=<its schema>).keys_for(<the relation's tenancy>)``
-(:func:`~threetears.core.tenancy.owner_reads`), ``s-<schema>`` for a schema table and ``_all`` for every other. One
-change may be recorded under several keys (a table no class declares: its bracket under each schema holding it and
-``_all``; a column table's rows under each row's tenant), so only its record under the owner's key names an owed file;
-every other key's record is the one recorded before owed files (it names none). A record naming one under a key the
+(:func:`~threetears.core.tenancy.owner_reads`), ``s-<schema>`` for a schema table and ``_all`` for every other. Every
+record's key is the one rule (:func:`~threetears.core.tenancy.record_tenant`), the same rule that reader reads by: a
+relation's rowless records and its rows go under ``s-<schema>`` for a schema table and ``_all`` for any other (a table
+that declares no tenancy in a pod's schema too: one record, under the key its owner reads). Only a column table's rows
+go under several keys, each row's tenant's, so only its record under the owner's key (``_all``) names an owed file;
+a customer's record is the one recorded before owed files (it names none). A record naming one under a key the
 owner never reads is a file nobody writes, and every platform reader of ``*.<table>.e`` waits on it for ever.
 
 **One relation at a time.** Owners keep their tables in schemas of their own, so two schemas may hold a table of one
@@ -88,18 +90,17 @@ from threetears.core.collections.epoch_change import (
     advance_recording,
     owed_delta_file_name,
 )
-from threetears.core.collections.epoch_reads import epoch_range, range_rows, tenant_of_relation, whole_changes
+from threetears.core.collections.epoch_reads import epoch_range, range_rows, whole_changes
 from threetears.core.collections.noted_change import NotedChange
 from threetears.core.collections.table_restore import RestoredTable, restored_tables
 from threetears.core.collections.generation import GenerationSource, written_l2_first
 from threetears.core.coordination.lease import KVLease, LeaseUnavailable
 from threetears.core.ddl.epoch_catalog import tables_carrying_epoch
 from threetears.core.exceptions import GenerationUnavailableError
-from threetears.core.collections.recovery_tenants import recovery_tenants
 from threetears.core.collections.undeclared_tables import is_undeclared_table
 from threetears.core.collections.whole_reloads import LOST_WRITES, WHOLE_RELOADS
 from threetears.core.declared import whole_read_block
-from threetears.core.tenancy import owner_reads
+from threetears.core.tenancy import owner_reads, record_tenant
 from threetears.core.utils.write_ledger import CLOCK_SKEW, WRITE_GRACE, WriteLedger, process_write_ledger
 
 __all__ = [
@@ -217,7 +218,8 @@ async def _switched_tables(pool: SqlConnection) -> dict[str, tuple[RestoredTable
     for relation in await restored_tables(pool):
         table = relation.table
         # a table no class declares (a tool pod's own) is never written L2-first: asked of no registry, so no
-        # undeclared lookup is reported for it (:mod:`~threetears.core.collections.recovery_tenants`)
+        # undeclared lookup is reported for it; its records' key is its restore declaration's tenancy alone
+        # (record_tenant), so no registry is asked for that either
         if is_undeclared_table(table) or not written_l2_first(table):
             found.setdefault(table, []).append(relation)
     return {table: tuple(relations) for table, relations in found.items()}
@@ -259,12 +261,11 @@ class _TableAnnounced:
 async def _changes_of(
     pool: SqlConnection,
     *,
-    platform_schema: str,
     table: str,
     relations: Sequence[RestoredTable],
     since: datetime,
     until: datetime,
-    tenants: tuple[str | None, ...],
+    tenant: str | None,
 ) -> list[_Advance]:
     """what the window's writes to ``table`` changed, from the table's own rows stamped in the window: each advance
     to record.
@@ -278,13 +279,11 @@ async def _changes_of(
     a write moved, again with the tenant and values it left); a reset in the window (its reset marker) is recorded
     whole as a reset, and a run deleted in it (its run marker) whole under its tenant, naming its prefixes
     (:func:`~threetears.core.collections.epoch_reads.whole_changes`). More rows than one record names are recorded keys
-    unknown with the window as their bracket, under each tenant, which each follower pages from the table's versions
-    in it (:func:`~threetears.core.collections.change_notes.noted_keys_page`), said at WARNING and counted.
+    unknown with the window as their bracket, under the relation's tenant, which each follower pages from the table's
+    versions in it (:func:`~threetears.core.collections.change_notes.noted_keys_page`), said at WARNING and counted.
 
     :param pool: the L3 pool
     :ptype pool: SqlConnection
-    :param platform_schema: the platform schema: an undeclared table there is ``_all``'s
-    :ptype platform_schema: str
     :param table: the table
     :ptype table: str
     :param relations: its relations the window's writes ran in
@@ -293,8 +292,9 @@ async def _changes_of(
     :ptype since: datetime
     :param until: the window's end
     :ptype until: datetime
-    :param tenants: the tenants a rowless record goes under
-    :ptype tenants: tuple[str | None, ...]
+    :param tenant: the relation's tenant (:func:`~threetears.core.tenancy.record_tenant`): its rowless records' key,
+        and its rows' unless a column table's row names its own
+    :ptype tenant: str | None
     :return: each advance to record; empty when the window holds no row of the table
     :rtype: list[_Advance]
     """
@@ -307,12 +307,11 @@ async def _changes_of(
     too_many = False
     whole: list[NotedChange] = []
     for relation in relations:
-        own = tenant_of_relation(relation, platform_schema)
         by_column = relation.tenancy.kind == "column"
         async for rows in range_rows(pool, relation, floor, ceiling, page=_MAX_NOTED_ROWS + 1):
             for row in rows:
                 held = tuple(row.columns.items()) if row.columns else ()
-                named.setdefault((row.tenant if by_column else own, row.keys, held), row.columns)
+                named.setdefault((row.tenant if by_column else tenant, row.keys, held), row.columns)
             if len(named) > _MAX_NOTED_ROWS:
                 too_many = True
                 break
@@ -347,10 +346,10 @@ async def _changes_of(
         extra={"extra_data": {"table": table, "reason": "too_many_rows", "whole_changes": len(whole)}},
     )
     # a run deleted in the window is a write of its own whose advance may have been lost too: recorded whole beside
-    # the bracket, since a follower applying the bracket's keys never acts on a run in it. A run names its prefixes,
-    # so no tenant is covered whole: the bracket goes under every tenant
-    unnamed = [_Advance(tenant=tenant, keys_unknown=True, noted_between=(since, until)) for tenant in tenants]
-    return [*unnamed, *(_Advance(tenant=change.tenant, whole=change) for change in whole)]
+    # the bracket, since a follower applying the bracket's keys never acts on a run in it. One bracket, under the
+    # relation's one key (record_tenant): a column table's rows of every customer are read by its followers there too
+    unnamed = _Advance(tenant=tenant, keys_unknown=True, noted_between=(since, until))
+    return [unnamed, *(_Advance(tenant=change.tenant, whole=change) for change in whole)]
 
 
 def _owed_of(table: str, advance: _Advance) -> tuple[str | None, OwedKind | None, int | None, int | None]:
@@ -412,7 +411,6 @@ async def _announce_table_window(
     pool: SqlConnection,
     *,
     generation_source: GenerationSource,
-    notes_schema: str,
     table: str,
     since: datetime,
     until: datetime,
@@ -428,8 +426,6 @@ async def _announce_table_window(
     :ptype pool: SqlConnection
     :param generation_source: advances the table (the epoch bucket's writer)
     :ptype generation_source: GenerationSource
-    :param notes_schema: the platform schema
-    :ptype notes_schema: str
     :param table: the table
     :ptype table: str
     :param since: the window's start, by the database's clock, already widened by the clocks' skew
@@ -454,7 +450,6 @@ async def _announce_table_window(
         await _announce_relation_window(
             pool,
             generation_source=generation_source,
-            notes_schema=notes_schema,
             relation=relation,
             since=since,
             until=until,
@@ -469,7 +464,6 @@ async def _announce_relation_window(
     pool: SqlConnection,
     *,
     generation_source: GenerationSource,
-    notes_schema: str,
     relation: RestoredTable,
     since: datetime,
     until: datetime,
@@ -483,8 +477,6 @@ async def _announce_relation_window(
     :ptype pool: SqlConnection
     :param generation_source: advances the table
     :ptype generation_source: GenerationSource
-    :param notes_schema: the platform schema
-    :ptype notes_schema: str
     :param relation: the relation
     :ptype relation: RestoredTable
     :param since: the window's start
@@ -503,18 +495,14 @@ async def _announce_relation_window(
     :raises GenerationUnavailableError: when an advance failed; the advances before it stand
     """
     table = relation.table
-    # the relation's own tenants: its schema's (``schema`` is the relation's, so no other schema's tenant is named)
-    tenants = recovery_tenants(
-        table, relation.tenancy, [relation.schema], platform_schema=notes_schema, schema=relation.schema
-    )
     advances = await _changes_of(
         pool,
-        platform_schema=notes_schema,
         table=table,
         relations=[relation],
         since=since,
         until=until,
-        tenants=tenants,
+        # one change, one key: the key its owner's reader reads it by (record_tenant, the rule keys_for reads by)
+        tenant=record_tenant(relation.schema, relation.tenancy),
     )
     keyed = _under_owner_key(advances, relation) if owed else [(advance, False) for advance in advances]
     if owed:
@@ -590,7 +578,8 @@ async def announce_window(
     :ptype pool: SqlConnection
     :param generation_source: advances each table
     :ptype generation_source: GenerationSource
-    :param notes_schema: the schema holding the ring
+    :param notes_schema: the platform schema. No record's key is read from it (each relation's is
+        :func:`~threetears.core.tenancy.record_tenant`); kept for its callers
     :ptype notes_schema: str
     :param since: the window's start, by the database's clock, already widened by the clocks' skew
     :ptype since: datetime
@@ -622,7 +611,6 @@ async def announce_window(
             done = await _announce_table_window(
                 pool,
                 generation_source=generation_source,
-                notes_schema=notes_schema,
                 table=table,
                 since=since,
                 until=until,
@@ -985,7 +973,6 @@ class WriteBackstop:
             return await _announce_table_window(
                 self._pool,
                 generation_source=self._source,
-                notes_schema=self._notes_schema,
                 table=table,
                 since=since,
                 until=until,

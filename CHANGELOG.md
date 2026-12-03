@@ -6,6 +6,64 @@ packages (bumped in lock-step).
 
 ## Unreleased
 
+### core, epoch: one change of a table is one record, under the key its owner's reader reads
+
+**Fixed:** a lost-write window's records of a table that declares no tenancy, kept in a pod's own schema, went under
+`s-<schema>`, a key its owner never reads. The owner reads such a table under `_all`
+(`PodTenants(schema=...).keys_for`), and the restore (`tenant_value_sql`) and a live write (`advance_for_write`) put
+it there too. Two writers disagreed:
+
+- named rows: `_changes_of` keyed them by `epoch_reads.tenant_of_relation`, which answered `s-<schema>` for such a
+  table. The owner's reader never saw them, and they named no owed file.
+- a bracket of too many rows: `recovery_tenants` put it under `s-<schema>` and `_all`, a pair. A platform reader of
+  `*.<table>.e` (registry catch-up, a copy, `delta_range_keys`) met the change twice, and `delta_range_keys` answered
+  the `s-` record `unknown` (`no_file`), so it started again from a full.
+
+Both are now under `_all` alone: one record, the owner finds it and writes its owed file, a platform reader sees it once
+and `delta_range_keys` answers it from the file.
+
+**New:** `tenancy.record_tenant(schema, tenancy, value=None)`, the one rule for a change's key: `s-<schema>` for a schema
+table, `v-<value>` for a column table's row, `_all` for every other change. Every site calls it:
+
+| site | role | before | now |
+| --- | --- | --- | --- |
+| `PodTenants.keys_for` (so `owner_reads`) | reader | its own branches | `record_tenant` |
+| `tenancy._row_tenant` / `rows_with_tenants` | live write, column rows | `value_tenant` | `record_tenant` |
+| `generation.advance_for_write` | live write, rowless key | `schema_tenant` if a schema table | `record_tenant` |
+| `BaseCollection._record_rows` | L2-first write, schema rows | `schema_tenant` | `record_tenant` |
+| `table_restore.tenant_value_sql` | restore rows (SQL) | own branches | `record_tenant`; a column table's twin is `column_tenant_sql` |
+| `table_restore.table_resets`, `run_marker_changes` | restore and lost-write whole changes | own branches | `record_tenant` |
+| `lost_writes._changes_of` named rows | lost write | `tenant_of_relation`: `s-<schema>` for no tenancy in a pod schema | `record_tenant`: `_all` |
+| `recovery_tenants` bracket | lost write | `s-<schema>` and `_all` | removed; `record_tenant`: `_all` |
+
+**Removed (released in 0.95, no caller outside this repo):** `threetears.core.collections.recovery_tenants` and
+`epoch_reads.tenant_of_relation`. The pair existed only to cover the two rules: the hub could not tell which key a pod
+reads an undeclared table by (5a60b57dc: "a broader invalidation never misses a follower"). The relation's restore
+declaration now says it, and no reader reads the `s-` key for such a table. What stays in `epoch_reads` is a private
+access rule for keyed pages (`_asker_of_relation`): the hub's `l3.noted_keys` door pages a pod's own schema's tables
+for the pod's token `s-<schema>`, whatever key their records are under, as before.
+
+**Also fixed:** an epoch source recording a no-tenancy table's change on `_all` asked the class registry whether it
+was a schema table (`_note_untenanted`), so the recovering hub reported a tool pod's own table undeclared (ERROR,
+`threetears_undeclared_table_total`). It now asks quietly (`is_undeclared_table`) first.
+
+**Rolling upgrade (expand only; no stored form changes):**
+
+- Older writer (a hub recovering lost writes on an earlier release), any reader: it still writes the pair and the
+  `s-` named rows. Readers see them as before. The fix takes effect when the recovery holder runs this release.
+- This writer, older readers: one record under `_all`. An older pod reader reads `_all` for such a table (`keys_for`
+  is unchanged), so it now sees the named rows it missed. An older platform reader sees the change once. A reader
+  older than owed files ignores the owed fields and pages the bracket's keys from L3, as before.
+- No deployed reader reads `s-<schema>` for a table whose declaration names no tenancy. A pod reads by its class's
+  tenancy, and every class over an epoch-carrying table in 3tears, the hub, the SDK, the reports and the agent repos
+  that reads by schema declares it on its `TableSchema`, so its restore declaration says `schema`. Rollout order: any.
+
+**Known, not changed:** a class that declares `tenancy` on the class but not on its `TableSchema` writes a restore
+declaration naming none, so the restore and lost writes key it `_all` while its pod reads `s-<schema>`. None exists
+today (the hub's class-only declarations are `no_tenant` or a tenant column, all in the platform schema: their
+restored records go on `_all`, which every follower of them reads). Refusing it at class definition is not built. `advance_for_write` still takes the tenancy from the classes the
+hub imported (the note below).
+
 ### core, epoch: an owed file is named only under the key its owner reads
 
 **Fixed:** one change recorded under several tenant keys named an owed file under each of them. The owner writes an
@@ -36,18 +94,12 @@ rule. Every producer asks it:
 relation it is asked with (`relation.schema`, `relation.tenancy`). A hub that calls `advance_for_write` or
 `advance_with_change` with an owed file and rows of a column table is now refused; none does today.
 
-**Known, not changed:** a platform reader of every key still sees both records of the pair. Registry catch-up applies
-both: it pages the `s-` bracket's keys from L3 (`registry.py` keys-unknown branch) and applies the `_all` one from the
-owner's file. `delta_range_keys` answers the `s-` record `unknown` (`no_file`), so a reader of every key starts again
-from a full there. Both are what such a reader did before owed files. Linking the two records of one change needs a
-new record field and is not built.
+**Known, fixed in the section above:** the pair (a platform reader saw both records, and `delta_range_keys` answered
+the `s-` one `unknown`) and `epoch_reads.tenant_of_relation`'s `s-<schema>` for a no-tenancy table's rows: one change
+is now one record, under `_all`.
 
-**Known, not changed (two keys that disagree with the owner's reader):** `epoch_reads.tenant_of_relation` puts a
-no-tenancy table's rows in a pod schema under `s-<schema>`, while the owner's reader and the restore
-(`tenant_value_sql`) use `_all`. So a lost-write window's named rows of such a table name no owed file now, and the
-owner's reader never sees them at all (as before). And `advance_for_write` takes the tenancy from the classes the hub
-imported (`tenancy_of_table`), not the pod's: a pod table the hub does not declare is reset on `_all` even when the
-pod declares it by schema.
+**Known, not changed:** `advance_for_write` takes the tenancy from the classes the hub imported (`tenancy_of_table`),
+not the pod's: a pod table the hub does not declare is reset on `_all` even when the pod declares it by schema.
 
 **Upgrade:** none. No stored form changes; records under the owner's key are as before. The records under other keys
 no longer name an owed file. A file named that way was never written, so nothing that worked changes.

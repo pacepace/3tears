@@ -76,7 +76,7 @@ from threetears.core.collections.delete_cascade import (
 )
 from threetears.core.collections.flush import FlushStrategy, WriteBuffer
 from threetears.core.ddl.tenant_moves import taken_moves
-from threetears.core.tenancy import TENANCY_UNDECLARED, Tenancy, rows_with_tenants, schema_tenant
+from threetears.core.tenancy import TENANCY_UNDECLARED, Tenancy, record_tenant, rows_with_tenants
 from threetears.core.collections.generation import (
     WRITE_GENERATION,
     WRITE_GENERATION_UNDECLARED,
@@ -1941,7 +1941,8 @@ class BaseCollection(ABC, Generic[EntityT]):
         if schema is None:
             raise SchemaTenantUnknownError(_unnamed_schema_message(self.table_name))
         return [
-            row if row.tenant is not None else row.model_copy(update={"tenant": schema_tenant(schema)}) for row in rows
+            row if row.tenant is not None else row.model_copy(update={"tenant": record_tenant(schema, self.tenancy)})
+            for row in rows
         ]
 
     def _refuse_an_unnamed_schema(self) -> None:

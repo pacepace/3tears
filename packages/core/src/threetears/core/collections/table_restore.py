@@ -79,7 +79,7 @@ from threetears.core.ddl.run_markers import RUN_MARKERS_TABLE, TABLE_RESET_SCOPE
 from threetears.core.ddl.tenant_moves import key_text_sql
 from threetears.core.keyed import AnyOf, Fragment, Selected, Sort, copy_keyed, keyset_page, keyset_rows
 from threetears.core.sql_fragments import quote_identifier
-from threetears.core.tenancy import Tenancy, column_tenant_sql, schema_tenant, value_tenant
+from threetears.core.tenancy import Tenancy, column_tenant_sql, record_tenant
 from threetears.observe import get_logger
 
 if TYPE_CHECKING:
@@ -346,11 +346,11 @@ def tenant_value_sql(table: RestoredTable) -> str:
     :rtype: str
     """
     tenancy = table.tenancy
-    if tenancy.kind == "schema":
-        return f"{_literal(schema_tenant(table.schema))}::text"
-    if tenancy.kind != "column":
-        return "NULL::text"
-    return column_tenant_sql(str(tenancy.column))
+    if tenancy.kind == "column":
+        # record_tenant's column branch, row by row: its SQL twin
+        return column_tenant_sql(str(tenancy.column))
+    tenant = record_tenant(table.schema, tenancy)
+    return "NULL::text" if tenant is None else f"{_literal(tenant)}::text"
 
 
 def moved_tenant_sql(table: StampedTable) -> str:
@@ -541,7 +541,7 @@ async def table_resets(pool: Any, table: RestoredTable, floor: int, ceiling: int
     )
     if not found.rows:
         return []
-    tenant = schema_tenant(table.schema) if table.tenancy.kind == "schema" else None
+    tenant = record_tenant(table.schema, table.tenancy)
     return [
         NotedChange(
             table=table.table, tenant=tenant, whole_table=True, reason=RESET_REASON, s_min=floor, declared=table
@@ -586,12 +586,8 @@ async def run_marker_changes(
     for row in rows:
         parts = str(row["prefix"]).split(_PREFIX_SEPARATOR)
         named = dict(zip(table.keys, parts, strict=False))
-        if tenancy.kind == "schema":
-            tenant: str | None = schema_tenant(table.schema)
-        elif tenancy.kind == "column" and str(tenancy.column) in named:
-            tenant = value_tenant(named[str(tenancy.column)])
-        else:
-            tenant = None
+        # a column table's run names its tenant when its prefix holds the tenant column; else it is no one row's
+        tenant = record_tenant(table.schema, tenancy, named.get(str(tenancy.column)) if tenancy.column else None)
         prefixes.setdefault(tenant, {})[tuple(named.items())] = None
     return [
         NotedChange(

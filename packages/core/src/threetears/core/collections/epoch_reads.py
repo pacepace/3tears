@@ -73,7 +73,7 @@ from threetears.core.collections.table_restore import (
 from threetears.core.ddl.row_epoch import EPOCH_COLUMN
 from threetears.core.keyed import Fragment, KeyPage, Selected, Sort, keyset_cursor, keyset_page
 from threetears.core.sql_fragments import quote_identifier
-from threetears.core.tenancy import column_tenant_sql, schema_tenant
+from threetears.core.tenancy import column_tenant_sql, record_tenant, schema_tenant
 
 __all__ = [
     "RangeRow",
@@ -81,7 +81,6 @@ __all__ = [
     "epoch_range",
     "range_rows",
     "relations_named",
-    "tenant_of_relation",
     "whole_changes",
 ]
 
@@ -143,22 +142,24 @@ async def relations_named(pool: Any, table: str) -> list[RestoredTable]:
     return sorted((each for each in await restored_tables(pool) if each.table == table), key=lambda each: each.schema)
 
 
-def tenant_of_relation(table: RestoredTable, platform_schema: str) -> str | None:
-    """the tenant every row of a schema-tenancy or undeclared ``table`` belongs to, ``None`` for ``_all``. A
-    column-tenancy table's rows each name their own (:func:`range_rows`' ``tenant``); this answers ``None`` for it.
+def _asker_of_relation(table: RestoredTable, platform_schema: str) -> str | None:
+    """whose token a keyed page of ``table``'s rows answers (:func:`noted_keys_page`): ``None`` for ``_all``. An access
+    rule, never a record's key: the hub's ``l3.noted_keys`` door pages for a pod by its own schema's token, so a pod
+    reads its own schema's tables, and a platform reader of ``_all`` reads the platform schema's. That is the record's
+    key (:func:`~threetears.core.tenancy.record_tenant`) for every table but one that declares no tenancy kept in a
+    pod's schema: its records go under ``_all``, the key its owner reads it by, while its rows are that pod's own and
+    are paged for that pod's token ``s-<schema>``. A column-tenancy table's rows each name their own
+    (:func:`range_rows`' ``tenant``); this answers ``None`` for it.
 
     :param table: the relation
     :ptype table: RestoredTable
     :param platform_schema: the platform schema: an undeclared table there is ``_all``'s
     :ptype platform_schema: str
-    :return: the tenant
+    :return: the asker's tenant
     :rtype: str | None
     """
-    kind = table.tenancy.kind
-    if kind == "schema":
-        return schema_tenant(table.schema)
-    if kind == "column" or table.schema == platform_schema:
-        return None
+    if table.tenancy.kind in ("schema", "column") or table.schema == platform_schema:
+        return record_tenant(table.schema, table.tenancy)
     return schema_tenant(table.schema)
 
 
@@ -186,7 +187,7 @@ def _asked(
         if tenant is None:
             return True, (Fragment(f"{named} IS NULL", ()),), (Fragment('t."tenant" IS NULL', ()),)
         return True, (Fragment(f"{named} = $1", (tenant,)),), (Fragment('t."tenant" = $1', (tenant,)),)
-    return tenant_of_relation(table, platform_schema) == tenant, (), ()
+    return _asker_of_relation(table, platform_schema) == tenant, (), ()
 
 
 @dataclass(frozen=True, slots=True)
@@ -516,7 +517,7 @@ async def _whole_in_range(
             if table.tenancy.kind == "column":
                 if every or change.tenant is None or change.tenant == tenant:
                     return True
-            elif every or tenant_of_relation(table, platform_schema) == tenant:
+            elif every or _asker_of_relation(table, platform_schema) == tenant:
                 return True
     return False
 

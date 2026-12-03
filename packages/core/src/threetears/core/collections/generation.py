@@ -47,7 +47,7 @@ from threetears.core.collections.epoch_change import advance_recording, records_
 from threetears.core.collections.undeclared_tables import report_undeclared_table
 from threetears.core.frozen_state import frozen, logged, with_entry, without_entry
 from threetears.observe import FrozenWeakSet
-from threetears.core.tenancy import TENANCY_UNDECLARED, Tenancy, owner_reads, rows_with_tenants, schema_tenant
+from threetears.core.tenancy import TENANCY_UNDECLARED, Tenancy, owner_reads, record_tenant, rows_with_tenants
 from threetears.core.exceptions import GenerationUnavailableError, SchemaTenantUnknownError
 
 if TYPE_CHECKING:
@@ -1230,7 +1230,9 @@ async def advance_for_write(
         does not read (a column table's rows under a customer's), before anything is advanced
     """
     tenancy = tenancy if tenancy is not None else tenancy_of_table(table_name)
-    owner = schema_tenant(schema) if tenancy.kind == "schema" and schema else None
+    # a rowless record's key, and a schema table's rows': the one rule (record_tenant), ``_all`` for a schema table
+    # whose write names no schema (refused just below when the source records changes itself)
+    owner = record_tenant(schema or None, tenancy)
     named = rows_with_tenants(tenancy, rows) if rows else rows
     if tenancy.kind == "schema" and owner is None and records_changes(source):
         unnamed = rows is None or any(row.tenant is None for row in rows)
