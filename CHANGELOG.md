@@ -6,6 +6,20 @@ packages (bumped in lock-step).
 
 ## Unreleased
 
+### core: a delta list its writer has not begun is a wait, `LIST_NOT_STARTED`
+
+**Fixed:** `no_list` covered two cases. A table no writer has ever listed has no durable list and never will (final).
+A table whose writer keeps lists, under a log incarnation whose list the writer's first round has not written yet
+(a full's cut made before that round, holding a token alone), will have one at the writer's next round (passing).
+Consumers had to take both as final: the keys unknown, a reload cause.
+
+**New:** `epoch_change.LIST_NOT_STARTED` (`"list_not_started"`), exported beside `LOG_RESTORING`, `OWED_WAIT` and
+`UNCONFIRMED_WAIT`. `delta_list.delta_file_ranges_at` and `delta_list.delta_list_position` answer it in place of
+`no_list` when the table's list directory (`<root>/<table>/records/`) exists: the writer makes it at the first block
+it writes of the table and never removes it. One existence check by name, only when the incarnation's list is absent.
+`delta_range_keys` answers it `wait`. A consumer adds it to its passing reasons: the cut waits where it stands, nothing
+read, and the next pass reads the range once the writer has begun the list. `no_list` is now only the final case.
+
 ### core: a delta list range cut short keeps what it read
 
 **Fixed:** `delta_list.delta_file_ranges_at` answered a range that stopped past the reader's position (the log's tail

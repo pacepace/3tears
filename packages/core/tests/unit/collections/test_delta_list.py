@@ -50,6 +50,7 @@ from threetears.core.collections.delta_list import (  # noqa: E402
     thin_delta_list_job,
 )
 from threetears.core.collections.epoch_change import (  # noqa: E402
+    LIST_NOT_STARTED,
     LOG_RESTORING,
     OWED_WAIT,
     ChangedRow,
@@ -658,6 +659,40 @@ async def test_a_token_only_position_is_adopted_from_the_list_by_name_or_counted
     late = tmp_path / "late"
     _write(late, [delta_list_entry(1, log.records[11])], starts_after=tokens[4])
     assert (await delta_list_position(log, late, _T, tokens[1], workers=workers)).reason == "before_list"
+
+
+async def test_a_list_its_writer_has_not_begun_is_a_wait_and_a_table_no_writer_lists_is_no_list(
+    tmp_path: Path, workers: ProcessWorkers
+) -> None:
+    """Flips if a token-only cut of a table whose writer keeps lists, under an incarnation whose list the writer has not
+    begun yet (its first round not run), is answered ``no_list`` (final: the keys unknown, a reload cause) rather than
+    its own wait (``list_not_started``, which ``delta_range_keys`` answers ``wait``); or a table no writer has ever
+    listed (no list of any incarnation, its delta files alone on the volume) is answered anything but ``no_list``; or
+    the same read does not give the range once the writer begins the list. Told apart by name: the table's list
+    directory, which the writer makes at its first block and never removes."""
+    log = _Log()
+    tokens = [log.commit(_T, f"{_T}/v1-a{n}.arrow") for n in range(1, 5)]
+    cut = DeltaListPosition(tokens[0], 1)
+
+    (tmp_path / _T).mkdir()  # the table's delta files are on the volume; no writer has ever listed it
+    never = await _at(log, tmp_path, workers, cut, tokens[3])
+    assert (never.span.outcome, never.span.reason) == ("incomplete", "no_list")
+    assert delta_range_keys(never.span, {}).outcome == "unknown"
+    assert (await delta_list_position(log, tmp_path, _T, tokens[0], workers=workers)).reason == "no_list"
+
+    append_delta_list_job(str(tmp_path), _T, "before", "before:0", ())  # the writer lists it: a former log's list
+    waiting = await _at(log, tmp_path, workers, cut, tokens[3])
+    assert (waiting.span.outcome, waiting.span.reason, waiting.reached) == ("incomplete", LIST_NOT_STARTED, None)
+    keys = delta_range_keys(waiting.span, {})
+    assert (keys.outcome, keys.why) == ("wait", LIST_NOT_STARTED)
+    adopt = await delta_list_position(log, tmp_path, _T, tokens[0], workers=workers)
+    assert (adopt.position, adopt.reason, adopt.blocks_read) == (None, LIST_NOT_STARTED, 1)
+
+    _write(tmp_path, [])  # the writer's first round under this log: the list starts at the log's front
+    begun = await _at(log, tmp_path, workers, cut, tokens[3])
+    assert begun.span.outcome == "complete" and [r.token for r in begun.span.records] == tokens[1:]
+    adopted = await delta_list_position(log, tmp_path, _T, tokens[0], workers=workers)
+    assert adopted.position == DeltaListPosition(tokens[0], 1)
 
 
 # --- the writer ------------------------------------------------------------------------------------------------------

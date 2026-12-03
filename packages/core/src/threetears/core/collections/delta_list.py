@@ -66,7 +66,16 @@ below the floor is answered ``thinned``.
 record the log still holds (the log's front): every record the log holds is backfilled from the log, by key, exactly.
 Records older than that have no record anywhere: a delta file carries no token, so no listing of the volume could put
 one in order among the tokens. A range starting before a list's ``starts_after`` is answered ``before_list``; a table
-with no list yet, ``no_list``. Both typed, neither ``aged_out``.
+with no list yet, ``no_list`` or ``list_not_started`` (below). Each typed, none ``aged_out``.
+
+**No list yet** (:data:`~threetears.core.collections.epoch_change.LIST_NOT_STARTED`). A list of an incarnation exists
+once the writer's first round under that log has written its block 0; a full's cut made before that round holds a
+token alone, and the list is not there to place it. Whether it will be is told by name, one existence check of the
+table's list directory, ``<root>/<table>/records/``: the writer makes it at the first block it writes of the table, of
+any incarnation, and nothing removes it (thinning removes blocks, never the directory). Present, the writer lists the
+table and begins this log's list at its next round: ``list_not_started``, a wait, and the same read then gives the
+range. Absent, no writer has ever listed the table (it does not opt in, or its writer predates lists, or its first
+round has not run on a new volume): ``no_list``, final.
 
 **Across a restore** (study of unknown keys, 2026-12-02, cause 5). A log NATS lost is put back under a new incarnation,
 and each table's list of it is a new list (its own directory). A reader holding ``lost:seq`` whose copy position is of
@@ -91,6 +100,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any, Final
 
 from threetears.core.collections.epoch_change import (
+    LIST_NOT_STARTED,
     LOG_RESTORING,
     RESET_REASON,
     DeltaFileRange,
@@ -172,7 +182,7 @@ class DeltaListRange:
     :ivar span: the range as :func:`~threetears.core.collections.epoch_change.delta_file_ranges` answers it, each record
         with its list :attr:`~threetears.core.collections.epoch_change.DeltaFileRecord.position`; ``incomplete`` with a
         list reason (``no_list``, ``before_list``, ``list_gap``, ``thinned``, ``list_behind_log``, ``incarnation``,
-        and ``log_restoring``, a wait) where the list cannot give it, never ``aged_out``
+        and the waits ``log_restoring`` and ``list_not_started``) where the list cannot give it, never ``aged_out``
     :ivar reached: where the consumer stands once it has handled :attr:`span`: ``(upto, position of the last record at or
         before upto)``; None unless the span is complete
     :ivar blocks_read: the list blocks opened (an absent one tried counts)
@@ -197,8 +207,8 @@ class DeltaListAt:
     """a token's list position, or why there is none (:func:`delta_list_position`).
 
     :ivar position: the position; None when :attr:`reason` says why not
-    :ivar reason: ``no_list``, ``before_list``, ``list_gap``, ``thinned``, ``list_behind_log``, ``incarnation`` or a
-        log walk's reason; None when found
+    :ivar reason: ``no_list``, ``list_not_started`` (a wait: module docstring, "No list yet"), ``before_list``,
+        ``list_gap``, ``thinned``, ``list_behind_log``, ``incarnation`` or a log walk's reason; None when found
     :ivar blocks_read: the list blocks opened to find it, as :attr:`DeltaListRange.blocks_read` counts them (an absent
         one tried counts): the newest block's, and each the halving opened; the existence checks that found the newest
         block by name are not block reads
@@ -512,7 +522,8 @@ def _read_list_job(
     :param upto: the reader's copy position, a token
     :ptype upto: str
     :return: (status, entries, blocks opened, whether the list ended before ``upto``, the gap's ``gap_after``).
-        Status ``ok``, ``no_list``, ``before_list``, ``thinned`` or ``list_gap``
+        Status ``ok``, ``no_list``, ``list_not_started`` (:func:`_no_list`), ``before_list``, ``thinned`` or
+        ``list_gap``
     :rtype: tuple[str, tuple, int, bool, str | None]
     :raises DeltaListMismatchError: when the list's entries disagree with the reader's position
     """
@@ -532,7 +543,7 @@ def _read_list_job(
             if block < _floor(directory):
                 return "thinned", (), opened + 1, False, None
             if block == 0:
-                return "no_list", (), opened + 1, False, None
+                return _no_list(base, table), (), opened + 1, False, None
             # the reader's position is past the list's newest block: the list has not reached it yet
             return "ok", (), opened + 1, True, None
         entries, start = held
@@ -562,6 +573,19 @@ def _read_list_job(
         if not entries or entries[-1][0] < _block_last(block):
             return "ok", tuple(found), opened, True, None
         block += 1
+
+
+def _no_list(base: Path, table: str) -> str:
+    """why a table has no list of an incarnation (module docstring, "No list yet"):
+    :data:`~threetears.core.collections.epoch_change.LIST_NOT_STARTED` when its writer lists it (the table's list
+    directory exists, by name), else ``no_list``. Read by key: one existence check of ``<root>/<table>/records/``, never a
+    listing. Blocking."""
+    return LIST_NOT_STARTED if (base / table / _RECORDS).is_dir() else "no_list"
+
+
+def _no_list_job(root: str, table: str) -> str:
+    """:func:`_no_list` in a worker. Blocking."""
+    return _no_list(Path(root), table)
 
 
 def _search_job(root: str, table: str, incarnation: str, seq: int, low: int, high: int) -> tuple[str, int, int]:
@@ -629,7 +653,7 @@ async def delta_list_position(
     # the head job opens one block: the newest, or the floor's, tried and found absent
     opened = 1
     if head is None:
-        return DeltaListAt(None, "no_list", opened)
+        return DeltaListAt(None, await workers.run(_no_list_job, str(root), table), opened)
     head_position, head_token, starts_after, head_block = head
     if starts_after is not None and seq < _seq(starts_after):
         return DeltaListAt(None, "before_list", opened)
@@ -927,7 +951,7 @@ async def _range_at(
     status, entries, opened, ended, gap_after = await workers.run(
         _read_list_job, str(root), table, low[0], after.token, after.position, upto
     )
-    if bridged and status == "no_list":
+    if bridged and status in ("no_list", LIST_NOT_STARTED):
         # the writer has not started the restored log's list yet: what it has not reached comes from the log, by key,
         # from the restored log's start, exactly as for any list not reached yet
         status, ended = "ok", True
