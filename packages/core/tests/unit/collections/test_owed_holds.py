@@ -26,12 +26,16 @@ import pytest
 from prometheus_client import REGISTRY
 
 from threetears.core.collections.cleanup_progress import CLEANUP_PROGRESS_TABLE
+from threetears.core.collections.copy_follower import FollowedTable
+from threetears.core.collections.delta_recreate import DeltaRecreator, owed_file_confirmed
+from threetears.core.collections.epoch_change import ChangedRow, advance_recording
 from threetears.core.collections.owed_holds import (
     OWED_FILES_SCHEMA,
     OWED_FILES_TABLE,
     confirm_owed_file,
     hold_owed_file,
-    oldest_owed_epoch,
+    OwedHold,
+    oldest_owed_hold,
     release_owed_files,
 )
 from threetears.core.collections.quiet_cleanup import LoadGate, QuietCleanup
@@ -40,7 +44,9 @@ from threetears.core.collections.scope_epochs import WHOLE, EpochSnapshot, Scope
 from threetears.core.ddl.row_epoch import ROW_STAMPED, cleanup_floor, row_versions
 from threetears.core.ddl.run_markers import RUN_MARKERS_TABLE
 from threetears.core.keyed import ThreadedDuckDB
+from threetears.core.testing.kv import FakeNatsClient
 from threetears.core.testing.l1_tables import TEST_L1_TABLE
+from threetears.epoch import EpochGenerationSource
 from threetears.enforcement.no_whole_reads.schema import SchemaCatalog, collect_schema
 from threetears.enforcement.no_whole_reads.sql import Reader, judge_sql
 
@@ -103,6 +109,16 @@ def _file(table: str, n: int) -> str:
     return f"{table}/owed-{n:032x}.arrow"
 
 
+def _followed_held() -> FollowedTable:
+    """``oh_held`` as its owner's recreator follows it: an owed file of it is written under the delta files' root."""
+    return FollowedTable(
+        name="oh_held",
+        key=("office_key", "candidate"),
+        columns=tuple(Column(name, STRING_TYPE) for name in ("office_key", "candidate", "join_state_code")),
+        delta_files=True,
+    )
+
+
 class _Epochs:
     """the scope epochs cleanup listens to, nothing loading."""
 
@@ -153,11 +169,25 @@ def conn() -> duckdb.DuckDBPyConnection:
     return held
 
 
-def _cleanup(spy: _Spy, tables: tuple[TableSchema, ...] = (_HELD, _FREE)) -> QuietCleanup:
+def _cleanup(
+    spy: _Spy,
+    tables: tuple[TableSchema, ...] = (_HELD, _FREE),
+    *,
+    reminder: Callable[[OwedHold], None] | None = None,
+    owed_files: str | None = OWED_FILES_TABLE,
+) -> QuietCleanup:
     async def window() -> int | None:
         return _F
 
-    return QuietCleanup(spy, tables, LoadGate(cast(ScopeEpochs, _Epochs())), window, scope_prefix="state:")
+    return QuietCleanup(
+        spy,
+        tables,
+        LoadGate(cast(ScopeEpochs, _Epochs())),
+        window,
+        scope_prefix="state:",
+        owed_files=owed_files,
+        owed_reminder=reminder,
+    )
 
 
 def _versions(conn: duckdb.DuckDBPyConnection, table: str) -> list[int]:
@@ -208,7 +238,7 @@ async def test_a_confirm_removes_its_hold_alone_and_a_second_confirm_removes_not
     await hold_owed_file(pool, _SCHEMA, "oh_held", file=_file("oh_held", 2), s_min=_HOLD_S_MIN + 1, s_max=_F)
     assert await confirm_owed_file(pool, _SCHEMA, "oh_held", file=_file("oh_held", 1), s_min=_HOLD_S_MIN)
     assert not await confirm_owed_file(pool, _SCHEMA, "oh_held", file=_file("oh_held", 1), s_min=_HOLD_S_MIN)
-    assert await oldest_owed_epoch(pool, "oh_held") == _HOLD_S_MIN + 1
+    assert await oldest_owed_hold(pool, "oh_held") == OwedHold("oh_held", _HOLD_S_MIN + 1, _file("oh_held", 2))
 
 
 async def test_a_tables_drop_releases_every_hold_of_it_and_no_other_tables(conn: duckdb.DuckDBPyConnection) -> None:
@@ -219,8 +249,8 @@ async def test_a_tables_drop_releases_every_hold_of_it_and_no_other_tables(conn:
         await hold_owed_file(pool, _SCHEMA, "oh_held", file=_file("oh_held", n), s_min=_HOLD_S_MIN + n, s_max=_F)
     await hold_owed_file(pool, _SCHEMA, "oh_free", file=_file("oh_free", 9), s_min=_HOLD_S_MIN, s_max=_F)
     assert await release_owed_files(pool, _SCHEMA, "oh_held") == 3
-    assert await oldest_owed_epoch(pool, "oh_held") is None
-    assert await oldest_owed_epoch(pool, "oh_free") == _HOLD_S_MIN
+    assert await oldest_owed_hold(pool, "oh_held") is None
+    assert await oldest_owed_hold(pool, "oh_free") == OwedHold("oh_free", _HOLD_S_MIN, _file("oh_free", 9))
 
 
 # -- cleanup stops at the oldest hold, per table ----------------------------------------------------------------------
@@ -339,3 +369,118 @@ async def test_the_hold_check_is_one_keyed_read_of_at_most_two_rows_at_night_siz
     assert 't."table_name" = $1' in query and "LIMIT" in query.upper()
     # every W0 version went (W1 supersedes it, below the hold's floor); every W1 version stayed
     assert conn.execute("SELECT count(*) FROM oh_held").fetchone() == (10_000,)
+
+
+async def test_the_oldest_hold_is_read_whole_by_the_one_statement_that_reads_its_s_min(
+    conn: duckdb.DuckDBPyConnection,
+) -> None:
+    """Flips if the oldest hold's file costs a statement more, or a row more, than its ``s_min`` alone did: one keyed
+    statement of the table's key prefix, its two key columns, a page of one and its look past it."""
+    spy = _Spy(conn)
+    for n in range(5):
+        await hold_owed_file(spy, _SCHEMA, "oh_held", file=_file("oh_held", n), s_min=_HOLD_S_MIN + 5 - n, s_max=_F)
+    spy.answers.clear()
+    assert await oldest_owed_hold(spy, "oh_held") == OwedHold("oh_held", _HOLD_S_MIN + 1, _file("oh_held", 4))
+    [(query, rows)] = spy.answers
+    assert rows <= 2 and 't."table_name" = $1' in query and "LIMIT" in query.upper()
+    assert '"s_min"' in query and '"file"' in query and '"s_max"' not in query
+
+
+# -- the owner reminded: the hold row is the reminder of a file written and never reported ----------------------------
+
+
+async def test_cleanup_reminds_the_owner_of_each_held_table_s_oldest_hold_once_a_pass(
+    conn: duckdb.DuckDBPyConnection,
+) -> None:
+    """Flips if a pass that finds a table held does not hand its owner the oldest hold (its file would hold cleanup
+    until the table is dropped once its report was lost), hands it more than once a pass or a newer hold, reminds of a
+    table holding none, reads a statement more for it, or reminds anyone when the schema has no holds table."""
+    _seed(conn, "oh_held", "oh_free")
+    conn.execute("INSERT INTO oh_runs VALUES ('CA', 'r0', 1, ?, true, 3)", [_W0 << 15])
+    spy = _Spy(conn)
+    await hold_owed_file(spy, _SCHEMA, "oh_held", file=_file("oh_held", 1), s_min=_HOLD_S_MIN, s_max=_F)
+    await hold_owed_file(spy, _SCHEMA, "oh_held", file=_file("oh_held", 2), s_min=_HOLD_S_MIN + 1, s_max=_F)
+    await hold_owed_file(spy, _SCHEMA, "oh_runs", file=_file("oh_runs", 3), s_min=_HOLD_S_MIN, s_max=_F)
+    reminded: list[OwedHold] = []
+    spy.statements.clear()
+
+    await _cleanup(spy, (_HELD, _FREE, _STAMPED), reminder=reminded.append).clean()
+
+    assert reminded == [
+        OwedHold("oh_held", _HOLD_S_MIN, _file("oh_held", 1)),
+        OwedHold("oh_runs", _HOLD_S_MIN, _file("oh_runs", 3)),
+    ]
+    # one hold read a table behind F, the reminder's included: nothing more read for it
+    assert len([query for query in spy.statements if OWED_FILES_TABLE in query]) == 3
+
+    # the next pass: still held (the table is behind F), so reminded again, once
+    reminded.clear()
+    await _cleanup(spy, (_HELD,), reminder=reminded.append).clean()
+    assert reminded == [OwedHold("oh_held", _HOLD_S_MIN, _file("oh_held", 1))]
+
+    # no holds table: nothing read, nobody reminded
+    reminded.clear()
+    spy.statements.clear()
+    await _cleanup(spy, (_HELD,), reminder=reminded.append, owed_files=None).clean()
+    assert reminded == [] and not [query for query in spy.statements if OWED_FILES_TABLE in query]
+
+
+async def test_an_owner_that_restarted_after_writing_a_held_file_is_reminded_of_it_and_finds_it_confirmed(
+    conn: duckdb.DuckDBPyConnection, tmp_path: Path
+) -> None:
+    """The restart case end to end. Flips if an owner that wrote a held file and stopped before reporting it (its
+    report lost) is never offered the file again by objects built anew over the same volume and holds table: the
+    new recreator answers it ``present`` and tells no one (it wrote nothing), so only cleanup's read of the hold can
+    name it, and the owner's check must find it confirmed so it can report it."""
+    _seed(conn, "oh_held")
+    spy = _Spy(conn)
+    bus = FakeNatsClient()
+    source = EpochGenerationSource(bus, database="platform")
+    await source.start_log()
+    owed = _file("oh_held", 7)
+    token = await advance_recording(
+        source,
+        "oh_held",
+        [ChangedRow(ids=["o1", "a"])],
+        owed_delta_file=owed,
+        owed_kind="keys",
+        s_min=_HOLD_S_MIN,
+        s_max=_F,
+    )
+    await hold_owed_file(spy, _SCHEMA, "oh_held", file=owed, s_min=_HOLD_S_MIN, s_max=_F)
+    record = await source.change("oh_held", str(token))
+    assert record is not None
+
+    # before the restart: the file is written, and the report the hook would schedule is lost with the process
+    first_told: list[tuple[OwedHold, str]] = []
+    first = DeltaRecreator(
+        [_followed_held()],
+        None,
+        source,
+        root=tmp_path,
+        owed_written=lambda hold, epoch: first_told.append((hold, epoch)),
+    )
+    assert await first.confirm_owed("oh_held", record) == "recreated"
+    assert first_told == [(OwedHold("oh_held", _HOLD_S_MIN, owed), str(token))]
+
+    # after it: new objects over the same volume and holds table
+    told_again: list[tuple[OwedHold, str]] = []
+    again = DeltaRecreator(
+        [_followed_held()],
+        None,
+        source,
+        root=tmp_path,
+        owed_written=lambda hold, epoch: told_again.append((hold, epoch)),
+    )
+    assert await again.confirm_owed("oh_held", record) == "present"
+    assert told_again == [], "a file already written is not written again, so the write hook is silent"
+    reminded: list[OwedHold] = []
+    await _cleanup(spy, (_HELD,), reminder=reminded.append).clean()
+    assert reminded == [OwedHold("oh_held", _HOLD_S_MIN, owed)]
+    assert owed_file_confirmed(tmp_path, "oh_held", reminded[0].file)
+
+    # the owner reports it, the hub confirms it: the hold goes and the next pass reminds no one
+    assert await confirm_owed_file(spy, _SCHEMA, "oh_held", file=owed, s_min=_HOLD_S_MIN)
+    reminded.clear()
+    await _cleanup(spy, (_HELD,), reminder=reminded.append).clean()
+    assert reminded == []

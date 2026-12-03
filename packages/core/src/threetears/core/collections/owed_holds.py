@@ -21,7 +21,12 @@ and a ``keys`` file of listed keys or of prefixes read nothing from L3 and get n
 - **Released whole** when the table is dropped (:func:`release_owed_files`, one delete by ``table_name``). A hold whose
   pod is gone stays until then: no time limit, no age rule. It is seen on the gauge
   ``threetears_quiet_cleanup_owed_hold`` (:mod:`~threetears.core.collections.quiet_cleanup`).
-- **Read** by cleanup, one row a table a pass (:func:`oldest_owed_epoch`). A stuck hold stops only its own table.
+- **Read** by cleanup, one row a table a pass (:func:`oldest_owed_hold`). A stuck hold stops only its own table.
+- **Offered back to its owner** by that same read: cleanup hands the oldest hold it found (:class:`OwedHold`, the
+  row's key) to the owner's reminder, which checks its file on its volume and reports it written again. Why: an owner
+  that wrote the file and restarted before the hub answered its report finds nothing else that names the file again
+  (its fold hands over only files that do not yet read confirmed), so the hold row itself is the durable reminder; no
+  list in memory, no statement more, no age rule.
 
 **Where it lives.** In each owner's own schema, beside its tables and ``threetears_cleanup_progress``
 (:data:`~threetears.core.collections.cleanup_progress.CLEANUP_PROGRESS_SCHEMA`): the hub writes the row there (it
@@ -36,6 +41,7 @@ once and deleted once, and every read is by the key's prefix or the whole key.
 
 from __future__ import annotations
 
+from dataclasses import dataclass
 from typing import Any, Final
 
 from threetears.core.collections.schema_backed import BIGINT_TYPE, STRING_TYPE, Column, TableSchema
@@ -47,9 +53,10 @@ from threetears.core.tenancy import TENANT_BY_SCHEMA
 __all__ = [
     "OWED_FILES_SCHEMA",
     "OWED_FILES_TABLE",
+    "OwedHold",
     "confirm_owed_file",
     "hold_owed_file",
-    "oldest_owed_epoch",
+    "oldest_owed_hold",
     "release_owed_files",
 ]
 
@@ -164,10 +171,31 @@ async def release_owed_files(pool: Any, schema: str, table: str) -> int:
     return gone.count
 
 
-async def oldest_owed_epoch(pool: Any, table: str, *, holds: str = OWED_FILES_TABLE) -> int | None:
-    """the ``s_min`` of ``table``'s oldest hold, or None when it holds none: the first row of the key's ``table_name``
-    range, in key order (``s_min``, then ``file``). One keyed statement asking two rows (a page of one and its look
-    past it), whatever the holds table holds: its key's prefix seeks the table's range, and its order is the key's.
+@dataclass(frozen=True, slots=True)
+class OwedHold:
+    """one hold's key: the table, its bracket's ``s_min`` and the owed file. What the owner reports when it has
+    written the file (``threetears.nats.owed_file_requests.report_owed_file_written`` takes these three), so both the
+    cleanup's reminder and the owner's write hook hand it over whole.
+
+    :param table: the table whose cleanup it holds
+    :ptype table: str
+    :param s_min: the bracket's lowest row epoch, as the record named it
+    :ptype s_min: int
+    :param file: the owed file's name, as the record named it
+    :ptype file: str
+    """
+
+    table: str
+    s_min: int
+    file: str
+
+
+async def oldest_owed_hold(pool: Any, table: str, *, holds: str = OWED_FILES_TABLE) -> OwedHold | None:
+    """``table``'s oldest hold, or None when it holds none: the first row of the key's ``table_name`` range, in key
+    order (``s_min``, then ``file``). One keyed statement asking two rows (a page of one and its look past it),
+    whatever the holds table holds: its key's prefix seeks the table's range, and its order is the key's. Its ``s_min``
+    sets cleanup's floor; its ``file`` is what the owner is reminded of (module docstring, "Offered back to its owner"),
+    read by the same statement, so the reminder costs no read.
 
     :param pool: the L3 (the pod's own schema on its search path, or ``holds`` names it)
     :ptype pool: Any
@@ -175,8 +203,8 @@ async def oldest_owed_epoch(pool: Any, table: str, *, holds: str = OWED_FILES_TA
     :ptype table: str
     :param holds: the holds table (``schema.table`` or bare)
     :ptype holds: str
-    :return: the oldest hold's ``s_min``, or None
-    :rtype: int | None
+    :return: the oldest hold, or None
+    :rtype: OwedHold | None
     """
     page = await keyset_page(
         pool,
@@ -186,4 +214,7 @@ async def oldest_owed_epoch(pool: Any, table: str, *, holds: str = OWED_FILES_TA
         order=(Sort("s_min", cast="bigint"), Sort("file")),
         limit=1,
     )
-    return int(page.rows[0]["s_min"]) if page.rows else None
+    if not page.rows:
+        return None
+    row = page.rows[0]
+    return OwedHold(table=table, s_min=int(row["s_min"]), file=str(row["file"]))

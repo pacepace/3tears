@@ -80,6 +80,14 @@ hold, never past it: the owner reads that bracket through the restore index when
 table a pass (the holds table's key ``(table_name, s_min, file)``, its first row), made only when some scope of the
 table is behind F; a table holding none is cleaned to F as before, and a stuck hold stops only its own table.
 
+**The owner reminded** (``owed_reminder``). The same read answers the oldest hold's file beside its ``s_min``; a pass
+that finds a table held hands that hold (:class:`~threetears.core.collections.owed_holds.OwedHold`) to the owner's
+reminder, at most once a table a pass and with no statement more. Why: an owner that wrote the file and restarted
+before the hub answered its report has nothing else that names the file again, and the hold would stop that table's
+cleanup until the table is dropped. The reminder checks the file on its volume
+(:func:`~threetears.core.collections.delta_recreate.owed_file_confirmed`) and reports it again; a hold whose report
+still fails is offered again next pass, for as long as the row is there.
+
 Needs the ``arrow`` extra (pyarrow at module top): the planner is Arrow's.
 """
 
@@ -103,7 +111,7 @@ from threetears.core.backends.dialect import known_on_yugabyte
 from threetears.core.backends.schema_sql import key_array_type
 from threetears.core.collections.cleanup_progress import CLEANUP_PROGRESS_TABLE
 from threetears.core.collections.epoch_change import EpochChange
-from threetears.core.collections.owed_holds import OWED_FILES_TABLE, oldest_owed_epoch
+from threetears.core.collections.owed_holds import OWED_FILES_TABLE, OwedHold, oldest_owed_hold
 from threetears.core.collections.schema_backed import (
     BIGINT_TYPE,
     DATETIMETZ_TYPE,
@@ -582,6 +590,12 @@ class QuietCleanup:
     :param owed_files: the owed-file holds table (:data:`~threetears.core.collections.owed_holds.OWED_FILES_SCHEMA`)
         in the tables' schema; None only for a schema no owed file ever names (no owner of its tables writes owed files)
     :ptype owed_files: str | None
+    :param owed_reminder: the tables' owner, handed the oldest hold of each table a pass finds held (module docstring,
+        "The owner reminded"); None reminds no one. Called on the event loop, inside the pass, so it must never wait
+        and never raise: it schedules its own check and report and owns their errors. One that raises anyway is a bug
+        in it, and the raise is not caught here: it ends the pass and :meth:`run` with it, loudly, rather than being
+        swallowed (no broad catch in a cleanup pass)
+    :ptype owed_reminder: Callable[[OwedHold], None] | None
     :raises ValueError: for a table that declares no row epoch, a versioned table with a gate that names no scopes,
         or a batch under one
     """
@@ -598,6 +612,7 @@ class QuietCleanup:
         progress: str = CLEANUP_PROGRESS_TABLE,
         run_markers: str | None = RUN_MARKERS_TABLE,
         owed_files: str | None = OWED_FILES_TABLE,
+        owed_reminder: Callable[[OwedHold], None] | None = None,
     ) -> None:
         refused = [schema.name for schema in tables if schema.row_epoch is None]
         if refused:
@@ -623,6 +638,7 @@ class QuietCleanup:
         self._progress = progress
         self._run_markers = run_markers
         self._owed_files = owed_files
+        self._owed_reminder = owed_reminder
         #: where a paused scope resumes; replaced whole
         self._place: _Place | None = None
 
@@ -757,7 +773,8 @@ class QuietCleanup:
         Read only when one of ``scopes`` is behind F (a table cleared to F has nothing a hold could keep, so a round
         whose floor has not moved reads no hold). The read is by the holds table's key prefix ``table_name``, in key
         order, its first row: one statement of at most two rows (the page and its look past it), however many holds
-        the table or the schema has and however large the table is.
+        the table or the schema has and however large the table is. The hold it finds goes to the owner's reminder
+        (module docstring, "The owner reminded"); this is called once a table a pass, so the reminder is too.
 
         :param table: the table cleaned
         :ptype table: str
@@ -773,7 +790,8 @@ class QuietCleanup:
         watched = (*scopes, TABLE_RESET_SCOPE) if self._run_markers is not None else tuple(scopes)
         held = floor
         if self._owed_files is not None and any(cleaned.get(scope, 0) < floor for scope in watched):
-            s_min = await oldest_owed_epoch(self._pool, table, holds=self._owed_files)
+            hold = await oldest_owed_hold(self._pool, table, holds=self._owed_files)
+            s_min = None if hold is None else hold.s_min
             held = floor if s_min is None else min(floor, cleanup_floor(s_min))
             _OWED_HOLD.labels(table=table).set(int(held < floor))
             _OWED_HOLD_LAG.labels(table=table).set(epoch_wall_ms(floor) - epoch_wall_ms(held))
@@ -782,6 +800,10 @@ class QuietCleanup:
                     "an owed file holds a table's cleanup below the restore window",
                     extra={"extra_data": {"table": table, "floor": floor, "held_at": held, "s_min": s_min}},
                 )
+            if hold is not None and self._owed_reminder is not None:
+                # every hold found, below F or not: the row is there because the hub has not heard the file written,
+                # and its owner may have written it and restarted before the hub answered (owed_holds)
+                self._owed_reminder(hold)
         return held
 
     async def _resets_below(self, table: str, cleaned_to: int, floor: int) -> tuple[tuple[str, int], ...]:

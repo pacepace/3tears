@@ -24,7 +24,7 @@ import asyncpg
 import pytest
 
 from threetears.core.collections.cleanup_progress import CLEANUP_PROGRESS_SCHEMA
-from threetears.core.collections.owed_holds import OWED_FILES_SCHEMA, OWED_FILES_TABLE, oldest_owed_epoch
+from threetears.core.collections.owed_holds import OWED_FILES_SCHEMA, OWED_FILES_TABLE, OwedHold, oldest_owed_hold
 from threetears.core.collections.quiet_cleanup import LoadGate, QuietCleanup
 from threetears.core.collections.run_markers import RUN_MARKERS_SCHEMA
 from threetears.core.collections.schema_backed import INT_TYPE, STRING_TYPE, Column, TableSchema
@@ -191,7 +191,7 @@ async def test_what_a_cleanup_batch_costs(conn: asyncpg.Connection, batch: int) 
 
 
 async def test_the_hold_check_seeks_the_holds_key_at_night_size(conn: asyncpg.Connection) -> None:
-    """Flips if cleanup's hold check (``owed_holds.oldest_owed_epoch``, one a table a pass) reaches the holds table by
+    """Flips if cleanup's hold check (``owed_holds.oldest_owed_hold``, one a table a pass) reaches the holds table by
     anything but its primary key's ``table_name`` range, or reads past its first row, with 10,000 holds of the table
     and 10,000 of another."""
     await conn.execute(
@@ -203,7 +203,9 @@ async def test_the_hold_check_seeks_the_holds_key_at_night_size(conn: asyncpg.Co
     )
     await conn.execute(f"ANALYZE {OWED_FILES_TABLE}")
     recorder = _Recorder(conn, await on_yugabyte(conn))
-    assert await oldest_owed_epoch(recorder, "qc_results") == _BASE + 1
+    assert await oldest_owed_hold(recorder, "qc_results") == OwedHold(
+        "qc_results", _BASE + 1, "qc_results/owed-" + "1".rjust(32, "0") + ".arrow"
+    )
     [(sql, params)] = recorder.sent
     plan = await _plan(conn, sql, params)
     scans = [node for node in _nodes(plan) if node.get("Relation Name") == OWED_FILES_TABLE]

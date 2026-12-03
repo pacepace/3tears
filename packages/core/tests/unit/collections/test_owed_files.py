@@ -8,6 +8,7 @@ from __future__ import annotations
 import asyncio
 import json
 from pathlib import Path
+from collections.abc import Callable
 from typing import Any
 
 import pytest
@@ -26,7 +27,8 @@ from threetears.core.collections.delta_list import (  # noqa: E402
     append_delta_list_job,
     delta_list_entry,
 )
-from threetears.core.collections.delta_recreate import DeltaRecreator  # noqa: E402
+from threetears.core.collections.delta_recreate import DeltaRecreator, owed_file_confirmed  # noqa: E402
+from threetears.core.collections.owed_holds import OwedHold  # noqa: E402
 from threetears.core.collections.schema_backed import BIGINT_TYPE, STRING_TYPE, Column  # noqa: E402
 from threetears.core.process_workers import ProcessWorkers  # noqa: E402
 from threetears.core.collections.epoch_change import (  # noqa: E402
@@ -360,6 +362,69 @@ async def test_an_owed_clear_past_the_log_is_written_from_its_list_entry_alone(t
         await workers.close()
     read = read_delta_key_rows(tmp_path / _OWED, state_column="race", table=_TABLE)
     assert read.confirmed and read.prefixes.column(PREFIX_WIDTH).to_pylist() == [0]
+
+
+# --- B2: the owner is told each held file it writes, whichever path wrote it -----------------------------------------
+
+
+def _written_by(told: list[tuple[OwedHold, str]]) -> Callable[[OwedHold, str], None]:
+    """the owner's hook: each held file written, with its record's epoch."""
+    return lambda hold, epoch: told.append((hold, epoch))
+
+
+def _held_file(n: int) -> str:
+    return f"{_TABLE}/{n:032x}.arrow"
+
+
+async def test_the_owner_is_told_each_held_file_written_by_its_fold_or_by_a_copy_s_ask(tmp_path: Path) -> None:
+    """Flips if the hook that tells the owner a held file is written (the hub holds cleanup for it until the owner
+    reports it) misses the file its fold handed over (``confirm_owed``), misses one a copy's ask wrote first (the fold
+    never hears that one), names a wrong ``s_min``, fires twice for one file, or fires for a file the hub holds nothing
+    for (a clear, a keys file with no bracket) or one already confirmed (not written)."""
+    bus = FakeNatsClient()
+    source = EpochGenerationSource(bus, database="platform")
+    await source.start_log()
+    told: list[tuple[OwedHold, str]] = []
+    recreator = DeltaRecreator(
+        [_followed()], _NoL3(), source, root=tmp_path, folds=_Fold(), generations=source, owed_written=_written_by(told)
+    )
+    folds_file, asked_file, unbracketed, cleared = (_held_file(n) for n in range(1, 5))
+    by_fold = await advance_recording(
+        source, _TABLE, [ChangedRow(ids=["r1", "1"])], owed_delta_file=folds_file, owed_kind="keys", s_min=10, s_max=20
+    )
+    by_ask = await advance_recording(
+        source, _TABLE, [ChangedRow(ids=["r2", "2"])], owed_delta_file=asked_file, owed_kind="keys", s_min=30, s_max=40
+    )
+    no_bracket = await advance_recording(
+        source, _TABLE, [ChangedRow(ids=["r3", "3"])], owed_delta_file=unbracketed, owed_kind="keys"
+    )
+    reset = await advance_recording(source, _TABLE, None, reason="reset", owed_delta_file=cleared, owed_kind="cleared")
+    record = await source.change(_TABLE, str(by_fold))
+    assert record is not None
+
+    # the fold's path: it hands the record over
+    assert await recreator.confirm_owed(_TABLE, record) == "recreated"
+    assert told == [(OwedHold(_TABLE, 10, folds_file), str(by_fold))]
+    # a copy's ask for a file the fold has not reached yet: the same hook, the same key
+    assert await recreator.recreate(_TABLE, asked_file, str(by_ask)) == "recreated"
+    assert told[1:] == [(OwedHold(_TABLE, 30, asked_file), str(by_ask))]
+    # no hold for these: written, and nothing told
+    assert await recreator.recreate(_TABLE, unbracketed, str(no_bracket)) == "recreated"
+    assert await recreator.recreate(_TABLE, cleared, str(reset)) == "recreated"
+    # already confirmed: not written again, so nothing told again (cleanup's reminder covers a restart here)
+    assert await recreator.confirm_owed(_TABLE, record) == "present"
+    assert await recreator.recreate(_TABLE, asked_file, str(by_ask)) == "present"
+    assert len(told) == 2, told
+    assert all(owed_file_confirmed(tmp_path, _TABLE, file) for file in (folds_file, asked_file, unbracketed, cleared))
+
+
+def test_an_owed_file_reads_confirmed_only_once_its_owner_wrote_it_whole(tmp_path: Path) -> None:
+    """Flips if the owner's check of one held file answers confirmed for a file missing, unreadable, or of another
+    table (it would report a file nobody wrote, and the hub would release a hold still needed)."""
+    assert not owed_file_confirmed(tmp_path, _TABLE, _OWED)
+    (tmp_path / _TABLE).mkdir()
+    (tmp_path / _OWED).write_bytes(b"not a delta file")
+    assert not owed_file_confirmed(tmp_path, _TABLE, _OWED)
 
 
 # --- C: every reader waits on an owed reset, keeping what it holds, then applies it from the file ---------------------

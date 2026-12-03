@@ -20,6 +20,34 @@ files' own metadata decides it. `recovery_reach_job` takes `noted_from=` (each n
 
 **Consumers:** none.
 
+### core: cleanup reminds the owner of each held file; the owner is told each held file it writes
+
+**Fixed:** an owner that wrote a bracket's owed file and restarted before the hub answered its report was never
+offered that file again: its fold hands over only files that do not yet read confirmed, and a file already confirmed
+is answered `present` with no notice. The hold then stopped that table's cleanup until the table was dropped. The
+hold row is now the reminder; nothing is kept in memory, no statement is added, and no age rule applies.
+
+- `oldest_owed_hold(pool, table, *, holds=OWED_FILES_TABLE) -> OwedHold | None` replaces `oldest_owed_epoch`
+  (unreleased): the same one statement of at most two rows, answering the oldest hold whole.
+  `OwedHold(table, s_min, file)` is a hold's key, frozen: what `report_owed_file_written` takes.
+- `QuietCleanup(..., owed_reminder=None)`: a `Callable[[OwedHold], None]` handed the oldest hold of each table a pass
+  finds held, at most once a table a pass, from the read the pass already makes. It runs on the event loop inside the
+  pass: it must not wait and must not raise (schedule the check and report, and own their errors). A raise is not
+  caught: it ends the pass and `run`.
+- `DeltaRecreator(..., owed_written=None)`: a `Callable[[OwedHold, str], None]` told each bracket's `keys` file just
+  written (the files the hub holds), with the record's epoch. It fires whether the fold handed the file over or a
+  copy's ask wrote it first; a clear, a file with no bracket and a file already confirmed fire nothing. Same contract:
+  never waits, never raises.
+- `owed_file_confirmed(root, table, file) -> bool` (`threetears.core.collections.delta_recreate`): whether one owed
+  file reads confirmed on the volume, opened by its name; blocking. The fold's own test of the files it hands over.
+
+**Consumers (reports):** pass `owed_written` to the pod's `DeltaRecreator` and `owed_reminder` to its
+`QuietCleanup`. Each schedules a task: the reminder first checks `owed_file_confirmed` on a thread and reports only a
+confirmed file; both call `report_owed_file_written(nats_client, identity_token=..., table=hold.table,
+file=hold.file, s_min=hold.s_min)` and log a failure (the next pass offers the hold again).
+
+**Upgrade:** none. Both hooks default to None.
+
 ### core, epoch: a copy-only clear applies after the commit's rows; a bulk load carries copy-only drops
 
 **Changed** (the owner's decision of 2026-12-03): one load can hold two runs of one group (a backfill, a model
@@ -165,8 +193,9 @@ restore index when it writes the file, so cleanup must keep those versions.
 - `confirm_owed_file(pool, schema, table, *, file, s_min) -> bool` removes the row: one delete by the whole key.
 - `release_owed_files(pool, schema, table) -> int` removes every row of a dropped table: one delete by `table_name`.
   Nothing else frees a hold. There is no time limit.
-- `oldest_owed_epoch(pool, table, *, holds=OWED_FILES_TABLE) -> int | None` reads the oldest row's `s_min`: one
-  statement by the key's `table_name` prefix, in key order, at most two rows (a page of one and its look past it).
+- `oldest_owed_hold(pool, table, *, holds=OWED_FILES_TABLE) -> OwedHold | None` reads the oldest row (its
+  `table`, `s_min` and `file`): one statement by the key's `table_name` prefix, in key order, at most two rows (a page
+  of one and its look past it).
 
 `QuietCleanup` takes `owed_files=OWED_FILES_TABLE` (None only for a schema no owed file ever names). Each table is
 cleaned to `min(F, cleanup_floor(s_min))` of its oldest hold. The hold is read once a table a pass, and only when the
