@@ -38,6 +38,7 @@ from threetears.core.collections.shared_copy import (
     SharedCopyBackend,
     apply_job,
     held_parts,
+    keyed_version_rows,
 )
 from threetears.core.shared_arrow import JobContext, Parts, SharedArrowStore, read_version
 
@@ -1006,6 +1007,69 @@ class TestAPartWithoutItsOrderIsRepairedAlone:
             await backend.close()
 
 
+class TestAChangeNeverPublishesAPartUnmarked:
+    """study of unknown keys (2026-12-02), cause 8: a part the apply writes is in key order with each key once, and
+    says so, or is never published. A null in a key is refused at the write (``arrow_keys.NullKeyError``), naming the
+    table, the column and the part; a part whose rows name a key twice keeps each key's newest row, by the rule a
+    change's upsert settles by (``arrow_keys.last_rows`` over the rows oldest first). Before (to 2026-12-03) either
+    was written as it was, saying nothing, and every keyed read of the table was refused."""
+
+    async def test_a_change_holding_a_null_key_is_refused_naming_table_column_and_part(
+        self, store: SharedArrowStore
+    ) -> None:
+        """Flips if a change whose row holds a null in a key column is published (its part written unmarked)."""
+        backend = await _backend(store, ("results", SCHEMA, BY_STATE))
+        try:
+            await backend.apply([ChangePage(ROWS, "results", _rows(400, 3))], whole={"results"})
+            before = store.current
+            assert before is not None
+            nulled = pa.table(
+                {
+                    "state": pa.array(["VA"], pa.string()),
+                    "office_key": pa.array([None], pa.string()),
+                    "candidate_id": pa.array([7], pa.int64()),
+                    "votes": pa.array([1], pa.int64()),
+                },
+                schema=SCHEMA,
+            )
+            with pytest.raises(arrow_keys.NullKeyError) as refused:
+                await backend.apply([ChangePage(ROWS, "results", nulled)])
+            assert (refused.value.table, refused.value.column, refused.value.part) == ("results", "office_key", "VA")
+            after = store.current
+            assert after is not None and after.name == before.name
+        finally:
+            await backend.close()
+
+    async def test_a_part_naming_a_key_twice_is_written_with_its_newest_row_marked(
+        self, store: SharedArrowStore
+    ) -> None:
+        """Flips if a change rewriting a held part that names a key twice (no writer of today writes one) writes the
+        key twice, unmarked: the part's later row of the key wins, and the part says it is in key order."""
+        backend = await _backend(store, ("results", SCHEMA, BY_STATE))
+        try:
+            await backend.apply([ChangePage(ROWS, "results", _rows(4_000, 3))], whole={"results"})
+            current = store.current
+            assert current is not None
+            held = _held(held_parts(store.root, current.name, "results")["VA"]).replace_schema_metadata(None)
+            newer = held.slice(0, 1).set_column(3, "votes", pa.array([999_999], pa.int64()))
+            twice = pa.concat_tables([_unordered(held, 9), newer]).combine_chunks()
+            store.publish("old-1", {"results": Parts(SCHEMA, {"VA": twice})}, base=current.name)
+            # a new key of VA: the part is rewritten (not one for one), its held rows kept
+            fresh = held.slice(1, 1).set_column(2, "candidate_id", pa.array([(1 << 41) + 1], pa.int64()))
+            applied = await backend.apply([ChangePage(ROWS, "results", fresh)])
+            after = store.current
+            assert after is not None
+            written = _held(held_parts(store.root, after.name, "results")["VA"])
+            assert arrow_keys.states_key_order(written.schema, _KEY)
+            assert written.replace_schema_metadata(None).equals(_sorted(written, _KEY))
+            assert written.num_rows == held.num_rows + 1
+            assert applied.superseded == 1
+            found = keyed_version_rows(store.root, after.name, BY_STATE, held.slice(0, 1).select(list(_KEY)))
+            assert found.rows["votes"].to_pylist() == [999_999]
+        finally:
+            await backend.close()
+
+
 _ORDINARY = PartRule("items", ("scope", "item"), scope_column="scope")
 _MILLION = 1_000_000
 _PER = -(-_MILLION // _SCOPES)
@@ -1109,6 +1173,41 @@ class TestAChangeCostsItsOwnRowsAtAMillion:
                 written = _held(path)
                 assert arrow_keys.states_key_order(written.schema, rule.key)
                 assert written.replace_schema_metadata(None).equals(_sorted(written, rule.key))
+        finally:
+            await backend.close()
+
+    @pytest.mark.parametrize("rule", [_BY_ITEM, _ORDINARY], ids=["located", "with-its-scope"])
+    async def test_five_keys_one_named_twice_keep_its_newest_row_at_the_changes_cost(
+        self, store: SharedArrowStore, million_items: pa.Table, rule: PartRule
+    ) -> None:
+        """Flips if a part written pays the gate every part passes (a null in its key refused, a key named twice
+        resolved newest-wins: study of unknown keys, cause 8) by reading its rows, or a change naming a key twice
+        writes it twice. The five rows' change, one of its keys named first in an older page, at 1,000,000 rows: the
+        older row is settled away before any part is written (each key's last page wins), nothing is superseded at the
+        write, the values compared are the change's (the same bound as the five rows' alone), the parts written are
+        the ones its keys land in, and each says it is in key order."""
+        backend = await _backend(store, ("items", _ITEMS, rule))
+        try:
+            await backend.apply([ChangePage(ROWS, "items", million_items)], whole={"items"})
+            change = _five(rule)
+            older = change.slice(0, 1).set_column(2, "n", pa.array([-1], pa.int64()))
+            applied = await backend.apply([ChangePage(ROWS, "items", older), ChangePage(ROWS, "items", change)])
+            width = len(rule.key)
+            assert applied.superseded == 0
+            assert 0 < applied.ordered <= 2 * change.num_rows * (_log(_PER) + 4) * width, applied.ordered
+            assert applied.matched <= 2 * change.num_rows * (_log(_PER) + 2) * width, applied.matched
+            # each changed row lands in one table part and, located, one locator part: never more parts than that
+            landed = len(set(pc.unique(change["scope"]).to_pylist()))
+            written = sum(1 for parts in applied.parts.values() for wrote in parts.values() if wrote)
+            assert 0 < written <= (2 if rule.locator is not None else 1) * landed + (1 if rule.locator else 0), (
+                applied.parts
+            )
+            current = store.current
+            assert current is not None
+            for path in held_parts(store.root, current.name, "items").values():
+                assert arrow_keys.states_key_order(_held(path).schema, rule.key)
+            found = keyed_version_rows(store.root, current.name, rule, change.slice(0, 1).select(list(rule.key)))
+            assert found.rows["n"].to_pylist() == change["n"].to_pylist()[:1]
         finally:
             await backend.close()
 

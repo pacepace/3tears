@@ -37,6 +37,8 @@ import numpy as np
 import pyarrow as pa
 import pyarrow.compute as pc
 
+from threetears.interfaces.errors import PicklesWhole
+
 from threetears.core.frozen_state import EMPTY
 
 __all__ = [
@@ -46,6 +48,7 @@ __all__ = [
     "KeyPrefixError",
     "KeysAt",
     "MergedOrder",
+    "NullKeyError",
     "PREFIX_WIDTH",
     "PartNotInKeyOrderError",
     "PrefixesAt",
@@ -560,6 +563,32 @@ class PartNotInKeyOrderError(ValueError):
     """a part that does not say it is in its key's order (:data:`KEY_ORDER_MARK`) asked to be searched by key: its
     rows may be in any order, so a binary search over them would miss rows it holds. Never sorted at read time: a
     part is put in key order where it is written, once."""
+
+
+class NullKeyError(PicklesWhole, ValueError):
+    """a part a copy was about to write holding a null in a key column: refused where it is written, never published.
+
+    A part is in key order with one row a key, and says so (:data:`KEY_ORDER_MARK`), or a keyed read refuses it and
+    the table's keys are unknown to every consumer of the copy. A null in a key is no place in that order and names no
+    key a read can ask, so a copy holding one could never say its part is in order: it is a defect in the data or the
+    table's schema (a key column the source lets be null), named here and fixed there, never published.
+
+    :ivar table: the table (a locator's: ``__located__<table>``)
+    :ivar column: the first key column holding a null
+    :ivar part: the part being written
+    :ivar rows: the rows holding a null in that column
+    """
+
+    def __init__(self, table: str, column: str, part: str, rows: int) -> None:
+        super().__init__(
+            f"{table}: {rows} rows of its part {part!r} hold a null in the key column {column!r}; a copy's part holds "
+            "each key once in key order, and a null is no key, so the part is refused, never published. Fix the data "
+            f"or declare {column!r} NOT NULL in the table's source"
+        )
+        self.table = table
+        self.column = column
+        self.part = part
+        self.rows = rows
 
 
 def states_key_order(schema: pa.Schema, key: Sequence[str]) -> bool:

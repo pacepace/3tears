@@ -27,7 +27,7 @@ import pytest
 from sqlalchemy import BigInteger, Column as SaColumn, MetaData, String, Table
 
 from packages.core.tests.unit.collections import copy_hooks
-from threetears.core.arrow_keys import KEY_ORDER_MARK, PartNotInKeyOrderError, rows_at_keys, rows_found
+from threetears.core.arrow_keys import KEY_ORDER_MARK, NullKeyError, PartNotInKeyOrderError, rows_at_keys, rows_found
 from threetears.core.collections.copy_lane import ApplyLane
 from threetears.core.collections.copy_parts import (
     Locator,
@@ -730,6 +730,137 @@ class TestEveryWriterMarksOrder:
             marks = _marks(store, "votes")
             assert any(part.startswith("k.") for part in marks)
             assert all(marks.values()) and marks == _ordered(store, "votes", _KEY)
+        finally:
+            await backend.close()
+
+
+def _run_row(state: str, run: int, candidate: int, votes: int | None) -> pa.Table:
+    """one row of the runs table; ``votes`` None for a null candidate (a null in the key)."""
+    return pa.table(
+        {
+            "state": pa.array([state], pa.string()),
+            "run_id": pa.array([run], pa.int64()),
+            "candidate_id": pa.array([None if votes is None else candidate], pa.int64()),
+            "votes": pa.array([0 if votes is None else votes], pa.int64()),
+        },
+        schema=RUN_SCHEMA,
+    )
+
+
+def _run_votes(store: SharedArrowStore, rule: PartRule, state: str, run: int, candidate: int) -> list[int]:
+    """the votes a keyed read of one key answers over the current version."""
+    current = store.current
+    assert current is not None
+    asked = pa.table(
+        {
+            "state": pa.array([state], pa.string()),
+            "run_id": pa.array([run], pa.int64()),
+            "candidate_id": pa.array([candidate], pa.int64()),
+        }
+    )
+    read = keyed_version_rows(store.root, current.name, rule, asked)
+    votes: list[int] = read.rows["votes"].to_pylist()
+    return votes
+
+
+class TestAMergeNeverPublishesAPartUnmarked:
+    """study of unknown keys (2026-12-02), cause 8: a merge group naming a key twice, or holding a null in a key, was
+    written as it was, saying nothing of order (``_merged_in_order``'s fallback, a packing's and a re-cut's
+    ``_order_marked``), and every keyed read of the table was refused until a change rewrote the part. Now each key's
+    newest row is kept, by the rule a change's upsert settles by (``arrow_keys.last_rows`` over the rows oldest first:
+    the group's tiers in run order, a part's rows in its own order), and a null is refused naming the table, the
+    column and the part."""
+
+    async def test_two_tiers_naming_one_key_merge_to_its_newest_row_marked(self, store: SharedArrowStore) -> None:
+        """Flips if a tier merge whose group holds a key in two tiers writes the key twice, unmarked."""
+        backend = _runs_backend(store, merges=ByCount())
+        try:
+            for run in range(1, 13):
+                await backend.apply([ChangePage(ROWS, "runs", _run_rows("VA", run, 40))])
+            current = store.current
+            assert current is not None
+            first, second = sorted(held_parts(store.root, current.name, "runs"))[:2]
+            # the run-2 tier also holds run 1's candidate 5, a newer row of it: each tier in key order, each key once
+            crafted = _marked(pa.concat_tables([_run_rows("VA", 2, 40), _run_row("VA", 1, 5, 777)]), _RUN_KEY)
+            store.publish("old-1", {"runs": Parts(schema=crafted.schema, parts={second: crafted})}, base=current.name)
+            assert _marks(store, "runs")[second] is True
+            merged = await backend.merge()
+            assert merged is not None and {first, second} <= set(merged.parts)
+            marks = _marks(store, "runs")
+            assert marks[merged.into] is True
+            assert marks == _ordered(store, "runs", _RUN_KEY)
+            assert merged.superseded == 1
+            assert _run_votes(store, BY_RUN, "VA", 1, 5) == [777]
+        finally:
+            await backend.close()
+
+    async def test_a_tier_naming_a_key_twice_merges_to_its_newest_row_marked(self, store: SharedArrowStore) -> None:
+        """Flips if a tier merge over a tier naming one key twice (no writer of today writes one) writes it unmarked:
+        the tier's later row of the key wins."""
+        backend = _runs_backend(store, merges=ByCount())
+        try:
+            for run in range(1, 13):
+                await backend.apply([ChangePage(ROWS, "runs", _run_rows("VA", run, 40))])
+            current = store.current
+            assert current is not None
+            first = min(held_parts(store.root, current.name, "runs"))
+            twice = pa.concat_tables([_shuffled(_run_rows("VA", 1, 40)), _run_row("VA", 1, 5, 888)]).combine_chunks()
+            store.publish("old-1", {"runs": Parts(schema=RUN_SCHEMA, parts={first: twice})}, base=current.name)
+            merged = await backend.merge()
+            assert merged is not None and first in merged.parts
+            marks = _marks(store, "runs")
+            assert marks[merged.into] is True
+            assert marks == _ordered(store, "runs", _RUN_KEY)
+            assert (merged.reordered, merged.superseded) == (1, 1)
+            assert _run_votes(store, BY_RUN, "VA", 1, 5) == [888]
+        finally:
+            await backend.close()
+
+    async def test_a_null_key_in_a_merge_group_is_refused_naming_table_column_and_part(
+        self, store: SharedArrowStore
+    ) -> None:
+        """Flips if a tier merge over a tier holding a null in a key column publishes: nothing is published, and the
+        refusal crosses the worker as itself, naming the table, the column and the part."""
+        backend = _runs_backend(store, merges=ByCount())
+        try:
+            for run in range(1, 13):
+                await backend.apply([ChangePage(ROWS, "runs", _run_rows("VA", run, 40))])
+            current = store.current
+            assert current is not None
+            first = min(held_parts(store.root, current.name, "runs"))
+            nulled = pa.concat_tables([_run_rows("VA", 1, 40), _run_row("VA", 1, 0, None)]).combine_chunks()
+            store.publish("old-1", {"runs": Parts(schema=RUN_SCHEMA, parts={first: nulled})}, base=current.name)
+            with pytest.raises(NullKeyError) as refused:
+                await backend.merge()
+            assert (refused.value.table, refused.value.column, refused.value.part) == ("runs", "candidate_id", first)
+            after = store.current
+            assert after is not None and after.name == "old-1"
+        finally:
+            await backend.close()
+
+    async def test_a_packing_over_a_part_naming_a_key_twice_packs_its_newest_row_marked(
+        self, store: SharedArrowStore
+    ) -> None:
+        """Flips if a packing (``_pack_job``) over a small part naming a key twice writes the pack unmarked."""
+        backend = _votes_backend(store, pack_below=1 << 20)
+        try:
+            for state in ("WY", "AK", "DE", "VT"):
+                await backend.apply([ChangePage(ROWS, "votes", _shuffled(_state_rows(state, 20)))])
+            current = store.current
+            assert current is not None
+            assert "WY" in held_parts(store.root, current.name, "votes")
+            newer = _state_rows("WY", 1, start=3).set_column(3, "votes", pa.array([999], pa.int64()))
+            twice = pa.concat_tables([_shuffled(_state_rows("WY", 20)), newer]).combine_chunks()
+            store.publish("old-1", {"votes": Parts(schema=SCHEMA, parts={"WY": twice})}, base=current.name)
+            while await backend.merge() is not None:
+                pass
+            marks = _marks(store, "votes")
+            assert any(part.startswith("k.") for part in marks)
+            assert all(marks.values()) and marks == _ordered(store, "votes", _KEY)
+            after = store.current
+            assert after is not None
+            read = keyed_version_rows(store.root, after.name, BY_STATE, _keys(_key("WY", 3)))
+            assert read.rows["votes"].to_pylist() == [999]
         finally:
             await backend.close()
 
