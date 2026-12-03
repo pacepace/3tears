@@ -47,6 +47,15 @@ now bounds a wait for a connection at 30 s (below). Two things follow for a cons
   the pool); the keywords it reads are the same, plus asyncpg's own `create_pool` defaults, `pool_name` and
   `acquire_timeout`. Left on `asyncpg.create_pool`, such a test starts a real pool.
 
+### enforcement: no_whole_reads judges a `by=` named by a mapping constant on its pins
+
+A keyed helper whose `by=` names a mapping of pins bound once at a module's top level (a dict literal, or one wrapped in
+`MappingProxyType(...)` or `dict(...)`), in the calling module or imported from another module of the repo (renamed
+too), is judged on that mapping's pins as a written `by={...}` is, where it was `unknown-predicate <helper>(by)` (the
+hub's `copy_keyed_batch(..., by=AGENT_CREDENTIAL_RULE)`). A `by=` the walk still cannot resolve (bound to a call, bound
+more than once, handed in) stays `unknown-predicate`; a read keyed by such a mapping's pins alone is named for what it
+is.
+
 ### datasources: the Redshift driver bounds a statement's wait for a connection, ends a statement its caller left, and labels every statement
 
 **Fixed:** a statement waited for one of the driver's own connections (its semaphore, sized to
