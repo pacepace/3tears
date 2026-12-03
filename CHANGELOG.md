@@ -6,7 +6,7 @@ packages (bumped in lock-step).
 
 ## Unreleased
 
-### What a consumer must do at 0.96.6: nothing beyond taking it
+### What a consumer must do at 0.96.6: take it, and move a test that stands in for `asyncpg.create_pool`
 
 Seven names a consumer calls changed inside; none changed its signature, so a 0.96.5 caller runs as it is:
 
@@ -33,6 +33,19 @@ One answer is new to a caller of `l3.load_files` (reports' `pod/refresh/parts.py
 nothing ran: no file fetched, no row committed, no record written. The caller sends the same request again after a wait
 of its own; the client never does. A caller that already treats `DataLayerUnavailableError` as "try again later" needs
 no change: `LoadFilesBusyError` is one.
+
+Every pool `create_pool_with_startup_timeout` starts (the hub's L3 and process pools, the gateway's, a datasource's own)
+now bounds a wait for a connection at 30 s (below). Two things follow for a consumer:
+
+- A wait that used to hang now raises `PoolAcquireTimeoutError`, a `TimeoutError`. A caller that answers a timed-out
+  `acquire` with "pool busy" (the hub's broker doors) answers it the same; any other caller sees a `TimeoutError` where
+  it used to wait without end. A pool that must wait without limit passes `acquire_timeout=None`, with its reason.
+- The helper no longer calls `asyncpg.create_pool`; it builds `BoundedAcquirePool` itself. A unit test that patches
+  `asyncpg.create_pool` to hand the helper a stand-in pool (the hub's `tests/unit/hub/test_startup_db_fail_fast.py`
+  and `test_process_pools_start_through_the_retrying_start.py`, the gateway's `tests/unit/gateway/test_service.py`)
+  patches `threetears.core.utils.pg_pool_kwargs.BoundedAcquirePool` instead, the same way (an `AsyncMock` returning
+  the pool); the keywords it reads are the same, plus asyncpg's own `create_pool` defaults, `pool_name` and
+  `acquire_timeout`. Left on `asyncpg.create_pool`, such a test starts a real pool.
 
 ### datasources: the Redshift driver bounds a statement's wait for a connection, ends a statement its caller left, and labels every statement
 
@@ -177,6 +190,33 @@ the file waiting to be confirmed until a copy asks: a copy of this version sends
 migrate step, removed once no 0.96.5 writer can run), which that writer confirms from L3 by key, ending its hold. A
 copy older than this still waits for such a file and asks; a writer of this version confirms it empty without reading
 L3, and the file stays on the volume until every copy is past the record's epoch, so that copy reads it.
+
+### core: a platform pool's wait for a connection is bounded, named when it runs out, and counted
+
+**Fixed:** asyncpg waits for a pool connection with no limit unless the caller names one, and every implicit acquire
+(`pool.fetch`, `execute`, `executemany`, `fetchval`, `fetchrow`, `fetchmany`, `copy_*`) names none. With every
+connection held, a request waited for ever: no error, no log line, no metric. Every pool
+`create_pool_with_startup_timeout` starts is now a `BoundedAcquirePool` (`threetears.core.utils`), whose wait for a
+connection that names no `timeout=` is cut off at `acquire_timeout` (new argument; default
+`DEFAULT_POOL_ACQUIRE_TIMEOUT_SECONDS`, 30 s, the bound the hub pool's statements run under). A caller's own
+`acquire(timeout=...)` always wins, and asyncpg still keeps it as the release's bound. `acquire_timeout=None` waits
+without limit, an explicit opt-out; nothing in 3tears takes it.
+
+A wait that runs out, at the pool's limit or a caller's own, raises `PoolAcquireTimeoutError`, a `TimeoutError`
+carrying `pool_name`, `max_size`, `in_use` (connections checked out), `waited_seconds` and `limit_seconds`; logs one
+ERROR naming the pool, its size, the connections in use and the limit; and counts one
+`threetears_pg_pool_acquire_timeouts_total{pool}`. Every wait that gets a connection or runs out is one sample of
+`threetears_pg_pool_acquire_wait_seconds{pool}` (prometheus' default buckets, the highest 10 s), so a pool filling up
+shows before its waits run out. A cancelled wait raises `CancelledError` and counts nothing; a `TimeoutError` from
+inside a wait under the pool's own limit (a connect's own bound) stays itself.
+
+A datasource driver answers it as it answered asyncpg's bare `TimeoutError`: a borrowed pool's (5 s,
+`BORROWED_POOL_ACQUIRE_TIMEOUT_SECONDS`) is `DriverPoolBusyError`, caused by it; the driver's own pool's is raised as
+itself, after 30 s where it used to wait without end.
+
+**Added:** `tests/enforcement/test_pools_are_built_by_the_helper.py` refuses, in every package's `src`, a call to
+`asyncpg.create_pool`, a construction of `asyncpg.Pool`, a `BoundedAcquirePool` built outside the helper, and a
+subclass of `asyncpg.Pool` outside `pg_pool_acquire.py`. The helper was the only site.
 
 ### core: a load the hub answers busy is raised as nothing ran; a count mismatch names each file
 

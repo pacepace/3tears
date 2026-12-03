@@ -18,8 +18,10 @@ if TYPE_CHECKING:
     from threetears.core.utils.atomic_write import atomic_write, atomic_write_sync
     from threetears.core.utils.described_statement import DescribedStatement, describe_statement
     from threetears.core.utils.local_time import parse_date_bound, render_local_time, resolve_zone
+    from threetears.core.utils.pg_pool_acquire import BoundedAcquirePool, PoolAcquireTimeoutError
     from threetears.core.utils.pg_pool_kwargs import (
         DEFAULT_MAX_INACTIVE_LIFETIME_SECONDS,
+        DEFAULT_POOL_ACQUIRE_TIMEOUT_SECONDS,
         DEFAULT_POOL_CONNECT_TIMEOUT_SECONDS,
         DEFAULT_POOL_STARTUP_TIMEOUT_SECONDS,
         ENV_MAX_INACTIVE_LIFETIME,
@@ -64,6 +66,11 @@ _LAZY: dict[str, tuple[str, str]] = {
         "threetears.core.utils.pg_pool_kwargs",
         "DEFAULT_MAX_INACTIVE_LIFETIME_SECONDS",
     ),
+    "BoundedAcquirePool": ("threetears.core.utils.pg_pool_acquire", "BoundedAcquirePool"),
+    "DEFAULT_POOL_ACQUIRE_TIMEOUT_SECONDS": (
+        "threetears.core.utils.pg_pool_kwargs",
+        "DEFAULT_POOL_ACQUIRE_TIMEOUT_SECONDS",
+    ),
     "DEFAULT_POOL_CONNECT_TIMEOUT_SECONDS": (
         "threetears.core.utils.pg_pool_kwargs",
         "DEFAULT_POOL_CONNECT_TIMEOUT_SECONDS",
@@ -73,6 +80,7 @@ _LAZY: dict[str, tuple[str, str]] = {
         "DEFAULT_POOL_STARTUP_TIMEOUT_SECONDS",
     ),
     "ENV_MAX_INACTIVE_LIFETIME": ("threetears.core.utils.pg_pool_kwargs", "ENV_MAX_INACTIVE_LIFETIME"),
+    "PoolAcquireTimeoutError": ("threetears.core.utils.pg_pool_acquire", "PoolAcquireTimeoutError"),
     "PoolStartupTimeoutError": ("threetears.core.utils.pg_pool_kwargs", "PoolStartupTimeoutError"),
     "create_pool_with_startup_timeout": ("threetears.core.utils.pg_pool_kwargs", "create_pool_with_startup_timeout"),
     "get_pg_pool_kwargs": ("threetears.core.utils.pg_pool_kwargs", "get_pg_pool_kwargs"),
@@ -102,8 +110,10 @@ _LAZY: dict[str, tuple[str, str]] = {
 }
 
 __all__ = [
+    "BoundedAcquirePool",
     "DEFAULT_MAX_INACTIVE_LIFETIME_SECONDS",
     "DEFAULT_MIN_SECONDS_BETWEEN_EXPIRIES",
+    "DEFAULT_POOL_ACQUIRE_TIMEOUT_SECONDS",
     "DEFAULT_POOL_CONNECT_TIMEOUT_SECONDS",
     "DEFAULT_POOL_STARTUP_TIMEOUT_SECONDS",
     "DescribedStatement",
@@ -112,6 +122,7 @@ __all__ = [
     "YUGABYTE_RPC_TIMEOUT",
     "YUGABYTE_RPC_TIMEOUT_MESSAGE_PREFIX",
     "YUGABYTE_STALE_TABLE_SHAPE",
+    "PoolAcquireTimeoutError",
     "PoolExpiryTrigger",
     "PoolStartupTimeoutError",
     "YugabytePoolRecycler",

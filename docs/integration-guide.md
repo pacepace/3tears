@@ -298,28 +298,29 @@ point. CRUD is identical across all three -- only the wiring differs.
 ### 8.1 Minimal: L1 + L3 (single pod, no NATS)
 
 The smallest *correct* configuration: an in-memory L1 cache in front of a durable
-PostgreSQL L3. No NATS. This exact shape -- the `DataStore` dynamic path with a raw
-`asyncpg` pool and a `uuid` primary key -- round-trips end to end (covered by an
+PostgreSQL L3. No NATS. This exact shape -- the `DataStore` dynamic path with an
+`asyncpg` pool (the platform helper's, whose wait for a connection is bounded) and a `uuid` primary key -- round-trips end to end (covered by an
 asyncpg-backed integration test in `threetears.core`).
 
 ```python
 import asyncio
 import uuid
 
-import asyncpg
-
 from threetears.core import (
     CollectionRegistry, DataStore, DefaultCoreConfig,
     TableDef, ColumnDef, IndexDef,
 )
 from threetears.core.cache.sqlite import SQLiteBackend
+from threetears.core.utils.pg_pool_kwargs import create_pool_with_startup_timeout, get_pg_pool_kwargs
 
 
 async def main() -> None:
     # --- 1. Build the tier backends (you own these) ---
     l1 = SQLiteBackend(db_name="hello_world")               # L1: in-process, in-memory
-    pg_pool = await asyncpg.create_pool(                    # L3: durable source of truth
-        dsn="postgresql://user:pass@localhost:5432/appdb",
+    pg_pool = await create_pool_with_startup_timeout(       # L3: durable source of truth
+        "postgresql://user:pass@localhost:5432/appdb",
+        pool_name="appdb",
+        **get_pg_pool_kwargs(),
     )
 
     # --- 2. Configure the DI seam (no l2_client for single-pod) ---
@@ -690,8 +691,11 @@ id.
 - Inputs: a connection DSN (`postgresql://user:pass@host:5432/db`); the schema your app
   uses; enable the `vector` extension (`CREATE EXTENSION vector`) **only if** you use
   agent-memory.
-- App counterpart: `pool = await asyncpg.create_pool(dsn=DSN)` →
-  `registry.configure(l3_pool=pool)`.
+- App counterpart: `pool = await create_pool_with_startup_timeout(DSN, pool_name="l3", **get_pg_pool_kwargs())`
+  (`threetears.core.utils.pg_pool_kwargs`) → `registry.configure(l3_pool=pool)`. The helper retries a start that
+  meets a database still coming up, inside one budget, and its pool bounds every wait for a connection at 30 s
+  (`acquire_timeout=`): a full pool raises `PoolAcquireTimeoutError` (a `TimeoutError`), logs it at ERROR and counts it
+  in `threetears_pg_pool_acquire_timeouts_total{pool}`, where `asyncpg.create_pool`'s pool waits without end.
 
 **Step 2 -- Apply migrations once per schema. Required.**
 - Inputs: a single migration runner with your packages registered. Run it as **one**
