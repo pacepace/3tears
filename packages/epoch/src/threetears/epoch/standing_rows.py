@@ -427,13 +427,15 @@ class StandingRows:
                     values.append(dict(row))
                     order.append(sort_key(key))
             await asyncio.sleep(0)
-        held = self._held
+        # the cold read replaces the whole set: what is held is never read here, so a change heard while the build
+        # yields is not written back over (the last step is the finished map; an empty read is the empty map)
+        built: SortedMap[tuple[Any, ...], dict[str, Any]] = sorted_map()
         for made in sorted_map_steps(keys, values, order):
             if made is not None:
-                held = made
+                built = made
             else:
                 await asyncio.sleep(0)
-        self._held = held
+        self._held = built
         self._missed = frozenset()
         self._missed_slices = ()
         # a reset heard while the cold read ran: what it read may predate the reset, so the next question reads again
