@@ -50,6 +50,7 @@ from .driver import NavStep
 from .extraction import FieldSchema
 from .migrations import legacy_enrichment_translation
 from threetears.core.tenancy import no_tenant
+from threetears.interfaces.errors import PicklesWhole
 
 __all__ = [
     "ENRICHMENT_STATUSES",
@@ -72,7 +73,7 @@ __all__ = [
 log = get_logger(__name__)
 
 
-class StoredTimestampUnreadable(ValueError):
+class StoredTimestampUnreadable(PicklesWhole, ValueError):
     """a stored timestamp column holds something that is not a timestamp.
 
     raised by :func:`_parse_dt_strict`, for the columns whose absence would lift a

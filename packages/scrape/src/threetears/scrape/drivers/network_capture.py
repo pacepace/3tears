@@ -36,6 +36,7 @@ from typing import Any
 from threetears.observe import get_logger
 
 from ..driver import NavStep, RenderedPage, ScrapeDriver
+from threetears.interfaces.errors import PicklesWhole
 
 __all__ = ["NetworkCaptureDriver", "NetworkCaptureDriverError"]
 
@@ -50,7 +51,7 @@ log = get_logger(__name__)
 _MIN_RECORDS = 2
 
 
-class NetworkCaptureDriverError(Exception):
+class NetworkCaptureDriverError(PicklesWhole, Exception):
     """Raised when no captured network call yields a usable record list.
 
     Mirrors ``ApiDriverError``/``DocumentDriverError``'s ``code``/``message`` shape.

@@ -45,6 +45,7 @@ from typing import TYPE_CHECKING
 from urllib.parse import urlparse
 
 from threetears.observe import get_logger
+from threetears.interfaces.errors import PicklesWhole
 
 if TYPE_CHECKING:
     # Annotation only: `robots.py` imports this module and stays importable without httpx.
@@ -62,7 +63,7 @@ _ALLOWED_URL_SCHEMES = frozenset({"http", "https"})
 _REFUSING: ContextVar[bool] = ContextVar("_REFUSING", default=False)
 
 
-class PrivateHostRefusedError(Exception):
+class PrivateHostRefusedError(PicklesWhole, Exception):
     """A guarded fetch was about to send a request to a host the SSRF guard refuses.
 
     Not an ``httpx`` error, on purpose: the drivers turn ``httpx`` transport errors into their

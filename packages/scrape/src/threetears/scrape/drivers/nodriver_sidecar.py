@@ -19,13 +19,14 @@ from threetears.core.egress import EgressDriver
 from threetears.observe import get_logger
 
 from ..driver import NavStep, NetworkCall, RenderedPage, ScrapeDriver
+from threetears.interfaces.errors import PicklesWhole
 
 __all__ = ["NodriverSidecarDriver", "NodriverSidecarError"]
 
 log = get_logger(__name__)
 
 
-class NodriverSidecarError(Exception):
+class NodriverSidecarError(PicklesWhole, Exception):
     """Raised when the sidecar's ``/v1/render`` call fails.
 
     Carries the error-model fields the sidecar returns on 4xx/5xx

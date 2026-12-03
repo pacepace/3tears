@@ -1230,6 +1230,7 @@ source = { editable = "packages/scrape" }
 dependencies = [
     { name = "3tears", extra = ["http", "security"] },
     { name = "3tears-agent-tools", extra = ["document", "fetch"] },
+    { name = "3tears-interfaces" },
     { name = "3tears-models" },
     { name = "3tears-observe" },
     { name = "3tears-search" },
@@ -1258,6 +1259,7 @@ reprobe = [
 requires-dist = [
     { name = "3tears", extras = ["security", "http"], editable = "packages/core" },
     { name = "3tears-agent-tools", extras = ["document", "fetch"], editable = "packages/agent/tools" },
+    { name = "3tears-interfaces", editable = "packages/interfaces" },
     { name = "3tears-models", editable = "packages/models" },
     { name = "3tears-nats", marker = "extra == 'hitl'", editable = "packages/nats" },
     { name = "3tears-observe", editable = "packages/observe" },

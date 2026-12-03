@@ -12,6 +12,7 @@ from dataclasses import dataclass
 from datetime import datetime
 from typing import Any, Protocol, runtime_checkable
 from uuid import UUID
+from threetears.interfaces.errors import PicklesWhole
 
 __all__ = [
     "EXTRACTION_STATUS_COMPLETE",
@@ -130,7 +131,7 @@ class MediaInfo:
     size_bytes: int | None = None
 
 
-class MediaSizeLimitExceeded(Exception):
+class MediaSizeLimitExceeded(PicklesWhole, Exception):
     """A bounded download stopped: the media is larger than the limit its caller set.
 
     Raised by :meth:`MediaStorage.download_media` when called with

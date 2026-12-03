@@ -33,13 +33,14 @@ from threetears.observe import get_logger
 
 from ..driver import NavStep, RenderedPage, ScrapeDriver
 from .document import parse_document_bytes_to_html
+from threetears.interfaces.errors import PicklesWhole
 
 __all__ = ["NodriverDownloadDriver", "NodriverDownloadError"]
 
 log = get_logger(__name__)
 
 
-class NodriverDownloadError(Exception):
+class NodriverDownloadError(PicklesWhole, Exception):
     """Raised when the sidecar's ``/v1/download`` call fails.
 
     Mirrors ``NodriverSidecarError``'s ``code``/``message`` shape -- carries

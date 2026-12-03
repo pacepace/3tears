@@ -28,6 +28,7 @@ from threetears.observe import get_logger
 
 from .collections import ScrapeExtraction, ScrapeExtractionCollection
 from .llm_retry import StructuredCallExhaustedError, bounded_retry_structured_call_or_raise
+from threetears.interfaces.errors import PicklesWhole
 
 __all__ = ["DEFAULT_ENRICHMENT_MODEL_ID", "EnrichmentFailedError", "enrich_extraction", "run_enrichment"]
 
@@ -42,7 +43,7 @@ _ENRICHMENT_BACKOFF_SECONDS = 2.0
 _MAX_HTML_CHARS_IN_PROMPT = 12000
 
 
-class EnrichmentFailedError(RuntimeError):
+class EnrichmentFailedError(PicklesWhole, RuntimeError):
     """Every attempt of the enrichment pass failed.
 
     Raised by :func:`run_enrichment`. :func:`enrich_extraction` catches it and stores

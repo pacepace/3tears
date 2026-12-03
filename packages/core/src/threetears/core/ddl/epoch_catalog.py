@@ -36,6 +36,7 @@ from typing import Any, Final, Protocol
 
 from threetears.core.ddl.row_epoch import EPOCH_COLUMN, RESTORE_DECLARATION_MARK
 from threetears.core.ddl.tenant_moves import TENANT_MOVES_TABLE
+from threetears.interfaces.errors import PicklesWhole
 
 __all__ = [
     "refuse_moveable_without_moves",
@@ -111,7 +112,7 @@ ORDER BY 1, 2
 """
 
 
-class _MovesTableMissingError(RuntimeError):
+class _MovesTableMissingError(PicklesWhole, RuntimeError):
     """stamped tables declare a moveable column, but their schema holds no moves table: every write that moves a row
     would fail at write time.
 
@@ -147,7 +148,7 @@ class _MovesTableMissingError(RuntimeError):
         )
 
 
-class _PerRowTriggerError(RuntimeError):
+class _PerRowTriggerError(PicklesWhole, RuntimeError):
     """a versioned (page-written) table carries a per-row trigger: every write to it would pay the slow path.
 
     :ivar found: ``schema.table: trigger`` for each one found
@@ -271,7 +272,7 @@ async def tables_carrying_epoch(conn: _Fetching, schema: str, tables: Iterable[s
     return frozenset(str(row["table_name"]) for row in rows)
 
 
-class _TableWithoutEpochError(RuntimeError):
+class _TableWithoutEpochError(PicklesWhole, RuntimeError):
     """switched-on tables that carry no epoch: their writes would reach no reader of what changed.
 
     :ivar tables: ``schema.table`` of each

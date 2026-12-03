@@ -89,6 +89,7 @@ from typing import TYPE_CHECKING, Final
 from threetears.nats.errors import LockLossReason
 
 from threetears.core.coordination.lease import HeldLease, KVLease, LeaseUnavailable
+from threetears.interfaces.errors import PicklesWhole
 
 if TYPE_CHECKING:
     # annotation only: the kv module reaches nats-py, which importing core must never need
@@ -107,7 +108,7 @@ class LockHeld(Exception):
     """
 
 
-class LockLost(Exception):
+class LockLost(PicklesWhole, Exception):
     """Raised when a lock was lost while its body ran.
 
     From the ``async with`` of :func:`nats_distributed_lock` when the body was interrupted

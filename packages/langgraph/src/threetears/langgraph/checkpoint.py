@@ -111,6 +111,7 @@ from langgraph.checkpoint.base import (
     get_checkpoint_id,
     get_checkpoint_metadata,
 )
+from threetears.interfaces.errors import PicklesWhole
 
 __all__ = [
     "CHECKPOINT_BLOB_BYTES",
@@ -143,7 +144,7 @@ class CheckpointCacheError(RuntimeError):
     """
 
 
-class CheckpointPurgeIncompleteError(CheckpointCacheError):
+class CheckpointPurgeIncompleteError(PicklesWhole, CheckpointCacheError):
     """a purge deleted the durable rows, but at least one cache delete or sweep failed.
 
     raised by :meth:`ThreeTierCheckpointSaver.adelete_thread`,

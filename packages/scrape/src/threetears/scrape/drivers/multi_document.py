@@ -90,6 +90,7 @@ from .._private_hosts import refuse_private_hosts
 from ..driver import NavStep, RenderedPage, ScrapeDriver, egress_name
 from ..extraction import NOTICE_DOCUMENT_CLASS
 from .api import ApiDriverError, _resolve_path
+from threetears.interfaces.errors import PicklesWhole
 
 __all__ = ["MultiDocumentDriver", "MultiDocumentDriverError", "discover_links", "discover_links_labeled"]
 
@@ -108,7 +109,7 @@ _DEFAULT_USER_AGENT = (
 _DEFAULT_MAX_DOCUMENTS = 20
 
 
-class MultiDocumentDriverError(Exception):
+class MultiDocumentDriverError(PicklesWhole, Exception):
     """Raised when listing discovery fails outright (not a single document's own fetch failure).
 
     Mirrors ``ApiDriverError``/``DocumentDriverError``'s ``code``/``message`` shape.

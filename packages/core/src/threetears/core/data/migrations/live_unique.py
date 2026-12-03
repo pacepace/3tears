@@ -40,6 +40,7 @@ from typing import Any, Final
 from threetears.core.ddl.row_epoch import GONE_COLUMN
 from threetears.core.sql_fragments import quote_identifier
 from threetears.observe import get_logger
+from threetears.interfaces.errors import PicklesWhole
 
 __all__ = [
     "LiveUniqueRefusedError",
@@ -88,7 +89,7 @@ SELECT n.nspname AS schema_name,
 """
 
 
-class LiveUniqueRefusedError(ValueError):
+class LiveUniqueRefusedError(PicklesWhole, ValueError):
     """an index that cannot be made live-only: a foreign key's target, the primary key, not unique, not stamped, or
     missing.
 

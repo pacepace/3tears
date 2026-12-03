@@ -74,6 +74,7 @@ from threetears.observe import get_logger
 from .._private_hosts import PrivateHostRefusedError, refuse_private_hosts
 from ..driver import NavStep, RenderedPage, ScrapeDriver, egress_name
 from .api import _records_to_synthetic_table
+from threetears.interfaces.errors import PicklesWhole
 
 __all__ = ["ListingDetailDriver", "ListingDetailDriverError"]
 
@@ -104,7 +105,7 @@ _RATE_LIMITED_EXTRA_DELAY_SECONDS = 2.0
 _DEFAULT_MAX_ROWS = 20
 
 
-class ListingDetailDriverError(Exception):
+class ListingDetailDriverError(PicklesWhole, Exception):
     """Raised when the listing fetch fails outright (not a single row's own detail-fetch failure).
 
     Mirrors ``MultiDocumentDriverError``/``ApiDriverError``'s ``code``/``message`` shape.
