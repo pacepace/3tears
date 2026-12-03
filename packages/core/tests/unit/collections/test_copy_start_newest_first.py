@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import asyncio
 import errno
+import json
 import logging
 import os
 import time
@@ -37,6 +38,8 @@ import numpy as np  # noqa: E402
 import threetears.core.collections.copy_follower as copy_follower  # noqa: E402
 from threetears.core.collections import volume_fulls  # noqa: E402
 from threetears.core.collections.delta_fold import FoldedTable, fold_round  # noqa: E402
+from threetears.core.collections.delta_recreate import DeltaRecreateRequester, DeltaRecreator  # noqa: E402
+from threetears.nats.forward import ForwardedHandlerError  # noqa: E402
 from packages.core.tests.copy_workers_support import COPY_WORKERS  # noqa: E402
 from packages.core.tests.unit.collections import copy_hooks  # noqa: E402
 from threetears.core.collections import CollectionRegistry  # noqa: E402
@@ -780,4 +783,146 @@ async def test_a_failed_ask_to_cut_a_part_waits_a_doubling_wait_and_is_asked_onc
                 assert gap >= first * 2**index * 0.9, f"{scope}: ask {index + 2} came {gap:.3f} s after the one before"
         assert len(cutter.asks) == 4 * len(states)
         assert passes > len(cutter.asks), f"{passes} passes ran; the asks follow the waits, not the passes"
+        _ends_holding_the_full(world)
+
+
+# --- the hold for the writer's cut is bounded a state at a time (Pace: stale is acceptable, missing never, and nothing
+# waits for ever) ------------------------------------------------------------------------------------------------------
+
+
+class _NeverCuts(_Cutter):
+    """a writer that never cuts a held part: every ask answered ``answer`` (``failed``: a forward that keeps timing
+    out; ``ranging``: a writer whose fold rounds keep failing). ``cut_first``: the first state asked is cut at that
+    many asks of it (answered ``failed`` before), every other state never."""
+
+    def __init__(self, volume: Path, answer: str, *, cut_first: int = 0) -> None:
+        super().__init__(volume)
+        self.answer = answer
+        self.cut_first = cut_first
+        self.first: str | None = None
+
+    async def ranged_part(self, table: str, scope: str) -> str:
+        self.asks.append((time.monotonic(), table, scope))
+        if self.first is None:
+            self.first = scope
+        if self.cut_first and scope == self.first:
+            if sum(1 for _, _, asked in self.asks if asked == scope) >= self.cut_first:
+                await asyncio.to_thread(self._cut, table, scope)
+                return "ranging"
+            return "failed"
+        return self.answer
+
+
+class _OldWriterRefuses(_Cutter):
+    """a 0.96.5 writer whose recreator has no ``fulls`` wired: it reads the ask as one for the table's full (it ignores
+    ``range``), its ``full`` refuses it, and the forward frames that back (``ForwardedHandlerError``, what ``forward``
+    raises for a handler's raise), which the copy's requester hears as ``failed``, never as an older writer. Through
+    the real requester and recreator; each refusal's type name kept."""
+
+    def __init__(self, volume: Path) -> None:
+        super().__init__(volume)
+        self.requester = DeltaRecreateRequester(self, "deployment")
+        self.writer = DeltaRecreator([_LSF], None, None)  # type: ignore[arg-type]
+        self.refused: list[str] = []
+
+    async def request_raw(self, *, subject: Any, payload: bytes, timeout: Any = None) -> bytes:
+        body = json.loads(payload)
+        body.pop("range", None)  # what a 0.96.5 writer decodes
+        try:
+            await self.writer.answer(json.dumps(body).encode())
+        except ValueError as exc:
+            self.refused.append(type(exc).__name__)
+            raise ForwardedHandlerError(type(exc).__name__, str(exc)) from exc
+        raise AssertionError("a writer with no fulls wired answered the full's ask")
+
+    async def ranged_part(self, table: str, scope: str) -> str:
+        self.asks.append((time.monotonic(), table, scope))
+        return await self.requester.ranged_part(table, scope)
+
+
+class _GaveUp(logging.Handler):
+    """the copy's WARNINGs that it gave up on the writer's cut."""
+
+    def __init__(self) -> None:
+        super().__init__(logging.WARNING)
+        self.records: list[logging.LogRecord] = []
+
+    def emit(self, record: logging.LogRecord) -> None:
+        if "within the hold's bound" in record.getMessage():
+            self.records.append(record)
+
+
+def _held_gauge() -> float:
+    return REGISTRY.get_sample_value("copy_follower_ranged_part_held_states", {"table": "lsf"}) or 0.0
+
+
+#: the test's waits: 0.01 s doubling to 0.04 s (the volume's poll is 0.01 s): asked at once and after 0.01, 0.02 and
+#: 0.04 s (the first wait at the longest), so a state is given up on at its fourth ask
+_SHORT_WAITS = (0.01, 0.04)
+_SHORT_BOUND = 4
+
+
+@pytest.mark.parametrize("writer", ["failed", "ranging", "old_writer_refuses"])
+async def test_a_writer_that_never_cuts_a_held_part_is_given_up_on_at_the_bound_and_nothing_is_missing(
+    _volume: Path, writer: str
+) -> None:
+    """Flips if a copy whose writer never cuts a swept state's part holds that state's runs, and so the log's catch-up
+    of every table, for ever: a writer that answers ``failed`` every time (a forward that keeps timing out),
+    ``ranging`` every time (its fold rounds keep failing), or a 0.96.5 writer with no ``fulls`` wired, whose refusal
+    the forward frames as ``failed``. Each held state is asked exactly the bound's asks, then loaded whole (counted
+    ``gave_up`` once a state), said in one WARNING (not one an ask) naming each state, its runs, its asks and the last
+    answer; the log's catch-up runs after it (the copy is caught up only by a pass of it: a back fill pass never says
+    caught up), the held gauge is back at 0, and the copy ends holding every row."""
+    cutter: _Cutter = _OldWriterRefuses(_volume) if writer == "old_writer_refuses" else _NeverCuts(_volume, writer)
+    said = "failed" if writer == "old_writer_refuses" else writer
+    gave_up = _GaveUp()
+    logger = logging.getLogger(copy_follower.__name__)
+    logger.addHandler(gave_up)
+    before = _fallbacks("gave_up")
+    try:
+        async with _World(_volume, recreate=cutter, retry_waits=_SHORT_WAITS) as world:
+            lost, _staged, _passes = await _swept_unranged_and_caught_up(world, _volume, pause=0.002)
+            states = sorted({f"state:{state}" for state, _ in lost})
+            assert states, "no state was swept with runs left to load"
+            for scope in states:
+                asks = sum(1 for _, _, asked in cutter.asks if asked == scope)
+                assert asks == _SHORT_BOUND, f"{scope}: asked {asks} times; the bound is {_SHORT_BOUND}"
+            assert _fallbacks("gave_up") - before == len(states), "one fallback a state given up on"
+            assert len(gave_up.records) == 1, f"{len(gave_up.records)} WARNINGs: one a hold, never one an ask"
+            named = getattr(gave_up.records[0], "extra_data")["states"]
+            assert sorted(each["scope"] for each in named) == states
+            assert all(each["asks"] == _SHORT_BOUND and each["last_answer"] == said for each in named), named
+            assert all(each["runs"] > 0 for each in named), named
+            if isinstance(cutter, _OldWriterRefuses):
+                assert set(cutter.refused) == {"_RefusedError"}, cutter.refused
+            assert _held_gauge() == 0
+            _ends_holding_the_full(world)
+    finally:
+        logger.removeHandler(gave_up)
+
+
+async def test_the_hold_s_bound_is_a_state_s_own_and_a_state_cut_meanwhile_is_read_by_its_pieces(
+    _volume: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Flips if the bound is shared by the held states rather than each one's own, or a state the writer cuts before
+    its bound is loaded whole: the first state asked is cut at its second ask and read by its pieces (no fallback for
+    it, asked no more), every other state is given up on at its own bound, and the copy ends holding every row."""
+    monkeypatch.setattr(volume_fulls, "TIER_BYTES", 1)
+    cutter = _NeverCuts(_volume, "failed", cut_first=2)
+    before = _fallbacks("gave_up")
+    async with _World(_volume, recreate=cutter, retry_waits=_SHORT_WAITS) as world:
+        lost, _staged, _passes = await _swept_unranged_and_caught_up(world, _volume, pause=0.002)
+        states = sorted({f"state:{state}" for state, _ in lost})
+        assert len(states) >= 2, f"two states must wait: {states}"
+        assert cutter.first == states[0]
+        asks = {scope: sum(1 for _, _, asked in cutter.asks if asked == scope) for scope in states}
+        assert asks[states[0]] == 2, asks
+        assert all(asks[scope] == _SHORT_BOUND for scope in states[1:]), asks
+        assert _fallbacks("gave_up") - before == len(states) - 1, "the state cut meanwhile is read by its pieces"
+        part = next(
+            part
+            for part in (await asyncio.to_thread(current_full_manifest, _volume)).tables["lsf"].parts  # type: ignore[union-attr]
+            if part.scope == states[0]
+        )
+        assert part.cut_by_run
         _ends_holding_the_full(world)

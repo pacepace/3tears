@@ -407,17 +407,58 @@ _RANGED_ASKS = counter(
 )
 
 #: a swept state's part a copy's back fill loads whole, by table and why: ``not_supported`` (the writer is older than
-#: the ask: said once, never asked again), ``unranged`` (the writer cannot cut it), ``no_asks`` (no ask path wired)
+#: the ask: said once, never asked again), ``unranged`` (the writer cannot cut it), ``no_asks`` (no ask path wired),
+#: ``gave_up`` (the writer did not cut it within the hold's bound, :func:`_ranged_asks_bound`)
 _RANGED_FALLBACKS = counter(
     "copy_follower_ranged_part_fallbacks_total",
     description="swept states whose part a copy follower's back fill loads whole, by table and why (not_supported: an "
-    "older writer; unranged: the writer cannot cut it; no_asks: no ask path wired); stale, never missing",
+    "older writer; unranged: the writer cannot cut it; no_asks: no ask path wired; gave_up: not cut within the hold's "
+    "bound); stale, never missing",
     label_names=("table", "why"),
+)
+
+#: a copy's swept states whose runs wait for the writer to cut their part by run (decision 57), by table: set each time
+#: the waits change, 0 once none of the table waits. While any waits, the copy applies no log change (``_back_fill``)
+_RANGED_HELD = gauge(
+    "copy_follower_ranged_part_held_states",
+    description="swept states whose runs a copy follower holds out of its back fill until the writer cuts their part "
+    "by run, by table; while any is held the copy's log catch-up waits (stale, never missing), at most the hold's bound",
+    label_names=("table",),
 )
 
 #: the answers a writer that knows the ask to cut a part by run gives it (or the copy's own, for an ask that did not
 #: cross); any other answer is a writer older than the ask (decision 57)
 _RANGED_ANSWERS: Final = frozenset({"ranged", "ranging", "unranged", "no_writer", "failed"})
+
+#: no state given up on (:meth:`CopyFollower._take_ranged`'s default)
+_NO_RANGED_ASKS: Final[Mapping[tuple[str, str], tuple[int, str]]] = frozen(())
+
+
+def _ranged_asks_bound(base: float, longest: float) -> int:
+    """the asks a swept state's hold for the writer's cut takes before the copy gives up on the cut and loads the
+    state's part whole (``gave_up``, :meth:`CopyFollower._take_ranged`): the first ask, then one after each of the
+    hold's doubling waits (from ``base``, the first of ``retry_waits`` or the volume's poll interval if longer) up to
+    and including the first wait at ``longest``.
+
+    Why a bound (Pace's rule: stale is acceptable, missing never, and nothing waits for ever): the hold ended only when
+    the writer cut the part or refused, and while any state is held the copy applies no log change to any table. A
+    writer that answers ``failed`` (a 0.96.5 writer whose recreator refuses the full's ask, a forward that keeps timing
+    out), ``no_writer`` or ``ranging`` (its fold rounds keep failing) every time held the copy for ever. With the
+    shared ``RETRY_WAITS`` (1 s to 60 s) and a poll of 1 s or less: 8 asks, the waits 1+2+4+8+16+32+60 = 123 s for a
+    state held when the task starts (one held later meets the task's current wait, so at most 8 asks 60 s apart).
+
+    :param base: the first wait, seconds
+    :ptype base: float
+    :param longest: the longest wait, seconds
+    :ptype longest: float
+    :return: the asks
+    :rtype: int
+    """
+    waits = 1
+    while base * 2 ** (waits - 1) < longest:
+        waits += 1
+    return waits + 1
+
 
 #: the waits whose file, though it reads, is read only once the writer answered for it: ``key_not_in_file`` (it lacks a
 #: key its record named) and ``file_unconfirmed`` (a load's file, named unconfirmed: it may hold rows L3 never took,
@@ -3953,10 +3994,12 @@ class CopyFollower:
             self._backfill = frozen([*others, (table, rest)] if rest.num_rows else others)
         if swapped:
             # and nothing of it is left waiting for the writer to cut a part (decision 57)
-            self._range_waits = frozen(
-                (key, lost)
-                for key, lost in self._range_waits.items()
-                if key[0] != table or (states is not None and key[1] not in states)
+            self._set_range_waits(
+                frozen(
+                    (key, lost)
+                    for key, lost in self._range_waits.items()
+                    if key[0] != table or (states is not None and key[1] not in states)
+                )
             )
         self._poked.set()
         return done
@@ -5592,8 +5635,8 @@ class CopyFollower:
         :rtype: None
         """
         held = self._range_waits.get((name, scope))
-        self._range_waits = with_entry(
-            self._range_waits, (name, scope), lost if held is None else pa.concat_tables([held, lost])
+        self._set_range_waits(
+            with_entry(self._range_waits, (name, scope), lost if held is None else pa.concat_tables([held, lost]))
         )
         task = self._range_task
         if task is None or task.done():
@@ -5611,24 +5654,37 @@ class CopyFollower:
         Why one task, not one a state: its asks go one after another, so a writer older than the ask is asked exactly
         once by this copy however many states wait.
 
+        **Bounded, a state at a time** (:func:`_ranged_asks_bound`): a state asked that many times and still not cut
+        is given up on and planned whole, as for an older writer (``gave_up``), said once at WARNING; the other states
+        keep their own count. Counted in asks, never by a clock: each state's asks so far, function-local here.
+
         :return: nothing
         :rtype: None
         """
         fulls = self._fulls
         assert fulls is not None  # noqa: S101 -- held only by a start from the volume
+        first, longest = self._retry_waits
+        base = max(first, fulls.poll_seconds)
+        bound = _ranged_asks_bound(base, longest)
+        # function-local: each waiting state's asks and the writer's last answer; a state planned is dropped from it
+        asked: dict[tuple[str, str], tuple[int, str]] = {}
         waits = 0
         while self._range_waits and self._status.phase is not FollowerPhase.STOPPED:
             try:
                 answers = await self._ask_for_ranges()
-                await self._take_ranged(answers)
+                for key, answer in answers.items():
+                    asked[key] = (asked.get(key, (0, ""))[0] + 1, answer)
+                await self._take_ranged(
+                    answers, gave_up=frozen((key, each) for key, each in asked.items() if each[0] >= bound)
+                )
             except asyncio.CancelledError:
                 raise
             except Exception as exc:  # noqa: BLE001 - one failed look keeps every wait; the next looks after its wait
                 contain(exc, log=log, what="a copy follower could not plan the runs waiting for the writer's cut parts")
+            asked = {key: each for key, each in asked.items() if key in self._range_waits}
             if not self._range_waits:
                 return
-            first, longest = self._retry_waits
-            await asyncio.sleep(min(longest, max(first, fulls.poll_seconds) * 2**waits))
+            await asyncio.sleep(min(longest, base * 2**waits))
             waits += 1
             try:
                 await self._take_ranged({})
@@ -5661,14 +5717,23 @@ class CopyFollower:
                 break  # a writer older than the ask: no other state is asked
         return frozen(answers)
 
-    async def _take_ranged(self, answers: Mapping[tuple[str, str], str]) -> None:
+    async def _take_ranged(
+        self,
+        answers: Mapping[tuple[str, str], str],
+        *,
+        gave_up: Mapping[tuple[str, str], tuple[int, str]] = _NO_RANGED_ASKS,
+    ) -> None:
         """as the owner, plan each waiting state whose part the current full holds cut by run (its pieces holding a
-        missing run, :meth:`_pieces_for_runs`) into the back fill, and each the writer cannot cut (``unranged``) or a
-        writer older than the ask was asked for (any other answer) as a start plans it (:meth:`_whole_part_runs`, whole
-        when not ranged); the rest keep waiting. Pokes a pass when any moved.
+        missing run, :meth:`_pieces_for_runs`) into the back fill, and each the writer cannot cut (``unranged``), a
+        writer older than the ask was asked for (any other answer), or the hold gave up on (``gave_up``) as a start
+        plans it (:meth:`_whole_part_runs`, whole when not ranged); the rest keep waiting. Pokes a pass when any moved.
+        The states given up on are said in one WARNING: each one's runs, asks and the writer's last answer.
 
         :param answers: the writer's answers this round of asks, by state
         :ptype answers: Mapping[tuple[str, str], str]
+        :param gave_up: the states asked as many times as the hold's bound (:func:`_ranged_asks_bound`) and the
+            writer's last answer, by state: planned whole unless cut meanwhile (read-only)
+        :ptype gave_up: Mapping[tuple[str, str], tuple[int, str]]
         :return: nothing
         :rtype: None
         :raises OSError: when the volume fails the manifest's read: every wait is kept
@@ -5688,23 +5753,47 @@ class CopyFollower:
                 )
             manifest = await asyncio.to_thread(current_full_manifest, fulls.root)
             moved: list[tuple[tuple[str, str], Any]] = []  # function-local: one a waiting state
+            given: list[dict[str, Any]] = []  # function-local: one a state given up on, for its one WARNING
             for (table, scope), lost in sorted(self._range_waits.items(), key=lambda item: item[0]):
                 entry = None if manifest is None else manifest.tables.get(table)
                 part = None if entry is None else next((held for held in entry.parts if held.scope == scope), None)
                 answer = answers.get((table, scope))
+                bounded = gave_up.get((table, scope))
                 try:
                     if part is not None and part.cut_by_run:
                         found = await self._pieces_for_runs(fulls, table, part, lost)
-                    elif self._ranged_refused or answer == "unranged" or part is None:
-                        why = "unranged" if answer == "unranged" else self._ranged_fallback_why()
+                    elif self._ranged_refused or answer == "unranged" or part is None or bounded is not None:
+                        why = (
+                            "unranged"
+                            if answer == "unranged"
+                            else "gave_up"
+                            if bounded is not None and not self._ranged_refused
+                            else self._ranged_fallback_why()
+                        )
+                        found = await self._whole_part_runs(fulls, table, entry, part, lost)
                         if part is not None:
                             _RANGED_FALLBACKS.labels(table=table, why=why).inc()
-                        found = await self._whole_part_runs(fulls, table, entry, part, lost)
+                        if why == "gave_up" and bounded is not None:
+                            given.append(
+                                {
+                                    "table": table,
+                                    "scope": scope,
+                                    "runs": int(lost.num_rows),
+                                    "asks": bounded[0],
+                                    "last_answer": bounded[1],
+                                }
+                            )
                     else:
                         continue  # not cut yet: looked again after the wait
                 except FileNotFoundError:
                     continue  # NOSILENT: a newer full swept it meanwhile; the next look reads the newer manifest
                 moved.append(((table, scope), found))
+            if given:
+                log.warning(
+                    "the writer did not cut swept states' parts by run within the hold's bound: each is loaded whole, "
+                    "as for an older writer (stale, never missing), and the copy's log catch-up waits no longer for it",
+                    extra={"extra_data": {"states": given, "waiting": len(self._range_waits) - len(given)}},
+                )
             if not moved:
                 return
             plans = dict(self._backfill)  # function-local: each table's plan, merged then frozen whole
@@ -5727,8 +5816,22 @@ class CopyFollower:
                 )
             self._backfill = frozen(plans)
             planned = frozenset(key for key, _ in moved)
-            self._range_waits = frozen((key, lost) for key, lost in self._range_waits.items() if key not in planned)
+            self._set_range_waits(frozen((key, lost) for key, lost in self._range_waits.items() if key not in planned))
         self._poked.set()
+
+    def _set_range_waits(self, waits: Mapping[tuple[str, str], Any]) -> None:
+        """replace the states waiting for the writer's cut whole, and set each table's gauge of them
+        (:data:`_RANGED_HELD`). The owner's.
+
+        :param waits: the waiting states' runs, by (table, scope) (read-only)
+        :ptype waits: Mapping[tuple[str, str], Any]
+        :return: nothing
+        :rtype: None
+        """
+        tables = {table for table, _ in self._range_waits} | {table for table, _ in waits}  # function-local
+        self._range_waits = waits
+        for table in sorted(tables):
+            _RANGED_HELD.labels(table=table).set(sum(1 for held, _ in waits if held == table))
 
     @staticmethod
     async def _ask_full(asks: _FullRecreate, table: str) -> str:
