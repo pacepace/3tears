@@ -25,7 +25,6 @@ from threetears.nats.subject_permissions import (
     build_permissions,
     retired_subscriptions,
 )
-from threetears.nats.errors import NamespaceNotConfiguredError
 from threetears.nats.result_delivery import result_stream_name
 from threetears.nats.subjects import set_default_namespace
 from threetears.nats.testing import reset_default_namespace
