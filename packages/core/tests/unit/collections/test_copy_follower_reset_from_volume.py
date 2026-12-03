@@ -3431,7 +3431,7 @@ async def test_a_copy_sends_an_old_writer_one_ask_for_a_load_that_landed_nothing
     world.follower.stop()
 
 
-# --- a wait joined into another keeps every policy either had (boundary review of 0.96.6) ----------------------------
+# --- a wait joined into another keeps every policy either had -------------------------------------------------------
 
 
 class _JoinAsks:
@@ -3538,7 +3538,7 @@ async def test_a_wait_joined_by_a_covered_file_or_a_refused_partition_still_asks
     _volume: Path, monkeypatch: pytest.MonkeyPatch, shared: bool, standing: str, joining: str
 ) -> None:
     """Flips if a covered file's or a refused partition's wait joining a wait past the held cap or past a whole-table
-    note stops asking the writer to fold the states at the standing wait's bar (boundary review of 0.96.6: the joined
+    note stops asking the writer to fold the states at the standing wait's bar (2026-12-03: the joined
     wait took the newest why, and the ask branched on it; the full at the bar may then never come: cobalt prod
     2026-12-01, every scope held, every report empty for over ten minutes), asks for a recovery neither needs, or
     loses the whole note's reload of only the parts the full moved. Once the writer's full at the bar is published

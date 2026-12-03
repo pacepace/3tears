@@ -3431,7 +3431,7 @@ class CopyFollower:
         :ptype moved: frozenset[str] | None
         :param after: the wait it ended: counted once under each of its reasons in
             :data:`~threetears.core.collections.copy_full_wait.RECOVERED_WHYS` (a full past a whole-table note counts
-            ``notes_whole`` and ``notes_whole_parts`` the same way, sweep R12), so a reload both waited for is seen
+            ``notes_whole`` and ``notes_whole_parts`` the same way), so a reload both waited for is seen
             under both
         :ptype after: FullWait
         :return: nothing

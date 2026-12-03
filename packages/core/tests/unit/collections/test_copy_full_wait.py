@@ -1,6 +1,6 @@
 """Two waits for one table's full join into one that keeps every policy either had.
 
-Why (boundary review of 0.96.6): the copy's wait kept one ``why``, the newest heard, and its policies branched on it, so
+Why (2026-12-03): the copy's wait kept one ``why``, the newest heard, and its policies branched on it, so
 a lost or covered file's wait, or a refused partition's, joining a wait past the held cap or past a whole-table note
 stopped asking the writer for the full the wait's bar needs (the shape of cobalt prod 2026-12-01: every scope held,
 every report empty for over ten minutes). Every pair of reasons the copy can join is checked here as values: the wait

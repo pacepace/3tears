@@ -6,7 +6,7 @@ past the held cap or past a whole-table note asks the writer to fold the states 
 writer to recover the table, a lost log's or a whole note's full is reloaded only as far as it moved, and each reason's
 reload is counted under its own why. A second reason heard while the table waits joins the wait already standing.
 
-**The policies are of every reason that joined, never of the newest** (boundary review of 0.96.6). The wait kept one
+**The policies are of every reason that joined, never of the newest** (2026-12-03). The wait kept one
 ``why``, the newest heard, and every policy above branched on it, so a lost or covered file's wait, or a refused
 partition's, joining a wait past the held cap or past a whole-table note switched off the ask for the states: the bar
 stayed at the generation the full must reach, and nothing asked the writer for a full at it (the shape of cobalt prod
@@ -198,7 +198,7 @@ class FullWait:
         never one of the old, so the wait would never end; a full of the new log holds every commit of the lost one,
         whatever this wait was for among them. A wait with no bar, or one under the log read now, can be met and stands.
 
-        Why every reason (boundary review of 0.96.6): only a wait past a whole-table note was replaced, so a reset's,
+        Why every reason (2026-12-03): only a wait past a whole-table note was replaced, so a reset's,
         a file's or a held cap's wait standing when the log was lost waited until a restart.
 
         :param token: the table's generation as read now, None when its store holds none
