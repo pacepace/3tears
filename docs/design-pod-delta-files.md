@@ -351,7 +351,11 @@ the browser.
     may have landed, and a record naming it must find it). A fold given no copies' positions deletes nothing, and a
     delete the volume fails (any error but "not there") keeps the file for the next round
     (`delta_fold_deltas_kept_total{why="volume_error"}`); each such delete is counted
-    (`delta_fold_landed_nothing_deleted_total{table,retention}`).
+    (`delta_fold_landed_nothing_deleted_total{table,retention}`). **How a keeping fold knows where the copies are**
+    (Pace, 2026-12-03: "yes"): a keeping pod's copies beat for their pins (`CopyBeats(marks=False)`, a put each 5 s
+    interval and at each pin, never after a change, so no L2 put a change), and each of those puts now says the marks
+    the copy held at its last interval. No put is added; a mark said up to an interval late only keeps a file longer.
+    A copy older than 0.96.6 says none, so the fold judges `missing_table` and keeps every such file while it runs.
 
 52. **A whole-table reload never stalls another table's copy** (Pace, 2026-11-24). On a local burst replay (one
     reports pod) writer commit to copy publish was a median 0.5 s with no reload between and a median 9.4 s, up to

@@ -4982,7 +4982,7 @@ class CopyFollower:
         stale time a quieter replica's recovery removed the busy copy's beat and its pins under a live reload (a scratch
         repro, interval 0.2 s and stale 1 s with a change every 0.05 s: 1 put in 2 s, the pin gone at 2.5 s), and the
         busy copy itself never ran the recovery. Puts stay one an interval when quiet, and one an interval plus one a
-        change of marks when marks are said (``marks=False``: one an interval, whatever the changes).
+        change of marks when put after each change (``marks=False``: one an interval, whatever the changes).
 
         :param beats: the copy's beat
         :ptype beats: CopyBeats

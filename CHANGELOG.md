@@ -149,6 +149,11 @@ deletes nothing. A delete the volume fails keeps the file for the next round, co
 `delta_fold_deltas_kept_total{why="volume_error"}` (in delete mode it used to raise out of the round). Each such
 delete is counted by `delta_fold_landed_nothing_deleted_total{table,retention}`.
 
+**Changed:** a copy beating for its pins (`CopyBeats(marks=False)`, a keeping pod's) now says its marks in the puts it
+already makes (each interval, each pin and unpin, its first after the start), so a keeping fold can tell when every copy
+is past such a record; it is still never put after a change, so no L2 put is added. A mark said up to an interval late
+only keeps a file longer. A copy older than 0.96.6 says none: the fold keeps every such file while one runs.
+
 **Fixed:** a process holds four capped lists of its own saves (orphans, files awaiting their record, records saying a
 load landed nothing, files of loads that landed nothing held for the fold), each letting its oldest names go past its
 bound. The records' list let go with no trace. Every name let go from any of the four is now logged at WARNING and

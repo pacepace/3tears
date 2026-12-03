@@ -40,7 +40,7 @@ from threetears.core.testing.delta_files import apply_delta_row, read_delta_file
 from threetears.core.testing.keyed_statements import bound_values
 from threetears.core.collections import delta_files, delta_fold, volume_lookup  # noqa: E402
 from threetears.core.testing.delta_copies import NO_COPIES, SetCopies  # noqa: E402
-from threetears.core.collections.delta_copy_beats import CopyBeat, CopyBeats  # noqa: E402
+from threetears.core.collections.delta_copy_beats import CopyBeat, CopyBeats, CopyPositionsReader  # noqa: E402
 from threetears.core.coordination.lease import KVLease  # noqa: E402
 from threetears.nats.errors import KvError  # noqa: E402
 from threetears.core.testing.kv import FakeNatsClient  # noqa: E402
@@ -1966,7 +1966,7 @@ async def test_a_restarted_writer_never_holds_open_a_stopped_load_that_landed_no
 
 
 async def _landed_nothing_load(
-    root: Path, workers: ProcessWorkers, held_by: str, retention: DeltaRetention, copies: SetCopies
+    root: Path, workers: ProcessWorkers, held_by: str, retention: DeltaRetention, copies: CopyPositionsReader
 ) -> tuple[_Writer, str, str]:
     """a writer with one commit folded, then a stopped load's file whose record says nothing of it landed, held as
     ``held_by`` says: the pod's file kept for that record, heard by this process's registry, or the writer's empty
@@ -2047,6 +2047,33 @@ async def test_a_file_of_a_load_that_landed_nothing_is_deleted_only_once_every_c
     if retention == "keep":
         assert (tmp_path / lost).exists(), "an orphan whose commit may have landed is kept"
         assert all((tmp_path / file).exists() for file in writer.files), "every file whose rows landed is kept"
+    await writer.folds.close()
+
+
+@pytest.mark.parametrize("held_by", ["pod_kept", "writer_confirmed_empty"])
+async def test_a_keeping_fold_judges_a_file_of_a_load_that_landed_nothing_by_the_marks_pins_only_beats_carry(
+    tmp_path: Path, workers: ProcessWorkers, held_by: str
+) -> None:
+    """Flips if, under ``"keep"`` with the copies beating as a keeping pod's do (``CopyBeats(marks=False)``: put each
+    interval and at each pin, never after a change), a failed load's file whose record says nothing of it landed is
+    never deleted once every copy's beat is past the record (Pace's ruling, 2026-12-03: such beats said no marks, so
+    every keeping fold judged ``missing_table`` and kept the file for ever), or is deleted while a copy's beat lags the
+    record, or if a mark moved by a change is put before the copy's next interval (an L2 put a change)."""
+    nats = FakeNatsClient()
+    copy = CopyBeats(KVLease(nats, pod_id="reports"), copy_id="a", marks=False)
+    reader = CopyBeats(KVLease(nats, pod_id="reports"))
+    await copy.register()
+    await copy.beat({"votes": "inc:1"})
+    writer, loaded, stop = await _landed_nothing_load(tmp_path, workers, held_by, "keep", reader)
+    await _one_write_each(writer, 3)
+    assert (tmp_path / loaded).exists(), "a copy whose beat lags the record keeps the file"
+    assert not await copy.beat({"votes": "inc:99"}, renew=False), "a pins-only beat is never put for a change"
+    await _one_write_each(writer, 1)
+    assert (tmp_path / loaded).exists(), "a mark not yet put lets nothing go"
+    assert await copy.beat({"votes": "inc:99"}), "the interval's put says the marks"
+    await _one_write_each(writer, 1)
+    assert not (tmp_path / loaded).exists(), "every copy's beat past the record: deleted, kept or not"
+    assert all((tmp_path / file).exists() for file in writer.files), "every file whose rows landed is kept"
     await writer.folds.close()
 
 
