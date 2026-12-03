@@ -800,7 +800,9 @@ class CallerTransaction:
         if collection.writes_delta_files:
             self._delta_of(collection).deletes(keys, scope=scope)
 
-    def record_prefixes(self, collection: BaseCollection[Any], prefixes: Sequence[Mapping[str, Any]]) -> None:
+    def record_prefixes(
+        self, collection: BaseCollection[Any], prefixes: Sequence[Mapping[str, Any]], *, scope: Any = None
+    ) -> None:
         """record key prefixes ``collection`` deleted whole in this transaction, as its table's delta file names them
         (decision 23: a copy and the fold clear their own rows under each); nothing for a table that does not opt in.
         Every prefix the delete enrolled (:meth:`enroll_prefixes`).
@@ -809,11 +811,16 @@ class CallerTransaction:
         :ptype collection: BaseCollection
         :param prefixes: each prefix, the key's leading columns and their values
         :ptype prefixes: Sequence[Mapping[str, Any]]
+        :param scope: for a table whose key does not name a row's state, the state the prefixes were cleared in, which
+            the file carries beside each (:meth:`~threetears.core.collections.delta_files.TableDelta.clears`); None for
+            none named
+        :ptype scope: Any
         :return: nothing
         :rtype: None
+        :raises ValueError: when a scope is named for a table whose file carries none
         """
         if collection.writes_delta_files:
-            self._delta_of(collection).clears(prefixes)
+            self._delta_of(collection).clears(prefixes, scope=scope)
 
     def record_reset(self, collection: BaseCollection[Any]) -> None:
         """record that ``collection`` reset its table in this transaction (:meth:`enroll_reset`), as its delta file

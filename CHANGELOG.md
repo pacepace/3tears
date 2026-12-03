@@ -6,6 +6,26 @@ packages (bumped in lock-step).
 
 ## Unreleased
 
+### core: a cleared prefix carries the scope its writer cleared it in
+
+**New:** `SchemaBackedCollection.delete_prefixes(prefixes, *, conn, delta_scope=None)`. For a table keyed without
+its scope (`TableSchema.delta_scope`), the caller names the scope it clears the prefixes in, as it names a delete's
+(`delete_rows(delta_scope=)`); a scope named for a table that declares no `delta_scope` is refused before any
+statement. The delete still reads no row. The change file carries the scope beside each prefix (metadata
+`threetears.delta.prefix_scopes`; one prefix cleared in two scopes is two entries). `read_delta_key_rows` answers it as
+`threetears.core.arrow_keys.PREFIX_SCOPE`, a nullable column of `DeltaKeyRows.prefixes` typed as the scope column
+(null: no scope named). `moved_keys` files such a clear into that scope's cut alone, and it is no longer counted in
+`CutUpdateCosts.clears_every_cut`. A clear naming no scope, a clear of a table keyed with its scope and a reset
+behave as before. Measured at night size (1,000,000 rows, a race cleared with nothing written back plus 5 changed
+keys): 1 file and 5 key rows read, 1 cut takes the clear (52 before). The writer pays about 208 bytes of file
+metadata for one named scope, and no row read.
+
+**Consumers (reports):** a clear of a race on a race-keyed table passes `delta_scope=<the change's state>` to
+`delete_prefixes`. The browser-facing file-set format is unchanged; the shared vectors `file_set_clears_vectors` are
+unchanged.
+
+**Upgrade:** none. Older readers ignore the new metadata key; the delta file format stays 4.
+
 ### core: the cache token's second list of scopes, `item_scopes`
 
 **New:** `threetears.core.http_cache.ITEM_SCOPES_CLAIM` (`"item_scopes"`). A route granted per item (its template

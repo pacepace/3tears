@@ -1333,7 +1333,10 @@ def delta_range_keys(span: DeltaFileRange, reads: Mapping[str, DeltaKeyRows]) ->
     :param span: one table's range (:func:`delta_file_ranges`)
     :ptype span: DeltaFileRange
     :param reads: each readable file the range's records name, onto its keys-only read
-        (:func:`~threetears.core.collections.delta_files.read_delta_key_rows`); a file that could not be read left out
+        (:func:`~threetears.core.collections.delta_files.read_delta_key_rows`); a file that could not be read left out.
+        Its prefixes carry the scope each was cleared in for a table keyed without its scope
+        (``arrow_keys.PREFIX_SCOPE``), so a reader taking the keys this answers known files each clear from the read
+        it already holds
     :ptype reads: Mapping[str, DeltaKeyRows]
     :return: known, unknown or wait, and what decided it
     :rtype: DeltaRangeKeys

@@ -16,11 +16,14 @@ will never be rebuilt; a commit too big to list is known from its file, and quie
 
 from __future__ import annotations
 
+import asyncio
+
 from collections.abc import AsyncIterator, Callable, Sequence
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, Final
 
+import numpy as np
 import pyarrow as pa
 import pytest
 from threetears.core.arrow_keys import PREFIX_WIDTH
@@ -57,6 +60,7 @@ from threetears.core.collections.moved_keys import (
     MovedKeys,
     CutRule,
     MovedSource,
+    clears_of_cut,
     moved_keys,
     position_text,
 )
@@ -495,6 +499,102 @@ async def test_a_clear_by_located_is_filed_under_the_scope_the_ranges_keys_name_
         _close(plain)
 
 
+#: the race cleared with nothing written back, and its scope (the night files race ``I<n>`` under scope ``n % 51``)
+_GONE_RACE: Final = "I7"
+_GONE_SCOPE: Final = _SCOPES[7]
+#: the five races written back in VA in the same commit: the move's changed keys
+_WRITTEN_RACES: Final = tuple(f"I{50 + 51 * n}" for n in range(5))
+
+
+@pytest.fixture
+def race_night(tmp_path: Path) -> tuple[_Log, Path]:
+    """the night's load of a table keyed without its scope (by race, its scope in the scope column), a million rows
+    across 51 scopes, committed and on the volume, off the event loop as the writer made it."""
+    root = tmp_path / "delta"
+    log = _Log()
+    delta = TableDelta(name=_RACES, types=rail_arrow_types(_RACE_COLUMNS), key=("item_key",), scope_column=_SCOPE)
+    delta.arrow(
+        pa.table(
+            {
+                "item_key": pa.array([f"I{n}" for n in range(_NIGHT_ROWS)], pa.string()),
+                _SCOPE: pa.array([_SCOPES[n % len(_SCOPES)] for n in range(_NIGHT_ROWS)], pa.string()),
+                "amount": pa.array(np.zeros(_NIGHT_ROWS, dtype=np.int64)),
+            }
+        ),
+        ["item_key", _SCOPE, "amount"],
+    )
+    log.commit(_RACES, _write(root, delta, "v1-race-night"))
+    return log, root
+
+
+def _race_gone(scope: str | None) -> TableDelta:
+    """one commit: race :data:`_GONE_RACE` cleared (in ``scope``, as the writer's caller names it, or naming none) and
+    nothing of it written back; five other races written in VA."""
+    delta = TableDelta(name=_RACES, types=rail_arrow_types(_RACE_COLUMNS), key=("item_key",), scope_column=_SCOPE)
+    delta.clears([{"item_key": _GONE_RACE}], scope=scope)
+    delta.arrow(
+        pa.table(
+            {
+                "item_key": pa.array(list(_WRITTEN_RACES), pa.string()),
+                _SCOPE: pa.array(["VA"] * len(_WRITTEN_RACES), pa.string()),
+                "amount": pa.array([1] * len(_WRITTEN_RACES), pa.int64()),
+            }
+        ),
+        ["item_key", _SCOPE, "amount"],
+    )
+    return delta
+
+
+def _cuts_taking(moved: MovedKeys) -> list[str]:
+    """every cut of the night (each scope's, the unscoped cut, the shared cut) that takes a group of the race table's
+    cleared prefixes, as the update's writer takes them (``moved_keys.clears_of_cut``)."""
+    table = moved.tables[_RACES]
+    assert table.clears is not None
+    return [cut for cut in (*_SCOPES, _UNSCOPED, _SHARED) if len(clears_of_cut(table.clears, cut, _RULE))]
+
+
+async def test_a_race_cleared_with_nothing_written_back_lands_in_its_scopes_cut_alone_at_night_size(
+    pool: SharedArrowPool, lists: ProcessWorkers, race_night: tuple[_Log, Path]
+) -> None:
+    """Flips if a race cleared with nothing written back, its scope named by the writer (``delete_prefixes
+    (delta_scope=)``, carried in the change file beside the prefix), is filed into any cut but its scope's, or reads
+    more than the move to place it: at night size (a million rows across 51 scopes before the cut), the clear and five
+    changed keys read one file of 5 key rows from one list block, the clear lands in exactly one cut, no other cut
+    takes it, and nothing is counted every cut. The scope costs no row read: it is in the file. The same commit
+    naming no scope is still every cut's (52 cuts), and counted, as before."""
+    log, root = race_night
+    located = MovedSource(table=_RACES, key=("item_key",), scope_column=_SCOPE, locator="item_key", cuts=_RULE)
+    log.fold(root)
+    start = log.at(log.head())
+    log.commit(_RACES, _write(root, _race_gone(_GONE_SCOPE), "v2-race-gone"))
+    moved = await _moved(pool, lists, log, root, [located], {_RACES: start})
+    try:
+        table = moved.tables[_RACES]
+        assert table.verdict is KeysVerdict.KNOWN
+        assert moved.files_read == 1, "the commit in range, not the night's"
+        assert moved.key_rows_read == 5, "the five keys written; the clear is no key row, its scope in the file"
+        assert moved.list_blocks_read == 1
+        assert _keys(moved, _RACES, "VA") == sorted((race,) for race in _WRITTEN_RACES)
+        assert _said(table.prefixes) == ({"item_key": _GONE_RACE},)
+        assert table.prefix_cuts is not None and table.prefix_cuts.to_pylist() == [_GONE_SCOPE]
+        assert table.clears_unplaced == 0, "a scoped clear is never counted every cut"
+        assert _cuts_taking(moved) == [_GONE_SCOPE], "exactly one cut's file takes the clear"
+    finally:
+        _close(moved)
+    # the same clear whose writer named no scope: nothing in the range places it, so every cut takes it, counted
+    after = log.at(log.head())
+    log.commit(_RACES, _write(root, _race_gone(None), "v3-race-gone-unscoped"))
+    unplaced = await _moved(pool, lists, log, root, [located], {_RACES: after})
+    try:
+        table = unplaced.tables[_RACES]
+        assert unplaced.files_read == 1 and unplaced.key_rows_read == 5
+        assert table.prefix_cuts is not None and table.prefix_cuts.to_pylist() == [EVERY_CUT]
+        assert table.clears_unplaced == 1
+        assert _cuts_taking(unplaced) == [*_SCOPES, _UNSCOPED], "52 cuts: every scope's and the unscoped one"
+    finally:
+        _close(unplaced)
+
+
 async def test_unscoped_rows_and_a_shared_table_land_in_their_own_cuts_only(
     pool: SharedArrowPool, lists: ProcessWorkers, tmp_path: Path
 ) -> None:
@@ -831,12 +931,19 @@ async def test_a_wait_at_the_ranges_last_record_opens_each_list_block_once(
     part opened the three again: seven, not four)."""
     root = tmp_path / "delta"
     log = _Log()
-    start = log.add(_RESULTS, rows=[ChangedRow(ids=["x"])])
-    for n in range(_SPANNED):
-        log.commit(_RESULTS, _write(root, _results([("VA", n)]), f"v{n}"))
-    listed = log.head()
-    log.fold(root)
-    held = log.commit(_RESULTS, _write(root, _results([("VA", _SPANNED)]), "v-held"))
+
+    def spanned() -> tuple[str, str, str]:
+        # the writer's 300 commits and its fold, off the event loop as the writer made them in its own process: on
+        # the loop they stalled it past the stall limit on a loaded runner (testament: 4 of 11 runs, 2026-12-03)
+        start = log.add(_RESULTS, rows=[ChangedRow(ids=["x"])])
+        for n in range(_SPANNED):
+            log.commit(_RESULTS, _write(root, _results([("VA", n)]), f"v{n}"))
+        listed = log.head()
+        log.fold(root)
+        held = log.commit(_RESULTS, _write(root, _results([("VA", _SPANNED)]), "v-held"))
+        return start, listed, held
+
+    start, listed, held = await asyncio.to_thread(spanned)
     log.missing.add(int(held.rpartition(":")[2]))
     first = await _moved(pool, lists, log, root, [RESULTS], {_RESULTS: log.at(start)})
     try:

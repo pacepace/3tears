@@ -264,10 +264,12 @@ class CutUpdateCosts:
     :ivar bytes_handed: the bytes the serving process copied into hand-offs for the jobs (``tables=``). The keys are
         lent from the moved keys' result, so 0 (measured: a pass reading three tables handed their keys' bytes, one
         hand-off a table, before ``keyed_reads_job``)
-    :ivar clears_every_cut: cleared prefixes naming a locator value whose scope the range's keys do not say
-        (``MovedTable.clears_unplaced``: a clear with no row of the locator value in the range), filed to every cut as a prefix
+    :ivar clears_every_cut: cleared prefixes naming a locator value whose scope neither the file nor the range's keys
+        say (``MovedTable.clears_unplaced``: a clear with no row of the locator value in the range, whose writer named no
+        scope, ``delete_prefixes(delta_scope=)``), filed to every cut as a prefix
         naming no scope is, for a metric to expose: each writes a small clear into every scope cut and the unscoped
-        cut (a 3tears gap: the copy's locator still places the locator value but no keyed read answers it)
+        cut. A clear whose writer named its scope is filed into that scope's cut alone and never counted here
+        (2026-12-03)
     :ivar delta_list_cost: what reading the durable delta lists for the ranges cost in the list workers (3tears
         ``DeltaListAt.costs`` and ``DeltaListRange.costs``: :attr:`MovedKeys.list_costs`)
     :ivar write_cost: what writing the update file cost in the writer's worker (3tears ``FileSetVersion.costs``); no
