@@ -634,14 +634,15 @@ _HASH_MASK: Final = (1 << _HASH_BITS) - 1
 #: where an inner node of a :class:`HashedMap` keeps how many keys are under it: after its 32 children
 _HASH_COUNT: Final = 1 << _HASH_BITS
 
-#: the most keys one leaf of a :class:`HashedMap` holds: one that would hold more is split 32 ways by the next bits of
-#: its keys' hashes. A change copies its leaf (a dict, at most this many keys, copied in C) and one 33-slot tuple a level
+#: the most keys one leaf of a :class:`HashedMap` holds: one that would hold more is split 32 ways by the next bits
+#: of its keys' hashes. A change copies its leaf (a dict, at most this many keys, copied in C) and one 33-slot tuple a
+#: level
 _LEAF_MAX: Final = 64
 
 #: the fewest keys an inner node of a :class:`HashedMap` keeps after a removal: one left with this many or fewer is
-#: gathered back into one leaf, so every inner node stands over more than this many keys and the trie holds its live keys
-#: and a bounded share of tuples over them, however long it changes. A quarter of :data:`_LEAF_MAX`, not just under it:
-#: a node that split at 65 keys is not gathered again by the next removal, and split by the next set
+#: gathered back into one leaf, so every inner node stands over more than this many keys and the trie holds its live
+#: keys and a bounded share of tuples over them, however long it changes. A quarter of :data:`_LEAF_MAX`, not just
+#: under it: a node that split at 65 keys is not gathered again by the next removal, and split by the next set
 _LEAF_MIN: Final = _LEAF_MAX // 4
 
 #: the deepest level a :class:`HashedMap` splits a leaf at: past it a 64-bit hash has no bits left to tell keys apart,

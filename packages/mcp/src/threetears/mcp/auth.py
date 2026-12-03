@@ -538,7 +538,8 @@ class LocalGrantAuthorizer:
         # each a read-only snapshot (decision 41), set a key at a time as a hashed map (frozen_state.hashed_map, a
         # persistent hash trie): a change makes anew its key's leaf and path and shares the rest. WHY (2026-11-26):
         # replaced whole (a dict copy a change), one walked change copied both maps -- 20,000 grants in the speed
-        # test: 1.9 ms against a bare keyed read's 0.2 ms, 12.7x (test_a_walked_change_applies_as_fast_as_a_bare_keyed_read).
+        # test: 1.9 ms against a bare keyed read's 0.2 ms, 12.7x
+        # (test_a_walked_change_applies_as_fast_as_a_bare_keyed_read).
         # WHY a hashed map (2026-12-03): the logged map before it kept every 4,096 changes as a chunk for ever, a leak
         # for as long as grants changed; a sorted map (B-tree) bounds memory but compares the key at every level, and
         # allows() runs up to one lookup a group and role on EVERY request. At 20,000 grants (CPU, median of 7 rounds
