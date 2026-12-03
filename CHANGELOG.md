@@ -531,6 +531,33 @@ Rolling (expand only): the field is read at every `tx.begin`; a missing one is f
 it sends such a table as today's `INSERT`, counted `sql.upsert_many_statement` with its own reason
 (`NO_JSON_VECTOR_DOOR`); `save_arrow` falls back to `save_rows` as before. Nothing for a consumer to change.
 
+### core: a jsonb value's bytes, datetimes, UUIDs and Decimals are stored in one form at every depth
+
+**Fixed:** `encode_jsonb` (and so `normalize_write_value` of a jsonb column) gives a dict or list value's platform
+values the storage handler's form (`json_default`) at every depth before any transport sees it: bytes base64, a
+datetime `json_datetime`'s fixed-width UTC text, a UUID or a Decimal its string, a tuple a list. Before, on the L3 rail
+a jsonb LIST's own elements (at every list depth) crossed as the statement parameter's form (`transport_param`: bytes
+`\x` hex, a datetime `isoformat()`), while the same values nested in a dict went in the storage handler's, and the
+Arrow write door sent the same rail form. A hub that stores a jsonb parameter exactly as sent (0.6.0) stored the two
+spellings; one that re-typed it (0.5.x) turned a list's `\x` strings back into bytes, so stored base64 by accident,
+and kept its datetimes as `isoformat()`. Now the statement path, the door and a direct pool's codec store one text.
+
+Stored forms that change, for a jsonb value bound on the rail, a value at any list depth not inside a dict:
+
+| Input | 0.96.5 pod, hub 0.5.x | 0.96.5 pod, hub 0.6.0 | 0.96.6 pod, either hub |
+|---|---|---|---|
+| bytes `b"hi"` | `"aGk="` | `"\\x6869"` | `"aGk="` |
+| aware datetime on a whole second, `04:05:06+00:00` | `"…T04:05:06+00:00"` | `"…T04:05:06+00:00"` | `"…T04:05:06.000000+00:00"` |
+| aware datetime in another zone, `04:05:06.789-05:00` | `"…T04:05:06.789000-05:00"` | same | `"…T09:05:06.789000+00:00"` |
+| naive datetime | `"…T04:05:06"` | same | refused on the pod (`ValueError`), as in a dict |
+
+Unchanged: an aware UTC datetime with a fraction, a UUID, a Decimal, a date (one text either way), every value inside a
+dict, a direct pool's writes (its codec always used `json_default`), and every read (a read decodes the stored JSON;
+no encoder is on that path). A jsonb scalar string is sent as it is either way; hub 0.5.x's re-typing of one that
+looks like a datetime or starts `\x` is the hub's, gone in 0.6.0. A value with nothing to convert is passed through
+uncopied; the walk costs 1.1 ms per 1,000 plain values of ~200 bytes, 3.5 ms when each holds a datetime, a UUID and a
+Decimal (Apple M-series, CPython 3.14), on a bulk write's build thread.
+
 ### ci: pull requests into `release/0.96.x` run the checks
 
 **Changed:** `ci.yml` runs on pull requests into `release/0.96.x`, the 0.96 maintenance line cut from v0.96.5, and

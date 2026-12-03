@@ -174,8 +174,8 @@ def _store(proxy: NatsProxyL3Backend) -> SqlL3Backend:
 
 
 def _rows() -> list[dict[str, Any]]:
-    """jsonb values of every shape a caller hands: nested platform types (inside a dict the storage handler encodes
-    them, inside a list ``transport_param`` does), unicode, awkward floats, JSON text (the text ``null`` among it),
+    """jsonb values of every shape a caller hands: nested platform types (in a dict and in a top-level list, each in
+    the storage handler's form, ``encode_jsonb``), unicode, awkward floats, JSON text (the text ``null`` among it),
     None; vectors as a list of floats and as text."""
     when = datetime(2026, 12, 3, 4, 5, 6, 789000, tzinfo=UTC)
     ident = uuid.UUID("0193a2b4-0000-7000-8000-00000000000a")
