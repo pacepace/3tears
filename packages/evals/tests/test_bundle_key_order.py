@@ -17,8 +17,9 @@ bundle must therefore not depend on that order. These tests hold that:
 from __future__ import annotations
 
 import gzip
+import hashlib
+import itertools
 import json
-import random
 from collections.abc import Callable
 from typing import Any
 
@@ -52,10 +53,13 @@ def reversed_order(keys: list[str]) -> list[str]:
 
 
 def _shuffled(seed: int) -> KeyOrder:
-    rng = random.Random(seed)
+    """A fresh arbitrary order for each object, the same every run: each call sorts its keys by a hash of the seed,
+    the call's number and the key. Drawn from no generator, so building one at collection reads no randomness."""
+    calls = itertools.count()
 
     def order(keys: list[str]) -> list[str]:
-        return rng.sample(keys, len(keys))
+        call = next(calls)
+        return sorted(keys, key=lambda key: hashlib.sha256(f"{seed}:{call}:{key}".encode()).digest())
 
     return order
 

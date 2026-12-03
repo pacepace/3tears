@@ -61,6 +61,11 @@ cache key for every suite. The sources:
 - 01: the release suite declares its two git reader sites `uncacheable`: reading this checkout's tags is those tests' subject (test-determinism, "Declaring a test uncacheable on purpose").
 - 01: the guard computes the readers (functions reaching `public_surface._git`, or `release_tags` called with this checkout's root) rather than listing them; it errs wide, so a test that stubs git out still counts.
 - 01: origin/develop merged in (c5e588068): at the plan's base two release-suite tests failed on the v0.96.5 tag, whose MIGRATIONS.toml section develop already carries (no pre-existing exception; the fix was upstream).
+- 02: the scan at this HEAD reports 12 `test-clock-import` sites, not 43 (the scan's count moved since the plan); all 12 are fixed.
+- 02: argon2's dummy hash keeps being built at import, with a fixed salt, rather than lazily: lazy would make each process's first equalized login pay an extra hash, a timing tell on the path the hash exists to hide (the plan's lazy fix was inferred; "do it right" settled it).
+- 02: the OpenTelemetry read is the SDK's own import side effect (`opentelemetry.sdk._logs` mints `service.instance.id` from `os.urandom`), reached at collection only by `test_otel_internals.py`'s top-level import of the confinement module; that import moves into a function-scoped fixture, and `src` is unchanged (serving code bans function-level imports).
+- 02: an id that is an identity (a principal, a built-in role) becomes a literal; one that must differ per run (a schema in a shared database) or per seed (300 folders) is drawn in the test or fixture that uses it.
+- 02: two more import-time draws in files this chunk touched are fixed the same way: the encode-splice test's keypairs come from fixed seeds and its bodies (seeded draws at parametrize time) are built in the test; the bundle key-order shuffle becomes a hash-keyed permutation, drawing from no generator.
 
 **Level:** High. Each cause is named with its site, and testament's guide gives the tags syntax.
 
