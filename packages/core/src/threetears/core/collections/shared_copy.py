@@ -5071,10 +5071,12 @@ def _held_units_change(keeps: Sequence[tuple[str, KeepNewestUnits]], applied: Ap
     wrote. Rows read: the changed units' rows; rows written: their held units'. No other scope is read, and nothing of
     L3.
 
-    **A table the change replaced** is kept as wholly as it was written: replaced whole (a whole change, a whole reload),
-    its held units are derived from its rows and replace the held-units table whole; reloaded by scope, or rewritten
-    whole in a new shape (its parts not the shape its rule names), its touched scopes' held units are derived from
-    those scopes' rows and replace the held units of those scopes by key. Each reads what the change itself wrote.
+    **A table the change replaced** (reloaded by scope, rewritten whole in a new shape as its parts were not the shape
+    its rule names, or replaced whole by a whole change or reload) has its touched scopes' held units derived again
+    from those scopes' rows, and the held units those scopes held replaced by key (a keys page of them, then the new
+    rows). Replaced whole, the scopes are those it wrote and every scope the held-units table held, so a scope the
+    table no longer holds loses its held units. Each reads the rows the change itself wrote, and the held units of
+    those scopes (a unit's row, never a row of the table); never reached on a change by key.
 
     :param keeps: each table keeping by a rule as data, and its rule
     :ptype keeps: Sequence[tuple[str, KeepNewestUnits]]
@@ -5084,23 +5086,19 @@ def _held_units_change(keeps: Sequence[tuple[str, KeepNewestUnits]], applied: Ap
     :rtype: _HeldUnits
     """
     pages: list[ChangePage] = []
-    whole: set[str] = set()
     read = parts = 0
     for table, rule in keeps:
         held = KeepNewestUnits.held_name(table)
         schema, held_schema = applied.schemas[table], applied.schemas[held]
         part_rule = applied.rules[table]
-        if table in applied.whole:
-            # replaced whole: the change wrote every row of it, and its held units are every row's
-            rows = applied.table(table)
-            read += rows.num_rows
-            pages.append(ChangePage(ROWS, held, _held_rows(rule, rows, held_schema)))
-            whole.add(held)
-            continue
-        if table in applied.reloaded or _misshapen(part_rule, frozenset(_parts_of(applied.files, table))):
-            # its touched scopes were put in place (a reload) or rewritten in a new shape: those scopes' held units
-            # are derived again from their rows, and their held rows replaced by key
+        replaced = table in applied.whole
+        if replaced or table in applied.reloaded or _misshapen(part_rule, frozenset(_parts_of(applied.files, table))):
+            # its touched scopes were put in place (a reload), rewritten in a new shape or replaced: those scopes' held
+            # units are derived again from their rows, and their held rows replaced by key
             scopes = applied.touched
+            if replaced and scopes is not None:
+                had = _held_scopes(applied.files, held)
+                scopes = None if had is None else scopes | had
             rows = applied.table(table, scopes)
             was = applied.table(held, scopes)
             read += rows.num_rows + was.num_rows
@@ -5135,10 +5133,20 @@ def _held_units_change(keeps: Sequence[tuple[str, KeepNewestUnits]], applied: Ap
             now.append(written.select(schema.names).cast(schema))
         pages.append(ChangePage(KEYS, held, _held_rows(rule, was_rows, held_schema).select(list(rule.held_key))))
         pages.append(ChangePage(ROWS, held, _held_rows(rule, pa.concat_tables(now), held_schema)))
-    return _HeldUnits(pages=tuple(pages), whole=frozenset(whole), read=read, parts=parts)
+    return _HeldUnits(pages=tuple(pages), read=read, parts=parts)
 
 
-def _held_units_every_scope(keeps: Sequence[tuple[str, KeepNewestUnits]], applied: AppliedTables) -> _HeldUnits:
+def _held_scopes(files: Mapping[str, Any], held: str) -> frozenset[str] | None:
+    """the scopes (their part names) a held-units table holds rows of in a version, from its part names and its packs
+    index (no row read); None when it is held as one part (every scope in it)."""
+    parts = _parts_of(files, held)
+    if WHOLE_PART in parts:
+        return None
+    own = {_scope_part(part) for part in parts if not is_pack(part)}
+    return frozenset(own | set(_index_of(files, held).column(_INDEX_SCOPE).to_pylist()))
+
+
+def _held_units_derive_whole(keeps: Sequence[tuple[str, KeepNewestUnits]], applied: AppliedTables) -> _HeldUnits:
     """every held-units table derived from its table's every row, each replaced whole: the whole settle's after a start
     not wholly from a checkpoint (:func:`_settle_whole_job`), from the pod's own copy, as the product's derived tables
     are then."""
@@ -5458,20 +5466,16 @@ def _settle_whole_job(context: JobContext, plan: ApplyPlan) -> _Outcome:
             rules=tables.rules,
             schemas=tables.schemas,
         )
-        derived = whole_read(
-            hooks.derive_whole(applied) if isinstance(hooks, WholeHooks) else DerivedPages(),
+        # the hooks' derived tables and 3tears' own held-units tables, both from every scope of the copy at once
+        derived, kept = whole_read(
+            (
+                hooks.derive_whole(applied) if isinstance(hooks, WholeHooks) else DerivedPages(),
+                _held_units_derive_whole(plan.keeps, applied),
+            ),
             kind="cold_start",
-            reason="a start not wholly from a checkpoint (a first start, one at another schema digest, or the delta-files volume's fulls) derives every scope of the pod's own copy once, reading no L3",
+            reason="a start not wholly from a checkpoint (a first start, one at another schema digest, or the delta-files volume's fulls) derives every scope of the pod's own copy once (the hooks' derived tables and the held-units tables), reading no L3",
             ruling="Pace 2026-11-26: a pod start from the delta-files volume may rebuild the derived tables whole at every start, a CPU pass over the pod's own copy with no L3 read, counted as a cold start",
             proof="packages/core/tests/unit/collections/test_copy_stages.py::test_the_whole_settle_job_runs_once_at_a_start_not_wholly_from_a_checkpoint_never_on_a_pass",
-            speed="packages/core/tests/unit/collections/test_copy_settle_hooks.py::test_a_whole_settle_of_100k_rows_keeps_its_budget",
-        )
-        kept = whole_read(
-            _held_units_every_scope(plan.keeps, applied),
-            kind="cold_start",
-            reason="a start not wholly from a checkpoint derives the held-units tables of every scope of the pod's own copy once, as the product's derived tables are derived then, reading no L3",
-            ruling="Pace 2026-11-26: a pod start from the delta-files volume may rebuild the derived tables whole at every start, a CPU pass over the pod's own copy with no L3 read, counted as a cold start",
-            proof="packages/core/tests/unit/collections/test_keep_units.py::test_a_whole_settle_derives_every_scopes_held_units_and_a_change_after_keeps_them_by_key",
             speed="packages/core/tests/unit/collections/test_copy_settle_hooks.py::test_a_whole_settle_of_100k_rows_keeps_its_budget",
         )
         let_go = _let_go_by_table(tables, derived.let_go)

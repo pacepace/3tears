@@ -258,7 +258,7 @@ def test_a_declaration_the_rule_cannot_keep_by_is_refused() -> None:
         )
     with pytest.raises(ValueError, match="no ';' and no window"):
         KeepNewestUnits(unit=("state",), group=("state",), order="o", computed=(("o", "bigint", "max(votes) OVER ()"),))
-    with pytest.raises(ValueError, match="an aggregate answers a row for no rows"):
+    with pytest.raises(ValueError, match="Aggregates cannot be present in a Project"):
         check_rule(
             KeepNewestUnits(unit=("state",), group=("state",), order="o", computed=(("o", "bigint", "max(votes)"),)),
             SCHEMA,

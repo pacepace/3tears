@@ -103,10 +103,10 @@ class KeepNewestUnits:
 
     **A computed column** is ``(name, type, sql)``: a SQL expression over the row's own columns, evaluated by DuckDB
     (the engine 3tears' fold and copy workers already hold) as ``CAST((sql) AS <type>)``, its type ``"string"`` or
-    ``"bigint"`` (:data:`_COMPUTED_TYPES`). WHY SQL in DuckDB: Arrow compute has no one expression for a model's
+    ``"bigint"``. WHY SQL in DuckDB: Arrow compute has no one expression for a model's
     family (``split_part`` then ``coalesce``), and an expression is data, so the rule crosses to a worker process as
-    text, never as code by name. Row-local only: an aggregate (one row for many) or a window (``OVER (...)``) is
-    refused where the rule is checked against its table (``keep_units.check_rule``); a ``;`` is refused here.
+    text, never as code by name. Row-local only: an aggregate (one row for many) is refused where the rule is
+    checked against its table (``keep_units.check_rule``), a window (``OVER (...)``) or a ``;`` here.
 
     :ivar unit: the unit's key prefix columns, in key order
     :ivar group: the group's columns: the row's own, or computed ones by name

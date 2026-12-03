@@ -103,8 +103,8 @@ def held_units_schema(rule: KeepNewestUnits, source: Any) -> Any:
 def check_rule(rule: KeepNewestUnits, source: Any) -> None:
     """refuse a rule its table cannot be kept by, where it is declared, never first in a worker: each computed column
     evaluated over no rows of ``source``'s columns (a column it reads that the table does not hold, or SQL DuckDB does
-    not take, fails here), an aggregate refused (it answers a row for no rows), and an order column of the row that is
-    not an integer refused (a tie must be exact).
+    not take, fails here; so does an aggregate, which a projection refuses), and an order column of the row that is not
+    an integer refused (a tie must be exact).
 
     :param rule: the rule
     :ptype rule: KeepNewestUnits
@@ -132,7 +132,7 @@ def check_rule(rule: KeepNewestUnits, source: Any) -> None:
 
 
 def _computed(rule: KeepNewestUnits, rows: Any) -> Any:
-    """the rule's computed columns of ``rows``, a row each, in their order: DuckDB over the rows as registered Arrow.
+    """the rule's computed columns of ``rows``, a row each, in their order: DuckDB over the rows as Arrow.
 
     One thread, so the rows come back in their order (a projection of one source); their count is checked."""
     if not _DUCKDB:
@@ -142,8 +142,8 @@ def _computed(rule: KeepNewestUnits, rows: Any) -> Any:
     )
     connection = duckdb.connect(config={"threads": 1})
     try:
-        connection.register("keep_rows", rows)
-        answer = connection.execute(f"SELECT {selected} FROM keep_rows").to_arrow_table()  # noqa: S608 -- declared SQL
+        # a projection of the rows handed, as Arrow: no table is read (volume_fulls' fingerprint evaluates so)
+        answer = connection.from_arrow(rows).select(selected).to_arrow_table()
     finally:
         connection.close()
     if answer.num_rows != rows.num_rows and rows.num_rows:
