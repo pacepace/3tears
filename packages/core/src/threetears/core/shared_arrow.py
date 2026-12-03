@@ -1150,7 +1150,7 @@ def _tokens_of(schema: Any) -> FileTokens | None:
     return tokens
 
 
-def stamped(table: Any, base: Path | None) -> Any:
+def stamped(table: Any, base: Path | None, same: Collection[str] | None = None) -> Any:
     """``table`` with its column tokens in its schema's metadata (:data:`COLUMN_TOKENS_KEY`, JSON
     ``{"rows": token, "columns": {column: token}}``): a column takes the token of ``base``'s same-named column only
     when ``base`` holds tokens, as many rows, and that column equal to it (``ChunkedArray.equals``: values and nulls
@@ -1163,10 +1163,19 @@ def stamped(table: Any, base: Path | None) -> Any:
     The compare is Arrow's own over the memory-mapped base: no Python per value. Run it where the file is written (a
     worker, :func:`stamping`), never on a serving process's loop.
 
+    ``same`` names the columns the writer proved equal to ``base``'s, position by position, from the rows it changed
+    alone (a copy's apply writing a few rows in place, ``collections.shared_copy``): those keep ``base``'s tokens and
+    every other column takes a fresh one, no column compared. **Why** (2026-12-02): compared whole, a 5-key change to a
+    1,000,000-row copy compared 117,624 values to keep tokens its own rows had already decided; the column compare is
+    a cost of the part, never of the change.
+
     :param table: the rows as they are written
     :ptype table: pa.Table | pa.RecordBatchReader
     :param base: the file holding the same rows in the version this one is made from; None when there is none
     :ptype base: Path | None
+    :param same: the columns proven equal to ``base``'s (each keeps its token when ``base`` holds as many rows), every
+        other fresh, none compared; None compares each column
+    :ptype same: Collection[str] | None
     :return: the rows, stamped
     :rtype: pa.Table | pa.RecordBatchReader
     """
@@ -1194,7 +1203,9 @@ def stamped(table: Any, base: Path | None) -> Any:
                             if (
                                 token is not None
                                 and name in before.column_names
-                                and before.column(name).equals(table.column(name))
+                                and (
+                                    name in same if same is not None else before.column(name).equals(table.column(name))
+                                )
                             ):
                                 columns[name] = token
         except OSError, pa.ArrowInvalid:
