@@ -2670,6 +2670,32 @@ async def test_the_running_follower_tries_a_failed_pass_again_after_a_wait_with_
     assert follower.status().failures == 0
 
 
+async def test_a_failed_pass_waits_its_backoff_however_often_the_follower_is_poked() -> None:
+    """Flips if a poke ends the wait before a failed pass is tried again (sweep C23, 2026-12-03): every key heard pokes,
+    so under a steady flow of changes a failing pass was tried again at once, pass after pass, with no backoff. Here
+    the follower is poked every 10 ms for 0.5 s after the first failure, inside its 2 s wait: no second try."""
+    (l3, log, lock, backend, follower), _registry = _world(retry_waits=(2.0, 2.0))
+    await _warmed((l3, log, lock, backend, follower), 10)
+    l3.put([("VA", 6, 3)])
+    log.commit([("VA", 6)])
+    lock.version += 1
+    calls = _dies_applying(backend, 100)
+    running = asyncio.create_task(follower.run())
+    try:
+        follower.poke()
+        async with asyncio.timeout(10):
+            while not follower.status().failures:
+                await asyncio.sleep(0.01)
+        for _ in range(50):
+            follower.poke()
+            await asyncio.sleep(0.01)
+        assert calls["n"] == 1, f"the failed pass was tried {calls['n']} times inside its wait"
+    finally:
+        running.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await running
+
+
 def _l3_fails_on_read(l3: _L3, nth: int) -> None:
     """the ``nth`` keyed read of L3 from now fails (a dropped reply); every other answers."""
     real = l3.fetch

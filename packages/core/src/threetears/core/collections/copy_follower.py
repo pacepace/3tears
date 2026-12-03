@@ -8587,8 +8587,8 @@ class CopyFollower:
     async def run(self) -> None:
         """apply each change as it is heard, until cancelled: a pass whenever the registry hears a key, catches up, or
         :meth:`poke` is called (the writer's stamp moved). Never on a timer while passes succeed; after a failed pass,
-        the next is tried after a wait doubling from the first of ``retry_waits`` to the longest (or sooner when
-        poked), FAILING in the status after :data:`FAILING_AFTER` in a row, until one succeeds. Beside it, the drift
+        the next is tried after a wait doubling from the first of ``retry_waits`` to the longest (a poke does not
+        shorten it), FAILING in the status after :data:`FAILING_AFTER` in a row, until one succeeds. Beside it, the drift
         check every ``drift_check_seconds`` (:meth:`check_drift`), ended with it.
 
         :return: nothing
@@ -8623,14 +8623,13 @@ class CopyFollower:
         """
         while True:
             if self._status.failures:
-                # a failed pass is tried again after a wait (doubling to the longest), or sooner when poked: the keys
-                # it left pending are never left waiting for a change that may not come
+                # a failed pass is tried again after a wait (doubling to the longest), poked or not: the keys it left
+                # pending are never left waiting for a change that may not come, and what is heard meanwhile joins
+                # that pass. Why (sweep C23, 2026-12-03): a poke ended the wait, and every key heard pokes, so under a
+                # steady flow of changes a failing pass (L3 down, a file error) was tried again at once, pass after
+                # pass, with no backoff at all
                 first, longest = self._retry_waits
-                wait = min(longest, first * 2 ** (self._status.failures - 1))
-                try:
-                    await asyncio.wait_for(self._poked.wait(), timeout=wait)
-                except TimeoutError:  # NOSILENT: the wait ran out with no poke: that is the retry's cue, not a failure
-                    pass
+                await asyncio.sleep(min(longest, first * 2 ** (self._status.failures - 1)))
             else:
                 await self._poked.wait()
             try:
