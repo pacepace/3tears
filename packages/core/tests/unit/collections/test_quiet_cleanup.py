@@ -23,6 +23,7 @@ import pytest
 
 from threetears.core.backends.broker_generation import CLEANUP_DELETE_FIELD, CLEANUP_FLOOR_FIELD, stamp_fields
 from threetears.core.collections.cleanup_progress import CLEANUP_PROGRESS_TABLE
+from threetears.core.collections.owed_holds import OWED_FILES_TABLE
 from threetears.core.collections.quiet_cleanup import LoadGate, QuietCleanup, log_window_floor
 from threetears.core.collections.schema_backed import INT_TYPE, STRING_TYPE, Column, TableSchema
 from threetears.core.collections.scope_epochs import WHOLE, EpochSnapshot, ScopeEpochs
@@ -77,6 +78,8 @@ CREATE INDEX cl_projections_scope_epoch ON cl_projections (join_state_code, epoc
 CREATE TABLE {RUN_MARKERS_TABLE} (table_name TEXT, scope TEXT, prefix TEXT, epoch BIGINT,
     PRIMARY KEY (table_name, scope, prefix, epoch));
 CREATE TABLE {CLEANUP_PROGRESS_TABLE} (table_name TEXT, scope TEXT, cleaned_to BIGINT, PRIMARY KEY (table_name, scope));
+CREATE TABLE {OWED_FILES_TABLE} (table_name TEXT, s_min BIGINT, file TEXT, s_max BIGINT,
+    PRIMARY KEY (table_name, s_min, file));
 """
 
 #: an epoch a test writes at: its wall part far from 0, so a floor below it is a real one

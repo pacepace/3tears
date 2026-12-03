@@ -548,6 +548,96 @@ async def test_a_window_of_too_many_rows_owes_a_keys_file_of_its_bracket_never_k
     assert {(record.s_min, record.s_max) for record in records} == {epoch_range((since, until))}
 
 
+async def test_a_bracket_s_owed_file_holds_cleanup_in_the_owner_s_schema_after_its_append() -> None:
+    """Flips if a bracket's owed ``keys`` file (its owner reads the bracket through the restore index) gets no hold
+    row in the owner's own schema, a row naming another file or bracket than its record, or a row inserted before the
+    append that names the file (the insert is sent after the log holds the record)."""
+    pool = _Pool()
+    pool.declared = {VERSIONED: RESULTS}
+    pool.bulk_versions("CA", "run1", 10_001, (int(_START * 1000) + 5) << 15)
+    source = await _logged()
+    since, until = _at(_START - 1), _at(_START + 1)
+    appended_before_hold: list[int] = []
+    real_execute = pool.execute
+
+    async def execute_after_the_append(query: str, *args: Any) -> str:
+        # the log's records of the table when the hold is inserted: the append that names the file has landed
+        appended_before_hold.append(len(await _recorded(source, VERSIONED)))
+        return await real_execute(query, *args)
+
+    pool.execute = execute_after_the_append  # type: ignore[method-assign]
+    await announce_window(
+        pool,
+        generation_source=source,
+        notes_schema="platform",
+        since=since,
+        until=until,
+        why="recovery",
+        owners_write_owed=_Gate(lambda relation: True),
+    )
+    [record] = await _recorded(source, VERSIONED)
+    s_min, s_max = epoch_range((since, until))
+    assert pool.holds() == [(VERSIONED, s_min, str(record.delta_file), s_max)]
+    assert appended_before_hold == [1], "the hold is inserted once, after the record naming its file is in the log"
+
+
+async def test_no_hold_for_an_owed_file_of_named_rows_or_prefixes_which_reads_nothing_from_l3() -> None:
+    """Flips if an owed file that reads nothing from L3 (a ``keys`` file of named rows, or of a run deleted's
+    prefixes) holds cleanup: only a bracket's file reads the restore index."""
+    pool = _RowsAndRunPool()
+    source = await _logged()
+    await announce_window(
+        pool,
+        generation_source=source,
+        notes_schema="platform",
+        since=_at(_START - 1),
+        until=_at(_START + 1),
+        why="recovery",
+        owners_write_owed=_Gate(lambda relation: True),
+    )
+    assert [record.delta_file_owed for record in await _recorded(source, VERSIONED)] == ["keys", "keys"]
+    assert pool.holds() == []
+    assert not any(query.startswith("INSERT") for query, _ in pool.sent), "nothing is written for them"
+
+
+class _AwaySource(_Source):
+    """a source that takes every field a bracket's owed file is recorded with, and whose append always fails."""
+
+    async def advance_with_change(
+        self,
+        table_name: str,
+        rows: Sequence[ChangedRow] | None,
+        *,
+        keys_unknown: bool = False,
+        tenant: str | None = None,
+        noted_between: tuple[datetime, datetime] | None = None,
+        s_min: int | None = None,
+        s_max: int | None = None,
+        owed_delta_file: str | None = None,
+        owed_kind: str | None = None,
+    ) -> str:
+        raise GenerationUnavailableError("the epoch bucket is away")
+
+
+async def test_a_bracket_whose_append_failed_holds_nothing() -> None:
+    """Flips if a hold is inserted before its record's append (an append that fails would leave a hold for a file no
+    record names, holding cleanup for ever)."""
+    pool = _Pool()
+    pool.declared = {VERSIONED: RESULTS}
+    pool.bulk_versions("CA", "run1", 10_001, (int(_START * 1000) + 5) << 15)
+    done = await announce_window(
+        pool,
+        generation_source=_AwaySource(),
+        notes_schema="platform",
+        since=_at(_START - 1),
+        until=_at(_START + 1),
+        why="recovery",
+        owners_write_owed=_Gate(lambda relation: True),
+    )
+    assert VERSIONED in done.failed
+    assert pool.holds() == []
+
+
 def test_a_reset_in_a_window_owes_the_clear_alone() -> None:
     """Flips if a reset recorded again from a lost window, for an owner that writes owed files, owes anything but the
     clear alone (``cleared``), or a whole change no owed file describes is given one."""

@@ -24,6 +24,7 @@ import asyncpg
 import pytest
 
 from threetears.core.collections.cleanup_progress import CLEANUP_PROGRESS_SCHEMA
+from threetears.core.collections.owed_holds import OWED_FILES_SCHEMA, OWED_FILES_TABLE, oldest_owed_epoch
 from threetears.core.collections.quiet_cleanup import LoadGate, QuietCleanup
 from threetears.core.collections.run_markers import RUN_MARKERS_SCHEMA
 from threetears.core.collections.schema_backed import INT_TYPE, STRING_TYPE, Column, TableSchema
@@ -100,7 +101,7 @@ async def conn(db_container: str) -> AsyncIterator[asyncpg.Connection]:
         yugabyte = await on_yugabyte(held)
         await held.execute(f"CREATE SCHEMA {schema}")
         await held.execute(f"SET search_path = {schema}")
-        for declared in (_RESULTS, RUN_MARKERS_SCHEMA, CLEANUP_PROGRESS_SCHEMA):
+        for declared in (_RESULTS, RUN_MARKERS_SCHEMA, CLEANUP_PROGRESS_SCHEMA, OWED_FILES_SCHEMA):
             for statement in declared.create_statements(yugabyte=yugabyte):
                 await held.execute(statement)
         yield held
@@ -187,3 +188,25 @@ async def test_what_a_cleanup_batch_costs(conn: asyncpg.Connection, batch: int) 
         statements,
         elapsed * 1000 / max(1, statements),
     )
+
+
+async def test_the_hold_check_seeks_the_holds_key_at_night_size(conn: asyncpg.Connection) -> None:
+    """Flips if cleanup's hold check (``owed_holds.oldest_owed_epoch``, one a table a pass) reaches the holds table by
+    anything but its primary key's ``table_name`` range, or reads past its first row, with 10,000 holds of the table
+    and 10,000 of another."""
+    await conn.execute(
+        f"INSERT INTO {OWED_FILES_TABLE} (table_name, s_min, file, s_max) "
+        "SELECT t, $1::bigint + g, t || '/owed-' || lpad(g::text, 32, '0') || '.arrow', $2::bigint "
+        "FROM generate_series(1, 10000) g, (VALUES ('qc_results'), ('qc_other')) AS n(t)",
+        _BASE,
+        _BASE + 10_001,
+    )
+    await conn.execute(f"ANALYZE {OWED_FILES_TABLE}")
+    recorder = _Recorder(conn, await on_yugabyte(conn))
+    assert await oldest_owed_epoch(recorder, "qc_results") == _BASE + 1
+    [(sql, params)] = recorder.sent
+    plan = await _plan(conn, sql, params)
+    scans = [node for node in _nodes(plan) if node.get("Relation Name") == OWED_FILES_TABLE]
+    assert scans and all(node["Node Type"] != "Seq Scan" for node in scans), plan
+    # its first rows in key order, the LIMIT over the key's range: no sort of the table's holds
+    assert plan["Node Type"] == "Limit" and not [node for node in _nodes(plan) if node["Node Type"] == "Sort"], plan

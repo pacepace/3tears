@@ -40,6 +40,14 @@ rows a ``keys`` file of the window's bracket ``[s_min, s_max]`` (:func:`~threete
 then: a reader applies the clear, then reads every named key's current row, so a row written after a reset in the
 window stays (a reset recorded after it would clear it again).
 
+**A bracket's file holds cleanup** (:mod:`~threetears.core.collections.owed_holds`, Pace 2026-12-03). Right after the
+append naming a bracket's ``keys`` file lands, one row is inserted into the owner's own schema's holds table
+(:func:`~threetears.core.collections.owed_holds.hold_owed_file`, idempotent, by its key): quiet cleanup keeps every
+version from ``cleanup_floor(s_min)`` up until the owner confirms the file, since it reads them by the restore index.
+A ``cleared`` file and a ``keys`` file of named rows or prefixes read nothing from L3 and are held by nothing. A crash
+between the append and the insert leaves that one file unheld, as before holds; a failed insert fails the table's
+announce, which is retried.
+
 **Only under the key the owner reads** (:func:`_under_owner_key`). The owner writes an owed file only from a record its
 own reader finds: ``PodTenants(schema=<its schema>).keys_for(<the relation's tenancy>)``
 (:func:`~threetears.core.tenancy.owner_reads`), ``s-<schema>`` for a schema table and ``_all`` for every other. Every
@@ -92,6 +100,7 @@ from threetears.core.collections.epoch_change import (
 )
 from threetears.core.collections.epoch_reads import epoch_range, range_rows, whole_changes
 from threetears.core.collections.noted_change import NotedChange
+from threetears.core.collections.owed_holds import hold_owed_file
 from threetears.core.collections.table_restore import RestoredTable, restored_tables
 from threetears.core.collections.generation import GenerationSource, written_l2_first
 from threetears.core.coordination.lease import KVLease, LeaseUnavailable
@@ -530,6 +539,13 @@ async def _announce_relation_window(
             owed_delta_file=owed_file,
             owed_kind=owed_kind,
         )
+        if owed_file is not None and s_min is not None and s_max is not None:
+            # the bracket's keys file: its owner reads every key stamped in [s_min, s_max] through the restore index
+            # when it writes it, so quiet cleanup holds the table at cleanup_floor(s_min) until the owner confirms it
+            # (owed_holds; Pace 2026-12-03). Written AFTER the append that names it, never before: a crash between
+            # the two leaves this one file with no hold, as before holds. One insert by the hold's key, in the owner's
+            # own schema; a listed-keys or cleared file reads nothing from L3 and is held by nothing
+            await hold_owed_file(pool, relation.schema, table, file=owed_file, s_min=s_min, s_max=s_max)
         tokens.append(token)
         records.append(
             {

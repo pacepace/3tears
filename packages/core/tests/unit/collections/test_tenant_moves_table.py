@@ -30,6 +30,7 @@ import duckdb
 
 from threetears.core.change_note_fold import RestoreFolder
 from threetears.core.collections.cleanup_progress import CLEANUP_PROGRESS_TABLE
+from threetears.core.collections.owed_holds import OWED_FILES_TABLE
 from threetears.core.collections.epoch_reads import epoch_keys_page, epoch_range, range_rows
 from threetears.core.collections.noted_change import NotedChange
 from threetears.core.collections.quiet_cleanup import LoadGate, QuietCleanup
@@ -310,6 +311,10 @@ async def test_quiet_cleanup_removes_the_moves_below_its_floor_and_keeps_the_res
     db.conn.execute(
         f"CREATE TABLE {CLEANUP_PROGRESS_TABLE} (table_name TEXT, scope TEXT, cleaned_to BIGINT, "
         "PRIMARY KEY (table_name, scope))"
+    )
+    db.conn.execute(
+        f"CREATE TABLE {OWED_FILES_TABLE} (table_name TEXT, s_min BIGINT, file TEXT, s_max BIGINT, "
+        "PRIMARY KEY (table_name, s_min, file))"
     )
     db.write("r1", "ca", "gov", 10)
     db.write("r1", "cb", "gov", 50)
