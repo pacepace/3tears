@@ -323,8 +323,9 @@ def _load_requests_failed() -> Any:
         "threetears_load_requests_failed_total",
         description=(
             "load_files requests of a table that opts in to delta files that failed, by table and owner of their "
-            "epoch record: 'hub' (the broker answered; it names the file unconfirmed when rows committed), 'hub_none' "
-            "(it answered that none committed), 'process' (a direct pool: this process names the file unconfirmed), "
+            "epoch record: 'hub' (the broker answered; it names the file unconfirmed when rows committed or may have, "
+            "so the file is kept), 'hub_none' (it answered that nothing ran), 'process' (a direct pool: this process "
+            "names the file unconfirmed), "
             "'unanswered' (no answer: a cancel or a lost reply; no record is written here)"
         ),
         label_names=("table", "owner"),
@@ -4697,8 +4698,14 @@ class SchemaBackedCollection(BaseCollection[EntityT], Generic[EntityT]):
         - A direct pool (this process writes its records): this process advances once, its record naming the file
           unconfirmed, and applies it here as a follower would; the writer confirms the file from L3 before any copy
           applies it.
-        - A pod whose broker answered: the broker owns the record (one naming the file unconfirmed when rows committed,
-          none when none did); this process writes none.
+        - A pod whose broker answered: the broker owns the record (one naming the file unconfirmed when rows committed
+          or may have, or when its intent was written; none when nothing ran); this process writes none. The file is
+          kept for the writer to confirm while any record may name it: rows committed; or, from a hub that names the
+          stopped load's outcome (:class:`~threetears.core.backends.protocol.LoadOutcome`), a COMMIT in doubt, or a
+          file begun (its first transaction may have written the load's intent record before its COMMIT failed). Only
+          an outcome naming no file begun and nothing landed, or a hub naming no outcome and no row committed (today's
+          reading), makes it an orphan (sweep row R2, 2026-12-03: an intent or a COMMIT in doubt with 0 rows committed
+          named a file this process swept, and the writer's confirm of it became a recovery by key).
         - A pod with no answer (a cancel, a lost reply): no record is written here; the broker records the request if
           it goes on to commit (decision 26). Counted and logged.
 
@@ -4735,21 +4742,32 @@ class SchemaBackedCollection(BaseCollection[EntityT], Generic[EntityT]):
                 )
             return True
         if answers:
-            committed = answers[-1].rows
-            _load_requests_failed().labels(table=self.table_name, owner="hub" if committed else "hub_none").inc()
+            answer = answers[-1]
+            committed = answer.rows
+            outcome = answer.outcome
+            # kept while a record may name the file (docstring): rows committed, a COMMIT in doubt, or a file begun
+            kept = committed > 0 or (
+                outcome is not None
+                and (outcome.rows_committed > 0 or outcome.rows_in_doubt > 0 or outcome.stopped_file is not None)
+            )
+            _load_requests_failed().labels(table=self.table_name, owner="hub" if kept else "hub_none").inc()
             log.warning(
                 "a load request failed and its broker answered: the broker's record names its file unconfirmed when "
-                "rows committed (the writer confirms it from L3), none when none did; this process writes none",
+                "rows committed or may have (the writer confirms it, from L3 only for rows in doubt), none when "
+                "nothing ran; this process writes none",
                 extra={
                     "extra_data": {
                         "table": self.table_name,
                         "file": file,
                         "committed": committed,
+                        "files": None if answer.files is None else list(answer.files),
+                        "outcome": None if outcome is None else outcome.to_wire(),
+                        "kept": kept,
                         "failure": type(failure).__name__,
                     }
                 },
             )
-            return committed > 0
+            return kept
         _load_requests_failed().labels(table=self.table_name, owner="unanswered").inc()
         log.error(
             "a load request failed with no answer from its broker (a cancel or a lost reply): this process writes no "

@@ -79,7 +79,14 @@ from threetears.core.backends.broker_generation import (  # noqa: E402
     record_reply_generations,
 )
 from threetears.core.collections.base import NO_L2  # noqa: E402
-from threetears.core.backends.protocol import DurableStore, FileLoad, LoadFile, LoadResult  # noqa: E402
+from threetears.core.backends.protocol import (  # noqa: E402
+    DurableStore,
+    FileLoad,
+    LoadAnswer,
+    LoadFile,
+    LoadOutcome,
+    LoadResult,
+)
 from threetears.core.collections import WRITE_GENERATION  # noqa: E402
 from threetears.core.collections.caller_transaction import CallerTransaction  # noqa: E402
 from threetears.core.collections.delta_files import LoadDelta, read_volume_file  # noqa: E402
@@ -1890,7 +1897,7 @@ class _PodSource:
 class _UnansweredStore(_Store):
     """a pod's load request the broker answers as told (the rows it committed, then a failure), or never (cancelled)."""
 
-    def __init__(self, l3: _L3, volume: Path, answer: int | None) -> None:
+    def __init__(self, l3: _L3, volume: Path, answer: int | LoadAnswer | None) -> None:
         super().__init__(l3, volume)
         self.answer = answer
 
@@ -1899,13 +1906,46 @@ class _UnansweredStore(_Store):
         self.loads.append((named, named is not None and (self.volume / named).is_file()))
         if self.answer is None:
             raise asyncio.CancelledError
-        note_load_answer(self.answer)
+        if isinstance(self.answer, LoadAnswer):
+            note_load_answer(self.answer.rows, files=self.answer.files, outcome=self.answer.outcome)
+        else:
+            note_load_answer(self.answer)
         raise RuntimeError("the broker answered the load failed")
 
 
-@pytest.mark.parametrize(("answer", "kept"), [(None, False), (0, False), (7, True)])
+def _stopped(*, stopped_file: int | None, rows_in_doubt: int = 0) -> LoadAnswer:
+    """a stopped request's answer, 0 rows committed, from a hub that names its outcome."""
+    return LoadAnswer(
+        rows=0,
+        files=(0,),
+        outcome=LoadOutcome(
+            rows_committed=0,
+            whole_files=0,
+            stopped_file=stopped_file,
+            stopped_file_rows=0,
+            rows_in_doubt=rows_in_doubt,
+            not_started_from=0 if stopped_file is None else stopped_file + 1,
+        ),
+    )
+
+
+@pytest.mark.parametrize(
+    ("answer", "kept"),
+    [
+        (None, False),
+        (0, False),
+        (7, True),
+        # 0 committed, a COMMIT in doubt: the hub's record names the file, so it is kept (sweep row R2)
+        (_stopped(stopped_file=0, rows_in_doubt=1), True),
+        # 0 committed, a file begun: its intent may name the file, so it is kept
+        (_stopped(stopped_file=0), True),
+        # no file begun: nothing ran, no record names it
+        (_stopped(stopped_file=None), False),
+    ],
+    ids=["unanswered", "none", "committed", "commit_in_doubt", "file_begun", "nothing_ran"],
+)
 async def test_a_pods_failed_load_request_writes_no_record_of_its_own(
-    _volume: Path, answer: int | None, kept: bool
+    _volume: Path, answer: int | LoadAnswer | None, kept: bool
 ) -> None:
     """Flips if a pod writes its own record for a failed load request of an opted-in table: one naming no file sent
     every copy to L3 for the load's prefixes, even for a cancel that committed nothing. The broker owns the record (it
