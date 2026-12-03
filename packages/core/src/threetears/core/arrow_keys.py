@@ -28,7 +28,9 @@ every package's source off Acero.
 
 from __future__ import annotations
 
+import json
 from collections.abc import Mapping, Sequence
+from dataclasses import dataclass
 from typing import Final
 
 import numpy as np
@@ -39,13 +41,18 @@ from threetears.core.frozen_state import EMPTY
 
 __all__ = [
     "CANONICAL_CASTS",
+    "KEY_ORDER_MARK",
+    "KeysAt",
+    "PartNotInKeyOrderError",
     "canonical_texts",
     "decimal_texts",
     "distinct_keys",
     "key_codes",
     "last_rows",
+    "rows_at_keys",
     "rows_named",
     "rows_found",
+    "rows_taken",
     "rows_not_named",
     "stored_instants",
     "zoned_instant_texts",
@@ -521,3 +528,231 @@ def rows_found(rows: pa.Table, keys: pa.Table, key: Sequence[str], casts: Mappin
         held = held.set_column(at, column, _compared(held.column(column), casts.get(column), kind, asked=False))
         asked = asked.set_column(at, column, _compared(asked.column(column), casts.get(column), kind, asked=True))
     return rows.take(pa.array(rows_named(held, asked, key)))
+
+
+# -- a true keyed read over a part in key order ----------------------------------------------------------------------
+
+#: a part's schema metadata saying its rows are in strictly ascending order of its key, each key once, with no null in
+#: it: the key's columns as JSON (``["state", "geo_id"]``). The bytes of ``collections.delta_files.ORDERED_METADATA``,
+#: the volume's mark (a full's part, a delta file), held here too because this module sits below the collections
+#: package (which imports it) and cannot import it back; ``test_keyed_parts`` holds the two equal. A copy's part
+#: carries it when its writer found the rows so (``collections.shared_copy``), and :func:`rows_at_keys` searches only
+#: a part that carries it
+KEY_ORDER_MARK: Final = b"threetears.full.ordered"
+
+
+class PartNotInKeyOrderError(ValueError):
+    """a part that does not say it is in its key's order (:data:`KEY_ORDER_MARK`) asked to be searched by key: its
+    rows may be in any order, so a binary search over them would miss rows it holds. Never sorted at read time: a
+    part is put in key order where it is written, once."""
+
+
+def _states_key_order(schema: pa.Schema, key: Sequence[str]) -> bool:
+    """whether a part's schema says its rows are in ``key``'s order, each key once (:data:`KEY_ORDER_MARK`)."""
+    said = (schema.metadata or {}).get(KEY_ORDER_MARK)
+    if said is None:
+        return False
+    try:
+        named = json.loads(said)
+    except ValueError:
+        # NOSILENT: a mark not in the shape written says nothing: the part is refused as unordered, to the caller
+        return False
+    return isinstance(named, list) and tuple(named) == tuple(key)
+
+
+@dataclass(frozen=True, slots=True)
+class KeysAt:
+    """where each asked key is in a part (:func:`rows_at_keys`), and what finding them cost.
+
+    :ivar at: each asked key's row number in the part, at the key's own row number; -1 for a key the part does not
+        hold
+    :ivar compared: the key values compared: one a key column, a probe, an asked key
+    """
+
+    at: np.ndarray
+    compared: int
+
+    @property
+    def rows(self) -> np.ndarray:
+        """the part's rows found, ascending, each once (an asked key named twice finds its row once).
+
+        :return: the row numbers
+        :rtype: np.ndarray
+        """
+        found: np.ndarray = np.unique(self.at[self.at >= 0])
+        return found
+
+    @property
+    def absent(self) -> np.ndarray:
+        """the asked keys the part does not hold, by their row number among the asked keys.
+
+        :return: the asked keys' row numbers, ascending
+        :rtype: np.ndarray
+        """
+        missing: np.ndarray = np.flatnonzero(self.at < 0)
+        return missing
+
+
+class _Column:
+    """one held column, readable at a few row numbers across its chunks (a merged part is a chunk a part merged),
+    never concatenated: each probe takes a value from the chunk holding it."""
+
+    __slots__ = ("chunks", "starts")
+
+    def __init__(self, column: pa.ChunkedArray | pa.Array) -> None:
+        self.chunks: list[pa.Array] = list(column.chunks) if isinstance(column, pa.ChunkedArray) else [column]
+        if not self.chunks:
+            self.chunks = [pa.array([], column.type)]
+        self.starts = np.cumsum([0, *(len(chunk) for chunk in self.chunks)])
+
+    def at(self, rows: np.ndarray) -> pa.Array:
+        """the values at ``rows`` (row numbers of the whole column), in that order; a dictionary's values decoded.
+
+        :param rows: the row numbers
+        :ptype rows: np.ndarray
+        :return: the values
+        :rtype: pa.Array
+        """
+        if len(self.chunks) == 1:
+            values = self.chunks[0].take(pa.array(rows, pa.int64()))
+        else:
+            # one take a chunk holding any of them (a Python object a chunk, never a row), put back in asked order
+            chunk_of = np.searchsorted(self.starts, rows, side="right") - 1
+            pieces: list[pa.Array] = []
+            order: list[np.ndarray] = []
+            for chunk in np.unique(chunk_of):
+                picked = np.flatnonzero(chunk_of == chunk)
+                local = rows[picked] - self.starts[chunk]
+                pieces.append(self.chunks[int(chunk)].take(pa.array(local, pa.int64())))
+                order.append(picked)
+            if pieces and pa.types.is_dictionary(pieces[0].type):
+                pieces = [piece.dictionary_decode() for piece in pieces]
+            joined = pa.concat_arrays(pieces) if pieces else pa.array([], _value_type(self.chunks[0].type))
+            values = joined.take(pa.array(np.argsort(np.concatenate(order) if order else rows), pa.int64()))
+        if pa.types.is_dictionary(values.type):
+            values = values.dictionary_decode()
+        return values
+
+
+def _value_type(kind: pa.DataType) -> pa.DataType:
+    """a column's values' type: a dictionary's value type, else its own."""
+    return kind.value_type if pa.types.is_dictionary(kind) else kind
+
+
+def _less(held: Sequence[pa.Array], asked: Sequence[pa.Array]) -> np.ndarray:
+    """whether each held key is less than its asked key, lexicographically over the key's columns (the order the
+    writer judged with ``delta_files.in_key_order``: Arrow's ``less`` a column, the last column first)."""
+    before: pa.Array | None = None
+    for this, other in zip(reversed(held), reversed(asked), strict=True):
+        less = pc.less(this, other)
+        before = less if before is None else pc.or_(less, pc.and_(pc.equal(this, other), before))
+    assert before is not None  # noqa: S101 -- a key names at least one column
+    found: np.ndarray = np.asarray(pc.fill_null(before, False).to_numpy(zero_copy_only=False), dtype=bool)
+    return found
+
+
+def _equal(held: Sequence[pa.Array], asked: Sequence[pa.Array]) -> np.ndarray:
+    """whether each held key is its asked key, every column equal."""
+    same = np.ones(len(held[0]), dtype=bool)
+    for this, other in zip(held, asked, strict=True):
+        same &= np.asarray(pc.fill_null(pc.equal(this, other), False).to_numpy(zero_copy_only=False), dtype=bool)
+    return same
+
+
+def rows_at_keys(held: pa.Table, keys: pa.Table, key: Sequence[str], casts: Mapping[str, str] = EMPTY) -> KeysAt:
+    """where each of ``keys`` is in ``held``, a part in ``key``'s order, by binary search over its key columns: a
+    true keyed read, its cost the asked keys', never the part's.
+
+    **Why** (the reports browser's delta, 2026-12-02: a handful of moved keys looked up against a night-size copy).
+    :func:`rows_named` and :func:`rows_found` hash every row of the part's key columns (``index_in``, ``is_in``), so
+    5 keys over a 1M-row table cost 1M rows probed, ~19,600 narrowed to one state's part. A part in key order
+    (:data:`KEY_ORDER_MARK`) finds a key in at most ``ceil(log2(rows + 1))`` probes, each comparing the probed row's
+    key columns with the asked key's, then one probe more to see the key is the row's: at most
+    ``asked * (ceil(log2(rows + 1)) + 1) * len(key)`` key values compared (:attr:`KeysAt.compared` counts them).
+    Every asked key is searched together, a step at a time (Arrow's ``take`` of the probed rows and its compare
+    kernels over the asked keys), so a step is a few kernel calls whatever the keys, and nothing a key or a row is a
+    Python object.
+
+    The order is the writer's word, never assumed: a part without the mark is refused (:class:`PartNotInKeyOrderError`),
+    never sorted here. An asked key with a null in it matches no row (a part's key holds none).
+
+    :param held: the part, its schema carrying :data:`KEY_ORDER_MARK` for ``key``
+    :ptype held: pa.Table
+    :param keys: the asked keys (``key``'s columns, of any type that casts to the part's; others are not read)
+    :ptype keys: pa.Table
+    :param key: the key's columns, in key order
+    :ptype key: Sequence[str]
+    :param casts: each key column's SQL type, for a column the copy holds as text compared by value (as
+        :func:`rows_found` takes it): the asked keys spelled as the copy stores the column
+    :ptype casts: Mapping[str, str]
+    :return: each asked key's row, and the key values compared
+    :rtype: KeysAt
+    :raises PartNotInKeyOrderError: when ``held`` does not say it is in ``key``'s order
+    :raises ValueError: for no key column
+    """
+    if not key:
+        raise ValueError("a key names at least one column")
+    if not _states_key_order(held.schema, key):
+        raise PartNotInKeyOrderError(
+            f"a part searched by key {list(key)} does not say it is in that order ({KEY_ORDER_MARK.decode()}): its "
+            "writer did not find it so, and a search over it would miss rows; it is never sorted at read time"
+        )
+    count = held.num_rows
+    at = np.full(keys.num_rows, -1, dtype=np.int64)
+    if not count or not keys.num_rows:
+        return KeysAt(at, 0)
+    columns = [_Column(held.column(column)) for column in key]
+    asked: list[pa.Array] = []
+    for column in key:
+        kind = held.schema.field(column).type
+        values = _compared(keys.column(column), casts.get(column), kind, asked=True)
+        cast = pc.cast(values, _value_type(kind))
+        asked.append(cast.combine_chunks() if isinstance(cast, pa.ChunkedArray) else cast)
+    valid = np.ones(keys.num_rows, dtype=bool)
+    for values in asked:
+        if values.null_count:
+            valid &= np.asarray(pc.is_valid(values).to_numpy(zero_copy_only=False), dtype=bool)
+    searched = np.flatnonzero(valid)
+    lo = np.zeros(len(searched), dtype=np.int64)
+    hi = np.full(len(searched), count, dtype=np.int64)
+    compared = 0
+    # the lower bound of each asked key, every key a step at a time: the first row whose key is not less than it
+    while True:
+        open_ = np.flatnonzero(lo < hi)
+        if not len(open_):
+            break
+        mid = (lo[open_] + hi[open_]) // 2
+        wanted = pa.array(searched[open_], pa.int64())
+        less = _less([column.at(mid) for column in columns], [values.take(wanted) for values in asked])
+        compared += len(open_) * len(key)
+        lo[open_] = np.where(less, mid + 1, lo[open_])
+        hi[open_] = np.where(less, hi[open_], mid)
+    inside = np.flatnonzero(lo < count)
+    if len(inside):
+        wanted = pa.array(searched[inside], pa.int64())
+        same = _equal([column.at(lo[inside]) for column in columns], [values.take(wanted) for values in asked])
+        compared += len(inside) * len(key)
+        at[searched[inside[same]]] = lo[inside[same]]
+    return KeysAt(at, compared)
+
+
+def rows_taken(held: pa.Table, rows: np.ndarray, columns: Sequence[str] | None = None) -> pa.Table:
+    """``held``'s rows at ``rows``, in that order, of ``columns`` alone: each column taken from the chunks holding
+    the rows, never concatenated, and a column not named never touched (a part mapped from its file reads none of its
+    pages).
+
+    :param held: the rows
+    :ptype held: pa.Table
+    :param rows: the row numbers
+    :ptype rows: np.ndarray
+    :param columns: the columns, in the order answered; None for every column
+    :ptype columns: Sequence[str] | None
+    :return: the rows taken, one chunk a column, of ``held``'s fields
+    :rtype: pa.Table
+    """
+    named = list(held.column_names if columns is None else columns)
+    indices = np.asarray(rows, dtype=np.int64)
+    fields = [held.schema.field(name) for name in named]
+    # a dictionary column's values are compared decoded (``_Column.at``); taken, it is encoded again as its field
+    arrays = [_Column(held.column(field.name)).at(indices).cast(field.type) for field in fields]
+    return pa.Table.from_arrays(arrays, schema=pa.schema(fields))
