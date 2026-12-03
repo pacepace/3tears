@@ -6,6 +6,54 @@ packages (bumped in lock-step).
 
 ## Unreleased
 
+### core: no copy part is published unmarked; a null key is refused, a key named twice keeps its newest row
+
+**Fixed:** a copy's writers could still publish a part that did not say it is in key order
+(`arrow_keys.KEY_ORDER_MARK`), and every keyed read of its table (`keyed_reads_job`, `KeyedRead`,
+`keyed_version_rows`, `keyed_version_prefix_rows`) refused it: the reports pod's cut could not advance that table, its
+keys in effect unknown (study of unknown keys, 2026-12-02, cause 8). Nothing repaired such a part until a later change
+happened to rewrite it, and no read was retried. Two inputs did it:
+
+- a null in a key column (a change's row, a full's part, a tier): the apply, the tier merges, the packing and the
+  re-cut wrote the part as it was, saying nothing;
+- rows naming one key twice in a part being written: the apply wrote it as it was, saying nothing; a tier merge
+  whose group named a key twice (in one tier, or in two) wrote it unordered (a `log.warning`).
+
+Now every part written passes one gate before it is written: a null in a key is refused, and a key named twice keeps
+its newest row, so every part published is in key order, each key once, and marked.
+
+**New:** `arrow_keys.NullKeyError` (a `ValueError`; pickles whole, so it crosses the apply worker as itself): the
+table, the key column, the part and the rows holding a null. Raised by the apply (`_Result.write`: every part a
+change, a whole load, a reload, a let-go or a locator writes), the tier merges, the packing and the re-cut, before
+anything is written: nothing is published. It is a defect in the data or the table's schema (a key column the source
+lets be null); the message says to fix the data or declare the column NOT NULL.
+
+**Newest wins** by the rule a change's upsert already settles by (`shared_copy._settled`: each key's last page wins,
+`arrow_keys.last_rows`), over the rows oldest first: a tier merge reads its group in run order (a tier's name ascends
+by its first run), each part's rows in its own order; the apply reads a part's held rows kept, then the change's.
+The merged part is still ordered by `arrow_keys.merged_order` (the older rows taken out of its order), never sorted.
+`Applied.superseded` and `Merged.superseded` (new) count the rows a later row of their key replaced: 0 for every part
+a well-formed copy writes. A change naming a key twice is settled before any part is written, as before.
+
+**Cost:** nothing on the path every write takes: the null check reads each key column's null count, no value. The
+newest-wins hash runs only when a part's order judgement already failed (a part naming a key twice), and only over
+that part or that merge group. At 1,000,000 rows over 51 parts a 5-row change whose pages name one key twice compares
+at most `2 * 5 * (ceil(log2(19,608 + 1)) + 4) * width` key values, writes only the parts its keys land in (and,
+located, their locator parts), and supersedes 0
+(`test_five_keys_one_named_twice_keep_its_newest_row_at_the_changes_cost`).
+
+**Read-time repair: none built, none reachable.** After this no writer publishes an unmarked part, and a store opened
+by a new process names no version current (`SharedArrowStore.__init__`;
+`test_a_restarted_store_names_nothing_current_and_the_copy_starts_on_marked_parts`), so a version an older writer wrote
+is never read. The repair that remains is a writer's over a held part found without the mark (a locator part before
+an apply, a tier before a merge, a part a change rewrites).
+
+**Consumers:** none required. A copy whose source holds a null in a key column now stops its apply loudly
+(`NullKeyError`) where before it published a part every keyed read refused. `PartNotInKeyOrderError` and
+`MisshapenTableError` still answer a keyed read's refusal per table.
+
+**Upgrade:** none. No stored form changes.
+
 ### core: a table's delta list is begun before its first full
 
 **Fixed:** `list_not_started` is told from `no_list` by whether `<root>/<table>/records/` exists, and only the
