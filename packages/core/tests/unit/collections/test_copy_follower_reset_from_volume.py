@@ -43,6 +43,7 @@ from threetears.core.cache.duckdb import STAGE_PREFIX, DuckDBBackend, StagedChan
 from threetears.core.cache.duckdb_binds import run_bound  # noqa: E402
 from threetears.core.collections import CollectionRegistry  # noqa: E402
 import threetears.core.collections.copy_follower as copy_follower  # noqa: E402
+import threetears.core.collections.registry as registry_module  # noqa: E402
 from threetears.core.collections.change_notes import NotedKeysPage  # noqa: E402
 from threetears.core.collections.copy_checkpoint import Checkpoint, CopyCheckpoints  # noqa: E402
 from packages.core.tests.copy_workers_support import COPY_WORKERS  # noqa: E402
@@ -2486,6 +2487,46 @@ async def test_a_lost_file_merged_into_a_held_past_cap_wait_whose_states_are_not
     assert read == ["state:VA"], read
     assert world.same(_RESET)
     assert _RESET not in world.follower.status().waiting_for_file
+    assert world.l3.statements[_RESET] == 0
+    world.follower.stop()
+
+
+def _complete_or_known_empty(scopes: Sequence[str] | None) -> tuple[str, ...] | None:
+    """the registry's ``complete_scopes`` as sweep C4 has it: a record marked complete naming no state answers ``()``
+    (its commit wrote no row), None only when its states are not known."""
+    if not scopes or EVERY_STATE_NAMED not in scopes:
+        return None
+    return tuple(scope for scope in scopes if scope != EVERY_STATE_NAMED)
+
+
+@pytest.mark.parametrize("answer", [None, "covered"], ids=["lost", "covered"])
+async def test_a_lost_file_whose_commit_is_known_to_have_written_no_state_waits_for_nothing_and_reloads_nothing(
+    _volume: Path, monkeypatch: pytest.MonkeyPatch, answer: str | None
+) -> None:
+    """Flips if a copy told of a lost or covered delta file whose record names its commit's states complete and none
+    (``complete_scopes`` answers ``()``: a commit of no row and no delete marker) waits for a full, holds the table, or
+    reloads it, whole or any state (sweep C4, 2026-12-03: ``states or None`` read "known to be none" as "not known" and
+    reloaded the whole table). Nothing is waited for, counted or read off the volume, and the table's later changes
+    apply at once, ending equal to L3 with nothing read from L3."""
+    monkeypatch.setattr(registry_module, "complete_scopes", _complete_or_known_empty)
+    world = _World(_volume, recreate=_covered if answer == "covered" else None)
+    read = _parts_read(monkeypatch, world)
+    await world.started()
+    read.clear()
+    before = _reloads()
+    _too_big(world, _RESET, [], [], [EVERY_STATE_NAMED])
+    await world.follower.catch_up()
+    await asyncio.sleep(0.05)  # several looks, and the writer's answer, were anything waited for
+    status = world.follower.status()
+    assert _RESET not in status.waiting_for_full, status.waiting_for_full
+    assert _RESET not in status.waiting_for_file, status.waiting_for_file
+
+    world.write(_RESET, [("VA", 1, 111)])
+    assert await world.follower.catch_up()
+    assert ("VA", 1, 111) in world.copy(_RESET)
+    assert world.same()
+    assert read == []
+    assert _counted(before) == {}
     assert world.l3.statements[_RESET] == 0
     world.follower.stop()
 

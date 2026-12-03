@@ -2103,12 +2103,16 @@ def _held_by_full(epoch: str | None, floor: tuple[str, int] | None, after: _Full
 
 def _reload_states(table: FollowedTable, scopes: frozenset[str] | None) -> frozenset[str] | None:
     """the states of ``table`` a reload from the full loads alone (decision 54 (c)): the scopes the lost or covered
-    files' records named complete, those of the table's own prefix; None reloads the table whole.
+    files' records named complete, those of the table's own prefix; None reloads the table whole; empty reloads nothing.
 
     None when the scopes are not known complete (``scopes`` None: a record not marked complete may name a strict
     subset), the table has no scope, none of the scopes is the table's, or its key does not name its state column:
     what the copy heard of it while it waited is keys at epochs, and a key's state must be read off the key to tell
     which held changes the reloaded states' parts already hold (:meth:`CopyFollower._past_states`).
+
+    Empty when the scopes are known complete and name no state (a record marked complete naming none: its commit wrote
+    no row and no delete marker, ``complete_scopes`` answers ``()``): nothing to reload, whatever the table. Why (sweep
+    C4, 2026-12-03): ``states or None`` read "known to be none" as "not known", and reloaded the whole table.
 
     :param table: the table
     :ptype table: FollowedTable
@@ -2117,10 +2121,13 @@ def _reload_states(table: FollowedTable, scopes: frozenset[str] | None) -> froze
     :return: the states, as scopes, or None
     :rtype: frozenset[str] | None
     """
+    if scopes is not None and not scopes:
+        return frozenset()
     if scopes is None or table.scope is None or table.scope[0] not in table.key:
         return None
     prefix = table.scope[1]
     states = frozenset(scope for scope in scopes if scope.startswith(prefix))
+    # some scopes named, none the table's: which of its states they reach cannot be told, so the table whole
     return states or None
 
 
@@ -3280,6 +3287,16 @@ class CopyFollower:
             return
         # the states the record names its commit touched (a commit too big to list): read-only, carried to the wait
         scopes = frozenset(file.scopes) if file.scopes is not None else None
+        if scopes is not None and not scopes and not file.prefixes:
+            # its record names every state its commit wrote, and none (complete_scopes answers ()): no row and no
+            # delete marker, so the file holds nothing to apply and no full holds anything of it. Nothing is waited
+            # for or reloaded. Why (sweep C4, 2026-12-03): read as "states not known", such a commit (0 rows) sent
+            # the table waiting for the whole table's full, every state held meanwhile
+            log.info(
+                "an epoch's delta file whose commit wrote no state is not waited for: it holds nothing to apply",
+                extra={"extra_data": {"table": table, "file": file.file, "epoch": file.epoch, "why": file.why}},
+            )
+            return
         if file.keys_unknown and self._fulls is not None and table in self._fulls.tables:
             # its keys were only in the file, so the writer recovers the table (decision 28) and publishes a full
             # holding it; the copy waits for that full, keeping what it heard, and asks the writer once
@@ -3734,6 +3751,10 @@ class CopyFollower:
             # the states a covered or lost file's commit wrote, named complete, or those a wait past the held cap
             # forgot: only their parts are loaded (decision 54 (c)), and only they are judged; None: the table whole
             states = _reload_states(self._tables[table], after.scopes)
+            if states is not None and not states:
+                # its states are known, and none: nothing to reload, nothing read off the volume (sweep C4)
+                self._reloaded_nothing(table)
+                return True
             short = after.short_of(table, manifest, states)
             if short is not None:
                 self._say_short_of_full(table, short)
@@ -3890,7 +3911,10 @@ class CopyFollower:
         # writer is asked to fold every state of it now. Why (0.96.2, cobalt prod 2026-12-01 09:23): such a wait asked
         # for nothing, the writer's loads had nothing new to write, its fold never published the table, and the copy
         # waited with every scope held: every report answered empty for over ten minutes
-        states = _reload_states(self._tables[table], after.scopes) or frozenset({EVERY_STATE})
+        reach = _reload_states(self._tables[table], after.scopes)
+        if reach is not None and not reach:
+            return  # its states are known, and none: no full is waited for (_reloaded_nothing), nothing asked
+        states = frozenset({EVERY_STATE}) if reach is None else reach
         answer = await asks.full_of_states(table, states, after.token)
         _FULL_ASKS.labels(table=table, outcome=answer.partition(":")[0]).inc()
         # read and replaced after the ask, with no await between: the writer's last answer, logged only when it changes
@@ -4288,6 +4312,27 @@ class CopyFollower:
                 listener(label)
         await self._drained()
         return True, self._states[table].full_after is None
+
+    def _reloaded_nothing(self, table: str) -> None:
+        """as the owner (under the pass lock), end ``table``'s wait for a full whose states are known and none
+        (:func:`_reload_states` empty): nothing is read off the volume or applied, and the table's mark does not move.
+        What it heard while it waited applies from its files as before. Why (sweep C4, 2026-12-03): such a wait
+        reloaded the whole table.
+
+        :param table: the table
+        :ptype table: str
+        :return: nothing
+        :rtype: None
+        """
+        state = self._states[table]
+        self._put(table, replace(state, full_after=None))
+        self._say_full_reach(table, None)
+        self._say_waiting_for_full(table, None)
+        log.info(
+            "a table's wait for a full whose states are known and none ended: nothing reloaded",
+            extra={"extra_data": {"table": table}},
+        )
+        self._poked.set()
 
     def _stale_full(self, table: str, found: StagedFull) -> tuple[bool, bool]:
         """a full staged for ``table`` that a reset heard since replaced: never applied (its stage is dropped by
