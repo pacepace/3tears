@@ -2198,8 +2198,10 @@ class SqlL3Backend:
     def counts_slow_write(self, table: str, columns: Sequence[str], *, copy: bool, conn: Any) -> bool:
         """whether rows of ``columns`` written as Python values on ``conn`` (:meth:`upsert_many`, or with ``copy``
         :meth:`copy_many`) take a slow path that the write counts itself: the upsert's ``INSERT``
-        (:data:`SLOW_UPSERT_STATEMENT`, :func:`_upsert_door` declining), a copy's JSON rows (``nats_proxy.copy_json``:
-        a hub that reads no Arrow copy, or no pyarrow). So a caller that falls back to that write counts nothing of
+        (:data:`SLOW_UPSERT_STATEMENT`, :func:`_upsert_door` declining, with its reason: a hub without the door, or a
+        jsonb or vector column to a hub without ``write_arrow_json_vector``,
+        :data:`~threetears.core.backends.arrow_copy.NO_JSON_VECTOR_DOOR`), a copy's JSON rows
+        (``nats_proxy.copy_json``: a hub that reads no Arrow copy, or no pyarrow). So a caller that falls back to that write counts nothing of
         its own: one slow path, counted once, where its cause is known.
 
         :param table: the table; its schema must be registered (:meth:`register_schema`)
