@@ -6,6 +6,8 @@ packages (bumped in lock-step).
 
 ## Unreleased
 
+## v0.96.5 -- 2026-12-02
+
 ### core: a copy starts from a volume that numbers its files above 2**63
 
 **Fixed:** a start's plan and a step's page carried each verified part's inode and device as signed 64-bit numbers
