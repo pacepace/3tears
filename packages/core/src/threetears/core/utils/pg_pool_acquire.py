@@ -34,7 +34,7 @@ from __future__ import annotations
 import asyncio
 from collections.abc import Awaitable, Callable, Generator
 from types import TracebackType
-from typing import Any
+from typing import Any, Final
 
 import asyncpg
 
@@ -51,10 +51,32 @@ _ACQUIRE_TIMEOUTS = counter(
     description="waits for a pool connection that ran out of time with every connection held, by pool",
     label_names=("pool",),
 )
+#: the wait histogram's bucket bounds, in seconds. Prometheus' default stops at 10 s, so every wait between 10 s and the
+#: pool's 30 s limit landed in ``+Inf`` alone: a pool filling up was invisible exactly while it was about to fail. These
+#: resolve the whole 0-30 s range: fine at the bottom (a healthy acquire is under a millisecond to a few), every 5 s
+#: from 10 s, one at the default limit (:data:`DEFAULT_POOL_ACQUIRE_TIMEOUT_SECONDS`; a test ties the two together), and
+#: one above it, for a caller whose own ``timeout=`` is longer (up to 35 s) and a wait timed a little past its limit.
+_ACQUIRE_WAIT_BUCKETS_SECONDS: Final = (
+    0.001,
+    0.005,
+    0.025,
+    0.1,
+    0.5,
+    1.0,
+    2.5,
+    5.0,
+    10.0,
+    15.0,
+    20.0,
+    25.0,
+    30.0,
+    35.0,
+)
 _ACQUIRE_WAIT_SECONDS = histogram(
     "threetears_pg_pool_acquire_wait_seconds",
     description="seconds a caller waited to get a pool connection (those that got one and those that ran out), by pool",
     label_names=("pool",),
+    buckets=_ACQUIRE_WAIT_BUCKETS_SECONDS,
 )
 
 
