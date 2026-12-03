@@ -34,6 +34,16 @@ The names saved are :attr:`delta_files`, for the commit's epoch record; once the
 :attr:`committed_generations` names the generation token it wrote for each table, which the writer folds the files by
 (:meth:`~threetears.core.collections.delta_fold.DeltaFolds.committed`).
 
+**Rows dropped from the copy only** (:meth:`CallerTransaction.record_copy_only_prefixes`; the owner's ruling of
+2026-12-03 on the rows the copy's settle lets go). A writer names, inside its commit, key prefixes whose rows every copy
+drops while L3 keeps them: no statement is sent for them. The commit's delta file clears them exactly as it clears a
+key-prefix delete's (with the scope it names), so every copy, the fold, moved keys and the browsers' file sets apply
+them as clears; and the table's one epoch record names them apart from what L3 changed
+(``EpochChange.copy_prefixes``), whole-table by the prefixes the commit's own writes of the table reach, so every copy
+hears the file's clears and the writer, rebuilding a lost file from L3, clears them and reads nothing under them. On the
+hub's broker the commit carries them (``COPY_PREFIXES_FIELD``) and the broker writes that record; on a direct pool the
+settle writes it. A commit names them only of a table it also writes, before its rows of that table.
+
 **A cleanup commit is only cleanup.** A transaction that sends quiet-time cleanup's delete (a request made inside
 ``cleanup_deleting``, :mod:`~threetears.core.collections.quiet_cleanup`) makes no other write, and one that made another
 write sends no such request: the second kind is refused before it is sent (``CleanupMixedWriteError``,
@@ -65,11 +75,12 @@ from itertools import chain, repeat
 from contextvars import ContextVar, Token
 from dataclasses import dataclass
 from types import MappingProxyType, TracebackType
-from typing import TYPE_CHECKING, Any, Final, Protocol
+from typing import TYPE_CHECKING, Any, Final, Protocol, cast
 
 from asyncpg import PostgresError
 
 from threetears.core.backends.broker_generation import (
+    CopyPrefixesEntry,
     CleanupMixedWriteError,
     StampedScopes,
     cleanup_delete_floor,
@@ -83,6 +94,8 @@ from threetears.core.backends.broker_generation import (
     naming_commit_s_max,
     naming_commit_s_min,
     naming_commit_scopes,
+    named_delta_files,
+    naming_copy_prefixes,
     naming_delta_files,
     releasing_touched_scopes,
     note_statement_stamp,
@@ -256,6 +269,65 @@ class _ResetSettling(Protocol):
         :raises GenerationUnavailableError: when the table's write generation had to advance and could not
         """
         ...
+
+
+class _DeltaKeeping(Protocol):
+    """a collection whose writes a transaction records for its table's delta file."""
+
+    @property
+    def table_name(self) -> str:
+        """the table.
+
+        :return: its name
+        :rtype: str
+        """
+        ...
+
+    def table_delta(self) -> TableDelta:
+        """an empty delta of the table, for the transaction to record its writes in.
+
+        :return: the delta
+        :rtype: TableDelta
+        """
+        ...
+
+
+class _CopyClearing(_PrefixSettling, _DeltaKeeping, Protocol):
+    """a collection whose table a transaction drops key prefixes of from the copy only
+    (:meth:`CallerTransaction.record_copy_only_prefixes`), settled by them and its own writes' reach when it ends.
+    """
+
+    async def settle_prefixes(
+        self, prefixes: Sequence[Mapping[str, str]], *, copy_prefixes: Sequence[Mapping[str, str]] = ()
+    ) -> None:
+        """settle every cache of the rows of ``prefixes`` once the transaction has ended, its epoch record naming
+        ``copy_prefixes`` apart (``EpochChange.copy_prefixes``).
+
+        :param prefixes: each prefix the transaction's writes of the table reach, as text
+        :ptype prefixes: Sequence[Mapping[str, str]]
+        :param copy_prefixes: each prefix it dropped from the copy only, as text
+        :ptype copy_prefixes: Sequence[Mapping[str, str]]
+        :return: nothing
+        :rtype: None
+        :raises GenerationUnavailableError: when the table's write generation had to advance and could not
+        """
+        ...
+
+
+@dataclass(frozen=True, slots=True)
+class _CopyOnly:
+    """the key prefixes a transaction drops from one table's copy only (:meth:`CallerTransaction
+    .record_copy_only_prefixes`).
+
+    :ivar collection: the collection that named them first, which settles the table
+    :ivar prefixes: each prefix as text (``key_prefix_of``), each once, as the record names them
+    :ivar added: how many entries they added to the table's delta file's prefixes (a prefix the file already cleared in
+        the same scope adds none): what the file's prefixes are counted against at the commit (:func:`_owed_deltas`)
+    """
+
+    collection: _CopyClearing
+    prefixes: tuple[dict[str, str], ...]
+    added: int
 
 
 #: the shared advances of the transaction settling in this context, by table.
@@ -590,6 +662,8 @@ class CallerTransaction:
         "_before_commit",
         "_cleaned",
         "_committed_generations",
+        "_copy_named",
+        "_copy_only",
         "_deltas",
         "_enrolled",
         "_enrolled_count",
@@ -655,6 +729,11 @@ class CallerTransaction:
         # never changed in place, so what a thread is handed is never changed under it
         # what each table that opts in to delta files was written, by table: saved as its file before the commit
         self._deltas: Mapping[str, TableDelta] = MappingProxyType({})
+        # the key prefixes each table's commit drops from the copy only (record_copy_only_prefixes), by table: in its
+        # delta file as clears, named apart on its record; read-only, replaced whole
+        self._copy_only: Mapping[str, _CopyOnly] = MappingProxyType({})
+        # what the commit names of them (COPY_PREFIXES_FIELD), by table: made where its files are saved, before it
+        self._copy_named: Mapping[str, CopyPrefixesEntry] = MappingProxyType({})
         self._saved_delta_files: Mapping[str, str] = MappingProxyType({})
         self._committed_generations: Mapping[str, str] = MappingProxyType({})
         # the scopes (states) the writer's seqlock touched in this transaction (ScopeEpochs.touch), each once: its
@@ -728,11 +807,11 @@ class CallerTransaction:
         """
         return self._committed_generations
 
-    def _delta_of(self, collection: BaseCollection[Any]) -> TableDelta:
+    def _delta_of(self, collection: _DeltaKeeping) -> TableDelta:
         """the delta this transaction keeps for ``collection``'s table, made at its first write.
 
         :param collection: a collection whose table opts in to delta files
-        :ptype collection: BaseCollection
+        :ptype collection: _DeltaKeeping
         :return: the table's delta
         :rtype: TableDelta
         """
@@ -836,6 +915,67 @@ class CallerTransaction:
         """
         if collection.writes_delta_files:
             self._delta_of(collection).clears_table()
+
+    def record_copy_only_prefixes(
+        self, collection: _CopyClearing, prefixes: Sequence[Mapping[str, Any]], *, scope: Any = None
+    ) -> None:
+        """name key prefixes of ``collection``'s table whose rows every copy drops at this commit while L3 keeps them:
+        no statement is sent, and nothing is deleted or read.
+
+        Written to the commit's delta file exactly as a key-prefix delete's prefixes are
+        (:meth:`~threetears.core.collections.delta_files.TableDelta.clears`, with ``scope`` beside each, as
+        ``delete_prefixes(delta_scope=)`` names it), so every copy, the fold, moved keys and the browsers' file sets
+        clear them; and the table's epoch record names them apart from what L3 changed (``EpochChange.copy_prefixes``),
+        whole-table by the prefixes the commit's own writes of the table reach, so every copy hears the file's clears
+        and a lost file is written again with their clear and no row under them (module docstring, "Rows dropped from
+        the copy only"). Why (owner's ruling, 2026-12-03): the copy's settle let rows go that no change file named, so
+        nothing downstream could know which keys moved.
+
+        **Before the table's rows, in a commit that writes the table.** A delta file's clears apply before its rows, so
+        a prefix named after rows of the table were recorded is refused (it would clear them too); and a commit naming
+        them of a table it writes nothing of is refused at its end: its record would name no reach. Rows written after
+        them under a named prefix are kept: the clear applies first.
+
+        :param collection: the collection of the table
+        :ptype collection: _CopyClearing
+        :param prefixes: each prefix, the key's leading columns and their values
+        :ptype prefixes: Sequence[Mapping[str, Any]]
+        :param scope: for a table whose key does not name a row's state, the state of every row under the prefixes
+            (the value of ``TableSchema.delta_scope`` in them); None for none named
+        :ptype scope: Any
+        :return: nothing
+        :rtype: None
+        :raises ValueError: when the table does not opt in to delta files, a prefix does not lead the key, rows of the
+            table were recorded first, a scope is named for a table whose file carries none, or the transaction is
+            quiet-time cleanup's (``CleanupMixedWriteError``)
+        """
+        table = collection.table_name
+        if not collection.writes_delta_files:
+            raise ValueError(
+                f"{table}: a prefix is dropped from the copy only through its table's delta file, and the table does "
+                f"not opt in to delta files"
+            )
+        if not prefixes:
+            return
+        # a commit naming them carries a change every copy applies, so it is never cleanup's (which copies skip)
+        self._note_write()
+        delta = self._delta_of(collection)
+        before = len(delta.prefixes)
+        # checked and written as a key-prefix delete's are: refused after the table's rows, or off the key's lead
+        delta.clears(prefixes, scope=scope)
+        added = len(delta.prefixes) - before
+        held = self._copy_only.get(table)
+        named = list(held.prefixes) if held is not None else []
+        for prefix in prefixes:
+            text = collection.key_prefix_of(prefix)
+            if text not in named:
+                named.append(text)
+        entry = _CopyOnly(
+            collection=collection if held is None else held.collection,
+            prefixes=tuple(named),
+            added=added + (held.added if held is not None else 0),
+        )
+        self._copy_only = MappingProxyType({**self._copy_only, table: entry})
 
     @staticmethod
     def enclosing(conn: Any) -> CallerTransaction | None:
@@ -1498,6 +1638,8 @@ class CallerTransaction:
         try:
             with (
                 naming_delta_files(files),
+                # only beside the files that clear them: a commit that saved none names none
+                naming_copy_prefixes(self._copy_named if files else {}),
                 naming_commit_scopes(scopes),
                 naming_commit_s_min(s_min),
                 naming_commit_s_max(s_max),
@@ -1560,14 +1702,24 @@ class CallerTransaction:
         deltas = self._deltas
         # a table reset in the transaction owes its file like any commit: the clear, then the rows appended after it
         resets = frozenset(collection.table_name for collection in self._resets if collection.writes_delta_files)
+        copy_only = self._copy_only
+        copied = {table: held.added for table, held in copy_only.items()}
         if not deltas and len(enrolled) < _SETTLE_OFF_LOOP_ROWS:
-            owed = _owed_deltas(enrolled, reaches, deltas, resets)
+            owed = _owed_deltas(enrolled, reaches, deltas, resets, copied)
         elif not deltas and not enrolled:
             owed = {}
         else:
             # a key a row of a commit of 33,786 rows: counted off the loop, as settling groups them, and the states its
             # rows are of read there too
-            owed, self._states = await asyncio.to_thread(_owed_and_states, enrolled, reaches, deltas, resets)
+            owed, self._states = await asyncio.to_thread(_owed_and_states, enrolled, reaches, deltas, resets, copied)
+        if copy_only:
+            # the reach of each such table's own writes, named with the commit (COPY_PREFIXES_FIELD): one pass over the
+            # enrollments, off the loop for a large commit as the count above is
+            self._copy_named = MappingProxyType(
+                _copy_entries(enrolled, reaches, copy_only, resets)
+                if len(enrolled) < _SETTLE_OFF_LOOP_ROWS
+                else await asyncio.to_thread(_copy_entries, enrolled, reaches, copy_only, resets)
+            )
         return await save_delta_files(owed, version=self._write_version)
 
     async def _settle_collecting(
@@ -1613,10 +1765,12 @@ class CallerTransaction:
         """
         chunks, restated, reaches, count = self._enrolled, self._restated, self._reaches, self._enrolled_count
         resets = self._resets
-        marked = _marked_shapes(reaches, self._marker_epochs, resets)
+        copy_only = self._copy_only
+        marked = _with_copy_shapes(_marked_shapes(reaches, self._marker_epochs, resets), copy_only)
         self._enrolled, self._restated, self._reaches, self._enrolled_count = (), (), (), 0
         self._resets = ()
         self._marker_epochs = MappingProxyType({})
+        self._copy_only, self._copy_named = MappingProxyType({}), MappingProxyType({})
         if count < _SETTLE_OFF_LOOP_ROWS:
             enrolled, by_collection, shared, beside = _grouped_enrollments(chunks, restated, None, marked)
         else:
@@ -1657,20 +1811,40 @@ class CallerTransaction:
                 if failure is None:
                     failure = exc
         settled: dict[str, list[dict[str, str]]] = {}
-        for collection, prefixes in reaches:
-            if collection.table_name in reset:
-                continue
+        # the copy prefixes of each table the commit's files clear them in (named only once the commit landed): a
+        # commit that did not land names none, and its tables are settled by their reach alone
+        files = named_delta_files()
+        copying = {table: held.prefixes for table, held in copy_only.items() if table not in reset and table in files}
+        prefix_settlers: list[tuple[_PrefixSettling | _CopyClearing, Sequence[Mapping[str, str]]]] = [
+            (collection, prefixes) for collection, prefixes in reaches if collection.table_name not in reset
+        ]
+        # a table named copy prefixes of and deleted by no prefix is settled by its rows' reach alone, as rows beside
+        # run markers are; one it wrote nothing of (its commit was refused) has nothing to settle
+        held_tables = {collection.table_name for collection, _ in reaches}
+        prefix_settlers += [
+            (held.collection, ())
+            for table, held in copy_only.items()
+            if table not in reset and table not in held_tables
+        ]
+        for collection, prefixes in prefix_settlers:
             reach = _with_rows_reach(collection, prefixes, beside.reach.get(collection.table_name, ()))
+            if not reach:
+                continue
             settled[collection.table_name] = reach
+            copied = copying.get(collection.table_name)
             try:
                 # a versioned table appended to beside its run markers is settled here once, by the markers' prefixes
-                # and its rows': one epoch of the table, as the broker records the commit
-                await collection.settle_prefixes(reach)
+                # and its rows': one epoch of the table, as the broker records the commit; a table the commit dropped
+                # prefixes of from the copy only names them apart on that one epoch (EpochChange.copy_prefixes)
+                if copied:
+                    await cast("_CopyClearing", collection).settle_prefixes(reach, copy_prefixes=copied)
+                else:
+                    await collection.settle_prefixes(reach)
             except GenerationUnavailableError as exc:
                 # logged where the advance failed; the table's caches were dropped
                 if failure is None:
                     failure = exc
-        settling = {id(collection) for collection, _ in reaches} | {id(collection) for collection in resets}
+        settling = {id(collection) for collection, _ in prefix_settlers} | {id(collection) for collection in resets}
         for writer in beside.writers:
             if id(writer) in settling:
                 continue
@@ -1680,7 +1854,7 @@ class CallerTransaction:
                 registry = writer.registry
                 if registry is None or registry.get_collection(writer.table_name) is not writer:
                     writer.drop_cached_table()
-            else:
+            elif writer.table_name in settled:
                 # another instance that appended beside the markers drops its own cached rows of the reach; the one
                 # advance above is the table's
                 await writer.drop_cached_prefixes(settled[writer.table_name])
@@ -1779,6 +1953,94 @@ def _with_rows_reach(
     return reach
 
 
+def _copy_shapes(copy_only: Mapping[str, _CopyOnly]) -> dict[str, tuple[tuple[str, ...], ...]]:
+    """the prefix shapes of each table's copy prefixes, each once: the shapes its own rows' reach is named in.
+
+    :param copy_only: the copy prefixes, by table
+    :ptype copy_only: Mapping[str, _CopyOnly]
+    :return: table -> its shapes, each the leading key columns in key order
+    :rtype: dict[str, tuple[tuple[str, ...], ...]]
+    """
+    shapes: dict[str, tuple[tuple[str, ...], ...]] = {}
+    for table, held in copy_only.items():
+        named: tuple[tuple[str, ...], ...] = ()
+        for prefix in held.prefixes:
+            if tuple(prefix) not in named:
+                named = (*named, tuple(prefix))
+        shapes[table] = named
+    return shapes
+
+
+def _with_copy_shapes(marked: _MarkedShapes, copy_only: Mapping[str, _CopyOnly]) -> _MarkedShapes:
+    """``marked``, with each table's copy prefixes' shapes added (:func:`_copy_shapes`): a table named copy prefixes of
+    is settled once by its rows' reach, as rows beside run markers are, never a key at a time. A table it reset keeps
+    none, as before.
+
+    :param marked: the run markers' shapes, by table
+    :ptype marked: Mapping[str, tuple[tuple[str, ...], ...]]
+    :param copy_only: the copy prefixes, by table
+    :ptype copy_only: Mapping[str, _CopyOnly]
+    :return: the shapes, by table
+    :rtype: Mapping[str, tuple[tuple[str, ...], ...]]
+    """
+    if not copy_only:
+        return marked
+    shapes = dict(marked)
+    for table, named in _copy_shapes(copy_only).items():
+        if table in shapes and not shapes[table]:
+            # a reset table: settled whole by its reset
+            continue
+        held = shapes.get(table, ())
+        shapes[table] = (*held, *(shape for shape in named if shape not in held))
+    return MappingProxyType(shapes)
+
+
+def _copy_entries(
+    enrolled: Sequence[_Enrollment],
+    reaches: Sequence[tuple[_PrefixSettling, Sequence[Mapping[str, str]]]],
+    copy_only: Mapping[str, _CopyOnly],
+    resets: frozenset[str] = frozenset(),
+) -> dict[str, CopyPrefixesEntry]:
+    """what a commit names of each table it dropped key prefixes of from the copy only (``COPY_PREFIXES_FIELD``): those
+    prefixes, and the reach of its own writes of the table: the prefixes it deleted, then each prefix its rows fall in,
+    in the copy prefixes' shapes (:func:`_beside_reach`). Pure, for a thread: one pass over the enrollments, the size
+    of the commit. A table it reset is named whole by the reset, never here.
+
+    WHY the rows' prefixes and not their keys: the table's commit is ONE record, which names rows or prefixes, never
+    both, and only a record of prefixes has every copy hear the file's clears (``CollectionRegistry
+    ._apply_file_prefixes``).
+
+    :param enrolled: the transaction's enrollments
+    :ptype enrolled: Sequence[_Enrollment]
+    :param reaches: the key prefixes it deleted, by collection
+    :ptype reaches: Sequence[tuple[_PrefixSettling, Sequence[Mapping[str, str]]]]
+    :param copy_only: the copy prefixes, by table
+    :ptype copy_only: Mapping[str, _CopyOnly]
+    :param resets: the tables it reset
+    :ptype resets: frozenset[str]
+    :return: table -> its entry
+    :rtype: dict[str, CopyPrefixesEntry]
+    :raises DeltaFileRefusedError: when a table's writes reach no prefix (it wrote nothing of the table)
+    """
+    named = {table: held for table, held in copy_only.items() if table not in resets}
+    if not named:
+        return {}
+    beside = _beside_reach(enrolled, MappingProxyType(_copy_shapes(named)))
+    entries: dict[str, CopyPrefixesEntry] = {}
+    for table, held in named.items():
+        deleted = [
+            dict(prefix) for collection, prefixes in reaches if collection.table_name == table for prefix in prefixes
+        ]
+        reach = _with_rows_reach(held.collection, deleted, beside.reach.get(table, ()))
+        if not reach:
+            raise DeltaFileRefusedError(
+                f"{table}: the transaction dropped key prefixes from the copy only of a table it wrote nothing of; name "
+                f"them in the commit that writes the table, whose record names the prefixes its writes reach"
+            )
+        entries[table] = CopyPrefixesEntry(copy=[dict(prefix) for prefix in held.prefixes], reach=reach)
+    return entries
+
+
 def _commit_scopes(touched: frozenset[str], states: frozenset[str] | None) -> list[str]:
     """the scopes a commit with delta files names (``COMMIT_SCOPES_FIELD``): those its writes touched, and, when its
     files' rows said every state they are of (:meth:`~threetears.core.collections.delta_files.TableDelta.named_states`),
@@ -1807,6 +2069,7 @@ def _owed_and_states(
     reaches: Sequence[tuple[_PrefixSettling, Sequence[Mapping[str, str]]]],
     deltas: Mapping[str, TableDelta],
     resets: frozenset[str] = frozenset(),
+    copied: Mapping[str, int] = MappingProxyType({}),
 ) -> tuple[dict[str, TableDelta], frozenset[str] | None]:
     """:func:`_owed_deltas`, and every state the owed deltas' rows are of (None when any one's cannot be told). Pure,
     for a thread.
@@ -1819,11 +2082,13 @@ def _owed_and_states(
     :ptype deltas: Mapping[str, TableDelta]
     :param resets: the tables it reset that opt in to delta files, each owing the clear
     :ptype resets: frozenset[str]
+    :param copied: as :func:`_owed_deltas`
+    :ptype copied: Mapping[str, int]
     :return: the owed deltas, and their states
     :rtype: tuple[dict[str, TableDelta], frozenset[str] | None]
     :raises DeltaFileRefusedError: as :func:`_owed_deltas`
     """
-    owed = _owed_deltas(enrolled, reaches, deltas, resets)
+    owed = _owed_deltas(enrolled, reaches, deltas, resets, copied)
     states: frozenset[str] = frozenset()
     for delta in owed.values():
         named = delta.named_states()
@@ -1838,6 +2103,7 @@ def _owed_deltas(
     reaches: Sequence[tuple[_PrefixSettling, Sequence[Mapping[str, str]]]],
     deltas: Mapping[str, TableDelta],
     resets: frozenset[str] = frozenset(),
+    copied: Mapping[str, int] = MappingProxyType({}),
 ) -> dict[str, TableDelta]:
     """the delta each table that opts in owes a file for, checked whole: every key a write enrolled for the table is
     a row or delete marker some write recorded, and nothing was recorded that no write enrolled. Pure, for a thread.
@@ -1848,6 +2114,9 @@ def _owed_deltas(
     clear, so they are not counted. A reset recorded without its clear is refused: its record would name a file whose
     rows a reader applies over the old table.
 
+    A table it dropped key prefixes of from the copy only (``copied``) holds them among its file's prefixes, counted
+    beside the prefixes it deleted; such a table must also be written, or its record would name no reach.
+
     :param enrolled: the transaction's enrollments
     :ptype enrolled: Sequence[tuple[BaseCollection, Any, dict[str, Any] | None]]
     :param reaches: the key prefixes it deleted, by collection
@@ -1856,9 +2125,13 @@ def _owed_deltas(
     :ptype deltas: Mapping[str, TableDelta]
     :param resets: the tables it reset that opt in to delta files, each owing the clear
     :ptype resets: frozenset[str]
+    :param copied: table -> how many entries of its file's prefixes are prefixes dropped from the copy only
+        (:meth:`CallerTransaction.record_copy_only_prefixes`)
+    :ptype copied: Mapping[str, int]
     :return: table -> its delta, for each table that opts in
     :rtype: dict[str, TableDelta]
-    :raises DeltaFileRefusedError: when a table that opts in is not wholly recorded
+    :raises DeltaFileRefusedError: when a table that opts in is not wholly recorded, or a table is named copy prefixes
+        of and not written
     """
     for table in sorted(resets):
         if table not in deltas or deltas[table].prefixes != ({},):
@@ -1876,14 +2149,27 @@ def _owed_deltas(
     for collection, prefixes in reaches:
         if collection.writes_delta_files:
             reached[collection.table_name] = reached.get(collection.table_name, 0) + len(prefixes)
-    for table, count in reached.items():
+    counts = Counter(collection.table_name for collection, _, _ in enrolled if collection.writes_delta_files)
+    unwritten = sorted(
+        table for table in copied if table not in counts and table not in reached and table not in resets
+    )
+    if unwritten:
+        raise DeltaFileRefusedError(
+            f"{unwritten}: the transaction dropped key prefixes from the copy only of a table it wrote nothing of; name "
+            f"them in the commit that writes the table (the one whose rows make them obsolete), whose record names the "
+            f"prefixes its writes reach"
+        )
+    expected = {table: reached.get(table, 0) + copied.get(table, 0) for table in (*reached, *copied)}
+    for table in resets:
+        # a reset's clear holds every prefix: one dropped from the copy beside it adds no entry
+        expected.pop(table, None)
+    for table, count in expected.items():
         recorded = len(deltas[table].prefixes) if table in deltas else 0
         if recorded != count:
             raise DeltaFileRefusedError(
                 f"{table}: the transaction deleted {count} key prefixes of a table that opts in to delta files and "
                 f"recorded {recorded} for its file (record_prefixes); refused rather than committed without them"
             )
-    counts = Counter(collection.table_name for collection, _, _ in enrolled if collection.writes_delta_files)
     for table, count in counts.items():
         recorded = deltas[table].entries if table in deltas else 0
         if recorded != count:

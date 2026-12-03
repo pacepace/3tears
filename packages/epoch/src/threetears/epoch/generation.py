@@ -1310,6 +1310,7 @@ class EpochGenerationSource(_ChangeLogReading):
         keys_delta_file: str | None = None,
         owed_delta_file: str | None = None,
         owed_kind: OwedKind | None = None,
+        copy_prefixes: Sequence[Mapping[str, str]] | None = None,
     ) -> str:
         """append the epochs of one committed write: the rows it changed, the whole table, or keys unknown.
 
@@ -1379,6 +1380,10 @@ class EpochGenerationSource(_ChangeLogReading):
         :ptype owed_delta_file: str | None
         :param owed_kind: what the owed file holds (``cleared`` or ``keys``)
         :ptype owed_kind: OwedKind | None
+        :param copy_prefixes: a whole-table change's key prefixes dropped from the copy only
+            (:attr:`~threetears.core.collections.epoch_change.EpochChange.copy_prefixes`), beside ``prefixes`` and
+            ``delta_file``; requires ``rows=None``
+        :ptype copy_prefixes: Sequence[Mapping[str, str]] | None
         :return: the generation token the advance wrote
         :rtype: str
         :raises GenerationUnavailableError: when the epoch could not be appended
@@ -1427,6 +1432,7 @@ class EpochGenerationSource(_ChangeLogReading):
                         keys_delta_file=keys_delta_file,
                         owed_delta_file=owed_delta_file,
                         owed_kind=owed_kind,
+                        copy_prefixes=copy_prefixes,
                     ),
                 )
             ]

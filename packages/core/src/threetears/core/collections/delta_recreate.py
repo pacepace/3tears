@@ -253,6 +253,8 @@ class _Run:
     :ivar tokens: the records' epochs
     :ivar rows: every key the records name, in the order named
     :ivar prefixes: every key prefix they name, each once
+    :ivar copy_prefixes: every key prefix they name dropped from the copy only (``EpochChange.copy_prefixes``), each
+        once: cleared, never read
     :ivar keys_unknown: a record of the run lists no keys (a commit too big to list): its keys are only in the file
     :ivar bounded: every record of the commit is held (each part, :meth:`DeltaRecreator._run_of`); False when it may
         lack one
@@ -263,6 +265,7 @@ class _Run:
     prefixes: tuple[dict[str, str], ...]
     keys_unknown: bool
     bounded: bool
+    copy_prefixes: tuple[dict[str, str], ...] = ()
 
     @classmethod
     def of(cls, records: Sequence[EpochChange], *, bounded: bool) -> _Run:
@@ -276,14 +279,17 @@ class _Run:
         :rtype: _Run
         """
         prefixes: list[dict[str, str]] = []
+        copied: list[dict[str, str]] = []
         for record in records:
             prefixes.extend(dict(prefix) for prefix in record.prefixes or () if dict(prefix) not in prefixes)
+            copied.extend(dict(prefix) for prefix in record.copy_prefixes or () if dict(prefix) not in copied)
         return cls(
             tokens=tuple(record.token for record in records),
             rows=tuple(row for record in records for row in record.rows),
             prefixes=tuple(prefixes),
             keys_unknown=any(record.keys_unknown for record in records),
             bounded=bounded,
+            copy_prefixes=tuple(copied),
         )
 
 
@@ -922,7 +928,7 @@ class DeltaRecreator:
             why = f"key_not_in_file: {lacking} of the record's keys"
         if run.keys_unknown:
             return await self._recover(table, request, why)
-        delta, keys = await self._delta_from_l3(table, run.rows, run.prefixes)
+        delta, keys = await self._delta_from_l3(table, run.rows, run.prefixes, run.copy_prefixes)
         write_id = Path(request.file).stem
         # marked recreated (module docstring): a reader knows its delete flags are L3's at the rebuild; marked partial
         # too when the log could not show where the commit's records start or end
@@ -1516,10 +1522,18 @@ class DeltaRecreator:
         return _Outcome.RECOVERING
 
     async def _delta_from_l3(
-        self, table: FollowedTable, rows: Sequence[ChangedRow], prefixes: Sequence[Mapping[str, str]]
+        self,
+        table: FollowedTable,
+        rows: Sequence[ChangedRow],
+        prefixes: Sequence[Mapping[str, str]],
+        copy_prefixes: Sequence[Mapping[str, str]] = (),
     ) -> tuple[TableDelta, int]:
         """the change's rows as L3 holds them now: its prefixes' rows a page at a time, then its keys by key; a key L3
         no longer holds a delete marker.
+
+        The prefixes its commit dropped from the copy only (``copy_prefixes``) are cleared as the original file cleared
+        them, and nothing under them is read: L3 keeps every row under them, so a read would put back into every copy
+        the rows the commit let go (the owner's ruling of 2026-12-03 on the rows the copy's settle lets go).
 
         :param table: the table
         :ptype table: FollowedTable
@@ -1527,6 +1541,8 @@ class DeltaRecreator:
         :ptype rows: Sequence[ChangedRow]
         :param prefixes: the key prefixes they name, each once
         :ptype prefixes: Sequence[Mapping[str, str]]
+        :param copy_prefixes: the key prefixes they name dropped from the copy only, each once
+        :ptype copy_prefixes: Sequence[Mapping[str, str]]
         :return: the delta, and the keys read by key
         :rtype: tuple[TableDelta, int]
         """
@@ -1534,9 +1550,9 @@ class DeltaRecreator:
         every = [column.name for column in table.columns]
         delta = TableDelta(name=table.name, types=types, key=tuple(table.key))
         prefixes = [dict(prefix) for prefix in prefixes]
-        if prefixes:
-            # cleared before its rows, as the original file cleared them (decision 23)
-            delta.clears(prefixes)
+        if prefixes or copy_prefixes:
+            # cleared before its rows, as the original file cleared them (decision 23); the copy's own drops with them
+            delta.clears([*prefixes, *(dict(prefix) for prefix in copy_prefixes)])
         selected = ", ".join(quote_identifier(name) for name in types)
         for prefix in prefixes:
             # the rows L3 holds under the prefix, a page at a time by the key: an index of the key reads it, a range

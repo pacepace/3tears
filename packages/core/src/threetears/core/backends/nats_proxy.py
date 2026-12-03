@@ -60,6 +60,7 @@ from threetears.core.backends.broker_generation import (
     COMMIT_S_MAX_FIELD,
     COMMIT_S_MIN_FIELD,
     COMMIT_SCOPES_FIELD,
+    COPY_PREFIXES_FIELD,
     DELTA_FILES_FIELD,
     GENERATION_UNAVAILABLE_ERROR_CODE,
     GENERATIONS_FAILED_REPLY_FIELD,
@@ -72,6 +73,7 @@ from threetears.core.backends.broker_generation import (
     named_commit_s_max,
     named_commit_s_min,
     named_commit_scopes,
+    named_copy_prefixes,
     named_delta_files,
     note_load_answer,
     note_sent_request,
@@ -3329,6 +3331,11 @@ class _ProxyTransaction:
         if files:
             # saved before this commit; the broker names each in the epoch records it writes for the commit
             payload[DELTA_FILES_FIELD] = files
+            copied = named_copy_prefixes()
+            if copied:
+                # key prefixes the commit dropped from the copy only, and its writes' reach of each such table: the
+                # broker records each such table whole by them, running no statement for the copy prefixes
+                payload[COPY_PREFIXES_FIELD] = {table: dict(entry) for table, entry in copied.items()}
             scopes = named_commit_scopes()
             if scopes:
                 # the states the commit touched: a record the broker writes keys unknown names them, so a lost

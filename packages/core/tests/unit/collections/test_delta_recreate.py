@@ -259,6 +259,25 @@ class _Log:
             part=(0, 1),
         )
 
+    def copy_dropped(
+        self,
+        table: str,
+        prefixes: Sequence[Mapping[str, str]],
+        copy_prefixes: Sequence[Mapping[str, str]],
+        delta_file: str,
+    ) -> str:
+        """a commit that wrote rows under ``prefixes`` and dropped ``copy_prefixes`` from the copy only: one
+        whole-table record of its writes' reach, naming the copy's drops apart (``EpochChange.copy_prefixes``)."""
+        return self._record(
+            table,
+            whole_table=True,
+            rows=[],
+            prefixes=[dict(prefix) for prefix in prefixes],
+            copy_prefixes=[dict(prefix) for prefix in copy_prefixes],
+            delta_file=delta_file,
+            part=(0, 1),
+        )
+
     def intent(self, table: str, prefixes: Sequence[Mapping[str, str]], delta_file: str, writer: str) -> str:
         """a load's intent record: its file named unconfirmed, beside its loading writer's beat."""
         return self._record(
@@ -732,6 +751,77 @@ async def test_a_load_or_clear_whose_file_is_missing_is_recreated_with_l3s_rows_
     recreated = read_delta_file(_volume / name, table=_RESULTS)
     assert recreated.prefixes == ({"state": "IL"},)
     assert sorted(change.row["geo_id"] for change in recreated.changes) == [100, 101]
+
+
+class _RecordingL3(_L3):
+    """the writer's L3, keeping every statement and its parameters: what a rebuild read, and by what."""
+
+    def __init__(self, db: _Db) -> None:
+        super().__init__(db)
+        self.sent: list[tuple[str, tuple[Any, ...]]] = []
+
+    async def fetch(self, sql: str, *params: Any) -> list[dict[str, Any]]:
+        self.sent.append((sql, params))
+        return await super().fetch(sql, *params)
+
+
+def _copy_drop(world: _World, volume: Path) -> tuple[str, str]:
+    """the loader's shape: a commit that drops VA's rows from the copy only (L3 keeps them) and writes one new IL row,
+    its file clearing VA first, then the row; its record whole-table by IL (its row's reach) with VA named apart."""
+    world.db.insert(_RESULTS, [_row("IL", 100, 1, "new")])
+    delta = TableDelta(name=_RESULTS, types=_TYPES, key=_KEY)
+    delta.clears([{"state": "VA"}])
+    delta.rows([_row("IL", 100, 1, "new")], list(_NAMES))
+    name = write_delta_file(volume, delta, "copy-drop")
+    epoch = world.log.copy_dropped(_RESULTS, [{"state": "IL"}], [{"state": "VA"}], name)
+    world.lock.commit("state:VA", "state:IL")
+    return name, epoch
+
+
+def _held_states(world: _World) -> list[str]:
+    return sorted({row[0] for row in _copy(world.backend, _RESULTS)})
+
+
+async def test_a_copy_applies_a_drop_from_the_copy_only_from_its_file_and_reads_no_l3(_volume: Path) -> None:
+    """Flips if a copy following a commit that dropped a prefix from the copy only and wrote rows of the table (the
+    loader's shape) keeps a row under the dropped prefix, misses the commit's row, or reads L3 for either: the drop is
+    the file's clear, applied as any clear is, though L3 keeps every row under it."""
+    world = _world()
+    await _warmed(world)
+    _copy_drop(world, _volume)
+    assert await world.follower.catch_up()
+    assert _held_states(world) == ["IL"], "every VA row dropped from the copy"
+    assert sorted(row[1] for row in _copy(world.backend, _RESULTS)) == [0, 1, 2, 3, 4, 100]
+    assert world.copy_l3.statements == 0
+    assert len([row for row in world.db.held(_RESULTS) if row[0] == "VA"]) == 5, "L3 keeps every VA row"
+
+
+async def test_a_lost_file_of_a_drop_from_the_copy_only_is_rebuilt_clearing_it_and_reading_nothing_under_it(
+    _volume: Path,
+) -> None:
+    """Flips if the writer, rebuilding from L3 a lost file of a commit that dropped a prefix from the copy only, reads L3
+    under that prefix (L3 still holds every row there, so the rebuilt file would put them back into every copy), or
+    leaves its clear out (every copy waiting on the file would keep them). The commit's own reach is read as any clear's
+    is: the rows L3 holds under it now."""
+    world = _world()
+    await _warmed(world)
+    name, epoch = _copy_drop(world, _volume)
+    (_volume / name).unlink()
+    writer_l3 = _RecordingL3(world.db)
+    recreator = DeltaRecreator(_tables(), writer_l3, world.log, recovery=world.recovery, page_size=50)
+    async with serving_recreates(world.bus, _KEY_OF, recreator):
+        await world.follower.catch_up()
+        await asyncio.wait_for(_until(lambda: not world.follower.status().waiting_for_file), timeout=5)
+        assert await world.follower.catch_up()
+    assert writer_l3.sent, "the commit's own reach was read"
+    assert not any("VA" in params for _, params in writer_l3.sent), "nothing read under the copy's drop"
+    assert not any("VA" in str(param) for _, params in writer_l3.sent for param in params)
+    recreated = read_delta_file(_volume / name, table=_RESULTS)
+    assert sorted(prefix["state"] for prefix in recreated.prefixes) == ["IL", "VA"], "the drop cleared again"
+    assert {change.row["state"] for change in recreated.changes} == {"IL"}, "no VA row brought back"
+    assert _held_states(world) == ["IL"], "the copy keeps no VA row"
+    assert world.copy_l3.statements == 0
+    assert await world.recreator.recreate(_RESULTS, name, epoch) == "present"
 
 
 # --- the writer's side ---------------------------------------------------------------------------------------------

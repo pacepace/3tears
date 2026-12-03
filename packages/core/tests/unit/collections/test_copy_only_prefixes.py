@@ -1,0 +1,353 @@
+"""Rows dropped from the copy only (``CallerTransaction.record_copy_only_prefixes``; the owner's ruling of 2026-12-03 on
+the rows the copy's settle lets go): a writer names, inside its commit, key prefixes whose rows every copy drops while L3
+keeps them.
+
+The contract this pins:
+
+- the prefix is in the commit's delta file as a clear, with the scope its writer named, exactly as a key-prefix delete's
+  is; no statement is sent for it, and L3 is never read for it;
+- the table's epoch record names it apart from what L3 changed (``EpochChange.copy_prefixes``), whole-table by the
+  prefixes the commit's own writes of the table reach, beside the commit's file: the record a direct pool's settle
+  writes, and on the hub's broker the ``l3.tx.commit`` field the broker records it from (``COPY_PREFIXES_FIELD``);
+- the registry applies such a record from its file, so every copy is told the clear and then the file's keys;
+- refused: a table that does not opt in to delta files, a prefix named after the table's rows, a prefix off the key's
+  lead, a commit naming one of a table it wrote nothing of, and a record carrying one where no reader could apply it.
+"""
+
+from __future__ import annotations
+
+from collections.abc import AsyncIterator, Mapping, Sequence
+from contextlib import asynccontextmanager
+from datetime import datetime
+from pathlib import Path
+from typing import Any
+
+import pytest
+
+from threetears.core.backends.broker_generation import (
+    COPY_PREFIXES_FIELD,
+    CopyPrefixesEntry,
+    named_copy_prefixes,
+    naming_copy_prefixes,
+    read_copy_prefixes,
+)
+from threetears.core.collections import WRITE_GENERATION, CollectionRegistry
+from threetears.core.collections.caller_transaction import CallerTransaction
+from threetears.core.collections.delta_files import DeltaFileRefusedError, read_delta_key_rows
+from threetears.core.collections.epoch_change import (
+    ChangedRow,
+    EpochChange,
+    epoch_change_body,
+    read_epoch_change_body,
+)
+from threetears.core.collections.schema_backed import (
+    INT_TYPE,
+    STRING_TYPE,
+    Column,
+    TableSchema,
+    collection_for_schema,
+)
+from threetears.core.config import DefaultCoreConfig
+from threetears.core.entities.base import BaseEntity
+from threetears.core.testing.l1_tables import TEST_L1_TABLE
+
+from packages.core.tests.durable_support import ConnOnlyPool
+
+pa = pytest.importorskip("pyarrow")
+
+_TABLE = "ap_results"
+_FILE = "ap_results/0123456789abcdef0123456789abcdef.arrow"
+
+
+def _schema(*, opted_in: bool = True) -> TableSchema:
+    """AP results as reports keeps them: keyed by the race, its state in a row column outside the key."""
+    return TableSchema(
+        name=_TABLE,
+        primary_key=("office_key", "candidate"),
+        columns=[
+            Column("office_key", STRING_TYPE),
+            Column("candidate", STRING_TYPE),
+            Column("join_state_code", STRING_TYPE),
+            Column("votes", INT_TYPE, nullable=True),
+        ],
+        l1_eviction=TEST_L1_TABLE,
+        delta_files=opted_in,
+        delta_scope="join_state_code" if opted_in else None,
+    )
+
+
+class _Row(BaseEntity):
+    primary_key_field = "candidate"
+
+
+class _Source:
+    """a direct pool's generation source: records each advance's change as the record it writes."""
+
+    def __init__(self) -> None:
+        self.changes: list[EpochChange] = []
+
+    async def current(self, table_name: str) -> str:
+        return f"inc:{len(self.changes)}"
+
+    async def advance(self, table_name: str) -> str:
+        return f"inc:{len(self.changes) + 1}"
+
+    async def advance_with_change(
+        self,
+        table_name: str,
+        rows: Sequence[ChangedRow] | None,
+        *,
+        keys_unknown: bool = False,
+        tenant: str | None = None,
+        partition: Mapping[str, str] | None = None,
+        noted_between: tuple[datetime, datetime] | None = None,
+        prefixes: Sequence[Mapping[str, str]] | None = None,
+        reason: str | None = None,
+        delta_file: str | None = None,
+        copy_prefixes: Sequence[Mapping[str, str]] | None = None,
+    ) -> str:
+        token = f"inc:{len(self.changes) + 1}"
+        self.changes.append(
+            EpochChange(
+                table=table_name,
+                token=token,
+                whole_table=rows is None and not keys_unknown,
+                keys_unknown=keys_unknown,
+                rows=list(rows) if rows is not None else [],
+                partition=dict(partition) if partition else None,
+                prefixes=[dict(prefix) for prefix in prefixes] if prefixes else None,
+                reason=reason,
+                delta_file=delta_file,
+                copy_prefixes=[dict(prefix) for prefix in copy_prefixes] if copy_prefixes else None,
+            )
+        )
+        return token
+
+
+class _Conn:
+    """a caller's connection that keeps every statement it is sent, and what the commit named of copy prefixes (what
+    its ``l3.tx.commit`` would carry on the hub's broker)."""
+
+    def __init__(self) -> None:
+        self.statements: list[str] = []
+        self.committed_with: list[dict[str, CopyPrefixesEntry]] = []
+
+    @asynccontextmanager
+    async def _transaction(self) -> AsyncIterator[None]:
+        yield
+        self.committed_with.append(named_copy_prefixes())
+
+    def transaction(self, **options: Any) -> Any:
+        return self._transaction()
+
+    async def execute(self, sql: str, *params: Any) -> str:
+        self.statements.append(sql)
+        return "INSERT 0 1"
+
+
+def _results(*, opted_in: bool = True) -> tuple[Any, _Source]:
+    source, registry = _Source(), CollectionRegistry()
+    registry.set_generation_source(source)
+    base = collection_for_schema(_schema(opted_in=opted_in), entity_class=_Row)
+    results = type("_ApResults", (base,), {"write_generation": WRITE_GENERATION})(registry, DefaultCoreConfig(), None)
+    results.l3_pool = ConnOnlyPool()
+    return results, source
+
+
+_WRITTEN = [{"office_key": "VA-G", "candidate": "c9", "join_state_code": "VA", "votes": 3}]
+
+
+async def test_a_copy_only_prefix_is_in_the_file_and_the_record_with_its_scope_and_sends_no_statement(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Flips if a prefix dropped from the copy only reaches L3 (any statement but the commit's own row), leaves its
+    file or its scope out of the commit's delta file, or the table's record does not name it apart from what L3 changed
+    (``copy_prefixes``), whole-table by the prefix the commit's own row reaches, beside the commit's file: every copy
+    would keep the rows the commit let go, and a rebuild from L3 could not tell the two kinds apart."""
+    monkeypatch.setenv("THREETEARS_DELTA_FILES_DIR", str(tmp_path))
+    results, source = _results()
+    conn = _Conn()
+    async with CallerTransaction(conn) as transaction:
+        transaction.record_copy_only_prefixes(results, [{"office_key": "VA-S"}], scope="VA")
+        await results.save_rows(_WRITTEN, conn=conn)
+    assert len(conn.statements) == 1 and not any(word in conn.statements[0].upper() for word in ("DELETE", "SELECT")), (
+        "the commit's own row is its one statement: nothing is deleted or read for the copy's drop"
+    )
+    file = transaction.delta_files[_TABLE]
+    read = read_delta_key_rows(tmp_path / file, state_column="join_state_code", table=_TABLE)
+    assert read.prefixes.to_pylist() == [
+        {"office_key": "VA-S", "candidate": None, "_3tears_prefix_width": 1, "_3tears_prefix_scope": "VA"}
+    ]
+    assert [(row["office_key"], row["candidate"]) for row in read.rows.to_pylist()] == [("VA-G", "c9")]
+    (record,) = source.changes
+    assert record.whole_table and record.rows == []
+    assert record.prefixes == [{"office_key": "VA-G"}], "the reach of the commit's own row, in the copy prefix's shape"
+    assert record.copy_prefixes == [{"office_key": "VA-S"}]
+    assert record.delta_file == file
+
+
+async def test_the_commit_names_the_broker_its_copy_prefixes_and_their_reach(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Flips if a commit naming copy prefixes does not hand the hub's broker (its ``l3.tx.commit``, which carries what
+    the commit names) the prefixes and the reach of its own writes of the table: the broker could not write the record
+    every copy hears the clear from. A commit naming none names nothing."""
+    monkeypatch.setenv("THREETEARS_DELTA_FILES_DIR", str(tmp_path))
+    results, _ = _results()
+    conn = _Conn()
+    rows = [*_WRITTEN, {"office_key": "VA-H", "candidate": "c1", "join_state_code": "VA", "votes": 1}]
+    async with CallerTransaction(conn) as transaction:
+        transaction.record_copy_only_prefixes(results, [{"office_key": "VA-S"}, {"office_key": "VA-T"}], scope="VA")
+        await results.save_rows(rows, conn=conn)
+    assert conn.committed_with == [
+        {
+            _TABLE: {
+                "copy": [{"office_key": "VA-S"}, {"office_key": "VA-T"}],
+                "reach": [{"office_key": "VA-G"}, {"office_key": "VA-H"}],
+            }
+        }
+    ]
+    assert read_copy_prefixes(conn.committed_with[0]) == conn.committed_with[0], "the broker's reader takes it as sent"
+    plain = _Conn()
+    async with CallerTransaction(plain):
+        await results.save_rows(_WRITTEN, conn=plain)
+    assert plain.committed_with == [{}]
+
+
+async def test_a_copy_only_prefix_is_refused_where_no_file_or_record_could_carry_it(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Flips if a prefix dropped from the copy only is taken for a table that does not opt in to delta files (no file
+    would clear it), after the table's rows in the transaction (a file's clears apply before its rows, so it would clear
+    them), off the key's lead, or in a commit that writes nothing of the table (its record would name no reach, which
+    every older reader takes as the whole table). Each refusal sends no statement."""
+    monkeypatch.setenv("THREETEARS_DELTA_FILES_DIR", str(tmp_path))
+    plain, _ = _results(opted_in=False)
+    conn = _Conn()
+    async with CallerTransaction(conn) as transaction:
+        with pytest.raises(ValueError, match="does not opt in to delta files"):
+            transaction.record_copy_only_prefixes(plain, [{"office_key": "VA-S"}])
+    results, source = _results()
+    conn = _Conn()
+    with pytest.raises(ValueError, match="cleared after rows"):
+        async with CallerTransaction(conn) as transaction:
+            await results.save_rows(_WRITTEN, conn=conn)
+            transaction.record_copy_only_prefixes(results, [{"office_key": "VA-S"}], scope="VA")
+    conn = _Conn()
+    with pytest.raises(ValueError, match="not a key prefix"):
+        async with CallerTransaction(conn) as transaction:
+            transaction.record_copy_only_prefixes(results, [{"candidate": "c9"}])
+    conn = _Conn()
+    with pytest.raises(DeltaFileRefusedError, match="wrote nothing of"):
+        async with CallerTransaction(conn) as transaction:
+            transaction.record_copy_only_prefixes(results, [{"office_key": "VA-S"}], scope="VA")
+    assert conn.statements == [] and conn.committed_with == []
+    assert all(record.copy_prefixes is None for record in source.changes)
+
+
+def test_the_record_stores_its_copy_prefixes_apart_and_refuses_them_where_no_reader_could_apply_them() -> None:
+    """Flips if a record's copy prefixes are not stored and read back apart from its key prefixes (a rebuild from L3
+    would read the rows the commit let go), or are taken on a record no copy hears a file's clears from: one naming no
+    key prefix (every older reader takes it as the whole table), no file of its own, or a keyed record."""
+    body = epoch_change_body(
+        _TABLE, None, prefixes=[{"office_key": "VA-G"}], delta_file=_FILE, copy_prefixes=[{"office_key": "VA-S"}]
+    )
+    record = read_epoch_change_body(body, _TABLE, "inc:4")
+    assert record.prefixes == [{"office_key": "VA-G"}] and record.copy_prefixes == [{"office_key": "VA-S"}]
+    plain = epoch_change_body(_TABLE, None, prefixes=[{"office_key": "VA-G"}], delta_file=_FILE)
+    assert b"copy_prefixes" not in plain, "a record naming none is stored as before"
+    for fields, match in (
+        ({"prefixes": None}, "beside the key prefixes"),
+        ({"delta_file": None}, "beside its own delta file"),
+        ({"copy_prefixes": [{}]}, "each naming at least one column"),
+    ):
+        named: dict[str, Any] = {
+            "prefixes": [{"office_key": "VA-G"}],
+            "delta_file": _FILE,
+            "copy_prefixes": [{"office_key": "VA-S"}],
+            **fields,
+        }
+        with pytest.raises(ValueError, match=match):
+            epoch_change_body(_TABLE, None, **named)
+    with pytest.raises(ValueError, match="beside the key prefixes"):
+        EpochChange(
+            table=_TABLE,
+            token="inc:5",
+            rows=[ChangedRow(ids=["VA-G", "c9"])],
+            delta_file=_FILE,
+            copy_prefixes=[{"office_key": "VA-S"}],
+        )
+    with pytest.raises(ValueError, match="beside its own delta file"):
+        EpochChange(
+            table=_TABLE,
+            token="inc:6",
+            whole_table=True,
+            prefixes=[{"office_key": "VA-G"}],
+            delta_file=_FILE,
+            delta_file_unconfirmed=True,
+            copy_prefixes=[{"office_key": "VA-S"}],
+        )
+
+
+@pytest.mark.parametrize(
+    ("value", "match"),
+    [
+        ([], "not a map"),
+        ({_TABLE: {"copy": [{"office_key": "VA-S"}]}}, "exactly copy and reach"),
+        ({_TABLE: {"copy": [], "reach": [{"office_key": "VA-G"}]}}, "no copy prefix"),
+        ({_TABLE: {"copy": [{"office_key": "VA-S"}], "reach": []}}, "no reach prefix"),
+        ({_TABLE: {"copy": [{"office_key": 7}], "reach": [{"office_key": "VA-G"}]}}, "columns as text"),
+        ({_TABLE: {"copy": [{}], "reach": [{"office_key": "VA-G"}]}}, "columns as text"),
+    ],
+)
+def test_the_broker_s_reader_refuses_a_field_it_could_not_record(value: Any, match: str) -> None:
+    """Flips if the broker's reader of ``COPY_PREFIXES_FIELD`` takes a shape it could not record exactly: a table named
+    with no copy prefix or no reach, or a prefix that is not columns as text."""
+    with pytest.raises(ValueError, match=match):
+        read_copy_prefixes(value)
+
+
+def test_the_field_is_named_on_the_wire_as_the_hub_reads_it() -> None:
+    """Flips if the request field's name changes under the hub, which imports it."""
+    assert COPY_PREFIXES_FIELD == "copy_prefixes"
+    with naming_copy_prefixes({_TABLE: CopyPrefixesEntry(copy=[{"a": "1"}], reach=[{"a": "2"}])}):
+        assert named_copy_prefixes() == {_TABLE: {"copy": [{"a": "1"}], "reach": [{"a": "2"}]}}
+    assert named_copy_prefixes() == {}
+
+
+class _Told:
+    """a derived cache taking files (a copy), recording what the registry told it."""
+
+    def __init__(self, registry: CollectionRegistry) -> None:
+        self.said: list[tuple[str, Any]] = []
+        registry.register_derived_cache(
+            _TABLE,
+            on_row=lambda message: self.said.append(("row", message.ids)),
+            on_table_dropped=lambda: self.said.append(("dropped", None)),
+            on_partition=lambda partition: self.said.append(("partition", dict(partition))),
+            on_file_prefixes=lambda prefixes, epoch: self.said.append(
+                ("cleared", ([dict(p) for p in prefixes], epoch))
+            ),
+            on_keys=lambda keys, epoch: self.said.append(("keys", (keys.num_rows, epoch))),
+        )
+
+
+async def test_every_copy_hears_the_clear_then_the_rows_the_same_commit_wrote(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Flips if a copy following the record of a commit that dropped a prefix from the copy only and appended rows of
+    the table (the loader's shape: the prefixes named first, then the rows) is not told the clear and then the
+    commit's keys at the commit's epoch, from the file, or is told a partition to read again from L3 (which would put
+    the dropped rows back)."""
+    monkeypatch.setenv("THREETEARS_DELTA_FILES_DIR", str(tmp_path))
+    results, source = _results()
+    conn = _Conn()
+    async with CallerTransaction(conn) as transaction:
+        transaction.record_copy_only_prefixes(results, [{"office_key": "VA-S"}], scope="VA")
+        await results.save_rows(_WRITTEN, conn=conn)
+    (record,) = source.changes
+    follower = CollectionRegistry()
+    copy = _Told(follower)
+    await follower.apply_epoch_change(record)
+    assert copy.said == [("cleared", ([{"office_key": "VA-S"}], record.token)), ("keys", (1, record.token))]
+    assert transaction.delta_files[_TABLE] == record.delta_file

@@ -38,6 +38,35 @@ key. The newest model is one row read by key.
 
 **Upgrade:** none. A table that does not declare `across_scopes` behaves as before.
 
+### core, epoch: copy-only prefixes: rows dropped from the copies and the fold, kept in L3
+
+**New:** `CallerTransaction.record_copy_only_prefixes(collection, prefixes, *, scope=None)`. A writer names key
+prefixes whose rows its copies and the fold drop while L3 keeps them (the owner's ruling of 2026-12-03, "rows the
+settle lets go", option A). It runs no statement: the prefixes go into the table's delta file as clears (with the
+scope, as `delete_prefixes(delta_scope=)` writes one) and onto the commit's record in its own field,
+`EpochChange.copy_prefixes` (`WholeReach.copy_prefixes`). Call it before the table's rows, in a transaction that
+writes rows of the table and saves a delta file; a commit naming copy prefixes of a table it wrote nothing of is
+refused (`DeltaFileRefusedError`), as is a cleanup transaction and a table not opted into delta files. The record is
+a whole-table prefix record: its `prefixes` are the reach of the commit's writes (the written rows' prefixes, in the
+copy prefixes' shapes), and `copy_prefixes` beside them. Copies take the clears from the file (`on_file_prefixes`)
+before the rows. A file rebuilt from L3 (`delta_recreate`) clears the copy prefixes and reads nothing under them; it
+reads only the reach. Measured at night size (1,000,000 rows, a race dropped from the copy beside 5 changed keys):
+1 L3 statement, 1 file and 5 key rows read, 1 list block read, 1 cut takes the clear.
+
+The broker carries them: `threetears.core.backends.broker_generation.COPY_PREFIXES_FIELD` (`"copy_prefixes"`), its
+entry `CopyPrefixesEntry` (`copy`, `reach`: prefixes as text maps), `read_copy_prefixes` (checks a commit's field),
+and `naming_copy_prefixes` / `named_copy_prefixes` (the commit's field while it is sent). The record writers take
+`copy_prefixes=`: `advance_for_write`, `advance_recording`, `epoch_change_body`, the epoch package's
+`advance_with_change` and `SchemaBackedCollection.settle_prefixes`.
+
+**Consumers (reports):** the loader names the runs a new run makes obsolete with `record_copy_only_prefixes`, and
+retires the settle's own let-go of them. **Consumers (the hub):** the broker reads `COPY_PREFIXES_FIELD` off a
+commit and writes one whole-table record for the table: `prefixes` its deleted prefixes then each `reach` prefix,
+`copy_prefixes` the entry's `copy`, the commit's delta file. The browser-facing file-set format and the shared
+vectors `file_set_clears_vectors` are unchanged.
+
+**Upgrade:** none. A record without the field reads as before.
+
 ### core: a running writer that hears a reset naming no file fails its fold as the start does
 
 **Changed:** a running writer's delta list walk (`DeltaFolds`) that meets a whole-table reset record naming no file
