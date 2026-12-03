@@ -162,7 +162,9 @@ is handed to a recovery, as a lost file, and the round of the rest is tried agai
 failing round was tried commit after commit, each a worker round and an ERROR with its traceback, and the doubling wait
 did nothing. No fold round is now tried until the wait ends, however often it is poked; what is told meanwhile joins
 the round tried then. A rebuild, a recovery or a start's walk still runs during the wait. `DeltaFolds(retry_sleep=)`
-sets how the wait is slept (`asyncio.sleep` by default).
+sets how the wait is slept (`asyncio.sleep` by default). **Changed:** `DeltaFolds.fold_open` answers False while that
+wait runs: its asks are queued, not folded, and join the round tried once the wait ends; it used to answer True with
+nothing folded.
 
 **Fixed:** a delta file on the volume whose bytes are damaged (a checksum that does not hold, no checksum trailer, Arrow
 refusing bytes whose checksum holds) failed every round the same way, and one round folds every table, so one such file
@@ -170,6 +172,11 @@ stopped every opted-in table's fold. The round's failure now names the file, and
 the lost-file recovery by key, as it does a file gone from the volume, counted by
 `delta_fold_unreadable_files_total{table}`; the rest is folded. A volume error carrying an errno (EIO, ESTALE, a mount
 gone) is not the file's damage: the round keeps every file, waits and is tried again.
+
+**Fixed:** a failed round's check of which files the volume still has read any volume error (EIO, ESTALE) as "gone", so
+during an outage every file of the round was handed to a recovery by key, an L3 read for a file still there. Only "no
+such file" is gone now; any other error hands nothing on, and the round takes its wait. A writer's start whose walk
+of the epoch log meets such an error raises it, where it used to leave the file out of the files it folds.
 
 **Fixed:** a rebuild of fulls from L3 that failed on one table's read cleared every file it had staged, and the next
 try read every table again. A table read whole before the failure now keeps its files, and the next try publishes it
