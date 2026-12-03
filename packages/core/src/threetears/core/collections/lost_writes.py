@@ -68,7 +68,7 @@ from __future__ import annotations
 import asyncio
 import json
 import time
-from collections.abc import Callable, Iterable, Mapping, Sequence
+from collections.abc import Awaitable, Callable, Iterable, Mapping, Sequence
 from contextlib import AbstractAsyncContextManager
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
@@ -416,7 +416,7 @@ async def _announce_table_window(
     until: datetime,
     relations: Sequence[RestoredTable],
     schema: str | None = None,
-    owed: Callable[[RestoredTable], bool] | None = None,
+    owed: Callable[[RestoredTable], Awaitable[bool]] | None = None,
 ) -> _TableAnnounced:
     """advance ``table`` once for each change its rows stamped in the window name; nothing when there are none. Each
     relation of the name (one a schema holding it) is read and recorded on its own (module docstring, "One relation at
@@ -438,7 +438,7 @@ async def _announce_table_window(
     :ptype schema: str | None
     :param owed: whether a relation's owner writes owed files: each advance of a relation it answers yes for names one
         (module docstring), whole changes first; ``None`` names none
-    :ptype owed: Callable[[RestoredTable], bool] | None
+    :ptype owed: Callable[[RestoredTable], Awaitable[bool]] | None
     :return: what was recorded
     :rtype: _TableAnnounced
     :raises GenerationUnavailableError: when an advance failed; the advances before it stand
@@ -453,7 +453,7 @@ async def _announce_table_window(
             relation=relation,
             since=since,
             until=until,
-            owed=owed is not None and owed(relation),
+            owed=owed is not None and await owed(relation),
             tokens=tokens,
             records=records,
         )
@@ -567,7 +567,7 @@ async def announce_window(
     why: str,
     schema: str | None = None,
     tables: Mapping[str, tuple[RestoredTable, ...]] | None = None,
-    owners_write_owed: Callable[[RestoredTable], bool] | None = None,
+    owners_write_owed: Callable[[RestoredTable], Awaitable[bool]] | None = None,
 ) -> _WindowAnnounced:
     """advance every switched table the window's change notes name, each from its own notes.
 
@@ -595,7 +595,7 @@ async def announce_window(
         advances name them. Asked with each relation as its restore declaration names it (schema, table, tenancy),
         never the bare name; the pool is one database, so the gate is built for it. ``None``, the default, names none
         (today's records)
-    :ptype owners_write_owed: Callable[[RestoredTable], bool] | None
+    :ptype owners_write_owed: Callable[[RestoredTable], Awaitable[bool]] | None
     :return: what was done
     :rtype: _WindowAnnounced
     """
@@ -805,7 +805,7 @@ class WriteBackstop:
     :param owners_write_owed: whether a relation's owner declared it writes owed files, so a window's advances of it
         name them (:func:`announce_window`): asked with the relation (schema, table, tenancy) of this database;
         ``None``, the default, names none (today's records)
-    :ptype owners_write_owed: Callable[[RestoredTable], bool] | None
+    :ptype owners_write_owed: Callable[[RestoredTable], Awaitable[bool]] | None
     """
 
     def __init__(
@@ -821,7 +821,7 @@ class WriteBackstop:
         beat_seconds: float = _BEAT_SECONDS,
         stale_seconds: float = _STALE_SECONDS,
         clock: Callable[[], float] = time.time,
-        owners_write_owed: Callable[[RestoredTable], bool] | None = None,
+        owners_write_owed: Callable[[RestoredTable], Awaitable[bool]] | None = None,
     ) -> None:
         if stale_seconds <= beat_seconds:
             raise ValueError("a writer is stale only after more than one beat was missed")

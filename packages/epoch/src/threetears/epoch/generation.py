@@ -986,8 +986,48 @@ def _owing(body: bytes, table: str) -> bytes:
     return body[:-1] + b',"owed_delta_file":' + named + b',"owed_kind":"' + OWED_KEYS.encode() + b'"}'
 
 
+def _owner_reads_change(change: NotedChange) -> RestoredTable | None:
+    """the relation an owner is asked about for ``change``: its declared relation when the change goes under a key the
+    owner's own reader reads (:func:`~threetears.core.tenancy.owner_reads`), else ``None`` (no owner is asked).
+
+    :param change: the change
+    :ptype change: NotedChange
+    :return: the relation to ask about, or None
+    :rtype: RestoredTable | None
+    """
+    declared = change.declared
+    if declared is None or not owner_reads(declared.schema, declared.tenancy, change.tenant):
+        return None
+    return declared
+
+
+async def _ask_owners(
+    changes: Sequence[NotedChange],
+    owed: Callable[[RestoredTable], Awaitable[bool]] | None,
+    answers: dict[RestoredTable, bool],
+) -> None:
+    """ask the owners' gate about each relation of ``changes`` not yet asked, once a relation: never a row or a record
+    (the hub answers by one keyed read, its primary key). The answers are kept in ``answers`` for the whole restore.
+
+    :param changes: the changes about to be recorded
+    :ptype changes: Sequence[NotedChange]
+    :param owed: whether a relation's owner declared it writes owed files; ``None`` asks nothing
+    :ptype owed: Callable[[RestoredTable], Awaitable[bool]] | None
+    :param answers: each relation already asked, with its answer; added to (function-local to the restore)
+    :ptype answers: dict[RestoredTable, bool]
+    :return: nothing
+    :rtype: None
+    """
+    if owed is None:
+        return
+    for change in changes:
+        relation = _owner_reads_change(change)
+        if relation is not None and relation not in answers:
+            answers[relation] = await owed(relation)
+
+
 def _restored_records(
-    changes: Sequence[NotedChange], database: str | None, owed: Callable[[RestoredTable], bool] | None = None
+    changes: Sequence[NotedChange], database: str | None, owing: Mapping[RestoredTable, bool] | None = None
 ) -> list[tuple[str, bytes]]:
     """the records a restore of ``changes`` appends: per table its row runs within the record bound (or the records
     the keeper's worker already wrote of them), or the whole table.
@@ -1010,22 +1050,18 @@ def _restored_records(
     :ptype changes: Sequence[NotedChange]
     :param database: the database whose notes they are, named on each record (the worker's bodies name it already)
     :ptype database: str | None
-    :param owed: whether a relation's owner declared it writes owed files; ``None``, the default, names none
-    :ptype owed: Callable[[RestoredTable], bool] | None
+    :param owing: each relation's owner's answer, asked before (:func:`_ask_owners`, once a relation); ``None``, the
+        default, names none
+    :ptype owing: Mapping[RestoredTable, bool] | None
     :return: ``(key, body)`` per record
     :rtype: list[tuple[str, bytes]]
     """
     records: list[tuple[str, bytes]] = []
     for change in changes:
-        declared = change.declared
         # only a record under a key the owner's own reader reads (owner_reads): it writes the file from that record
         # alone, and a record under any other key is the one recorded before owed files (it names none)
-        owes = (
-            owed is not None
-            and declared is not None
-            and owner_reads(declared.schema, declared.tenancy, change.tenant)
-            and owed(declared)
-        )
+        relation = _owner_reads_change(change)
+        owes = owing is not None and relation is not None and owing.get(relation, False)
         if change.whole_table:
             prefixes = list(change.prefixes) or None
             kind = _owed_whole(change) if owes else None
@@ -1114,7 +1150,7 @@ class EpochGenerationSource(_ChangeLogReading):
         restored_from_l3: bool = False,
         restore_wait: timedelta = _RESTORE_WAIT,
         database: str | None = None,
-        owners_write_owed: Callable[[RestoredTable], bool] | None = None,
+        owners_write_owed: Callable[[RestoredTable], Awaitable[bool]] | None = None,
     ) -> None:
         """capture the client; no I/O.
 
@@ -1135,7 +1171,7 @@ class EpochGenerationSource(_ChangeLogReading):
             (:data:`~threetears.core.collections.table_restore.RestoredTable`: schema, table, tenancy), since owners
             keep their tables in schemas of their own and two may name a table alike; the source writes one
             database, so the gate is built for it. ``None``, the default, names none (today's records)
-        :ptype owners_write_owed: Callable[[RestoredTable], bool] | None
+        :ptype owners_write_owed: Callable[[RestoredTable], Awaitable[bool]] | None
         :return: nothing
         :rtype: None
         """
@@ -1660,8 +1696,11 @@ class EpochGenerationSource(_ChangeLogReading):
         :raises GenerationUnavailableError: when the log cannot be written
         """
         budget = None if not state.max_bytes else state.max_bytes * RESTORE_BUDGET_RATIO - state.bytes
+        # each relation's owner is asked once for the whole restore, before its records are built
+        owing: dict[RestoredTable, bool] = {}
         if isinstance(changes, Sequence):
-            needed = _restored_bytes(_restored_records(changes, self._database, self._owners_write_owed))
+            await _ask_owners(changes, self._owners_write_owed, owing)
+            needed = _restored_bytes(_restored_records(changes, self._database, owing))
             if budget is not None and needed > budget:
                 raise RestoreTooLargeError(
                     f"the restore of {lost!r} needs {needed} bytes and the log holds {state.bytes} of "
@@ -1672,7 +1711,8 @@ class EpochGenerationSource(_ChangeLogReading):
         used = 0
         try:
             async for change in _each(changes):
-                for key, body in _restored_records([change], self._database, self._owners_write_owed):
+                await _ask_owners([change], self._owners_write_owed, owing)
+                for key, body in _restored_records([change], self._database, owing):
                     used += _restored_bytes([(key, body)])
                     if budget is not None and used > budget:
                         raise RestoreTooLargeError(

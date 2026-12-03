@@ -7,8 +7,9 @@ log read the whole table for a load that reached one state. These pin what the r
 
 from __future__ import annotations
 
+import asyncio
 import json
-from collections.abc import Callable
+from collections.abc import Awaitable, Callable
 from dataclasses import replace
 from typing import Any, Final
 
@@ -58,8 +59,18 @@ _B: Final = _relation(_OWNER_B)
 _A_KEY: Final = schema_tenant(_OWNER_A)
 
 
-def _a_declares(relation: RestoredTable) -> bool:
-    return relation.schema == _OWNER_A
+class _Gate:
+    """the owners' gate as the hub answers it (awaited: one keyed read a relation), each relation it was asked about
+    kept in order."""
+
+    def __init__(self, answer: Callable[[RestoredTable], bool]) -> None:
+        self._answer = answer
+        self.asked: list[RestoredTable] = []
+
+    async def __call__(self, relation: RestoredTable) -> bool:
+        self.asked.append(relation)
+        await asyncio.sleep(0)
+        return self._answer(relation)
 
 
 @pytest.fixture(autouse=True)
@@ -67,7 +78,9 @@ def _namespace() -> None:
     set_default_namespace("restoredreach")
 
 
-async def _restored(change: NotedChange, owed: Callable[[RestoredTable], bool] | None = None) -> list[EpochChange]:
+async def _restored(
+    change: NotedChange, owed: Callable[[RestoredTable], Awaitable[bool]] | None = None
+) -> list[EpochChange]:
     """what a restore of ``change`` appends to the new log, record by record."""
     bus = FakeNatsClient()
     source = EpochGenerationSource(bus, owners_write_owed=owed)
@@ -126,10 +139,8 @@ class TestARestoreOfAnOwnerThatWritesOwedFilesNamesOne:
     writes by key, so a follower of the restored log never meets keys unknown or reloads; with no declaration, today's
     records."""
 
-    @pytest.mark.parametrize("owed", [None, lambda relation: False])
-    async def test_an_owner_that_declared_nothing_gets_today_s_records(
-        self, owed: Callable[[RestoredTable], bool] | None
-    ) -> None:
+    @pytest.mark.parametrize("answer", [None, "no"])
+    async def test_an_owner_that_declared_nothing_gets_today_s_records(self, answer: str | None) -> None:
         """Flips if a restore names an owed file for a table whose owner never writes one (its readers would wait on
         it for ever)."""
         for change in (
@@ -137,14 +148,17 @@ class TestARestoreOfAnOwnerThatWritesOwedFilesNamesOne:
             NotedChange(table=_TABLE, rows=(ChangedRow(ids=["r1", "1"]),), declared=_A),
             NotedChange(table=_TABLE, bodies=(epoch_change_body(_TABLE, [ChangedRow(ids=["r1", "1"])]),), declared=_A),
         ):
+            owed = None if answer is None else _Gate(lambda relation: False)
             [record] = await _restored(change, owed)
             assert record.delta_file is None and record.delta_file_owed is None
+            # under ``_all``, a key a schema table's owner never reads: no owner is asked
+            assert owed is None or owed.asked == [], "no owner asked of a key it never reads"
 
     async def test_a_reset_owes_the_clear_alone(self) -> None:
         """Flips if a restored reset, its marker saying reset, owes anything but the clear alone."""
         [record] = await _restored(
             NotedChange(table=_TABLE, tenant=_A_KEY, whole_table=True, reason=RESET_REASON, declared=_A),
-            lambda relation: True,
+            _Gate(lambda relation: True),
         )
         assert record.reason == RESET_REASON and record.delta_file_owed == "cleared" and record.delta_file_unconfirmed
         assert str(record.delta_file).startswith(f"{_TABLE}/owed-")
@@ -152,7 +166,7 @@ class TestARestoreOfAnOwnerThatWritesOwedFilesNamesOne:
     async def test_a_whole_note_naming_no_reach_owes_nothing(self) -> None:
         """Flips if the plain whole table (notes naming no reach) is given an owed file no kind describes."""
         [record] = await _restored(
-            NotedChange(table=_TABLE, tenant=_A_KEY, whole_table=True, declared=_A), lambda relation: True
+            NotedChange(table=_TABLE, tenant=_A_KEY, whole_table=True, declared=_A), _Gate(lambda relation: True)
         )
         assert record.delta_file is None and record.delta_file_owed is None
 
@@ -162,18 +176,18 @@ class TestARestoreOfAnOwnerThatWritesOwedFilesNamesOne:
         prefixes = ({"race": "r1"},)
         [load] = await _restored(
             NotedChange(table=_TABLE, tenant=_A_KEY, whole_table=True, prefixes=prefixes, declared=_A),
-            lambda relation: True,
+            _Gate(lambda relation: True),
         )
         assert load.prefixes == [{"race": "r1"}] and load.delta_file_owed == "keys"
         rows = tuple(ChangedRow(ids=[f"r{i}" + "x" * 300, str(i)]) for i in range(2_000))
-        records = await _restored(
-            NotedChange(table=_TABLE, tenant=_A_KEY, rows=rows, declared=_A), lambda relation: True
-        )
+        gate = _Gate(lambda relation: True)
+        records = await _restored(NotedChange(table=_TABLE, tenant=_A_KEY, rows=rows, declared=_A), gate)
         assert len(records) > 1 and all(record.delta_file_owed == "keys" for record in records)
+        assert gate.asked == [_A], "awaited once for the relation, never a record or a row"
         assert len({record.delta_file for record in records}) == len(records), "one file a record"
         body = epoch_change_body(_TABLE, [ChangedRow(ids=["r1", "1"])])
         folded = await _restored(
-            NotedChange(table=_TABLE, tenant=_A_KEY, bodies=(body, body), declared=_A), lambda relation: True
+            NotedChange(table=_TABLE, tenant=_A_KEY, bodies=(body, body), declared=_A), _Gate(lambda relation: True)
         )
         assert len(folded) == 2 and all(record.delta_file_owed == "keys" for record in folded)
         assert folded[0].rows == [ChangedRow(ids=["r1", "1"])] and folded[0].delta_file != folded[1].delta_file
@@ -183,7 +197,7 @@ class TestARestoreOfAnOwnerThatWritesOwedFilesNamesOne:
         can be told by its bare name, so none is asked, and its record is today's."""
         asked: list[RestoredTable] = []
 
-        def owners(relation: RestoredTable) -> bool:
+        async def owners(relation: RestoredTable) -> bool:
             asked.append(relation)
             return True
 
@@ -197,7 +211,7 @@ class TestARestoreOfAnOwnerThatWritesOwedFilesNamesOne:
         by-schema table's change under ``_all``, or a column table's under a customer's, names none (as before owed
         files); a column table's under ``_all`` names one."""
 
-        def yes(relation: RestoredTable) -> bool:
+        async def yes(relation: RestoredTable) -> bool:
             return True
 
         [stray] = await _restored(NotedChange(table=_TABLE, whole_table=True, reason=RESET_REASON, declared=_A), yes)
@@ -230,7 +244,8 @@ class TestTwoOwnersOfOneTableNameAreToldApart:
         """Flips if a restore asks the owners' gate by the bare name the two schemas share: one owner's "yes" then
         makes the other's records name a file it never writes, and that table's readers wait on it for ever."""
         bus = FakeNatsClient()
-        source = EpochGenerationSource(bus, owners_write_owed=_a_declares)
+        gate = _Gate(lambda relation: relation.schema == _OWNER_A)
+        source = EpochGenerationSource(bus, owners_write_owed=gate)
         await source.start_log()
         lost = (await source.log_state()).incarnation  # type: ignore[union-attr]
         bus.change_log(EPOCH_CHANGES_BUCKET).vanish()
@@ -255,6 +270,7 @@ class TestTwoOwnersOfOneTableNameAreToldApart:
         a, b = await _key_records(bus, _OWNER_A), await _key_records(bus, _OWNER_B)
         assert [record.get("owed_kind") for record in a] == ["cleared", "keys"], "the declaring owner's records owe"
         assert len(b) == 2 and not any("owed_delta_file" in record for record in b), "never the other owner's"
+        assert gate.asked == [_A, _B], "each relation awaited once for the whole restore, never per change or record"
 
     async def test_a_direct_advance_names_an_owed_file_under_the_one_owner_s_key_alone(self) -> None:
         """Flips if a direct advance (a reset the platform makes of one owner's table, naming its owed file) reaches
