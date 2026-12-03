@@ -63,7 +63,8 @@ Each worker exits when the serving process dies. Each job may read a version, le
 handed tables (``tables=``, mapped as ``context.tables``), and may write a result, claimed back as a
 :class:`MappedSegment`. A worker keeps the version it read last mapped between jobs and lets it go after any job that
 finds a newer one current. A worker whose private memory (its anonymous pages: the mapped files are shared and not its
-own) passes the pool's bound after a job has its pool replaced, so what it allocated goes back to the system. A
+own) passes the pool's bound while a job runs hands what it freed back in place after the job; one still past the
+bound then has its pool replaced, so what it allocated goes back to the system. A
 reader's job (``reader=True``) is given the next free worker ahead of every background job waiting, first come first
 served within each.
 
@@ -75,9 +76,11 @@ from __future__ import annotations
 import asyncio
 import collections
 import contextlib
+import ctypes
 import enum
 import fcntl
 import functools
+import gc
 import hashlib
 import json
 import multiprocessing
@@ -4860,6 +4863,34 @@ class _PrivatePeak:
         return max(self._seen, private_bytes())
 
 
+def _release_private() -> int:
+    """hand back to the system what this worker freed and still holds, in place: Python's cycles collected, Arrow's
+    default pool's unused pages released, and glibc's heap trimmed (``malloc_trim(0)``, where the C library has it);
+    then what it holds after (:func:`private_bytes`). Run in a worker after a job that peaked past its pool's bound,
+    before the pool judges it.
+
+    Why (R23, sweep of 2026-12-03): a worker judged only by its peak had its pool replaced after every job that
+    peaked, every back-fill step of a copy's start among them, and the fresh worker mapped the version again. A
+    worker whose freed pages go back here holds no more than a fresh one, so it is kept; one that still holds past the
+    bound after this is replaced as before. Where there is no ``/proc`` :func:`private_bytes` is the process's peak,
+    which no release lowers, so such a worker is replaced as before.
+
+    :return: the private bytes held after the release
+    :rtype: int
+    """
+    gc.collect()
+    if _ARROW_EXTRA is None:
+        pa.default_memory_pool().release_unused()
+    try:
+        trim = ctypes.CDLL(None).malloc_trim
+    except AttributeError, OSError:
+        # NOSILENT: no glibc (macOS, musl): nothing to trim, and what is held is judged as it is
+        trim = None
+    if trim is not None:
+        trim(0)
+    return private_bytes()
+
+
 def _sendable(error: BaseException) -> BaseException:
     """an error as a worker sends it back: itself when it pickles, else its text with its type named.
 
@@ -4884,7 +4915,7 @@ def _run_job(
     args: tuple[Any, ...],
     handed: HandedTables | None = None,
     private_limit: int | None = None,
-) -> tuple[Any, BaseException | None, int, int, tuple[int, int]]:
+) -> tuple[Any, BaseException | None, int, int, int, tuple[int, int]]:
     """a worker's job: ``job(context, *args)``, over the version leased for it, the tables handed to it, and with the
     slot reserved for it.
 
@@ -4904,9 +4935,10 @@ def _run_job(
         none
     :ptype private_limit: int | None
     :return: its value; what it raised (None for nothing); this worker's peak private bytes while it ran
-        (:class:`_PrivatePeak`); its process id; and
+        (:class:`_PrivatePeak`); what it holds after a peak past ``private_limit`` is released in place
+        (:func:`_release_private`), else the peak; its process id; and
         whether its version was found kept, as (hits, misses) this job added (the serving process counts them)
-    :rtype: tuple[Any, BaseException | None, int, int, tuple[int, int]]
+    :rtype: tuple[Any, BaseException | None, int, int, int, tuple[int, int]]
     """
     value: Any = None
     error: BaseException | None = None
@@ -4921,8 +4953,12 @@ def _run_job(
         contain(exc, log=log, what="a shared Arrow job failed; raised in the serving process", level="warning")
         error = _sendable(exc)
     after_hits, after_misses = _KEPT_VERSIONS.counts()
-    # the job's peak, sampled while it ran: what the pool judges the worker by (_PrivatePeak's why)
-    return value, error, watch.peak(), os.getpid(), (after_hits - hits, after_misses - misses)
+    # the job's peak, sampled while it ran (_PrivatePeak's why). One past the bound has what it freed handed back in
+    # place first, and the pool judges the worker by what it holds after that (_release_private's why); one under the
+    # bound is judged by its peak, which is under it
+    peak = watch.peak()
+    held = _release_private() if private_limit is not None and peak > private_limit else peak
+    return value, error, peak, held, os.getpid(), (after_hits - hits, after_misses - misses)
 
 
 def _spawned() -> int:
@@ -5192,7 +5228,8 @@ class SharedArrowPool:
 
     A job is a module function ``job(context: JobContext, *args)`` whose return value pickles back to the serving
     process (keep it small: tables go back through ``context.result``). A worker whose private memory passes
-    ``private_bytes`` after a job has its pool replaced: the old pool finishes what it was given and goes, the next
+    ``private_bytes`` while a job runs hands what it freed back in place after the job (:func:`_release_private`);
+    one still past the bound then has its pool replaced: the old pool finishes what it was given and goes, the next
     job starts a fresh one.
 
     Every worker, the first and every replacement, is forked by the fork server, which the pool starts as it is made
@@ -5206,7 +5243,8 @@ class SharedArrowPool:
     :ptype store: SharedArrowStore
     :param workers: the processes, side by side
     :ptype workers: int
-    :param private_bytes: a worker holding more private memory than this after a job is replaced
+    :param private_bytes: a worker holding more private memory than this after a job, once what it freed is handed
+        back in place, is replaced
     :ptype private_bytes: int
     :param name: what the pool works, for its log
     :ptype name: str
@@ -5270,6 +5308,7 @@ class SharedArrowPool:
         self._reaping_lock = threading.Lock()
         self._jobs = 0
         self._replaced = 0
+        self._kept_in_place = 0
         #: the last job's worker's peak private memory while it ran (:class:`_PrivatePeak`): a diagnostic
         self._last_private = 0
 
@@ -5300,6 +5339,16 @@ class SharedArrowPool:
         :rtype: int
         """
         return self._replaced
+
+    @property
+    def kept_in_place(self) -> int:
+        """jobs whose worker peaked past its bound and was kept, what it freed handed back in place
+        (:func:`_release_private`): a diagnostic, written only by this object.
+
+        :return: the count
+        :rtype: int
+        """
+        return self._kept_in_place
 
     async def run(
         self,
@@ -5383,19 +5432,41 @@ class SharedArrowPool:
         try:
             # a dead worker's BrokenProcessPool is said, and its pool marked for replacing, by the future's own
             # callback (:meth:`_reap_if_broken`), before this await hears it
-            value, error, private, worker, (hits, misses) = await asyncio.wrap_future(future)
+            value, error, private, held, worker, (hits, misses) = await asyncio.wrap_future(future)
             self._jobs += 1
             self._last_private = private
             if hits:
                 HITS.labels(tier=_TIER, name=self._store.name).inc(hits)
             if misses:
                 MISSES.labels(tier=_TIER, name=self._store.name).inc(misses)
-            if private > self._private_bytes:
+            if held > self._private_bytes:
                 log.info(
                     "shared Arrow worker past its private memory; its pool is replaced",
-                    extra={"extra_data": {"pool": self._name, "worker": worker, "private_bytes": private}},
+                    extra={
+                        "extra_data": {
+                            "pool": self._name,
+                            "worker": worker,
+                            "private_bytes": private,
+                            "held_bytes": held,
+                        }
+                    },
                 )
                 self._stale = True
+            elif private > self._private_bytes:
+                # past its bound while the job ran, under it once what it freed went back: kept, its mapped version
+                # with it (_release_private's why)
+                log.info(
+                    "shared Arrow worker past its private memory gave it back in place; it is kept",
+                    extra={
+                        "extra_data": {
+                            "pool": self._name,
+                            "worker": worker,
+                            "private_bytes": private,
+                            "held_bytes": held,
+                        }
+                    },
+                )
+                self._kept_in_place += 1
             if error is not None:
                 raise error
             segment = None
@@ -5422,7 +5493,7 @@ class SharedArrowPool:
         tables: Mapping[str, Any] | None = None,
         tables_bytes: int | None = None,
         pieces: tuple[int, int | None, int | None] | None = None,
-    ) -> tuple[_Run, Future[tuple[Any, BaseException | None, int, int, tuple[int, int]]]]:
+    ) -> tuple[_Run, Future[tuple[Any, BaseException | None, int, int, int, tuple[int, int]]]]:
         """lease the version, hand the tables over, reserve the slot and submit the job to the current pool, or a
         fresh one; on a thread, the job's turn taken (:class:`_Turns`) and given back once the job is done, or now
         when it is never submitted.
@@ -5444,7 +5515,7 @@ class SharedArrowPool:
         :ptype pieces: tuple[int, int | None, int | None] | None
         :return: the run (its lease, hand-off and slot) and the job's future (the lease and the handed tables are released when it is
             done)
-        :rtype: tuple[_Run, Future[tuple[Any, BaseException | None, int, int, tuple[int, int]]]]
+        :rtype: tuple[_Run, Future[tuple[Any, BaseException | None, int, int, int, tuple[int, int]]]]
         """
         try:
             lease = None if read is False else self._store.lease(None if read is True else read)

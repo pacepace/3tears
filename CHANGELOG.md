@@ -356,6 +356,15 @@ rounds of every other table and the quiet passes run during it, and a failed rou
 recovery. A start whose rebuild or recovery fails answers without that table (it used to try once more before
 answering), and the table is tried once the wait ends.
 
+### core: a shared Arrow worker past its bound that gives its memory back in place is kept
+
+**Changed:** a `SharedArrowPool` worker whose private memory passed `private_bytes` during a job was replaced after it,
+and the new worker mapped the version again (every back-fill step of a copy's start did so). After such a job the
+worker now collects Python's cycles, releases Arrow's unused pages and trims glibc's heap, then reads what it holds; the
+pool replaces it only if that is still past the bound, and otherwise keeps it with its mapped version and counts it
+(`kept_in_place`). The job's peak is still read as `last_private` and logged at WARNING as it crosses. Without `/proc`
+the measure is the process's peak, so nothing changes there. Hosts need do nothing.
+
 ### ci: pull requests into `release/0.96.x` run the checks
 
 **Changed:** `ci.yml` runs on pull requests into `release/0.96.x`, the 0.96 maintenance line cut from v0.96.5, and

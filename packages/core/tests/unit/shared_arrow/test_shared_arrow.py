@@ -564,6 +564,23 @@ class TestThePool:
         finally:
             await bounded.close()
 
+    async def test_a_worker_that_peaked_past_its_bound_and_gave_it_back_in_place_is_kept(
+        self, store: SharedArrowStore
+    ) -> None:
+        """Flips if a worker whose job peaked past its bound has its pool replaced though it handed what it freed back
+        in place (R23, sweep of 2026-12-03): every back-fill step of a copy's start peaked, and each replaced the
+        worker, which then mapped the version again."""
+        bounded = SharedArrowPool(store, workers=1, private_bytes=1 << 30, name="bounded")
+        try:
+            first = (await bounded.run(jobs.peaks_then_frees, 1 << 40, read=False)).value
+            assert bounded.last_private == 1 << 40, "the job's peak is what it read while it ran"
+            second = (await bounded.run(jobs.process_id, read=False)).value
+            assert first == second, "a worker under its bound once it gave back what it freed is kept"
+            assert bounded.replaced == 0
+            assert bounded.kept_in_place == 1
+        finally:
+            await bounded.close()
+
     async def test_a_worker_under_its_bound_is_kept(self, store: SharedArrowStore, pool: SharedArrowPool) -> None:
         seen = {(await pool.run(jobs.process_id, read=False)).value for _ in range(9)}
         assert len(seen) <= 3

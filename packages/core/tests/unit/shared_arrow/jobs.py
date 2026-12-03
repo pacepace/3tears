@@ -17,6 +17,7 @@ from typing import Any
 import pyarrow as pa
 import pyarrow.compute as pc
 
+from threetears.core import shared_arrow
 from threetears.core.shared_arrow import HandedTables, JobContext, MappedTables, MappedVersion, Parts
 
 #: how long a job waits on the test's signal file before it gives up
@@ -136,6 +137,29 @@ def read_on_signal(context: JobContext, table: str, column: str, signals: str) -
     (where / "started").touch()
     _wait_for(where / "go")
     return column_sum(context, table, column)
+
+
+def peaks_then_frees(context: JobContext, peak: int) -> int:
+    """a job whose worker's private memory reads ``peak`` until what it freed is handed back in place
+    (``shared_arrow._release_private``), and nothing after: a worker that peaked past its bound and gave it back. The
+    worker's ``private_bytes`` and ``_release_private`` are replaced in the worker, never the test's process.
+
+    :param peak: the private bytes read until the release
+    :ptype peak: int
+    :return: the worker's process id
+    :rtype: int
+    """
+    released: list[bool] = []
+    shared_arrow.private_bytes = lambda: 0 if released else peak
+    real = getattr(shared_arrow, "_release_private", None)
+    if real is not None:
+
+        def release() -> int:
+            released.append(True)
+            return int(real())
+
+        setattr(shared_arrow, "_release_private", release)  # noqa: B010 -- the private seam the test replaces in the worker
+    return os.getpid()
 
 
 def process_id(context: JobContext) -> int:

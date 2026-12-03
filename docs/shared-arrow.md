@@ -257,8 +257,9 @@ async def main() -> None:
   server as it is made (`threetears.core.processes.start_worker_server`), so make the pool as the pod starts or on a
   thread: that start is the one `fork_exec` of the serving process. Pass `preload=["my_app.jobs"]` to have the server
   import the jobs' modules once, so a worker starts without imports; only the first server start in a process reads
-  it. One whose private memory passes `private_bytes` after a job is replaced, so what it allocated goes back to the
-  system. Pass `initializer=` to size its thread pools to its CPU share.
+  it. One whose private memory passes `private_bytes` while a job runs hands what it freed back in place after the
+  job (Python's cycles, Arrow's unused pages, glibc's `malloc_trim`); one still past it then is replaced, so what it
+  allocated goes back to the system. Pass `initializer=` to size its thread pools to its CPU share.
 - Each worker exits within a second or so of the serving process dying (a SIGKILL, an OOM kill), and the server after
   its last worker.
 - At most `workers` jobs run at once; the rest wait their turn. `run(..., reader=True)` marks a job a client waits
