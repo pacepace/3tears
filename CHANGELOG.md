@@ -6,6 +6,21 @@ packages (bumped in lock-step).
 
 ## Unreleased
 
+### core: a running writer that hears a reset naming no file fails its fold as the start does
+
+**Changed:** a running writer's delta list walk (`DeltaFolds`) that meets a whole-table reset record naming no file
+now does what the start does. It no longer only lists the record. It counts the record once in
+`delta_fold_fileless_resets_total`. It holds the table: no commit or confirmed file of the table is queued or folded
+past the reset, and the quiet pass does not move the table's full past it. It raises `FilelessResetError` (the table
+and the record's position) to whoever awaits the fold. A start waiting gets it, as at the start. Otherwise the next
+`DeltaFolds.wait()` (and so `fold_open`) raises it, once. The writer's other tables keep folding. `close` never
+raises it. Nothing is read from L3.
+
+**Consumers:** a writer that awaits `DeltaFolds.wait()` or `fold_open()` may now get `FilelessResetError`, as its
+`start()` already could. Handle it where the start's is handled.
+
+**Upgrade:** none.
+
 ### core, epoch: the owed-files gate is async, awaited once a relation
 
 **Changed (unreleased API, changed outright):** `owners_write_owed` is now
