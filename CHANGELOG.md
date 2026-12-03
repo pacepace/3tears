@@ -6,6 +6,18 @@ packages (bumped in lock-step).
 
 ## Unreleased
 
+### core: a copy still reads the old whole-table record until 0.98.0
+
+**Fixed:** 0.97.0's contract step had deleted the copy's read of the whole-table record naming no reach
+(`legacy_whole_record`) and read it as a schema change instead. A hub older than 0.96.4 still announces a migration in
+that form during a roll, so the read is back as 0.96.5 has it: `CopyFollower` reads the table again whole under the
+`rolling_upgrade` read and counts it `copy_follower_whole_reads_total{why="legacy_whole_record"}`, a checkpoint writes
+it whole under the same kind, and the DuckDB and shared-copy applies empty the table under it. Every declaration names
+`until="0.98.0"`, and `no_whole_reads` refuses them from that release. Why: a release reads what the release before it
+writes, during a roll (the owner's rolling-upgrade ruling of 2026-11-12), and a 0.97.0 copy can follow a 0.96.3 hub.
+Until 0.98.0 a table this process drops whole itself is counted `legacy_whole_record` too, and a partition on columns no
+key leads is read whole again rather than refused, both as 0.96.x does.
+
 ### core: a subscript write on a worker that has not loaded the row writes it, or raises
 
 **Fixed:** `BaseCollection.__setitem__` (`collection[key][field] = value`) wrote only to the L1 row it found; on a
@@ -795,6 +807,17 @@ moment"), which `trusted()` does not catch. Seen in a port of this helper on ano
 now records a tick before it announces, so every moment after `__enter__` returns has a host tick under it.
 `test_the_host_has_ticked_before_it_says_it_is_ticking` pins that; on an idle host it fails on the old ticker. It
 runs apart from other load (`loop_timing`), as every test that starts a `HostTicker` does. No API change.
+
+## v0.96.5 -- 2026-12-02
+
+### core: a copy starts from a volume that numbers its files above 2**63
+
+**Fixed:** a start's plan and a step's page carried each verified part's inode and device as signed 64-bit numbers
+(`delta_files.CHECKED_FILE_TYPE`, new in v0.96.4), so on a volume whose inodes are above 2**63 (EFS) every start from
+the volume failed in `VolumeFulls.part_plan` with `OverflowError: Python int too large to convert to C long` and the
+replica never opened its copy (cobalt prod 2026-12-03 01:50 UTC: the first replica of the release retried every 43 s).
+Both are unsigned now, as `st_ino` and `st_dev` are and as `held_files` and `shared_arrow` already typed them. Rolling:
+the type is a column of one process's plan and of the pages it hands its own workers, never read by another replica.
 
 ## v0.96.4 -- 2026-12-02
 

@@ -934,7 +934,7 @@ async def test_a_table_with_no_scope_over_one_part_is_refused_by_name() -> None:
 
 
 async def test_a_whole_write_is_reached_only_at_a_cold_start_a_schema_change_or_a_whole_read() -> None:
-    """the proof of _batches_cold_start's and _batches_schema_change's declarations: a
+    """the proof of _batches_cold_start's, _batches_schema_change's and _batches_rolling_upgrade's declarations: a
     write reads a table whole from the copy only when no checkpoint
     holds it (the first write), its schema changed, or the follower read it whole from L3; every steady-state write
     (scopes, a patch by key, a replica writing on the previous checkpoint's parts, a stale replica, a derived table's
@@ -1012,6 +1012,7 @@ async def test_a_table_read_whole_names_why_and_is_written_by_that_situations_re
     for why, kind in (
         ("reset", "cold_start"),
         ("schema_change", "schema_change"),
+        ("legacy_whole_record", "rolling_upgrade"),
     ):
         reached.clear()
         checkpoints.applied(1, {_VOTES: None}, whys={_VOTES: why})
