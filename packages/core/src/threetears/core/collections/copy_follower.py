@@ -5306,8 +5306,8 @@ class CopyFollower:
     async def _replan(self, name: str, exc: FileNotFoundError) -> None:
         """a back fill's plan of ``name`` with each part no longer on the volume planned again from the current full's
         part of its state: the runs still to load of it, as that part holds them (a run the writer let go since is
-        gone there too). A state the current full holds no part of loads nothing more; the log's catch-up holds what
-        the writer does.
+        gone there too); a part whose runs are not ranges of it, whole. A state the current full holds no part of loads
+        nothing more; the log's catch-up holds what the writer does.
 
         :param name: the table
         :ptype name: str
@@ -5328,7 +5328,14 @@ class CopyFollower:
             lost = plan.filter(pc.equal(plan.column("file"), file))
             scope = lost.column("scope")[0].as_py()
             part = None if entry is None else next((held for held in entry.parts if held.scope == scope), None)
-            found = None if part is None else await fulls.part_plan(fulls.tables[name], part, self._part_runs)
+            # a part whose runs are not ranges of it (an older writer's order) is planned as one range of all its rows
+            # (run -1, said at WARNING by part_plan): loaded whole, its rows every run's. Why: it answered None here,
+            # and the state's runs still to load were dropped with an ERROR, missing from the copy until a restart or a
+            # reload. Its rows are the current full's, at or past those the back fill loaded, and the newest runs it
+            # holds again are the rows the copy already serves, so loading them over the copy takes nothing away
+            found = (
+                None if part is None else await fulls.part_plan(fulls.tables[name], part, self._part_runs, whole=True)
+            )
             if found is None:
                 log.error(
                     "a copy's back fill met a part a newer full swept, and the current full holds no part of its state "
@@ -5336,7 +5343,10 @@ class CopyFollower:
                     extra={"extra_data": {"table": name, "scope": scope, "file": file, "runs": lost.num_rows}},
                 )
                 continue
-            runs = pc.is_in(found.column("run"), value_set=pc.unique(lost.column("run")))
+            runs = pc.or_(
+                pc.is_in(found.column("run"), value_set=pc.unique(lost.column("run"))),
+                pc.equal(found.column("run"), pa.scalar(-1, pa.int64())),
+            )
             taken = found.filter(runs)
             kept.append(taken.set_column(8, taken.schema.field("newest"), pa.array(np.zeros(taken.num_rows, np.bool_))))
         replanned = pa.concat_tables(kept).sort_by(START_PLAN_ORDER)

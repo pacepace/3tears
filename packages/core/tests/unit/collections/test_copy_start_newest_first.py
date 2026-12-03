@@ -448,14 +448,15 @@ async def test_a_start_from_the_volume_derives_nothing_until_the_one_whole_settl
         assert hows == {"whole"}
 
 
-def _swept_lsf(volume: Path) -> None:
-    """a newer full that wrote ``lsf``'s parts again (the same rows, new files), and the sweep of the old ones: what a
-    fold and the cleanup after it leave while a copy is still back filling from the old parts. Blocking: on a thread."""
+def _swept_lsf(volume: Path, order: tuple[str, ...] = _LSF.key) -> None:
+    """a newer full that wrote ``lsf``'s parts again (the same rows, new files, sorted by ``order``), and the sweep of
+    the old ones: what a fold and the cleanup after it leave while a copy is still back filling from the old parts.
+    Blocking: on a thread."""
     manifest = current_full_manifest(volume)
     assert manifest is not None
     old = manifest.tables[_LSF.name]
     parts = tuple(
-        write_full_part(volume, _LSF.name, f"state:{_STATES[state]}", _lsf_rows(state), "inc:1", key=_LSF.key)
+        write_full_part(volume, _LSF.name, f"state:{_STATES[state]}", _lsf_rows(state), "inc:1", key=order)
         for state in range(len(_STATES))
     )
     publish_full_manifest(
@@ -479,12 +480,19 @@ class _Swept(logging.Handler):
             self.tables.append(str(extra.get("table")))
 
 
+#: an older writer's order of ``lsf``'s rows: its runs interleave, so no run is one range of a part
+_OLDER_ORDER = ("state", "geo_id", "run_id")
+
+
+@pytest.mark.parametrize("order", [_LSF.key, _OLDER_ORDER], ids=["ranged_by_run", "not_ranged_by_run"])
 async def test_a_back_fill_whose_parts_a_newer_full_swept_plans_again_and_ends_holding_every_row(
-    _volume: Path,
+    _volume: Path, order: tuple[str, ...]
 ) -> None:
     """Flips if a back fill that meets a part a newer full swept from the volume (CopyFollower._replan) fails its
     passes, ends short of any row the full holds, takes a served row away, or lets a reader see a state's newest run
-    partial: its runs still to load are taken from the newer full's part of the same state."""
+    partial: its runs still to load are taken from the newer full's part of the same state. A newer part whose runs
+    are not ranges of it (an older writer's order) is loaded whole: its state's runs still to load were dropped with
+    an ERROR, missing from the copy until a restart or a reload."""
     swept = _Swept()
     logger = logging.getLogger(copy_follower.__name__)
     logger.addHandler(swept)
@@ -498,7 +506,7 @@ async def test_a_back_fill_whose_parts_a_newer_full_swept_plans_again_and_ends_h
             await world.follower.catch_up()
             seen.append(world.held())
             assert "back filling" in world.follower.status().detail, "the back fill ended before the sweep"
-            await asyncio.to_thread(_swept_lsf, _volume)
+            await asyncio.to_thread(_swept_lsf, _volume, order)
             for _ in range(200):
                 caught = await world.follower.catch_up()
                 seen.append(world.held())
@@ -512,6 +520,9 @@ async def test_a_back_fill_whose_parts_a_newer_full_swept_plans_again_and_ends_h
                     f"{table.name}: {seen[-1][table.name].num_rows} rows held, the full holds {truth[table.name].num_rows}"
                 )
                 assert _keys(seen[-1][table.name], table) == _keys(truth[table.name], table)
+                order_by = [(column, "ascending") for column in table.key]
+                held_rows = seen[-1][table.name].select(truth[table.name].column_names).sort_by(order_by)
+                assert held_rows.equals(truth[table.name].sort_by(order_by)), f"{table.name}: rows differ from the full"
             for version in seen:
                 held = _run_rows(version["lsf"])
                 assert {run: held.get(run, 0) for run in newest} == newest, "a state's newest run was served partial"
