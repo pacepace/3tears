@@ -6,6 +6,30 @@ packages (bumped in lock-step).
 
 ## Unreleased
 
+### agent-acl: the package's tables admit a subtree grant and a group in a group
+
+**Fixed:** the evaluator resolves a `subtree` assignment (a namespace-name node and everything beneath it) and a
+`member_type='group'` membership (a group nested in a group), and the tables this package creates refused both rows:
+v001's `role_assignments_scope_type_check` admitted `namespace`, `type_customer` and `all`, and
+`group_members_member_type_check` admitted `user` and `agent`. A host on the package's own tables could store neither,
+so a grant on a project and the work beneath it had to be written one namespace at a time. agent-acl v012 replaces
+both checks with the full closed sets and adds `role_assignments_subtree_root_check`, which refuses a subtree root
+that is missing, empty, carries surrounding whitespace, or starts or ends with the separator (containment compares
+exactly, so such a root would cover nothing). The package's own integration tests no longer drop the member-type check
+to test nesting.
+
+**Changed:** `docs/adoption/agent-acl.md` and the package README state the model: the four scopes, the namespace
+tree, nested groups, the owner namespace, the person-and-agent intersection, the handing-down rule, and that a grant
+outlives its author. The README's wiring example called `evaluate_decision` with loaders it no longer takes, and its
+ownership and primary-key lines described an earlier schema.
+
+**Consumers:** a host on this package's tables gets v012 on its next migration run. No row written through v001's
+checks can fail it. A host that dropped or widened either check itself gets the package's closed sets back: v012
+replaces a check of the same name, and stops with a check violation if a stored row is outside them, so reconcile
+those rows first. A host whose own migrations create these tables (the hub) does not run this package's migrations
+and is unaffected. Write a nested membership only after
+`GroupMemberCollection.membership_would_cycle` answers false.
+
 ### core: a copy still reads the old whole-table record until 0.98.0
 
 **Fixed:** 0.97.0's contract step had deleted the copy's read of the whole-table record naming no reach

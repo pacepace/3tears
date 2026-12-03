@@ -54,14 +54,12 @@ _LISTED_DDL = "CREATE TABLE listed_things (thing_id uuid PRIMARY KEY, customer_i
 
 @pytest_asyncio.fixture(scope="module", loop_scope="module")
 async def _module_schema(db_container: str) -> AsyncIterator[str]:
-    """a schema of the module's own: the access tables as the acl migrations build them, group-in-group memberships
-    allowed (the hub's platform schema takes them; acl v001's check names users and agents only), and the listed
-    table. Its name.
+    """a schema of the module's own: the access tables as the acl migrations build them, and the listed table. Its
+    name.
     """
     async with access_schema(db_container, "visnest") as schema:
         pool = await access_pool(db_container, schema, max_size=1)
         try:
-            await pool.execute("ALTER TABLE group_members DROP CONSTRAINT group_members_member_type_check")
             await pool.execute(_LISTED_DDL)
         finally:
             await pool.close()

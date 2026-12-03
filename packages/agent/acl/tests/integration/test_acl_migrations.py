@@ -57,9 +57,9 @@ async def acl_pool(db_container: str) -> AsyncIterator[asyncpg.Pool]:
     try:
         await conn.execute(f'CREATE SCHEMA "{schema}"')
         await conn.execute(f'SET search_path TO "{schema}"')
-        # acl v001-v011 and agent-tools platform v001-v004; v007 creates the moves table namespaces' moveable row_scope
+        # acl v001-v012 and agent-tools platform v001-v004; v007 creates the moves table namespaces' moveable row_scope
         # needs, so the run's end passes refuse_moveable_without_moves with nothing created beside the chain
-        assert await _runner().apply_for_platform_schema(_Store(conn)) == 15
+        assert await _runner().apply_for_platform_schema(_Store(conn)) == 16
     finally:
         await conn.close()
     pool: asyncpg.Pool = await asyncpg.create_pool(
@@ -196,6 +196,91 @@ async def test_an_unstamped_grant_is_manual(acl_pool: asyncpg.Pool) -> None:
         group_id,
     )
     assert await acl_pool.fetchval("SELECT managed_by FROM role_assignments") == "manual"
+
+
+async def _member(pool: asyncpg.Pool, group_id: uuid.UUID, member_type: str) -> None:
+    await pool.execute(
+        "INSERT INTO group_members (id, group_id, member_type, member_id, epoch) VALUES ($1, $2, $3, $4, 1)",
+        uuid.uuid4(),
+        group_id,
+        member_type,
+        uuid.uuid4(),
+    )
+
+
+async def _grant(pool: asyncpg.Pool, scope_type: str, root: str | None) -> None:
+    group_id, role_id = await _group(pool, f"g-{uuid.uuid4().hex[:8]}", None), await _role(pool, uuid.uuid4().hex)
+    await pool.execute(
+        "INSERT INTO role_assignments (row_scope, assignment_id, role_id, group_id, scope_type, "
+        "scope_namespace_name, epoch) VALUES ('platform', $1, $2, $3, $4, $5, 1)",
+        uuid.uuid4(),
+        role_id,
+        group_id,
+        scope_type,
+        root,
+    )
+
+
+async def test_a_group_holds_users_agents_and_groups_and_nothing_else(acl_pool: asyncpg.Pool) -> None:
+    """v012: a group nests in a group, as the evaluator walks it; the member types stay a closed set."""
+    parent = await _group(acl_pool, "parent", None)
+    for member_type in ("user", "agent", "group"):
+        await _member(acl_pool, parent, member_type)
+    with pytest.raises(asyncpg.CheckViolationError):
+        await _member(acl_pool, parent, "role")
+
+
+async def test_a_grant_names_a_subtree_and_the_scope_types_stay_closed(acl_pool: asyncpg.Pool) -> None:
+    """v012: a grant covers a namespace-name node and what is beneath it, whether or not the node is a row."""
+    await _grant(acl_pool, "subtree", "projects.draupnir")
+    await _grant(acl_pool, "subtree", "projects")
+    assert await acl_pool.fetchval("SELECT count(*) FROM role_assignments WHERE scope_type = 'subtree'") == 2
+    with pytest.raises(asyncpg.CheckViolationError):
+        await _grant(acl_pool, "branch", "projects.draupnir")
+
+
+@pytest.mark.parametrize("root", [None, "", " projects", "projects ", "projects\t", ".projects", "projects."])
+async def test_a_malformed_subtree_root_is_refused(acl_pool: asyncpg.Pool, root: str | None) -> None:
+    """v012: containment compares exactly, so a root it could never match is refused where it is written."""
+    with pytest.raises(asyncpg.CheckViolationError):
+        await _grant(acl_pool, "subtree", root)
+
+
+async def test_the_subtree_root_rule_binds_subtree_grants_only(acl_pool: asyncpg.Pool) -> None:
+    """a grant of another scope carries no root, and is not held to one."""
+    await _grant(acl_pool, "all", None)
+
+
+async def _check_oids(conn: asyncpg.Connection) -> dict[str, int]:
+    return {
+        r["conname"]: r["oid"]
+        for r in await conn.fetch(
+            "SELECT pc.conname, pc.oid FROM pg_constraint pc JOIN pg_class c ON c.oid = pc.conrelid "
+            "JOIN pg_namespace n ON n.oid = c.relnamespace WHERE n.nspname = current_schema() "
+            "AND pc.contype = 'c' AND c.relname IN ('role_assignments', 'group_members')"
+        )
+    }
+
+
+async def test_widening_the_checks_again_changes_nothing(acl_pool: asyncpg.Pool) -> None:
+    """v012 run again, as after a run that stopped before recording it: each check is the one already there, neither
+    dropped nor made again, and still decides the same rows."""
+    checks = (
+        "role_assignments_scope_type_check",
+        "group_members_member_type_check",
+        "role_assignments_subtree_root_check",
+    )
+    async with acl_pool.acquire() as conn:
+        before = await _check_oids(conn)
+        await conn.execute("DELETE FROM _schema_migrations WHERE version = 12 AND package = 'agent_acl'")
+        assert await _runner().apply_for_platform_schema(_Store(conn)) == 1
+        after = await _check_oids(conn)
+    assert {name: after[name] for name in checks} == {name: before[name] for name in checks}
+    await _grant(acl_pool, "subtree", "projects.draupnir")
+    with pytest.raises(asyncpg.CheckViolationError):
+        await _grant(acl_pool, "subtree", "projects.")
+    with pytest.raises(asyncpg.CheckViolationError):
+        await _member(acl_pool, await _group(acl_pool, "replayed", None), "role")
 
 
 async def test_concurrent_ensures_of_one_grant_leave_one_row(acl_pool: asyncpg.Pool) -> None:
