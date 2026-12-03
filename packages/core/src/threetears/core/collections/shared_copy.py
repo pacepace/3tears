@@ -751,6 +751,19 @@ class Applied:
     reordered: int = 0
     #: those parts' rows: the values the repair read, a part's, never the table's. Counted, never timed
     reordered_rows: int = 0
+    #: the key values the apply compared putting the parts it wrote in key order and proving them so: a pass over a
+    #: part's key columns judging its order counts its rows times its key's columns, a sort of a part its rows times
+    #: ``ceil(log2(rows))`` times its key's columns, a splice by key (``arrow_keys.spliced_order``) what it compared.
+    #: Counted, never timed
+    ordered: int = 0
+    #: the key values the apply read finding the held rows of the change's keys in the parts it rewrote: a hash of a
+    #: part (``arrow_keys.rows_named``) counts its every row, a search by key (``arrow_keys.key_places``) what it
+    #: compared. Counted, never timed
+    matched: int = 0
+    #: the values compared keeping the column tokens of the parts written (``shared_arrow.stamped``): a column of a
+    #: part written with as many rows as the version's same part compared position by position counts its rows; a
+    #: column proven equal or not by the change's own rows counts those. Counted, never timed
+    stamped: int = 0
 
 
 @dataclass(frozen=True, slots=True)
@@ -906,6 +919,11 @@ class _Outcome:
     #: parts put in key order alone and their rows (:attr:`Applied.reordered`)
     reordered: int = 0
     reordered_rows: int = 0
+    #: the apply's work on the parts it wrote (:attr:`Applied.ordered`, :attr:`Applied.matched`,
+    #: :attr:`Applied.stamped`)
+    ordered: int = 0
+    matched: int = 0
+    stamped: int = 0
 
 
 @dataclass(frozen=True, slots=True)
@@ -1997,12 +2015,29 @@ def _in_key_order(rows: pa.Table, key: Sequence[str]) -> pa.Table:
     """
     if not key or rows.num_rows < 2 or _ascending(rows, key):
         return rows
+    return _key_sorted(rows, key)
+
+
+def _key_sorted(rows: pa.Table, key: Sequence[str]) -> pa.Table:
+    """rows sorted by their key, then by every other column (:func:`_in_key_order`'s sort)."""
     rest = [
         field.name
         for field in rows.schema
         if field.name not in key and not pa.types.is_nested(field.type) and not pa.types.is_dictionary(field.type)
     ]
     return rows.sort_by([(column, "ascending") for column in (*key, *rest)])
+
+
+def _judged(rows: pa.Table, key: Sequence[str] | None) -> int:
+    """the key values one pass judging rows' key order compares (``delta_files.in_key_order``): each row's key columns,
+    the first row's aside (:attr:`Applied.ordered`)."""
+    return max(rows.num_rows - 1, 0) * len(key) if key else 0
+
+
+def _sort_cost(rows: pa.Table, key: Sequence[str]) -> int:
+    """the key values a comparison sort of rows by their key compares, about: each row's key columns ``log2`` of the
+    rows times (:attr:`Applied.ordered`)."""
+    return rows.num_rows * max(rows.num_rows - 1, 0).bit_length() * len(key)
 
 
 def _keys_once(ordered: pa.Table, key: Sequence[str]) -> bool:
@@ -2163,7 +2198,12 @@ def _in_place(held: pa.Table, hits: np.ndarray, written: pa.Table, key: Sequence
 
 
 def _part_rows(
-    schema: pa.Schema, held: pa.Table | None, written: pa.Table | None, key: Sequence[str], named: pa.Table | None
+    schema: pa.Schema,
+    held: pa.Table | None,
+    written: pa.Table | None,
+    key: Sequence[str],
+    named: pa.Table | None,
+    result: _Result | None = None,
 ) -> pa.Table | None:
     """a part's rows with a change applied: its held rows but those whose keys the change names, and the rows it
     writes, in key order; written in place when the change replaces held rows one for one (:func:`_in_place`).
@@ -2178,12 +2218,16 @@ def _part_rows(
     :ptype key: Sequence[str]
     :param named: the keys the change names; None for none
     :ptype named: pa.Table | None
+    :param result: the job's result, its counts of the work (:attr:`Applied.ordered`, :attr:`Applied.matched`)
+    :ptype result: _Result | None
     :return: the rows; None for a held part the change leaves as it is
     :rtype: pa.Table | None
     """
     hits = None
     if held is not None and named is not None and held.num_rows and named.num_rows:
         found = rows_named(held, named, key)
+        if result is not None:
+            result.matched += held.num_rows
         hits = found if len(found) else None
     rows: pa.Table | None = None
     if held is not None and hits is not None and written is not None:
@@ -2194,7 +2238,14 @@ def _part_rows(
             pieces.append(held if hits is None else _without(held, hits))
         if written is not None:
             pieces.append(written)
-        rows = _in_key_order(pa.concat_tables(pieces), key) if pieces else schema.empty_table()
+        joined = pa.concat_tables(pieces) if pieces else schema.empty_table()
+        rows = joined
+        if key and joined.num_rows >= 2:
+            ascending = _ascending(joined, key)
+            if not ascending:
+                rows = _key_sorted(joined, key)
+            if result is not None:
+                result.ordered += _judged(joined, key) + (0 if ascending else _sort_cost(joined, key))
     return rows
 
 
@@ -2235,6 +2286,12 @@ class _Result:
     #: each locator part repaired (:func:`_locator_of`), by its file name: its rows as written, so a job searching it
     #: again repairs it once
     repaired: dict[str, pa.Table] = field(default_factory=dict)
+    #: the key values compared ordering and proving the order of the parts written (:attr:`Applied.ordered`)
+    ordered: int = 0
+    #: the key values read finding the change's keys' held rows in the parts rewritten (:attr:`Applied.matched`)
+    matched: int = 0
+    #: the values compared keeping the parts' column tokens (:attr:`Applied.stamped`)
+    stamped: int = 0
 
     def write(self, table: str, part: str, rows: pa.Table) -> pa.Table:
         """write one part's rows into the result, stamped against the version's same part.
@@ -2256,7 +2313,11 @@ class _Result:
         rule = self.rules.get(table)
         key = rule.key if rule is not None else _LOCATED_KEY if table.startswith(_LOCATED_PREFIX) else None
         marked = _order_marked(rows.combine_chunks(), key)
-        if key and not states_key_order(marked.schema, key) and not in_key_order(marked, key, strict=False):
+        self.ordered += _judged(rows, key)
+        unmarked = bool(key) and not states_key_order(marked.schema, key)
+        if unmarked:
+            self.ordered += _judged(rows, key)
+        if key and unmarked and not in_key_order(marked, key, strict=False):
             # every part written is in key order, whatever made its rows: a part rewritten from a held part that did
             # not say it was in key order (a version written before every writer ordered its parts) keeps that
             # part's order where it rewrites rows in place (``_in_place``) or lets rows go (``_without``), so it is
@@ -2264,10 +2325,15 @@ class _Result:
             # :func:`_reordered`). A part in key order whose key names a row more than once (``in_key_order``'s
             # ``strict=False``) is written as it is, saying nothing. The judgement above is the one pass a write
             # always paid; this pass and the sort are paid only by such a part
+            self.ordered += _sort_cost(rows, key)
             rows = _in_key_order(rows, key)
             marked = _order_marked(rows.combine_chunks(), key)
+            self.ordered += _judged(rows, key)
             self.reordered += 1
             self.reordered_rows += rows.num_rows
+        if held is not None and _map(held.path).num_rows == marked.num_rows:
+            # stamped compares each column with the held part's, position by position, when the row counts agree
+            self.stamped += marked.num_rows * marked.num_columns
         wrote = self.step({name: stamped(marked, None if held is None else held.path)})
         self.written_bytes += wrote
         self.sizes[(table, part)] = wrote
@@ -2382,11 +2448,15 @@ def _change_located(rule: PartRule, change: _Settled, located: _Located, result:
     return _ChangeLocated(values, found)
 
 
-def _deleted_of(held: pa.Table, deleted: pa.Table, key: Sequence[str]) -> pa.Table | None:
+def _deleted_of(
+    held: pa.Table, deleted: pa.Table, key: Sequence[str], result: _Result | None = None
+) -> pa.Table | None:
     """the held rows a change's deleted keys name (one hash match, by row number); None for none."""
     if not deleted.num_rows or not held.num_rows:
         return None
     found = rows_named(held, deleted, key)
+    if result is not None:
+        result.matched += held.num_rows
     return held.take(pa.array(found)) if len(found) else None
 
 
@@ -2476,9 +2546,9 @@ def _apply_table(
         held_rows = _map(held[source], schema) if source in held else None
         if source != part:
             result.drop(table, source)
-        if held_rows is not None and (found := _deleted_of(held_rows, change.deleted, key)) is not None:
+        if held_rows is not None and (found := _deleted_of(held_rows, change.deleted, key, result)) is not None:
             gone.append(found)
-        rows = _part_rows(schema, held_rows, by_part.get(part), key, named)
+        rows = _part_rows(schema, held_rows, by_part.get(part), key, named, result)
         if rows is None:
             continue
         if not rows.num_rows:
@@ -3368,7 +3438,9 @@ def _write_moved(
             pieces.append(_without(held, leaving) if len(leaving) else held)
         pieces.append(arriving.filter(pc.equal(arriving[_INDEX_PACK], part)))
         # in value order, as ``_write_locator`` writes a part: a keyed read searches it by value (``_LOCATED_KEY``)
-        kept = pa.concat_tables(pieces).sort_by(_INDEX_SCOPE)
+        joined = pa.concat_tables(pieces)
+        kept = joined.sort_by(_INDEX_SCOPE)
+        result.ordered += _sort_cost(joined, _LOCATED_KEY)
         if kept.num_rows:
             result.write(name, part, kept.combine_chunks())
         else:
@@ -3758,6 +3830,9 @@ def _let_go_job(context: JobContext, plan: _LetGoPlan) -> _Outcome:
         lost=lost,
         reordered=result.reordered,
         reordered_rows=result.reordered_rows,
+        ordered=result.ordered,
+        matched=result.matched,
+        stamped=result.stamped,
     )
 
 
@@ -3830,6 +3905,9 @@ def _settle_whole_job(context: JobContext, plan: ApplyPlan) -> _Outcome:
         located=result.located,
         reordered=result.reordered,
         reordered_rows=result.reordered_rows,
+        ordered=result.ordered,
+        matched=result.matched,
+        stamped=result.stamped,
     )
 
 
@@ -3935,6 +4013,9 @@ def apply_job(context: JobContext, plan: ApplyPlan) -> _Outcome:
         located=result.located,
         reordered=result.reordered,
         reordered_rows=result.reordered_rows,
+        ordered=result.ordered,
+        matched=result.matched,
+        stamped=result.stamped,
     )
 
 
@@ -4937,6 +5018,9 @@ class SharedCopyBackend:
             located=outcome.located,
             reordered=outcome.reordered,
             reordered_rows=outcome.reordered_rows,
+            ordered=outcome.ordered,
+            matched=outcome.matched,
+            stamped=outcome.stamped,
         )
 
     async def _land_by_state(
@@ -5203,6 +5287,9 @@ class SharedCopyBackend:
             located=outcome.located,
             reordered=outcome.reordered,
             reordered_rows=outcome.reordered_rows,
+            ordered=outcome.ordered,
+            matched=outcome.matched,
+            stamped=outcome.stamped,
         )
 
     def _held_largest(self, base: str | None, pages: Sequence[ChangePage]) -> Mapping[str, int]:
