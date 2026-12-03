@@ -2474,6 +2474,16 @@ async def test_a_new_incarnation_is_recovered_by_key_and_never_read_whole(
     await folds.close()
 
 
+def _damage(root: Path, file: str) -> None:
+    """flip a byte in the middle of ``file``: its checksum no longer holds. Done once a restarted writer's start has
+    shared the file out (its share pending, below half its part), so no round reads it again: what the copy's ask
+    hands the writer (decision 29) is the one way it learns of the damage. A round that reads a damaged file hands it
+    over itself (test_a_round_s_unreadable_file_is_recovered_by_key_and_every_other_table_folds_in_the_same_round)."""
+    damaged = bytearray((root / file).read_bytes())
+    damaged[len(damaged) // 2] ^= 0x5A
+    (root / file).write_bytes(bytes(damaged))
+
+
 async def test_a_lost_file_handed_over_by_decision_29_is_recovered_once_with_every_part_current_past_its_epoch(
     tmp_path: Path, workers: ProcessWorkers, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -2496,9 +2506,6 @@ async def test_a_lost_file_handed_over_by_decision_29_is_recovered_once_with_eve
     other = await writer.commit(_votes("NC", range(5000, 5002), 3))
     assert writer.folds.unfolded == {lost, other}
     await writer.folds.close()
-    damaged = bytearray((tmp_path / lost).read_bytes())
-    damaged[len(damaged) // 2] ^= 0x5A
-    (tmp_path / lost).write_bytes(bytes(damaged))
     held = {(row["state"], row["geo_id"]): row for row in [*rows, *_votes("GA", range(1, 400), 7)]}
     held.update(
         {
@@ -2526,6 +2533,7 @@ async def test_a_lost_file_handed_over_by_decision_29_is_recovered_once_with_eve
     )
     assert await folds.start(reader, _Generations({"votes": token}), changes=log, version=6) == ()
     await folds.wait()
+    _damage(tmp_path, lost)
     before = (
         REGISTRY.get_sample_value(
             "delta_fold_recoveries_total", {"table": "votes", "why": "file_lost", "outcome": "recovered"}
@@ -2773,7 +2781,8 @@ async def _big_commit_lost(
     root: Path, workers: ProcessWorkers, *, marked: bool = True, also_ga: bool = False
 ) -> tuple[_Writer, str, str, dict[tuple[str, int], dict[str, Any]], _Log]:
     """a writer's history whose one commit too big to list (keys unknown: its record names its notes bracket, its
-    states and its file) lost its file: TX, GA and NC folded; the big commit updated four TX rows, inserted one and
+    states and its file) is to lose its file (:func:`_damage`, once the next writer's start has shared it out): TX, GA
+    and NC folded; the big commit updated four TX rows, inserted one and
     deleted one, then NC took two rows in a commit of its own, unfolded. Returns the writer, the lost file and its
     epoch, what L3 holds, and the epoch log.
 
@@ -2794,9 +2803,6 @@ async def _big_commit_lost(
     other = await writer.commit(_votes("NC", range(5000, 5002), 3))
     assert writer.folds.unfolded == {lost, other}
     await writer.folds.close()
-    damaged = bytearray((root / lost).read_bytes())
-    damaged[len(damaged) // 2] ^= 0x5A
-    (root / lost).write_bytes(bytes(damaged))
     held = {(row["state"], row["geo_id"]): row for row in [*tx, *_votes("GA", range(1, 400), 7), *nc]}
     held.update({(row["state"], row["geo_id"]): row for row in [*big, *_votes("NC", range(5000, 5002), 3)]})
     del held[("TX", 7)]
@@ -2835,6 +2841,7 @@ async def test_a_lost_big_file_within_the_notes_window_is_recovered_from_the_key
         tmp_path, [FoldedTable.of(_votes_schema(), scope=_SCOPE)], retention="delete", copies=NO_COPIES, workers=workers
     )
     assert await folds.start(reader, _Generations({"votes": token}), changes=log, version=6) == ()
+    _damage(tmp_path, lost)
     before = (_lost_file_recoveries("notes"), _lost_file_recoveries("states"))
 
     await folds.recover_table("votes", epoch=epoch, file=lost)
@@ -2876,6 +2883,7 @@ async def test_a_lost_big_file_past_the_notes_window_is_recovered_by_reading_onl
         tmp_path, [FoldedTable.of(_votes_schema(), scope=_SCOPE)], retention="delete", copies=NO_COPIES, workers=workers
     )
     assert await folds.start(reader, _Generations({"votes": token}), changes=log, version=6) == ()
+    _damage(tmp_path, lost)
     before = (_lost_file_recoveries("notes"), _lost_file_recoveries("states"))
 
     await folds.recover_table("votes", epoch=epoch, file=lost)
@@ -2920,6 +2928,7 @@ async def test_a_lost_big_files_states_not_marked_complete_are_never_trusted_eve
         tmp_path, [FoldedTable.of(_votes_schema(), scope=_SCOPE)], retention="delete", copies=NO_COPIES, workers=workers
     )
     assert await folds.start(reader, _Generations({"votes": token}), changes=log, version=6) == ()
+    _damage(tmp_path, lost)
     before = (_lost_file_recoveries("states"), _lost_file_recoveries("every_state"))
 
     await folds.recover_table("votes", epoch=epoch, file=lost)
