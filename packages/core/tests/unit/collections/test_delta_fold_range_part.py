@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import logging
 from collections.abc import AsyncIterator
 from pathlib import Path
 from typing import Any
@@ -268,3 +269,86 @@ async def test_the_writer_answers_the_ask_through_its_recreator_and_an_older_wri
     assert folds.asked == [(_TABLE, _STATE)]
     unwired = DeltaRecreator([table], None, None)  # type: ignore[arg-type]
     assert await unwired.answer(body) == b"unranged", "a writer with no fold to cut answers unranged, never present"
+
+
+class _InProcess:
+    """the fold's worker, in the test's process, with every round that takes an ask to cut a part told the table is
+    owed a rebuild (its ``fresh``): what a round meets when a copy's ask lands while the table's rebuild is owed."""
+
+    async def run(self, fn: Any, *args: Any) -> Any:
+        called = list(args)
+        if called[14]:
+            called[8] = (_TABLE,)
+        return fn(*called)
+
+    async def close(self) -> None:
+        return None
+
+
+class _Said(logging.Handler):
+    """the fold's lines saying a round skipped an ask."""
+
+    def __init__(self) -> None:
+        super().__init__(logging.INFO)
+        self.records: list[logging.LogRecord] = []
+
+    def emit(self, record: logging.LogRecord) -> None:
+        if "skipped a copy's ask" in record.getMessage():
+            self.records.append(record)
+
+
+async def test_an_ask_a_round_skips_is_said_with_why_and_never_counted_as_a_rewrite(tmp_path: Path) -> None:
+    """Flips if a fold round that takes a copy's ask and does not rewrite the part (here its table is owed a rebuild)
+    drops it unsaid, or if the ask is counted ``rewrite`` while nothing is rewritten: it is counted ``skipped`` and
+    said once at INFO with why, and the part is as it was."""
+    old = await asyncio.to_thread(_unranged_full, tmp_path)
+    folds = DeltaFolds(
+        tmp_path,
+        [FoldedTable.of(_schema(), scope=_SCOPE, runs=_RUNS)],
+        retention="delete",
+        workers=_InProcess(),  # type: ignore[arg-type]
+        copies=NO_COPIES,
+    )
+    await _commit_other_state(tmp_path, folds)
+    said = _Said()
+    logger = logging.getLogger(delta_fold.__name__)
+    logger.addHandler(said)
+    level = logger.level
+    logger.setLevel(logging.INFO)
+    rewrites, asked, skipped = _rewrites(), _asks("rewrite"), _asks("skipped")
+    try:
+        assert await folds.range_part(_TABLE, _STATE) == "ranging"
+        await folds.wait()
+    finally:
+        logger.removeHandler(said)
+        logger.setLevel(level)
+    assert _asks("rewrite") == asked, "nothing was rewritten"
+    assert _rewrites() == rewrites
+    assert _asks("skipped") - skipped == 1
+    assert len(said.records) == 1, [record.getMessage() for record in said.records]
+    assert getattr(said.records[0], "extra_data") == {"table": _TABLE, "scope": _STATE, "why": "rebuild_owed"}
+    assert (await asyncio.to_thread(_part, tmp_path)).file == old.file
+    await folds.close()
+
+
+def test_an_ask_for_a_state_a_round_folds_by_reusing_its_delta_file_still_gets_the_part_cut(tmp_path: Path) -> None:
+    """Flips if a round that folds an asked state by naming its delta file as the part (``reused``: a delta holding
+    every row of the state, so no pieces) skips the ask as though a folded part were always cut: the copy would wait
+    one more wait and ask again. The reused part is rewritten cut by run, its rows the delta's, at its version."""
+    _unranged_full(tmp_path)
+    changed = _rows("S0")
+    changed = changed.set_column(4, "votes", pc.add(changed.column("votes"), 1))
+    delta = TableDelta(name=_TABLE, types=rail_arrow_types(_COLUMNS), key=_KEY)
+    delta.rows(changed.to_pylist(), ["data_time", "votes"])
+    file = write_delta_file(tmp_path, delta, versioned_write_id(5, "w0001"))
+    plain = FoldedTable.of(_schema(), scope=_SCOPE, runs=_RUNS).plain()
+    asked = ((_TABLE, (_STATE,)),)
+    answer = fold_round(
+        str(tmp_path), 1, (plain,), ((_TABLE, file, "inc:2"),), (), (), (), (), (), "keep", None, (), asked, (), asked
+    )
+
+    assert answer[3] == "folded", answer[3]
+    assert [how for table, scope, how, _ in answer[4] if (table, scope) == (_TABLE, _STATE)] == ["reused", "ranged"]
+    cut = _part(tmp_path)
+    assert cut.cut_by_run and cut.file != file and cut.version == "inc:2"
+    assert _sorted(read_full_part(tmp_path, cut)).equals(_sorted(changed))

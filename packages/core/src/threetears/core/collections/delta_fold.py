@@ -277,12 +277,14 @@ _STATES = counter(
 )
 
 #: copies' asks that the writer cut one state's part by run (:meth:`DeltaFolds.range_part`, decision 57), by table and
-#: outcome: ``rewrite`` (the next round rewrites it), ``shared`` (it joined a rewrite set or running, or found the part
-#: already cut: N copies cost one rewrite), ``unranged`` (this writer cannot cut it; the copy loads it whole)
+#: outcome: ``rewrite`` (a round rewrote it, counted as the round ends), ``shared`` (it joined a rewrite set or running,
+#: or found the part already cut: N copies cost one rewrite), ``unranged`` (this writer cannot cut it; the copy loads
+#: it whole), ``skipped`` (the round that took it did not rewrite it: its table owed a rebuild, or no such table or
+#: part, or a round that published nothing; said at INFO with why)
 _RANGE_ASKS = counter(
     "delta_part_range_requests_total",
     description="copies' asks that the writer cut one state's part of a full by run, by table and outcome (rewrite, "
-    "shared, unranged); one rewrite however many copies ask",
+    "shared, unranged, skipped); one rewrite however many copies ask",
     label_names=("table", "outcome"),
 )
 
@@ -646,6 +648,18 @@ class _RangeNow:
 #: cut (never published)
 _RANGED: Final = "ranged"
 _UNRANGED: Final = "unranged"
+#: how a round answers an ask it did not rewrite and could not refuse: the part was cut by run already (written cut,
+#: or cut by a rewrite another copy asked for), or the ask was skipped, with why: the table is owed a rebuild or a
+#: recovery (its rebuild writes it cut), it is no table this fold folds, the current full holds no such table, or no
+#: part of the state. Never published, never a fold of a state; the owner counts and says each (``_answered_ranging``)
+_CUT_ALREADY: Final = "cut"
+_SKIPPED_REBUILD_OWED: Final = "skipped_rebuild_owed"
+_SKIPPED_NOT_FOLDED: Final = "skipped_not_folded"
+_SKIPPED_NO_TABLE: Final = "skipped_no_table"
+_SKIPPED_NO_PART: Final = "skipped_no_part"
+_SKIPPED: Final = frozenset({_SKIPPED_REBUILD_OWED, _SKIPPED_NOT_FOLDED, _SKIPPED_NO_TABLE, _SKIPPED_NO_PART})
+#: every answer of an ask that is no fold of a state (kept out of ``delta_fold_states_total``)
+_ASK_ANSWERS: Final = frozenset({_UNRANGED, _CUT_ALREADY, *_SKIPPED})
 
 _Command = _Told | _Started | _Fresh | _LostFile | _Confirmed | _Recheck | _Quiet | _FoldNow | _RangeNow
 
@@ -1797,7 +1811,7 @@ class DeltaFolds:
             # set by an ask that met this one across the manifest's read
             _RANGE_ASKS.labels(table=table, outcome="shared").inc()
             return "ranging"
-        _RANGE_ASKS.labels(table=table, outcome="rewrite").inc()
+        # counted by what the round does with it (_answered_ranging): rewritten, or skipped and said
         self._post(_RangeNow(table=table, scope=scope))
         log.info(
             "a copy asked the writer to cut one state's part by run: the next fold round rewrites it, its rows as they "
@@ -2317,6 +2331,7 @@ class DeltaFolds:
             self._ranging_taken = frozenset()
             self._retry(None)
             _ROUND_SECONDS.labels(outcome=answer[3]).observe(time.monotonic() - began)
+            self._answered_ranging(ranging, answer[3], answer[4])
             self._took(answer)
             self._quiet_due = True
             # each folded file's epoch, as told: what every copy must be past before it goes (decision 54)
@@ -2721,8 +2736,10 @@ class DeltaFolds:
                 # a part the round could not cut by run: answered unranged from now on, never asked of a round again
                 self._unrangeable = self._unrangeable | {(table, scope)}
                 continue
+            if how in _ASK_ANSWERS:
+                continue  # an ask answered, no fold of a state (_answered_ranging)
             _STATES.labels(table=table, how=how).inc()
-        folded = tuple(entry for entry in folded if entry[2] != _UNRANGED)
+        folded = tuple(entry for entry in folded if entry[2] not in _ASK_ANSWERS)
         if outcome == "stale":
             log.warning(
                 "a later writer's full is current: this writer's lease was taken, so its folds publish nothing",
@@ -2744,6 +2761,43 @@ class DeltaFolds:
                     }
                 },
             )
+
+    @staticmethod
+    def _answered_ranging(ranging: frozenset[tuple[str, str]], outcome: str, folded: Sequence[Any]) -> None:
+        """count each copy's ask to cut a part by run that a round took (:meth:`range_part`) by what the round did with
+        it (:data:`_RANGE_ASKS`): ``rewrite`` (rewritten cut), ``shared`` (cut already), ``unranged``, or ``skipped``,
+        each skip said once at INFO with why. An ask the round answered nothing for (it published nothing: ``stale``,
+        ``no_full``) is skipped with the round's outcome as why. Why here, not at the ask: an ask counted ``rewrite``
+        when it was posted was counted again at each ask after a round skipped it, while nothing was rewritten.
+
+        :param ranging: the asks the round took, by (table, scope)
+        :ptype ranging: frozenset[tuple[str, str]]
+        :param outcome: the round's outcome
+        :ptype outcome: str
+        :param folded: the round's states, ``(table, scope, how, rows)`` (:func:`fold_round`)
+        :ptype folded: Sequence
+        :return: nothing
+        :rtype: None
+        """
+        how_of = {(table, scope): how for table, scope, how, _ in folded}  # function-local: one an answered state
+        for table, scope in sorted(ranging):
+            how = how_of.get((table, scope), outcome)
+            counted = (
+                "rewrite"
+                if how == _RANGED
+                else "shared"
+                if how == _CUT_ALREADY
+                else "unranged"
+                if how == _UNRANGED
+                else "skipped"
+            )
+            _RANGE_ASKS.labels(table=table, outcome=counted).inc()
+            if counted == "skipped":
+                log.info(
+                    "a fold round skipped a copy's ask to cut a part by run; the copy asks again after its wait, and "
+                    "gives up on the cut and loads the part whole at its hold's bound",
+                    extra={"extra_data": {"table": table, "scope": scope, "why": how.removeprefix("skipped_")}},
+                )
 
     async def _fresh_fulls(self, reader: _Reader) -> bool:
         """rebuild each table owed one (no full holds it, or :meth:`start_fresh` marked it), then drop what the
@@ -5500,18 +5554,33 @@ def fold_round(
         )
         folded.append((table, scope, how, new_part.rows))
         folded_shares.update(state_shares)
-    # each part a copy asked to be cut by run and not folded this round (a folded one is written cut already): its rows
-    # rewritten cut by run beside it, published with the round's manifest. Why here: the round is the one publisher,
-    # in the worker process, under the writer's term
+    # each part a copy asked to be cut by run that is not cut by run after this round's folds: its rows rewritten cut
+    # by run beside it, published with the round's manifest. Why here: the round is the one publisher, in the worker
+    # process, under the writer's term. A state folded this round is judged by the part the fold left: one written is
+    # cut already, but one reused (the delta file named as the part, _fold_state) has no pieces and is cut here. Every
+    # ask is answered back (:data:`_ASK_ANSWERS`): cut, unranged, or skipped with why, so none is dropped unsaid
     unranged: list[tuple[str, str | None, str, int]] = []
-    done = {(table, scope) for table, scope, _, _ in folded}
     for table, scopes in ranging:
-        if table not in config or table not in tables_now or table in fresh or table in renewed:
-            continue
+        skip = (
+            _SKIPPED_NOT_FOLDED
+            if table not in config
+            else _SKIPPED_NO_TABLE
+            if table not in tables_now
+            else _SKIPPED_REBUILD_OWED
+            if table in fresh or table in renewed
+            else None
+        )
         for scope in scopes:
+            if skip is not None:
+                unranged.append((table, scope, skip, 0))
+                continue
             entry = tables_now[table]
             part = next((p for p in entry.parts if p.scope == scope), None)
-            if (table, scope) in done or part is None or part.cut_by_run:
+            if part is None:
+                unranged.append((table, scope, _SKIPPED_NO_PART, 0))
+                continue
+            if part.cut_by_run:
+                unranged.append((table, scope, _CUT_ALREADY, part.rows))
                 continue
             cut = _ranged_part(base, config[table], part)
             if cut is None:
