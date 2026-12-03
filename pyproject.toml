@@ -781,6 +781,8 @@ module = [
     "packages.core.tests.unit.test_keyed_changed",
     "packages.core.tests.unit.test_keyed_helpers",
     "packages.core.tests.unit.test_keyed_binding",
+    # and copy_keyed_batch's tests, whose key columns arrive as Arrow
+    "packages.core.tests.unit.test_keyed_copy_batch",
     "packages.core.tests.integration.test_keyed_binding_live",
     "packages.core.tests.integration.test_keyed_helpers_live",
     "packages.core.tests.unit.test_keyed_null_safe",
