@@ -5,12 +5,28 @@ owner writes it by key, marked confirmed; every reader then applies it. No reade
 
 from __future__ import annotations
 
+import asyncio
 import json
+from pathlib import Path
 
 import pytest
 
-from threetears.core.collections.delta_list import _decoded_entry, _encoded_entry, _fact, _records, delta_list_entry
-from threetears.core.collections.epoch_change import (
+pa = pytest.importorskip("pyarrow")
+
+from threetears.core.collections.copy_follower import FollowedTable  # noqa: E402
+from threetears.core.collections.delta_files import read_delta_key_rows  # noqa: E402
+from threetears.core.collections.delta_list import (  # noqa: E402
+    _decoded_entry,
+    _encoded_entry,
+    _fact,
+    _records,
+    append_delta_list_job,
+    delta_list_entry,
+)
+from threetears.core.collections.delta_recreate import DeltaRecreator  # noqa: E402
+from threetears.core.collections.schema_backed import BIGINT_TYPE, STRING_TYPE, Column  # noqa: E402
+from threetears.core.process_workers import ProcessWorkers  # noqa: E402
+from threetears.core.collections.epoch_change import (  # noqa: E402
     ChangedRow,
     DeltaFileRange,
     EpochChange,
@@ -19,9 +35,9 @@ from threetears.core.collections.epoch_change import (
     epoch_change_body,
     read_epoch_change_body,
 )
-from threetears.core.collections.generation import advance_for_write
-from threetears.core.testing.kv import FakeNatsClient
-from threetears.epoch import EPOCH_CHANGES_BUCKET, EpochGenerationReader, EpochGenerationSource
+from threetears.core.collections.generation import advance_for_write  # noqa: E402
+from threetears.core.testing.kv import FakeNatsClient  # noqa: E402
+from threetears.epoch import EPOCH_CHANGES_BUCKET, EpochGenerationReader, EpochGenerationSource  # noqa: E402
 
 _TABLE = "owed_results"
 _OWED = f"{_TABLE}/0123456789abcdef0123456789abcdef.arrow"
@@ -152,3 +168,150 @@ def test_an_older_list_entry_reads_without_the_owed_kind_and_an_older_reader_of_
     )
     encoded = _encoded_entry(delta_list_entry(4, owed))
     assert encoded["unconfirmed"] is True and encoded["owed"] == "keys" and encoded["keys_only"] is True
+
+
+# --- B: the owner writes the owed file from the record alone, by key -------------------------------------------------
+
+
+class _NoL3:
+    """L3 that answers nothing: the owner's write of an owed clear or of listed keys reads no row."""
+
+    statements = 0
+
+    async def fetch(self, query: str, *args: object) -> list[object]:
+        type(self).statements += 1
+        raise AssertionError(f"an owed file of a clear or of listed keys reads nothing from L3: {query}")
+
+
+class _Fold:
+    """the owner's fold, told each owed file written: a clear as any confirmed file, a keys-only one to read by key."""
+
+    def __init__(self) -> None:
+        self.told: list[tuple[str, str, str]] = []
+
+    def confirmed(self, table: str, *, file: str, epoch: str) -> None:
+        self.told.append(("confirmed", file, epoch))
+
+    def keys_confirmed(self, table: str, *, file: str, epoch: str) -> None:
+        self.told.append(("keys_confirmed", file, epoch))
+
+
+def _followed() -> FollowedTable:
+    return FollowedTable(
+        name=_TABLE,
+        key=("race", "geo_id"),
+        columns=(
+            Column(name="race", column_type=STRING_TYPE),
+            Column(name="geo_id", column_type=BIGINT_TYPE),
+            Column(name="votes", column_type=BIGINT_TYPE),
+        ),
+        delta_files=True,
+    )
+
+
+async def _owned(tmp_path: Path) -> tuple[EpochGenerationSource, DeltaRecreator, _Fold]:
+    bus = FakeNatsClient()
+    source = EpochGenerationSource(bus, database="platform")
+    await source.start_log()
+    fold = _Fold()
+    recreator = DeltaRecreator([_followed()], _NoL3(), source, root=tmp_path, folds=fold, generations=source)
+    return source, recreator, fold
+
+
+async def test_the_owner_writes_an_owed_clear_reading_nothing_and_once(tmp_path: Path) -> None:
+    """Flips if the owner's write of an owed ``cleared`` file reads L3, is not the clear alone marked confirmed, writes
+    again once confirmed, or is not told to its fold as a confirmed file (folded as the reset it is)."""
+    source, recreator, fold = await _owned(tmp_path)
+    token = await advance_recording(source, _TABLE, None, reason="reset", owed_delta_file=_OWED, owed_kind="cleared")
+    record = await source.change(_TABLE, str(token))
+    assert record is not None and record.delta_file_owed == "cleared"
+    _NoL3.statements = 0
+
+    assert await recreator.confirm_owed(_TABLE, record) == "recreated"
+    read = read_delta_key_rows(tmp_path / _OWED, state_column="race", table=_TABLE)
+    assert read.confirmed and read.prefixes == ({},) and read.rows.num_rows == 0
+    assert fold.told == [("confirmed", _OWED, token)]
+    assert await recreator.confirm_owed(_TABLE, record) == "present", "idempotent: a confirmed file is left as it is"
+    assert _NoL3.statements == 0 and len(fold.told) == 1
+
+
+async def test_the_owner_writes_an_owed_keys_file_from_every_record_s_listed_keys_reading_nothing(
+    tmp_path: Path,
+) -> None:
+    """Flips if an owed ``keys`` file of listed keys misses a key of a later record of the change (one too large for
+    one record), reads L3 for keys the records already name, is not keys-only and confirmed, or is told to the fold as
+    rows to fold (its columns but the key are null)."""
+    source, recreator, fold = await _owned(tmp_path)
+    rows = [ChangedRow(ids=[f"r{i % 7}" + "x" * 200, str(i)]) for i in range(2_000)]
+    token = await advance_recording(source, _TABLE, rows, owed_delta_file=_OWED, owed_kind="keys")
+    walk = await source.changes_after(_TABLE, f"{str(token).rpartition(':')[0]}:0", str(token))
+    assert len(walk.changes) > 1, "the change is several records"
+    first = walk.changes[0]
+    _NoL3.statements = 0
+
+    assert await recreator.confirm_owed(_TABLE, first) == "recreated"
+    read = read_delta_key_rows(tmp_path / _OWED, state_column="race", table=_TABLE)
+    assert read.confirmed and read.keys_only and read.prefixes == ()
+    assert read.rows.num_rows == 2_000 and read.rows.schema.field("geo_id").type == pa.int64()
+    assert fold.told == [("keys_confirmed", _OWED, first.token)]
+    assert _NoL3.statements == 0
+
+
+async def test_an_owed_keys_file_of_a_change_not_wholly_appended_is_pending_never_written_partial(
+    tmp_path: Path,
+) -> None:
+    """Flips if the owner writes an owed keys file before every record of its change is appended (its keys would be
+    fewer than the change's, and a reader would pass the change missing them)."""
+    source, _, _ = await _owned(tmp_path)
+    head = await source.advance_with_change(
+        _TABLE, [ChangedRow(ids=["r1", "1"])], owed_delta_file=_OWED, owed_kind="keys"
+    )
+    record = await source.change(_TABLE, head)
+    assert record is not None
+    torn = record.model_copy(update={"part": (0, 2)})  # its second record not appended yet
+
+    class _Torn:
+        async def change(self, table: str, token: str) -> EpochChange | None:
+            return torn
+
+        async def changes_after(self, table: str, after: str, upto: str) -> object:
+            return await source.changes_after(table, after, upto)
+
+    recreator = DeltaRecreator([_followed()], _NoL3(), _Torn(), root=tmp_path, generations=source)  # type: ignore[arg-type]
+    assert await recreator.confirm_owed(_TABLE, torn) == "pending"
+    assert not (tmp_path / _OWED).exists()
+
+
+async def test_two_owners_racing_on_one_owed_file_each_leave_it_whole_and_confirmed(tmp_path: Path) -> None:
+    """Flips if two writers (a lease handed over mid-write) confirming one owed file at once can leave it partly
+    written or unconfirmed: each writes through a temporary name renamed into place, so a reader sees one whole file."""
+    source, first, _ = await _owned(tmp_path)
+    second = DeltaRecreator([_followed()], _NoL3(), source, root=tmp_path, folds=_Fold(), generations=source)
+    token = await advance_recording(
+        source, _TABLE, [ChangedRow(ids=["r1", "1"])], owed_delta_file=_OWED, owed_kind="keys"
+    )
+    record = await source.change(_TABLE, str(token))
+    assert record is not None
+    answers = await asyncio.gather(first.confirm_owed(_TABLE, record), second.confirm_owed(_TABLE, record))
+    assert set(answers) <= {"recreated", "present"}
+    read = read_delta_key_rows(tmp_path / _OWED, state_column="race", table=_TABLE)
+    assert read.confirmed and read.rows.column("race").to_pylist() == ["r1"]
+    assert [p.name for p in (tmp_path / _TABLE).iterdir()] == [Path(_OWED).name], "no temporary file left"
+
+
+async def test_an_owed_clear_past_the_log_is_written_from_its_list_entry_alone(tmp_path: Path) -> None:
+    """Flips if a reader's named ask for an owed file whose record left the log is answered without writing it, when
+    the durable list's entry alone says what it holds (a clear)."""
+    source, _, _ = await _owned(tmp_path)
+    record = read_epoch_change_body(
+        epoch_change_body(_TABLE, None, reason="reset", owed_delta_file=_OWED, owed_kind="cleared"), _TABLE, "gone:7"
+    )
+    append_delta_list_job(str(tmp_path), _TABLE, "gone", "gone:0", (delta_list_entry(1, record),))
+    workers = ProcessWorkers(workers=1, name="test owed files")
+    try:
+        lister = DeltaRecreator([_followed()], _NoL3(), source, root=tmp_path, generations=source, workers=workers)
+        assert await lister.recreate_named(_TABLE, _OWED, "gone:7") == "recreated"
+    finally:
+        await workers.close()
+    read = read_delta_key_rows(tmp_path / _OWED, state_column="race", table=_TABLE)
+    assert read.confirmed and read.prefixes == ({},)

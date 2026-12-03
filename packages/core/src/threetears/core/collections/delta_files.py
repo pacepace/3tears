@@ -79,6 +79,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import uuid
 import re
 from itertools import chain
 from collections.abc import Collection, Iterator, Mapping, Sequence
@@ -970,6 +971,9 @@ def _build_keys_file_table(
     keys: Any,
     prefixes: Sequence[Mapping[str, Any]],
     write_id: str,
+    *,
+    confirmed: bool = False,
+    partial: bool = False,
 ) -> Any:
     """a keys-only delta file's table (:data:`_KEYS_ONLY_METADATA`): the keys a change moved, each once in key order,
     their key columns typed as the table's, and the prefixes it cleared; no other column. Blocking: CPU a key, for a
@@ -990,6 +994,12 @@ def _build_keys_file_table(
     :ptype prefixes: Sequence[Mapping[str, Any]]
     :param write_id: the file's unique id
     :ptype write_id: str
+    :param confirmed: mark it confirmed (:data:`_CONFIRMED_METADATA`): an owed file its table's owner wrote, which a
+        record naming it owed may be applied from (``epoch_change``, owed files)
+    :ptype confirmed: bool
+    :param partial: mark it partial (:data:`_RECREATED_PARTIAL_METADATA`): its keys may be fewer than the change's, so
+        a keys reader treats the table's keys as unknown
+    :ptype partial: bool
     :return: the file's table
     :rtype: pyarrow.Table
     :raises ImportError: without pyarrow
@@ -1026,6 +1036,11 @@ def _build_keys_file_table(
         _FORMAT_METADATA: _DELTA_FORMAT,
         _KEYS_ONLY_METADATA: b"1",
     }
+    if confirmed:
+        metadata[_CONFIRMED_METADATA] = _CONFIRMED_FROM_L3
+    if partial:
+        metadata[_RECREATED_METADATA] = datetime.now(UTC).isoformat().encode()
+        metadata[_RECREATED_PARTIAL_METADATA] = b"1"
     return one_batch(typed).replace_schema_metadata(metadata)
 
 
@@ -1036,6 +1051,10 @@ def _write_keys_file(
     keys: Any,
     prefixes: Sequence[Mapping[str, Any]],
     write_id: str,
+    *,
+    confirmed: bool = False,
+    partial: bool = False,
+    racing: bool = False,
 ) -> str:
     """save a keys-only delta file (:func:`_build_keys_file_table`) under its name, as every delta file is saved
     (:func:`write_table_file`: a temporary name, flushed, renamed, the directory flushed). Blocking.
@@ -1052,12 +1071,24 @@ def _write_keys_file(
     :ptype prefixes: Sequence[Mapping[str, Any]]
     :param write_id: the file's unique id
     :ptype write_id: str
+    :param confirmed: mark it confirmed (an owed file its owner wrote)
+    :ptype confirmed: bool
+    :param partial: mark it partial (its keys may be fewer than the change's)
+    :ptype partial: bool
+    :param racing: another process may write the same name at once (:func:`write_table_file`)
+    :ptype racing: bool
     :return: the file's name under ``root``
     :rtype: str
     :raises ValueError: when the table, write id, a prefix or the keys cannot make a file
     :raises OSError: when the file cannot be written
     """
-    return write_table_file(root, name, write_id, _build_keys_file_table(name, key_types, keys, prefixes, write_id))
+    return write_table_file(
+        root,
+        name,
+        write_id,
+        _build_keys_file_table(name, key_types, keys, prefixes, write_id, confirmed=confirmed, partial=partial),
+        racing=racing,
+    )
 
 
 @dataclass(frozen=True, slots=True)
@@ -2212,7 +2243,7 @@ def write_delta_file(
     return write_table_file(root, delta.name, write_id, table)
 
 
-def write_table_file(root: Path, table_name: str, write_id: str, table: Any) -> str:
+def write_table_file(root: Path, table_name: str, write_id: str, table: Any, *, racing: bool = False) -> str:
     """save a delta file's table (:func:`build_file_table`) under its name: a temporary name, flushed, renamed, the
     directory flushed. Blocking.
 
@@ -2224,6 +2255,11 @@ def write_table_file(root: Path, table_name: str, write_id: str, table: Any) -> 
     :ptype write_id: str
     :param table: the file's table
     :ptype table: pyarrow.Table
+    :param racing: another process may write the same name at once (an owed file, which two writers can race to
+        confirm across a lease's hand-over): the temporary name is this write's own, so neither renames the other's
+        half-written bytes. Not for a write's own save, whose temporary name the orphan sweep finds by name
+        (:func:`_partial_name`)
+    :ptype racing: bool
     :return: the file's name under ``root``
     :rtype: str
     :raises ValueError: when the table or write id cannot name a file
@@ -2232,7 +2268,8 @@ def write_table_file(root: Path, table_name: str, write_id: str, table: Any) -> 
     name = _delta_file_name(table_name, write_id)
     final = root / name
     final.parent.mkdir(parents=True, exist_ok=True)
-    partial = final.parent / f".{write_id}{_PARTIAL_SUFFIX}"
+    own = f".{os.getpid()}.{uuid.uuid4().hex}" if racing else ""
+    partial = final.parent / f".{write_id}{own}{_PARTIAL_SUFFIX}"
     renamed = False
     try:
         with partial.open("wb") as sink:
