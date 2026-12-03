@@ -112,15 +112,20 @@ from __future__ import annotations
 
 import asyncio
 import bisect
+import dataclasses
+import importlib
 import json
 import os
+import pickle
 import re
+import sys
 import time
-from collections.abc import Collection, Coroutine, Iterator, Mapping, Sequence
+from collections.abc import Callable, Collection, Coroutine, Iterator, Mapping, Sequence
 from concurrent.futures.process import BrokenProcessPool
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass, field, replace
 from pathlib import Path
+from types import MappingProxyType
 from typing import Any, Final, Protocol, runtime_checkable
 
 import numpy as np
@@ -131,7 +136,9 @@ import pyarrow.ipc as ipc
 from threetears.core.arrow_keys import (
     CANONICAL_CASTS,
     KEY_ORDER_MARK,
+    KeyPrefixError,
     MergedOrder,
+    PartNotInKeyOrderError,
     SplicedOrder,
     canonical_texts,
     key_codes,
@@ -175,6 +182,7 @@ from threetears.core.collections.keyed_parts import (
     KeyedCounts,
     KeyedRows,
     LocatedValues,
+    MisshapenTableError,
     PrefixRows,
     keyed_prefix_rows,
     keyed_rows,
@@ -190,13 +198,16 @@ from threetears.core.shared_arrow import (
     Parts,
     PiecedSlot,
     SegmentSlot,
+    SegmentTables,
     SharedArrowPool,
     SharedArrowStore,
     VersionFile,
     WriteStep,
+    plain_name,
     stamped,
     version_files,
 )
+from threetears.interfaces.errors import sendable_error
 from threetears.observe import contain, get_logger
 from threetears.observe.metrics import counter, gauge
 
@@ -219,6 +230,11 @@ __all__ = [
     "ColumnHooks",
     "ComputedRows",
     "DerivedPages",
+    "KeyedAnswer",
+    "KeyedRead",
+    "KeyedReads",
+    "KeyedStep",
+    "KeyedStepError",
     "LetGoRows",
     "LetGone",
     "MergePolicy",
@@ -229,11 +245,13 @@ __all__ = [
     "RunTimes",
     "SharedCopyBackend",
     "StagedReload",
+    "StepCounts",
     "WholeHooks",
     "apply_job",
     "file_name",
     "held_parts",
     "keyed_prefix_rows_job",
+    "keyed_reads_job",
     "keyed_rows_job",
     "keyed_version_prefix_rows",
     "keyed_version_rows",
@@ -1268,6 +1286,431 @@ def keyed_rows_job(
     with context.result.writing() as step:
         step({rows_name: read.rows.combine_chunks(), absent_name: read.absent.combine_chunks()})
     return read.counts
+
+
+# -- keyed reads of many tables in one job, keys handed or lent, a step after -----------------------------------------
+
+#: the refusals a many-table read answers per table, reading the others on (:func:`keyed_reads_job`): a part not in
+#: key order, a table not in its rule's shape, a prefix that is not a leading slice of the key. Each is the table's
+#: verdict (it cannot be read by its keys), never another table's
+_PER_TABLE_REFUSALS: Final = (PartNotInKeyOrderError, MisshapenTableError, KeyPrefixError)
+
+#: between a read's name and its answer's table in a many-table job's result (``{name}.rows``): one character the
+#: store takes in a table name (``shared_arrow.plain_name``)
+_ANSWER_SEPARATOR: Final = "."
+
+#: the most a step's arguments may pickle to: they cross to the worker pickled, so they are a few names and numbers,
+#: never rows (rows go as Arrow, handed, lent or read)
+_STEP_ARGS_BYTES: Final = 64 << 10
+
+#: what a step's argument may be, at any depth of a tuple or a frozen dataclass: plain values, and an Arrow schema or
+#: type (a declared shape, a few hundred bytes), never an Arrow table or array, a list, a dict or any other object
+_PLAIN_ARGS: Final = (type(None), bool, int, float, str, bytes, pa.Schema, pa.DataType, pa.Field)
+
+
+class KeyedStepError(ValueError):
+    """a keyed read's step (:class:`KeyedStep`) that cannot run as one: not a module-level function its module names,
+    its module not importable in the worker, arguments that are not small and plain, or an answer that is not named
+    Arrow tables. Said before any row is read where it can be (:meth:`KeyedStep.of` in the serving process, the
+    worker's resolve before its reads), and it crosses the pool as itself."""
+
+
+@dataclass(frozen=True, slots=True)
+class KeyedRead:
+    """one table's read in a many-table keyed read (:func:`keyed_reads_job`): pickled to the worker, a few names.
+
+    :ivar name: the answer's name, one a job: its tables are ``{name}.rows`` and ``{name}.absent`` (and
+        ``{name}.runs`` for a prefix read) in the job's result, so the whole is a name the store takes
+    :ivar rule: the table's rule
+    :ivar keys: the given table holding its asked keys or prefixes: one handed to the job (``tables=``) or lent to it
+        (``lent``), by its name there; several reads may ask by one
+    :ivar prefix: a range read: ``keys`` holds prefixes (the key's first ``k`` columns) and every row of each group is
+        answered (:func:`keyed_version_prefix_rows`); False for exact keys (:func:`keyed_version_rows`)
+    :ivar columns: the columns answered; None for every column
+    :ivar casts: each key column's SQL type, ``(column, type)`` pairs, as ``keyed_parts.keyed_rows``
+    :ivar key_columns: the columns of ``keys`` asked by, selected in the worker without a copy, so a lent table
+        holding more (an earlier job's found rows) asks by its key alone; None for every column it holds
+    """
+
+    name: str
+    rule: PartRule
+    keys: str
+    prefix: bool = False
+    columns: tuple[str, ...] | None = None
+    casts: tuple[tuple[str, str], ...] = ()
+    key_columns: tuple[str, ...] | None = None
+
+    def __post_init__(self) -> None:
+        if not self.name or _ANSWER_SEPARATOR in self.name or not plain_name(_answer_table(self.name, "absent")):
+            raise ValueError(
+                f"a keyed read's name is a plain store name without {_ANSWER_SEPARATOR!r}, short enough to carry its "
+                f"answer's table names: {self.name!r}"
+            )
+
+
+@dataclass(frozen=True, slots=True)
+class KeyedAnswer:
+    """one table's answer in a many-table keyed read (:class:`KeyedReads`).
+
+    :ivar name: its read's name (:attr:`KeyedRead.name`)
+    :ivar counts: what its read cost; None when refused
+    :ivar refused: its refusal as itself (``arrow_keys.PartNotInKeyOrderError``, ``keyed_parts.MisshapenTableError``,
+        ``arrow_keys.KeyPrefixError``), caught for this table alone, the job's other tables read on; None when read.
+        A refused table's keys are never answered absent
+    :ivar rows_table: the result's table of its found rows (``{name}.rows``); None when refused or when a step's
+        tables are the result in place of the reads'
+    :ivar absent_table: the result's table of its asked keys, or prefixes, matching nothing (``{name}.absent``); None
+        as ``rows_table``
+    :ivar runs_table: for a prefix read, the result's table of which prefix each run of the rows answers
+        (``{name}.runs``); None for an exact read, and as ``rows_table``
+    """
+
+    name: str
+    counts: KeyedCounts | None
+    refused: BaseException | None = None
+    rows_table: str | None = None
+    absent_table: str | None = None
+    runs_table: str | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class StepCounts:
+    """what a many-table read's step (:class:`KeyedStep`) was given and gave back, counted.
+
+    :ivar rows_in: the rows of every table it was given (each read's found rows, absent keys and runs)
+    :ivar rows_out: the rows of every table it answered: the job's result
+    :ivar tables: the tables it answered, by name, sorted
+    """
+
+    rows_in: int
+    rows_out: int
+    tables: tuple[str, ...]
+
+
+@dataclass(frozen=True, slots=True)
+class KeyedReads:
+    """what a many-table keyed read job answers (:func:`keyed_reads_job`; the rows are in its result).
+
+    :ivar answers: each read's answer, in the order asked
+    :ivar step: what its step was given and gave back; None for a job run with no step
+    """
+
+    answers: tuple[KeyedAnswer, ...]
+    step: StepCounts | None = None
+
+    def answer(self, name: str) -> KeyedAnswer:
+        """one read's answer, by its name.
+
+        :param name: the read's name
+        :ptype name: str
+        :return: its answer
+        :rtype: KeyedAnswer
+        :raises KeyError: when no read of the job is so named
+        """
+        for each in self.answers:
+            if each.name == name:
+                return each
+        raise KeyError(f"no keyed read named {name!r} in this job")
+
+
+@dataclass(frozen=True, slots=True)
+class KeyedStep:
+    """a step run on a many-table read's found rows in the same worker (:func:`keyed_reads_job`), its tables the job's
+    result in place of the reads': a per-row step (each key's row once, some rows answered as deletes) costs no second
+    job, no second hand-off of every found row, and no CPU in the serving process.
+
+    The function is named by its module and qualified name, never pickled as code, and found in the worker by them
+    (:meth:`resolved`). It is called as ``function(tables, *args)``: ``tables`` the reads' answers by their result
+    names (``{name}.rows``, ``{name}.absent``, ``{name}.runs``; a refused read has none), read-only Arrow, and it
+    answers ``Mapping[str, pa.Table]``, each a name the store takes. **It must do work sized to the rows it is given**:
+    Arrow and NumPy over them, never a read of anything else (a version's whole table, a file), never a Python object a
+    row. Build one with :meth:`of`, which proves the function is one a worker can find.
+
+    :ivar module: the function's module
+    :ivar function: its qualified name in the module
+    :ivar args: its arguments after the tables: small and plain (plain values, Arrow schemas and types, tuples and
+        frozen dataclasses of them), pickled to the worker
+    """
+
+    module: str
+    function: str
+    args: tuple[Any, ...] = ()
+
+    def __post_init__(self) -> None:
+        if not _plain_arg(self.args):
+            raise KeyedStepError(
+                f"step {self.module}.{self.function}: its arguments are plain values, Arrow schemas or types, and "
+                "tuples or frozen dataclasses of them, never rows: rows reach it as Arrow"
+            )
+        size = len(pickle.dumps(self.args))
+        if size > _STEP_ARGS_BYTES:
+            raise KeyedStepError(
+                f"step {self.module}.{self.function}: its arguments pickle to {size} bytes, past {_STEP_ARGS_BYTES}: "
+                "rows reach it as Arrow, never as arguments"
+            )
+
+    @classmethod
+    def of(cls, function: Callable[..., Mapping[str, pa.Table]], *args: Any) -> KeyedStep:
+        """the step running ``function``: a module-level function (or one its module names by a dotted path) that
+        its module, imported, holds under its own name.
+
+        :param function: the function
+        :ptype function: Callable[..., Mapping[str, pa.Table]]
+        :param args: its arguments after the tables
+        :ptype args: Any
+        :return: the step
+        :rtype: KeyedStep
+        :raises KeyedStepError: for a function a worker could not find by name (a lambda, a nested function, one of
+            ``__main__``), or arguments that are not small and plain
+        """
+        module = getattr(function, "__module__", None)
+        name = getattr(function, "__qualname__", None)
+        if not isinstance(module, str) or not isinstance(name, str) or module == "__main__":
+            raise KeyedStepError(f"a keyed read's step is a function of an importable module: {function!r}")
+        held = sys.modules.get(module)
+        if held is None or _named(held, name) is not function:
+            raise KeyedStepError(
+                f"a keyed read's step is named by its module and name so the worker finds it: {module}.{name} is not "
+                "found there (a lambda, a nested function, or one replaced under its name)"
+            )
+        return cls(module, name, args)
+
+    def resolved(self) -> Callable[..., Any]:
+        """the function, found in this process (the worker) by its module and name.
+
+        The module is imported by name here, as unpickling a function by reference would (pickle imports its module
+        the same way): done by this call, a module the worker cannot import is this typed error, the job's alone,
+        where an unpicklable job argument would break the worker's pool.
+
+        :return: the function
+        :rtype: Callable[..., Any]
+        :raises KeyedStepError: when its module cannot be imported here, or holds nothing callable under its name
+        """
+        try:
+            held = importlib.import_module(self.module)
+        except ImportError as exc:
+            raise KeyedStepError(
+                f"step {self.module}.{self.function}: its module is not importable in the worker ({exc})"
+            ) from exc
+        found = _named(held, self.function)
+        if found is None or not callable(found):
+            raise KeyedStepError(f"step {self.module}.{self.function}: its module holds no function of that name")
+        function: Callable[..., Any] = found
+        return function
+
+
+def _named(module: Any, name: str) -> Any:
+    """what ``module`` holds under the dotted ``name``; None for nothing."""
+    held = module
+    for part in name.split("."):
+        held = getattr(held, part, None)
+        if held is None:
+            return None
+    return held
+
+
+def _plain_arg(value: Any) -> bool:
+    """whether a step's argument is plain (:data:`_PLAIN_ARGS`, at any depth of tuples and frozen dataclasses)."""
+    if isinstance(value, _PLAIN_ARGS):
+        return True
+    if isinstance(value, tuple):
+        return all(_plain_arg(each) for each in value)
+    if dataclasses.is_dataclass(value) and not isinstance(value, type):
+        params = getattr(value, "__dataclass_params__", None)
+        return bool(params is not None and params.frozen) and all(
+            _plain_arg(getattr(value, each.name)) for each in dataclasses.fields(value)
+        )
+    return False
+
+
+def _answer_table(name: str, table: str) -> str:
+    """a read's answer's table's name in a many-table job's result: ``{name}.{table}``."""
+    return f"{name}{_ANSWER_SEPARATOR}{table}"
+
+
+def keyed_reads_job(
+    context: JobContext,
+    root: str,
+    version: str,
+    reads: tuple[KeyedRead, ...],
+    lent: tuple[SegmentTables, ...] = (),
+    step: KeyedStep | None = None,
+) -> KeyedReads:
+    """keyed reads of several tables in one worker job of a ``shared_arrow.SharedArrowPool``: each
+    :class:`KeyedRead` an exact read (:func:`keyed_version_rows`) or a range read by prefix
+    (:func:`keyed_version_prefix_rows`), answered per table, then an optional :class:`KeyedStep` over the found rows.
+
+    **Why** (a consumer stage reading a pod's copy by key, 2026-12-02). One job a table paid a pool round trip, a
+    hand-off and a result slot a table; keys already in shared memory (an earlier job's result) were copied again by
+    the serving process to be handed; and a per-row step on the found rows took a second job and a second hand-off of
+    every found row. Here a pass's tables are one job, one result; its keys handed once (``tables=``) or lent where
+    they are (``lent``, no copy); its step run where the rows are.
+
+    **The keys** of each read are the given table :attr:`KeyedRead.keys` names: handed to the job (``context.tables``)
+    or lent to it (``lent``, each ``shared_arrow.MappedSegment.lend``'s answer, mapped here where it is). A name both
+    hand and lend, or two lenders, hold is refused. **Lifetime**: the lender (the serving process's
+    ``MappedSegment``) stays open until this job's ``pool.run`` has returned; the worker maps the lent tables as the job
+    starts and holds their result's shared lock until it returns, so a lender closed after that start leaves its files
+    until then, and one closed before is ``shared_arrow.SegmentGoneError`` here, raised to the caller, the pool
+    unharmed. Nothing in this job's result refers to a lender's files: the lender may be closed once it returns.
+
+    **Per table**: a read refused by its table (``PartNotInKeyOrderError``, ``MisshapenTableError``,
+    ``KeyPrefixError``) is answered refused, the error as itself (:attr:`KeyedAnswer.refused`), and the other reads
+    run on. Anything else (a version gone, a table it does not hold, keys lacking key columns) fails the job.
+
+    **The result**, with no step: each answered read's tables (:class:`KeyedAnswer` names them), every one written,
+    empty or not. With a step: the step's tables alone (:attr:`KeyedReads.step` counts its rows in and out), the reads'
+    never written. A job whose reads were all refused, with no step, writes nothing (its ``JobResult.segment`` is None).
+    Run it with ``read=False`` while the caller holds a lease on ``version``, and a result slot (``result_bytes`` or
+    ``result_pieces``) its answer fits in.
+
+    :param context: the job's handed tables and result slot
+    :ptype context: JobContext
+    :param root: the store's directory
+    :ptype root: str
+    :param version: the version, leased by the caller
+    :ptype version: str
+    :param reads: the reads, each its own name
+    :ptype reads: tuple[KeyedRead, ...]
+    :param lent: results' tables lent to the job, by their names there
+    :ptype lent: tuple[SegmentTables, ...]
+    :param step: run on the reads' answers in this worker, its tables the result; None for none
+    :ptype step: KeyedStep | None
+    :return: each read's answer and what it cost, and the step's counts
+    :rtype: KeyedReads
+    :raises ValueError: for no reads, two of one name, no result slot, or a given table named twice
+    :raises KeyError: for a read whose keys no given table holds
+    :raises KeyedStepError: for a step the worker cannot find, or one answering anything but named Arrow tables
+    :raises SegmentGoneError: for a lent result its lender closed before the job mapped it
+    """
+    if context.result is None:
+        raise ValueError("a keyed read of many tables writes into a result slot")
+    _checked_reads(reads)
+    # found first: a step the worker cannot run fails the job before a row is read
+    run_step = None if step is None else step.resolved()
+    with _given_tables(context, lent) as given:
+        answered: dict[str, pa.Table] = {}
+        answers: list[KeyedAnswer] = []
+        for each in reads:
+            try:
+                tables, counts = _answered_read(root, version, each, _asked(given, each))
+            except _PER_TABLE_REFUSALS as refused:
+                # NOSILENT: the table's verdict, answered as itself to the caller; the job's other tables read on
+                answers.append(KeyedAnswer(each.name, None, refused=sendable_error(refused)))
+                continue
+            answered.update(tables)
+            named = step is None
+            answers.append(
+                KeyedAnswer(
+                    each.name,
+                    counts,
+                    rows_table=_answer_table(each.name, KEYED_READ_TABLES[1]) if named else None,
+                    absent_table=_answer_table(each.name, KEYED_READ_TABLES[2]) if named else None,
+                    runs_table=_answer_table(each.name, KEYED_PREFIX_TABLES[2]) if named and each.prefix else None,
+                )
+            )
+        if run_step is None or step is None:
+            _write_result(context.result, answered)
+            return KeyedReads(tuple(answers))
+        stepped = _stepped(step, run_step(MappingProxyType(answered), *step.args))
+        _write_result(context.result, stepped)
+        counts_of = StepCounts(
+            rows_in=sum(table.num_rows for table in answered.values()),
+            rows_out=sum(table.num_rows for table in stepped.values()),
+            tables=tuple(sorted(stepped)),
+        )
+        return KeyedReads(tuple(answers), counts_of)
+
+
+def _checked_reads(reads: Sequence[KeyedRead]) -> None:
+    """a many-table job's reads: one at least, each a :class:`KeyedRead`, each its own name."""
+    if not reads or not all(isinstance(each, KeyedRead) for each in reads):
+        raise ValueError("a keyed read of many tables is given its reads, each a KeyedRead")
+    names = [each.name for each in reads]
+    if len(set(names)) != len(names):
+        raise ValueError(f"a keyed read of many tables names each read once: {sorted(names)}")
+
+
+@contextmanager
+def _given_tables(context: JobContext, lent: Sequence[SegmentTables]) -> Iterator[Mapping[str, pa.Table]]:
+    """the job's given tables by name: its handed ones (mapped by the pool for the job) and each lent result's,
+    mapped here where they are (``SegmentTables.mapped``: the result's own files under its shared lock, nothing
+    copied), every lent mapping closed as the block ends, whichever way.
+
+    :raises ValueError: for a name two of them hold
+    :raises SegmentGoneError: for a lent result gone before it was mapped
+    """
+    with ExitStack() as held:
+        given: dict[str, pa.Table] = {} if context.tables is None else dict(context.tables.tables)
+        for each in lent:
+            if not isinstance(each, SegmentTables):
+                raise ValueError(f"a keyed read's lent tables are a result's (MappedSegment.lend): {each!r}")
+            mapped = held.enter_context(each.mapped())
+            for name, table in mapped.tables.items():
+                if name in given:
+                    raise ValueError(f"a keyed read's given table {name!r} is given twice: name each once")
+                given[name] = table
+        yield MappingProxyType(given)
+
+
+def _asked(given: Mapping[str, pa.Table], read: KeyedRead) -> pa.Table:
+    """a read's asked keys or prefixes: its given table, of :attr:`KeyedRead.key_columns` alone (a select, no copy).
+
+    :raises KeyError: when no given table is so named, or it lacks a column asked by
+    """
+    keys = given.get(read.keys)
+    if keys is None:
+        raise KeyError(f"keyed read {read.name!r}: no table handed or lent is named {read.keys!r}: {sorted(given)}")
+    if read.key_columns is None:
+        return keys
+    missing = sorted(set(read.key_columns) - set(keys.column_names))
+    if missing:
+        raise KeyError(f"keyed read {read.name!r}: its keys {read.keys!r} lack {missing}")
+    return keys.select(list(read.key_columns))
+
+
+def _answered_read(
+    root: str, version: str, read: KeyedRead, asked: pa.Table
+) -> tuple[dict[str, pa.Table], KeyedCounts]:
+    """one read's answer's tables by their result names, and what it cost."""
+    casts = dict(read.casts)
+    rows_name, absent_name = KEYED_READ_TABLES[1], KEYED_READ_TABLES[2]
+    if read.prefix:
+        ranged = keyed_version_prefix_rows(root, version, read.rule, asked, columns=read.columns, casts=casts)
+        tables = {rows_name: ranged.rows, KEYED_PREFIX_TABLES[2]: ranged.runs, absent_name: ranged.absent}
+        counts = ranged.counts
+    else:
+        exact = keyed_version_rows(root, version, read.rule, asked, columns=read.columns, casts=casts)
+        tables = {rows_name: exact.rows, absent_name: exact.absent}
+        counts = exact.counts
+    return {_answer_table(read.name, table): rows for table, rows in tables.items()}, counts
+
+
+def _stepped(step: KeyedStep, answer: object) -> Mapping[str, pa.Table]:
+    """a step's answer, proven named Arrow tables (each a name the store takes).
+
+    :raises KeyedStepError: for anything else
+    """
+    if not isinstance(answer, Mapping):
+        raise KeyedStepError(
+            f"step {step.module}.{step.function} answers named Arrow tables, not {type(answer).__name__}"
+        )
+    for name, table in answer.items():
+        if not isinstance(name, str) or not plain_name(name):
+            raise KeyedStepError(f"step {step.module}.{step.function}: {name!r} is not a table name the store takes")
+        if not isinstance(table, pa.Table):
+            raise KeyedStepError(
+                f"step {step.module}.{step.function}: its table {name!r} is a {type(table).__name__}, not Arrow"
+            )
+    return answer
+
+
+def _write_result(slot: SegmentSlot | PiecedSlot, tables: Mapping[str, pa.Table]) -> None:
+    """a job's answer written into its result slot, each table one batch; nothing for none."""
+    if not tables:
+        return
+    with slot.writing() as step:
+        step({name: table.combine_chunks() for name, table in tables.items()})
 
 
 def _parts_of(files: Mapping[str, Any], table: str) -> Mapping[str, Path]:

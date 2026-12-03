@@ -6,6 +6,32 @@ packages (bumped in lock-step).
 
 ## Unreleased
 
+### core: a keyed read of many tables in one worker job, its keys lent where they are, a step after the read
+
+**New:** `shared_copy.keyed_reads_job(context, root, version, reads, lent=(), step=None)`: several tables' keyed
+reads in one pool job, each a `KeyedRead` (its rule, the given table holding its keys, `prefix=True` for a range read
+by prefix, `columns`, `casts`, `key_columns`), answered per table in `KeyedReads.answers` (`KeyedAnswer`: its
+counts, its result tables `{name}.rows`, `{name}.absent`, `{name}.runs`, or its refusal). A table's
+`PartNotInKeyOrderError`, `MisshapenTableError` or `KeyPrefixError` is that table's answer, as itself; the job's other
+tables are read on. The keys come handed (`tables=`, one hand-off for every table) or lent from an earlier job's
+result (`MappedSegment.lend`, no copy): the lender stays open until the job's `pool.run` returns, and one closed
+before the worker maps it is `shared_arrow.SegmentGoneError` (a `LookupError`), the pool unharmed. An optional
+`KeyedStep.of(function, *args)` runs a module-level function on the found rows in the same worker (Arrow in, named
+Arrow tables out, small plain arguments, found by module and name; `KeyedStepError` otherwise); its tables are then
+the job's result and `KeyedReads.step` (`StepCounts`) counts its rows in and out. `SharedArrowStore.status()` gains
+`handoff_bytes_made`: the bytes every hand-off wrote.
+
+Counted (`test_keyed_reads_job.py`): three reads (two tables by key, one by prefix) cost 3 jobs, 3 hand-offs and 3
+result slots as single jobs, 1, 1 and 1 as one job, the same answers. Keys lent from an earlier result: 0 hand-offs
+and 0 bytes handed, where handing them took 1 hand-off. A per-row step in the read's job: one job where it took two,
+and the found rows are never written to a result to be handed again.
+
+**Changed:** `SegmentTables.mapped` raises `SegmentGoneError` (a `LookupError`, as before) for a result gone before it
+was mapped.
+
+**Consumers:** none required; `keyed_rows_job` and `keyed_prefix_rows_job` answer as before. The reports pod's
+`moved_rows.py` can read a pass's tables in one job and run its trim in it (PLAN 2).
+
 ### core: a change's apply orders, matches and stamps the parts it writes at the cost of the change
 
 **Changed:** a held part a change rewrites is no longer hashed for the change's keys, sorted when a new key lands in
