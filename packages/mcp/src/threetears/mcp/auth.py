@@ -36,6 +36,7 @@ import asyncio
 import os
 from collections.abc import Awaitable, Callable, Coroutine, Mapping
 from dataclasses import dataclass
+from itertools import takewhile
 from typing import Any, Literal, Protocol, runtime_checkable
 from uuid import UUID
 
@@ -47,7 +48,7 @@ from threetears.observe import PeriodicTask, cancel_and_wait, contain, get_logge
 _GRANTS_IMPORT_ERROR: ImportError | None = None
 try:
     from threetears.core.collections.registry import CacheInvalidationMessage, CollectionRegistry
-    from threetears.core.frozen_state import HashedMap, hashed_map
+    from threetears.core.frozen_state import HashedMap, SortedMap, hashed_map, sorted_map
     from threetears.epoch import GenerationReader, TableFollower, follow_tables
 except ImportError as _exc:  # NOSILENT: the grants extra is optional; LocalGrantAuthorizer names it
     _GRANTS_IMPORT_ERROR = _exc
@@ -563,6 +564,16 @@ class LocalGrantAuthorizer:
         # per grant: the newest keyed read landed, and a failed one still owed
         self._key_landed: HashedMap[UUID, int] = hashed_map()
         self._keys_owed: HashedMap[UUID, int] = hashed_map()
+        # what bounds _key_landed. A grant's entry orders only a read that started BEFORE it landed (a slower keyed
+        # read of that grant, or a fill): every read started later has a larger number and decides the same with the
+        # entry or without it. So an entry is dropped once no read in flight started before it -- the numbers of the
+        # reads in flight, and each landed entry by the number it landed at, in key order, so the oldest is a walk to
+        # the first key and the entries under it are taken a key at a time. WHY (2026-12-03): kept until the next fill,
+        # one entry per grant ever changed, revoked ones included, grew for as long as grants changed, and a fill comes
+        # only at the cold start and a whole-table change (test_auth_read_marks's
+        # test_a_sustained_run_of_changes_holds_marks_only_for_reads_in_flight)
+        self._in_flight: SortedMap[int, bool] = sorted_map()
+        self._landed_at: SortedMap[int, UUID] = sorted_map()
         # the keyed reads (and a whole-table change's fill) the registry's synchronous callbacks
         # started, held so stop() can end them
         self._reads: frozenset[asyncio.Task[None]] = frozenset()
@@ -840,6 +851,49 @@ class LocalGrantAuthorizer:
         self._grants = grants
         self._held = counts
 
+    @property
+    def read_marks_held(self) -> int:
+        """how many marks of landed keyed reads this authorizer holds to order the reads still in flight.
+
+        none once nothing is in flight; while reads are, at most one a keyed read landed since the oldest of them
+        started -- never one a grant ever changed.
+
+        :return: the count
+        :rtype: int
+        """
+        return len(self._landed_at)
+
+    def _begin_read(self) -> int:
+        """number a read as it starts, and hold the number while it is in flight.
+
+        :return: its number
+        :rtype: int
+        """
+        self._reads_started += 1
+        generation = self._reads_started
+        self._in_flight = self._in_flight.set(generation, True)
+        return generation
+
+    def _end_read(self, generation: int) -> None:
+        """a read ended (landed, dropped, failed or cancelled): drop every landed mark no read in flight started
+        before, a key at a time.
+
+        :param generation: the read's number
+        :ptype generation: int
+        :return: nothing
+        :rtype: None
+        """
+        self._in_flight = self._in_flight.unset(generation)
+        oldest = next(iter(self._in_flight), self._reads_started + 1)
+        landed_at = self._landed_at
+        key_landed = self._key_landed
+        for at, grant_id in tuple(takewhile(lambda entry: entry[0] < oldest, landed_at.items())):
+            landed_at = landed_at.unset(at)
+            if key_landed.get(grant_id) == at:
+                key_landed = key_landed.unset(grant_id)
+        self._landed_at = landed_at
+        self._key_landed = key_landed
+
     async def _apply_grant(self, grant_id: UUID) -> None:
         """read one grant by key and put it in the cache: inserted, updated, or removed when gone.
 
@@ -853,9 +907,24 @@ class LocalGrantAuthorizer:
         :rtype: None
         :raises Exception: whatever the grant reader raised, after the read is marked owed
         """
+        generation = self._begin_read()
+        try:
+            await self._apply_grant_numbered(grant_id, generation)
+        finally:
+            self._end_read(generation)
+
+    async def _apply_grant_numbered(self, grant_id: UUID, generation: int) -> None:
+        """the keyed read :meth:`_apply_grant` numbered ``generation``.
+
+        :param grant_id: the grant
+        :ptype grant_id: UUID
+        :param generation: the read's number
+        :ptype generation: int
+        :return: nothing
+        :rtype: None
+        :raises Exception: whatever the grant reader raised, after the read is marked owed
+        """
         assert self._grant_reader is not None  # required with the registry that calls this
-        self._reads_started += 1
-        generation = self._reads_started
         landed = False
         try:
             row = await self._grant_reader(grant_id)
@@ -867,12 +936,13 @@ class LocalGrantAuthorizer:
             # boundary (the read's task, the retry pass), which logs it.
             if not landed and generation > max(self._key_landed.get(grant_id, 0), self._filled_generation):
                 self._keys_owed = self._keys_owed.set(grant_id, max(self._keys_owed.get(grant_id, 0), generation))
-        if generation < max(self._key_landed.get(grant_id, 0), self._filled_generation):
-            return
-        self._key_landed = self._key_landed.set(grant_id, generation)
-        self._put(grant_id, held)
-        if generation > self._keys_owed.get(grant_id, 0):
-            self._keys_owed = self._keys_owed.unset(grant_id)
+        # reads are numbered uniquely, so a read lands exactly when it is newer than what landed for its grant
+        if generation > max(self._key_landed.get(grant_id, 0), self._filled_generation):
+            self._key_landed = self._key_landed.set(grant_id, generation)
+            self._landed_at = self._landed_at.set(generation, grant_id)
+            self._put(grant_id, held)
+            if generation > self._keys_owed.get(grant_id, 0):
+                self._keys_owed = self._keys_owed.unset(grant_id)
 
     async def _fill(self) -> None:
         """read every grant into the cache: the cold start, or the fill after a whole-table change.
@@ -884,8 +954,21 @@ class LocalGrantAuthorizer:
         :rtype: None
         :raises Exception: whatever the loader raised, after the fill is marked owed
         """
-        self._reads_started += 1
-        generation = self._reads_started
+        generation = self._begin_read()
+        try:
+            await self._fill_numbered(generation)
+        finally:
+            self._end_read(generation)
+
+    async def _fill_numbered(self, generation: int) -> None:
+        """the fill :meth:`_fill` numbered ``generation``.
+
+        :param generation: the fill's number
+        :ptype generation: int
+        :return: nothing
+        :rtype: None
+        :raises Exception: whatever the loader raised, after the fill is marked owed
+        """
         landed = False
         try:
             rows = await self._grant_loader()
@@ -896,24 +979,24 @@ class LocalGrantAuthorizer:
             if not landed and generation > self._filled_generation:
                 self._fill_failed_generation = max(self._fill_failed_generation, generation)
                 self._fill_owed = True
-        if generation < self._filled_generation:
-            return
-        for grant_id, landed_at in self._key_landed.items():
-            if landed_at > generation:
-                newer = self._grants.get(grant_id)
-                if newer is None:
-                    filled.pop(grant_id, None)
-                else:
-                    filled[grant_id] = newer
-        # what each (principal, permission) is given by, counted once over the whole fill
-        counts: dict[tuple[UUID, str], int] = {}
-        for held in filled.values():
-            counts[held] = counts.get(held, 0) + 1
-        self._grants = hashed_map(filled)
-        self._held = hashed_map(counts)
-        self._key_landed = hashed_map((key, at) for key, at in self._key_landed.items() if at > generation)
-        self._keys_owed = hashed_map((key, at) for key, at in self._keys_owed.items() if at > generation)
-        self._filled_generation = generation
-        if generation > self._fill_failed_generation:
-            self._fill_owed = False
-        log.info("MCP grant cache filled", extra={"extra_data": {"grant_count": len(self._grants)}})
+        # a fill a later one already landed read older rows: it changes nothing
+        if generation > self._filled_generation:
+            for grant_id, landed_at in self._key_landed.items():
+                if landed_at > generation:
+                    newer = self._grants.get(grant_id)
+                    if newer is None:
+                        filled.pop(grant_id, None)
+                    else:
+                        filled[grant_id] = newer
+            # what each (principal, permission) is given by, counted once over the whole fill
+            counts: dict[tuple[UUID, str], int] = {}
+            for held in filled.values():
+                counts[held] = counts.get(held, 0) + 1
+            self._grants = hashed_map(filled)
+            self._held = hashed_map(counts)
+            self._key_landed = hashed_map((key, at) for key, at in self._key_landed.items() if at > generation)
+            self._keys_owed = hashed_map((key, at) for key, at in self._keys_owed.items() if at > generation)
+            self._filled_generation = generation
+            if generation > self._fill_failed_generation:
+                self._fill_owed = False
+            log.info("MCP grant cache filled", extra={"extra_data": {"grant_count": len(self._grants)}})
