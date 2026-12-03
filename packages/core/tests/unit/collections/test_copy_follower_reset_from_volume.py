@@ -2896,18 +2896,24 @@ async def test_a_busy_copys_pins_only_beat_is_renewed_each_interval_so_a_quiet_r
     changes = 0
     began = time.monotonic()
     try:
-        while time.monotonic() - began < 2.5:
+        # a fixed count of changes, 0.05 s apart, never as many as fit in 2.5 s: on a slow host each write and pass
+        # takes longer, and a time-bound loop made 29 changes where 30 were asserted (2 runs in 5 on a busy pool,
+        # 2026-12-03). The busy time is at least 2.5 s and the puts are judged against what it measured.
+        while changes < 50:
             changes += 1
             world.write(_OTHER, [("VA", changes % 4, changes)])
             world.follower.poke()
             await asyncio.sleep(0.05)
+        busy_seconds = time.monotonic() - began
         busy = [at for at in puts if at >= began]
         assert (await reader.positions()).pinned_fulls() == ("full-00000000000000000009-00000000000000000001.json",), (
             "a quiet replica's recovery took a busy copy's beat and the pin of the full its reload reads"
         )
         assert changes >= 30
-        # about one put an interval (12.5 in 2.5 s), never one a change
-        assert 8 <= len(busy) <= 18, f"{len(busy)} puts in 2.5 s busy for {changes} changes"
+        # about one put an interval (12.5 in 2.5 s), never one a change: at most 18 a 2.5 s of the busy time measured
+        assert 8 <= len(busy) <= 18 * busy_seconds / 2.5, (
+            f"{len(busy)} puts in {busy_seconds:.2f} s busy for {changes} changes"
+        )
         assert len([at for at in recoveries if at >= began]) >= 8, "the busy copy never ran the recovery"
         quiet_from = time.monotonic()
         await asyncio.sleep(1.0)
