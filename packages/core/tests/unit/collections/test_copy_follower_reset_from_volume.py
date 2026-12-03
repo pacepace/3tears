@@ -46,7 +46,7 @@ import threetears.core.collections.copy_follower as copy_follower  # noqa: E402
 from threetears.core.collections.change_notes import NotedKeysPage  # noqa: E402
 from threetears.core.collections.copy_checkpoint import Checkpoint, CopyCheckpoints  # noqa: E402
 from packages.core.tests.copy_workers_support import COPY_WORKERS  # noqa: E402
-from threetears.core.collections.copy_key_work import INLINE_KEYS  # noqa: E402
+from threetears.core.collections.copy_key_work import INLINE_KEYS, heard_scopes_job  # noqa: E402
 from threetears.core.collections.copy_follower import (  # noqa: E402
     CopyFollower,
     FollowedTable,
@@ -2127,21 +2127,35 @@ async def test_a_reload_from_the_volume_that_fails_looks_again_only_after_a_doub
     stages the table or its states from the volume again (sweep C10, 2026-12-03). The status says it looks again."""
     world = _World(_volume)
     await world.started()
-    tries: list[str] = []
+    tries: list[str | None] = []
 
-    async def failing(table: str, *args: Any) -> bool:
-        tries.append(table)
+    def failing(root: Path, part: FullPart) -> Any:
+        # the reload's first read of a part off the volume fails, and with it the try
+        tries.append(part.scope)
         raise OSError("the volume failed the read")
 
-    monkeypatch.setattr(world.follower, "_reload_from_volume", failing)
+    world.l3.put(_RESET, [("VA", 0, 700), ("VA", 7, 707)])
     world.log.unfiled(_RESET, [{"state": "VA"}])
     world.lock.commit("state:VA")
     await world.follower.catch_up()
+    assert _RESET in world.follower.status().waiting_for_full
+    world.write(_RESET, [("IL", 9, 909)])
+    await world.follower.catch_up()
+    # the writer's full past the refused record: the table's reload reads VA's part off the volume, and fails
+    monkeypatch.setattr(volume_fulls, "read_full_part", failing)
+    publish_full_manifest(
+        world.volume,
+        term=2,
+        tables={
+            _RESET: _entry(world.volume, _RESET, world.l3.held(_RESET), f"inc:{world.log.count[_RESET]}"),
+            _OTHER: _entry(world.volume, _OTHER, world.l3.held(_OTHER), f"inc:{world.log.count[_OTHER]}"),
+        },
+    )
     async with asyncio.timeout(10):
         while not tries:
             await asyncio.sleep(0.01)
     await asyncio.sleep(0.5)
-    assert tries == [_RESET], f"tried {len(tries)} times inside the first wait"
+    assert len(tries) == 1, f"tried {len(tries)} times inside the first wait"
     assert "looking again in 1 s" in world.follower.status().waiting_for_full[_RESET]
     world.follower.stop()
 
@@ -2469,15 +2483,17 @@ async def test_a_lost_file_merged_into_a_held_past_cap_wait_whose_states_are_not
     record names VA complete) or still to be named (the forgotten keys are VA's), so only VA's part is loaded, the full
     judged by it alone, and the copy ends equal to L3, reading nothing from L3."""
     monkeypatch.setattr(copy_follower, "HELD_WHILE_WAITING_CAP", 3)
-    real = copy_follower.CopyFollower._judge_held_states  # noqa: SLF001 -- holds the naming of the forgotten states
     named = asyncio.Event()
+    real_run = COPY_WORKERS.run
 
-    async def judged_later(self: Any, table: str) -> None:
-        # the forgotten keys' states are named only once the lost file's wait has merged into the held cap's
-        await named.wait()
-        await real(self, table)
+    async def judged_later(job: Any, *args: Any, **kwargs: Any) -> Any:
+        if job is heard_scopes_job:
+            # the forgotten keys' states are named, in the copy's workers (``drift_workers=``), only once the lost
+            # file's wait has merged into the held cap's
+            await named.wait()
+        return await real_run(job, *args, **kwargs)
 
-    monkeypatch.setattr(copy_follower.CopyFollower, "_judge_held_states", judged_later)
+    monkeypatch.setattr(COPY_WORKERS, "run", judged_later)
     world = _World(_volume, recreate=_StatesAsks())
     await world.started()
     _intent(world, _RESET, "VA", [("VA", 50, 5)])
