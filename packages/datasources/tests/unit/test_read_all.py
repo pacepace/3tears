@@ -26,14 +26,17 @@ sentinel row, these tests fail.
 
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import logging
 import re
 from typing import Any
 from uuid import uuid7
 
+import pydantic_core
 import pytest
 
+from threetears.datasources import query_client
 from threetears.datasources.drivers.sql_fragments import PlaceholderStyle, translate_placeholders
 from threetears.datasources.query_client import (
     RESULT_TOO_LARGE,
@@ -1066,6 +1069,35 @@ class TestARelationRewrittenWhileReadIsReadAgain:
         assert "changed during every read" in caplog.text
 
 
+class TestARelationReadAgainWaitsFirst:
+    """sweep R26: a relation that changed while it was read is read again after a wait that doubles, so an upload in
+    flight lands before the re-read instead of being met again at once."""
+
+    @pytest.mark.asyncio
+    async def test_each_re_read_follows_a_wait_doubling_from_the_first(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        sleeps: list[float] = []
+
+        async def sleep(seconds: float) -> None:
+            sleeps.append(seconds)
+
+        # the re-read's wait is asyncio's sleep; nothing else this read awaits sleeps, so each call is one wait
+        monkeypatch.setattr(asyncio, "sleep", sleep)
+        monkeypatch.setattr(query_client, "CHANGED_READ_BACKOFF_SECONDS", 0.25, raising=False)
+        dataset = [_row(f"s{i:02d}", "2026-01") for i in range(6)]
+        warehouse = _PagingWarehouse(dataset)
+
+        def _grow_every_time(fake: _PagingWarehouse) -> None:
+            fake.replace_rows(fake.current_rows() + [_row(f"t{fake.fingerprints:02d}", "2026-01")])
+
+        warehouse.on_fingerprint = _grow_every_time
+
+        with pytest.raises(IncompleteReadError):
+            await _read(warehouse, page_size=2)
+
+        # three reads: a wait before the second and a doubled one before the third, none after the last
+        assert sleeps == [0.25, 0.5]
+
+
 class TestARelationThatChangedUnderTheReadIsRefused:
     """the case a row COUNT cannot see, and the reason the check is a fingerprint.
 
@@ -1269,3 +1301,54 @@ class TestAPageTooLargeForOneReplyIsReadInSmallerPages:
         with pytest.raises(DatasourceQueryError) as raised:
             await _read(warehouse, page_size=8)
         assert raised.value.error_code == RESULT_TOO_LARGE
+
+
+class _BusCappedWarehouse(_PagingWarehouse):
+    """a hub with no reply cap of its own on a bus that carries ``bus_max_payload`` bytes: a page whose rows' JSON
+    weighs more is refused ``RESULT_TOO_LARGE`` (the broker's answer to a reply the bus would not carry)."""
+
+    def __init__(self, dataset: list[dict[str, Any]], bus_max_payload: int) -> None:
+        super().__init__(dataset)
+        self.bus_max_payload = bus_max_payload
+        self.refused = 0
+
+    async def query(
+        self, datasource_name: str, query: str, *, params: list[Any] | None = None, **_: Any
+    ) -> DatasourceQueryResult:
+        page = await super().query(datasource_name, query, params=params)
+        if len(pydantic_core.to_json(page.rows)) > self.bus_max_payload:
+            self.refused += 1
+            raise DatasourceQueryError(RESULT_TOO_LARGE, "too large for one reply")
+        return page
+
+
+class TestAfterARefusalPagesAreSizedFromTheReplyBudget:
+    """sweep R27: a refused page's warehouse work is discarded, so a read over rows that are all wide meets the refusal
+    once, sizes the rest of its pages from the bytes a page weighed and the bus's budget, and the next read of the same
+    relation starts at that size."""
+
+    @staticmethod
+    def _wide() -> list[dict[str, Any]]:
+        # every row about 130 bytes of JSON: a 1,000-byte bus carries 7, and a page of the asked 8 (+1) never fits
+        return [_row(f"s{i:02d}", "x" * 100) for i in range(40)]
+
+    @pytest.mark.asyncio
+    async def test_rows_that_are_all_wide_are_refused_once_not_on_every_regrowth(self) -> None:
+        warehouse = _BusCappedWarehouse(self._wide(), bus_max_payload=1000)
+
+        rows = await _read(warehouse, page_size=8)
+
+        assert [r["jurisdiction"] for r in rows] == [f"s{i:02d}" for i in range(40)]
+        # the old pager halved, grew back to 8, and was refused again at every regrowth
+        assert warehouse.refused == 1
+
+    @pytest.mark.asyncio
+    async def test_the_next_read_of_the_relation_starts_at_the_size_that_fits(self) -> None:
+        warehouse = _BusCappedWarehouse(self._wide(), bus_max_payload=1000)
+        await _read(warehouse, page_size=8)
+        refused_first = warehouse.refused
+
+        rows = await _read(warehouse, page_size=8)
+
+        assert len(rows) == 40
+        assert warehouse.refused == refused_first, "the second read met the refusal the first read already sized away"

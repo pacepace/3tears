@@ -29,7 +29,6 @@ from __future__ import annotations
 import asyncio
 import math
 from collections.abc import AsyncIterator, Awaitable, Callable, Mapping, Sequence
-from functools import partial
 from typing import Annotated, Any, Final, TypeVar
 
 from threetears.core.keyed import DeclaredKey, Fragment, KeyColumn, renumbered
@@ -39,6 +38,7 @@ from threetears.observe import get_logger
 from threetears.datasources.query_client import (
     CHANGED_READ_ATTEMPTS,
     RESULT_TOO_LARGE,
+    _before_reading_again,
     DatasourceQueryClient,
     DatasourceQueryError,
     IncompleteReadError,
@@ -231,8 +231,8 @@ _MAX_BOUNDARIES: Final = 990
 
 class _OverFullPageError(IncompleteReadError):
     """a page of a part held more rows than it asked for: rows were written into the part between its batch's page
-    starts and its pages (or the key is not unique, which every read fails alike). Its batch is read again from fresh
-    page starts, as a batch whose part moved is; still over-full on the last read, it is raised.
+    starts and its pages (or the key is not unique, which every read fails alike). That part is read again from fresh
+    page starts, as a part whose fingerprint moved is; still over-full on the last read, it is raised.
 
     :param message: what was read
     :ptype message: str
@@ -245,39 +245,96 @@ class _OverFullPageError(IncompleteReadError):
         self.part = part
 
 
-async def _settled(read: Callable[[], Awaitable[_ResultT]], *, relation: str) -> _ResultT:
-    """one batch's read of named parts, read again from fresh page starts while one of its pages comes back over-full,
-    up to :data:`~threetears.datasources.query_client.CHANGED_READ_ATTEMPTS` reads in all (each re-read logged at
-    warning, the last failure at error and raised).
+def _keeping_over_full(call: Callable[[], Awaitable[Any]]) -> Callable[[], Awaitable[Any]]:
+    """``call``, answering an over-full page's :class:`_OverFullPageError` as its result instead of raising it.
 
-    :param read: the batch's read, from its page starts
-    :ptype read: Callable[[], Awaitable[_ResultT]]
-    :param relation: the relation, for the log
-    :ptype relation: str
-    :return: the read that held no over-full page
-    :rtype: _ResultT
-    :raises IncompleteReadError: a page over-full on every read
+    WHY: a raised page cancels every page of its batch still running (:func:`_bounded`), so the whole batch had to be
+    read again for one part's page (sweep R26). Kept as a value, the batch's other pages finish, and only the part
+    whose page was over-full is read again.
+
+    :param call: one page's read
+    :ptype call: Callable[[], Awaitable[Any]]
+    :return: the same read, an over-full page answered as its error
+    :rtype: Callable[[], Awaitable[Any]]
     """
-    for attempt in range(1, CHANGED_READ_ATTEMPTS + 1):
+
+    async def run() -> Any:
         try:
-            return await read()
+            return await call()
         except _OverFullPageError as exc:
-            if attempt == CHANGED_READ_ATTEMPTS:
-                log.error(
-                    "a part's page held too many rows on every read of its batch",
-                    extra={"extra_data": {"relation": relation, "part": exc.part, "attempts": CHANGED_READ_ATTEMPTS}},
-                )
-                raise
-            _log_read_again(relation, exc.part, attempt, "a page held more rows than it asked for")
-    raise AssertionError("unreachable: the last attempt returns or raises")  # pragma: no cover
+            return exc
+
+    return run
+
+
+async def _parts_pages(
+    client: DatasourceQueryClient,
+    datasource_name: str,
+    *,
+    columns: Sequence[str | Selected],
+    relation: str,
+    key: Annotated[Sequence[str], DeclaredKey],
+    partition_by: KeyColumn,
+    parts: Sequence[str],
+    page_size: int,
+    concurrency: int,
+    types: Mapping[str, Any] | None,
+    where: Sequence[Fragment] = (),
+) -> tuple[dict[str, Any], dict[str, _OverFullPageError]]:
+    """one read of ``parts`` from fresh page starts, their pages side by side: each part's rows, and each part one of
+    whose pages held more rows than it asked for (left out of the rows, to be read again by the caller).
+
+    :return: part -> its rows, and part -> its over-full page's error
+    :rtype: tuple[dict[str, Any], dict[str, _OverFullPageError]]
+    """
+    starts = await _boundaries(
+        client,
+        datasource_name,
+        relation=relation,
+        key=key,
+        partition_by=partition_by,
+        parts=parts,
+        page_size=page_size,
+        where=where,
+    )
+    calls: list[Callable[[], Awaitable[Any]]] = []
+    spans: dict[str, tuple[int, int]] = {}
+    for part in parts:
+        pages = await _read_pages(
+            client,
+            datasource_name,
+            columns=columns,
+            relation=relation,
+            key=key,
+            partition_by=partition_by,
+            part=part,
+            starts=starts[part],
+            page_size=page_size,
+            types=types,
+            where=where,
+        )
+        spans[part] = (len(calls), len(calls) + len(pages))
+        calls += [_keeping_over_full(page) for page in pages]
+    pages_read = await _bounded(calls, concurrency)
+    read: dict[str, Any] = {}
+    over_full: dict[str, _OverFullPageError] = {}
+    for part in parts:
+        start, end = spans[part]
+        mine = pages_read[start:end]
+        failed = next((page for page in mine if isinstance(page, _OverFullPageError)), None)
+        if failed is None:
+            read[part] = _joined(mine, types)
+        else:
+            over_full[part] = failed
+    return read, over_full
 
 
 def _log_read_again(relation: str, part: str, attempt: int, why: str) -> None:
-    """the warning a batch read again logs.
+    """the warning a part read again logs.
 
     :param relation: the relation
     :ptype relation: str
-    :param part: the part that sent its batch round again
+    :param part: the part read again
     :ptype part: str
     :param attempt: the read that failed, from 1
     :ptype attempt: int
@@ -287,7 +344,7 @@ def _log_read_again(relation: str, part: str, attempt: int, why: str) -> None:
     :rtype: None
     """
     log.warning(
-        "a part changed while it was read; reading its batch again",
+        "a part changed while it was read; reading that part again",
         extra={
             "extra_data": {
                 "relation": relation,
@@ -421,6 +478,35 @@ async def _read_pages(
     ordering = ", ".join(key)
 
     def one(index: int) -> Callable[[], Awaitable[Any]]:
+        async def smaller(after: tuple[Any, ...] | None) -> Any:
+            """the page's range from its start (or past ``after``, a cut reply's last kept key) to the next page's
+            start, in pages small enough for one reply; held to the page's size as the page is.
+
+            :return: the rows
+            :rtype: Any
+            """
+            lower = (
+                _bound(key, starts[index], below=False, first=1)
+                if after is None
+                else keyset_condition(key, after, earlier=">", last=">", first=1)
+            )
+            ranged = [*where, Fragment(lower[0], tuple(lower[1]))]
+            if index + 1 < len(starts):
+                upper = _bound(key, starts[index + 1], below=True, first=1)
+                ranged.append(Fragment(upper[0], tuple(upper[1])))
+            rows = await _pages(
+                client,
+                datasource_name,
+                columns=columns,
+                relation=relation,
+                key=key,
+                filters=_Filters(where={partition_by: part}, where_in={}, fragments=tuple(ranged)),
+                page_size=page_size,
+                max_pages=10_000,
+                types=types,
+            )
+            return rows
+
         async def page() -> Any:
             # a reply the hub cut (its bytes) holds a prefix of the page: the page reads on past the cut reply's
             # last whole key group until a reply comes back whole; each reply's kept rows, joined at the end
@@ -461,7 +547,23 @@ async def _read_pages(
                         f"SELECT {selected} FROM {relation} WHERE {partition_by} = $1 AND ({lower}) "  # noqa: S608 - trusted identifiers
                         f"ORDER BY {ordering} LIMIT {limit}"
                     )
-                result = await _ask(client, datasource_name, sql, [part, *params], types, {})
+                try:
+                    result = await _ask(client, datasource_name, sql, [part, *params], types, {})
+                except DatasourceQueryError as exc:
+                    if exc.error_code != RESULT_TOO_LARGE:
+                        raise
+                    # more bytes than one reply carries: THIS page's range is read in smaller pages (read_all's pager,
+                    # which halves and then sizes its pages from the reply budget), and every other page of the batch
+                    # stands. WHY: the whole batch used to be read again part by part, every page already read
+                    # discarded with the warehouse work behind it (sweep R27)
+                    rest = await smaller(after)
+                    if _count(collected) + len(rest) > page_size:
+                        raise _OverFullPageError(
+                            f"{datasource_name}: {relation} {partition_by}={part}: a page held more than {page_size} "
+                            "rows; rows were written during the read, or the key is not unique",
+                            part=part,
+                        ) from None
+                    return _joined([*collected, rest], types)
                 rows = result.rows
                 answered = len(rows)
                 if _count(collected) + answered > page_size:
@@ -560,13 +662,15 @@ async def _read_partitions(
     holding more rows than it should (rows written mid-read, or a key that is not unique) is refused
     at once. A part asked for that holds no rows comes back empty.
 
-    **A batch whose part changed while it was read is read again.** The fingerprints taken after the
-    read are the next read's "before", and the whole batch is read again from its page starts, up to
-    three reads in all (each re-read logged at warning). Nothing of the batch has been handed back
-    yet, so the caller only ever sees parts proven whole. A part still moving on the last read is
-    raised as before (logged at error). A page holding more rows than it asked for (rows written
-    between the batch's page starts and its pages) sends its batch round the same loop, with or
-    without ``prove``: the caller never reads a part again itself. No other failure is read again.
+    **A part that changed while it was read is read again, alone.** The fingerprint taken after the
+    read is its next read's "before", and that part (only) is read again from fresh page starts, after
+    a wait that doubles, up to three reads in all (each re-read logged at warning); the batch's parts
+    that held still are kept. Nothing of the batch is handed back until every part of it is proven, so
+    the caller only ever sees parts proven whole. A part still moving on the last read is raised as
+    before (logged at error). A page holding more rows than it asked for (rows written between the
+    page starts and the pages) sends its part round the same loop, with or without ``prove``: the
+    caller never reads a part again itself. A page too large for one reply is read again alone, in
+    smaller pages. No other failure is read again.
 
     The batches bound what is held: a batch's rows wait for its check; the next batch is read while
     the caller works on this one.
@@ -643,63 +747,27 @@ async def _read_partitions(
     for part in parts or ():
         counts.setdefault(part, 0)
 
-    async def read_batch(
-        members: list[str],
-    ) -> tuple[list[tuple[str, Any]], dict[str | None, RelationFingerprintResult], str | None]:
-        """one read of a batch: its parts' rows, their fingerprints after the read, and the first part that moved."""
+    async def read_batch(members: list[str]) -> tuple[dict[str, Any], dict[str, str]]:
+        """one read of ``members``: the rows of each part proven whole, and each part to read again with why (its
+        fingerprint moved, or a page held more rows than it asked for), whose "before" and count become what the
+        fingerprint after the read found."""
         holding = [part for part in members if counts[part] > 0]
-        starts = (
-            await _boundaries(
-                client,
-                datasource_name,
-                relation=relation,
-                key=key,
-                partition_by=partition_by,
-                parts=holding,
-                page_size=page_size,
-            )
-            if holding
-            else {}
-        )
-        calls: list[Callable[[], Awaitable[Any]]] = []
-        spans: dict[str, tuple[int, int]] = {}
-        for part in holding:
-            pages = await _read_pages(
+        read, over_full = (
+            await _parts_pages(
                 client,
                 datasource_name,
                 columns=columns,
                 relation=relation,
                 key=key,
                 partition_by=partition_by,
-                part=part,
-                starts=starts[part],
+                parts=holding,
                 page_size=page_size,
+                concurrency=concurrency,
                 types=types,
             )
-            spans[part] = (len(calls), len(calls) + len(pages))
-            calls += pages
-        try:
-            pages_read = await _bounded(calls, concurrency)
-        except DatasourceQueryError as exc:
-            # a page too large for one reply: this batch's parts are read part by part instead,
-            # with read_all halving its pages until they fit
-            if exc.error_code != RESULT_TOO_LARGE:
-                raise
-            pages_read = []
-            spans = {}
-            for part in holding:
-                rows = await _read_all(
-                    client,
-                    datasource_name,
-                    columns=columns,
-                    relation=relation,
-                    key=key,
-                    where={partition_by: part},
-                    page_size=page_size,
-                    types=types,
-                )
-                spans[part] = (len(pages_read), len(pages_read) + 1)
-                pages_read.append(rows)
+            if holding
+            else ({}, {})
+        )
         after = (
             await client.relation_fingerprint_groups(
                 datasource_name,
@@ -711,59 +779,62 @@ async def _read_partitions(
             if holding
             else {}
         )
-        read: list[tuple[str, Any]] = []
+        proven: dict[str, Any] = {}
+        again: dict[str, str] = {}
         for part in members:
-            start, end = spans.get(part, (0, 0))
-            rows = _joined(pages_read[start:end], types)
-            if after.get(part) != before.get(part):
-                return read, after, part
-            if len(rows) != counts[part]:
-                raise IncompleteReadError(
-                    f"{datasource_name}: {relation} {partition_by}={part} counted {counts[part]} rows and the read "
-                    f"returned {len(rows)}"
-                )
-            read.append((part, rows))
-        return read, after, None
+            if part in over_full:
+                again[part] = "a page held more rows than it asked for"
+            elif after.get(part) != before.get(part):
+                again[part] = "its fingerprint moved"
+            else:
+                rows = read.get(part, _joined([], types))
+                if len(rows) != counts[part]:
+                    raise IncompleteReadError(
+                        f"{datasource_name}: {relation} {partition_by}={part} counted {counts[part]} rows and the "
+                        f"read returned {len(rows)}"
+                    )
+                proven[part] = rows
+                continue
+            # taken after the read that moved: what the next read of this part must find unchanged, and count
+            if part in after:
+                before[part] = after[part]
+                counts[part] = after[part].row_count
+            else:
+                before.pop(part, None)
+                counts[part] = 0
+        return proven, again
 
     async def batch(members: list[str]) -> list[tuple[str, Any]]:
-        moved: str | None = None
+        """the batch's parts, each proven whole. A part that moved (or held an over-full page) is read again ALONE,
+        after a wait that doubles, up to :data:`CHANGED_READ_ATTEMPTS` reads in all; the parts that held still are
+        kept, not read again (sweep R26: the whole batch used to be read again for one part). Nothing of the batch is
+        handed back until every part of it is proven."""
+        kept: dict[str, Any] = {}
+        pending = list(members)
         for attempt in range(1, CHANGED_READ_ATTEMPTS + 1):
-            why = "its fingerprint moved"
-            try:
-                read, after, moved = await read_batch(members)
-            except _OverFullPageError as exc:
-                # rows written between the page starts and the pages: what the part holds now is the next read's
-                # "before", as for a moved fingerprint
-                if attempt == CHANGED_READ_ATTEMPTS:
-                    log.error(
-                        "a part's page held too many rows on every read of its batch",
-                        extra={
-                            "extra_data": {"relation": relation, "part": exc.part, "attempts": CHANGED_READ_ATTEMPTS}
-                        },
-                    )
-                    raise
-                read, moved, why = [], exc.part, "a page held more rows than it asked for"
-                after = await client.relation_fingerprint_groups(
-                    datasource_name,
-                    relation=relation,
-                    key=plain_columns(columns),
-                    group_by=partition_by,
-                    where_in={partition_by: members},
-                )
-            if moved is None:
-                return read
-            if attempt < CHANGED_READ_ATTEMPTS:
-                _log_read_again(relation, moved, attempt, why)
-                # taken after the read that moved: what the next read must find unchanged, and count
-                for part in members:
-                    if part in after:
-                        before[part] = after[part]
-                        counts[part] = after[part].row_count
-                    else:
-                        before.pop(part, None)
-                        counts[part] = 0
+            proven, again = await read_batch(pending)
+            kept.update(proven)
+            if not again:
+                return [(part, kept[part]) for part in members]
+            if attempt == CHANGED_READ_ATTEMPTS:
+                break
+            for part in sorted(again):
+                _log_read_again(relation, part, attempt, again[part])
+            await _before_reading_again(attempt)
+            pending = sorted(again)
+        moved = sorted(again)[0]
+        if again[moved] == "a page held more rows than it asked for":
+            log.error(
+                "a part's page held too many rows on every read of it",
+                extra={"extra_data": {"relation": relation, "part": moved, "attempts": CHANGED_READ_ATTEMPTS}},
+            )
+            raise _OverFullPageError(
+                f"{datasource_name}: {relation} {partition_by}={moved}: a page held more than {page_size} rows; rows "
+                "were written during the read, or the key is not unique",
+                part=moved,
+            )
         log.error(
-            "a part changed during every read of its batch",
+            "a part changed during every read of it",
             extra={"extra_data": {"relation": relation, "part": moved, "attempts": CHANGED_READ_ATTEMPTS}},
         )
         raise IncompleteReadError(
@@ -821,7 +892,7 @@ async def _read_named_partitions(
     A part with a count is batched by it; a part without one is a batch of its own, so a batch's rows
     stay bounded by what is known of them. Each batch's page starts come in one statement, its pages are
     read side by side, and each part is checked against its count when it has one. A batch with a page holding more
-    rows than it asked for is read again from fresh page starts (:func:`_settled`), and only then handed back.
+    rows than it asked for has that part read again from fresh page starts, alone, and only then handed back.
 
     :return: each part's value and rows: the counted parts in sorted order, then the others in sorted order
     :rtype: AsyncIterator[tuple[str, list[dict[str, Any]]]]
@@ -834,65 +905,45 @@ async def _read_named_partitions(
     ]
     total = 0
 
-    async def read_batch(members: list[str]) -> tuple[dict[str, tuple[int, int]], list[Any]]:
-        """one read of a batch from fresh page starts: each part's span of pages, and the pages."""
-        starts = await _boundaries(
-            client,
-            datasource_name,
-            relation=relation,
-            key=key,
-            partition_by=partition_by,
-            parts=members,
-            page_size=page_size,
-            where=where,
-        )
-        calls: list[Callable[[], Awaitable[Any]]] = []
-        spans: dict[str, tuple[int, int]] = {}
-        for part in members:
-            pages = await _read_pages(
+    async def settled(members: list[str]) -> dict[str, Any]:
+        """the batch's parts, each read from fresh page starts. A part with a page holding more rows than it asked
+        for is read again ALONE, after a wait that doubles, up to :data:`CHANGED_READ_ATTEMPTS` reads in all; the
+        parts whose pages held are kept (sweep R26: the whole batch used to be read again for one part's page)."""
+        kept: dict[str, Any] = {}
+        pending = list(members)
+        for attempt in range(1, CHANGED_READ_ATTEMPTS + 1):
+            read, over_full = await _parts_pages(
                 client,
                 datasource_name,
                 columns=columns,
                 relation=relation,
                 key=key,
                 partition_by=partition_by,
-                part=part,
-                starts=starts[part],
+                parts=pending,
                 page_size=page_size,
+                concurrency=concurrency,
                 types=types,
                 where=where,
             )
-            spans[part] = (len(calls), len(calls) + len(pages))
-            calls += pages
-        try:
-            pages_read = await _bounded(calls, concurrency)
-        except DatasourceQueryError as exc:
-            # a page too large for one reply: this batch's parts are read part by part instead,
-            # with read_all halving its pages until they fit
-            if exc.error_code != RESULT_TOO_LARGE:
-                raise
-            pages_read = []
-            for part in members:
-                rows = await _pages(
-                    client,
-                    datasource_name,
-                    columns=columns,
-                    relation=relation,
-                    key=key,
-                    filters=_Filters(where={partition_by: part}, where_in={}, fragments=tuple(where)),
-                    page_size=page_size,
-                    max_pages=10_000,
-                    types=types,
+            kept.update(read)
+            if not over_full:
+                return kept
+            pending = sorted(over_full)
+            if attempt == CHANGED_READ_ATTEMPTS:
+                log.error(
+                    "a part's page held too many rows on every read of it",
+                    extra={"extra_data": {"relation": relation, "part": pending[0], "attempts": CHANGED_READ_ATTEMPTS}},
                 )
-                spans[part] = (len(pages_read), len(pages_read) + 1)
-                pages_read.append(rows)
-        return spans, pages_read
+                raise over_full[pending[0]]
+            for part in pending:
+                _log_read_again(relation, part, attempt, "a page held more rows than it asked for")
+            await _before_reading_again(attempt)
+        raise AssertionError("unreachable: the last attempt returns or raises")  # pragma: no cover
 
     for members in batches:
-        spans, pages_read = await _settled(partial(read_batch, members), relation=relation)
+        got = await settled(members)
         for part in members:
-            start, end = spans[part]
-            rows = _joined(pages_read[start:end], types)
+            rows = got[part]
             if part in counted and len(rows) != counted[part]:
                 raise IncompleteReadError(
                     f"{datasource_name}: {relation} {partition_by}={part} counted {counted[part]} rows and the read "
