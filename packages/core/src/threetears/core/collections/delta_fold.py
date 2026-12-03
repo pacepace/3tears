@@ -1694,7 +1694,10 @@ class DeltaFolds:
         :param within: the most seconds to wait for the round; None waits for it to end. Past it the round goes on in
             the background (:meth:`close` cuts it)
         :ptype within: float | None
-        :return: whether the round ended within the bound (False too when no commit was told: nothing to fold)
+        :return: whether the round ended within the bound, folded. False too when no commit was told (nothing to fold),
+            and when a failed round's wait (:data:`_ROUND_RETRY_WAITS`) runs once the rounds end: the asks are queued,
+            not folded, and join the round tried once the wait ends. Why: the rounds end at once during that wait, so
+            the answer was True with nothing folded, and a caller logged its full current to the head
         :rtype: bool
         """
         if self._term is None and not any(isinstance(command, _Told) for command in self._inbox):
@@ -1708,12 +1711,12 @@ class DeltaFolds:
         )
         if within is None:
             await self.wait()
-            return True
+            return not self._backing_off
         try:
             await asyncio.wait_for(asyncio.shield(self.wait()), timeout=max(within, 0.0))
         except TimeoutError:
             return False
-        return True
+        return not self._backing_off
 
     def confirmed(self, table: str, *, file: str, epoch: str) -> None:
         """a failed load request's file, its record naming it unconfirmed, written again by the writer from L3 and

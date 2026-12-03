@@ -3207,6 +3207,47 @@ async def test_a_failed_round_waits_its_backoff_however_many_commits_come_and_lo
     await folds.close()
 
 
+async def test_a_quiet_fold_asked_during_a_failed_round_s_wait_answers_not_folded_and_folds_once_the_wait_ends(
+    tmp_path: Path, workers: ProcessWorkers
+) -> None:
+    """Flips if ``fold_open`` answers True while a failed round's wait runs: the rounds end at once during that wait,
+    so nothing was folded, yet the writer's caller logged its full current to the head before letting go of the lease.
+    It answers False (its asks queued, never forcing the round before its wait ends), and the round tried once the
+    wait ends folds every commit; a quiet fold asked then answers True."""
+    schema = _votes_schema()
+    _first_full(tmp_path, "votes")
+    clock = _RetryClock()
+    folds = DeltaFolds(
+        tmp_path,
+        [FoldedTable.of(schema, scope=_SCOPE)],
+        retention="delete",
+        copies=NO_COPIES,
+        workers=workers,
+        retry_waits=(1.0, 60.0),
+        retry_sleep=clock.sleep,
+    )
+    writer = _Writer(tmp_path, schema, folds)
+    blocked = tmp_path / ".fulls" / "parts" / "votes"
+    blocked.parent.mkdir(parents=True)
+    blocked.write_bytes(b"not a directory")  # no part can be written: the round fails
+    # two states a commit: no delta can be named as a part, so the round must write one
+    rows = _votes("TX", range(3), 1) + _votes("GA", range(3), 1)
+    failed = _failed_rounds()
+    writer.tell(writer.save(rows))
+    await folds.wait()
+    assert _failed_rounds() == failed + 1 and clock.waits == [1.0]
+    assert await folds.fold_open() is False, "nothing folded while the wait runs"
+    assert await folds.fold_open(within=5.0) is False
+    assert _failed_rounds() == failed + 1 and clock.waits == [1.0], "the quiet fold never forces the round"
+    assert folds.unfolded, "the commit is still open"
+    blocked.unlink()
+    clock.end()
+    await _until(lambda: not folds.unfolded, "the round tried once the wait ended folds the commit")
+    assert await folds.fold_open() is True
+    assert _held(tmp_path, "votes") == _sorted(rows)
+    await folds.close()
+
+
 async def test_a_failed_round_is_tried_again_after_a_doubling_wait_with_no_commit_told(
     tmp_path: Path, workers: ProcessWorkers, monkeypatch: pytest.MonkeyPatch
 ) -> None:
