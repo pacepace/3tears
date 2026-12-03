@@ -84,7 +84,6 @@ import json
 import multiprocessing
 import multiprocessing.connection
 import os
-import pickle
 import queue
 import resource
 import threading
@@ -119,6 +118,7 @@ from threetears.core.eviction import (
 )
 from threetears.core.loop_turns import LoopTurns
 from threetears.core.processes import exit_with_parent, name_process, start_worker_server
+from threetears.interfaces.errors import sendable_error
 from threetears.observe import BuildOnce, FrozenWeakKeys, FrozenWeakSet, contain, get_logger, remove_tree, slow_path
 from threetears.observe.metrics import counter
 
@@ -5008,22 +5008,6 @@ class _PrivatePeak:
         return max(self._seen, private_bytes())
 
 
-def _sendable(error: BaseException) -> BaseException:
-    """an error as a worker sends it back: itself when it pickles, else its text with its type named.
-
-    :param error: the error
-    :ptype error: BaseException
-    :return: what is sent
-    :rtype: BaseException
-    """
-    try:
-        pickle.dumps(error)
-    except pickle.PicklingError, TypeError, AttributeError:
-        # NOSILENT: an error that will not pickle goes back as its text, its type named in it
-        return RuntimeError(f"{type(error).__name__}: {error}")
-    return error
-
-
 def _run_job(
     root: str,
     version: str | None,
@@ -5067,7 +5051,8 @@ def _run_job(
             value = job(JobContext(version=mapped, result=slot, tables=tables), *args)
     except Exception as exc:  # prawduct:allow prawduct/broad-except -- sent back and raised in the serving process, which handles it as the job's own failure
         contain(exc, log=log, what="a shared Arrow job failed; raised in the serving process", level="warning")
-        error = _sendable(exc)
+        # proven to round trip, never only to pickle: one that cannot be rebuilt here breaks the whole pool
+        error = sendable_error(exc)
     after_hits, after_misses = _KEPT_VERSIONS.counts()
     # the job's peak, sampled while it ran: what the pool judges the worker by (_PrivatePeak's why)
     return value, error, watch.peak(), os.getpid(), (after_hits - hits, after_misses - misses)
