@@ -47,7 +47,7 @@ from threetears.observe import PeriodicTask, cancel_and_wait, contain, get_logge
 _GRANTS_IMPORT_ERROR: ImportError | None = None
 try:
     from threetears.core.collections.registry import CacheInvalidationMessage, CollectionRegistry
-    from threetears.core.frozen_state import hashed_map, with_entry, without_entry
+    from threetears.core.frozen_state import HashedMap, hashed_map
     from threetears.epoch import GenerationReader, TableFollower, follow_tables
 except ImportError as _exc:  # NOSILENT: the grants extra is optional; LocalGrantAuthorizer names it
     _GRANTS_IMPORT_ERROR = _exc
@@ -548,8 +548,8 @@ class LocalGrantAuthorizer:
         # 24.9 -> 16.3 us (50.7); the whole fill, rows decoded and both maps built, 85.3 -> 38.3 ms (84.7), one turn of
         # the serving loop (start(), and a whole-table change's task), far under the loop-stall guard's 250 ms.
         # Guarded by test_auth's test_a_grant_check_at_20000_grants_reads_a_bounded_path (counted)
-        self._grants: Mapping[UUID, tuple[UUID, str]] = hashed_map()
-        self._held: Mapping[tuple[UUID, str], int] = hashed_map()
+        self._grants: HashedMap[UUID, tuple[UUID, str]] = hashed_map()
+        self._held: HashedMap[tuple[UUID, str], int] = hashed_map()
         # reads (a fill's, a key's) overlap, so each is numbered when it STARTS. a read lands only
         # when nothing that started later has already landed for what it read, and clears what is
         # owed only when it started after the failure that owed it: otherwise a slow read that
@@ -561,8 +561,8 @@ class LocalGrantAuthorizer:
         self._fill_failed_generation = 0
         self._fill_owed = False
         # per grant: the newest keyed read landed, and a failed one still owed
-        self._key_landed: Mapping[UUID, int] = hashed_map()
-        self._keys_owed: Mapping[UUID, int] = hashed_map()
+        self._key_landed: HashedMap[UUID, int] = hashed_map()
+        self._keys_owed: HashedMap[UUID, int] = hashed_map()
         # the keyed reads (and a whole-table change's fill) the registry's synchronous callbacks
         # started, held so stop() can end them
         self._reads: frozenset[asyncio.Task[None]] = frozenset()
@@ -831,12 +831,12 @@ class LocalGrantAuthorizer:
         counts = self._held
         before = grants.get(grant_id)
         if before is not None:
-            grants = without_entry(grants, grant_id)
+            grants = grants.unset(grant_id)
             remaining = counts[before] - 1
-            counts = with_entry(counts, before, remaining) if remaining else without_entry(counts, before)
+            counts = counts.set(before, remaining) if remaining else counts.unset(before)
         if held is not None:
-            grants = with_entry(grants, grant_id, held)
-            counts = with_entry(counts, held, counts.get(held, 0) + 1)
+            grants = grants.set(grant_id, held)
+            counts = counts.set(held, counts.get(held, 0) + 1)
         self._grants = grants
         self._held = counts
 
@@ -866,15 +866,13 @@ class LocalGrantAuthorizer:
             # name. the read is owed whatever it raised, and the error goes on to the caller's
             # boundary (the read's task, the retry pass), which logs it.
             if not landed and generation > max(self._key_landed.get(grant_id, 0), self._filled_generation):
-                self._keys_owed = with_entry(
-                    self._keys_owed, grant_id, max(self._keys_owed.get(grant_id, 0), generation)
-                )
+                self._keys_owed = self._keys_owed.set(grant_id, max(self._keys_owed.get(grant_id, 0), generation))
         if generation < max(self._key_landed.get(grant_id, 0), self._filled_generation):
             return
-        self._key_landed = with_entry(self._key_landed, grant_id, generation)
+        self._key_landed = self._key_landed.set(grant_id, generation)
         self._put(grant_id, held)
         if generation > self._keys_owed.get(grant_id, 0):
-            self._keys_owed = without_entry(self._keys_owed, grant_id)
+            self._keys_owed = self._keys_owed.unset(grant_id)
 
     async def _fill(self) -> None:
         """read every grant into the cache: the cold start, or the fill after a whole-table change.
