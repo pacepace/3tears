@@ -6,6 +6,29 @@ packages (bumped in lock-step).
 
 ## Unreleased
 
+### core: a file set's files carry the source positions they cover
+
+**New:** `FileSetWriter.write_full(..., reached=)` and `write_version(..., start=, reached=)` take each source's
+opaque position (source name -> text, e.g. `{incarnation}:{N}` per pipeline table; 3tears never reads into it). They
+are listed on the file's entry (a delta: `start` and `reached`; a bundle: its first delta's `start` and the version's
+`reached`; a full: `reached` only), the version's record and the live chain, so `live.json` names the newest
+`reached`; a first view's entry takes its version's `reached`. `FileSetWriter.live_positions` (and
+`file_set_files.read_live_positions`) answers them as a `FileSetPositions(start, reached)` from one read of
+`live.json`, no data file opened; `FileSetVersion.positions` and `FileSetPositions.of(entry)` type a record's and a
+file's. They are written in the same steps as the listing, so a failed or cancelled write lists none, and no data
+file's bytes change. At most 64 sources, each name and position 1 to 128 characters; a delta's `start` sources must
+each have a `reached`.
+
+**Consumers:** additive; a listing written without positions reads as not recorded (`FileSetPositions.recorded`
+False), never an error. The reports pod's `pod/cut_claims.py` reads where a cut stands from it.
+
+### core: the virtual-time event loop is public test support
+
+**New:** `threetears.core.testing.VirtualTimeLoop` and `in_virtual_time` (from the lease tests' private module): a
+selector loop whose clock skips every idle wait, for tests of code timed on the loop's clock.
+
+**Consumers:** additive; a copy (reports' `tests/pod/test_cut_claims.py`) can import it instead.
+
 ### core: a file set's cut keeps an index over its versions' times, in immutable blocks
 
 **New:** as each version goes live, the file-set writer adds `{version, data_time}` to the cut's time index. Every

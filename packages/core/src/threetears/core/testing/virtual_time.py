@@ -1,4 +1,8 @@
-"""a virtual-time event loop for the coordination unit tests: idle waits cost no wall-clock time.
+"""a virtual-time event loop for tests of code timed on the event loop's clock: idle waits cost no wall-clock time.
+
+**Why it is public.** The lease tests here use it, and consumers testing their own lease-driven code (the reports
+pod's ``tests/pod/test_cut_claims.py``, over ``pod/cut_claims.py``) need the same loop; they copied it while it was
+a private test module. One copy, here, under :mod:`threetears.core.testing`, so a fix reaches every suite.
 
 :class:`VirtualTimeLoop` is a stock selector loop whose clock stands still while work is ready and
 jumps straight to the next timer when nothing is: the production code runs unchanged, and every
@@ -14,6 +18,8 @@ import functools
 import selectors
 from collections.abc import Callable, Coroutine
 from typing import Any
+
+__all__ = ["VirtualTimeLoop", "in_virtual_time"]
 
 #: how long, on the REAL clock, the virtual loop waits for I/O when nothing at all is scheduled
 #: before calling the test deadlocked -- rather than hanging the run.
