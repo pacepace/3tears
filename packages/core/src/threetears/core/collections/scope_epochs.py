@@ -807,16 +807,14 @@ class ScopeEpochs:
             # the pending leg and is read moved by the epoch leg, as one read paging through every changed scope took
             # it. Past a place by the leading bound and its expansion, so YugabyteDB's range index seeks it as
             # PostgreSQL's does
-            pending_where = [Fragment('t."pending" IS NOT NULL')]
-            if legs[1]:
-                pending_where.append(Fragment('t."scope" > $1', (str(legs[1][-1]["scope"]),)))
-            epoch_where = [Fragment('t."epoch" > $1', (since,))]
+            pending_past = (Fragment('t."scope" > $1', (str(legs[1][-1]["scope"]),)),) if legs[1] else ()
+            epoch_past: tuple[Fragment, ...] = ()
             if legs[2]:
                 cut_epoch, cut_scope = int(legs[2][-1]["epoch"]), str(legs[2][-1]["scope"])
-                epoch_where.append(
+                epoch_past = (
                     Fragment(
                         't."epoch" >= $1 AND (t."epoch" > $2 OR t."scope" > $3)', (cut_epoch, cut_epoch, cut_scope)
-                    )
+                    ),
                 )
             legs[1] = legs[1] + await keyset_rows(
                 l3,
@@ -825,7 +823,7 @@ class ScopeEpochs:
                 by={},
                 order=[Sort("scope")],
                 page=self._page_size,
-                where=pending_where,
+                where=[Fragment('t."pending" IS NOT NULL'), *pending_past],
             )
             legs[2] = legs[2] + await keyset_rows(
                 l3,
@@ -834,7 +832,7 @@ class ScopeEpochs:
                 by={},
                 order=[Sort("epoch", cast="bigint"), Sort("scope")],
                 page=self._page_size,
-                where=epoch_where,
+                where=[Fragment('t."epoch" > $1', (since,)), *epoch_past],
             )
         changed: dict[str, dict[str, Any]] = {}
         for leg, rows in enumerate(legs):
