@@ -38,7 +38,7 @@ pa = pytest.importorskip("pyarrow")
 duckdb = pytest.importorskip("duckdb")
 
 from prometheus_client import REGISTRY  # noqa: E402
-from threetears.core.cache.duckdb import DuckDBBackend, StagedChange  # noqa: E402
+from threetears.core.cache.duckdb import STAGE_PREFIX, DuckDBBackend, StagedChange  # noqa: E402
 from threetears.core.cache.duckdb_binds import run_bound  # noqa: E402
 from threetears.core.collections import CollectionRegistry  # noqa: E402
 import threetears.core.collections.copy_follower as copy_follower  # noqa: E402
@@ -2785,3 +2785,69 @@ async def test_a_busy_copys_pins_only_beat_is_renewed_each_interval_so_a_quiet_r
         other.cancel()
         run.cancel()
         await asyncio.gather(other, run, return_exceptions=True)
+
+
+# --- lost stages: only the tables whose stage is gone are read again (sweep C13, 2026-12-03) ----------------------------
+
+
+def _stage_names(table: str) -> tuple[str, str]:
+    return f"{STAGE_PREFIX}{table}__keys", f"{STAGE_PREFIX}{table}__rows"
+
+
+async def test_a_lost_stage_forgets_only_its_table_and_every_other_table_keeps_its_stage(_volume: Path) -> None:
+    """Flips if a stage the backend no longer holds forgets every table's stage: the tables whose stages it still holds
+    are read again too (sweep C13, 2026-12-03: every table's kept stage dropped, up to 1,000,000 rows a table)."""
+    world = _World(_volume, shared=True)
+    await world.started()
+    world.write(_PLAIN, [("VA", 0, 91)])
+    world.write(_OTHER, [("VA", 1, 92)])
+    copy = world.backend
+    real = copy.apply_staged
+    calls = {"n": 0}
+
+    async def losing(changes: Sequence[StagedChange], *, mark: int | None = None) -> int:
+        calls["n"] += 1
+        if calls["n"] == 1:
+            # plain's stages gone from the backend before the apply: its change is read again, tallies' is not
+            copy.drop_stage(*_stage_names(_PLAIN))
+        return int(await real(changes, mark=mark))
+
+    copy.apply_staged = losing
+    with pytest.raises(LookupError):
+        await world.follower.catch_up()
+    assert world.follower.status().pending == {_PLAIN: 1}
+    assert set(_stage_names(_OTHER)) <= set(copy.staged_stages())
+    world.l3.statements = dict.fromkeys(world.l3.statements, 0)
+    assert await world.follower.catch_up()
+    assert world.same()
+    assert world.l3.statements[_PLAIN] == 1  # its one key, by key
+
+
+async def test_a_staged_file_gone_before_the_apply_forgets_only_its_table(_volume: Path) -> None:
+    """Flips if a delta file staged by name that left the volume before the apply forgets every table's stage: a
+    table whose stage names no such file is read again too (sweep C13, 2026-12-03)."""
+    world = _World(_volume, shared=True)
+    await world.started()
+    world.write(_PLAIN, [("VA", 0, 91)])
+    world.write(_OTHER, [("VA", 1, 92)])
+    copy = world.backend
+    real = copy.apply_staged
+    calls = {"n": 0}
+    # tallies' one delta file: the record of its write names it
+    (file,) = [change.delta_file for (table, _), change in world.log.records.items() if table == _OTHER]
+    assert file is not None
+
+    async def swept(changes: Sequence[StagedChange], *, mark: int | None = None) -> int:
+        calls["n"] += 1
+        if calls["n"] == 1:
+            # tallies' file, staged by name, swept off the volume before the apply worker reads it
+            (_volume / file).unlink()
+        return int(await real(changes, mark=mark))
+
+    copy.apply_staged = swept
+    with pytest.raises(LookupError, match="left the volume"):
+        await world.follower.catch_up()
+    pending = world.follower.status().pending
+    assert _OTHER in pending  # its change is read again
+    assert _PLAIN not in pending  # its stage is kept
+    assert set(_stage_names(_PLAIN)) <= set(copy.staged_stages())

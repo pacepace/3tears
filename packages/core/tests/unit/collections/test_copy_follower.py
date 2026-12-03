@@ -2670,6 +2670,67 @@ async def test_the_running_follower_tries_a_failed_pass_again_after_a_wait_with_
     assert follower.status().failures == 0
 
 
+def _l3_fails_on_read(l3: _L3, nth: int) -> None:
+    """the ``nth`` keyed read of L3 from now fails (a dropped reply); every other answers."""
+    real = l3.fetch
+    calls = {"n": 0}
+
+    async def failing(sql: str, *params: Any) -> list[dict[str, Any]]:
+        if not sql.startswith("SELECT version()"):
+            calls["n"] += 1
+            if calls["n"] == nth:
+                await asyncio.sleep(0)
+                raise ConnectionError("the L3 rail dropped the reply")
+        return await real(sql, *params)
+
+    l3.fetch = failing  # type: ignore[method-assign]
+
+
+async def test_a_pass_failing_mid_read_keeps_the_pages_it_staged_and_the_next_pass_reads_only_the_rest(
+    world: Any,
+) -> None:
+    """Flips if a pass whose L3 read fails part way drops the pages it staged: the next pass then reads every key of
+    the change again (sweep C14, 2026-12-03: 150 rows read again where 100 were left)."""
+    l3, log, lock, backend, follower = world
+    await _warmed(world, 10)
+    changed = _rows("VA", 150, votes=4)  # three pages of 50
+    l3.put(changed)
+    log.commit([(state, geo) for state, geo, _ in changed])
+    lock.version += 1
+    _l3_fails_on_read(l3, 2)
+    l3.rows_read = 0
+    with pytest.raises(ConnectionError):
+        await follower.catch_up()
+    assert l3.rows_read == 50  # the first page, read and staged
+    assert follower.status().failures == 1
+    l3.rows_read = 0
+    assert await follower.catch_up()
+    assert l3.rows_read == 100  # the two pages not staged, never the one staged
+    assert _copy(backend) == l3.held()
+    assert backend.staged_stages() == []
+
+
+async def test_a_pass_failing_mid_read_keeps_the_stage_an_earlier_pass_left(world: Any) -> None:
+    """Flips if a failed read drops the table's earlier stage: the keys a pass the stamp moved under staged are read
+    again after the next pass fails (sweep C14, 2026-12-03)."""
+    l3, log, lock, backend, follower = world
+    await _warmed(world, 10)
+    l3.put([("VA", 1, 5)])
+    log.commit([("VA", 1)])
+    lock.move_on_read = lock.reads + 2
+    assert not await follower.catch_up()  # the stamp moved: the stage is kept for the next pass
+    assert backend.staged_stages()
+    l3.put([("VA", 2, 6)])
+    log.commit([("VA", 2)])
+    _l3_fails_on_read(l3, 1)
+    with pytest.raises(ConnectionError):
+        await follower.catch_up()
+    l3.rows_read = 0
+    assert await follower.catch_up()
+    assert l3.rows_read == 1  # VA 2 alone: VA 1's stage from the first pass is kept
+    assert _copy(backend) == l3.held()
+
+
 # --- a pass that only relabels the copy (E1, 2026-11-15) -------------------------------------------------------------
 
 

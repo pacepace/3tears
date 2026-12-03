@@ -1434,6 +1434,18 @@ class _FileWaitError(RuntimeError):
         self.why = why
 
 
+class _PartlyStaged(Exception):
+    """a table's keyed read failed while its stage was whole: the pages it finished (``staged``; None for none) are
+    kept with the table's earlier stage, and its caller raises ``cause`` as the pass's failure
+    (:meth:`CopyFollower._stage`). Raised only where every keys page staged has its rows page beside it.
+    """
+
+    def __init__(self, cause: Exception, staged: _Staged | None) -> None:
+        super().__init__(str(cause))
+        self.cause = cause
+        self.staged = staged
+
+
 @dataclass(frozen=True, slots=True)
 class FollowedTable:
     """one table a :class:`CopyFollower` keeps whole.
@@ -2350,8 +2362,9 @@ class FollowerBackend(FollowerStages, Protocol):
 
     async def apply_staged(self, changes: Sequence[StagedChange], *, mark: int | None = None) -> int:
         """apply every change staged in one transaction, labelled with ``mark``; the rows applied. Raises
-        ``LookupError`` when the stages are gone (the worker holding them died; nothing applied): the follower then
-        reads the change again. Any other failure keeps the stages for the apply to be tried again."""
+        ``LookupError`` when stages are gone (nothing applied): the follower then reads again the change of each table
+        whose stage :meth:`staged_stages` no longer lists, and keeps the rest (``CopyFollower._stages_lost``). Any other
+        failure keeps the stages for the apply to be tried again."""
         ...
 
 
@@ -2488,6 +2501,9 @@ class CopyFollower:
         self._staged_touched: Mapping[str, tuple[Any, ...]] = frozen()
         #: the tables staged whole, and why: put back to be read again only when their stage is forgotten
         self._staged_whole: Mapping[str, str] = frozen()
+        #: the delta files each table's stage names, staged by name (:meth:`_stage_as_is`), under the delta-files root:
+        #: an apply missing one forgets only the tables whose file left the volume (:meth:`_stages_lost`)
+        self._staged_files: Mapping[str, frozenset[str]] = frozen()
         #: each table's working state (:class:`_TableState`): its keys and partitions heard, its whole read due, its
         #: prefixes cleared, what it waits for, and the scopes its staged whole read left out; replaced whole, one
         #: record a table, in one assignment (:meth:`_put`)
@@ -5193,9 +5209,10 @@ class CopyFollower:
         heard since (a key named again leaves the stage and is read again); a scope the stamp moved under is left out
         of the change and its keys kept staged the same way (:meth:`_leave_out`). A stage holding a scope a write has since
         taken is forgotten (its keys read again once the write commits). A pass whose apply fails keeps every stage
-        and tries only the apply again -- unless the backend says the stages are gone (``LookupError``: the worker
-        holding them died): then every stage is forgotten and its keys, partitions and whole reads are put back, so the
-        next pass reads the change again (never more than the change).
+        and tries only the apply again -- unless the backend says stages are gone (``LookupError``: a stage it no longer
+        holds) or a file a stage names left the volume: then only the tables whose stage is gone are forgotten, their
+        keys, partitions and whole reads put back, so the next pass reads their change again (never more than the
+        change); every other table keeps its stage (:meth:`_stages_lost`).
 
         The pass is the owner of the copy's working state (decision 37): it drains the messages heard so far before
         it takes the keys, and again right before the apply, so a reset (or anything else) heard while it read is
@@ -5314,13 +5331,14 @@ class CopyFollower:
                 await self._stage(pending, whole, held, bars)
                 await self._stage_partitions(partitions, held)
             except LookupError as exc:
-                # the worker holding the stages died while this pass staged: what it had not staged is put back, and
-                # every stage (this pass's and earlier ones') is forgotten, to be read again
+                # stages were lost while this pass staged: what it had not staged is put back, and the stage of each
+                # table the backend no longer holds is forgotten, to be read again; the rest keep theirs
                 await self._unstaged(pending, whole, partitions)
-                self._stages_lost()
+                await self._stages_lost(exc)
                 raise _StagesLostError(f"the stages were lost while staging: {exc}") from exc
             except BaseException:
-                # the table being read when it failed is read again; every table staged before it keeps its stage
+                # the table being read when it failed is read again, unless its read kept its stage whole (_stage):
+                # then it keeps the pages it finished; every table staged before it keeps its stage
                 await self._unstaged(pending, whole, partitions)
                 raise
             staged_at = time.monotonic()
@@ -5355,7 +5373,7 @@ class CopyFollower:
             try:
                 await self._leave_out()
             except LookupError as exc:
-                self._stages_lost()
+                await self._stages_lost(exc)
                 raise _StagesLostError(f"the stages were lost leaving scopes out of the change: {exc}") from exc
             left_at = time.monotonic()
             if self._keeping and not self._staged:
@@ -5424,13 +5442,13 @@ class CopyFollower:
                         touching.cancel()
                     raise
             except LookupError as exc:
-                self._stages_lost()
+                await self._stages_lost(exc)
                 raise _StagesLostError(f"the stages were lost applying the change: {exc}") from exc
             except FileNotFoundError as exc:
-                # a delta file staged by name (_stage_as_is) left the volume before the apply read it: every stage is
-                # forgotten and the change read again, where a missing file is the wait it is (decision 29); kept,
-                # the apply would fail on it every pass
-                self._stages_lost()
+                # a delta file staged by name (_stage_as_is) left the volume before the apply read it: the stage of each
+                # table whose file is gone is forgotten and its change read again, where a missing file is the wait it
+                # is (decision 29); kept, the apply would fail on it every pass. Every other table keeps its stage
+                await self._stages_lost(exc)
                 raise _StagesLostError(f"a file staged by name left the volume before the apply: {exc}") from exc
             applied_at = time.monotonic()
             log.info(
@@ -5493,6 +5511,9 @@ class CopyFollower:
             self._partitions_staged = frozen()
             # the left-out keys, kept aside through the apply, are each table's stage again for the next pass
             await self._keep_left_out()
+            self._staged_files = frozen(
+                {name: files for name, files in self._staged_files.items() if name in self._staged}
+            )
             self._rows_since_mark += rows
             self._status.stamp = label
             self._status.applied += 1
@@ -6705,6 +6726,7 @@ class CopyFollower:
             self._staged_scopes = without_entry(self._staged_scopes, name)
             self._staged_scope_rows = without_entry(self._staged_scope_rows, name)
             self._staged_touched = without_entry(self._staged_touched, name)
+            self._staged_files = without_entry(self._staged_files, name)
             # its keys at their epochs go back heard (each key is staged again from its files), its partitions go
             # back queued, and a whole read staged is due again: the table's state in one replacement
             back = self._staged_heard.get(name, ())
@@ -6721,15 +6743,87 @@ class CopyFollower:
             self._staged_whole = without_entry(self._staged_whole, name)
             self._dropping = self._dropping | {f"{STAGE_PREFIX}{name}__rows", f"{STAGE_PREFIX}{name}__keys"}
 
-    def _stages_lost(self) -> None:
-        """the backend lost every stage (the worker holding them died): forget them all, putting back what each held
-        to be read again; the next pass drops whatever names are left and reads the change again.
+    async def _stages_lost(self, exc: BaseException) -> None:
+        """the backend lost stages (``LookupError``), or a delta file a stage names left the volume
+        (``FileNotFoundError``): forget only the tables whose stage is gone -- a stage of its change, or of its keys
+        kept aside, the backend no longer holds (``staged_stages``: the names, never a row), or a file its stage names
+        no longer on the volume -- putting back what each held to be read again by key. Every other table keeps its
+        stage, and the next pass tops it up as after any pass. When nothing names what was lost, every stage is
+        forgotten, as before: kept, a stage the backend cannot apply fails every pass (the copy froze on its last
+        version until a restart, 0.9x, e7bb455b1).
 
+        Why (sweep C13, 2026-12-03): every table's stage was forgotten, kept stages of up to
+        :data:`KEPT_STAGE_ROWS` rows a table among them, and read again from files and L3. A backend whose apply
+        worker holds the stages (the in-process copy's staging tables when it ran in a worker) loses them all, and
+        says so here by holding none; the shared copy (``copy_stages.SharedCopyStages``) holds them in the serving
+        process, so a dead or replaced apply worker loses none (``copy_lane``: the change is given once more to a fresh
+        worker; a second death is ``ApplyWorkerDied``, a failed apply that keeps every stage).
+
+        :param exc: what the backend raised
+        :ptype exc: BaseException
         :return: nothing
         :rtype: None
         """
-        self._let_kept_go()
-        self._forget_tables_now(sorted(self._staged))
+        held = frozenset(await asyncio.to_thread(self._backend.staged_stages))
+        lost = {
+            name
+            for name, change in self._staged.items()
+            if any(stage is not None and stage not in held for stage in (change.keys, change.rows))
+        }
+        kept_lost = {
+            name
+            for name, keeping in self._keeping.items()
+            if any(
+                stage not in held
+                for stage in (
+                    [aside for _, aside in keeping.copies]
+                    if keeping.copies
+                    else [stage for stage in (keeping.change.keys, keeping.change.rows) if stage is not None]
+                )
+            )
+        }
+        if isinstance(exc, FileNotFoundError):
+            lost |= await self._tables_of_gone_files()
+        if not lost and not kept_lost:
+            # NOSILENT: what was lost is not named by any stage or file: every stage is forgotten, as before
+            log.warning(
+                "copy follower lost stages it cannot name: every table's stage is forgotten and its change read again",
+                extra={"extra_data": {"error": f"{type(exc).__name__}: {exc}", "staged": sorted(self._staged)}},
+            )
+            self._let_kept_go()
+            self._forget_tables_now(sorted(self._staged))
+            return
+        log.warning(
+            "copy follower lost some tables' stages: only theirs are forgotten and read again",
+            extra={
+                "extra_data": {
+                    "lost": sorted(lost),
+                    "kept_lost": sorted(kept_lost),
+                    "kept": sorted(set(self._staged) - lost),
+                    "error": f"{type(exc).__name__}: {exc}",
+                }
+            },
+        )
+        self._let_kept_go(frozenset(kept_lost))
+        self._forget_tables_now(sorted(lost))
+
+    async def _tables_of_gone_files(self) -> set[str]:
+        """the tables whose stage names a delta file no longer on the volume (:attr:`_staged_files`), each file looked
+        for by its name on a thread.
+
+        :return: the tables
+        :rtype: set[str]
+        """
+        root = delta_files_root()
+        if root is None:
+            return set()
+        gone: set[str] = set()
+        for name, files in self._staged_files.items():
+            for file in sorted(files):
+                if not await asyncio.to_thread((root / file).is_file):
+                    gone.add(name)
+                    break
+        return gone
 
     async def _forget_tables(self, names: Sequence[str]) -> None:
         """:meth:`_forget_tables_now`, and drop the stages of every table forgotten so far.
@@ -6750,7 +6844,10 @@ class CopyFollower:
         whole: Mapping[str, str],
         partitions: Mapping[str, list[Mapping[str, str]]],
     ) -> None:
-        """after a pass failed while it read: put back what it had not staged, and forget the table it was reading.
+        """after a pass failed while it read: put back what it had not staged, and forget the table it was reading
+        when its stage could not be kept. A keyed read that failed with its stage whole kept it (:meth:`_stage`, the
+        pages it finished with its earlier passes'), and is no longer reading: its keys put back here are read again
+        only where not staged (:func:`_taken`).
 
         :param pending: each table's batches not yet staged (each table's entry leaves once its stage is complete)
         :ptype pending: Mapping[str, tuple[Any, ...]]
@@ -6866,8 +6963,21 @@ class CopyFollower:
                 staged_before = self._staged_heard.get(name, ())
                 # a table whose loads' waits hold only their own states holds them as a write's scopes (_take)
                 table_held = held | self._wait_held.get(name, frozenset())
-                take = await self._taken_now(table, batches, staged_before, table_held, bars.get(name))
+                try:
+                    take = await self._taken_now(table, batches, staged_before, table_held, bars.get(name))
+                except LookupError:
+                    raise
+                except Exception as exc:
+                    # nothing of this pass staged: the table's earlier stage is whole and kept (below)
+                    raise _PartlyStaged(exc, None) from exc
                 staged = await self._stage_keyed(table, take, keys_stage, rows_stage, table_held)
+            except _PartlyStaged as part:
+                # the table keeps its stage, earlier passes' and the pages this one finished; every key taken goes back
+                # pending (_unstaged), and the next pass reads only those not staged (_taken). The pass fails as it did
+                if part.staged is not None and part.staged.pairs.num_rows:
+                    self._staged_more(table, part.staged, keys_stage, rows_stage)
+                self._reading = None
+                raise part.cause from part.cause.__cause__  # as it was raised, its own cause kept
             except _FileWaitError as wait:
                 # nothing of the table is applied while it waits: its keys are put back, its stage (this pass's pages
                 # and any earlier pass's) forgotten, every one of them held with its epochs until the file reads
@@ -6889,30 +6999,46 @@ class CopyFollower:
                 self._poked.set()
             self._put_back(name, staged.late, staged.late_keys)
             if staged.pairs.num_rows:
-                was = self._staged.get(name)
-                self._staged = with_entry(
-                    self._staged,
-                    name,
-                    StagedChange(
-                        table=name,
-                        key=table.key,
-                        keys=keys_stage,
-                        rows=rows_stage,
-                        whole=was is not None and was.whole,
-                        whole_kind=None if was is None else was.whole_kind,
-                    ),
-                )
-                self._staged_heard = with_entry(
-                    self._staged_heard, name, (*self._staged_heard.get(name, ()), staged.pairs)
-                )
-                self._staged_scope_rows = with_entry(
-                    self._staged_scope_rows, name, (*self._staged_scope_rows.get(name, ()), staged.scopes)
-                )
-                self._staged_scopes = with_entry(
-                    self._staged_scopes, name, self._staged_scopes.get(name, frozenset()) | frozenset(staged.scope_set)
-                )
+                self._staged_more(table, staged, keys_stage, rows_stage)
             del pending[name]
             self._reading = None
+
+    def _staged_more(self, table: FollowedTable, staged: _Staged, keys_stage: str, rows_stage: str) -> None:
+        """a table's keyed stage this pass, added to what earlier passes staged of it: its change, its keys at their
+        epochs and their scopes (the owner's, on the loop).
+
+        :param table: the table
+        :ptype table: FollowedTable
+        :param staged: what this pass staged of it
+        :ptype staged: _Staged
+        :param keys_stage: the keys' stage
+        :ptype keys_stage: str
+        :param rows_stage: the rows' stage
+        :ptype rows_stage: str
+        :return: nothing
+        :rtype: None
+        """
+        name = table.name
+        was = self._staged.get(name)
+        self._staged = with_entry(
+            self._staged,
+            name,
+            StagedChange(
+                table=name,
+                key=table.key,
+                keys=keys_stage,
+                rows=rows_stage,
+                whole=was is not None and was.whole,
+                whole_kind=None if was is None else was.whole_kind,
+            ),
+        )
+        self._staged_heard = with_entry(self._staged_heard, name, (*self._staged_heard.get(name, ()), staged.pairs))
+        self._staged_scope_rows = with_entry(
+            self._staged_scope_rows, name, (*self._staged_scope_rows.get(name, ()), staged.scopes)
+        )
+        self._staged_scopes = with_entry(
+            self._staged_scopes, name, self._staged_scopes.get(name, frozenset()) | frozenset(staged.scope_set)
+        )
 
     @staticmethod
     def _copy_columns(table: FollowedTable) -> tuple[str, ...]:
@@ -7070,7 +7196,13 @@ class CopyFollower:
         held_scopes = _scope_array(held) if held else None
         #: for a table that opts in to delta files: every key's row merged from its epochs' files, once this pass
         fallbacks: dict[str, dict[str, Any]] = {}
-        from_files = await self._merge_from_files(table, take, fallbacks) if table.delta_files else None
+        try:
+            from_files = await self._merge_from_files(table, take, fallbacks) if table.delta_files else None
+        except _FileWaitError, LookupError:
+            raise
+        except Exception as exc:
+            # nothing of this pass staged yet: the table's earlier stage is whole and kept (_stage)
+            raise _PartlyStaged(exc, None) from exc
         count = take.keys.num_rows
         # function-local: which keys this pass staged and which it left for a held scope, one flag a key (numpy); the
         # stage's bookkeeping is cut from the take by them once, in the worker (:meth:`_staged_now`). A page's table a page
@@ -7078,45 +7210,76 @@ class CopyFollower:
         staged = np.zeros(count, dtype=bool)
         left_out = np.zeros(count, dtype=bool)
         row_scopes: list[Any] = []
-        for start in range(0, count, self._page_size):
-            page = take.keys.slice(start, self._page_size)
-            positions = np.arange(start, start + page.num_rows, dtype=np.int64)
-            keep: Any = None
-            mine: Any = None
-            if table.scope is not None and at is None:
-                # the scope is in the row only: first the copy's own rows (a local read), so a key whose row is of a
-                # scope a write holds waits for it without an L3 read, and is read once, after the write commits
-                mine, keep = await self._held_scopes(table, page, held_scopes)
-            chunk = page if keep is None else page.filter(pa.array(keep))
-            chunk_positions = positions if keep is None else positions[keep]
-            if keep is not None:
-                left_out[positions[~keep]] = True
-            if not chunk.num_rows:
-                continue
-            if from_files is not None:
-                rows = await self._rows_of_page(table, from_files, start, page.num_rows, keep, chunk)
-            else:
-                rows = await self._rows_from_l3(table, chunk)
-            if table.scope is not None and at is None:
-                # the row L3 holds now beside the one the copy holds (a delete's, a move's): a key whose new row is of
-                # a held scope (a row new to the copy, or moved into it) waits too. On a thread: on the loop this held
-                # it 12.2 s in one page (distinct_keys, the local burst replay of 2026-11-25)
-                scopes, stays, rows_stay = await self._page_scopes(table, chunk, rows, mine, held_scopes)
-                row_scopes.append(scopes)
-                if stays is not None:
-                    left_out[chunk_positions[~stays]] = True
-                    chunk_positions = chunk_positions[stays]
-                    # the filters copy the page's rows kept: on the thread the stage writes them from, past the bound
-                    chunk, rows = await self._kept(chunk, stays, rows, rows_stay)
-            if not chunk.num_rows:
-                continue
-            await asyncio.to_thread(
-                self._backend.stage_keys, keys_stage, table.name, table.key, chunk, rows_stage=rows_stage
+        # function-local: whether a keys page is staged without its rows page yet, and the pages of row scopes done
+        torn = False
+        scoped_done = 0
+        try:
+            for start in range(0, count, self._page_size):
+                scoped_done = len(row_scopes)
+                page = take.keys.slice(start, self._page_size)
+                positions = np.arange(start, start + page.num_rows, dtype=np.int64)
+                keep: Any = None
+                mine: Any = None
+                if table.scope is not None and at is None:
+                    # the scope is in the row only: first the copy's own rows (a local read), so a key whose row is of
+                    # a scope a write holds waits for it without an L3 read, and is read once, after the write commits
+                    mine, keep = await self._held_scopes(table, page, held_scopes)
+                chunk = page if keep is None else page.filter(pa.array(keep))
+                chunk_positions = positions if keep is None else positions[keep]
+                if keep is not None:
+                    left_out[positions[~keep]] = True
+                if not chunk.num_rows:
+                    continue
+                if from_files is not None:
+                    rows = await self._rows_of_page(table, from_files, start, page.num_rows, keep, chunk)
+                else:
+                    rows = await self._rows_from_l3(table, chunk)
+                if table.scope is not None and at is None:
+                    # the row L3 holds now beside the one the copy holds (a delete's, a move's): a key whose new row is
+                    # of a held scope (a row new to the copy, or moved into it) waits too. On a thread: on the loop this
+                    # held it 12.2 s in one page (distinct_keys, the local burst replay of 2026-11-25)
+                    scopes, stays, rows_stay = await self._page_scopes(table, chunk, rows, mine, held_scopes)
+                    row_scopes.append(scopes)
+                    if stays is not None:
+                        left_out[chunk_positions[~stays]] = True
+                        chunk_positions = chunk_positions[stays]
+                        # the filters copy the page's rows kept: on the thread the stage writes them from, past the
+                        # bound
+                        chunk, rows = await self._kept(chunk, stays, rows, rows_stay)
+                if not chunk.num_rows:
+                    continue
+                torn = True
+                await asyncio.to_thread(
+                    self._backend.stage_keys, keys_stage, table.name, table.key, chunk, rows_stage=rows_stage
+                )
+                await asyncio.to_thread(self._backend.stage_rows, rows_stage, table.name, rows, table.key)
+                torn = False
+                staged[chunk_positions] = True
+        except _FileWaitError, LookupError:
+            raise
+        except Exception as exc:
+            if torn or (from_files is not None and from_files.as_is):
+                # a keys page staged without its rows (it would delete its keys' rows), or keys whose rows come from
+                # files staged after the pages (_stage_as_is): the stage is not whole, so the table is read again
+                raise
+            # every page finished has its keys and rows staged: kept, with the table's earlier stage, and the next pass
+            # reads only the keys not staged (a key heard again at an epoch staged is not read again, :func:`_taken`).
+            # Why (sweep C14, 2026-12-03): a pass failing mid-read (an L3 timeout, a file error) dropped the table's
+            # whole stage, earlier passes' included, and the next pass read every key of it again. The keys left out
+            # for a held scope are not kept apart: every key taken goes back pending (_unstaged), those staged skipped
+            part = (
+                await self._staged_now(table, take, staged, np.zeros(count, dtype=bool), row_scopes[:scoped_done])
+                if staged.any()
+                else None
             )
-            await asyncio.to_thread(self._backend.stage_rows, rows_stage, table.name, rows, table.key)
-            staged[chunk_positions] = True
+            raise _PartlyStaged(exc, part) from exc
         if from_files is not None and from_files.as_is:
             await asyncio.to_thread(self._stage_as_is, table, rows_stage, from_files.as_is)
+            self._staged_files = with_entry(
+                self._staged_files,
+                table.name,
+                self._staged_files.get(table.name, frozenset()) | frozenset(file for file, _, _ in from_files.as_is),
+            )
         if fallbacks:
             self._fell_back(table, fallbacks)
         return await self._staged_now(table, take, staged, left_out, row_scopes)
