@@ -144,6 +144,14 @@ the browser.
     tried again at the next commit, so under a steady flow of commits a failing round ran commit after commit and the
     doubling did nothing. No fold round now runs until the wait ends; what is told meanwhile joins the round tried then,
     and a rebuild, a recovery or a start's walk still runs during it (`DeltaFolds(retry_sleep=)` sets how it is slept).
+    A failed rebuild or recovery has a doubling wait of its own, the same 1 s to 60 s: no rebuild or recovery is tried
+    until it ends, however often the fold is poked (each try at a commit was an ERROR with its traceback, and a
+    rebuild's a whole read of its tables from L3); one that fails nothing sets it back to 1 s. The two waits gate
+    apart: the failed round's wait gates fold rounds alone, and the failed rebuild's or recovery's wait gates rebuilds
+    and recoveries alone. During the second, rounds fold every other table, leaving out the tables owed a rebuild or
+    recovery, and the quiet passes run, so one table whose rebuild keeps failing stops no other table's fold. It is one
+    wait for every table owed, not one a table. A start whose rebuild or recovery fails answers without that table,
+    which is tried once the wait ends.
 29. **A missing or corrupt delta file is recreated once by the writer; copies wait.** A copy that finds a change's file
     missing or unreadable reads nothing from L3: it marks that table waiting for the file, keeps serving the rest,
     and asks the writer (a NATS request) for that file. The writer recreates it once: that change's rows read from L3

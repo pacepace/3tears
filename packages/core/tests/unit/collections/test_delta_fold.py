@@ -1536,6 +1536,39 @@ async def test_a_volume_error_after_a_rebuild_published_keeps_the_rebuild_and_ne
     await folds.close()
 
 
+async def test_a_volume_error_sizing_a_rebuilt_full_keeps_the_rebuild_and_never_reads_l3_again(
+    tmp_path: Path, workers: ProcessWorkers, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Flips if a volume error (EIO) sizing the rebuilt full's parts, after its publish, fails the rebuild: the table
+    stayed owed and was read whole from L3 again. The rebuild stands, counted rebuilt, the error counted."""
+    l3 = _l3()
+    folds = DeltaFolds(
+        tmp_path,
+        [FoldedTable.of(_votes_schema(), scope=_SCOPE), FoldedTable.of(_runs_schema(_NewestRun), scope=_SCOPE)],
+        retention="delete",
+        copies=NO_COPIES,
+        workers=_RebuildsHere(workers),  # type: ignore[arg-type]
+    )
+    await folds.start(l3, _Generations({"votes": "inc:7", "runs": "inc:3"}), changes=_Log(), version=12)
+    previous = current_full_manifest(tmp_path)
+    assert previous is not None
+
+    def outage(*args: Any) -> tuple[tuple[str, int], ...]:
+        raise OSError(errno.EIO, "Input/output error", os.fspath(tmp_path / ".fulls" / "parts"))
+
+    monkeypatch.setattr(delta_fold, "_full_bytes", outage)  # the rebuild alone runs here, its sizing with it
+    rebuilt, errors = _rebuilds("schema_change"), _rebuild_volume_errors()
+    folds.start_fresh("votes", why="schema_change")
+    await folds.wait()
+    current = current_full_manifest(tmp_path)
+    assert current is not None and current.previous == previous.name, "the rebuild published"
+    assert _rebuilds("schema_change") == rebuilt + 1, "the rebuild counted rebuilt, not failed"
+    assert _rebuild_volume_errors() == errors + 1, "the volume's error counted"
+    await _Writer(tmp_path, _runs_schema(_NewestRun), folds).commit(_runs("TX", "pres", range(9, 10)))
+    assert l3.statements == Counter({"votes": 2, "runs": 1}), "a rebuilt table read whole from L3 again"
+    await folds.close()
+
+
 class _StreamsL3(ThreadedDuckDB):
     """L3 as a DuckDB holding two tables of many states, each statement held a moment so reads at once overlap; keeps
     the most statements it had in flight at once."""
@@ -3362,6 +3395,47 @@ async def test_a_failed_recovery_waits_its_backoff_however_many_commits_come_and
     await folds.close()
 
 
+async def test_a_failed_round_s_wait_never_holds_back_a_reset_s_rebuild(
+    tmp_path: Path, workers: ProcessWorkers
+) -> None:
+    """Flips if a failed fold round's wait holds back a rebuild owed: a reset's rebuild of one table waited, up to a
+    minute, behind a fold outage of another. Votes' rounds fail (no part can be written); runs is reset during the
+    round's wait and rebuilt at once, the round's wait untouched; once the volume takes parts and the wait ends, votes
+    folds."""
+    _first_full(tmp_path, "votes", "runs")
+    clock = _RetryClock()
+    l3, folds = _l3(), _folds(tmp_path, workers, retry_sleep=clock.sleep)
+    assert await folds.start(l3, _Generations({"votes": "inc:0", "runs": "inc:0"}), changes=_Log(), version=6) == ()
+    assert not l3.statements, "the full holds both tables: nothing read"
+    writer = _Writer(tmp_path, _votes_schema(), folds)
+    writer.version = 6
+    blocked = tmp_path / ".fulls" / "parts" / "votes"
+    blocked.parent.mkdir(parents=True, exist_ok=True)
+    blocked.write_bytes(b"not a directory")  # no part of votes can be written: its round fails
+    failed = _failed_rounds()
+    # two states a commit: no delta can be named as a part, so the round must write one
+    rows = _votes("TX", range(3), 1) + _votes("GA", range(3), 1)
+    writer.tell(writer.save(rows))
+    await folds.wait()
+    await _until(lambda: clock.waits == [1.0], "the failed round's wait")
+    assert _failed_rounds() == failed + 1
+    published = folds.published
+    l3.tables["runs"] = _runs("OH", "gov", range(1, 2))
+    folds.start_fresh("runs", why="reset")
+    await folds.wait()
+    assert l3.statements == Counter({"runs": 1}), "the reset's rebuild ran during the round's wait"
+    assert folds.published == published + 1
+    assert _held(tmp_path, "runs") == _sorted(_runs("OH", "gov", range(1, 2)))
+    assert _failed_rounds() == failed + 1 and clock.waits == [1.0], "the round's wait runs on, untouched"
+    assert folds.unfolded, "votes' commit waits for its round"
+    blocked.unlink()
+    clock.end()
+    await _until(lambda: not folds.unfolded, "the round tried once its wait ended folds votes' commit")
+    await folds.wait()
+    assert _held(tmp_path, "votes") == _sorted(rows)
+    await folds.close()
+
+
 async def test_a_quiet_fold_asked_during_a_failed_round_s_wait_answers_not_folded_and_folds_once_the_wait_ends(
     tmp_path: Path, workers: ProcessWorkers
 ) -> None:
@@ -4044,6 +4118,52 @@ async def test_a_table_with_a_write_open_is_never_moved_until_it_ends(tmp_path: 
         OWN_DELTA_SAVES.settled(open_write, landed=False)
     await _commit_runs(writer, folds, source, _runs("GA", "sen", range(9, 10)))
     assert await _versions(tmp_path, "votes") == {await _head(bus)}, "moved once the write ended"
+    await folds.close()
+
+
+async def test_a_table_whose_rebuild_keeps_failing_waits_alone_while_every_other_table_folds_and_passes_quiet(
+    tmp_path: Path, workers: ProcessWorkers
+) -> None:
+    """Flips if a failed rebuild's wait gates the fold rounds: one table's rebuild failing for as long as L3 errs on it
+    stopped every table's rounds, and the quiet passes, for that whole time. Votes is reset and every read of it fails:
+    runs' commits fold during votes' wait, each round's quiet pass runs, and votes is tried once a wait, the wait
+    doubling; once L3 answers, votes is rebuilt."""
+    bus, source = await _aged_out_log()
+    clock = _RetryClock()
+    l3, folds = _l3(), _folds(tmp_path, workers, retry_sleep=clock.sleep)
+    await folds.start(l3, source, changes=EpochGenerationReader(bus), version=12)
+    assert l3.statements == Counter({"votes": 1, "runs": 1})
+    writer = _Writer(tmp_path, _runs_schema(_NewestRun), folds)
+    writer.version = 13
+    _fails(l3, "votes", 1000)
+    l3.tables["votes"] = _votes("OH", range(3), 5)
+    published = folds.published
+    folds.start_fresh("votes", why="reset")
+    await folds.wait()
+    await _until(lambda: clock.waits == [1.0], "the failed rebuild's wait")
+    assert l3.statements["votes"] == 2, "the reset's rebuild tried and failed"
+    for window in range(3):
+        passes = _quiet_passes()
+        await _commit_runs(writer, folds, source, _runs("TX", "pres", range(10 + window, 11 + window)))
+        assert not folds.unfolded, "runs' commit folds during votes' wait"
+        assert _quiet_passes() == passes + 1, "the round's quiet pass ran"
+    assert _runs("TX", "pres", range(12, 13))[0] in _held(tmp_path, "runs")
+    assert l3.statements["votes"] == 2 and clock.waits == [1.0], "no commit tries votes' rebuild during its wait"
+    clock.end()
+    await _until(lambda: clock.waits == [1.0, 2.0], "votes tried once its wait ended, failed, and waits again")
+    assert l3.statements["votes"] == 3, "one try a wait"
+    await _commit_runs(writer, folds, source, _runs("TX", "pres", range(20, 21)))
+    assert not folds.unfolded and l3.statements["votes"] == 3
+    clock.end()
+    await _until(lambda: clock.waits == [1.0, 2.0, 4.0], "the wait doubles")
+    assert l3.statements["votes"] == 4, "one try a wait"
+    assert folds.published == published
+    l3.on_read = None
+    clock.end()
+    await _until(lambda: folds.published == published + 1, "votes rebuilt once L3 answers")
+    await folds.wait()
+    assert l3.statements["votes"] == 5 and clock.waits == [1.0, 2.0, 4.0]
+    assert _held(tmp_path, "votes") == _sorted(_votes("OH", range(3), 5))
     await folds.close()
 
 

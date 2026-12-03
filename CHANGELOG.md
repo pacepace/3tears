@@ -341,16 +341,18 @@ delete dropped a pinned or previous manifest and listed the parts a live copy re
 full published; a recovery's listing of leftover delta files left a file or a table's directory out. Only "no such
 file" (`FileNotFoundError`, `NotADirectoryError`) is gone now (`threetears.core.collections.volume_lookup`). Any other
 error raises: the copy's pass and the fold's round take their doubling wait with plan and stages kept, the recovery
-takes the same wait, and the list of fulls' files to delete is empty that round, logged at WARNING. Three places count
+takes its own wait, and the list of fulls' files to delete is empty that round, logged at WARNING. Three places count
 the error and carry on instead of raising: a copy's start meeting it at its look at the full looks again at the volume's
 pace, keeping the tables it applied and asking the writer for nothing; a rebuild meeting it after its publish (listing
 the old delta files it covers, sizing its parts) stands, hands back no old delta file that round, and logs at WARNING
 (`delta_fold_rebuild_volume_errors_total`); a later rebuild of the table lists those files again.
 
-**Changed:** a failed rebuild or recovery takes the fold's doubling wait (1 s to 60 s), the same wait and gate as a
-failed round: no round, rebuild or recovery runs until it ends, however many commits come meanwhile. It was tried again
-at every commit, each an ERROR with its traceback, a rebuild's each a whole read of its tables from L3. A start whose
-rebuild or recovery fails answers without it, as before, and its retry runs once the wait ends.
+**Changed:** a failed rebuild or recovery is tried again after a doubling wait of its own (1 s to 60 s): no rebuild or
+recovery runs until it ends, however many commits come meanwhile. It was tried again at every commit, each an ERROR with
+its traceback, a rebuild's each a whole read of its tables from L3. That wait gates rebuilds and recoveries alone: fold
+rounds of every other table and the quiet passes run during it, and a failed round's wait never holds back a rebuild or
+recovery. A start whose rebuild or recovery fails answers without that table (it used to try once more before
+answering), and the table is tried once the wait ends.
 
 ### ci: pull requests into `release/0.96.x` run the checks
 
