@@ -165,7 +165,9 @@ __all__ = [
     "SharedArrowPool",
     "SharedArrowStore",
     "SharedLease",
+    "SegmentTables",
     "SharedVersion",
+    "TableParts",
     "VersionFile",
     "WriteStep",
     "column_print",
@@ -174,13 +176,16 @@ __all__ = [
     "file_tokens",
     "merge_parts",
     "merged_rows",
+    "parts_apart",
     "plain_name",
     "private_bytes",
     "query_batches",
     "read_version",
     "stamped",
     "stamping",
+    "table_parts",
     "version_files",
+    "version_parts",
 ]
 
 log = get_logger(__name__)
@@ -992,6 +997,105 @@ def version_files(root: Path | str, version: str) -> dict[str, VersionFile]:
     return _files_of(Path(root) / _VERSIONS_DIR / _valid_name(version, "version"))
 
 
+@dataclass(frozen=True)
+class TableParts:
+    """one table's files in a version (:func:`version_parts`), read from the version's names so no caller parses them.
+
+    **Why.** The names (``{table}.arrow``, ``{table}@.arrow``, ``{table}@{part}.arrow``) are the store's layout; a
+    reader that wants a table's parts (a state's, say) or the parts two versions do not share had to split them
+    itself, and the reports pod did so twice over (``browser_files``, ``first_views``; audit 2026-12-02).
+
+    :ivar whole: the table's one file when it was written whole (not in :class:`Parts`); None when in parts
+    :ivar parts: part name -> its file, for a table in :class:`Parts`; empty for one written whole
+    :ivar columns: its columns-only file (no rows), for a table in :class:`Parts`; None for one written whole
+    """
+
+    whole: VersionFile | None = None
+    parts: Mapping[str, VersionFile] = field(default_factory=lambda: EMPTY)
+    columns: VersionFile | None = None
+
+
+def table_parts(files: Mapping[str, VersionFile]) -> dict[str, TableParts]:
+    """each table's files among a version's (:func:`version_files`' answer), by table; a name that is no table's file
+    is left out. Reads nothing.
+
+    :param files: file name -> the file, as :func:`version_files` answers
+    :ptype files: Mapping[str, VersionFile]
+    :return: table -> its files
+    :rtype: dict[str, TableParts]
+    """
+    whole: dict[str, VersionFile] = {}
+    parts: dict[str, dict[str, VersionFile]] = {}
+    columns: dict[str, VersionFile] = {}
+    for name, held in files.items():
+        table = _table_of(name)
+        if table is None or not table:
+            continue
+        _, separator, part = name[: -len(_TABLE_SUFFIX)].partition(_PART_SEPARATOR)
+        if not separator:
+            whole[table] = held
+        elif part:
+            parts.setdefault(table, {})[part] = held
+        else:
+            columns[table] = held
+    return {
+        table: TableParts(
+            whole=whole.get(table),
+            parts=MappingProxyType(dict(sorted(parts.get(table, {}).items()))),
+            columns=columns.get(table),
+        )
+        for table in sorted({*whole, *parts, *columns})
+    }
+
+
+def version_parts(root: Path | str, version: str) -> dict[str, TableParts]:
+    """each table's files in a version, by table: :func:`version_files` (the version's manifest, no listing of a
+    directory beyond what it does) split by :func:`table_parts`. Hold the version while the files are read, as
+    :func:`version_files` says.
+
+    :param root: the store's directory
+    :ptype root: Path | str
+    :param version: the version
+    :ptype version: str
+    :return: table -> its files
+    :rtype: dict[str, TableParts]
+    :raises FileNotFoundError: when the version is gone
+    """
+    return table_parts(version_files(root, version))
+
+
+def parts_apart(now: TableParts | None, before: TableParts | None) -> tuple[TableParts, TableParts]:
+    """a table's files that differ between two versions: what ``now`` holds that ``before`` does not hold in the same
+    file, and what ``before`` holds that ``now`` does not. A part both hold in one file is in neither: a version made
+    from another (``base=``) names the other's file for every part it did not rewrite, and a file is never rewritten,
+    so the same path is the same rows. The columns-only file holds no rows and is in neither.
+
+    **Why.** A reader diffing two versions by their part files (the rows a change wrote are in the parts it rewrote,
+    nowhere else) reads only what changed; comparing paths is the store's own identity, which only it can promise.
+
+    :param now: the table's files in the newer version (:func:`version_parts`); None when it does not hold the table
+    :ptype now: TableParts | None
+    :param before: the table's files in the older version; None when it did not hold it
+    :ptype before: TableParts | None
+    :return: (the newer version's files the older lacks, the older version's files the newer lacks)
+    :rtype: tuple[TableParts, TableParts]
+    """
+    empty = TableParts()
+    now = now or empty
+    before = before or empty
+
+    def lacking(held: TableParts, other: TableParts) -> TableParts:
+        whole = held.whole if held.whole is not None and _path_of(other.whole) != held.whole.path else None
+        parts = {part: file for part, file in held.parts.items() if _path_of(other.parts.get(part)) != file.path}
+        return TableParts(whole=whole, parts=MappingProxyType(parts))
+
+    return lacking(now, before), lacking(before, now)
+
+
+def _path_of(held: VersionFile | None) -> Path | None:
+    return None if held is None else held.path
+
+
 #: the schema metadata key a file's column tokens are held under (:func:`stamped`)
 COLUMN_TOKENS_KEY: Final = b"threetears.column_tokens"
 
@@ -1556,6 +1660,9 @@ class MappedTables:
         over its files is freed, not only until :meth:`close`; each file's buffers then rest on its map and the pin
         together (:func:`_map_pinned`), zero-copy as ever
     :ptype pin: bool
+    :param only: map these tables alone (a few tables of a result holding many, :meth:`SegmentTables.mapped`); None
+        for every table the directory holds
+    :ptype only: Collection[str] | None
     :ivar name: the directory's name
     :ivar tables: table name -> the mapped table
     """
@@ -1568,6 +1675,7 @@ class MappedTables:
         lock: bool,
         reuse: Mapping[Any, Any] | None = None,
         pin: bool = False,
+        only: Collection[str] | None = None,
     ) -> None:
         self.name = name
         self._path = path
@@ -1599,7 +1707,7 @@ class MappedTables:
             # sorted, so a table's schema file (``{table}@.arrow``) comes before its parts, and parts in name order
             for name, file, identity in _mapped_files(path):
                 table = _table_of(name)
-                if table is not None:
+                if table is not None and (only is None or table in only):
                     piece = held.get(identity)
                     if piece is None and pin:
                         piece = _map_pinned(file, pinned)
@@ -2566,6 +2674,55 @@ class HandedTables:
             raise LookupError(f"shared Arrow hand-off {self.handoff_id!r} is gone") from exc
 
 
+@dataclass(frozen=True)
+class SegmentTables:
+    """some tables of a claimed worker result (:meth:`MappedSegment.lend`), for another job's worker to map where they
+    are: what crosses in place of the rows, as :class:`HandedTables` does for a hand-off.
+
+    **Why.** A serving process that claimed a worker's result and hands some of its tables to the next job would
+    otherwise copy them into a hand-off (:meth:`SharedArrowStore.hand`), on a thread: every row written twice, once
+    by the worker and again by the serving process, for rows already in shared memory (the reports pod's browser
+    files, every written row, audit 2026-12-02). Lent, the next worker maps the result's own files: nothing copied,
+    nothing written by the serving process.
+
+    **Who holds what.** The serving process's :class:`MappedSegment` stays its caller's: it lends, it never gives
+    up the result, and it closes it as ever. The worker holds the result's shared lock while it maps the tables
+    (:meth:`mapped`), so a close of the result meanwhile (its caller cancelled) leaves the files until the worker lets
+    go, and the first sweep after removes them. A result closed before the worker maps it is gone to the worker
+    (``LookupError``), as a hand-off released too soon is.
+
+    :ivar root: the store's directory
+    :ivar slot_id: the result's slot
+    :ivar tables: the tables lent, by their names in the result
+    """
+
+    root: str
+    slot_id: str
+    tables: tuple[str, ...]
+
+    def mapped(self) -> MappedTables:
+        """map the lent tables read-only (in the worker), no others of the result, holding the result's shared lock
+        until closed. Close it before the job returns; a context manager closes it on exit.
+
+        :return: the mapped tables
+        :rtype: MappedTables
+        :raises LookupError: when the result is gone (closed and swept before the worker mapped it)
+        :raises KeyError: when a lent table is not in it
+        """
+        _require_arrow()
+        path = Path(self.root) / _SEGMENTS_DIR / _valid_name(self.slot_id, "slot")
+        try:
+            mapped = MappedTables(self.slot_id, path, lock=True, only=frozenset(self.tables))
+        except FileNotFoundError as exc:
+            # its lock taken as a sweep renamed it away: gone all the same
+            raise LookupError(f"shared Arrow result {self.slot_id!r} is gone") from exc
+        missing = sorted(set(self.tables) - set(mapped.tables))
+        if missing:
+            mapped.close()
+            raise KeyError(f"shared Arrow result {self.slot_id!r} holds no table {missing}")
+        return mapped
+
+
 def _handoff_bound(tables: Mapping[str, Any]) -> int:
     """the most a hand-off of ``tables`` may take: their bytes, and the file's own per table, batch and column.
 
@@ -2673,6 +2830,25 @@ class MappedSegment(MappedTables):
         self.files: Mapping[str, Path] = MappingProxyType(
             {entry.name[: -len(_TABLE_SUFFIX)]: entry for entry in path.iterdir() if entry.name.endswith(_TABLE_SUFFIX)}
         )
+
+    def lend(self, tables: Collection[str]) -> SegmentTables:
+        """some of the result's tables, for another job's worker to map where they are (:class:`SegmentTables`: why,
+        and who holds what). The result stays this one's, open until :meth:`close`; keep it open until the job has
+        its answer.
+
+        :param tables: the tables, by their names in the result
+        :ptype tables: Collection[str]
+        :return: what crosses to the worker
+        :rtype: SegmentTables
+        :raises ValueError: when the result is closed
+        :raises KeyError: when a table is not in it
+        """
+        if self._on_close is None:
+            raise ValueError(f"shared Arrow result {self.name!r} is closed: nothing of it can be lent")
+        missing = sorted(set(tables) - set(self.tables))
+        if missing:
+            raise KeyError(f"shared Arrow result {self.name!r} holds no table {missing}")
+        return SegmentTables(str(self._path.parent.parent), self.name, tuple(sorted(set(tables))))
 
     def close(self, *, loop: asyncio.AbstractEventLoop | None = None) -> None:
         """let the result go: its files are removed at once when no table taken from it is held, else by the first
