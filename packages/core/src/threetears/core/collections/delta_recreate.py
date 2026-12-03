@@ -143,6 +143,16 @@ racing (a lease handed over mid-write) each write a complete file under the name
 none or one whole file, and either is a correct one; within one writer, one flight a file (:meth:`_recreate_flown`). A
 change whose records are not all appended yet is answered ``pending`` (written once every part is held, never partial).
 
+**Its hold's owner told** (``owed_written``, Pace 2026-12-03). A bracket's ``keys`` file (``s_min`` and ``s_max`` both
+set) holds its table's quiet cleanup until the owner reports it written
+(:mod:`~threetears.core.collections.owed_holds`). Every write of one passes through :meth:`DeltaRecreator._confirm_owed`,
+whether the owner's fold handed it over or a copy's ask reached it first, so the hook that tells the owner fires there,
+once a write, with the hold's key (:class:`~threetears.core.collections.owed_holds.OwedHold`) and the record's epoch:
+the fold's own notice (``keys_confirmed``) carries no ``s_min``, and the fold never hears a copy's write. A file that
+already reads confirmed is not written and fires nothing: an owner that restarted between its write and the hub's
+answer is reminded by quiet cleanup's read of the hold (``QuietCleanup``'s ``owed_reminder``), and checks the file with
+:func:`owed_file_confirmed`.
+
 **What a bracket can still say, and what not.** Keys listed by the record are exact, however late the owner comes. A
 bracket read is exact only while quiet-time cleanup has removed nothing in it: cleanup removes, below its floor F (the
 oldest record the epoch log holds), superseded versions and every gone marker with its key's older versions, so a key
@@ -166,7 +176,7 @@ from __future__ import annotations
 
 import asyncio
 import json
-from collections.abc import AsyncIterator, Mapping, Sequence
+from collections.abc import AsyncIterator, Callable, Mapping, Sequence
 from contextlib import aclosing, asynccontextmanager
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
@@ -200,13 +210,14 @@ from threetears.core.collections.delta_files import (
     write_delta_file,
     write_table_file,
 )
-from threetears.core.collections.delta_fold import _typed_texts
+from threetears.core.collections.delta_fold import _not_confirmed, _typed_texts
 from threetears.core.collections.delta_list import DeltaListEntry, delta_list_entry_at
 from threetears.core.collections.epoch_change import OWED_CLEARED, RESET_REASON, EpochChange, names_file_after
 from threetears.core.collections.quiet_cleanup import ChangeLogStateReading, log_window_floor
 from threetears.core.exceptions import GenerationUnavailableError
 from threetears.core.collections.epoch_reads import epoch_range
 from threetears.core.collections.noted_keys import NotedKeysPage, NotedKeysReader, noted_key_pages
+from threetears.core.collections.owed_holds import OwedHold
 from threetears.core.collections.schema_backed import rail_arrow_types, sql_cast
 from threetears.core.collections.volume_fulls import current_full_manifest
 from threetears.core.ddl.row_epoch import epoch_wall_ms
@@ -231,6 +242,7 @@ __all__ = [
     "DeltaRecreateRequester",
     "DeltaRecreator",
     "LostDeltaRecovery",
+    "owed_file_confirmed",
     "serving_recreates",
 ]
 
@@ -667,6 +679,12 @@ class DeltaRecreator:
         broker door ``l3.noted_keys``, or :class:`~threetears.core.collections.change_notes.PoolNotedKeysReader` on a
         direct pool); None takes ``l3`` when it is one (the rail's proxy), else such an ask is answered ``no_bracket``
     :ptype notes: NotedKeysReader | None
+    :param owed_written: the tables' owner, told each owed bracket's ``keys`` file just written (module docstring,
+        "Its hold's owner told"): the hold's key and the record's epoch. Called on the event loop inside the write's
+        flight, which every copy asking for the file waits on, so it must never wait and never raise: it schedules its
+        own report to the hub and owns its errors. One that raises anyway is a bug in it, and the raise is not caught
+        here: the flight fails and the copies asking hear it. None tells no one
+    :ptype owed_written: Callable[[OwedHold, str], None] | None
     """
 
     def __init__(
@@ -684,7 +702,9 @@ class DeltaRecreator:
         fulls: _MissingFulls | None = None,
         workers: ProcessWorkers | None = None,
         notes: NotedKeysReader | None = None,
+        owed_written: Callable[[OwedHold, str], None] | None = None,
     ) -> None:
+        self._owed_written = owed_written
         self._workers = workers
         self._notes = notes if notes is not None else l3 if isinstance(l3, NotedKeysReader) else None
         self._fulls = fulls
@@ -1469,6 +1489,15 @@ class DeltaRecreator:
                 self._folds.confirmed(table.name, file=file, epoch=record.token)
         elif isinstance(self._folds, _KeysConfirmedFolds):
             self._folds.keys_confirmed(table.name, file=file, epoch=record.token)
+        if (
+            self._owed_written is not None
+            and record.delta_file_owed != OWED_CLEARED
+            and record.s_min is not None
+            and record.s_max is not None
+        ):
+            # exactly the files the hub holds cleanup for (lost_writes holds a bracket's keys file, never a clear or a
+            # file with no bracket): the owner reports this one written, and the hub removes its hold
+            self._owed_written(OwedHold(table=table.name, s_min=record.s_min, file=file), record.token)
         return _Outcome.RECREATED
 
     async def _bracket_whole(self, s_min: int) -> bool:
@@ -1715,6 +1744,25 @@ def _covered_by_full(root: Path, table: str, file: str) -> bool:
     current = current_full_manifest(root)
     entry = current.tables.get(table) if current is not None else None
     return entry is not None and entry.covers(file)
+
+
+def owed_file_confirmed(root: Path, table: str, file: str) -> bool:
+    """whether the owed file ``file`` of ``table`` reads confirmed on the volume under ``root``: written by its owner
+    and marked so. False when it is missing, unreadable, or not marked confirmed. Opened by its name, never listed;
+    blocking (run it on a thread). The owner's check before it reports a held file written again (module docstring,
+    "Its hold's owner told"): the same test the fold makes of the owed files it hands over (its ``_not_confirmed``,
+    reused here for the one file).
+
+    :param root: the delta files' root
+    :ptype root: Path
+    :param table: the table whose file it is
+    :ptype table: str
+    :param file: the file, relative to the root, as the record and the hold name it
+    :ptype file: str
+    :return: whether it reads confirmed
+    :rtype: bool
+    """
+    return not _not_confirmed(root, table, (file,))
 
 
 def _flight_ended(flight: asyncio.Task[_Outcome]) -> None:
