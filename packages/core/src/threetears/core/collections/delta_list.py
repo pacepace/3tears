@@ -44,6 +44,11 @@ at most ``ceil(R / 128) + 1`` blocks, whatever the table's history. No directory
 the writer's restart and a consumer's one-time adoption of a position look for the newest block, by name (doubling,
 then halving: about ``2 * log2(blocks)`` existence checks).
 
+**A range cut short keeps what it read** (:attr:`DeltaListRange.held`). A range that stops past the reader's position
+(the log's tail not holding a record yet, a gap, a tail the log let go) answers incomplete, and also the part before
+the stop, complete, with where the reader stands after it. A caller passing a wait takes those keys and reads on from
+there next pass: each block is opened once, never again to take the keys before the stop.
+
 **Crash between a commit and its entry.** The writer saves a commit's delta file, commits, then the record is
 appended to the log; the list entry is written by a later fold round, which walks the log by key from the list's last
 token. A writer that dies after the commit and before the round loses nothing: the next round (its own after a
@@ -171,11 +176,20 @@ class DeltaListRange:
     :ivar reached: where the consumer stands once it has handled :attr:`span`: ``(upto, position of the last record at or
         before upto)``; None unless the span is complete
     :ivar blocks_read: the list blocks opened (an absent one tried counts)
+    :ivar held: on an incomplete :attr:`span` that stopped past the reader's position (the log's tail not holding a
+        record yet, ``record_missing``; a gap; the log let go of the tail), the part before the stop, already read:
+        complete, every record after the reader's position through the token before
+        :attr:`~threetears.core.collections.epoch_change.DeltaFileRange.first_missing`, and where the reader stands
+        once it has handled them. A caller that passes a wait takes these keys and reads on from :attr:`held`'s
+        :attr:`reached` next pass, never reading the same blocks again for them (its own :attr:`blocks_read` is 0:
+        they are counted once, on this answer). None when complete, or when nothing stands between the reader's
+        position and the stop
     """
 
     span: DeltaFileRange
     reached: DeltaListPosition | None
     blocks_read: int
+    held: DeltaListRange | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -800,7 +814,13 @@ def _records(facts: Sequence[_Fact]) -> tuple[DeltaFileRecord, ...]:
 
 
 def _incomplete(
-    table: str, after: DeltaListPosition, upto: str, reason: str, opened: int, missing: str | None = None
+    table: str,
+    after: DeltaListPosition,
+    upto: str,
+    reason: str,
+    opened: int,
+    missing: str | None = None,
+    listed: Sequence[_Fact] = (),
 ) -> DeltaListRange:
     span = DeltaFileRange(
         table=table,
@@ -810,7 +830,34 @@ def _incomplete(
         reason=reason,
         first_missing=missing or after.token,
     )
-    return DeltaListRange(span=span, reached=None, blocks_read=opened)
+    return DeltaListRange(span=span, reached=None, blocks_read=opened, held=_held(table, after, missing, listed))
+
+
+def _held(table: str, after: DeltaListPosition, missing: str | None, listed: Sequence[_Fact]) -> DeltaListRange | None:
+    """the part of a range before its stop (:attr:`DeltaListRange.held`): the records read before ``missing``, through
+    the token before it, complete. Why: a caller that passes a wait takes the keys up to the stop and reads on from
+    there next pass; dropping them made it read the same blocks again for them (two opens of each block per wait).
+
+    :param table: the table
+    :ptype table: str
+    :param after: the reader's position
+    :ptype after: DeltaListPosition
+    :param missing: the oldest epoch known or suspected missing, the stop; None when the reason names none
+    :ptype missing: str | None
+    :param listed: the facts read before the stop, in list order (the list's entries, then the log's records numbered on)
+    :ptype listed: Sequence[_Fact]
+    :return: the part before the stop; None when nothing stands between the reader's position and the stop
+    :rtype: DeltaListRange | None
+    """
+    low = split_generation_token(after.token)
+    stop = split_generation_token(missing) if missing is not None else None
+    if low is None or stop is None or stop[0] != low[0] or stop[1] - 1 <= low[1]:
+        return None
+    through = f"{stop[0]}:{stop[1] - 1}"
+    kept = [fact for fact in listed if _seq(fact[1]) < stop[1]]
+    span = DeltaFileRange(table=table, after=after.token, upto=through, outcome="complete", records=_records(kept))
+    position = kept[-1][0] if kept else after.position
+    return DeltaListRange(span=span, reached=DeltaListPosition(token=through, position=position), blocks_read=0)
 
 
 async def _bridged(
@@ -848,6 +895,20 @@ async def _bridged(
     return DeltaListPosition(token=f"{restored}:0", position=0)
 
 
+def _before(changes: Sequence[EpochChange], missing: str | None) -> tuple[EpochChange, ...]:
+    """the walk's records before its first missing epoch (an incomplete walk may hold records past it): none when it
+    names none."""
+    stop = split_generation_token(missing) if missing is not None else None
+    if stop is None:
+        return ()
+    found: list[EpochChange] = []
+    for change in changes:
+        if _seq(change.token) >= stop[1]:
+            break
+        found.append(change)
+    return tuple(found)
+
+
 async def _range_at(
     reader: EpochChangeReader, root: Path, table: str, after: DeltaListPosition, upto: str, workers: ProcessWorkers
 ) -> DeltaListRange:
@@ -870,12 +931,12 @@ async def _range_at(
         # the writer has not started the restored log's list yet: what it has not reached comes from the log, by key,
         # from the restored log's start, exactly as for any list not reached yet
         status, ended = "ok", True
+    facts: list[_Fact] = [_fact(entry) for entry in entries]
     if status == "list_gap":
         missing = f"{low[0]}:{_seq(gap_after) + 1}" if gap_after is not None else None
-        return _incomplete(table, after, upto, "list_gap", opened, missing)
+        return _incomplete(table, after, upto, "list_gap", opened, missing, facts)
     if status != "ok":
         return _incomplete(table, after, upto, status, opened)
-    facts: list[_Fact] = [_fact(entry) for entry in entries]
     position = entries[-1][0] if entries else after.position
     if ended:
         start = entries[-1][1] if entries else after.token
@@ -883,7 +944,12 @@ async def _range_at(
             walk = await reader.changes_after(table, start, upto)
             if not walk.complete:
                 reason = "list_behind_log" if walk.reason == "aged_out" else walk.reason
-                return _incomplete(table, after, upto, reason, opened, walk.first_missing)
+                # the list's entries read, then the log's records it holds before the stop, numbered on: the part
+                # before the stop a caller passing a wait takes (DeltaListRange.held), never read again for it
+                for change in _before(walk.changes, walk.first_missing):
+                    position += 1
+                    facts.append(_fact(delta_list_entry(position, change)))
+                return _incomplete(table, after, upto, reason, opened, walk.first_missing, facts)
             for change in walk.changes:
                 position += 1
                 facts.append(_fact(delta_list_entry(position, change)))

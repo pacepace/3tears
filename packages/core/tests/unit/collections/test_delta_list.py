@@ -560,6 +560,71 @@ async def test_adopting_a_position_says_the_blocks_it_opened_one_and_a_halving_w
     assert (none.reason, none.blocks_read) == ("no_list", 1)
 
 
+class _TailNotYet(_Log):
+    """the log's tail past the list, its record at ``missing`` not in the log yet (``record_missing``, the walk's
+    passing reason) until ``landed``."""
+
+    def __init__(self, missing: int) -> None:
+        super().__init__()
+        self.missing = missing
+        self.landed = False
+
+    async def changes_after(self, table_name: str, after: str, upto: str) -> EpochWalk:
+        self.walks += 1
+        low, high = int(after.rpartition(":")[2]), int(upto.rpartition(":")[2])
+        if not self.landed and low < self.missing <= high:
+            return EpochWalk(changes=(), complete=False, first_missing=f"{_INC}:{self.missing}")
+        found = tuple(
+            record for seq, record in sorted(self.records.items()) if low < seq <= high and record.table == table_name
+        )
+        return EpochWalk(changes=found, complete=True)
+
+
+async def test_a_range_stopped_by_a_wait_carries_what_it_listed_so_each_block_is_opened_once(
+    tmp_path: Path, workers: ProcessWorkers
+) -> None:
+    """Flips if a range cut short by a passing reason drops the entries it listed before the stop: the caller then
+    reads the same blocks again to take the keys before the stop, so a wait opens the list's blocks twice. Night size: a
+    list of 1,000,000 records, a reader 4 records behind its newest, its copy one record further, that record not in
+    the log yet. The wait's answer holds the 4 records, complete, and where the reader stands after them; the pass after
+    the record lands reads on from there and reads that record alone. Blocks opened across the wait and the following
+    pass are the blocks each read's range spans, never a block read twice for one range. Only the blocks a read by
+    position can reach are on disk (1,000,000 records' list is 7,813 blocks): any other open is an absent block,
+    counted. Counted, never timed."""
+    newest, behind = 1_000_000, 4
+    first_block = (newest - _BLOCK) // _BLOCK
+    entries = [
+        (k, f"{_INC}:{2 * k}", f"{_T}/v{k}.arrow", False, False, False, False, False, False, 10**15, None, None)
+        for k in range(first_block * _BLOCK, newest + 1)
+    ]
+    _write(tmp_path, entries)
+    log = _TailNotYet(missing=2 * newest + 2)
+    log.seq = 2 * newest + 2
+    log.records[2 * newest + 2] = EpochChange(
+        table=_T, token=f"{_INC}:{2 * newest + 2}", rows=[ChangedRow(ids=["TX", "1"])], delta_file=f"{_T}/vlast.arrow"
+    )
+    start = DeltaListPosition(f"{_INC}:{2 * (newest - behind)}", newest - behind)
+    upto = f"{_INC}:{2 * newest + 2}"
+    spans = {(k + 1) // _BLOCK for k in range(start.position, newest)}  # the blocks holding the listed part
+
+    waiting = await _at(log, tmp_path, workers, start, upto)
+    assert (waiting.span.outcome, waiting.span.reason, waiting.reached) == ("incomplete", "record_missing", None)
+    held = waiting.held
+    assert held is not None, "the wait carries the records it listed before the stop"
+    assert held.span.outcome == "complete" and held.span.upto == f"{_INC}:{2 * newest + 1}"
+    assert [r.position for r in held.span.records] == list(range(newest - behind + 1, newest + 1))
+    assert held.reached == DeltaListPosition(f"{_INC}:{2 * newest + 1}", newest)
+    assert waiting.blocks_read == len(spans), "the listed part's blocks, once, not again to take its keys"
+
+    log.landed = True
+    following = await _at(log, tmp_path, workers, held.reached, upto)
+    assert following.span.outcome == "complete" and following.held is None
+    assert [(r.position, r.token) for r in following.span.records] == [(newest + 1, upto)], "rows read = rows changed"
+    assert following.reached == DeltaListPosition(upto, newest + 1)
+    assert following.blocks_read == 1, "the one block holding the reader's next place"
+    assert waiting.blocks_read + following.blocks_read == len(spans) + 1
+
+
 # --- adopting a position ---------------------------------------------------------------------------------------------
 
 

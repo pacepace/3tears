@@ -6,6 +6,19 @@ packages (bumped in lock-step).
 
 ## Unreleased
 
+### core: a delta list range cut short keeps what it read
+
+**Fixed:** `delta_list.delta_file_ranges_at` answered a range that stopped past the reader's position (the log's tail
+not holding a record yet, `record_missing`; a gap; a tail the log let go) incomplete and dropped the entries it had
+listed. A caller that passes such a wait took the keys up to the stop by reading the range again, so every wait opened
+the list's blocks twice.
+
+**New:** `DeltaListRange.held`: on such an answer, the part before the stop, complete (every record after the reader's
+position through the token before `first_missing`), with its `reached`, where the reader stands after it. A consumer
+that passes the wait takes `held.span`'s keys, advances to `held.reached`, and reads on from there next pass, in place
+of a second `delta_file_ranges_at` call. `held.blocks_read` is 0: the blocks are counted once, on the answer. None when
+complete or when nothing stands between the reader and the stop.
+
 ### core: a class and its TableSchema declare one tenancy
 
 **Fixed:** a collection class's tenancy keys its live writes and its pod's reader (`PodTenants.keys_for`); its
