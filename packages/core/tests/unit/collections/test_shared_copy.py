@@ -39,7 +39,7 @@ from threetears.core.collections.shared_copy import (
     apply_job,
     held_parts,
 )
-from threetears.core.shared_arrow import JobContext, SharedArrowStore, read_version
+from threetears.core.shared_arrow import JobContext, Parts, SharedArrowStore, read_version
 
 _STATES = pa.array(["AZ", "GA", "NC", "PA", "VA"], pa.string())
 
@@ -899,5 +899,95 @@ class TestTheLocatorPartsWrittenAreTheWholeWritersOwn:
                 assert {part: body for part, (body, _) in contents.items()} == _expected(after), step
                 assert set(applied.parts.get(f"{_LOCATED}items", {})) == _moved_parts(locator, after), step
                 locator = after
+        finally:
+            await backend.close()
+
+
+def _held(path: Path) -> pa.Table:
+    with pa.memory_map(str(path)) as source:
+        return pa.ipc.open_file(source).read_all()
+
+
+def _unordered(rows: pa.Table, seed: int) -> pa.Table:
+    """a part as a writer before every writer ordered its parts may have left it: its rows in another order, saying
+    nothing of order."""
+    order = np.random.default_rng(seed).permutation(rows.num_rows)
+    return rows.replace_schema_metadata(None).take(pa.array(order)).combine_chunks()
+
+
+class TestAPartWithoutItsOrderIsRepairedAlone:
+    """A version may hold a part that does not say it is in key order (written before every writer ordered its
+    parts: 2026-12-02, a version whose locator parts lacked the mark failed every apply to its table). The apply
+    puts exactly that part in key order, reads no other part to do it and never rebuilds the table, and goes on by
+    key. Counted, never timed: ``Applied.reordered`` and the values the repair read, ``Applied.reordered_rows``."""
+
+    async def test_an_apply_over_one_unordered_locator_part_repairs_that_part_alone_at_a_million_rows(
+        self, store: SharedArrowStore
+    ) -> None:
+        """Flips if the apply refuses the version (``PartNotInKeyOrderError``, its search of the locator), hashes or
+        sorts the whole locator, or reads another part to repair it."""
+        count = 1_000_000
+        backend = await _backend(store, ("items", _ITEMS, _BY_ITEM))
+        per = -(-count // _SCOPES)
+        located_name = f"{_LOCATED}items"
+        try:
+            everything = np.arange(count)
+            await backend.apply(
+                [ChangePage(ROWS, "items", _items(everything, _scope_names(everything, per)))], whole={"items"}
+            )
+            current = store.current
+            assert current is not None
+            located = held_parts(store.root, current.name, located_name)
+            unordered = _unordered(_held(located["P20"]), 7)
+            bound = sum(math.ceil(math.log2(_held(path).num_rows + 1)) + 1 for path in located.values())
+            store.publish(
+                "old-1", {located_name: Parts(Locator().located.schema, {"P20": unordered})}, base=current.name
+            )
+            assert _content(held_parts(store.root, "old-1", located_name)["P20"])[1] is False
+            # two held items written again where they are: one in the unordered part, one elsewhere
+            same = np.array([20 * per + 3, 5 * per + 9])
+            change = _items(same, _scope_names(same, per))
+            applied = await backend.apply([ChangePage(ROWS, "items", change)])
+            # that part alone put in value order: its values read, ~19,600 of the 1,000,000
+            assert (applied.reordered, applied.reordered_rows) == (1, unordered.num_rows)
+            assert applied.reordered_rows <= per
+            assert applied.parts[located_name] == {"P20": True}
+            assert 0 < applied.located <= change.num_rows * bound, (applied.located, change.num_rows * bound)
+            after = store.current
+            assert after is not None
+            files = held_parts(store.root, after.name, located_name)
+            assert all(_content(path)[1] for path in files.values())
+            repaired = _held(files["P20"])
+            assert repaired.replace_schema_metadata(None).equals(_sorted(unordered, ("value",)))
+            assert _version_rows(store, "items", _ITEMS).num_rows == count
+            # the next change finds the repaired part in order: nothing left to repair
+            again = await backend.apply([ChangePage(ROWS, "items", _items(same[:1], _scope_names(same[:1], per)))])
+            assert again.reordered == 0
+        finally:
+            await backend.close()
+
+    async def test_a_change_rewriting_an_unordered_part_writes_it_in_key_order(self, store: SharedArrowStore) -> None:
+        """a change replacing held rows one for one keeps the held part's order (``_in_place``): over a part that
+        does not say it is in key order, the part written is put in key order, that part alone."""
+        backend = await _backend(store, ("results", SCHEMA, BY_STATE))
+        try:
+            rows = _rows(4_000, 3)
+            await backend.apply([ChangePage(ROWS, "results", rows)], whole={"results"})
+            current = store.current
+            assert current is not None
+            held = held_parts(store.root, current.name, "results")
+            unordered = _unordered(_held(held["VA"]), 9)
+            store.publish("old-1", {"results": Parts(SCHEMA, {"VA": unordered})}, base=current.name)
+            # one held row of VA written again with other votes: replaced in its place
+            change = unordered.slice(0, 1).set_column(3, "votes", pa.array([123_456], pa.int64()))
+            applied = await backend.apply([ChangePage(ROWS, "results", change)])
+            assert (applied.reordered, applied.reordered_rows) == (1, unordered.num_rows)
+            assert applied.parts["results"] == {"VA": True}
+            after = store.current
+            assert after is not None
+            written = _held(held_parts(store.root, after.name, "results")["VA"])
+            assert arrow_keys.states_key_order(written.schema, _KEY)
+            assert written.replace_schema_metadata(None).equals(_sorted(written, _KEY))
+            assert 123_456 in written["votes"].to_pylist()
         finally:
             await backend.close()

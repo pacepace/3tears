@@ -46,7 +46,7 @@ import pyarrow as pa
 import pyarrow.compute as pc
 import pyarrow.ipc as ipc
 
-from threetears.core.arrow_keys import rows_at_keys, rows_taken
+from threetears.core.arrow_keys import KeysAt, rows_at_keys, rows_taken
 from threetears.core.collections.copy_parts import (
     Locator,
     PartRule,
@@ -204,7 +204,7 @@ def located_values(rule: PartRule, keys: pa.Table, located: Sequence[pa.Table]) 
     for index, part in enumerate(located):
         if not len(open_):
             break
-        hit = rows_at_keys(part, asked.take(pa.array(open_, pa.int64())), [_VALUE])
+        hit: KeysAt = rows_at_keys(part, asked.take(pa.array(open_, pa.int64())), [_VALUE])
         compared += hit.compared
         got = hit.at >= 0
         if got.any():
@@ -394,7 +394,7 @@ def keyed_rows(
         misfit = _misfit(rule, part, held_rows, packs)
         if misfit is not None:
             raise MisshapenTableError(rule, misfit)
-        hit = rows_at_keys(held_rows, asked.take(pa.array(rows, pa.int64())), key, casts)
+        hit: KeysAt = rows_at_keys(held_rows, asked.take(pa.array(rows, pa.int64())), key, casts)
         compared += hit.compared
         at[rows] = hit.at
         if len(hit.rows):
