@@ -664,6 +664,9 @@ module = [
     "threetears.core.collections.shared_copy",
     # and a keyed read of a copy's parts in key order, by binary search over their key columns
     "threetears.core.collections.keyed_parts",
+    # and the file sets that follow a copy: the moved keys and the moved rows, filed and trimmed in Arrow
+    "threetears.core.collections.moved_keys",
+    "threetears.core.collections.moved_rows",
     # and queries over the copy in worker processes, answered in shared Arrow
     "threetears.core.collections.copy_queries",
     # and the copy follower's own reads over its copy (lookups and jobs answered in shared Arrow)
@@ -756,6 +759,9 @@ module = [
     "packages.core.tests.unit.collections.test_keyed_prefix_reads",
     "packages.core.tests.unit.collections.keyed_steps",
     "packages.core.tests.unit.collections.test_keyed_reads_job",
+    "packages.core.tests.unit.collections.test_moved_keys",
+    "packages.core.tests.unit.collections.test_moved_rows",
+    "packages.core.tests.unit.collections.test_cut_claims",
     "packages.core.tests.unit.collections.test_file_sets_lent",
     "packages.core.tests.unit.shared_arrow.test_shared_arrow_version_parts",
     "packages.core.tests.unit.collections.test_copy_tier_bound",
