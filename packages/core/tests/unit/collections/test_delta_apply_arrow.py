@@ -61,7 +61,13 @@ _change = st.tuples(
     st.integers(0, 99),
     st.sampled_from(["a", "b", None]),
 )
-_file = st.tuples(st.lists(st.sampled_from(_STATES), max_size=1), st.lists(_change, max_size=12))
+#: a prefix a file clears: a state (the key's first column), or a state and a geo id (both, the integer typed as the
+#: file holds it): a copy matches each width's typed prefixes against its keys
+_prefix = st.one_of(
+    st.sampled_from(_STATES).map(lambda state: {"state": state}),
+    st.tuples(st.sampled_from(_STATES), st.integers(0, 7)).map(lambda pair: {"state": pair[0], "geo_id": pair[1]}),
+)
+_file = st.tuples(st.lists(_prefix, max_size=2), st.lists(_change, max_size=12))
 
 
 @settings(max_examples=150, deadline=None, suppress_health_check=[HealthCheck.function_scoped_fixture])
@@ -90,7 +96,7 @@ def test_the_arrow_apply_is_apply_delta_row_key_by_key(
     positions = [at for at, inside in enumerate(reach) if inside]
     for index, (cleared, changes) in enumerate(files):
         delta = TableDelta(name="results", types=_TYPES, key=_KEY)
-        delta.clears([{"state": state} for state in cleared])
+        delta.clears(cleared)
         for state, geo, deleted, written, votes, note in changes:
             if deleted:
                 delta.deletes([(state, geo)])

@@ -141,6 +141,7 @@ from threetears.core.arrow_keys import (
     PartNotInKeyOrderError,
     SplicedOrder,
     canonical_texts,
+    checked_prefixes,
     key_codes,
     last_rows,
     merged_order,
@@ -1194,7 +1195,8 @@ def keyed_version_prefix_rows(
     :raises LookupError: when the version holds no such table in parts
     """
     files, schema = _keyed_table(root, version, rule)
-    asked = set(prefixes.column_names)
+    # the columns the prefixes name, a width-tagged table's (a file's cleared prefixes of one width) its width's alone
+    asked = set(checked_prefixes(prefixes, rule.key, schema, casts).column_names)
     located = rule.locator is not None and rule.scope_column not in asked and rule.locator in asked
     return keyed_prefix_rows(
         _parts_of(files, rule.table),

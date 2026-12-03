@@ -25,6 +25,7 @@ import pytest
 
 from threetears.core.backends.broker_generation import named_delta_files
 from threetears.core.collections.caller_transaction import CallerTransaction
+from threetears.core.arrow_keys import PREFIX_WIDTH
 from threetears.core.collections.delta_files import DeltaFileRefusedError, TableDelta, read_delta_key_rows
 from threetears.core.collections.schema_backed import INT_TYPE, STRING_TYPE, Column, rail_arrow_types
 from threetears.core.ddl.row_epoch import next_epoch
@@ -188,7 +189,7 @@ async def test_a_reset_then_three_rows_owes_a_file_naming_the_clear_and_the_thre
     name = transaction.delta_files[_TABLE]
     assert collection.resets == 1 and collection.named == [{_TABLE: name}]
     read = read_delta_key_rows(tmp_path / name, state_column="race", table=_TABLE)
-    assert read.prefixes == ({},)
+    assert read.prefixes.column(PREFIX_WIDTH).to_pylist() == [0]
     assert sorted((row["race"], row["id"]) for row in read.rows.to_pylist()) == rows
 
 
@@ -202,7 +203,7 @@ async def test_a_reset_with_no_rows_owes_a_clear_only_file(tmp_path: Path, monke
         transaction.enroll_reset(held, marker_epoch=next_epoch())
         transaction.record_reset(held)
     read = read_delta_key_rows(tmp_path / transaction.delta_files[_TABLE], state_column="race", table=_TABLE)
-    assert read.prefixes == ({},) and read.rows.num_rows == 0
+    assert read.prefixes.column(PREFIX_WIDTH).to_pylist() == [0] and read.rows.num_rows == 0
     assert collection.named == [dict(transaction.delta_files)]
 
 

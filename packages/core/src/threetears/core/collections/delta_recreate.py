@@ -190,7 +190,7 @@ from threetears.core.collections.delta_files import (
     _write_keys_file,
     _key_texts,
     _text_column,
-    _under_texts,
+    _under_prefix_table,
     delta_files_root,
     joined_key_texts,
     key_text_table,
@@ -1819,7 +1819,9 @@ def _keys_lacking(path: Path, table: FollowedTable, rows: Sequence[ChangedRow]) 
         pc.invert(pc.is_in(joined_key_texts(named, table.key), value_set=held)).to_numpy(zero_copy_only=False),
         dtype=bool,
     )
-    under = _under_texts({column: named.column(column) for column in table.key}, len(lacking), delta.prefixes, instants)
+    under = _under_prefix_table(
+        {column: named.column(column) for column in table.key}, len(lacking), delta.prefixes, instants
+    )
     return int((lacking & ~under).sum())
 
 

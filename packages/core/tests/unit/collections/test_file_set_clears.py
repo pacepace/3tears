@@ -26,7 +26,7 @@ import pyarrow as pa
 import pyarrow.ipc as pa_ipc
 import pytest
 
-from threetears.core.arrow_keys import KeyPrefixError
+from threetears.core.arrow_keys import PREFIX_WIDTH, KeyPrefixError, prefix_table_schema
 from threetears.core.collections.file_sets import (
     FILE_SET_KINDS,
     FileSetSpec,
@@ -496,6 +496,47 @@ async def test_a_chain_naming_a_marked_file_is_listed_in_format_2_until_a_full(
     assert {"md", "mb1", "mb2"} <= FILE_SET_KINDS
     # a writer of this version reads both formats: the record answers as written
     assert await writer.record("formats", "whole", 2) == record
+
+
+async def test_a_delta_files_cleared_prefixes_are_taken_whole_as_one_table_of_their_widths(
+    writer: FileSetWriter, root: Path
+) -> None:
+    """Flips if ``cleared=`` does not take a delta file's cleared prefixes as ``read_delta_key_rows`` answers them (one
+    typed table of several widths, ``arrow_keys.prefix_table_schema``) exactly as the same prefixes given one table a
+    width: every version's single holds the same streams, and the files rebuild the truth. A consumer hands the
+    file's prefixes (or a slice of them) on as they are, never converting them."""
+    case = _CASES[1]
+    split = _case_vector(root, case, await _write_case(writer, case, "split"), "split")
+    table = case["tables"]["rows"]
+    schema = _schema(table)
+    tagged_schema = prefix_table_schema([schema.field(column) for column in table["key"]])
+    spec = _spec(case, "tagged")
+    records = [await writer.write_full(spec, 0, {"rows": _arrow(case["full"]["rows"], table)}, data_time=_at(0))]
+    for number, version in enumerate(case["versions"], start=1):
+        rows = {name: _arrow(given, table) for name, given in version.get("rows", {}).items()}
+        deletes = {name: _arrow(given, table, table["key"]) for name, given in version.get("deletes", {}).items()}
+        cleared = {
+            name: [
+                pa.Table.from_pylist(
+                    [
+                        {**dict.fromkeys(table["key"]), **prefix, PREFIX_WIDTH: len(prefix)}
+                        for width in widths
+                        for prefix in width
+                    ],
+                    schema=tagged_schema,
+                )
+            ]
+            for name, widths in version.get("cleared", {}).items()
+        }
+        records.append(
+            await writer.write_version(spec, number, rows, deletes, data_time=_at(number), cleared=cleared or None)
+        )
+    tagged = _case_vector(root, case, records, "tagged")
+    assert [entry["kind"] for entry in tagged["singles"]] == [entry["kind"] for entry in split["singles"]]
+    for one, other in zip(tagged["singles"], split["singles"], strict=True):
+        assert _decoded({"f": tagged["files"][one["path"]]}) == _decoded({"f": split["files"][other["path"]]})
+    singles = [tagged["full_path"], *[entry["path"] for entry in tagged["singles"]]]
+    assert _rebuilt(tagged, singles) == tagged["expected"] == split["expected"]
 
 
 async def test_a_clear_that_is_no_leading_slice_or_holds_a_null_is_refused_and_nothing_written(

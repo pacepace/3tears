@@ -6,6 +6,41 @@ packages (bumped in lock-step).
 
 ## Unreleased
 
+### core: a delta file's cleared prefixes are typed Arrow
+
+**Changed (consumers act):** `delta_files.read_delta_key_rows(...).prefixes` (`DeltaKeyRows.prefixes`) was a
+`tuple[dict[str, str], ...]` (each prefix's key columns and their values as text, `{}` the empty prefix). It is now a
+`pyarrow.Table` of the declared `arrow_keys.prefix_table_schema`: one row a prefix in the file's order, each key column
+in key order typed as the file holds it (as `rows` types it; nullable, null past the prefix's width), then
+`arrow_keys.PREFIX_WIDTH` (`_3tears_prefix_width`, `int32`, never null: how many leading key columns the prefix names;
+0 the empty prefix, a reset's clear of the whole table). No row when the file clears none. `DeltaKeyRows.clears_table`
+(new) says a width-0 prefix is among them. `read_delta_table(...).prefixes` (`DeltaTable.prefixes`) is the same table.
+`DeltaKeys.prefixes` (`read_delta_file_keys`: the registry's and the copy follower's heard keys, which are text beside
+the epoch records' text prefixes) is unchanged.
+
+**New:** `arrow_keys.PREFIX_WIDTH`, `arrow_keys.prefix_table_schema`, `arrow_keys.prefix_widths` (the table split one
+a width, each of its width's leading key columns alone: the form a range read takes), `delta_files.file_prefixes` (a
+file's schema's cleared prefixes, typed). `FileSetWriter.write_version(cleared=)` takes such a table whole (several
+widths, split inside), and a range read (`rows_at_prefixes`, `checked_prefixes`, `keyed_prefix_rows`,
+`keyed_version_prefix_rows`, a prefix `KeyedRead`) takes one width's slice of it as it is; several widths or the empty
+prefix there are `KeyPrefixError`.
+
+**For the reports pod:** `moved_keys._filed_clears` gets the typed table and needs no `pa.array(list(prefixes))`; a
+group of one width is handed on to `write_version(cleared=)` as it is.
+
+**Readers moved with it:** the copy's file apply (`HeldDeltaRows.apply`), the fold (`fold_delta_tables`, a delta's
+shares, a reset's cut), the recreate's lacking-keys check, `epoch_change.delta_range_keys` (a reset's file is known by
+`clears_table`) and the tests' reference reader take the typed table. The copy and the fold hold keys as their
+`key_text` texts, so each width's prefixes are spelled by the function that spells the file's own keys and matched as
+one hash lookup a width (it was a pass over every key a prefix).
+
+**Fixed beside it:** a keys-only file's keys were made distinct with Acero's `group_by` (`test_no_acero_tables`
+failed on it); now `arrow_keys.distinct_keys`.
+
+**Upgrade:** none. The bytes on disk are unchanged: the file's metadata still names each prefix as its key columns'
+texts (format `4`), so every reader built before reads every file written since and the reverse
+(`test_the_keys_read_answers_cleared_prefixes_as_typed_arrow_of_their_widths` pins the bytes).
+
 ### core: a keyed read answers which part holds a locator value
 
 **New:** `shared_copy.KeyedRead(..., located=True)`: a read inside one `keyed_reads_job` whose keys are values of the

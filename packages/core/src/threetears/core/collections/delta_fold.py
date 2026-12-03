@@ -185,6 +185,7 @@ from threetears.core.collections.delta_files import (
     DeltaRetention,
     build_file_table,
     delta_file_version,
+    file_prefixes,
     versioned_write_id,
     fold_delta_tables,
     joined_key_texts,
@@ -247,7 +248,7 @@ import pyarrow as pa
 import pyarrow.compute as pc
 import pyarrow.ipc as pa_ipc
 
-from threetears.core.arrow_keys import key_codes
+from threetears.core.arrow_keys import PREFIX_WIDTH, key_codes, prefix_widths
 
 __all__ = ["DeltaFolds", "FoldedTable", "RebuildConcurrency"]
 
@@ -5136,24 +5137,33 @@ def _shares(
     total = max(1, rows.num_rows)
     shared = {scope: max(1, size * count // total) for scope, count in counts.items()}
     held = dict(sizes or {})
-    for prefix in _cleared_prefixes(rows):
-        reached = [table.scope_of(prefix[table.scope_column])] if table.scope_column in prefix else list(held)
+    # each width's cleared prefixes (typed, a few a file): those naming the scope column reach their states alone
+    for cleared in prefix_widths(file_prefixes(rows.schema)):
+        if not cleared.num_rows:
+            continue
+        reached = (
+            [table.scope_of(value) for value in pc.unique(cleared.column(table.scope_column)).to_pylist()]
+            if table.scope_column in cleared.column_names
+            else list(held)
+        )
         for scope in reached:
             if scope is not None:
                 shared[scope] = max(shared.get(scope, 1), held.get(scope, 1))
     return [(table.name, scope, file, token, share) for scope, share in shared.items()]
 
 
-def _cleared_prefixes(delta: Any) -> list[dict[str, str]]:
-    """the key prefixes a delta file clears before its rows, as it names them (decision 23).
+def _clears_table(prefixes: Any) -> bool:
+    """whether a delta's cleared prefixes (typed, ``delta_files.file_prefixes``) hold the empty prefix: a reset's
+    clear of the whole table.
 
-    :param delta: the file's table, its schema's metadata read with it
-    :ptype delta: pyarrow.Table
-    :return: the prefixes
-    :rtype: list[dict[str, str]]
+    :param prefixes: the prefixes; None for none
+    :ptype prefixes: pyarrow.Table | None
+    :return: True when one is of width 0
+    :rtype: bool
     """
-    named = (delta.schema.metadata or {}).get(_PREFIXES_METADATA)
-    return [dict(prefix) for prefix in json.loads(named)] if named else []
+    if prefixes is None or not prefixes.num_rows:
+        return False
+    return bool(pc.any(pc.equal(prefixes.column(PREFIX_WIDTH), 0)).as_py())
 
 
 def _held_rows(path: Path, columns: Sequence[str]) -> Any:
@@ -5224,14 +5234,14 @@ def _fold_state(
                 deleted=mine.column(_DELETED_COLUMN),
                 written=mine.column(_WRITTEN_COLUMN),
                 sets=tuple(frozenset(named) for named in json.loads(delta.schema.metadata[_WRITTEN_METADATA])),
-                prefixes=tuple(_cleared_prefixes(delta)),
+                prefixes=file_prefixes(delta.schema),
             )
         )
     # a delta clearing the whole table (a reset's file, the one empty prefix) leaves nothing of the part or of the deltas
     # before it: the part is replaced by name, never read, and only the deltas from the clear on are folded (study of
     # unknown keys, 2026-12-02, cause 2: the fold's work for a reset is its own rows, never the table's)
     cleared_at = next(
-        (index for index in range(len(deltas) - 1, -1, -1) if any(not prefix for prefix in deltas[index].prefixes)),
+        (index for index in range(len(deltas) - 1, -1, -1) if _clears_table(deltas[index].prefixes)),
         None,
     )
     part_read = part

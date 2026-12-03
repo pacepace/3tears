@@ -25,9 +25,11 @@ import pytest
 
 from threetears.core.arrow_keys import (
     KEY_ORDER_MARK,
+    PREFIX_WIDTH,
     KeyPrefixError,
     PartNotInKeyOrderError,
     prefix_rows,
+    prefix_table_schema,
     rows_at_keys,
     rows_at_prefixes,
 )
@@ -442,6 +444,46 @@ class TestARangeReadOverPartsCostsItsGroups:
         packs = pa.table({"value": ["P00", "P01"], "part": [pack, pack]})
         read = keyed_prefix_rows(parts, SCOPE_FIRST, pa.table({"shard": ["P01"]}), SCHEMA, packs=packs)
         assert read.counts.parts_mapped == 1 and read.rows.num_rows == 200
+
+
+def _tagged(rule: PartRule, prefixes: list[dict[str, object]]) -> pa.Table:
+    """prefixes as a delta file's reader answers them: every key column typed, null past each prefix's width, the
+    width beside them (``arrow_keys.prefix_table_schema``)."""
+    schema = prefix_table_schema([SCHEMA.field(column) for column in rule.key])
+    return pa.Table.from_pylist(
+        [{**dict.fromkeys(rule.key), **prefix, PREFIX_WIDTH: len(prefix)} for prefix in prefixes], schema=schema
+    )
+
+
+class TestARangeReadTakesADeltaFilesPrefixes:
+    def test_one_widths_slice_of_a_files_prefixes_reads_as_its_leading_columns(
+        self, located: tuple[dict[str, Path], list[pa.Table]]
+    ) -> None:
+        """Flips if a width-tagged table (``read_delta_key_rows``' cleared prefixes, one width's slice) is not read as
+        the prefixes of its width's leading columns: through the locator, the groups' parts alone, as the untagged
+        read; its null columns past the width never compared."""
+        parts, locator = located
+        tagged = keyed_prefix_rows(
+            parts, BY_LOCATOR, _tagged(BY_LOCATOR, [{"group": group} for group in _ASKED]), SCHEMA, located=locator
+        )
+        plain = keyed_prefix_rows(parts, BY_LOCATOR, _groups(*_ASKED), SCHEMA, located=locator)
+        assert tagged.rows.equals(plain.rows) and tagged.runs.equals(plain.runs)
+        assert tagged.counts == plain.counts and tagged.counts.taken == len(_ASKED) * _GROUP
+
+    def test_a_tagged_table_of_two_widths_or_the_empty_prefix_is_refused(self, part: pa.Table) -> None:
+        """Flips if prefixes of several widths, or the empty prefix (every row), are read as one leading slice."""
+        schema = prefix_table_schema([part.schema.field(column) for column in _PART_KEY])
+        two = pa.Table.from_pylist(
+            [
+                {"group": 1, "item": None, "sub": None, PREFIX_WIDTH: 1},
+                {"group": 1, "item": 2, "sub": None, PREFIX_WIDTH: 2},
+            ],
+            schema=schema,
+        )
+        empty = pa.Table.from_pylist([{"group": None, "item": None, "sub": None, PREFIX_WIDTH: 0}], schema=schema)
+        for asked in (two, empty):
+            with pytest.raises(KeyPrefixError, match="one width"):
+                rows_at_prefixes(part, asked, _PART_KEY)
 
 
 class TestARangeReadOverPartsRefuses:

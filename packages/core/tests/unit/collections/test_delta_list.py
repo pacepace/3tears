@@ -30,6 +30,7 @@ import pytest
 pa = pytest.importorskip("pyarrow")
 
 from threetears.core.collections.copy_follower import FollowedTable  # noqa: E402
+from threetears.core.arrow_keys import PREFIX_WIDTH  # noqa: E402
 from threetears.core.collections.delta_files import (  # noqa: E402
     TableDelta,
     read_delta_key_rows,
@@ -823,7 +824,7 @@ async def test_the_owner_hears_an_owed_file_as_its_list_follows_the_table_and_wr
     await _told(folds, log, _save(tmp_path, "w0001"))
 
     read = read_delta_key_rows(tmp_path / owed, state_column="state", table=_T)
-    assert read.confirmed and read.prefixes == ({},)
+    assert read.confirmed and read.prefixes.column(PREFIX_WIDTH).to_pylist() == [0]
     assert log.walks - walks == 1, "heard on the list's own walk"
     listed = {entry[1]: entry for entry in _entries_on_disk(tmp_path)}
     assert reset in listed

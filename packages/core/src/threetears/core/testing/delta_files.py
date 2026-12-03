@@ -14,6 +14,7 @@ from typing import Any
 from collections.abc import Mapping
 
 from threetears.core.collections.delta_files import DeltaChange, read_delta_table
+from threetears.core.collections.epoch_change import key_text
 
 __all__ = ["apply_delta_row", "read_delta_file"]
 
@@ -27,7 +28,9 @@ class _DeltaFile:
     :ivar write: the write's unique id
     :ivar key: the table's key columns, in key order
     :ivar changes: every row and delete marker, in the order written
-    :ivar prefixes: the key prefixes the write cleared before them, as text
+    :ivar prefixes: the key prefixes the write cleared before them, as text (each value ``key_text``'s spelling of
+        the typed value the file reads as): the reference's Python form, which :func:`apply_delta_row`'s callers match
+        rows against with ``delta_files.under_prefix``
     """
 
     table: str
@@ -60,7 +63,12 @@ def read_delta_file(path: Path, *, table: str | None = None) -> _DeltaFile:
             read.rows.to_pylist(), read.deleted.to_pylist(), read.written.to_pylist(), strict=True
         )
     ]
-    return _DeltaFile(table=read.table, write=read.write, key=read.key, changes=changes, prefixes=read.prefixes)
+    named = [] if read.prefixes is None else read.prefixes.to_pylist()
+    # the width is the declared schema's last column (``arrow_keys.prefix_table_schema``), named from the schema here
+    # so this module imports without the Arrow extras (``test_core_imports_without_arrow``)
+    width = read.prefixes.schema.names[-1] if read.prefixes is not None else ""
+    prefixes = tuple({column: key_text(prefix[column]) for column in read.key[: prefix[width]]} for prefix in named)
+    return _DeltaFile(table=read.table, write=read.write, key=read.key, changes=changes, prefixes=prefixes)
 
 
 def apply_delta_row(held: Mapping[str, Any] | None, change: DeltaChange) -> dict[str, Any] | None:
