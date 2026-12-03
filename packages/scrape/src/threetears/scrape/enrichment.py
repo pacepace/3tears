@@ -28,7 +28,7 @@ from threetears.observe import get_logger
 
 from .collections import ScrapeExtraction, ScrapeExtractionCollection
 from .llm_retry import StructuredCallExhaustedError, bounded_retry_structured_call_or_raise
-from threetears.interfaces.errors import PicklesWhole
+from threetears.core.exceptions import PicklesWhole
 
 __all__ = ["DEFAULT_ENRICHMENT_MODEL_ID", "EnrichmentFailedError", "enrich_extraction", "run_enrichment"]
 

@@ -54,8 +54,6 @@ dependencies = [
     # back to stripping tags with a regex, so the extra stopped being optional
     # for a package whose whole job is reading pages.
     "3tears-agent-tools[document,fetch]>=0.97.0,<0.98.0",
-    # its errors mix in threetears.interfaces.errors.PicklesWhole, so they cross a worker process as themselves
-    "3tears-interfaces>=0.97.0,<0.98.0",
     "3tears-models>=0.97.0,<0.98.0",
     "3tears-observe>=0.97.0,<0.98.0",
     # page_finder.py reads the typed search result off ToolMessage.artifact
@@ -134,7 +132,6 @@ packages = ["src/threetears"]
 [tool.uv.sources]
 3tears = { workspace = true }
 3tears-agent-tools = { workspace = true }
-3tears-interfaces = { workspace = true }
 3tears-models = { workspace = true }
 3tears-nats = { workspace = true }
 3tears-observe = { workspace = true }

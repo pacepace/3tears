@@ -33,7 +33,7 @@ from threetears.observe import get_logger
 
 from ..driver import NavStep, RenderedPage, ScrapeDriver
 from .document import parse_document_bytes_to_html
-from threetears.interfaces.errors import PicklesWhole
+from threetears.core.exceptions import PicklesWhole
 
 __all__ = ["NodriverDownloadDriver", "NodriverDownloadError"]
 

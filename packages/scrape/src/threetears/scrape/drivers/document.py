@@ -41,7 +41,7 @@ from threetears.observe import contain, get_logger
 from .._private_hosts import refuse_private_hosts
 from ..driver import NavStep, RenderedPage, ScrapeDriver, egress_name
 from ..extraction import OCR_PAGE_IMAGE_CLASS
-from threetears.interfaces.errors import PicklesWhole
+from threetears.core.exceptions import PicklesWhole
 
 __all__ = ["OCR_PAGE_IMAGE_CLASS", "DocumentDriver", "DocumentDriverError", "ParsedDocumentHtml"]
 

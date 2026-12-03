@@ -37,7 +37,7 @@ from threetears.core.egress import EgressDriver
 from threetears.observe import get_logger
 
 from ..driver import NavStep, NetworkCall, RenderedPage, ScrapeDriver, egress_name
-from threetears.interfaces.errors import PicklesWhole
+from threetears.core.exceptions import PicklesWhole
 
 __all__ = ["CamoufoxDriver", "CamoufoxDriverError"]
 

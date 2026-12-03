@@ -36,7 +36,7 @@ from typing import Any
 from threetears.observe import get_logger
 
 from ..driver import NavStep, RenderedPage, ScrapeDriver
-from threetears.interfaces.errors import PicklesWhole
+from threetears.core.exceptions import PicklesWhole
 
 __all__ = ["NetworkCaptureDriver", "NetworkCaptureDriverError"]
 

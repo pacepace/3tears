@@ -465,9 +465,6 @@ _RECORDED_AS_FOUND: tuple[tuple[str, tuple[str, ...]], ...] = (
         (
             "3tears",
             "3tears-agent-tools",
-            # 2026-12-02: its errors mix in interfaces.errors.PicklesWhole to cross a worker process as themselves;
-            # interfaces depends on nothing and was already in the closure through 3tears-search
-            "3tears-interfaces",
             "3tears-models",
             "3tears-observe",
             "3tears-search",

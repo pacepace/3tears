@@ -5,9 +5,12 @@ from __future__ import annotations
 from typing import Any
 
 from threetears.nats.errors import KvError
+
+# re-exported: a package whose dependency pin names core but not interfaces (3tears-scrape) mixes it in from here
 from threetears.interfaces.errors import PicklesWhole
 
 __all__ = [
+    "PicklesWhole",
     "ChangeLogKeyRefusedError",
     "ConcurrentModificationError",
     "RestoreTooLargeError",

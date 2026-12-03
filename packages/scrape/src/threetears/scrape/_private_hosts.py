@@ -45,7 +45,7 @@ from typing import TYPE_CHECKING
 from urllib.parse import urlparse
 
 from threetears.observe import get_logger
-from threetears.interfaces.errors import PicklesWhole
+from threetears.core.exceptions import PicklesWhole
 
 if TYPE_CHECKING:
     # Annotation only: `robots.py` imports this module and stays importable without httpx.

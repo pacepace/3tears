@@ -48,7 +48,7 @@ from threetears.observe import get_logger
 
 from .._private_hosts import refuse_private_hosts
 from ..driver import NavStep, RenderedPage, ScrapeDriver, egress_name
-from threetears.interfaces.errors import PicklesWhole
+from threetears.core.exceptions import PicklesWhole
 
 __all__ = ["ApiDriver", "ApiDriverError"]
 

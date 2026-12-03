@@ -50,7 +50,7 @@ from .driver import NavStep
 from .extraction import FieldSchema
 from .migrations import legacy_enrichment_translation
 from threetears.core.tenancy import no_tenant
-from threetears.interfaces.errors import PicklesWhole
+from threetears.core.exceptions import PicklesWhole
 
 __all__ = [
     "ENRICHMENT_STATUSES",

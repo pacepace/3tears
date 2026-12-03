@@ -20,7 +20,8 @@ named. It replaces `shared_arrow`'s own check, which proved `dumps` but never `l
 too (it made none). An inline job's error is raised as it is. The workspace gate
 `tests/enforcement/test_errors_cross_a_process.py` builds every exception class of core and of each package whose code
 runs pool jobs (core, geo, interfaces, langgraph, scrape, search: 173 classes), by its own `__init__`, and holds each to
-a round trip with equal type, text and `args`. 3tears-scrape now declares its 3tears-interfaces dependency.
+a round trip with equal type, text and `args`. `threetears.core.exceptions` re-exports `PicklesWhole`, for a
+package whose dependency pin names core but not interfaces (3tears-scrape).
 
 **New:** `ProcessWorkers(..., initializer=, initargs=)`: run once in each worker as it starts, after the worker's own
 start (priority, thread bounds, name), in the form `SharedArrowPool` takes it; its arguments are plain data, checked when
