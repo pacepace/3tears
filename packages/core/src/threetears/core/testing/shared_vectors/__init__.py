@@ -29,11 +29,14 @@ The shape every file keeps:
 - ``about``: what the file holds and who runs it, in words;
 - the groups of cases, each a list of objects; a case's ``about`` (or ``name``) says what it shows.
 
-``item_access_cases`` (format 1): ``items_claim`` and ``every_scope_part`` are the two names as spelled;
+``item_access_cases`` (format 1): ``items_claim``, ``item_scopes_claim`` and ``every_scope_part`` are the names as
+spelled;
 ``old_matcher_cases`` ``{about, template, path, matches, bound}``; ``item_cases`` ``{about, template, path, claim?,
 admitted}`` (no ``claim`` key: a token without the claim); ``claim_cases`` ``{granted, claim}``; ``claim_refusals`` a
 list of ids the claim refuses; ``grant_cases`` ``{about, scopes, every, granted}``; ``scope_cases`` ``{about, scopes,
-scope, admitted}``.
+scope, admitted}``; ``item_scope_cases`` ``{about, template, scopes?, item_scopes?, scope, admitted}``: a route
+granted per item reads ``item_scopes`` alone and every other route ``scopes`` alone (no key: a token without that
+list).
 
 ``file_set_clears_vectors`` (format 1): ``cases``, each ``{name, tables, fan_out, levels, full_share, full,
 versions, expected, full_path, listing, singles, files}``. ``tables`` maps a table to ``{columns: [[name, "int64" |

@@ -6,6 +6,25 @@ packages (bumped in lock-step).
 
 ## Unreleased
 
+### core: the cache token's second list of scopes, `item_scopes`
+
+**New:** `threetears.core.http_cache.ITEM_SCOPES_CLAIM` (`"item_scopes"`). A route granted per item (its template
+spells `~{item}`) reads the URL's scope from this list alone, beside the `items` check. Every other route reads
+`scopes` alone. A token without `item_scopes` is refused on an item route at any scope.
+
+The shared vectors `item_access_cases` gain the name `item_scopes_claim` and the group `item_scope_cases`
+(`{about, template, scopes?, item_scopes?, scope, admitted}`; a missing key is a token without that list). The format
+stays 1: a new group and a new name are additions a reader may ignore. The cases: an item route reads only
+`item_scopes`; a token without `item_scopes` is refused at any scope; a scope only `scopes` names is refused on an item
+route; a scope only `item_scopes` names is refused on a route without an item.
+
+**Consumers (the hub, the cache Worker):** the hub imports `ITEM_SCOPES_CLAIM` in place of its own constant in
+`security/cache_token.py`. Each consumer's committed copy of `item_access_cases.json` must be written again from this
+package (`python -m threetears.core.testing.shared_vectors write DIR item_access_cases`), since copies are held
+byte-equal. A consumer test that lists every group must add `item_scope_cases` and run it.
+
+**Upgrade:** none. Nothing stored changes.
+
 ### nats: an index-moved report names the report set and the report
 
 **New:** `CacheIndexMovedRequest` gains `report_set` and `report` (each at most 256 characters, default `""`), and
