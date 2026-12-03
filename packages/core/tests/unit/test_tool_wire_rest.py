@@ -14,7 +14,7 @@ from typing import Any
 
 import pytest
 
-from threetears.core.http_cache import CacheClass
+from threetears.core.http_cache import CacheClass, template_item_param
 from threetears.core.tool_wire import (
     QUERY_METHODS,
     HttpMethod,
@@ -330,65 +330,78 @@ class TestScopeGateNode:
         assert declaration.scope_gate_node == "tools.app.gate"
 
 
-class TestReport:
-    """the placeholder carrying a URL's report, and the node whose children are the reports a reader is granted."""
+class TestItem:
+    """a route granted per item as well as per scope: its item placeholder, spelled reserved, and its item node."""
 
-    _TEMPLATE = "/x/{customer}/{scope}/{report}/rows"
+    _AUTHORED = "/x/{customer}/{scope}/{item}/rows"
+    _SPELLED = "/x/{customer}/{scope}/~{item}/rows"
+
+    def _declare(self, template: str = _AUTHORED, **fields: Any) -> RestAffordance:
+        return RestAffordance(
+            method="GET", path_template=template, item_param="item", item_node="tools.app.item", **fields
+        )
 
     def test_none_by_default(self) -> None:
-        declaration = RestAffordance(method="GET", path_template=self._TEMPLATE)
-        assert (declaration.report_param, declaration.report_node) == (None, None)
+        declaration = RestAffordance(method="GET", path_template=self._AUTHORED)
+        assert (declaration.item_param, declaration.item_node) == (None, None)
+        assert declaration.path_template == self._AUTHORED
+
+    def test_the_item_segment_is_spelled_reserved(self) -> None:
+        declaration = self._declare()
+        assert declaration.path_template == self._SPELLED
+        assert template_item_param(declaration.path_template) == "item"
+        assert "item" in declaration.path_params
+
+    def test_spelling_it_again_changes_nothing(self) -> None:
+        assert self._declare(self._SPELLED).path_template == self._SPELLED
 
     def test_it_is_declared_beside_the_scope_nodes(self) -> None:
-        declaration = RestAffordance(
-            method="GET",
-            path_template=self._TEMPLATE,
-            cache_max_age=5,
-            scope_node="tools.app.state",
-            scope_gate_node="tools.app.set",
-            report_param="report",
-            report_node="tools.app.report",
-        )
-        assert (declaration.report_param, declaration.report_node) == ("report", "tools.app.report")
+        declaration = self._declare(cache_max_age=5, scope_node="tools.app.scope", scope_gate_node="tools.app.set")
+        assert (declaration.item_param, declaration.item_node) == ("item", "tools.app.item")
 
     @pytest.mark.parametrize(
-        ("param", "node"), [("report", None), (None, "tools.app.report")], ids=["param only", "node only"]
+        ("param", "node"), [("item", None), (None, "tools.app.item")], ids=["param only", "node only"]
     )
     def test_the_two_are_declared_together(self, param: str | None, node: str | None) -> None:
         with pytest.raises(RestAffordanceError, match="together or not at all"):
-            RestAffordance(method="GET", path_template=self._TEMPLATE, report_param=param, report_node=node)
+            RestAffordance(method="GET", path_template=self._AUTHORED, item_param=param, item_node=node)
 
-    def test_the_placeholder_must_be_in_the_template(self) -> None:
-        with pytest.raises(RestAffordanceError, match="'report_id' is not a placeholder"):
-            RestAffordance(
-                method="GET", path_template=self._TEMPLATE, report_param="report_id", report_node="tools.app.report"
-            )
+    def test_the_reserved_spelling_needs_an_item_declaration(self) -> None:
+        with pytest.raises(RestAffordanceError, match="only a declared item_param"):
+            RestAffordance(method="GET", path_template=self._SPELLED)
+
+    def test_the_reserved_spelling_names_the_declared_item(self) -> None:
+        with pytest.raises(RestAffordanceError, match="only a declared item_param"):
+            self._declare("/x/{customer}/{scope}/{item}/~{other}")
+
+    @pytest.mark.parametrize(
+        "template",
+        ["/x/{customer}/{scope}/rows", "/x/{customer}/{scope}/x{item}/rows", "/x/{customer}/{item}/{item}"],
+        ids=["absent", "inside a segment", "twice"],
+    )
+    def test_the_placeholder_is_one_whole_segment(self, template: str) -> None:
+        with pytest.raises(RestAffordanceError, match="not one whole segment"):
+            self._declare(template)
 
     def test_the_placeholder_is_not_the_version(self) -> None:
         with pytest.raises(RestAffordanceError, match="cache_version_param"):
-            RestAffordance(
-                method="GET",
-                path_template="/x/{customer}/{scope}/{report}",
-                cache_version_param="report",
-                report_param="report",
-                report_node="tools.app.report",
-            )
+            self._declare("/x/{customer}/{scope}/{item}", cache_version_param="item")
 
-    @pytest.mark.parametrize("node", ["", ".", "tools..report", "tools.report.", " tools.report", "tools. report"])
+    @pytest.mark.parametrize("node", ["", ".", "tools..item", "tools.item.", " tools.item", "tools. item"])
     def test_a_node_that_is_not_a_namespace_name_is_refused(self, node: str) -> None:
-        with pytest.raises(RestAffordanceError, match="report_node"):
-            RestAffordance(method="GET", path_template=self._TEMPLATE, report_param="report", report_node=node)
+        with pytest.raises(RestAffordanceError, match="item_node"):
+            RestAffordance(method="GET", path_template=self._AUTHORED, item_param="item", item_node=node)
 
-    @pytest.mark.parametrize("node", ["tools.app.state", "tools.app.qualifier", "tools.app.set"])
+    @pytest.mark.parametrize("node", ["tools.app.scope", "tools.app.qualifier", "tools.app.set"])
     def test_a_node_already_declared_as_a_scope_node_is_refused(self, node: str) -> None:
-        with pytest.raises(RestAffordanceError, match="report_node"):
+        with pytest.raises(RestAffordanceError, match="item_node"):
             RestAffordance(
                 method="GET",
-                path_template=self._TEMPLATE,
+                path_template=self._AUTHORED,
                 cache_max_age=5,
-                scope_node="tools.app.state",
+                scope_node="tools.app.scope",
                 scope_qualifier_node="tools.app.qualifier",
                 scope_gate_node="tools.app.set",
-                report_param="report",
-                report_node=node,
+                item_param="item",
+                item_node=node,
             )
