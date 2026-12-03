@@ -5,6 +5,19 @@
      reverses an earlier one is a new entry naming the one it replaces. Plain prose; nothing
      parses this file. -->
 
+**2026-12-03.** On where the ambient-source owners live: "Yes to ambient". A new zero-dependency family package,
+`3tears-ambient` (`threetears.ambient`), owns the wall clock, ids, non-secret randomness and host facts. It is released
+in lockstep like every family member; the maintainer registers the new name on PyPI. Lands in the build plan on
+`feat/ambient` and that package's README.
+
+**2026-12-03.** On test cacheability, after the testament and prawduct sessions answered: "Yes phase 0 and 1 now, but also
+consider how large and sprawling 3tears is ... no hacks, aim for plumbing testability, standards for low level
+clock/random/other access through in order to enable caching and simplicity." Scope: phase 0 (process-wide and
+import-time reads, a suite of its own for the tests that read release tags, hypothesis) and phase 1 (owners for the clock
+and randomness in production code, pinned per test). The bar is a family-wide standard for how code reaches the clock,
+randomness and other ambient sources, not per-site patches. Phases 2 and 3 (the tests' own reads; turning on the
+`Test caching` switch) wait for a measured rerun. Lands in the design artifact and build plan on `chore/test-cacheability`.
+
 **2026-12-02.** On the flaky timing and speed tests (#1374), asked whether to keep waiving them case by case: "No fix
 them i am tired of this bleeding. We have to stop the flaky timing tests. So fix the ones causing you issues". So no
 more waivers for these: each test keeps the property it proves and measures it in a way a host's load cannot move. On
