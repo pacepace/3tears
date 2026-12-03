@@ -19,12 +19,15 @@ import asyncio
 import errno
 import logging
 import os
+import time
+from collections import Counter
 from collections.abc import Iterator, Sequence
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
 
 import pytest
+from prometheus_client import REGISTRY
 
 pa = pytest.importorskip("pyarrow")
 pc = pytest.importorskip("pyarrow.compute")
@@ -32,6 +35,7 @@ pc = pytest.importorskip("pyarrow.compute")
 import numpy as np  # noqa: E402
 
 import threetears.core.collections.copy_follower as copy_follower  # noqa: E402
+from threetears.core.collections import delta_fold, volume_fulls  # noqa: E402
 from packages.core.tests.copy_workers_support import COPY_WORKERS  # noqa: E402
 from packages.core.tests.unit.collections import copy_hooks  # noqa: E402
 from threetears.core.collections import CollectionRegistry  # noqa: E402
@@ -259,7 +263,14 @@ class _Steps(logging.Handler):
 
 
 class _World:
-    def __init__(self, volume: Path, shared: SharedCopy | None = None) -> None:
+    def __init__(
+        self,
+        volume: Path,
+        shared: SharedCopy | None = None,
+        *,
+        recreate: Any = None,
+        retry_waits: tuple[float, float] = (1.0, 60.0),
+    ) -> None:
         self.volume = volume
         self.l3, self.log, self.lock = _L3(), _Log(), _Scopes()
         self.shared = SharedCopy(list(_TABLES)) if shared is None else shared
@@ -279,6 +290,8 @@ class _World:
             fulls=VolumeFulls(volume, list(_TABLES), poll_seconds=0.01),
             drift_workers=COPY_WORKERS,
             queries=self.shared.queries,
+            recreate=recreate,
+            retry_waits=retry_waits,
         )
         self.steps = _Steps()
         self.loggers = [logging.getLogger(copy_follower.__name__), logging.getLogger(VolumeFulls.__module__)]
@@ -623,3 +636,154 @@ async def test_a_back_fill_meeting_a_volume_error_on_a_part_s_lookup_keeps_its_p
                     assert not lost, f"{table.name}: {len(lost)} served rows went away between steps"
     finally:
         logger.removeHandler(swept)
+
+
+# --- a swept state's part not cut by run: the writer cuts it (decision 57) -------------------------------------------
+
+
+class _Cutter:
+    """the writer's side of the ask to cut a part by run, in the test's process: the real rewrite
+    (``delta_fold._ranged_part``) of the current full's part of the state, published in a manifest as a fold round
+    publishes it. ``old``: a writer older than the ask, which reads it as an ask for the table's full (``present``).
+    ``fail``: that many asks of each state answered ``failed`` first. Each ask's time is kept."""
+
+    def __init__(self, volume: Path, *, old: bool = False, fail: int = 0) -> None:
+        self.volume = volume
+        self.old = old
+        self.fail = fail
+        self.asks: list[tuple[float, str, str]] = []
+        self.failed: Counter[str] = Counter()
+
+    async def __call__(self, table: str, file: str, epoch: str) -> str:
+        return "present"
+
+    async def ranged_part(self, table: str, scope: str) -> str:
+        self.asks.append((time.monotonic(), table, scope))
+        if self.old:
+            return "present"
+        if self.failed[scope] < self.fail:
+            self.failed[scope] += 1
+            return "failed"
+        await asyncio.to_thread(self._cut, table, scope)
+        return "ranging"
+
+    def _cut(self, table: str, scope: str) -> None:
+        manifest = current_full_manifest(self.volume)
+        assert manifest is not None
+        entry = manifest.tables[table]
+        part = next(held for held in entry.parts if held.scope == scope)
+        if part.cut_by_run:
+            return
+        folding = delta_fold.Folding(
+            name=_LSF.name,
+            key=_LSF.key,
+            columns=tuple(column.name for column in _LSF.columns),
+            scope_column="state",
+            scope_prefix="state:",
+            keep=None,
+            instants=frozenset(),
+            runs=_LSF.runs,
+        )
+        cut = delta_fold._ranged_part(self.volume, folding, part)  # noqa: SLF001 -- the writer's own rewrite
+        assert cut is not None and cut.rows == part.rows
+        parts = tuple(cut if held.scope == scope else held for held in entry.parts)
+        publish_full_manifest(
+            self.volume, term=1, tables={**manifest.tables, table: FullTable(version=entry.version, parts=parts)}
+        )
+
+
+def _fallbacks(why: str) -> float:
+    return REGISTRY.get_sample_value("copy_follower_ranged_part_fallbacks_total", {"table": "lsf", "why": why}) or 0.0
+
+
+async def _swept_unranged_and_caught_up(world: _World, volume: Path, *, pause: float = 0.0) -> tuple[Any, int, int]:
+    """one back fill step from the old parts, then a newer full whose lsf parts are not cut by run and the sweep of
+    the old ones, then passes until the copy is caught up (``pause`` between passes). The lsf runs left to load at
+    the sweep (state, run), the lsf rows the steps after the sweep staged, and the passes run."""
+    await world.follower.catch_up()
+    assert "back filling" in world.follower.status().detail, "the back fill ended before the sweep"
+    left = world.follower._backfill["lsf"]  # noqa: SLF001 -- the runs left to load, read at the sweep
+    lost = set(zip(left.column("scope").to_pylist(), left.column("run").to_pylist(), strict=True))
+    at = len(world.steps.rows)
+    await asyncio.to_thread(_swept_lsf, volume, _OLDER_ORDER)
+    passes = 0
+    for _ in range(4000):
+        caught = await world.follower.catch_up()
+        passes += 1
+        if world.caught_up(caught):
+            break
+        await asyncio.sleep(pause)
+    assert world.caught_up(caught), world.follower.status().detail
+    staged = sum(rows for name, rows in world.steps.rows[at:] if name == "lsf")
+    return lost, staged, passes
+
+
+def _ends_holding_the_full(world: _World) -> None:
+    held = world.held()
+    for table in _TABLES:
+        truth = _truth(table.name)
+        assert _keys(held[table.name], table) == _keys(truth, table), f"{table.name}: rows missing or extra"
+        order_by = [(column, "ascending") for column in table.key]
+        assert held[table.name].select(truth.column_names).sort_by(order_by).equals(truth.sort_by(order_by))
+
+
+async def test_a_back_fill_meeting_a_swept_unranged_part_reads_only_the_missing_runs_once_the_writer_cuts_it(
+    _volume: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Flips if a back fill that meets a swept state whose current part is not cut by run loads that part whole (100%
+    of the state's rows) rather than asking the writer to cut it and reading only the pieces holding its missing runs:
+    the rows staged after the sweep are exactly the missing runs' rows (a piece a run here), fewer than the parts'
+    rows, and the copy ends holding every row of the full."""
+    # a piece a run: the state's part is small, so its pieces would otherwise be one piece of every run
+    monkeypatch.setattr(volume_fulls, "TIER_BYTES", 1)
+    cutter = _Cutter(_volume)
+    async with _World(_volume, recreate=cutter, retry_waits=(0.01, 0.05)) as world:
+        lost, staged, _passes = await _swept_unranged_and_caught_up(world, _volume, pause=0.005)
+        run_rows = _run_rows(_truth("lsf"))
+        missing = sum(run_rows[(scope.removeprefix("state:"), run)] for scope, run in lost)
+        whole = sum(_lsf_rows(_STATES.index(scope.removeprefix("state:"))).num_rows for scope in {s for s, _ in lost})
+        assert staged == missing, (
+            f"staged {staged} rows after the sweep; the missing runs hold {missing}, the swept parts {whole}"
+        )
+        assert staged < whole, f"the swept states' parts hold {whole} rows: read whole"
+        assert cutter.asks, "the writer was never asked to cut the part"
+        assert world.l3.statements == 0
+        _ends_holding_the_full(world)
+
+
+async def test_an_older_writer_is_asked_once_then_each_swept_state_loads_whole_and_nothing_is_missing(
+    _volume: Path,
+) -> None:
+    """Flips if a copy beside a writer older than the ask (it answers ``present``, reading the ask as one for the
+    table's full) asks it more than once, waits for a cut that never comes, or ends missing a row: exactly one ask,
+    one fallback a swept state (``not_supported``), each state's part loaded whole as before."""
+    cutter = _Cutter(_volume, old=True)
+    before = _fallbacks("not_supported")
+    async with _World(_volume, recreate=cutter, retry_waits=(0.01, 0.05)) as world:
+        lost, _staged, _passes = await _swept_unranged_and_caught_up(world, _volume, pause=0.005)
+        assert len(cutter.asks) == 1, f"an older writer was asked {len(cutter.asks)} times"
+        states = {scope for scope, _ in lost}
+        assert _fallbacks("not_supported") - before == len(states)
+        _ends_holding_the_full(world)
+
+
+async def test_a_failed_ask_to_cut_a_part_waits_a_doubling_wait_and_is_asked_once_per_wait(_volume: Path) -> None:
+    """Flips if a copy whose ask to cut a part fails asks again at once, at every pass or poke, or with no doubling
+    wait between: asked once per wait, each wait at least double the one before from the first of ``retry_waits``,
+    however many passes run meanwhile; then the cut lands and the copy ends holding every row. Each waiting state is
+    asked once a wait."""
+    first = 0.05
+    cutter = _Cutter(_volume, fail=3)
+    async with _World(_volume, recreate=cutter, retry_waits=(first, 1.0)) as world:
+        lost, _staged, passes = await _swept_unranged_and_caught_up(world, _volume, pause=0.002)
+        states = sorted({scope for scope, _ in lost})
+        assert states, "no state was swept with runs left to load"
+        for scope in states:
+            times = [at for at, _, asked in cutter.asks if asked == scope]
+            assert len(times) == 4, f"{scope}: asked {len(times)} times for three failures and the cut"
+            gaps = [later - earlier for earlier, later in zip(times, times[1:], strict=False)]
+            for index, gap in enumerate(gaps):
+                assert gap >= first * 2**index * 0.9, f"{scope}: ask {index + 2} came {gap:.3f} s after the one before"
+        assert len(cutter.asks) == 4 * len(states)
+        assert passes > len(cutter.asks), f"{passes} passes ran; the asks follow the waits, not the passes"
+        _ends_holding_the_full(world)
