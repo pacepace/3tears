@@ -87,6 +87,15 @@ the intent is then superseded and applied by that record alone), or once the nam
 writer stopping cleanly, or by the platform's recovery once it declared the writer dead. Never by elapsed time. Named
 only beside ``unconfirmed_delta_file``; a reader built before it ignores it (an older pod reads a load naming no
 file, as before ruling C).
+
+**A stopped load's record says exactly what landed** (stored as ``unconfirmed_outcome``, read as
+:attr:`EpochChange.unconfirmed_outcome` and, parsed, :attr:`EpochChange.load_outcome`; sweep rows H2 and F1,
+2026-12-03). Beside ``unconfirmed_delta_file`` on the record the hub writes after a load stopped, the hub's
+``L3LoadOutcome``: ``rows_committed``, ``whole_files``, ``stopped_file``, ``stopped_file_rows``, ``rows_in_doubt``,
+``not_started_from`` (:class:`~threetears.core.backends.protocol.LoadOutcome`). Only ``rows_in_doubt`` is unknown. The
+writer confirms a file whose outcome says nothing landed (none committed, none in doubt) as empty, reading nothing from
+L3. Named only beside ``unconfirmed_delta_file``; a reader built before it ignores it, and an outcome absent or not read
+whole is today's reading: the file confirmed from L3 by key.
 """
 
 from __future__ import annotations
@@ -105,6 +114,7 @@ from dataclasses import dataclass
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, model_validator
 
 from threetears.core.backends.broker_generation import cleanup_delete_floor
+from threetears.core.backends.protocol import LoadOutcome
 from threetears.core.cache.base import stored_instant
 from threetears.core.exceptions import GenerationNotCommittedError, GenerationUnavailableError
 from threetears.core.utils.write_ledger import process_write_ledger
@@ -325,6 +335,9 @@ class EpochChange(BaseModel):
         record, module docstring), the key of the loading writer's beat (:class:`~threetears.core.collections
         .lost_writes.WriterBeats`): the file is confirmed only once a later record names it, or that beat is gone.
         ``None`` on a record written after the load stopped (decision 43), which the writer confirms when asked
+    :ivar unconfirmed_outcome: beside an unconfirmed file on a stopped load's record, exactly what of the request
+        landed, as the hub names it (module docstring), kept as stored; :attr:`load_outcome` reads it. ``None`` when
+        the record names none (the intent record, a hub or a reader before the field)
     :ivar scopes: for a keys-unknown record of a commit that saved a delta file, the scopes its transaction touched
         (the states, ``state:CA``, as the writer's seqlock names them; module docstring): what the writer re-reads
         from L3 should the file be lost past the notes' window. ``None`` when unknown, past :data:`_EPOCH_SCOPES_MAX`,
@@ -357,8 +370,23 @@ class EpochChange(BaseModel):
     scopes: list[str] | None = None
     delta_file_unconfirmed: bool = False
     unconfirmed_writer: str | None = None
+    unconfirmed_outcome: dict[str, Any] | None = None
     s_min: int | None = None
     cleanup_floor: int | None = None
+
+    @property
+    def load_outcome(self) -> LoadOutcome | None:
+        """the stopped load's outcome this record names beside its unconfirmed file, read whole or not at all
+        (:meth:`~threetears.core.backends.protocol.LoadOutcome.from_wire`): None when it names none, names one not
+        beside an unconfirmed file, or names one that does not read whole. None is today's reading: any row of the
+        request may have landed.
+
+        :return: the outcome, or None
+        :rtype: LoadOutcome | None
+        """
+        if not self.delta_file_unconfirmed:
+            return None
+        return LoadOutcome.from_wire(self.unconfirmed_outcome)
 
     @model_validator(mode="after")
     def _names_its_reach(self) -> EpochChange:
@@ -385,6 +413,7 @@ class EpochChange(BaseModel):
         if self.delta_file_unconfirmed:
             _check_unconfirmed(self.delta_file, None, whole_table=self.whole_table, prefixes=self.prefixes)
         _check_unconfirmed_writer(self.unconfirmed_writer, self.delta_file if self.delta_file_unconfirmed else None)
+        _check_unconfirmed_outcome(self.unconfirmed_outcome, self.delta_file if self.delta_file_unconfirmed else None)
         _check_s_min(self.s_min)
         _check_cleanup_floor(self.cleanup_floor)
         return self
@@ -464,6 +493,22 @@ def _check_unconfirmed_writer(writer: str | None, unconfirmed: str | None) -> No
         raise ValueError("a record names a loading writer only beside a delta file it names unconfirmed")
     if not writer or len(writer) > _UNCONFIRMED_WRITER_MAX_CHARS or any(ch.isspace() for ch in writer):
         raise ValueError(f"a loading writer is named by its beat key, one KV key: got {writer!r}")
+
+
+def _check_unconfirmed_outcome(outcome: Mapping[str, Any] | None, unconfirmed: str | None) -> None:
+    """refuse a stopped load's outcome named anywhere but beside an unconfirmed file. Its fields are not checked here:
+    a reader reads an outcome that does not read whole as none (:attr:`EpochChange.load_outcome`), today's reading.
+
+    :param outcome: the outcome as named, or None
+    :ptype outcome: Mapping[str, Any] | None
+    :param unconfirmed: the unconfirmed file named beside it, if any
+    :ptype unconfirmed: str | None
+    :return: nothing
+    :rtype: None
+    :raises ValueError: when it is refused
+    """
+    if outcome is not None and unconfirmed is None:
+        raise ValueError("a record names a stopped load's outcome only beside a delta file it names unconfirmed")
 
 
 #: the longest beat key a record names as its loading writer (``write-ledger.<schema>.<process>``)
@@ -937,6 +982,7 @@ async def advance_recording(
     unconfirmed_writer: str | None = None,
     s_min: int | None = None,
     cleanup_floor: int | None = None,
+    unconfirmed_outcome: Mapping[str, Any] | None = None,
 ) -> str | None:
     """advance ``table_name``'s generation through ``source``, storing the change when the source records changes.
 
@@ -996,6 +1042,10 @@ async def advance_recording(
         named (``CLEANUP_FLOOR_FIELD``); ``None`` takes the one of the :func:`~threetears.core.backends
         .broker_generation.cleanup_deleting` block this advance runs in (a direct pool's cleanup), none outside one
     :ptype cleanup_floor: int | None
+    :param unconfirmed_outcome: beside ``unconfirmed_delta_file`` on a stopped load's record, exactly what of the
+        request landed (:attr:`EpochChange.unconfirmed_outcome`), for a source that records it; one that does not
+        records the file unconfirmed as before, which its writer confirms from L3 by key
+    :ptype unconfirmed_outcome: Mapping[str, Any] | None
     :return: the token the advance wrote, as :meth:`GenerationSource.advance`
     :rtype: str | None
     :raises GenerationUnavailableError: when the advance, or the record of its change, failed
@@ -1011,6 +1061,8 @@ async def advance_recording(
             unconfirmed_delta_file, delta_file, whole_table=rows is None and not keys_unknown, prefixes=prefixes
         )
     _check_unconfirmed_writer(unconfirmed_writer, unconfirmed_delta_file)
+    _check_unconfirmed_outcome(unconfirmed_outcome, unconfirmed_delta_file)
+    outcome = dict(unconfirmed_outcome) if unconfirmed_outcome is not None else None
     # read here, in the writer's context: a retry from the ledger runs outside it and names the same floor
     cleaning = cleanup_floor if cleanup_floor is not None else cleanup_delete_floor()
     _check_cleanup_floor(cleaning)
@@ -1029,6 +1081,7 @@ async def advance_recording(
             scopes=named_scopes,
             unconfirmed_delta_file=unconfirmed_delta_file,
             unconfirmed_writer=unconfirmed_writer,
+            unconfirmed_outcome=outcome,
             s_min=s_min,
             cleanup_floor=cleaning,
         )
@@ -1049,6 +1102,7 @@ async def advance_recording(
             scopes=named_scopes,
             unconfirmed_delta_file=unconfirmed_delta_file,
             unconfirmed_writer=unconfirmed_writer,
+            unconfirmed_outcome=outcome,
             s_min=s_min,
             cleanup_floor=cleaning,
         )
@@ -1078,6 +1132,7 @@ async def _advance_recording_once(
     scopes: list[str] | None,
     unconfirmed_delta_file: str | None = None,
     unconfirmed_writer: str | None = None,
+    unconfirmed_outcome: dict[str, Any] | None = None,
     s_min: int | None = None,
     cleanup_floor: int | None = None,
 ) -> str | None:
@@ -1109,6 +1164,8 @@ async def _advance_recording_once(
     :ptype unconfirmed_delta_file: str | None
     :param unconfirmed_writer: the loading writer's beat key beside it, on a load's intent record
     :ptype unconfirmed_writer: str | None
+    :param unconfirmed_outcome: beside it, a stopped load's outcome
+    :ptype unconfirmed_outcome: dict[str, Any] | None
     :param s_min: the commit's lowest row epoch
     :ptype s_min: int | None
     :param cleanup_floor: the floor of quiet-time cleanup's delete the write was, or None
@@ -1144,6 +1201,9 @@ async def _advance_recording_once(
                 # a source built before it records the intent as a stopped load's record: the writer then confirms it
                 # when asked, as decision 43 does, which the loading hub's own later record supersedes
                 extra["unconfirmed_writer"] = unconfirmed_writer
+            if unconfirmed_outcome is not None and _takes(source, "unconfirmed_outcome"):
+                # a source built before it records the file unconfirmed as before: its writer confirms it from L3
+                extra["unconfirmed_outcome"] = unconfirmed_outcome
         if s_min is not None and _takes(source, "s_min"):
             extra["s_min"] = s_min
         if cleanup_floor is not None and _takes(source, "cleanup_floor"):
@@ -1323,6 +1383,10 @@ class _EpochBody(BaseModel):
     #: on a record of quiet-time cleanup's own delete, the floor it was worked out against; after s_min, so a keyed
     #: record's form (cut from a record naming none) is unchanged, and a reader built before it ignores it
     cleanup_floor: int | None = None
+    #: beside unconfirmed_delta_file on a stopped load's record, what of it landed (module docstring); last, so a keyed
+    #: record's form is unchanged, a reader built before it ignores it, and read as stored (Any): one that does not
+    #: read whole is read as none, never as a malformed record
+    unconfirmed_outcome: Any = None
 
 
 def epoch_change_body(
@@ -1341,6 +1405,7 @@ def epoch_change_body(
     unconfirmed_writer: str | None = None,
     s_min: int | None = None,
     cleanup_floor: int | None = None,
+    unconfirmed_outcome: Mapping[str, Any] | None = None,
 ) -> bytes:
     """the stored form of a change for a log whose sequence is the epoch, so the record carries no token.
 
@@ -1381,6 +1446,9 @@ def epoch_change_body(
     :param cleanup_floor: for a record of quiet-time cleanup's own delete, its floor (:attr:`EpochChange
         .cleanup_floor`); ``None`` for any other write
     :ptype cleanup_floor: int | None
+    :param unconfirmed_outcome: beside ``unconfirmed_delta_file`` on a stopped load's record, what of it landed
+        (:attr:`EpochChange.unconfirmed_outcome`); ``None`` names none
+    :ptype unconfirmed_outcome: Mapping[str, Any] | None
     :return: the stored body
     :rtype: bytes
     :raises ValueError: when ``keys_unknown`` is set with rows, a partition with either, or a delta file name that is
@@ -1399,6 +1467,7 @@ def epoch_change_body(
             unconfirmed_delta_file, delta_file, whole_table=rows is None and not keys_unknown, prefixes=prefixes
         )
     _check_unconfirmed_writer(unconfirmed_writer, unconfirmed_delta_file)
+    _check_unconfirmed_outcome(unconfirmed_outcome, unconfirmed_delta_file)
     _check_s_min(s_min)
     _check_cleanup_floor(cleanup_floor)
     body = _EpochBody(
@@ -1417,6 +1486,7 @@ def epoch_change_body(
         unconfirmed_writer=unconfirmed_writer,
         s_min=s_min,
         cleanup_floor=cleanup_floor,
+        unconfirmed_outcome=dict(unconfirmed_outcome) if unconfirmed_outcome is not None else None,
     )
     stored = body.model_dump_json(exclude_none=True).encode("utf-8")
     carries_values = rows is not None and any(row.value is not None for row in rows)
@@ -1517,6 +1587,13 @@ def read_epoch_change_body(raw: bytes, table_name: str, token: str) -> EpochChan
             scopes=body.scopes,
             delta_file_unconfirmed=body.unconfirmed_delta_file is not None,
             unconfirmed_writer=body.unconfirmed_writer,
+            # kept only as a mapping beside an unconfirmed file: anything else is read as none (today's reading), never
+            # as a malformed record
+            unconfirmed_outcome=(
+                dict(body.unconfirmed_outcome)
+                if body.unconfirmed_delta_file is not None and isinstance(body.unconfirmed_outcome, Mapping)
+                else None
+            ),
             s_min=body.s_min,
             cleanup_floor=body.cleanup_floor,
         )

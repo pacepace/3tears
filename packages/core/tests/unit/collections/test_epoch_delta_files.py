@@ -10,6 +10,7 @@
 from __future__ import annotations
 
 import dataclasses
+import inspect
 
 import json
 import uuid
@@ -27,7 +28,7 @@ from threetears.nats import Subject
 
 from threetears.core.backends.broker_generation import DELTA_FILES_FIELD, naming_delta_files, record_reply_generations
 from threetears.core.backends.nats_proxy import NatsProxyL3Backend
-from threetears.core.backends.protocol import LoadFile
+from threetears.core.backends.protocol import LoadFile, LoadOutcome
 from threetears.core.collections import WRITE_GENERATION, CollectionRegistry
 from threetears.core.collections.caller_transaction import CallerTransaction
 from threetears.core.collections.delta_files import DeltaFileRefusedError
@@ -40,6 +41,8 @@ from threetears.core.collections.epoch_change import (
     epoch_change_body,
     read_epoch_change_body,
 )
+from threetears.core.collections.generation import advance_for_write
+from threetears.core.tenancy import TENANCY_UNDECLARED
 from threetears.core.collections.schema_backed import (
     DATETIMETZ_TYPE,
     INT_TYPE,
@@ -703,3 +706,118 @@ async def test_a_trigger_advanced_tables_write_tells_the_copy_its_keys_at_the_co
     async with CallerTransaction(direct):
         await results.save_rows(_ROWS, conn=direct)
     assert told == [(1, None)], "a commit no broker reply named was told an epoch"
+
+
+# --- a stopped load's record says exactly what landed (sweep rows H2 and F1, 2026-12-03) -------------------------------
+
+#: the hub's L3LoadOutcome of a load that stopped in its first file with nothing committed and no COMMIT in doubt
+_NOTHING_LANDED = {
+    "rows_committed": 0,
+    "whole_files": 0,
+    "stopped_file": 0,
+    "stopped_file_rows": 0,
+    "rows_in_doubt": 0,
+    "not_started_from": 1,
+}
+
+
+def test_a_stopped_loads_outcome_is_stored_beside_its_unconfirmed_file_and_read_back() -> None:
+    """Flips if the hub's outcome of a stopped load is not stored beside the unconfirmed file, or not read back: the
+    writer then confirms a load that committed nothing by reading every key of its request from L3."""
+    body = epoch_change_body(
+        "results", None, prefixes=_PREFIXES, unconfirmed_delta_file=_FILE, unconfirmed_outcome=_NOTHING_LANDED
+    )
+    assert json.loads(body)["unconfirmed_outcome"] == _NOTHING_LANDED
+    record = read_epoch_change_body(body, "results", "i:1")
+    assert record.unconfirmed_outcome == _NOTHING_LANDED
+    assert record.load_outcome == LoadOutcome(
+        rows_committed=0, whole_files=0, stopped_file=0, stopped_file_rows=0, rows_in_doubt=0, not_started_from=1
+    )
+    assert record.load_outcome.nothing_landed
+    plain = read_epoch_change_body(
+        epoch_change_body("results", None, prefixes=_PREFIXES, unconfirmed_delta_file=_FILE), "results", "i:2"
+    )
+    assert plain.unconfirmed_outcome is None and plain.load_outcome is None, "absent: today's reading"
+
+
+@pytest.mark.parametrize(
+    "outcome",
+    ["nothing", 3, {"rows_committed": 0}, {**_NOTHING_LANDED, "rows_in_doubt": "none"}],
+    ids=["text", "number", "fields-missing", "doubt-not-a-count"],
+)
+def test_an_outcome_that_does_not_read_whole_is_read_as_none_never_a_malformed_record(outcome: Any) -> None:
+    """Flips if a record whose outcome a reader cannot trust is refused as malformed (every copy then stops on it) or
+    read as nothing landed (a row that landed would be missed): it reads as today's record."""
+    body = json.loads(epoch_change_body("results", None, prefixes=_PREFIXES, unconfirmed_delta_file=_FILE))
+    body["unconfirmed_outcome"] = outcome
+    record = read_epoch_change_body(json.dumps(body).encode(), "results", "i:1")
+    assert record.delta_file_unconfirmed and record.load_outcome is None
+
+
+def test_readers_before_the_outcome_read_the_record_as_before() -> None:
+    """Flips if the outcome changes what a reader built before it reads: a stopped load's unconfirmed file."""
+    body = epoch_change_body(
+        "results", None, prefixes=_PREFIXES, unconfirmed_delta_file=_FILE, unconfirmed_outcome=_NOTHING_LANDED
+    )
+    before = _ReaderBeforeIntent.model_validate_json(body)
+    assert (before.delta_file, before.unconfirmed_delta_file, before.prefixes) == (None, _FILE, _PREFIXES)
+
+
+def test_an_outcome_is_named_only_beside_an_unconfirmed_file() -> None:
+    """Flips if an outcome is accepted on a record naming no unconfirmed file: no reader would know what it is of."""
+    with pytest.raises(ValueError, match="outcome"):
+        epoch_change_body("results", None, prefixes=_PREFIXES, delta_file=_FILE, unconfirmed_outcome=_NOTHING_LANDED)
+
+
+class _OutcomeSource(_UnconfirmedSource):
+    """a source that records the outcome too."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.outcomes: list[Mapping[str, Any] | None] = []
+
+    async def advance_with_change(  # type: ignore[override]
+        self,
+        table_name: str,
+        rows: Sequence[ChangedRow] | None,
+        *,
+        keys_unknown: bool = False,
+        prefixes: Sequence[Mapping[str, str]] | None = None,
+        delta_file: str | None = None,
+        unconfirmed_delta_file: str | None = None,
+        unconfirmed_outcome: Mapping[str, Any] | None = None,
+    ) -> str:
+        self.outcomes.append(unconfirmed_outcome)
+        return await super().advance_with_change(
+            table_name, rows, prefixes=prefixes, delta_file=delta_file, unconfirmed_delta_file=unconfirmed_delta_file
+        )
+
+
+async def test_the_hubs_advance_takes_the_outcome_and_hands_it_only_to_a_source_that_records_it() -> None:
+    """Flips if advance_for_write does not name the parameter (the hub reads its signature and passes the outcome only
+    when it is named), or the outcome is handed to a source built before it."""
+    assert "unconfirmed_outcome" in inspect.signature(advance_for_write).parameters
+    newer = _OutcomeSource()
+    await advance_for_write(
+        newer,
+        "results",
+        None,
+        schema=None,
+        tenancy=TENANCY_UNDECLARED,
+        prefixes=_PREFIXES,
+        unconfirmed_delta_file=_FILE,
+        unconfirmed_outcome=_NOTHING_LANDED,
+    )
+    assert (newer.unconfirmed, newer.outcomes) == ([_FILE], [_NOTHING_LANDED])
+    older = _UnconfirmedSource()
+    await advance_for_write(
+        older,
+        "results",
+        None,
+        schema=None,
+        tenancy=TENANCY_UNDECLARED,
+        prefixes=_PREFIXES,
+        unconfirmed_delta_file=_FILE,
+        unconfirmed_outcome=_NOTHING_LANDED,
+    )
+    assert older.unconfirmed == [_FILE]

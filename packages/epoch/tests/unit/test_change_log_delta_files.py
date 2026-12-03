@@ -61,6 +61,36 @@ async def test_a_loads_intent_record_names_its_file_unconfirmed_beside_its_loadi
     assert (record.delta_file, record.delta_file_unconfirmed, record.unconfirmed_writer) == (_FILE, True, writer)
 
 
+async def test_a_stopped_loads_record_carries_its_outcome_beside_its_unconfirmed_file() -> None:
+    """Flips if the log's source drops the hub's outcome of a stopped load (what landed, what is in doubt): the writer
+    then confirms a load that committed nothing by reading its request's keys from L3 (sweep rows H2 and F1)."""
+    bus = FakeNatsClient()
+    source = EpochGenerationSource(bus)
+    await source.start_log()
+    outcome = {
+        "rows_committed": 0,
+        "whole_files": 0,
+        "stopped_file": 0,
+        "stopped_file_rows": 0,
+        "rows_in_doubt": 0,
+        "not_started_from": 1,
+    }
+    written = await advance_for_write(
+        source,
+        _TABLE,
+        None,
+        schema=None,
+        prefixes=[{"state": "VA"}],
+        unconfirmed_delta_file=_FILE,
+        unconfirmed_outcome=outcome,
+    )
+    assert written is not None
+    record = await EpochGenerationReader(bus).change(_TABLE, written)
+    assert record is not None and record.delta_file_unconfirmed
+    assert record.unconfirmed_outcome == outcome
+    assert record.load_outcome is not None and record.load_outcome.nothing_landed
+
+
 async def test_every_record_of_a_commit_carries_its_lowest_row_epoch() -> None:
     """Flips if a record of a commit, the earlier runs of a large one or a keys-unknown one included, does not carry
     the commit's lowest row epoch (``s_min``, append-only L3 decision 3), whether the broker names it or the commit

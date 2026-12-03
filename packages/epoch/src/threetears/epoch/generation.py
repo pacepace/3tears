@@ -1173,6 +1173,7 @@ class EpochGenerationSource(_ChangeLogReading):
         unconfirmed_writer: str | None = None,
         s_min: int | None = None,
         cleanup_floor: int | None = None,
+        unconfirmed_outcome: Mapping[str, Any] | None = None,
     ) -> str:
         """append the epochs of one committed write: the rows it changed, the whole table, or keys unknown.
 
@@ -1226,6 +1227,9 @@ class EpochGenerationSource(_ChangeLogReading):
             record the write appends (:attr:`~threetears.core.collections.epoch_change.EpochChange.cleanup_floor`), so
             a change-log gate does not hear cleanup's own batches as a load
         :ptype cleanup_floor: int | None
+        :param unconfirmed_outcome: beside ``unconfirmed_delta_file`` on a stopped load's record, exactly what of the
+            request landed (:attr:`~threetears.core.collections.epoch_change.EpochChange.unconfirmed_outcome`)
+        :ptype unconfirmed_outcome: Mapping[str, Any] | None
         :return: the generation token the advance wrote
         :rtype: str
         :raises GenerationUnavailableError: when the epoch could not be appended
@@ -1255,6 +1259,7 @@ class EpochGenerationSource(_ChangeLogReading):
                         unconfirmed_writer=unconfirmed_writer,
                         s_min=s_min,
                         cleanup_floor=cleanup_floor,
+                        unconfirmed_outcome=unconfirmed_outcome,
                     ),
                 )
             ]
