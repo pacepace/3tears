@@ -92,7 +92,6 @@ __all__ = [
     "planned_write_table",
     "rows_digest",
     "split_copy_request",
-    "text_cast_array",
     "text_cast_type",
     "with_constant_columns",
     "with_time_filled",
@@ -115,7 +114,7 @@ WRITE_ARROW_FIELD: Final = "write_arrow"
 
 #: the ``tx.begin`` reply's field by which a hub announces that any Arrow ``l3.tx.copy`` (a copy, an append, an upsert,
 #: a delete) may carry json, jsonb and vector columns, each an Arrow ``string`` holding the text today's ``INSERT`` binds
-#: for its value (:func:`text_cast_array`), never among :data:`JSON_COLUMNS_FIELD`. Missing means false: such a table's
+#: for its value (:func:`_text_cast_array`), never among :data:`JSON_COLUMNS_FIELD`. Missing means false: such a table's
 #: rows then go as statements. The hub casts the text to the column's catalog type, the input function today's
 #: ``$n::jsonb`` / ``$n::text::public.vector`` reach, so a row lands or is refused exactly as the ``INSERT``'s
 WRITE_ARROW_JSON_VECTOR_FIELD: Final = "write_arrow_json_vector"
@@ -363,7 +362,7 @@ def _arrow_column(values: Sequence[Any], turns: _Turns) -> tuple[Any, bool]:
 
 
 #: the slow-path site of a column converted value by value in Python before it is Arrow (:func:`_arrow_column`,
-#: :func:`text_cast_array`)
+#: :func:`_text_cast_array`)
 _CONVERTED: Final = "arrow_copy.converted_column"
 
 
@@ -777,7 +776,7 @@ def text_cast_type() -> Any:
     return pa.string()
 
 
-def text_cast_array(column: Any, kind: str, loop: asyncio.AbstractEventLoop | None = None) -> Any:
+def _text_cast_array(column: Any, kind: str, loop: asyncio.AbstractEventLoop | None = None) -> Any:
     """a caller's Arrow column of a jsonb or vector column as the Arrow ``string`` the hub casts
     (:data:`WRITE_ARROW_JSON_VECTOR_FIELD`): each value the text today's ``INSERT`` binds for the value
     :func:`arrow_python_rows` reads from it (jsonb: :func:`_jsonb_text`; vector: ``encode_vector``), a null where that
@@ -854,7 +853,7 @@ def planned_write_table(
     :param sort_by: the columns the rows are ordered by, ascending; none keeps the rows' order
     :ptype sort_by: Sequence[str]
     :param text_cast: the jsonb and vector columns sent, by name, each to its type tag: sent as the text the hub casts
-        (:func:`text_cast_array`)
+        (:func:`_text_cast_array`)
     :ptype text_cast: Mapping[str, str] | None
     :param loop: the caller's event loop, handed the turns of a column converted a value at a time; None off any loop
     :ptype loop: asyncio.AbstractEventLoop | None
@@ -869,7 +868,7 @@ def planned_write_table(
             # text nulls: a null lands NULL whatever the table's column, as a JSON null does
             arrays.append(pa.nulls(table.num_rows, carried or pa.string(), memory_pool=_POOL))
         elif name in cast:
-            arrays.append(text_cast_array(table.column(source), cast[name], loop))
+            arrays.append(_text_cast_array(table.column(source), cast[name], loop))
         else:
             column = table.column(source)
             if pa.types.is_dictionary(column.type):

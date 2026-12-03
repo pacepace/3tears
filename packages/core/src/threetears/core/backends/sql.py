@@ -420,7 +420,7 @@ def _planned_stamped(
     :param stamps: whether the table stamps row epochs
     :ptype stamps: bool
     :param loop: the caller's event loop, handed the turns of a jsonb or vector column converted a value at a time
-        (:func:`~threetears.core.backends.arrow_copy.text_cast_array`); None off any loop
+        (:func:`~threetears.core.backends.arrow_copy.planned_write_table`); None off any loop
     :ptype loop: asyncio.AbstractEventLoop | None
     :return: the request table, and the lowest stamp or None
     :rtype: tuple[pyarrow.Table, int | None]
@@ -1974,7 +1974,7 @@ class SqlL3Backend:
         (:data:`NO_JSON_VECTOR_DOOR`), or the rows' type for any other column is one the door does not carry
         (:func:`~threetears.core.backends.arrow_copy.write_type`). A jsonb or vector column, to a hub that announced it,
         goes as the text the hub casts whatever its Arrow type (:attr:`ArrowWritePlan.text_cast`,
-        :func:`~threetears.core.backends.arrow_copy.text_cast_array`).
+        :func:`~threetears.core.backends.arrow_copy.planned_write_table`).
 
         :param table: the table; its schema must be registered (:meth:`register_schema`)
         :ptype table: str
@@ -2028,7 +2028,7 @@ class SqlL3Backend:
         ) is not None:
             return None
         # a jsonb or vector column the rows supply goes as the text the hub casts, whatever its Arrow type: text, a
-        # struct or list (jsonb), a list of floats (vector); converted on the build thread (text_cast_array)
+        # struct or list (jsonb), a list of floats (vector); converted on the build thread (planned_write_table)
         cast = {name: tag for name, tag in _text_cast(emitted).items() if name in given}
         sent: list[tuple[str, str | None, Any]] = []
         for column in emitted:
