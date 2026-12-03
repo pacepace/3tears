@@ -1120,15 +1120,19 @@ class CheckedFile:
         )
 
 
-#: a :class:`CheckedFile` as an Arrow value: a start's plan's column and a step's page's (null when none verified it)
+#: a :class:`CheckedFile` as an Arrow value: a start's plan's column and a step's page's (null when none verified it).
+#: The inode and the device are unsigned, as the kernel's ``st_ino`` and ``st_dev`` are (and as ``held_files`` and
+#: ``shared_arrow`` type them). **Why** (2026-12-03, prod): as signed 64-bit numbers, a part on EFS whose inode was
+#: above 2**63 failed every start's plan with ``OverflowError: Python int too large to convert to C long``, so no
+#: replica of the release opened its copy; a volume with small inodes (a laptop, a fresh claim) never showed it.
 CHECKED_FILE_TYPE: Final[Any] = (
     pa.struct(
         [
             ("size", pa.int64()),
             ("mtime_ns", pa.int64()),
             ("ctime_ns", pa.int64()),
-            ("inode", pa.int64()),
-            ("device", pa.int64()),
+            ("inode", pa.uint64()),
+            ("device", pa.uint64()),
             ("digest", pa.binary()),
         ]
     )

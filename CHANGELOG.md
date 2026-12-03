@@ -776,6 +776,17 @@ now records a tick before it announces, so every moment after `__enter__` return
 `test_the_host_has_ticked_before_it_says_it_is_ticking` pins that; on an idle host it fails on the old ticker. It
 runs apart from other load (`loop_timing`), as every test that starts a `HostTicker` does. No API change.
 
+## v0.96.5 -- 2026-12-02
+
+### core: a copy starts from a volume that numbers its files above 2**63
+
+**Fixed:** a start's plan and a step's page carried each verified part's inode and device as signed 64-bit numbers
+(`delta_files.CHECKED_FILE_TYPE`, new in v0.96.4), so on a volume whose inodes are above 2**63 (EFS) every start from
+the volume failed in `VolumeFulls.part_plan` with `OverflowError: Python int too large to convert to C long` and the
+replica never opened its copy (cobalt prod 2026-12-03 01:50 UTC: the first replica of the release retried every 43 s).
+Both are unsigned now, as `st_ino` and `st_dev` are and as `held_files` and `shared_arrow` already typed them. Rolling:
+the type is a column of one process's plan and of the pages it hands its own workers, never read by another replica.
+
 ## v0.96.4 -- 2026-12-02
 
 ### core: the writer never sweeps a full's files a live copy is reading; a later record ends a load's intent wait before the cap counts
