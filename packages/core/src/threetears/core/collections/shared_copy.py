@@ -871,6 +871,11 @@ class Applied:
     #: part written with as many rows as the version's same part compared position by position counts its rows; a
     #: column proven equal or not by the change's own rows counts those. Counted, never timed
     stamped: int = 0
+    #: each table kept across scopes (``copy_parts.PartRule.across_scopes``) this publish's derived pages or let-go
+    #: wrote or deleted rows of, onto the keys they name: an Arrow table of its key columns as text, a key perhaps more
+    #: than once. What a follower's checkpoint patches that table's one part by
+    #: (``copy_stages.SharedCopyStages.take_derived_keys``); empty for none
+    derived_keys: Mapping[str, pa.Table] = EMPTY
 
 
 @dataclass(frozen=True, slots=True)
@@ -1039,6 +1044,9 @@ class _Outcome:
     stamped: int = 0
     #: part files of a full this job took as the parts they are written as (:meth:`_Result.adopt`)
     adopted: int = 0
+    #: each table kept across scopes the hooks' derived pages or let-go touched, and the keys they name as one Arrow
+    #: IPC stream of its key columns as text (:func:`_derived_keys`): at most the table's declared bound of rows
+    derived_keys: tuple[tuple[str, bytes], ...] = ()
 
 
 @dataclass(frozen=True, slots=True)
@@ -3212,6 +3220,14 @@ class _Result:
         # every array (``_MAX_VERSION_FILES``' why); a pack's scopes, concatenated, were a batch a scope
         held = self.base.get(file_name(table, part))
         rule = self.rules.get(table)
+        if rule is not None and rule.across_scopes is not None and rows.num_rows > rule.across_scopes:
+            # a table kept across scopes is one part, rewritten by every change to it: its declared bound is what keeps
+            # that rewrite (and its checkpoint's patch, and a start's load of it) sized to the declaration, never to
+            # how far it grew. Refused before anything is written: the job fails and the change is not published
+            raise ValueError(
+                f"{table} is kept across scopes at most {rule.across_scopes} rows; this change leaves it "
+                f"{rows.num_rows}: raise its declared bound (FollowedTable.across_scopes), or give it a scope"
+            )
         key = rule.key if rule is not None else _LOCATED_KEY if table.startswith(_LOCATED_PREFIX) else None
         handed = rows
         if key:
@@ -5024,6 +5040,70 @@ def _let_go_by_table(tables: _Tables, let_go: Sequence[LetGoRows]) -> tuple[tupl
     return tuple(found)
 
 
+def _keys_of(derived_keys: Sequence[tuple[str, bytes]]) -> Mapping[str, pa.Table]:
+    """an outcome's keys of the tables kept across scopes (:func:`_derived_keys`) read back: each IPC stream opened over
+    its bytes (no row copied), at most a table's declared bound of rows.
+
+    :param derived_keys: each table and its keys' IPC
+    :ptype derived_keys: Sequence[tuple[str, bytes]]
+    :return: each table and its keys, read-only
+    :rtype: Mapping[str, pa.Table]
+    """
+    return frozen((table, ipc.open_stream(pa.py_buffer(data)).read_all()) for table, data in derived_keys)
+
+
+def _derived_keys(
+    tables: _Tables, settled: Mapping[str, _Settled], let_go: Sequence[tuple[str, pa.Table]]
+) -> tuple[tuple[str, bytes], ...]:
+    """each table kept across scopes (:attr:`~threetears.core.collections.copy_parts.PartRule.across_scopes`) a job's
+    derived pages or let-go touched, and the keys they name: its key columns as text, one Arrow IPC stream a table
+    (:attr:`_Outcome.derived_keys`), what a follower's checkpoint patches its one part by.
+
+    Handed back as IPC bytes in the outcome, never as the shared result's file: the keys are the change's own, at most
+    the table's declared bound of rows (the apply refuses more, :meth:`_Result.write`), so a few kilobytes at most.
+
+    :param tables: the job's tables
+    :ptype tables: _Tables
+    :param settled: each table's derived change settled (its ``named`` keys: those upserted and deleted)
+    :ptype settled: Mapping[str, _Settled]
+    :param let_go: each table's let-go rows
+    :ptype let_go: Sequence[tuple[str, pa.Table]]
+    :return: each table and its keys' IPC
+    :rtype: tuple[tuple[str, bytes], ...]
+    :raises ValueError: when a let-go of a table kept across scopes does not name its whole key (its rows go by key)
+    """
+    found: dict[str, list[pa.Table]] = {}  # function-local: a table's key batches
+    for table, change in settled.items():
+        if tables.rules[table].across_scopes is not None and change.named.num_rows:
+            found.setdefault(table, []).append(change.named)
+    for table, gone in let_go:
+        rule = tables.rules[table]
+        if rule.across_scopes is None or not gone.num_rows:
+            continue
+        short = [column for column in rule.key if column not in gone.column_names]
+        if short:
+            raise ValueError(
+                f"{table} is kept across scopes: a let-go of it names its whole key {list(rule.key)}, missing {short}"
+            )
+        found.setdefault(table, []).append(gone)
+    keyed: list[tuple[str, bytes]] = []
+    for table, batches in sorted(found.items()):
+        key = tables.rules[table].key
+        texts = pa.table(
+            {
+                column: pa.chunked_array(
+                    [pc.cast(batch.column(column), pa.string()) for batch in batches], type=pa.string()
+                )
+                for column in key
+            }
+        )
+        sink = pa.BufferOutputStream()
+        with ipc.new_stream(sink, texts.schema) as writer:
+            writer.write_table(texts)
+        keyed.append((table, sink.getvalue().to_pybytes()))
+    return tuple(keyed)
+
+
 def _let_go_parts(
     rule: PartRule, gone: pa.Table, held: Mapping[str, Path], files: Mapping[str, Any], table: str, result: _Result
 ) -> frozenset[str]:
@@ -5235,9 +5315,14 @@ def _settle_whole_job(context: JobContext, plan: ApplyPlan) -> _Outcome:
         )
         lost = _let_go(tables, files, let_go, result)
         due = _pack_due(tables, files, result)
+        # a table kept across scopes that the settle replaces whole is written whole by the checkpoint too (its
+        # followed tables were read whole at the start this settle follows); the keys of its pages are counted as any
+        # change's, so a checkpoint written between the start's apply and this settle is patched by them
+        derived_keys = _derived_keys(tables, settled, let_go)
     parts, _ = _settled_parts(files, (), result.parts)
     return _Outcome(
         parts=parts,
+        derived_keys=derived_keys,
         rows=sum(change.rows.num_rows for change in settled.values()),
         written_bytes=result.written_bytes,
         worker=os.getpid(),
@@ -5323,11 +5408,19 @@ def apply_job(context: JobContext, plan: ApplyPlan) -> _Outcome:
             tables, files, [*view.pages, *pages], result, view.locators, root=plan.root, version=version
         )
         rows += sum(change.rows.num_rows for change in settled.values())
+        derived_keys: tuple[tuple[str, bytes], ...] = ()
         if plan.hooks is not None:
             applied = _applied_tables(plan, version, tables, files, settled, after, view, result)
             derived = _derived(plan.hooks.derive(applied))
             pages_derived = [(p.kind, p.table, p.rows) for p in derived.pages if p.table not in settled]
             replaced = frozenset(derived.whole) - frozenset(settled)
+            across = sorted(table for table in replaced if tables.rules[table].across_scopes is not None)
+            if across:
+                raise ValueError(
+                    f"{across} are kept across scopes: a change replaces their rows by key (a keys page, then rows), "
+                    "never whole"
+                )
+            more: Mapping[str, _Settled] = EMPTY
             if pages_derived or replaced:
                 more, _ = _apply_pages(
                     replace(tables, whole=replaced),
@@ -5339,8 +5432,10 @@ def apply_job(context: JobContext, plan: ApplyPlan) -> _Outcome:
                     version=version,
                 )
                 rows += sum(change.rows.num_rows for change in more.values())
+            let_go_rows = _let_go_by_table(tables, derived.let_go)
+            derived_keys = _derived_keys(tables, more, let_go_rows)
             # held in the result for the let-go's own publish after this one, never a part of this version
-            let_go = tuple((table, result.hold(gone)) for table, gone in _let_go_by_table(tables, derived.let_go))
+            let_go = tuple((table, result.hold(gone)) for table, gone in let_go_rows)
         due = _pack_due(tables, files, result)
     parts, staged = _settled_parts(base, view.swaps, result.parts)
     return _Outcome(
@@ -5351,6 +5446,7 @@ def apply_job(context: JobContext, plan: ApplyPlan) -> _Outcome:
         staged=staged,
         pack_due=due,
         let_go=let_go,
+        derived_keys=derived_keys,
         resorted=result.resorted,
         located=result.located,
         reordered=result.reordered,
@@ -6391,6 +6487,7 @@ class SharedCopyBackend:
             ordered=outcome.ordered,
             matched=outcome.matched,
             stamped=outcome.stamped,
+            derived_keys=_keys_of(outcome.derived_keys),
         )
 
     async def _land_by_state(
@@ -6678,6 +6775,7 @@ class SharedCopyBackend:
             ordered=outcome.ordered,
             matched=outcome.matched,
             stamped=outcome.stamped,
+            derived_keys=_keys_of(outcome.derived_keys),
         )
 
     def _held_largest(self, base: str | None, pages: Sequence[ChangePage]) -> Mapping[str, int]:

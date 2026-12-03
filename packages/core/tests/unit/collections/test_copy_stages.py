@@ -37,6 +37,8 @@ import pytest
 pa = pytest.importorskip("pyarrow")
 duckdb = pytest.importorskip("duckdb")
 
+from prometheus_client import REGISTRY  # noqa: E402
+
 from threetears.core.cache.duckdb import STAGE_PREFIX, StagedChange  # noqa: E402
 from threetears.core.cache.duckdb_binds import run_bound  # noqa: E402
 from threetears.core.collections import CollectionRegistry  # noqa: E402
@@ -519,13 +521,14 @@ async def _replica(
     owner: str,
     *,
     shared: SharedCopy | None = None,
+    derived: Sequence[FollowedTable] = (),
 ) -> tuple[SharedCopy, CopyFollower]:
     if shared is None:
         shared = await SharedCopy([_FOLLOWED]).started()
     tables = [_FOLLOWED]
     checkpoints = CopyCheckpoints(
         name="votes",
-        tables=tables,
+        tables=[*tables, *derived],
         backend=shared.copy,
         store=objects,
         pointers=pointers,
@@ -656,6 +659,102 @@ async def _totaled() -> SharedCopy:
         hooks=copy_hooks.VoteTotals(),
         preload=(copy_hooks.__name__,),
     ).started()
+
+
+#: :data:`copy_hooks.VOTE_TOTALS` kept across scopes (one row a state, no scope): its checkpoint part patched by key
+_KEPT_TOTALS = FollowedTable(
+    name=copy_hooks.VOTE_TOTALS,
+    key=("state",),
+    columns=(
+        Column(name="state", column_type=STRING_TYPE),
+        Column(name="votes", column_type=BIGINT_TYPE),
+        Column(name="how", column_type=STRING_TYPE),
+    ),
+    across_scopes=10,
+)
+
+
+async def _kept_totals() -> SharedCopy:
+    """a copy whose hooks derive :data:`copy_hooks.VOTE_TOTALS`, kept across scopes at most 10 rows."""
+    totals = (copy_hooks.VOTE_TOTALS_SCHEMA, PartRule(copy_hooks.VOTE_TOTALS, ("state",), across_scopes=10))
+    return await SharedCopy(
+        [_FOLLOWED],
+        derived={copy_hooks.VOTE_TOTALS: totals},
+        hooks=copy_hooks.VoteTotals(),
+        preload=(copy_hooks.__name__,),
+    ).started()
+
+
+def _whole_writes(table: str) -> float:
+    return sum(
+        REGISTRY.get_sample_value("copy_checkpoint_whole_writes_total", {"table": table, "why": why}) or 0.0
+        for why in ("cold_start", "schema_change", "whole_touch")
+    )
+
+
+async def test_a_table_kept_across_scopes_is_patched_by_the_keys_a_change_derived_and_a_start_loads_it() -> None:
+    """Flips if a follower on the worker backend does not hand its checkpoint the keys a change derived rows of in a
+    table kept across scopes (``Applied.derived_keys``, ``SharedCopyStages.take_derived_keys``), if the checkpoint
+    rewrites that table whole or by scope for a one-key change, or if a replica started from the checkpoint holds other
+    rows than the writer."""
+    l3, log, lock, objects, pointers = _L3(), _Log(), _Seqlock(), _Objects(), _Pointers()
+    l3.put([("VA", i, 1) for i in range(10)] + [("IL", i, 2) for i in range(5)] + [("OH", i, 3) for i in range(4)])
+    log.commit(None)
+    shared, writer = await _replica(
+        l3, log, lock, objects, pointers, "a", shared=await _kept_totals(), derived=[_KEPT_TOTALS]
+    )
+    checkpoints = writer._checkpoints  # noqa: SLF001 -- the test's own replica's
+    assert checkpoints is not None
+    assert not await writer.start()  # no checkpoint: L3 read whole, then the whole settle
+    assert await writer.catch_up()
+    await writer.checkpointed()
+    # the pass's checkpoint was written beside the settle that followed it; the settle's keys were counted, so the
+    # next write patches every row it derived by them (by key: no whole read)
+    whole = _whole_writes(copy_hooks.VOTE_TOTALS)
+    first = await checkpoints.write(writer.current)
+    assert first is not None
+    assert [part[1:] for part in first.tables[copy_hooks.VOTE_TOTALS].parts] == [(None, 3)]
+    assert _whole_writes(copy_hooks.VOTE_TOTALS) == whole
+    # one IL vote moves: the change derives IL's total alone, one key of the table kept across scopes
+    l3.put([("IL", 0, 50)])
+    log.commit([("IL", 0)])
+    lock.version += 1
+    assert await writer.catch_up()
+    assert shared.rows(copy_hooks.VOTE_TOTALS) == [("IL", 58, "change"), ("OH", 12, "whole"), ("VA", 10, "whole")]
+    second = await checkpoints.write(writer.current)
+    assert second is not None
+    assert _whole_writes(copy_hooks.VOTE_TOTALS) == whole  # patched by the one key, never read whole
+    (name, scope, rows), *more = second.tables[copy_hooks.VOTE_TOTALS].parts
+    assert not more and scope is None and rows == 3 and name != first.tables[copy_hooks.VOTE_TOTALS].parts[0][0]
+    # a replica started from it holds the writer's rows, every state's
+    again, follower = await _replica(
+        l3, log, lock, objects, pointers, "b", shared=await _kept_totals(), derived=[_KEPT_TOTALS]
+    )
+    assert await follower.start()  # wholly from the checkpoint: nothing derived again
+    assert again.rows(copy_hooks.VOTE_TOTALS) == shared.rows(copy_hooks.VOTE_TOTALS)
+
+
+async def test_a_change_leaving_a_table_kept_across_scopes_over_its_bound_is_refused_and_not_published() -> None:
+    """Flips if the apply publishes a table kept across scopes holding more rows than its declared bound: the bound is
+    what keeps its one part's rewrite, its checkpoint patch and a start's load of it sized to the declaration."""
+    totals = (copy_hooks.VOTE_TOTALS_SCHEMA, PartRule(copy_hooks.VOTE_TOTALS, ("state",), across_scopes=2))
+    shared = await SharedCopy(
+        [_FOLLOWED],
+        derived={copy_hooks.VOTE_TOTALS: totals},
+        hooks=copy_hooks.VoteTotals(),
+        preload=(copy_hooks.__name__,),
+    ).started()
+    copy = shared.copy
+    rows = f"{STAGE_PREFIX}r"
+    await _staged(shared, copy.stage_rows, rows, _TABLE, _rows(("VA", 1, 1), ("IL", 2, 2)), _KEY)
+    assert await copy.apply_staged([StagedChange(table=_TABLE, key=_KEY, rows=rows)], mark=1) == 4
+    assert copy.take_derived_keys()[copy_hooks.VOTE_TOTALS].column("state").to_pylist() == ["IL", "VA"]
+    assert copy.take_derived_keys() == {}  # taken once
+    await _staged(shared, copy.stage_rows, rows, _TABLE, _rows(("OH", 3, 3)), _KEY)
+    with pytest.raises(ValueError, match="vote_totals is kept across scopes at most 2 rows; this change leaves it 3"):
+        await copy.apply_staged([StagedChange(table=_TABLE, key=_KEY, rows=rows)], mark=2)
+    assert shared.rows(copy_hooks.VOTE_TOTALS) == [("IL", 2, "change"), ("VA", 1, "change")]
+    assert copy.take_derived_keys() == {}
 
 
 async def test_a_start_that_read_l3_whole_settles_the_copy_whole_on_its_first_pass_through_the_stages(

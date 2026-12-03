@@ -247,8 +247,16 @@ class PartRule:
     scope_column: str | None = None
     locator: str | None = None
     run_column: str | None = None
+    #: a table kept across scopes (:attr:`DeclaredTable.across_scopes`): the most rows its one part may hold, refused
+    #: past it by the apply that would write more (``shared_copy``); None for no bound
+    across_scopes: int | None = None
 
     def __post_init__(self) -> None:
+        if self.across_scopes is not None and (self.scope_column is not None or self.across_scopes < 1):
+            raise ValueError(
+                f"{self.table}: a table kept across scopes is one part with no scope column, bounded by a positive "
+                f"row count; got scope column {self.scope_column!r} and bound {self.across_scopes!r}"
+            )
         if self.run_column is not None and self.scope_column is None:
             raise ValueError(
                 f"{self.table}: a per-run table is cut by its scope too, and a table held as one part has none"
@@ -295,6 +303,12 @@ class TableShape(Protocol):
         """its scope: ``(column, prefix)``, a row's scope being ``prefix + str(row[column])``; None for none."""
         ...
 
+    @property
+    def across_scopes(self) -> int | None:
+        """for a derived table kept across scopes (no scope; its rows replaced by key), the most rows it holds; None
+        for any other table."""
+        ...
+
 
 @dataclass(frozen=True, slots=True)
 class DeclaredTable:
@@ -304,16 +318,24 @@ class DeclaredTable:
     :ivar name: the table
     :ivar key: its key's columns
     :ivar scope: its scope, ``(column, prefix)``; None for none (one part at every size)
+    :ivar across_scopes: a derived table kept across scopes (``copy_follower.FollowedTable.across_scopes``): the most
+        rows it holds, its one part refused by the apply past it; None for none
     """
 
     name: str
     key: tuple[str, ...]
     scope: tuple[str, str] | None = None
+    across_scopes: int | None = None
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "key", tuple(self.key))
         if not self.key:
             raise ValueError(f"{self.name}: a declared table needs a key")
+        if self.across_scopes is not None and (self.scope is not None or self.across_scopes < 1):
+            raise ValueError(
+                f"{self.name}: a table kept across scopes declares no scope and a positive row bound; got scope "
+                f"{self.scope!r} and bound {self.across_scopes!r}"
+            )
 
 
 def part_rules(
@@ -360,7 +382,7 @@ def part_rules(
                 raise ValueError(
                     f"{table.name}: a locator or a run column cuts by a scope, and the table declares none"
                 )
-            rules.append((table.name, PartRule(table.name, key)))
+            rules.append((table.name, PartRule(table.name, key, across_scopes=table.across_scopes)))
             continue
         # the declaration is checked at every size: a run column that is no key column is refused now
         run = runs.get(table.name)

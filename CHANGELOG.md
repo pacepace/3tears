@@ -6,6 +6,38 @@ packages (bumped in lock-step).
 
 ## Unreleased
 
+### core: a derived table kept across scopes, replaced by key
+
+**New** (Pace 2026-12-03, ruling B: "3tears gains calculated (derived) tables kept across states"): a copy's derived
+table may be kept across scopes instead of per scope. Declare it with `FollowedTable(across_scopes=<most rows>)` (and
+`DeclaredTable(across_scopes=)` for a part declaration): no scope, at most that many rows. Its rows are replaced by
+key, never whole and never per scope.
+
+- `copy_parts.PartRule.across_scopes` and `TableShape.across_scopes`: the bound reaches the table's part rule. The
+  apply refuses a change that leaves the table past its bound, and a change whose hooks replace it whole
+  (`DerivedPages.whole`). A let-go of it must name its whole key.
+- `shared_copy.Applied.derived_keys`: each publish names the keys its derived pages or let-go wrote or deleted in such
+  a table (Arrow, its key columns as text).
+- `copy_stages.SharedCopyStages.take_derived_keys()`: the keys gathered since the last call. The follower takes them
+  after each apply and after the whole settle, and counts them for its checkpoint.
+- `CopyCheckpoints.follow` accepts such a table, still refusing a derived table with no scope that does not declare
+  `across_scopes`. It refuses a bound past `part_rows`, and `across_scopes` on a followed table. A checkpoint patches
+  the table's one part by the counted keys, as it patches a followed table with no scope. A start refuses a part
+  written past this version's bound, and the owner derives that table again.
+
+Cost of a change of one row in such a table of N rows (N at most its bound): the apply rewrites its one part (N
+rows). The checkpoint reads that part back (one object), reads the copy's row of the key by key, and puts one object;
+no other part changes, and nothing is read whole or from L3. A start loads one object of N rows. Measured beside a
+1,000,000-row table in 51 scopes, with N = 357: one object read, one row read by key, one object put (under 16 KiB),
+no statement on the large table; the apply writes the change's one scope part and the kept table's one part.
+
+**Consumers (reports):** declare `lsf_model_finish` keyed by its model alone, without a state scope, as
+`FollowedTable(MODEL_FINISH_TABLE, ("model",), <columns>, across_scopes=<bound>)`. It is one row per model. Pass the
+same table in the derived shapes given to `part_declaration`. A settle's change to it is a keys page and then rows by
+key. The newest model is one row read by key.
+
+**Upgrade:** none. A table that does not declare `across_scopes` behaves as before.
+
 ### core: a running writer that hears a reset naming no file fails its fold as the start does
 
 **Changed:** a running writer's delta list walk (`DeltaFolds`) that meets a whole-table reset record naming no file

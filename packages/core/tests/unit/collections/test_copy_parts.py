@@ -17,6 +17,7 @@ from threetears.core.collections.copy_follower import FollowedTable
 from threetears.core.collections.copy_parts import (
     TIER_FLOOR_BYTES,
     WHOLE_PART,
+    DeclaredTable,
     Locator,
     PartRule,
     part_rules,
@@ -205,3 +206,24 @@ class TestArrowEndToEnd:
         assert isinstance(locator.located, pa.Table)
         assert self._python_bytes(lambda: parts_of_keys(rule, keys, locator)) < self._BOUND
         assert self._python_bytes(lambda: parts_of_keys(PartRule("results", _RACE_KEY), keys)) < self._BOUND
+
+
+def test_a_table_kept_across_scopes_is_one_part_with_its_bound_and_takes_no_scope() -> None:
+    """Flips if a table kept across scopes (``across_scopes``: a derived table with no scope, at most that many rows)
+    loses its bound on the way to its part rule, or is taken with a scope or a bound under one row."""
+    columns = (Column(name="model", column_type=STRING_TYPE), Column(name="finished", column_type=BIGINT_TYPE))
+    rules = part_rules(
+        [
+            DeclaredTable("models", ("model",), across_scopes=300),
+            FollowedTable(name="finish", key=("model",), columns=columns, across_scopes=200),
+        ]
+    )
+    assert rules["models"] == PartRule("models", ("model",), across_scopes=300)
+    assert rules["finish"] == PartRule("finish", ("model",), across_scopes=200)
+    assert not rules["models"].split
+    with pytest.raises(ValueError, match="declares no scope and a positive row bound"):
+        DeclaredTable("models", ("model",), scope=("model", "m:"), across_scopes=300)
+    with pytest.raises(ValueError, match="declares no scope and a positive row bound"):
+        DeclaredTable("models", ("model",), across_scopes=0)
+    with pytest.raises(ValueError, match="one part with no scope column"):
+        PartRule("models", ("model",), scope_column="model", across_scopes=300)
