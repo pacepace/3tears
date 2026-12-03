@@ -6,6 +6,34 @@ packages (bumped in lock-step).
 
 ## Unreleased
 
+### core: a call that runs several worker jobs and raises carries every job's cost
+
+**Fixed:** `delta_list.delta_list_position` (up to three jobs) and `delta_list.delta_file_ranges_at` over several
+tables lost the costs of the jobs that had finished when the call then raised (a later job's refusal, or the log's
+walk failing after the jobs ran): only a raising job's own cost was on the error. `ProcessWorkers.run_each_costed`
+(and `run_each`) lost the other runs' costs the same way.
+
+**New:** `process_workers.job_costs(error) -> tuple[JobCost, ...]`, beside `job_cost`: every job's cost the call ran,
+the finished ones' and the raising one's. Order: `delta_list_position` the order run (the raising job's last);
+`delta_file_ranges_at` the tables' order; `run_each_costed` the sets' order. An error one job raised answers that
+job's cost alone; an error with no job behind it answers `()`. `job_cost(error)` keeps its meaning: the raising job's
+cost, None when no job raised it (a log walk that failed after the jobs ran). `process_workers.with_job_costs` sets
+it, in the serving process, as `with_job_cost` does. The costs cross a process with the error (pickled with it).
+
+**Changed:** `delta_file_ranges_at` lets every table's read end before it raises, then raises the first error in the
+tables' order (as `run_each_costed` does); before, the first error to happen was raised while the other tables'
+reads ran on unawaited.
+
+### core tests: a failed file-set write is made to fail by a refusal the writer still makes
+
+**Fixed (tests only):** three tests made the writer's job fail with a key both written and deleted in one version,
+a refusal the prefix clears removed on purpose (a version applies clears, then deletes, then upserts, so the key
+ends written). They now fail the job in the worker with a cleared prefix holding a null (`ValueError`, "a cleared
+prefix holds a null", `file_set_files._cleared`), and still assert what they protect: a failed write lets its lent
+result go (`test_file_sets_lent`), releases its hand-off (`test_file_sets_cancel`) and lists no positions
+(`test_file_set_positions`). New: `test_a_key_both_deleted_and_written_in_one_version_ends_written`
+(`test_file_sets.py`), the rule itself, on the delta and on a full rebuilt by merge.
+
 ### core: the file-set write and the delta list reads answer their worker jobs' costs
 
 **Fixed:** `FileSetWriter.write_version` (and `write_full`, `write_first`), `delta_list.delta_file_ranges_at` and
@@ -27,8 +55,7 @@ the order run, measured in the worker (`ProcessWorkers.run_costed`). It is not p
   two with no list, one for every other answer (before the list, a list holding no entry yet, past its newest entry).
 
 **Errors:** a call whose job raises raises that error, its job's cost on it (`process_workers.job_cost(error)`).
-Only the raising job's: a multi-job call (`delta_list_position`, or `delta_file_ranges_at` over several tables) that
-ran other jobs before the error carries theirs nowhere.
+A multi-job call that raises carries every job's cost it ran (`process_workers.job_costs(error)`: the entry above).
 
 **Not double counted:** the pool's `threetears_worker_job_*` metrics count each job once, in `run_costed`, as before
 (`run` answers through it); the costs on the result are the same measures handed on.

@@ -31,7 +31,8 @@ the process: :func:`time.process_time`), the wall seconds inside the worker, and
 caller timing the call from the serving process measures the machine (the queue, the pipe, a busy host), not the job.
 :meth:`ProcessWorkers.run_costed` and :meth:`ProcessWorkers.run_each_costed` give each answer with its cost;
 :class:`~threetears.core.shared_arrow.SharedArrowPool` gives it as ``JobResult.cost``; a job that raises carries its
-cost on the error it raises (:func:`job_cost`); and each pool counts every job's cost by pool and job name
+cost on the error it raises (:func:`job_cost`); a call that runs several jobs and raises carries every job's cost it
+ran, the finished ones' and the raising one's (:func:`job_costs`); and each pool counts every job's cost by pool and job name
 (:func:`meter_job_cost`). A worker that died sends nothing: its ``BrokenProcessPool`` carries no cost.
 
 The peak is a high-water mark reset as the job starts, so it is this job's, never an earlier job's in a reused worker
@@ -80,7 +81,17 @@ from threetears.interfaces.errors import sendable_error
 from threetears.observe import get_logger
 from threetears.observe.metrics import counter, gauge
 
-__all__ = ["JobCost", "JobMeter", "MemoryMeasure", "ProcessWorkers", "job_cost", "meter_job_cost", "with_job_cost"]
+__all__ = [
+    "JobCost",
+    "JobMeter",
+    "MemoryMeasure",
+    "ProcessWorkers",
+    "job_cost",
+    "job_costs",
+    "meter_job_cost",
+    "with_job_cost",
+    "with_job_costs",
+]
 
 log = get_logger(__name__)
 
@@ -401,6 +412,45 @@ def job_cost(error: BaseException) -> JobCost | None:
     return cost if isinstance(cost, JobCost) else None
 
 
+#: the attribute a call that ran several jobs carries every job's cost on, in the serving process
+#: (:func:`with_job_costs`)
+_COSTS_ATTRIBUTE: Final = "threetears_job_costs"
+
+
+def with_job_costs(error: BaseException, costs: Sequence[JobCost]) -> BaseException:
+    """``error``, carrying the cost of every worker job the call that raised it ran (:func:`job_costs`): the jobs that
+    finished and, when a job raised it, that job's, in the order the call gives them. Set in the serving process, after
+    the error crossed, as :func:`with_job_cost` is; the raising job's own cost (:func:`job_cost`) is left as it is.
+
+    :param error: the call's error
+    :ptype error: BaseException
+    :param costs: every job's cost the call ran, the raising job's included
+    :ptype costs: Sequence[JobCost]
+    :return: the error
+    :rtype: BaseException
+    """
+    setattr(error, _COSTS_ATTRIBUTE, tuple(costs))
+    return error
+
+
+def job_costs(error: BaseException) -> tuple[JobCost, ...]:
+    """every worker job's cost the call that raised ``error`` ran: the finished jobs' and the raising job's, in the
+    order the call gives them (``delta_list.delta_list_position`` the order run, ``delta_list.delta_file_ranges_at``
+    the tables' order, :meth:`ProcessWorkers.run_each_costed` the sets' order). An error a single job raised answers
+    that job's cost alone (:func:`job_cost`); an error no job raised and no multi-job call carried answers ``()``.
+
+    :param error: the error a pool, or a call running several of its jobs, raised
+    :ptype error: BaseException
+    :return: the jobs' costs
+    :rtype: tuple[JobCost, ...]
+    """
+    held = getattr(error, _COSTS_ATTRIBUTE, None)
+    if isinstance(held, tuple) and all(isinstance(cost, JobCost) for cost in held):
+        return held
+    cost = job_cost(error)
+    return () if cost is None else (cost,)
+
+
 _JOBS = counter(
     "threetears_worker_jobs",
     description="worker jobs ended (returned or raised), by pool, job and how their peak memory was measured",
@@ -703,7 +753,8 @@ class ProcessWorkers:
         :rtype: list[Any]
         :raises TypeError: when an argument or an answer is not plain data
         :raises BrokenProcessPool: when a worker died (the pool is replaced at the next job)
-        :raises Exception: what a run raised (the first in the sets' order), carrying its cost (:func:`job_cost`)
+        :raises Exception: what a run raised (the first in the sets' order), carrying its cost (:func:`job_cost`) and
+            every run's (:func:`job_costs`)
         """
         return [answer for answer, _ in await self.run_each_costed(job, argument_sets)]
 
@@ -713,7 +764,7 @@ class ProcessWorkers:
         """:meth:`run_each`, with what each run cost, measured in its worker (:class:`JobCost`).
 
         Every run ends before any error is raised: a run's error is the first in the sets' order, carrying its cost
-        (:func:`job_cost`), and every run's cost is counted.
+        (:func:`job_cost`) and every run's, in the sets' order (:func:`job_costs`), and every run's cost is counted.
 
         :param job: the job: a module function, importable by name in a fresh process
         :ptype job: Callable[..., Any]
@@ -756,7 +807,7 @@ class ProcessWorkers:
             costed.append((answer, cost))
         self._judge([private for *_, private in sent if private is not None])
         if failed is not None:
-            raise failed
+            raise with_job_costs(failed, [cost for _, cost in costed])
         return costed
 
     def _judge(self, privates: list[int]) -> None:

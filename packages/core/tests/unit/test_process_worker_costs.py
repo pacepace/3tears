@@ -16,7 +16,7 @@ from collections.abc import AsyncIterator
 import pytest
 from prometheus_client import REGISTRY
 
-from threetears.core.process_workers import JobCost, MemoryMeasure, ProcessWorkers, job_cost
+from threetears.core.process_workers import JobCost, MemoryMeasure, ProcessWorkers, job_cost, job_costs
 
 #: the bytes the memory tests allocate
 _MIB = 1 << 20
@@ -92,6 +92,22 @@ def _burns_then_raises(turns: int) -> None:
     """
     _burns(turns)
     raise ValueError("burnt out")
+
+
+def _burns_or_raises(turns: int, fails: bool) -> int:
+    """spend CPU, then fail when told to.
+
+    :param turns: how many additions first
+    :ptype turns: int
+    :param fails: whether it then fails
+    :ptype fails: bool
+    :return: the worker's process id
+    :rtype: int
+    :raises ValueError: when told to
+    """
+    if fails:
+        _burns_then_raises(turns)
+    return _burns(turns)
 
 
 @pytest.fixture
@@ -207,8 +223,23 @@ class TestARaisingJob:
 
         assert job_cost(raised.value) is not None
 
+    async def test_a_batch_that_raises_carries_every_run_s_cost_in_the_sets_order(self, one: ProcessWorkers) -> None:
+        """Flips if a batch with one failed run loses the runs that finished: its error carries every run's cost, in
+        the sets' order (``job_costs``), the failed run's being the one ``job_cost`` answers, and a single job's
+        error answers its own cost alone."""
+        with pytest.raises(ValueError, match="burnt out") as raised:
+            await one.run_each(_burns_or_raises, [(_TURNS, False), (_TURNS, True), (_TURNS, False)])
+
+        costs = job_costs(raised.value)
+        assert len(costs) == 3 and all(cost.cpu_seconds > 0 for cost in costs), costs
+        assert costs[1] is job_cost(raised.value)
+        with pytest.raises(ValueError, match="burnt out") as single:
+            await one.run(_burns_then_raises, 1)
+        assert job_costs(single.value) == (job_cost(single.value),)
+
     def test_an_error_no_job_raised_has_no_cost(self) -> None:
         assert job_cost(ValueError("not a job's")) is None
+        assert job_costs(ValueError("not a job's")) == ()
 
 
 class TestMetrics:
