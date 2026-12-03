@@ -6,6 +6,17 @@ packages (bumped in lock-step).
 
 ## Unreleased
 
+### nats: an index-moved report names the report set and the report
+
+**New:** `CacheIndexMovedRequest` gains `report_set` and `report` (each at most 256 characters, default `""`), and
+`report_cache_index_moved` takes `report_set=` and `report=` (default `""`). Both empty means the global index, as
+every report before this one meant.
+
+**Consumers:** the reports pod passes the report set and report whose index moved. The hub reads them to purge that
+report's cached index. The request is `extra="forbid"`, so the hub takes this line before pods send the fields.
+
+**Upgrade:** none. Nothing stored changes.
+
 ### core: a reset that names no file fails the writer's start; nothing is rebuilt from L3
 
 **Changed:** `DeltaFolds.start` no longer rebuilds a table from L3 when the epoch log holds a whole-table reset record

@@ -6,7 +6,8 @@ viewer can read the old index; the hub owns the CDN and purges the customer's ca
 word, so the move reaches viewers at once.
 
 - **The pod** reports the customer, the conversion and the version the index now names, and the scope
-  of the index when it serves more than one (:func:`report_cache_index_moved`), forwarding its
+  of the index when it serves more than one, and the report set and report whose index moved (both empty for
+  the global index) (:func:`report_cache_index_moved`), forwarding its
   ``identity_token``. Nothing in it is per viewer.
 - **The hub** verifies the token and purges the cached index the verified pod serves for that customer.
   A ``success`` means the purge was accepted and queued (coalesced, retried), not that it has finished.
@@ -111,6 +112,10 @@ class CacheIndexMovedRequest(BaseModel):
     :param scope: which of the pod's indexes moved, ``""`` for its one global index (the only one a hub
         purges today; it refuses any other)
     :ptype scope: str
+    :param report_set: the report set whose index moved; ``""`` with an empty ``report`` for the global index
+    :ptype report_set: str
+    :param report: the report whose index moved; ``""`` with an empty ``report_set`` for the global index
+    :ptype report: str
     """
 
     model_config = ConfigDict(extra="forbid")
@@ -121,6 +126,8 @@ class CacheIndexMovedRequest(BaseModel):
     conversion: _Name
     version: _Name
     scope: Annotated[str, Field(max_length=256)] = ""
+    report_set: Annotated[str, Field(max_length=256)] = ""
+    report: Annotated[str, Field(max_length=256)] = ""
 
     @field_serializer("identity_token", when_used="json")
     def _emit_token_on_the_wire(self, value: SecretStr) -> str:
@@ -161,6 +168,8 @@ async def report_cache_index_moved(
     conversion: str,
     version: str,
     scope: str = "",
+    report_set: str = "",
+    report: str = "",
     timeout_seconds: float = DEFAULT_CACHE_INDEX_REQUEST_TIMEOUT_SECONDS,
 ) -> CacheIndexMovedReply:
     """tell the hub that the CDN-cached index this pod serves for ``customer_id`` moved to ``version``.
@@ -177,6 +186,10 @@ async def report_cache_index_moved(
     :ptype version: str
     :param scope: which of the pod's indexes moved, ``""`` for its one global index
     :ptype scope: str
+    :param report_set: the report set whose index moved; ``""`` with an empty ``report`` for the global index
+    :ptype report_set: str
+    :param report: the report whose index moved; ``""`` with an empty ``report_set`` for the global index
+    :ptype report: str
     :param timeout_seconds: seconds to wait for the answer
     :ptype timeout_seconds: float
     :return: the hub's reply, a success: the purge was accepted and queued
@@ -196,6 +209,8 @@ async def report_cache_index_moved(
         conversion=conversion,
         version=version,
         scope=scope,
+        report_set=report_set,
+        report=report,
     )
     return await ask_hub(
         nats_client,
