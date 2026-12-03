@@ -112,6 +112,18 @@ held back. A writer restarted while the load still ran (its walk read the intent
 of the file once a newer record of the same incarnation saying nothing landed is heard; it used to list the file open
 in every full until the log's retention passed the table's states.
 
+**Fixed:** a file of a load that landed nothing that a restarted writer skips, at its start's walk or once its
+registry hears the record later, was never deleted: the orphan sweep is ruled out for it, and nothing else took it. It
+is now doomed at that record's epoch (the newest heard past the walk's, else the walk's own) and deleted, in delete
+mode, exactly as such a file heard in steady state: once both fulls cover it by name and every copy is past the
+record. Kept (retention `keep`), nothing is deleted.
+
+**Fixed:** a process holds four capped lists of its own saves (orphans, files awaiting their record, records saying a
+load landed nothing, files of loads that landed nothing held for the fold), each letting its oldest names go past its
+bound. The records' list let go with no trace. Every name let go from any of the four is now logged at WARNING and
+counted by `delta_files_own_saves_let_go_total{held}` (`held`: `orphans`, `awaiting_record`,
+`records_landed_nothing`, `landed_nothing`).
+
 **Rolling:** the reply's `outcome` and `files` and the record's `unconfirmed_outcome` are added fields. A pod older
 than this reads only the reply's `row_count`; a reader older than this ignores the record's field and confirms the file
 from L3 as before. A reply or record without them is read as today: any row may have landed. The hub passes
@@ -142,9 +154,22 @@ as a refused load.
 **Fixed:** three failed fold rounds in a row handed every queued table to a recovery by key, an L3 read of every change
 since the full, for a fault of the volume or the worker that the same round gets past once it clears. A failed round now
 keeps its files and is tried again, the same round from the volume, after a wait of 1 s doubling to 60 s (the copy
-follower's `RETRY_WAITS`; `DeltaFolds(retry_waits=)` sets it), or at once on the next commit. Only a file the volume no longer has is handed to a recovery,
-as a lost file, and the round of the rest is tried again without it. The `delta_fold_queue_capped_total` counter and
-the `rounds_failed` why of `delta_fold_recoveries_total` are gone.
+follower's `RETRY_WAITS`; `DeltaFolds(retry_waits=)` sets it). Only a file the volume no longer has, or has unreadable,
+is handed to a recovery, as a lost file, and the round of the rest is tried again at once without it. The
+`delta_fold_queue_capped_total` counter and the `rounds_failed` why of `delta_fold_recoveries_total` are gone.
+
+**Fixed:** every commit pokes the fold, and a poke tried a failed round at once, so under a steady flow of commits a
+failing round was tried commit after commit, each a worker round and an ERROR with its traceback, and the doubling wait
+did nothing. No fold round is now tried until the wait ends, however often it is poked; what is told meanwhile joins
+the round tried then. A rebuild, a recovery or a start's walk still runs during the wait. `DeltaFolds(retry_sleep=)`
+sets how the wait is slept (`asyncio.sleep` by default).
+
+**Fixed:** a delta file on the volume whose bytes are damaged (a checksum that does not hold, no checksum trailer, Arrow
+refusing bytes whose checksum holds) failed every round the same way, and one round folds every table, so one such file
+stopped every opted-in table's fold. The round's failure now names the file, and the writer hands that file alone to
+the lost-file recovery by key, as it does a file gone from the volume, counted by
+`delta_fold_unreadable_files_total{table}`; the rest is folded. A volume error carrying an errno (EIO, ESTALE, a mount
+gone) is not the file's damage: the round keeps every file, waits and is tried again.
 
 **Fixed:** a rebuild of fulls from L3 that failed on one table's read cleared every file it had staged, and the next
 try read every table again. A table read whole before the failure now keeps its files, and the next try publishes it
@@ -201,6 +226,17 @@ for the whole table's full, every state held. It is no longer waited for, and a 
 ends with nothing reloaded. A wait past the held cap merged with a lost or covered file's keeps the states it still
 has to name, instead of widening to the whole table.
 
+**Fixed:** a wait for the writer's full kept one reason, the newest heard. A covered or lost file's wait, or a refused
+partition's, joining a wait past the held cap or past a whole-table note took over: the bar stayed, but the ask for
+the states stopped, as did the moved-parts-only reload, a lost log's end of the wait and the counts. A merged wait now
+keeps every reason that joined it, and each policy is read off all of them. **Added:** module `copy_full_wait`:
+`FullWait` (the wait), `merged_wait` (two waits joined: reasons and states united, the bar never lowered on a keeping
+join) and `ReloadWhy` (the reasons).
+
+**Fixed:** a lost epoch log replaced only a wait past a whole-table note. It now replaces any wait whose full must be of
+the lost log's incarnation (a reset's, a schema change's, a file's, a refused partition's or a held cap's), which the
+writer's recovery, publishing under the new incarnation, would never meet; such a wait lasted until a restart.
+
 **Fixed:** a copy whose epoch log was lost reloaded the whole table from the writer's recovered full. It now loads only
 the parts whose file, fingerprint or version differ from those it loaded and has applied since, and reads nothing when
 none differ; any doubt (a key of no known state, a table back filling its start, a table with no state split) reloads
@@ -251,6 +287,11 @@ runs once, at a pass after the start.
 **Fixed:** one part of a per-run table whose runs are not ranges of it made the whole table load whole, with no newest
 first and no back fill. That part is now planned as one range of all its rows, loaded first; the rest of the table
 loads newest first (`VolumeFulls.part_plan(..., whole=True)`, said at WARNING).
+
+**Fixed:** a back fill that met a part a newer full had swept planned that state's part of the current full by its
+runs alone, so a part not ranged by run answered nothing: the state's runs still to load were dropped with an ERROR and
+missing from the copy until a restart or a reload. That state's part of the current full is now planned as a start
+plans it, and a part not ranged by run loads whole, as one range, from the volume.
 
 **Added:** INFO lines for a start's timing: a per-run table's start plan (parts, runs, seconds), and an apply's derived
 pages after its settle hooks (hook seconds, page seconds, pages, rows). `test_copy_start_prod_shape` (loop_timing)
