@@ -529,6 +529,31 @@ taken from the notes) is no longer needed once this lands, since nothing expires
     since 0.96.4). The copy then stages only the pieces holding a missing run (before: every row of the state's part).
     A part already cut in pieces is planned by its pieces' run ranges (`first`..`last`), never by a piece's highest run
     alone, which dropped a piece whose highest run was not one still to load.
+    **Amended (Pace, 2026-12-03): the hold is bounded, a state at a time.** Stale is acceptable, missing never, and
+    nothing waits for ever. The hold ended only at a cut, a refusal or `unranged`, while the copy applied no log change
+    to any table (`_run_pass` takes `_back_fill` while any state waits). Three writers held it for ever: a 0.96.5
+    writer whose `DeltaRecreator` has no `fulls` wired (or does not list the table) refuses the full's ask with
+    `_RefusedError`, which the forward frames back and the copy hears as `failed`, never as an older writer (reports
+    wires `fulls=` on main and develop, so not reports' case); a 0.96.6 writer whose fold rounds keep failing answers
+    `ranging` every time; a forward that keeps timing out answers `failed` every time. Now each held state is asked at
+    most the asks of the doubling waits up to and including the first at the longest of `retry_waits`
+    (`copy_follower._ranged_asks_bound`): with `RETRY_WAITS` (1 s to 60 s) and a poll of 1 s or less, 8 asks over
+    1+2+4+8+16+32+60 = 123 s for a state held when the hold starts (a state held later meets the hold's current wait,
+    so at most 8 asks 60 s apart). Counted in asks, never by a clock. Still not cut, the state is planned whole as for
+    an older writer (`copy_follower_ranged_part_fallbacks_total{why=gave_up}`, once), and one WARNING names each state
+    given up on: its runs, its asks and the writer's last answer. Each state keeps its own count: one cut meanwhile is
+    read by its pieces. `copy_follower_ranged_part_held_states{table}` shows the states held. **The writer answers every
+    ask it takes:** a round rewrites it (`delta_part_range_requests_total{outcome=rewrite}`, counted when the round
+    ends, no longer when the ask is posted), finds it cut (`shared`), refuses it (`unranged`) or skips it (`skipped`,
+    said at INFO with why: the table owed a rebuild or recovery, no such table or part, or a round that published
+    nothing). Before, a skipped ask was dropped unsaid and the copy's next ask counted `rewrite` again while nothing was
+    rewritten. A state the same round folds is judged by the part the fold left: one reused (the delta file named as
+    the part, no pieces) is cut too, where it was skipped as though every folded part were cut. **Narrower than every
+    table?** The hold's reason is per table, even per state: a change applied before the held state's older runs land
+    would be undone by them, and no other table's rows are touched by those runs. So only the held table's log changes
+    need wait. Narrowing it would hold that table's changes heard meanwhile as a table waiting for a delta file does
+    (its held changes in Arrow, `HELD_WHILE_WAITING_CAP`, past which the table waits for the writer's next full) while
+    the other tables catch up; not built: the bound is the fix.
 
 ## How it works
 

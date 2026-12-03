@@ -358,9 +358,20 @@ published; that state is then answered `unranged` and the copy loads it whole, a
 load, so a piece whose highest run was not, though it held runs that were, was dropped. Pieces are now taken by their
 run range (`FullPart.cut_by_run`, new).
 
+**Bounded:** the copy's hold for the writer's cut ends for each state at its own bound, never later: the asks of the
+doubling waits up to and including the first at the longest of `retry_waits`, with `RETRY_WAITS` 8 asks over 123 s.
+Not cut by then (a writer answering `failed`, `no_writer` or `ranging` every time, or a 0.96.5 writer with no `fulls`
+wired, whose refusal the copy hears as `failed`), the state's part loads whole as for an older writer, counted
+`why=gave_up` once and said in one WARNING naming each state, its runs, its asks and the last answer. While any state
+is held the copy applies no log change; the bound caps that too. The writer answers every ask a round takes: a skipped
+ask (its table owed a rebuild, no such table or part, a round that published nothing) is said at INFO with why and
+counted `skipped`, no longer `rewrite`; `rewrite` is counted when the round rewrote the part. An asked state the same
+round folds by reusing its delta file as the part (no pieces) is cut in that round, where it was skipped.
+
 Counted: `copy_follower_ranged_part_requests_total{table,outcome}`,
-`copy_follower_ranged_part_fallbacks_total{table,why}` (`not_supported`, `unranged`, `no_asks`),
-`delta_part_range_requests_total{table,outcome}` (`rewrite`, `shared`, `unranged`) and
+`copy_follower_ranged_part_fallbacks_total{table,why}` (`not_supported`, `unranged`, `no_asks`, `gave_up`),
+`copy_follower_ranged_part_held_states{table}` (gauge),
+`delta_part_range_requests_total{table,outcome}` (`rewrite`, `shared`, `unranged`, `skipped`) and
 `delta_fold_states_total{how="ranged"}`.
 
 **Rolling:** a 0.96.6 copy beside a 0.96.5 writer: the old writer reads the ask as an ask for the table's full and
