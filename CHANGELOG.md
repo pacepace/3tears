@@ -478,7 +478,7 @@ floats (643 ms: Python's `repr` of each float; Arrow's own float-to-text writes 
 `1e-07`, `-0.0`, `1.0`, which pgvector could parse to another float32, so it is not used). A vector given as text, and
 a column of nulls, are laid out by Arrow alone.
 
-**Added:** `WRITE_ARROW_JSON_VECTOR_FIELD`, `NO_JSON_VECTOR_DOOR`, `text_cast_array`, `text_cast_type` in
+**Added:** `WRITE_ARROW_JSON_VECTOR_FIELD`, `NO_JSON_VECTOR_DOOR`, `text_cast_type` in
 `threetears.core.backends.arrow_copy`; `ArrowWritePlan.text_cast`; `copy_rows_arrow(text_cast=)`,
 `planned_write_table(text_cast=, loop=)`; `_ProxyConnection.write_arrow_json_vector` and
 `copy_records_to_table(text_cast=)`. A plain copy or an append with such a column goes only as Arrow: one whose Arrow is
