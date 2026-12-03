@@ -477,7 +477,7 @@ async def test_an_owner_that_restarted_after_writing_a_held_file_is_reminded_of_
     reminded: list[OwedHold] = []
     await _cleanup(spy, (_HELD,), reminder=reminded.append).clean()
     assert reminded == [OwedHold("oh_held", _HOLD_S_MIN, owed)]
-    assert owed_file_confirmed(tmp_path, "oh_held", reminded[0].file)
+    assert await owed_file_confirmed(tmp_path, "oh_held", reminded[0].file)
 
     # the owner reports it, the hub confirms it: the hold goes and the next pass reminds no one
     assert await confirm_owed_file(spy, _SCHEMA, "oh_held", file=owed, s_min=_HOLD_S_MIN)

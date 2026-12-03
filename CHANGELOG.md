@@ -38,12 +38,19 @@ hold row is now the reminder; nothing is kept in memory, no statement is added, 
   written (the files the hub holds), with the record's epoch. It fires whether the fold handed the file over or a
   copy's ask wrote it first; a clear, a file with no bracket and a file already confirmed fire nothing. Same contract:
   never waits, never raises.
-- `owed_file_confirmed(root, table, file) -> bool` (`threetears.core.collections.delta_recreate`): whether one owed
-  file reads confirmed on the volume, opened by its name; blocking. The fold's own test of the files it hands over.
+- `async owed_file_confirmed(root, table, file) -> bool` (`threetears.core.collections.delta_recreate`): whether one
+  owed file reads confirmed on the volume, opened by its name; missing or unreadable answers False. Awaitable: it reads
+  on a thread inside 3tears, so a serving process awaits it with no thread hop of its own.
+- `delta_file_reads_confirmed(path, *, table) -> bool` (`threetears.core.collections.delta_files`): the blocking read
+  under it. It reads only the file's checksum trailer mark and its IPC footer's schema metadata: no row batch, no key
+  column, no validation, no checksum pass, so its cost does not grow with the file's keys (the full keys read hashed
+  and decoded all of them, 337,000 in one commit of the 2026-11-23 audit). It refuses a file of another format, table
+  or write as the full reads do. The checksum is left to the readers of the rows, which all verify it first: a copy
+  that finds the file damaged asks the writer, which reads it again checked and writes it again.
 
 **Consumers (reports):** pass `owed_written` to the pod's `DeltaRecreator` and `owed_reminder` to its
-`QuietCleanup`. Each schedules a task: the reminder first checks `owed_file_confirmed` on a thread and reports only a
-confirmed file; both call `report_owed_file_written(nats_client, identity_token=..., table=hold.table,
+`QuietCleanup`. Each schedules a task: the reminder first awaits `owed_file_confirmed` (no `asyncio.to_thread` of its
+own: the call is already off the loop) and reports only a confirmed file; both call `report_owed_file_written(nats_client, identity_token=..., table=hold.table,
 file=hold.file, s_min=hold.s_min)` and log a failure (the next pass offers the hold again).
 
 **Upgrade:** none. Both hooks default to None.

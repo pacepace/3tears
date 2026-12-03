@@ -415,16 +415,17 @@ async def test_the_owner_is_told_each_held_file_written_by_its_fold_or_by_a_copy
     assert await recreator.confirm_owed(_TABLE, record) == "present"
     assert await recreator.recreate(_TABLE, asked_file, str(by_ask)) == "present"
     assert len(told) == 2, told
-    assert all(owed_file_confirmed(tmp_path, _TABLE, file) for file in (folds_file, asked_file, unbracketed, cleared))
+    for file in (folds_file, asked_file, unbracketed, cleared):
+        assert await owed_file_confirmed(tmp_path, _TABLE, file), file
 
 
-def test_an_owed_file_reads_confirmed_only_once_its_owner_wrote_it_whole(tmp_path: Path) -> None:
+async def test_an_owed_file_reads_confirmed_only_once_its_owner_wrote_it_whole(tmp_path: Path) -> None:
     """Flips if the owner's check of one held file answers confirmed for a file missing, unreadable, or of another
     table (it would report a file nobody wrote, and the hub would release a hold still needed)."""
-    assert not owed_file_confirmed(tmp_path, _TABLE, _OWED)
+    assert not await owed_file_confirmed(tmp_path, _TABLE, _OWED)
     (tmp_path / _TABLE).mkdir()
     (tmp_path / _OWED).write_bytes(b"not a delta file")
-    assert not owed_file_confirmed(tmp_path, _TABLE, _OWED)
+    assert not await owed_file_confirmed(tmp_path, _TABLE, _OWED)
 
 
 # --- C: every reader waits on an owed reset, keeping what it holds, then applies it from the file ---------------------
