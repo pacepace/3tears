@@ -767,6 +767,64 @@ def distinct_scopes(values: Any, prefix: str) -> tuple[str, ...]:
 #: 8 vectors of 1,024 floats are about 8,000 Python floats, ~0.3 ms
 _NESTED_SLICE_VALUES: Final = 8
 
+#: float32's greatest finite value: a float64 past it is past what pgvector's ``strtof`` stores (it refuses it, or rounds
+#: it down to this), so a vector holding one keeps today's text (:func:`_vector_list_text`)
+_FLOAT32_MAX: Final = 3.4028234663852886e38
+
+#: the vectors one Arrow call turns to text at a time (:func:`_vector_list_text`): 2,048 vectors of 1,024 floats are
+#: ~25 MB of text, well inside a ``string`` array's 2 GiB of offsets however many rows the column holds
+_VECTOR_TEXT_ROWS: Final = 2048
+
+
+def _vector_list_text(column: Any) -> Any | None:
+    """a vector column given as a list of float32 or float64 as the Arrow ``string`` the hub casts, by Arrow alone (no
+    value read into Python); None where it is not such a column, or holds a value only today's text is sure to be
+    refused for exactly as today (:func:`_text_cast_array` then builds that text).
+
+    Each value is ``[`` + Arrow's cast of each float to text, joined by ``,``, + ``]``, a null vector a null. Not
+    today's text character for character (``1e-7`` for ``1e-07``, ``-0`` for ``-0.0``, ``1`` for ``1.0``, no space
+    after a comma), but the float4 pgvector stores for each number is the same: its ``vector_in`` reads each number
+    with ``strtof`` (decimal straight to float32, rounded to nearest) and skips whitespace around it; Arrow's float to
+    text is double-conversion's shortest round-trip text, closest to the value (``ToShortest`` for a float64,
+    ``ToShortestSingle`` for a float32), the same decimal value Python's ``repr`` gives a float64, and for a float32
+    a text whose nearest float32 is the value itself, as the float64 ``repr`` of that float32 is. Proven over the
+    awkward values and random ones by ``tests/unit/backends/test_vector_text_float4.py``.
+
+    Kept on today's text: a null inside a vector (``binary_join`` would make the whole vector null, where today sends
+    ``null`` and the database refuses the text), a NaN or an infinity (today's ``NaN``/``Infinity``), and a float64
+    past :data:`_FLOAT32_MAX` (refused out of range, the message quoting today's text): each such write is refused,
+    with the very text and message it is refused with today.
+
+    :param column: the column
+    :ptype column: pyarrow.Array | pyarrow.ChunkedArray
+    :return: the column as text, or None
+    :rtype: pyarrow.ChunkedArray | None
+    """
+    types = pa.types
+    arrow_type = column.type
+    large = types.is_large_list(arrow_type)
+    if not (types.is_list(arrow_type) or large or types.is_fixed_size_list(arrow_type)):
+        return None
+    value_type = arrow_type.value_type
+    if not (types.is_float32(value_type) or types.is_float64(value_type)):
+        return None
+    values = pc.list_flatten(column, memory_pool=_POOL)
+    usable = pc.is_finite(values, memory_pool=_POOL)
+    if types.is_float64(value_type):
+        within = pc.less_equal(pc.abs(values, memory_pool=_POOL), _FLOAT32_MAX, memory_pool=_POOL)
+        usable = pc.and_(usable, within, memory_pool=_POOL)
+    if values.null_count or not pc.all(usable, min_count=0, memory_pool=_POOL).as_py():
+        return None
+    texts = pa.large_list(pa.string()) if large else pa.list_(pa.string())
+    chunks: list[Any] = []
+    for start in range(0, len(column), _VECTOR_TEXT_ROWS):
+        joined = pc.binary_join(
+            pc.cast(column.slice(start, _VECTOR_TEXT_ROWS), texts, memory_pool=_POOL), ",", memory_pool=_POOL
+        )
+        framed = pc.binary_join_element_wise("[", joined, "]", "", memory_pool=_POOL)
+        chunks.extend(framed.chunks if isinstance(framed, pa.ChunkedArray) else [framed])
+    return pa.chunked_array(chunks, pa.string())
+
 
 def text_cast_type() -> Any:
     """the Arrow type a jsonb or vector column is carried as (:data:`WRITE_ARROW_JSON_VECTOR_FIELD`): ``string``, never
@@ -785,7 +843,11 @@ def _text_cast_array(column: Any, kind: str, loop: asyncio.AbstractEventLoop | N
     is ``None``. Blocking: run it on the build thread.
 
     By Arrow alone, no value read into Python: a column of nulls only; a vector given as text (``string``,
-    ``large_string``, ``string_view``, a dictionary of them), whose ``encode_vector`` is the text itself.
+    ``large_string``, ``string_view``, a dictionary of them), whose ``encode_vector`` is the text itself; a vector
+    given as a list of float32 or float64, whose text is Arrow's and stores the float4 today's does
+    (:func:`_vector_list_text`). Measured per 1,000 vectors of 1,024 float32, CPU (``process_time``), median of 7,
+    back to back on a busy machine (load 9-12; Apple M4, CPython 3.14, pyarrow 25, 2026-12-03): 124-130 ms, against
+    660 ms for the ``to_pylist`` and ``json.dumps`` of each it replaced; 61 ms at load 3.
 
     Every other column is read into Python and converted a value at a time, counted (:data:`_CONVERTED`), because no
     Arrow kernel gives the same text:
@@ -796,13 +858,9 @@ def _text_cast_array(column: Any, kind: str, loop: asyncio.AbstractEventLoop | N
       function, Apple M-series, CPython 3.14, 2026-12-03).
     - jsonb as a struct, list or map: the dict or list ``to_pylist`` gives, as ``save_rows`` sends it. Measured 6.3 ms
       per 1,000 such values.
-    - vector as a list of floats: ``json.dumps`` of the floats, Python's ``repr`` of each. Arrow's own cast of a float
-      to text is not that text (``1e-7`` for ``1e-07``, ``-0`` for ``-0.0``, ``1`` for ``1.0``), and pgvector's
-      ``strtof`` of a different text may land a different float32, so it is not used. Measured 643 ms of CPU per
-      1,000 vectors of 1,024 float32 (``to_pylist`` and ``json.dumps``, ~0.64 ms a vector, a turn looked at after
-      each; Apple M-series, CPython 3.14, 2026-12-03): the cost today's ``save_rows`` of the same rows pays too
-      (``arrow_python_rows`` and ``encode_vector``), here on the build thread taking turns with the loop. A caller
-      that hands vectors as text pays none of it.
+    - vector as a list of floats holding a null, a NaN or an infinity, or of a float64 past float32's range, or of
+      another number type: ``json.dumps`` of the floats, Python's ``repr`` of each, as today's ``save_rows`` sends it,
+      so the database refuses it as it does today.
 
     :param column: the column
     :ptype column: pyarrow.Array | pyarrow.ChunkedArray
@@ -825,6 +883,10 @@ def _text_cast_array(column: Any, kind: str, loop: asyncio.AbstractEventLoop | N
         types.is_string(arrow_type) or types.is_large_string(arrow_type) or types.is_string_view(arrow_type)
     ):
         return column if types.is_string(arrow_type) else pc.cast(column, pa.string(), memory_pool=_POOL)
+    if kind == _VECTOR:
+        text = _vector_list_text(column)
+        if text is not None:
+            return text
     turns = _Turns(loop)
     slow_path(_CONVERTED, len(column), f"a {kind} column given as {arrow_type} read and converted a value at a time")
     nested = types.is_list(arrow_type) or types.is_large_list(arrow_type) or types.is_fixed_size_list(arrow_type)
