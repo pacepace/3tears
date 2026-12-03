@@ -79,7 +79,7 @@ from threetears.core.shared_arrow import HandedTables, MappedSegment, SharedArro
 try:
     import pyarrow as pa
 
-    from threetears.core.arrow_keys import KeyPrefixError
+    from threetears.core.arrow_keys import PREFIX_WIDTH, KeyPrefixError, prefix_widths
 
     _PYARROW = True
 except ImportError:  # NOSILENT: the arrow extra is optional; a file set refuses without it, saying so
@@ -478,7 +478,8 @@ class FileSetWriter:
         :ptype reached: Mapping[str, str] | None
         :param cleared: table -> the key prefixes the version cleared from it, each a ``pyarrow.Table`` or
             :class:`SegmentRows` of the key's first ``k`` columns (any column order), one prefix a row, or of no
-            column (every row); None clears none
+            column (every row), or of several widths (``arrow_keys.prefix_table_schema``, a delta file's cleared
+            prefixes as ``delta_files.read_delta_key_rows`` answers them, given as they are); None clears none
         :ptype cleared: Mapping[str, Sequence[pyarrow.Table | SegmentRows]] | None
         :return: the version's record
         :rtype: FileSetVersion
@@ -659,12 +660,24 @@ def _check_cleared(spec: FileSetSpec, cleared: Mapping[str, Sequence[Any]]) -> d
     if not isinstance(cleared, Mapping):
         raise TypeError(f"file set {spec.set_name}/{spec.cut}: cleared maps a table to its prefixes")
     kept: dict[str, tuple[Any, ...]] = {}
-    for name, given in cleared.items():
-        if isinstance(given, (pa.Table, SegmentRows)) or not isinstance(given, Sequence):
+    for name, named in cleared.items():
+        if isinstance(named, (pa.Table, SegmentRows)) or not isinstance(named, Sequence):
             raise TypeError(
                 f"file set {spec.set_name}/{spec.cut}: table {name!r}'s cleared prefixes are a sequence of tables, "
-                "one a width"
+                "one a width or one of several widths"
             )
+        # a table of several widths (``arrow_keys.prefix_table_schema``: a delta file's cleared prefixes as
+        # ``read_delta_key_rows`` answers them, or a slice of them) is split into one a width here: a filter by the
+        # width and a select, no value respelled or cast
+        given = [
+            each
+            for prefixes in named
+            for each in (
+                prefix_widths(_arrow_of(prefixes))
+                if isinstance(_arrow_of(prefixes), pa.Table) and PREFIX_WIDTH in _arrow_of(prefixes).column_names
+                else (prefixes,)
+            )
+        ]
         for prefixes in given:
             _check_known(spec, {name: prefixes})
             key = spec.tables[name].key

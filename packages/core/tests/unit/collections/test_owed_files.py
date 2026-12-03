@@ -16,6 +16,7 @@ pa = pytest.importorskip("pyarrow")
 
 from threetears.core.collections.copy_follower import FollowedTable  # noqa: E402
 from threetears.core.collections.registry import CollectionRegistry  # noqa: E402
+from threetears.core.arrow_keys import PREFIX_WIDTH  # noqa: E402
 from threetears.core.collections.delta_files import read_delta_key_rows  # noqa: E402
 from threetears.core.collections.delta_list import (  # noqa: E402
     _decoded_entry,
@@ -273,7 +274,7 @@ async def test_the_owner_writes_an_owed_clear_reading_nothing_and_once(tmp_path:
 
     assert await recreator.confirm_owed(_TABLE, record) == "recreated"
     read = read_delta_key_rows(tmp_path / _OWED, state_column="race", table=_TABLE)
-    assert read.confirmed and read.prefixes == ({},) and read.rows.num_rows == 0
+    assert read.confirmed and read.prefixes.column(PREFIX_WIDTH).to_pylist() == [0] and read.rows.num_rows == 0
     assert fold.told == [("confirmed", _OWED, token)]
     assert await recreator.confirm_owed(_TABLE, record) == "present", "idempotent: a confirmed file is left as it is"
     assert _NoL3.statements == 0 and len(fold.told) == 1
@@ -295,7 +296,7 @@ async def test_the_owner_writes_an_owed_keys_file_from_every_record_s_listed_key
 
     assert await recreator.confirm_owed(_TABLE, first) == "recreated"
     read = read_delta_key_rows(tmp_path / _OWED, state_column="race", table=_TABLE)
-    assert read.confirmed and read.keys_only and read.prefixes == ()
+    assert read.confirmed and read.keys_only and read.prefixes.num_rows == 0
     assert read.rows.num_rows == 2_000 and read.rows.schema.field("geo_id").type == pa.int64()
     assert fold.told == [("keys_confirmed", _OWED, first.token)]
     assert _NoL3.statements == 0
@@ -358,7 +359,7 @@ async def test_an_owed_clear_past_the_log_is_written_from_its_list_entry_alone(t
     finally:
         await workers.close()
     read = read_delta_key_rows(tmp_path / _OWED, state_column="race", table=_TABLE)
-    assert read.confirmed and read.prefixes == ({},)
+    assert read.confirmed and read.prefixes.column(PREFIX_WIDTH).to_pylist() == [0]
 
 
 # --- C: every reader waits on an owed reset, keeping what it holds, then applies it from the file ---------------------

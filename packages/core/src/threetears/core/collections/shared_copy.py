@@ -141,6 +141,7 @@ from threetears.core.arrow_keys import (
     PartNotInKeyOrderError,
     SplicedOrder,
     canonical_texts,
+    checked_prefixes,
     key_codes,
     last_rows,
     merged_order,
@@ -173,6 +174,7 @@ from threetears.core.collections.copy_parts import (
     is_pack,
     pack_name,
     part_name,
+    part_scope,
     parts_of_keys,
     shape_mismatch,
     tier_of,
@@ -323,6 +325,12 @@ KEYED_READ_TABLES: Final = ("__keyed_keys", "rows", "absent")
 #: names of its answer's tables in the job's result: the groups' rows, which prefix each run answers, then the prefixes
 #: matching nothing
 KEYED_PREFIX_TABLES: Final = ("__keyed_prefixes", "rows", "runs", "absent")
+
+#: a locator read's answer's columns after the locator column (:attr:`KeyedRead.located`): the part holding a value's
+#: rows (its scope's part name, ``copy_parts.part_name``), and the scope value that part holds (its text, null for a
+#: hashed part name: compare ``part_name(scope)`` with the part then)
+_LOCATED_PART: Final = "part"
+_LOCATED_SCOPE: Final = "scope"
 
 #: the highest level a tier merge names: a tier's name holds its level, and the store takes a part name of 128
 #: characters at most (``copy_parts.tier_part``: a scope's name of 96 and 30 more for levels under 100)
@@ -1187,7 +1195,8 @@ def keyed_version_prefix_rows(
     :raises LookupError: when the version holds no such table in parts
     """
     files, schema = _keyed_table(root, version, rule)
-    asked = set(prefixes.column_names)
+    # the columns the prefixes name, a width-tagged table's (a file's cleared prefixes of one width) its width's alone
+    asked = set(checked_prefixes(prefixes, rule.key, schema, casts).column_names)
     located = rule.locator is not None and rule.scope_column not in asked and rule.locator in asked
     return keyed_prefix_rows(
         _parts_of(files, rule.table),
@@ -1326,6 +1335,12 @@ class KeyedRead:
         (``lent``), by its name there; several reads may ask by one
     :ivar prefix: a range read: ``keys`` holds prefixes (the key's first ``k`` columns) and every row of each group is
         answered (:func:`keyed_version_prefix_rows`); False for exact keys (:func:`keyed_version_rows`)
+    :ivar located: a locator read: ``keys`` holds values of the rule's locator column (a key column naming one scope
+        value, for a table keyed without its scope column), and each value's part is answered from the version's
+        locator index alone (:func:`_version_located`), no data part mapped and no data row read: ``{name}.rows`` one
+        row a value the copy holds, in the order asked (the locator column as asked; ``part``, the part holding the
+        value's rows, its scope's part name; ``scope``, the scope value that part holds, null for a hashed part name), ``{name}.absent`` the values it never held (the locator column as asked). Not with
+        ``prefix``; only for a rule that has a locator
     :ivar columns: the columns answered; None for every column
     :ivar casts: each key column's SQL type, ``(column, type)`` pairs, as ``keyed_parts.keyed_rows``
     :ivar key_columns: the columns of ``keys`` asked by, selected in the worker without a copy, so a lent table
@@ -1339,12 +1354,23 @@ class KeyedRead:
     columns: tuple[str, ...] | None = None
     casts: tuple[tuple[str, str], ...] = ()
     key_columns: tuple[str, ...] | None = None
+    located: bool = False
 
     def __post_init__(self) -> None:
         if not self.name or _ANSWER_SEPARATOR in self.name or not plain_name(_answer_table(self.name, "absent")):
             raise ValueError(
                 f"a keyed read's name is a plain store name without {_ANSWER_SEPARATOR!r}, short enough to carry its "
                 f"answer's table names: {self.name!r}"
+            )
+        if self.located and (self.prefix or self.rule.locator is None or not self.rule.split):
+            raise ValueError(
+                f"keyed read {self.name!r}: a locator read asks a split table's locator values ({self.rule.table} has "
+                f"locator {self.rule.locator!r}), and is no range read"
+            )
+        if self.located and self.rule.locator in (_LOCATED_PART, _LOCATED_SCOPE):
+            raise ValueError(
+                f"keyed read {self.name!r}: the locator column {self.rule.locator!r} is a name the answer's own "
+                "columns take"
             )
 
 
@@ -1675,7 +1701,11 @@ def _answered_read(
     """one read's answer's tables by their result names, and what it cost."""
     casts = dict(read.casts)
     rows_name, absent_name = KEYED_READ_TABLES[1], KEYED_READ_TABLES[2]
-    if read.prefix:
+    if read.located:
+        placed = _version_located(root, version, read.rule, asked)
+        tables = {rows_name: placed.rows, absent_name: placed.absent}
+        counts = placed.counts
+    elif read.prefix:
         ranged = keyed_version_prefix_rows(root, version, read.rule, asked, columns=read.columns, casts=casts)
         tables = {rows_name: ranged.rows, KEYED_PREFIX_TABLES[2]: ranged.runs, absent_name: ranged.absent}
         counts = ranged.counts
@@ -1684,6 +1714,54 @@ def _answered_read(
         tables = {rows_name: exact.rows, absent_name: exact.absent}
         counts = exact.counts
     return {_answer_table(read.name, table): rows for table, rows in tables.items()}, counts
+
+
+@dataclass(frozen=True, slots=True)
+class _LocatorAnswer:
+    """a locator read's answer (:func:`_version_located`): the values held with their parts, the values never held,
+    and what finding them cost."""
+
+    rows: pa.Table
+    absent: pa.Table
+    counts: KeyedCounts
+
+
+def _version_located(root: str, version: str, rule: PartRule, asked: pa.Table) -> _LocatorAnswer:
+    """each asked locator value's part in ``version``, from the table's locator index alone (its ``__located__`` parts,
+    each a scope's values in value order): the version's manifest read for its file names, the locator parts mapped
+    and searched by value (``keyed_parts.located_values``: at most ``ceil(log2(rows + 1)) + 1`` values compared a
+    value a locator part searched, a value no longer searched once found, a value in one part at most), and no data
+    part mapped. Blocking and CPU: in a worker (:func:`keyed_reads_job`), the version leased.
+
+    **Why** (reports' clear of one race, study of unknown keys 2026-12-02, "Cause 1"): a change that cleared a race and
+    wrote nothing back holds no key of it, so its reader could not tell the race's state and filed the clear in every
+    cut (about 53 files for one race). The copy's locator still places the race: this read answers it by key, inside
+    the reader's one keyed-reads job.
+
+    :raises LookupError: when the version holds no such table in parts
+    :raises MisshapenTableError: when it holds the table's parts and no locator part
+    :raises KeyError: when the asked table lacks the locator column
+    """
+    assert rule.locator is not None  # noqa: S101 -- KeyedRead refuses a locator read of a rule with none
+    files = version_files(root, version)
+    if file_name(rule.table, "") not in files:
+        raise LookupError(f"the copy's version {version} holds no table {rule.table!r} in parts")
+    values = asked.select([rule.locator])
+    located = _located_parts(files, rule.table)
+    held = _parts_of(files, rule.table)
+    if held and not located:
+        raise MisshapenTableError(rule, f"no locator part, where it holds {len(held)} parts")
+    found: LocatedValues = located_values(rule, values, located)
+    names = found.names
+    hit = pc.is_valid(names)
+    parts = names.filter(hit)
+    # a part name a distinct name (a few: one a scope found), its scope from the name (copy_parts.part_scope)
+    encoded = pc.dictionary_encode(parts)
+    scopes = pa.array([part_scope(name) for name in encoded.dictionary.to_pylist()], pa.string()).take(encoded.indices)
+    rows = values.filter(hit).append_column(_LOCATED_PART, parts).append_column(_LOCATED_SCOPE, scopes)
+    absent = values.filter(pc.invert(hit))
+    counts = KeyedCounts(0, 0, 0, located=found.compared, entries=rows.num_rows)
+    return _LocatorAnswer(rows=rows, absent=absent, counts=counts)
 
 
 def _stepped(step: KeyedStep, answer: object) -> Mapping[str, pa.Table]:

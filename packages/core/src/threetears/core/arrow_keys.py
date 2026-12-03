@@ -46,6 +46,7 @@ __all__ = [
     "KeyPrefixError",
     "KeysAt",
     "MergedOrder",
+    "PREFIX_WIDTH",
     "PartNotInKeyOrderError",
     "PrefixesAt",
     "SplicedOrder",
@@ -58,6 +59,8 @@ __all__ = [
     "last_rows",
     "merged_order",
     "prefix_rows",
+    "prefix_table_schema",
+    "prefix_widths",
     "rows_at_keys",
     "rows_at_prefixes",
     "rows_named",
@@ -789,6 +792,74 @@ class KeyPrefixError(ValueError):
     refused, never answered as matching nothing."""
 
 
+#: the column of a table of key prefixes of several widths (:func:`prefix_table_schema`): how many of the key's leading
+#: columns each prefix names. 0 is the empty prefix: every key of the table (a reset)
+PREFIX_WIDTH: Final = "_3tears_prefix_width"
+
+
+def prefix_table_schema(key: Sequence[pa.Field]) -> pa.Schema:
+    """the declared schema of key prefixes of any width, one a row: each key column, in key order, typed as the table
+    holds it and nullable, then :data:`PREFIX_WIDTH` (``int32``, never null). A prefix of width ``k`` holds the key's
+    first ``k`` columns' values and a null in every column after them, so a value of a named column is never told
+    from an unnamed one by a null: the width says it.
+
+    **Why** (a delta file's cleared prefixes, 2026-12-03): a file clears prefixes of several widths at once (a state's
+    part, a run's markers, the empty prefix of a reset); answered as text dicts, every reader converted them itself.
+    One typed table carries them all; :func:`prefix_widths` splits it by width into the form a range read
+    (:func:`rows_at_prefixes`) and a file set's clear (``FileSetWriter.write_version(cleared=)``) take.
+
+    :param key: the key's columns, in key order, each typed as the table holds it
+    :ptype key: Sequence[pa.Field]
+    :return: the schema
+    :rtype: pa.Schema
+    """
+    return pa.schema(
+        [*(field.with_nullable(True) for field in key), pa.field(PREFIX_WIDTH, pa.int32(), nullable=False)]
+    )
+
+
+def prefix_widths(prefixes: pa.Table) -> tuple[pa.Table, ...]:
+    """a table of key prefixes of several widths (:func:`prefix_table_schema`), one table a width, widths ascending:
+    width ``k``'s prefixes in their order, of the key's first ``k`` columns alone (a filter by the width, then a select:
+    no value respelled or cast). Width 0, the empty prefix, is a table of no column holding its rows (every key of the
+    table). A table without :data:`PREFIX_WIDTH` is one width already and is answered as it is. Arrow compute over the
+    prefixes (a few a change), never a Python object a prefix.
+
+    :param prefixes: the prefixes
+    :ptype prefixes: pa.Table
+    :return: each width's prefixes
+    :rtype: tuple[pa.Table, ...]
+    """
+    if PREFIX_WIDTH not in prefixes.column_names:
+        return (prefixes,)
+    key = [column for column in prefixes.column_names if column != PREFIX_WIDTH]
+    widths = prefixes.column(PREFIX_WIDTH)
+    found: list[pa.Table] = []
+    for width in sorted(pc.unique(widths).to_pylist()):
+        rows = prefixes.filter(pc.equal(widths, pa.scalar(width, pa.int32())))
+        found.append(rows.select(key[:width]))
+    return tuple(found)
+
+
+def _of_one_width(prefixes: pa.Table) -> pa.Table:
+    """key prefixes as a range read takes them: a table without :data:`PREFIX_WIDTH` as it is; one with it (a table of
+    :func:`prefix_table_schema`, one width's slice of a file's cleared prefixes) as its width's leading columns, a
+    select. A width-tagged table of several widths, or of the empty prefix, names no one leading slice.
+
+    :raises KeyPrefixError: for several widths, or the empty prefix
+    """
+    if PREFIX_WIDTH not in prefixes.column_names:
+        return prefixes
+    key = [column for column in prefixes.column_names if column != PREFIX_WIDTH]
+    widths = pc.unique(prefixes.column(PREFIX_WIDTH)).to_pylist()
+    if len(widths) > 1 or (widths and widths[0] < 1):
+        raise KeyPrefixError(
+            f"a range read asks prefixes of one width of at least one column, got widths {sorted(widths)}: split them "
+            "with prefix_widths (the empty prefix is every row, never a range read)"
+        )
+    return prefixes.select(key[: widths[0] if widths else 1])
+
+
 def checked_prefixes(
     prefixes: pa.Table, key: Sequence[str], schema: pa.Schema, casts: Mapping[str, str] = EMPTY
 ) -> pa.Table:
@@ -800,7 +871,7 @@ def checked_prefixes(
     through the part and could only be found by reading it all, which this read never does.
 
     :param prefixes: the asked prefixes, one a row: values for the key's first ``k`` columns (any column order), no
-        other column
+        other column; or one width's prefixes of :func:`prefix_table_schema` (its :data:`PREFIX_WIDTH` saying ``k``)
     :ptype prefixes: pa.Table
     :param key: the key's columns, in key order
     :ptype key: Sequence[str]
@@ -815,6 +886,7 @@ def checked_prefixes(
     """
     if not key:
         raise KeyPrefixError("a key names at least one column")
+    prefixes = _of_one_width(prefixes)
     asked = list(prefixes.column_names)
     width = len(asked)
     if not width or width > len(key) or set(asked) != set(key[:width]):

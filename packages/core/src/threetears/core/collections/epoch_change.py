@@ -1358,7 +1358,7 @@ def delta_range_keys(span: DeltaFileRange, reads: Mapping[str, DeltaKeyRows]) ->
             return DeltaRangeKeys(
                 outcome="wait", why=OWED_WAIT if record.owed is not None else UNCONFIRMED_WAIT, token=record.token
             )
-        if record.reset and (record.file is None or read is None or {} not in read.prefixes):
+        if record.reset and (record.file is None or read is None or not read.clears_table):
             if record.file is not None and read is None:
                 return DeltaRangeKeys(outcome="unknown", why="file_unread", token=record.token)
             # an older writer's reset, naming no file (or a file that does not say the clear): its keys are nowhere
@@ -1369,7 +1369,7 @@ def delta_range_keys(span: DeltaFileRange, reads: Mapping[str, DeltaKeyRows]) ->
             return DeltaRangeKeys(outcome="unknown", why="file_unread", token=record.token)
         if read.recreated_partial:
             return DeltaRangeKeys(outcome="unknown", why="recreated_partial", token=record.token)
-        if record.whole_table and not read.prefixes:
+        if record.whole_table and not read.prefixes.num_rows:
             return DeltaRangeKeys(outcome="unknown", why="unnamed_reach", token=record.token)
     return DeltaRangeKeys(outcome="known")
 

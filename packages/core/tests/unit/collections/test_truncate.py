@@ -34,6 +34,7 @@ import threetears.core
 from threetears.core.backends.protocol import DurableStore, TruncatingStore
 from threetears.core.cache.sqlite import SQLiteBackend
 from threetears.core.collections import WRITE_GENERATION, CollectionRegistry
+from threetears.core.arrow_keys import PREFIX_WIDTH
 from threetears.core.collections.delta_files import read_delta_key_rows
 from threetears.core.collections.generation import GenerationVerdict
 from threetears.core.collections.schema_backed import (
@@ -571,7 +572,7 @@ async def test_an_opted_in_tables_reset_names_a_clear_only_file_and_a_failed_one
     ((reason, name),) = source.files
     assert reason == "reset" and name is not None
     read = read_delta_key_rows(tmp_path / name, state_column="id", table="lsf_results")
-    assert read.prefixes == ({},) and read.rows.num_rows == 0
+    assert read.prefixes.column(PREFIX_WIDTH).to_pylist() == [0] and read.rows.num_rows == 0
 
     store.lost_reply = DataLayerUnavailableError("l3.truncate: no reply")
     with pytest.raises(DataLayerUnavailableError, match="no reply"):

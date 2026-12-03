@@ -840,9 +840,9 @@ async def test_a_file_lacking_a_key_its_record_names_is_recreated_and_the_copy_r
 _RECREATED = b"threetears.delta.recreated"
 
 
-def _moved(path: Path, state_column: str = "state") -> tuple[list[dict[str, Any]], tuple[dict[str, str], ...]]:
+def _moved(path: Path, state_column: str = "state") -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
     read = delta_files.read_delta_key_rows(path, state_column=state_column)
-    return read.rows.to_pylist(), read.prefixes
+    return read.rows.to_pylist(), read.prefixes.to_pylist()
 
 
 def _schema_metadata(path: Path) -> dict[bytes, bytes]:
@@ -873,7 +873,7 @@ async def test_a_recreated_file_names_the_originals_keys_deletes_and_prefixes_wh
             {"state": "VA", "geo_id": 9, "_3tears_deleted": True},
         ]
     )
-    assert after_prefixes == before_prefixes == ()
+    assert after_prefixes == before_prefixes == []
     recreated = _schema_metadata(_volume / original)
     assert _RECREATED not in metadata, "an original carries no recreate mark"
     assert set(recreated) == set(metadata) | {_RECREATED}, "the recreate mark is the only metadata added"
@@ -888,7 +888,7 @@ async def test_a_recreated_file_names_the_originals_keys_deletes_and_prefixes_wh
     load.rows([_row("IL", 100, 1, "new")], list(_NAMES))
     loaded = write_delta_file(_volume, load, "load")
     loaded_before = _moved(_volume / loaded)
-    assert loaded_before[1] == ({"state": "IL"},)
+    assert loaded_before[1] == [{"state": "IL", "geo_id": None, "_3tears_prefix_width": 1}]
     epoch = world.log.cleared(_RESULTS, [{"state": "IL"}], loaded)
     (_volume / loaded).unlink()
     assert await world.recreator.recreate(_RESULTS, loaded, epoch) == "recreated"

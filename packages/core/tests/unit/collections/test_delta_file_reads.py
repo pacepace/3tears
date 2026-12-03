@@ -35,6 +35,7 @@ import pytest
 pa = pytest.importorskip("pyarrow")
 pa_ipc = pytest.importorskip("pyarrow.ipc")
 
+from threetears.core.arrow_keys import PREFIX_WIDTH, prefix_table_schema, prefix_widths  # noqa: E402
 from threetears.core.collections.delta_files import (  # noqa: E402
     DeltaFileUnreadableError,
     DeltaKeyRows,
@@ -288,7 +289,10 @@ def test_the_keys_read_answers_each_rows_key_state_and_delete_flag_typed_in_the_
         {"state": "VA", "geo_id": 2, "_3tears_deleted": True},
         {"state": "VA", "geo_id": 9, "_3tears_deleted": True},
     ]
-    assert read.prefixes == ()
+    assert read.prefixes.num_rows == 0
+    assert read.prefixes.schema == prefix_table_schema(
+        [read.rows.schema.field("state"), read.rows.schema.field("geo_id")]
+    )
 
 
 def test_a_table_keyed_without_its_state_has_its_deletes_state_from_the_scope_column(tmp_path: Path) -> None:
@@ -344,8 +348,52 @@ def test_the_keys_read_answers_the_files_prefix_clears_and_pickles_for_a_worker(
     delta.rows([_row("IL", 100, 1)], ["state", "geo_id", "votes"])
     name = write_delta_file(tmp_path, delta, "load")
     read = read_delta_key_rows(tmp_path / name, state_column="state", table=_T)
-    assert read.prefixes == ({"state": "IL"},)
+    assert read.prefixes.to_pylist() == [{"state": "IL", "geo_id": None, PREFIX_WIDTH: 1}]
     assert pickle.loads(pickle.dumps(read)) == read  # noqa: S301 - the test's own bytes
+
+
+def test_the_keys_read_answers_cleared_prefixes_as_typed_arrow_of_their_widths(tmp_path: Path) -> None:
+    """Flips if the cleared prefixes come back as text dicts (every reader converted them itself, and a dict a prefix
+    crossed a function boundary), a key column's value is not typed as the file holds the column (``7`` the integer,
+    never ``"7"``), a prefix's width is lost (a null past it read as a value), or the bytes on disk change (the
+    metadata still names each prefix as its texts, so no reader or writer of either side must upgrade first)."""
+    delta = TableDelta(name=_T, types=_TYPES, key=("state", "geo_id"))
+    delta.clears([{"state": "IL"}, {"state": "VA", "geo_id": 7}])
+    delta.rows([_row("IL", 100, 1)], ["state", "geo_id", "votes"])
+    name = write_delta_file(tmp_path, delta, "two-widths")
+    read = read_delta_key_rows(tmp_path / name, state_column="state", table=_T)
+    assert read.prefixes.schema == pa.schema(
+        [
+            pa.field("state", pa.string()),
+            pa.field("geo_id", pa.int64()),
+            pa.field(PREFIX_WIDTH, pa.int32(), nullable=False),
+        ]
+    )
+    assert read.prefixes.to_pylist() == [
+        {"state": "IL", "geo_id": None, PREFIX_WIDTH: 1},
+        {"state": "VA", "geo_id": 7, PREFIX_WIDTH: 2},
+    ]
+    one, two = prefix_widths(read.prefixes)
+    assert one.to_pylist() == [{"state": "IL"}] and two.to_pylist() == [{"state": "VA", "geo_id": 7}]
+    # the format on disk is the one every released reader reads: each prefix its key columns' texts, unchanged
+    schema = pa_ipc.open_file(pa.BufferReader((tmp_path / name).read_bytes()[: -(32 + len(b"3tsha256"))])).schema
+    assert schema.metadata[b"threetears.delta.prefixes"] == b'[{"state": "IL"}, {"state": "VA", "geo_id": "7"}]'
+    assert schema.metadata[b"threetears.delta.format"] == b"4"
+    whole = read_delta_table(tmp_path / name, table=_T)
+    assert whole.prefixes.equals(read.prefixes)
+
+
+def test_a_cleared_prefix_of_an_instant_and_a_boolean_reads_typed(tmp_path: Path) -> None:
+    """Flips if a prefix's text is not cast to its column's type: an instant (a ``date_`` key column, typed as a UTC
+    timestamp in the file) read as its ISO text, a boolean as ``"True"``."""
+    at = datetime(2026, 11, 3, 21, 45, 0, 125_000, tzinfo=UTC)
+    types = {"open": pa.bool_(), "date_at": pa.timestamp("us", tz="UTC"), "votes": pa.int64()}
+    delta = TableDelta(name=_T, types=types, key=("open", "date_at"))
+    delta.clears([{"open": True, "date_at": at}])
+    name = write_delta_file(tmp_path, delta, "instant")
+    read = read_delta_key_rows(tmp_path / name, state_column=None, table=_T)
+    assert read.prefixes.schema.field("date_at").type == pa.timestamp("us", tz="UTC")
+    assert read.prefixes.to_pylist() == [{"open": True, "date_at": at, PREFIX_WIDTH: 2}]
 
 
 def test_the_keys_read_refuses_a_bad_trailer_another_tables_file_and_a_missing_state_column(tmp_path: Path) -> None:
@@ -507,7 +555,7 @@ def test_a_reset_then_three_rows_is_a_file_saying_the_clear_and_the_three_keys(t
     prefix) and then exactly the keys the reset's transaction wrote: a reader would keep the old table's rows, or miss
     one written after the clear."""
     read = read_delta_key_rows(tmp_path / _reset_file(tmp_path, "reset", _AFTER_RESET), state_column="state", table=_T)
-    assert read.prefixes == ({},)
+    assert read.prefixes.to_pylist() == [{"state": None, "geo_id": None, PREFIX_WIDTH: 0}]
     assert read.rows.to_pylist() == [
         {"state": "IL", "geo_id": 7, "_3tears_deleted": False},
         {"state": "OH", "geo_id": 2, "_3tears_deleted": False},

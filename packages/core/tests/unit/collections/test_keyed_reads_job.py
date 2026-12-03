@@ -9,6 +9,7 @@ row. Every contract here is counted (jobs, hand-offs, bytes handed, result slots
 
 from __future__ import annotations
 
+import math
 from collections.abc import Mapping, Sequence
 from pathlib import Path
 
@@ -19,7 +20,7 @@ import pytest
 
 from packages.core.tests.unit.collections import keyed_steps
 from threetears.core.arrow_keys import KeyPrefixError
-from threetears.core.collections.copy_parts import PartRule
+from threetears.core.collections.copy_parts import PartRule, part_name
 from threetears.core.collections.keyed_parts import MisshapenTableError
 from threetears.core.collections.shared_copy import (
     KEYED_PREFIX_TABLES,
@@ -34,6 +35,7 @@ from threetears.core.collections.shared_copy import (
     keyed_prefix_rows_job,
     keyed_reads_job,
     keyed_rows_job,
+    held_parts,
 )
 from threetears.core.shared_arrow import JobResult, SegmentGoneError, SharedArrowPool, SharedArrowStore
 
@@ -499,3 +501,185 @@ class TestAStepIsNamedAndPlain:
         for bad in ("", "a.b", "a/b", "x" * 128):
             with pytest.raises(ValueError, match="plain store name"):
                 KeyedRead(bad, BY_STATE, "keys")
+
+
+# -- a locator read: which part holds a locator value ----------------------------------------------------------------
+
+#: the night's size: 1,000,000 rows, a race's 40 rows in one of 51 states
+_NIGHT = 1_000_000
+_RACE_ROWS = 40
+_RACE_STATES = tuple(f"P{n:02d}" for n in range(51))
+RACES = pa.schema(
+    [
+        pa.field("race", pa.int64()),
+        pa.field("state", pa.string()),
+        pa.field("item", pa.int64()),
+        pa.field("votes", pa.int64()),
+    ]
+)
+#: keyed by race without its state: the race is the locator, one state a race
+BY_RACE = PartRule("results", ("race", "item"), scope_column="state", locator="race")
+#: five races asked: the first, the last and three between
+_RACES_ASKED = (0, 7, 12_345, 20_000, _NIGHT // _RACE_ROWS - 1)
+
+
+def _race_state(race: int) -> str:
+    return _RACE_STATES[race % len(_RACE_STATES)]
+
+
+@pytest.fixture(scope="module")
+def night() -> pa.Table:
+    """the night's rows, built in a sync fixture, never on a test's event loop: an item a row, a race its 40 items,
+    each race's state its number's remainder by 51."""
+    at = np.arange(_NIGHT, dtype=np.int64)
+    race = at // _RACE_ROWS
+    return pa.table(
+        {
+            "race": pa.array(race, pa.int64()),
+            "state": pa.array(np.array(_RACE_STATES)[race % len(_RACE_STATES)], pa.string()),
+            "item": pa.array(at, pa.int64()),
+            "votes": pa.array(at % 7, pa.int64()),
+        },
+        schema=RACES,
+    )
+
+
+def _races(*races: int | None) -> pa.Table:
+    return pa.table({"race": pa.array(list(races), pa.int64())})
+
+
+class TestALocatorReadAnswersEachValuesPart:
+    async def test_five_races_at_night_size_read_five_locator_entries_and_no_row(
+        self, store: SharedArrowStore, night: pa.Table
+    ) -> None:
+        """Flips if "which part holds this race" reads a data part or row (the 1,000,000 rows), searches a locator
+        part past its ``log2`` bound, or answers a race's part wrong: 5 races asked, 5 locator entries taken, each
+        answered its part and state, 0 data parts mapped, 0 data rows taken, 0 key values compared. The copy is a
+        shared-Arrow store: no L3 exists on this path to read.
+
+        Before: no keyed read answered a locator value's part; a reader whose change held no key of a cleared race
+        filed the clear in every cut (reports, study of unknown keys 2026-12-02, "Cause 1")."""
+        backend = SharedCopyBackend(store, {"results": RACES}, {"results": BY_RACE})
+        pool = _pool(store)
+        try:
+            await backend.apply([ChangePage(ROWS, "results", night)], whole={"results"})
+            current = store.current
+            assert current is not None
+            located = held_parts(store.root, current.name, "__located__results")
+            assert len(located) == len(_RACE_STATES)
+            bound = 0
+            for path in located.values():
+                with pa.memory_map(str(path)) as source:
+                    held = pa.ipc.open_file(source).read_all().num_rows
+                bound += math.ceil(math.log2(held + 1)) + 1
+            with store.lease(current.name):
+                done = await pool.run(
+                    keyed_reads_job,
+                    str(store.root),
+                    current.name,
+                    (KeyedRead("where", BY_RACE, "races", located=True),),
+                    read=False,
+                    tables={"races": _races(*_RACES_ASKED)},
+                    result_bytes=_RESULT_BYTES,
+                )
+            try:
+                tables = _tables(done)
+                rows, absent = tables["where.rows"], tables["where.absent"]
+                assert rows.schema == pa.schema(
+                    [pa.field("race", pa.int64()), pa.field("part", pa.string()), pa.field("scope", pa.string())]
+                )
+                assert rows.to_pylist() == [
+                    {"race": race, "part": _race_state(race), "scope": _race_state(race)} for race in _RACES_ASKED
+                ]
+                assert absent.num_rows == 0
+                counts = done.value.answer("where").counts
+                assert counts is not None
+                assert counts.entries == len(_RACES_ASKED), "a locator entry a value asked"
+                assert (counts.parts_mapped, counts.taken, counts.compared, counts.sampled) == (0, 0, 0, 0)
+                assert 0 < counts.located <= len(_RACES_ASKED) * bound, (counts.located, len(_RACES_ASKED) * bound)
+            finally:
+                _close(done)
+        finally:
+            await pool.close()
+            await backend.close()
+
+    async def test_a_value_never_held_answers_absent_typed_beside_a_read_and_a_step_in_one_job(
+        self, store: SharedArrowStore
+    ) -> None:
+        """Flips if a race the copy never held (or a null) is answered a part, or answered absent untyped, or the
+        locator read cannot run beside another table's read and a step in one job: the step files each cleared race
+        under the state the copy held it in, a never-held race under none, in the read's worker."""
+        rows = pa.table(
+            {
+                "race": pa.array([1, 1, 2, 9], pa.int64()),
+                "state": pa.array(["VA", "VA", "e x", "OH"], pa.string()),
+                "item": pa.array([10, 11, 20, 90], pa.int64()),
+                "votes": pa.array([1, 2, 3, 4], pa.int64()),
+            },
+            schema=RACES,
+        )
+        backend = SharedCopyBackend(store, {"results": RACES, "votes": SCHEMA}, {"results": BY_RACE, "votes": BY_STATE})
+        pool = _pool(store)
+        try:
+            await backend.apply(
+                [ChangePage(ROWS, "results", rows), ChangePage(ROWS, "votes", _state_rows("S02", 40))],
+                whole={"results", "votes"},
+            )
+            current = store.current
+            assert current is not None
+            reads = (
+                KeyedRead("where", BY_RACE, "races", located=True),
+                KeyedRead("votes", BY_STATE, "keys"),
+            )
+            given = {"races": _races(9, 404, 2, None), "keys": _keys(_key("S02", 3))}
+            with store.lease(current.name):
+                plain = await pool.run(
+                    keyed_reads_job,
+                    str(store.root),
+                    current.name,
+                    reads,
+                    read=False,
+                    tables=given,
+                    result_bytes=_RESULT_BYTES,
+                )
+                jobs = pool.jobs
+                stepped = await pool.run(
+                    keyed_reads_job,
+                    str(store.root),
+                    current.name,
+                    reads,
+                    (),
+                    KeyedStep.of(keyed_steps.clears_by_scope, "where", "race"),
+                    read=False,
+                    tables=given,
+                    result_bytes=_RESULT_BYTES,
+                )
+                assert pool.jobs - jobs == 1
+            try:
+                tables = _tables(plain)
+                assert tables["where.rows"].to_pylist() == [
+                    {"race": 9, "part": "OH", "scope": "OH"},
+                    {"race": 2, "part": part_name("e x"), "scope": "e x"},
+                ]
+                assert tables["where.absent"].schema == pa.schema([pa.field("race", pa.int64())])
+                assert tables["where.absent"].to_pylist() == [{"race": 404}, {"race": None}]
+                assert tables["votes.rows"].num_rows == 1
+                assert _tables(stepped)["filed"].to_pylist() == [
+                    {"race": 9, "scope": "OH"},
+                    {"race": 2, "scope": "e x"},
+                    {"race": 404, "scope": None},
+                    {"race": None, "scope": None},
+                ]
+            finally:
+                _close(plain, stepped)
+        finally:
+            await pool.close()
+            await backend.close()
+
+    def test_a_locator_read_of_a_rule_without_a_locator_or_as_a_range_read_is_refused(self) -> None:
+        """Flips if a locator read is accepted for a table that has no locator (no part could be named) or as a range
+        read: refused where the read is made, before any job."""
+        with pytest.raises(ValueError, match="locator"):
+            KeyedRead("where", BY_STATE, "races", located=True)
+        with pytest.raises(ValueError, match="locator"):
+            KeyedRead("where", BY_RACE, "races", located=True, prefix=True)

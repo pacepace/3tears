@@ -54,10 +54,12 @@ the commit, so such a table is refused where it opts in
 replaces every row under a key prefix, and a delete of gone runs (``delete_prefixes``) removes every row under one;
 L3 deletes those rows by prefix, and the writer cannot list them without reading L3. So the file names each prefix
 (:attr:`TableDelta.prefixes`, the file's :data:`_PREFIXES_METADATA`): the leading key columns and their values as
-text (:func:`_prefix_text`). A copy and the fold apply such a file as L3 took it: every row they hold under each prefix
-leaves first, then the file's rows and delete markers are applied. Same result as L3, no L3 read, no delete marker a
-row. A reset names the one empty prefix, ``{}``, the whole table (:meth:`TableDelta.clears_table`): its file is the
-clear, then the rows its transaction wrote after it.
+text (:func:`_prefix_text`). Every reader answers them typed (:func:`file_prefixes`: one table, each key column typed
+as the file holds it, the prefix's width beside them, ``arrow_keys.prefix_table_schema``), never as text dicts. A copy
+and the fold apply such a file as L3 took it: every row they hold under each prefix leaves first, then the file's rows
+and delete markers are applied. Same result as L3, no L3 read, no delete marker a row. A reset names the one empty
+prefix, ``{}``, the whole table (:meth:`TableDelta.clears_table`; width 0 as read): its file is the clear, then the
+rows its transaction wrote after it.
 
 **Saved before the commit, under a unique name, atomically.** The file is written under a temporary name in its
 table's directory, flushed to disk, then renamed to its own name, and the directory flushed: a reader that opens the
@@ -101,6 +103,8 @@ try:
     import pyarrow.ipc as pa_ipc
     import pyarrow.parquet as pa_parquet
 
+    from threetears.core.arrow_keys import PREFIX_WIDTH, distinct_keys, prefix_table_schema, prefix_widths
+
     _PYARROW = True
 except ImportError:  # NOSILENT: the snapshot extra is optional; a delta file refuses without it, saying so
     _PYARROW = False
@@ -125,6 +129,7 @@ __all__ = [
     "delta_file_version",
     "delta_files_root",
     "entity_key_batch",
+    "file_prefixes",
     "fold_delta_tables",
     "in_key_order",
     "is_keys_only",
@@ -1020,8 +1025,9 @@ def _build_keys_file_table(
         raise ValueError(f"{name}: the keys lack key column {missing[0]!r}")
     typed = pa.table({column: keys.column(column).cast(kind) for column, kind in key_types.items()})
     if typed.num_rows:
-        # each key once, in key order: the order an ordinary file's rows are in, and nothing a reader must sort
-        typed = typed.group_by(list(key), use_threads=False).aggregate([]).sort_by([(c, "ascending") for c in key])
+        # each key once, in key order: the order an ordinary file's rows are in, and nothing a reader must sort. Each
+        # key once by its codes (arrow_keys.distinct_keys), never Acero's group_by (test_no_acero_tables)
+        typed = distinct_keys(typed, key).sort_by([(c, "ascending") for c in key])
     count = typed.num_rows
     typed = typed.append_column(pa.field(_DELETED_COLUMN, pa.bool_(), False), pa.array(np.zeros(count, dtype=bool)))
     typed = typed.append_column(pa.field(_WRITTEN_COLUMN, pa.int32(), False), pa.array(np.zeros(count, dtype=np.int32)))
@@ -1123,7 +1129,7 @@ class DeltaTable:
     :ivar deleted: per row, whether the write deleted the key
     :ivar written: per row, an index into ``sets``: the columns its write set in a row L3 already held
     :ivar sets: the distinct column sets the rows' writes set
-    :ivar prefixes: the key prefixes the write cleared before them, as text (:func:`_prefix_text`)
+    :ivar prefixes: the key prefixes the write cleared before them, typed (:func:`file_prefixes`); None for none
     :ivar confirmed: the writer wrote it again from L3 for a failed load request's keys (:data:`_CONFIRMED_METADATA`)
     """
 
@@ -1134,7 +1140,7 @@ class DeltaTable:
     deleted: Any
     written: Any
     sets: tuple[frozenset[str], ...]
-    prefixes: tuple[dict[str, str], ...] = ()
+    prefixes: Any = None
     confirmed: bool = False
 
 
@@ -1217,6 +1223,51 @@ def _checked_metadata(path: Path, metadata: Mapping[bytes, bytes], table: str | 
         # every file is saved under its write's own id (_delta_file_name): another name holds another commit's rows
         raise DeltaFileUnreadableError(f"{path}: the delta file of write {write!r}, not of {path.stem!r}")
     return named, write
+
+
+def file_prefixes(schema: Any) -> Any:
+    """the key prefixes a delta file clears before its rows (:data:`_PREFIXES_METADATA`), typed: one table of the
+    declared ``arrow_keys.prefix_table_schema`` (each key column typed as the file's ``schema`` holds it, null past the
+    prefix's width, then ``arrow_keys.PREFIX_WIDTH``), one row a prefix in the order the file names them; the empty
+    prefix (a reset's clear) is width 0. No row when it clears none. Blocking and CPU a prefix (a few a file): the
+    metadata's JSON is decoded here, each key column's texts made one Arrow string array and cast to the column's type
+    (an integer's digits, an instant's ISO text, a boolean's ``True``), never a Python object handed out.
+
+    **The bytes on disk are unchanged**: the metadata still holds each prefix as its key columns' texts
+    (:func:`_prefix_text`), so every file written before reads so and a reader built before reads every file written
+    since; the typing is the reader's.
+
+    :param schema: the file's schema, its metadata with it (its key columns among its fields)
+    :ptype schema: pyarrow.Schema
+    :return: the prefixes
+    :rtype: pyarrow.Table
+    :raises KeyError: when the metadata names no key or no prefixes, or a key column the schema lacks (raised as
+        unreadable by :func:`_decoding`)
+    :raises DeltaFileUnreadableError: when a prefix is not a leading slice of the key
+    :raises pyarrow.ArrowInvalid: when a prefix's text does not cast to its column's type (raised as unreadable by
+        :func:`_decoding`)
+    """
+    metadata = schema.metadata or {}
+    key = list(json.loads(metadata[_KEY_METADATA]))
+    fields = []
+    for column in key:
+        at = schema.get_field_index(column)
+        if at < 0:
+            raise KeyError(f"the file has no key column {column!r}")
+        fields.append(schema.field(at))
+    declared = prefix_table_schema(fields)
+    # function-local: the metadata's JSON, a list of a few small objects, gone when the typed columns are made
+    named = json.loads(metadata[_PREFIXES_METADATA])
+    widths: list[int] = []
+    for prefix in named:
+        if not isinstance(prefix, dict) or set(prefix) != set(key[: len(prefix)]):
+            raise DeltaFileUnreadableError(f"a cleared prefix {prefix!r} is not a leading slice of the key {key}")
+        widths.append(len(prefix))
+    columns = [
+        pa.array([prefix.get(column) for prefix in named], pa.string()).cast(field.type)
+        for column, field in zip(key, fields, strict=True)
+    ]
+    return pa.Table.from_arrays([*columns, pa.array(widths, pa.int32())], schema=declared)
 
 
 class _HashingSink:
@@ -1403,7 +1454,7 @@ def read_delta_table(path: Path, *, table: str | None = None) -> DeltaTable:
         # a keys-only file has no rows to apply: refused loudly, never its null columns applied (_KEYS_ONLY_METADATA)
         refuse_keys_only(path, metadata)
         sets = tuple(frozenset(columns) for columns in json.loads(metadata[_WRITTEN_METADATA]))
-        prefixes = tuple(dict(prefix) for prefix in json.loads(metadata[_PREFIXES_METADATA]))
+        prefixes = file_prefixes(read.schema)
         key = tuple(json.loads(metadata[_KEY_METADATA]))
         written = read.column(_WRITTEN_COLUMN)
         deleted = read.column(_DELETED_COLUMN)
@@ -1491,8 +1542,13 @@ class DeltaKeyRows:
     :ivar rows: one row per row and delete marker of the file, in the file's order (key order from 0.96.2, a key's in
         the order written; so a key's last row is its last word): the key columns and :attr:`state_column` typed as the
         file holds them, then :data:`_DELETED_COLUMN`; zero-copy off the file's mapped pages where it is uncompressed
-    :ivar prefixes: the key prefixes the write cleared before its rows, as text (:func:`_prefix_text`); every row the
-        reader holds under one is gone, and the file lists none of them
+    :ivar prefixes: the key prefixes the write cleared before its rows, typed (:func:`file_prefixes`, the declared
+        ``arrow_keys.prefix_table_schema``): one row a prefix in the file's order, each key column typed as
+        :attr:`rows` holds it (null past the prefix's width), then ``arrow_keys.PREFIX_WIDTH`` (``int32``: how many
+        leading key columns it names; 0 the empty prefix, every row of the table); no row when it clears none. Every
+        row the reader holds under one is gone, and the file lists none of them. ``arrow_keys.prefix_widths`` splits
+        it into one table a width, the form a range read and ``FileSetWriter.write_version(cleared=)`` take (which
+        also takes it whole)
     :ivar confirmed: the writer wrote it again from L3 for a failed load request's keys (:data:`_CONFIRMED_METADATA`)
     :ivar recreated: the writer recreated it from L3 for a lost or damaged file under the same name
         (:data:`_RECREATED_METADATA`, read from the metadata alone). Information, not a verdict: its keys are its
@@ -1508,6 +1564,8 @@ class DeltaKeyRows:
         every row: the file names keys alone, so the reader places each in every state
     :ivar keys_only: the file names keys without their rows (:data:`_KEYS_ONLY_METADATA`): every row reads as written
         and none as deleted, which is no verdict; the reader decides upsert or delete from each key's current row
+    :ivar clears_table: one of :attr:`prefixes` is the empty prefix (width 0): the write cleared the whole table first
+        (a reset's file), so the reader holds nothing of the table from before it
     """
 
     table: str
@@ -1515,12 +1573,13 @@ class DeltaKeyRows:
     key: tuple[str, ...]
     state_column: str | None
     rows: Any
-    prefixes: tuple[dict[str, str], ...]
+    prefixes: Any
     confirmed: bool = False
     recreated: bool = False
     recreated_partial: bool = False
     state_unknown: Any = None
     keys_only: bool = False
+    clears_table: bool = False
 
 
 def read_delta_key_rows(path: Path, *, state_column: str | None, table: str | None = None) -> DeltaKeyRows:
@@ -1561,7 +1620,7 @@ def read_delta_key_rows(path: Path, *, state_column: str | None, table: str | No
         metadata = schema.metadata or {}
         named, write = _checked_metadata(path, metadata, table)
         key = tuple(json.loads(metadata[_KEY_METADATA]))
-        prefixes = tuple(dict(prefix) for prefix in json.loads(metadata[_PREFIXES_METADATA]))
+        prefixes = file_prefixes(schema)
         keys_only = is_keys_only(metadata)
         # a keys-only file holds the key columns alone: a state column outside the key is not in it, read as unknown
         stateless = keys_only and state_column is not None and state_column not in key
@@ -1608,6 +1667,7 @@ def read_delta_key_rows(path: Path, *, state_column: str | None, table: str | No
         recreated_partial=partial,
         state_unknown=state_unknown,
         keys_only=keys_only,
+        clears_table=bool(prefixes.num_rows) and bool(pc.any(pc.equal(prefixes.column(PREFIX_WIDTH), 0)).as_py()),
     )
 
 
@@ -1960,15 +2020,15 @@ class HeldDeltaRows:
         )
         self._held[positions] = True
 
-    def _under(self, prefixes: Sequence[Mapping[str, str]]) -> Any:
-        """which keys lie under one of ``prefixes`` (:func:`under_prefix`, compared as text).
+    def _under(self, prefixes: Any) -> Any:
+        """which keys lie under one of ``prefixes`` (:func:`_under_prefix_table`).
 
-        :param prefixes: the prefixes, as a delta file names them
-        :ptype prefixes: Sequence[Mapping[str, str]]
+        :param prefixes: the prefixes, typed (:func:`file_prefixes`)
+        :ptype prefixes: pyarrow.Table
         :return: one flag a key
         :rtype: numpy.ndarray
         """
-        return _under_texts(self._key_columns, self._count, prefixes, self._instants)
+        return _under_prefix_table(self._key_columns, self._count, prefixes, self._instants)
 
     def apply(self, delta: DeltaTable, positions: Any) -> Any:
         """apply one file to the keys at ``positions`` (those that reach it at its epoch): each under a prefix it clears
@@ -1984,7 +2044,7 @@ class HeldDeltaRows:
         reach = np.zeros(self._count, dtype=bool)
         reach[positions] = True
         cleared = np.zeros(self._count, dtype=bool)
-        if delta.prefixes:
+        if delta.prefixes is not None and delta.prefixes.num_rows:
             cleared = self._under(delta.prefixes) & reach
             self._held[cleared] = False
         at = self._positions(delta.rows.select(list(self.key)))
@@ -2080,6 +2140,47 @@ def _under_texts(
     return under
 
 
+def _under_prefix_table(columns: Mapping[str, Any], count: int, prefixes: Any, instants: Collection[str] = ()) -> Any:
+    """which of ``count`` keys, their key columns as text, lie under one of ``prefixes``, typed (:func:`file_prefixes`).
+
+    A copy's apply and the fold hold a key as its columns' texts (``key_text``'s spelling, :func:`key_text_table`), the
+    spelling every key of the file's own rows is matched in (:func:`_text_column`), so each width's prefixes are
+    spelled by that same function (a few values, Arrow's cast for text and integers) and matched as one hash lookup a
+    width (``is_in`` over the keys' first ``k`` columns joined): ``widths * keys``, never ``prefixes * keys``.
+
+    :param columns: each key column's texts (``key_text``'s spelling; an instant column's in its canonical text,
+        :func:`_text_column` with ``instant``)
+    :ptype columns: Mapping[str, pyarrow.Array | pyarrow.ChunkedArray]
+    :param count: the keys
+    :ptype count: int
+    :param prefixes: the prefixes, typed
+    :ptype prefixes: pyarrow.Table
+    :param instants: the key columns of a ``timestamptz`` column: a prefix's value of one is spelled in its instant's
+        canonical text (``key_text(..., instant=True)``), as the keys' texts are, whichever form the file holds
+    :ptype instants: Collection[str]
+    :return: one flag a key
+    :rtype: numpy.ndarray
+    """
+    under = np.zeros(count, dtype=bool)
+    if not count or prefixes is None or not prefixes.num_rows:
+        return under
+    for named in prefix_widths(prefixes):
+        width = named.column_names
+        if not width:
+            under[:] = True  # the empty prefix: every key
+            continue
+        spelled = _key_texts([_text_column(named.column(column), instant=column in instants) for column in width])
+        held = _key_texts(
+            [
+                column.combine_chunks() if isinstance(column, pa.ChunkedArray) else column
+                for column in (columns[name] for name in width)
+            ]
+        )
+        found = pc.fill_null(pc.is_in(held, value_set=spelled), False)
+        under |= np.asarray(found.to_numpy(zero_copy_only=False), dtype=bool)
+    return under
+
+
 def fold_delta_tables(
     key: Sequence[str],
     held: Any,
@@ -2118,7 +2219,7 @@ def fold_delta_tables(
     if not _PYARROW:
         raise ImportError("a fold needs pyarrow: install 3tears[snapshot]")
     schema = pa.schema(list(types.items()))
-    prefixes = [prefix for delta in deltas for prefix in delta.prefixes]
+    prefixes = [delta.prefixes for delta in deltas if delta.prefixes is not None and delta.prefixes.num_rows]
     changed = [key_text_table(delta.rows, key, instants) for delta in deltas if delta.rows.num_rows]
     if not changed and not prefixes:
         return held
@@ -2130,7 +2231,8 @@ def fold_delta_tables(
         hit |= np.asarray(named.to_numpy(zero_copy_only=False), dtype=bool)
     if prefixes and held.num_rows:
         columns = {column: held_keys.column(column) for column in key}
-        hit |= _under_texts(columns, held.num_rows, prefixes, instants)
+        for cleared in prefixes:
+            hit |= _under_prefix_table(columns, held.num_rows, cleared, instants)
     if not hit.any() and not changed:
         return held
     kept = pa.array(~hit)
