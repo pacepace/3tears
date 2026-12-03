@@ -10,7 +10,11 @@ Why: the reports' browser delta is made from the pipeline's delta files, sized t
   ``aged_out`` and holds no records, a range with a gap says ``incomplete`` and holds none; it walks the log once,
   over the range alone, and lists no directory;
 - the keys read answers only the key columns, the state column and the delete flag, typed, and the prefixes; a payload
-  column is never decoded (a payload made invalid under a good checksum still reads); a bad trailer is refused.
+  column is never decoded (a payload made invalid under a good checksum still reads); a bad trailer is refused;
+- one rule says, from a range and its files' keys reads, whether the table's changed keys are known: a file the
+  writer recreated, a reset, a gap, a file that could not be read or a whole-table record naming no prefix make them
+  unknown; an unconfirmed file not yet confirmed means wait; a keys-unknown commit's original file, a superseded intent
+  and quiet-time cleanup's record do not.
 """
 
 from __future__ import annotations
@@ -22,6 +26,8 @@ from collections.abc import Sequence
 from pathlib import Path
 from typing import Any
 
+from datetime import UTC, datetime
+
 import pytest
 
 pa = pytest.importorskip("pyarrow")
@@ -29,6 +35,7 @@ pa_ipc = pytest.importorskip("pyarrow.ipc")
 
 from threetears.core.collections.delta_files import (  # noqa: E402
     DeltaFileUnreadableError,
+    DeltaKeyRows,
     TableDelta,
     read_delta_key_rows,
     read_delta_table,
@@ -37,10 +44,11 @@ from threetears.core.collections.delta_files import (  # noqa: E402
 from threetears.core.collections.epoch_change import (  # noqa: E402
     RESET_REASON,
     ChangedRow,
+    DeltaFileRange,
     EpochChange,
     EpochWalk,
-    delta_file_range,
     delta_file_ranges,
+    delta_range_keys,
 )
 from threetears.core.collections.schema_backed import BIGINT_TYPE, STRING_TYPE, Column, rail_arrow_types  # noqa: E402
 
@@ -100,6 +108,12 @@ class _Log:
         return EpochWalk(changes=tuple(changes), complete=True)
 
 
+async def _range(log: _Log, after: str, upto: str) -> DeltaFileRange:
+    """``_T``'s range, through the range read's front door (``delta_file_ranges``, one table)."""
+    (answer,) = await delta_file_ranges(log, {_T: (after, upto)})
+    return answer
+
+
 async def test_the_range_read_answers_the_tables_records_in_order_after_one_position_and_up_to_another() -> None:
     """Flips if the range includes the record at ``after`` or leaves out the one at ``upto``, answers another table's
     record, or answers them out of commit order: a browser delta would repeat a commit, miss one, or apply two in the
@@ -110,12 +124,12 @@ async def test_the_range_read_answers_the_tables_records_in_order_after_one_posi
     for file in files:
         tokens.append(log.commit(_T, file))
         log.commit(_OTHER, f"{_OTHER}/x{len(tokens)}.arrow")
-    answer = await delta_file_range(log, _T, tokens[0], tokens[3])
+    answer = await _range(log, tokens[0], tokens[3])
     assert answer.outcome == "complete" and answer.reason is None
     assert [record.token for record in answer.records] == tokens[1:4]
     assert [record.file for record in answer.records] == files[1:4]
     assert all(record.confirmed and not record.whole_table and not record.reset for record in answer.records)
-    empty = await delta_file_range(log, _T, tokens[2], tokens[2])
+    empty = await _range(log, tokens[2], tokens[2])
     assert empty.outcome == "complete" and empty.records == ()
 
 
@@ -129,7 +143,7 @@ async def test_a_reset_a_load_and_a_commit_too_big_to_list_are_each_named_for_wh
     older = log.add(_T, whole_table=True)
     load = log.add(_T, whole_table=True, prefixes=[{"state": "IL"}], delta_file=f"{_T}/load.arrow")
     big = log.add(_T, keys_unknown=True, delta_file=f"{_T}/big.arrow")
-    records = {record.token: record for record in (await delta_file_range(log, _T, start, big)).records}
+    records = {record.token: record for record in (await _range(log, start, big)).records}
     assert records[reset].reset and records[reset].whole_table and records[reset].file is None
     assert records[older].reset, "an older writer's whole table naming no reach is a reset"
     assert records[load].whole_table and not records[load].reset and records[load].file == f"{_T}/load.arrow"
@@ -155,7 +169,7 @@ async def test_an_unconfirmed_file_is_named_unconfirmed_and_an_intent_superseded
     failed = log.add(
         _T, whole_table=True, prefixes=prefixes, delta_file=f"{_T}/failed.arrow", delta_file_unconfirmed=True
     )
-    records = {record.token: record for record in (await delta_file_range(log, _T, start, failed)).records}
+    records = {record.token: record for record in (await _range(log, start, failed)).records}
     assert not records[intent].confirmed and records[intent].superseded
     assert records[landed].confirmed and not records[landed].superseded
     assert not records[failed].confirmed and not records[failed].superseded, "a reader stops before it"
@@ -170,12 +184,12 @@ async def test_a_range_past_the_logs_retention_says_aged_out_and_one_with_a_gap_
     log = _Log()
     tokens = [log.commit(_T, f"{_T}/f{n}.arrow") for n in range(6)]
     log.first = 4
-    aged = await delta_file_range(log, _T, tokens[1], tokens[5])
+    aged = await _range(log, tokens[1], tokens[5])
     assert aged.outcome == "aged_out" and aged.records == () and aged.reason == "aged_out"
     assert aged.first_missing == tokens[2]
     log.first = 1
     log.lost = {4}
-    gap = await delta_file_range(log, _T, tokens[1], tokens[5])
+    gap = await _range(log, tokens[1], tokens[5])
     assert gap.outcome == "incomplete" and gap.records == () and gap.reason == "record_missing"
 
 
@@ -195,7 +209,7 @@ async def test_the_range_read_walks_the_log_once_over_the_range_alone_and_lists_
     for name in ("iterdir", "glob", "rglob"):
         monkeypatch.setattr(Path, name, listed)
     monkeypatch.setenv("THREETEARS_DELTA_FILES_DIR", str(tmp_path))
-    answer = await delta_file_range(log, _T, tokens[2], tokens[5])
+    answer = await _range(log, tokens[2], tokens[5])
     assert [record.token for record in answer.records] == tokens[3:6]
     assert log.walks == [(_T, tokens[2], tokens[5])], "one walk of the range"
     assert log.single_reads == 0
@@ -320,3 +334,106 @@ def test_the_keys_read_refuses_a_bad_trailer_another_tables_file_and_a_missing_s
         read_delta_key_rows(good, state_column="state", table=_OTHER)
     with pytest.raises(DeltaFileUnreadableError):
         read_delta_key_rows(good, state_column="join_state_code", table=_T)
+
+
+# --- whether a range's changed keys are known ----------------------------------------------------------------------
+
+
+def _file(root: Path, write: str, *, recreated: bool = False, prefixes: bool = False) -> str:
+    delta = TableDelta(name=_T, types=_TYPES, key=("state", "geo_id"))
+    if prefixes:
+        delta.clears([{"state": "IL"}])
+    delta.rows([_row("IL" if prefixes else "VA", 1, 10)], ["state", "geo_id", "votes"])
+    at = datetime(2026, 12, 2, 3, 54, tzinfo=UTC) if recreated else None
+    return write_delta_file(root, delta, write, recreated_at=at)
+
+
+def _reads(root: Path, *files: str) -> dict[str, DeltaKeyRows]:
+    return {file: read_delta_key_rows(root / file, state_column="state", table=_T) for file in files}
+
+
+async def test_a_ranges_keys_are_known_from_original_files_and_unknown_once_a_file_was_recreated(
+    tmp_path: Path,
+) -> None:
+    """Flips if a range whose files are originals (a keyed commit, a load's prefixes, a commit too big to list, whose
+    keys are all in its file) reads as keys unknown (a full for every change), or if one recreated file among them reads
+    as known: a recreated file's keys may not be the commit's (its delete flags are L3's at the recreate, a commit split
+    over records keeps one record's keys), so a browser delta made from it could miss a key."""
+    log = _Log()
+    start = log.commit(_T, None)
+    keyed, load, big = _file(tmp_path, "keyed"), _file(tmp_path, "load", prefixes=True), _file(tmp_path, "big")
+    log.commit(_T, keyed)
+    log.add(_T, whole_table=True, prefixes=[{"state": "IL"}], delta_file=load)
+    end = log.add(_T, keys_unknown=True, delta_file=big)
+    span = await _range(log, start, end)
+    reads = _reads(tmp_path, keyed, load, big)
+    assert delta_range_keys(span, reads).outcome == "known"
+    assert delta_range_keys(span, reads).why is None
+
+    recreated = _file(tmp_path, "again", recreated=True)
+    later = log.commit(_T, recreated)
+    span = await _range(log, start, later)
+    answer = delta_range_keys(span, {**reads, **_reads(tmp_path, recreated)})
+    assert (answer.outcome, answer.why, answer.token) == ("unknown", "recreated", later)
+
+
+async def test_a_reset_a_gap_and_a_file_not_read_make_the_keys_unknown() -> None:
+    """Flips if any record whose keys are nowhere a reader can take them reads as known: a reset (the old files no
+    longer describe the table), a range the log aged out of or lost a record in, or a record naming no file or one
+    that could not be read (lost, damaged, deleted once a full covered it)."""
+    log = _Log()
+    start = log.commit(_T, None)
+    reset = log.add(_T, whole_table=True, reason=RESET_REASON)
+    answer = delta_range_keys(await _range(log, start, reset), {})
+    assert (answer.outcome, answer.why, answer.token) == ("unknown", "reset", reset)
+
+    log = _Log()
+    start = log.commit(_T, None)
+    bare = log.commit(_T, None)
+    assert delta_range_keys(await _range(log, start, bare), {}).why == "no_file"
+    lost = log.commit(_T, f"{_T}/lost.arrow")
+    answer = delta_range_keys(await _range(log, bare, lost), {})
+    assert (answer.outcome, answer.why, answer.token) == ("unknown", "file_unread", lost)
+
+    log.lost = {2}
+    assert delta_range_keys(await _range(log, start, lost), {}).why == "incomplete"
+    log.lost, log.first = set(), 3
+    assert delta_range_keys(await _range(log, start, lost), {}).why == "aged_out"
+
+
+async def test_an_unnamed_reach_is_unknown_an_unconfirmed_file_waits_and_cleanup_and_superseded_intents_are_skipped(
+    tmp_path: Path,
+) -> None:
+    """Flips if a whole-table record whose file names no prefix reads as known (its reach is not in the file), an
+    unconfirmed file not yet confirmed reads as anything but wait (a change made from rows L3 may never have taken, or
+    a full for a load still running), a file confirmed from L3 still waits, or a superseded intent or quiet-time
+    cleanup's record decides anything (cleanup moves no key a reader sees; the later record carries the intent)."""
+    log = _Log()
+    start = log.commit(_T, None)
+    plain = _file(tmp_path, "plain")
+    partition = log.add(_T, whole_table=True, partition={"state": "IL"}, delta_file=plain)
+    answer = delta_range_keys(await _range(log, start, partition), _reads(tmp_path, plain))
+    assert (answer.outcome, answer.why) == ("unknown", "unnamed_reach")
+
+    log = _Log()
+    start = log.commit(_T, None)
+    load = _file(tmp_path, "load", prefixes=True)
+    prefixes = [{"state": "IL"}]
+    log.add(
+        _T, whole_table=True, prefixes=prefixes, delta_file=load, delta_file_unconfirmed=True, unconfirmed_writer="w"
+    )
+    landed = log.add(_T, whole_table=True, prefixes=prefixes, delta_file=load)
+    swept = log.add(_T, rows=[ChangedRow(ids=["VA", "1"])], cleanup_floor=7)
+    span = await _range(log, start, swept)
+    assert span.records[-1].cleanup and not span.records[0].cleanup
+    assert delta_range_keys(span, _reads(tmp_path, load)).outcome == "known"
+
+    failed = log.add(_T, whole_table=True, prefixes=prefixes, delta_file=load, delta_file_unconfirmed=True)
+    span = await _range(log, landed, failed)
+    answer = delta_range_keys(span, _reads(tmp_path, load))
+    assert (answer.outcome, answer.why, answer.token) == ("wait", "unconfirmed", failed)
+    assert delta_range_keys(span, {}).outcome == "wait", "an unconfirmed file not read still waits"
+    confirmed = TableDelta(name=_T, types=_TYPES, key=("state", "geo_id"))
+    confirmed.clears(prefixes)
+    write_delta_file(tmp_path, confirmed, "load", confirmed=True)
+    assert delta_range_keys(span, _reads(tmp_path, load)).outcome == "known"

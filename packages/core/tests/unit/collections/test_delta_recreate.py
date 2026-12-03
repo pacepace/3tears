@@ -690,9 +690,9 @@ async def test_the_writer_reads_only_the_changes_keys_by_key_and_recreates_once_
     epoch = world.log.commit(_RESULTS, [("VA", 1), ("VA", 9)], name)  # VA 9 is gone from L3 since
     written: list[str] = []
 
-    def counted_write(root: Path, delta: TableDelta, write_id: str) -> str:
+    def counted_write(root: Path, delta: TableDelta, write_id: str, **marks: Any) -> str:
         written.append(write_id)
-        return write_delta_file(root, delta, write_id)
+        return write_delta_file(root, delta, write_id, **marks)
 
     monkeypatch.setattr(delta_recreate, "write_delta_file", counted_write)
     keys = _counted("delta_file_recreate_keys_read_total", {"table": _RESULTS})
@@ -773,7 +773,12 @@ async def test_a_file_lacking_a_key_its_record_names_is_recreated_and_the_copy_r
 # A maker of browser deltas reads only a pipeline file's keys, states, delete flags and prefixes
 # (delta_files.read_delta_key_rows). These pin what a recreated file names against the file it replaces, as the code
 # makes it today (DeltaRecreator._delta_from_l3): the keys come from the ONE record the request names, the rows and the
-# delete flags from L3 as it is NOW, the prefixes from that record; nothing marks the file as recreated.
+# delete flags from L3 as it is NOW, the prefixes from that record. Since these differences were pinned, the writer marks
+# a recreated file (its metadata, ``threetears.delta.recreated``) so a keys reader treats it as keys unknown; the
+# differences themselves stand, as pinned.
+
+#: the recreate mark's metadata key, as the file holds it (``delta_files``' private name for it is not reached here)
+_RECREATED = b"threetears.delta.recreated"
 
 
 def _moved(path: Path, state_column: str = "state") -> tuple[list[dict[str, Any]], tuple[dict[str, str], ...]]:
@@ -789,9 +794,9 @@ async def test_a_recreated_file_names_the_originals_keys_deletes_and_prefixes_wh
     _volume: Path,
 ) -> None:
     """Flips if a file recreated while L3 still holds what the commit left names other keys, other delete flags or
-    other prefixes than the original: a maker reading its keys would make another change. Also pins that nothing in
-    the recreated file tells it from the original but its written sets (every column, where the original named the
-    columns its write set), which an original whose write set every column has too: not a mark a reader can trust."""
+    other prefixes than the original: a maker reading its keys would make another change. Also pins that the recreated
+    file's metadata is the original's plus the recreate mark alone (``threetears.delta.recreated``), which the keys read
+    reports; an original never carries it."""
     world = _world()
     world.db.insert(_RESULTS, [_row("VA", 1, 11)])
     original = _save(_volume, _RESULTS, "orig", [_row("VA", 1, 11)], deletes=[("VA", 9)])
@@ -811,8 +816,10 @@ async def test_a_recreated_file_names_the_originals_keys_deletes_and_prefixes_wh
     )
     assert after_prefixes == before_prefixes == ()
     recreated = _schema_metadata(_volume / original)
-    assert set(recreated) == set(metadata), "no metadata marks a recreated file"
-    assert not delta_files.read_delta_key_rows(_volume / original, state_column="state").confirmed
+    assert _RECREATED not in metadata, "an original carries no recreate mark"
+    assert set(recreated) == set(metadata) | {_RECREATED}, "the recreate mark is the only metadata added"
+    marked = delta_files.read_delta_key_rows(_volume / original, state_column="state")
+    assert marked.recreated and not marked.confirmed
 
     # a load's or a clear's: the record's prefixes, and the keys L3 holds under them now
     world.db.delete_state(_RESULTS, "IL")
@@ -889,6 +896,69 @@ async def test_a_recreated_delete_of_a_table_keyed_without_its_state_carries_no_
     (_volume / original).unlink()
     assert await recreator.recreate(by_geo, original, epoch) == "recreated"
     assert _moved(_volume / original)[0] == [{"geo_id": 7, "state": None, "_3tears_deleted": True}]
+
+
+async def test_a_recreated_file_carries_the_recreate_mark_with_its_time_and_an_original_does_not(_volume: Path) -> None:
+    """Flips if a recreated file carries no mark, or an original does (a keys reader would trust a recreated file's
+    keys, or start again from a full for every commit), if the mark does not carry the recreate's time in UTC, or if the
+    keys read takes it from anything but the metadata (it reads it with the key columns alone)."""
+    world = _world()
+    world.db.insert(_RESULTS, [_row("VA", 1, 11)])
+    original = _save(_volume, _RESULTS, "marked", [_row("VA", 1, 11)])
+    assert not delta_files.read_delta_key_rows(_volume / original, state_column=None).recreated
+    assert _RECREATED not in _schema_metadata(_volume / original)
+    epoch = world.log.commit(_RESULTS, [("VA", 1)], original)
+    (_volume / original).unlink()
+    before = datetime.now(UTC)
+    assert await world.recreator.recreate(_RESULTS, original, epoch) == "recreated"
+    after = datetime.now(UTC)
+    at = datetime.fromisoformat(_schema_metadata(_volume / original)[_RECREATED].decode())
+    assert at.utcoffset() == timedelta(0) and before <= at <= after
+    assert delta_files.read_delta_key_rows(_volume / original, state_column=None).recreated
+    assert delta_files.read_delta_key_rows(_volume / original, state_column="state").recreated
+
+
+async def test_the_recreate_mark_is_inside_the_checksum_and_every_reader_reads_a_marked_file_as_before(
+    _volume: Path,
+) -> None:
+    """Flips if the mark sits outside the checksummed bytes (a flip in it would read as an original), if a marked file
+    fails the trailer check, or if any existing reader (the full read the copy applies, the keys read the writer and
+    the registry use, the volume read the fold uses) reads a marked file other than as the same file unmarked."""
+    delta = TableDelta(name=_RESULTS, types=_TYPES, key=_KEY)
+    delta.rows([_row("VA", 1, 11), _row("VA", 2, 12)], list(_NAMES))
+    delta.deletes([("VA", 9)])
+    plain = write_delta_file(_volume, delta, "plain")
+    marked = write_delta_file(_volume, delta, "recreated", recreated_at=datetime(2026, 12, 2, 3, 54, tzinfo=UTC))
+    assert _schema_metadata(_volume / marked)[_RECREATED] == b"2026-12-02T03:54:00+00:00"
+    full_plain, full_marked = (
+        delta_files.read_delta_table(_volume / plain),
+        delta_files.read_delta_table(_volume / marked),
+    )
+    assert full_marked.rows.equals(full_plain.rows) and full_marked.deleted.equals(full_plain.deleted)
+    assert full_marked.written.equals(full_plain.written) and full_marked.sets == full_plain.sets
+    assert (full_marked.prefixes, full_marked.confirmed) == (full_plain.prefixes, full_plain.confirmed)
+    keys_plain, keys_marked = (
+        delta_files.read_delta_file_keys(_volume / plain),
+        delta_files.read_delta_file_keys(_volume / marked),
+    )
+    assert keys_marked.keys.equals(keys_plain.keys) and keys_marked.confirmed == keys_plain.confirmed
+    volume_plain, volume_marked = (
+        delta_files.read_volume_file(_volume / plain),
+        delta_files.read_volume_file(_volume / marked),
+    )
+    assert volume_marked.replace_schema_metadata(None).equals(volume_plain.replace_schema_metadata(None))
+    assert read_delta_file(_volume / marked).changes == read_delta_file(_volume / plain).changes
+
+    # the mark's own bytes are under the checksum: flipped, the file is refused, never read as an original
+    path = _volume / marked
+    body = bytearray(path.read_bytes())
+    at = body.index(b"2026-12-02T03:54")
+    body[at] ^= 0x01
+    path.write_bytes(bytes(body))
+    with pytest.raises(DeltaFileUnreadableError, match="checksum"):
+        delta_files.read_delta_key_rows(path, state_column="state")
+    with pytest.raises(ValueError, match="zone"):
+        write_delta_file(_volume, delta, "naive", recreated_at=datetime(2026, 12, 2, 3, 54))  # noqa: DTZ001
 
 
 async def test_an_epoch_whose_record_the_log_lost_sends_the_table_to_the_recovery_and_the_copy_reads_no_l3(

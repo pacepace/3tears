@@ -110,6 +110,7 @@ from threetears.core.exceptions import GenerationNotCommittedError, GenerationUn
 from threetears.core.utils.write_ledger import process_write_ledger
 
 if TYPE_CHECKING:
+    from threetears.core.collections.delta_files import DeltaKeyRows
     from threetears.core.collections.generation import GenerationSource
     from threetears.nats.change_log import ChangeLogState
 
@@ -121,8 +122,9 @@ __all__ = [
     "ChangedRow",
     "DeltaFileRange",
     "DeltaFileRecord",
-    "delta_file_range",
+    "DeltaRangeKeys",
     "delta_file_ranges",
+    "delta_range_keys",
     "EpochChange",
     "EpochChangeReader",
     "EpochLogExtent",
@@ -800,8 +802,10 @@ class DeltaFileRecord:
     read as the change yet.
 
     Nothing here says whether the writer recreated the file (``delta_recreate``): a recreate rewrites it under the same
-    name and changes no record, so the log cannot tell. A failed load's file rewritten from L3 is told by the file
-    itself (:attr:`~threetears.core.collections.delta_files.DeltaKeyRows.confirmed`).
+    name and changes no record, so the log cannot tell. The file itself tells it
+    (:attr:`~threetears.core.collections.delta_files.DeltaKeyRows.recreated`), as it tells a failed load's file rewritten
+    from L3 (:attr:`~threetears.core.collections.delta_files.DeltaKeyRows.confirmed`); :func:`delta_range_keys` reads
+    both with the records.
 
     :ivar token: the epoch, ``{incarnation}:{N}``
     :ivar file: the commit's delta file, under the delta files' directory (``<table>/<write id>.arrow``); None when the
@@ -816,6 +820,9 @@ class DeltaFileRecord:
     :ivar reset: the record is an operator's reset (:data:`RESET_REASON`), or an older writer's whole table naming no
         reach: the table's old files no longer describe it, so a reader starts again from a full
     :ivar keys_unknown: a commit too big to list its rows in the record: its keys are only in its file
+    :ivar cleanup: the record is quiet-time cleanup's own delete (:attr:`EpochChange.cleanup_floor`): it removed only
+        rows stamped below its floor, which no follower reads, so it moves no key a reader of the copy sees; it names no
+        file
     """
 
     token: str
@@ -825,12 +832,13 @@ class DeltaFileRecord:
     whole_table: bool
     reset: bool
     keys_unknown: bool
+    cleanup: bool = False
 
 
 @dataclass(frozen=True, slots=True)
 class DeltaFileRange:
     """every commit's record of one table after one position and up to another, in commit order; or why the log cannot
-    give them all (:func:`delta_file_range`).
+    give them all (:func:`delta_file_ranges`).
 
     :ivar table: the table
     :ivar after: the position the range starts after (exclusive)
@@ -854,7 +862,7 @@ class DeltaFileRange:
     first_missing: str | None = None
 
 
-async def delta_file_range(reader: EpochChangeReader, table: str, after: str, upto: str) -> DeltaFileRange:
+async def _delta_file_range(reader: EpochChangeReader, table: str, after: str, upto: str) -> DeltaFileRange:
     """each commit's delta file of ``table`` after ``after`` (exclusive) and up to ``upto`` (inclusive), in commit
     order, from the epoch log: one walk of the table's own records in that range (:meth:`EpochChangeReader.changes_after`,
     the follower's ``mine+1 .. head`` read), by key; never a directory listing, nothing outside the range, nothing from
@@ -908,6 +916,7 @@ async def delta_file_range(reader: EpochChangeReader, table: str, after: str, up
                 reset=change.whole_table
                 and (change.reason == RESET_REASON or (not change.prefixes and change.partition is None)),
                 keys_unknown=change.keys_unknown,
+                cleanup=change.cleanup_floor is not None,
             )
             for change in walk.changes
         ),
@@ -917,7 +926,7 @@ async def delta_file_range(reader: EpochChangeReader, table: str, after: str, up
 async def delta_file_ranges(
     reader: EpochChangeReader, ranges: Mapping[str, tuple[str, str]]
 ) -> tuple[DeltaFileRange, ...]:
-    """:func:`delta_file_range` for several tables, each its own positions (a table's epochs are its own), read
+    """:func:`_delta_file_range` for several tables, each its own positions (a table's epochs are its own), read
     together.
 
     :param reader: the epoch change log
@@ -929,8 +938,82 @@ async def delta_file_ranges(
     :raises GenerationUnavailableError: when the log cannot be read
     """
     return tuple(
-        await asyncio.gather(*(delta_file_range(reader, table, after, upto) for table, (after, upto) in ranges.items()))
+        await asyncio.gather(
+            *(_delta_file_range(reader, table, after, upto) for table, (after, upto) in ranges.items())
+        )
     )
+
+
+@dataclass(frozen=True, slots=True)
+class DeltaRangeKeys:
+    """whether one table's changed keys over a range can be taken from its delta files (:func:`delta_range_keys`).
+
+    :ivar outcome: ``known``: every key the range moved is in its files' rows and prefixes, so a change sized to them
+        is the whole change; ``unknown``: some are not (the reader starts again from a full of the table); ``wait``: a
+        record names its file unconfirmed and nothing has confirmed or superseded it yet, so no reader may pass it
+    :ivar why: what decided it (``aged_out``, ``incomplete``, ``reset``, ``no_file``, ``file_unread``, ``recreated``,
+        ``unnamed_reach``, ``unconfirmed``); None when known
+    :ivar token: the epoch whose record decided it; None when known, or when the range itself did
+    """
+
+    outcome: Literal["known", "unknown", "wait"]
+    why: str | None = None
+    token: str | None = None
+
+
+def delta_range_keys(span: DeltaFileRange, reads: Mapping[str, DeltaKeyRows]) -> DeltaRangeKeys:
+    """whether ``span``'s changed keys are known from its delta files: the one rule a reader taking the changed keys
+    from delta files (the reports' browser delta, ``design-frontend-full-and-delta-loads.md``, "Rework") applies, so no
+    product re-derives it. Pure: it reads the records and the keys-only reads given, nothing else, no I/O.
+
+    The records are taken oldest first and the first that is not known decides:
+
+    - the range is not ``complete`` (``aged_out``, ``incomplete``): unknown, a record may be missing;
+    - a record superseded within the range (a load's intent, :attr:`DeltaFileRecord.superseded`) is skipped: the later
+      record naming its file carries it; quiet-time cleanup's (:attr:`DeltaFileRecord.cleanup`) is skipped: it moves
+      no key a reader sees;
+    - a record naming its file unconfirmed whose read is not :attr:`~threetears.core.collections.delta_files
+      .DeltaKeyRows.confirmed`: wait (the writer confirms it, or a later record supersedes it);
+    - a reset: unknown, the table's old files no longer describe it;
+    - a record naming no file, or whose file is not in ``reads`` (lost, unreadable, deleted once a full covered it):
+      unknown, its keys are nowhere a reader can take them;
+    - a file the writer recreated (:attr:`~threetears.core.collections.delta_files.DeltaKeyRows.recreated`): unknown.
+      A recreated file is made from the one record the request named and L3 as it was then, so its delete flags are
+      L3's at the recreate, a commit split over several records keeps only that record's keys, and a delete of a table
+      keyed without its state carries no state (``test_delta_recreate`` pins each). A copy may apply it; a keys reader
+      cannot trust it;
+    - a whole-table record whose file names no prefix: unknown, its reach is not in the file;
+    - else known, a keys-unknown record (:attr:`DeltaFileRecord.keys_unknown`) included: its keys are not in the record
+      but are all in its file, and a lost keys-unknown file is never recreated (it goes to the recovery, which deletes
+      it), so a file read here is the original.
+
+    :param span: one table's range (:func:`delta_file_ranges`)
+    :ptype span: DeltaFileRange
+    :param reads: each readable file the range's records name, onto its keys-only read
+        (:func:`~threetears.core.collections.delta_files.read_delta_key_rows`); a file that could not be read left out
+    :ptype reads: Mapping[str, DeltaKeyRows]
+    :return: known, unknown or wait, and what decided it
+    :rtype: DeltaRangeKeys
+    """
+    if span.outcome != "complete":
+        return DeltaRangeKeys(outcome="unknown", why=span.outcome)
+    for record in span.records:
+        if record.superseded or record.cleanup:
+            continue
+        read = reads.get(record.file) if record.file is not None else None
+        if not record.confirmed and (read is None or not read.confirmed):
+            return DeltaRangeKeys(outcome="wait", why="unconfirmed", token=record.token)
+        if record.reset:
+            return DeltaRangeKeys(outcome="unknown", why="reset", token=record.token)
+        if record.file is None:
+            return DeltaRangeKeys(outcome="unknown", why="no_file", token=record.token)
+        if read is None:
+            return DeltaRangeKeys(outcome="unknown", why="file_unread", token=record.token)
+        if read.recreated:
+            return DeltaRangeKeys(outcome="unknown", why="recreated", token=record.token)
+        if record.whole_table and not read.prefixes:
+            return DeltaRangeKeys(outcome="unknown", why="unnamed_reach", token=record.token)
+    return DeltaRangeKeys(outcome="known")
 
 
 @dataclass(frozen=True, slots=True)
