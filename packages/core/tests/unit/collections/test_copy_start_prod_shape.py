@@ -105,6 +105,10 @@ _PLAIN = (
 #: this process and every child together pass 8 GiB resident, and refuses to start with under 12 GiB free
 _GUARD_BYTES = 8 << 30
 _FREE_BYTES = 12 << 30
+#: where free memory is read (:func:`_free_bytes`): macOS's tools by absolute path, else Linux's meminfo
+_MEMORY_PRESSURE = Path("/usr/bin/memory_pressure")
+_SYSCTL = Path("/usr/sbin/sysctl")
+_MEMINFO = Path("/proc/meminfo")
 #: the most rows one generated piece holds: a part a state of each table, never a whole table in memory
 _PIECE_ROWS = 250_000
 
@@ -325,13 +329,29 @@ class _Rows(logging.Handler):
                 self.left = int(extra["left"])
 
 
-def _free_bytes() -> int:
-    """the machine's free memory as macOS's ``memory_pressure`` says it (its free percentage of ``hw.memsize``)."""
-    said = subprocess.run(["memory_pressure"], capture_output=True, text=True, check=True).stdout  # noqa: S607
-    line = next(line for line in said.splitlines() if "free percentage" in line)
-    percent = int(line.rsplit(":", 1)[1].strip().rstrip("%"))
-    total = int(subprocess.run(["sysctl", "-n", "hw.memsize"], capture_output=True, text=True, check=True).stdout)  # noqa: S607
-    return total * percent // 100
+def _free_bytes() -> tuple[int, str]:
+    """the machine's free memory and where it was read: on macOS ``memory_pressure``'s free percentage of
+    ``hw.memsize``, on Linux ``MemAvailable`` of ``/proc/meminfo``. Each tool by its absolute path: a test runner's
+    PATH need not hold ``/usr/bin`` or ``/usr/sbin`` (the pool's Mac worker's did not, 2026-12-03). A machine with
+    neither fails the test, saying what to fix: the guard is never skipped."""
+    if _MEMORY_PRESSURE.is_file() and _SYSCTL.is_file():
+        said = subprocess.run([_MEMORY_PRESSURE], capture_output=True, text=True, check=True).stdout  # noqa: S603
+        line = next(line for line in said.splitlines() if "free percentage" in line)
+        percent = int(line.rsplit(":", 1)[1].strip().rstrip("%"))
+        total = int(subprocess.run([_SYSCTL, "-n", "hw.memsize"], capture_output=True, text=True, check=True).stdout)  # noqa: S603
+        return total * percent // 100, os.fspath(_MEMORY_PRESSURE)
+    if _MEMINFO.is_file():
+        for line in _MEMINFO.read_text().splitlines():
+            name, _, value = line.partition(":")
+            if name == "MemAvailable":
+                kib, unit = value.split()
+                assert unit == "kB", f"{_MEMINFO}'s MemAvailable is in {unit!r}, not kB"
+                return int(kib) * 1024, f"{_MEMINFO} MemAvailable"
+        pytest.fail(f"refused: {_MEMINFO} has no MemAvailable line (Linux 3.14+ has it); run on a newer kernel")
+    pytest.fail(
+        f"refused: free memory unreadable here: neither {_MEMORY_PRESSURE} with {_SYSCTL} (macOS) nor {_MEMINFO} "
+        "(Linux) is on this machine; run it on a macOS or Linux host that has them"
+    )
 
 
 def _tree_rss() -> tuple[int, list[int]]:
@@ -414,9 +434,9 @@ def _held(store: Any) -> dict[str, int]:
 async def test_a_start_at_prods_shape_timed_phase_by_phase(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """Measures (never bounds) a start from the volume at cobalt prod's shape of 2026-12-03, phase by phase, through
     to ready and to every older run back filled; flips only if a row is missing at the end or L3 is read."""
-    free = _free_bytes()
+    free, source = _free_bytes()
     if free < _FREE_BYTES:
-        pytest.fail(f"refused: {free / (1 << 30):.1f} GiB free, under {_FREE_BYTES >> 30} GiB (memory_pressure)")
+        pytest.fail(f"refused: {free / (1 << 30):.1f} GiB free, under {_FREE_BYTES >> 30} GiB ({source})")
     volume = tmp_path / "volume"
     volume.mkdir()
     monkeypatch.setenv("THREETEARS_DELTA_FILES_DIR", str(volume))
