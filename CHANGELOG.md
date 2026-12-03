@@ -8,6 +8,30 @@ packages (bumped in lock-step).
 
 ## v0.97.0 -- 2026-12-03
 
+### models, core: a model key pool, and a budget ledger every process shares
+
+**Added:** `threetears.models.key_pool`: a chat model run on 1..n API keys for one provider, each inside an
+operator-set budget per billing period, moved to the next key when the active one cannot serve, the move recorded in
+the pool's store so every process sharing it moves too (docs/model-key-pool.md). `KeyPoolMetrics` is its Prometheus
+exporter (`KeyPool(observer=metrics)`); a store's `snapshot` reports each open hold as a `ReservationSnapshot`; a
+reserve that reuses an id the account still holds raises `ReservationAlreadyOpen`. `threetears.core.coordination`'s
+`BudgetLedger` is the durable store: one compare-and-swap row per account, so concurrent reserves in any number of
+processes never together pass the budget, each won swap persisted to L3 before the call returns. Its tables come from
+core v009 (`coordination_ledger_accounts`, `coordination_documents`).
+
+**Consumers:** a host that budgets keys builds a `KeyPool` and passes every process the same `BudgetLedger` (the
+default in-memory store budgets per process). A host running core's coordination migrations gets v009 on its next run;
+nothing to change otherwise.
+
+### core: the write-mark contract step
+
+**Removed:** core v008 drops `collection_write_marks` (empty since v006) and its v004 index, and
+`WriteBackstop.drop_leftover_write_mark_triggers` is gone with it: by `WRITE_MARKS_CONTRACT_RELEASE` no replica older
+than 0.95 is left to write a mark.
+
+**Consumers:** a host that called `WriteBackstop.drop_leftover_write_mark_triggers` (it found triggers only on a
+schema that skipped v006) deletes the call; v008 runs with the next coordination migration.
+
 ### models, langgraph: a tool call the model wrote as text runs
 
 A model sometimes writes a tool call into its reply as markup instead of making it: on the Claude
@@ -299,7 +323,7 @@ unregistered error code are bounded.
 
 **Added:** `threetears.mcp.resources`: `McpResource`, `McpResourceTemplate` (RFC 6570, read with the URI's
 variables), `ResourceRegistry`, `ResourceProvider`, `ResourceContent`, `RESOURCE_REFUSED`, all exported from
-`threetears.mcp` but the last. `McpServer(resources=...)` or `McpServer(resource_provider=...)` serves
+`threetears.mcp` but the last. A `ResourceReader` is the callable that reads a template's resource. `McpServer(resources=...)` or `McpServer(resource_provider=...)` serves
 `resources/list`, `resources/templates/list` and `resources/read`, each resource and template with a required
 permission: a listing holds what the caller may read. `resources/subscribe` and `resources/unsubscribe` in
 stateful mode, and resource URIs on a 2026-07-28 `subscriptions/listen` stream, which the server now checks
@@ -577,13 +601,13 @@ event stream (`requests.stream`) carries a recipient's rows to an agent, and `th
 that stream into a Claude Code session (following a mounted app's redirect to the slashed path, with its key, and
 saying when the stream answers with an error). `RequestBroker.unread` (`RequestStore.unread_deliveries`) is a
 recipient's inbox: the rows sent to it and not read yet, oldest first, each with its request. A sweep reads only the
-pending rows some channel here sends (`pending_deliveries(routed=)`): rows no channel sends no longer fill its limit.
+pending rows some channel here sends (`pending_deliveries(routed=)`): rows no channel sends no longer fill its limit. The store's collections are `ConversationRequestsCollection`, `RequestAnswersCollection` and `RequestDeliveriesCollection`; the stream is `stream_app`, its caller proved by an `Authenticate` callable.
 
 ### conversations: the turn line
 
 **Added:** `threetears.conversations.turnline`: a conversation runs one turn at a time; messages sent meanwhile wait,
 can be taken back until taken, and go together, in the order sent, as the next turn. Its store, collections and
-migration package, and the frames a page sends and reads (`turn_line_frames`).
+migration package, and the frames a page sends and reads (`turn_line_frames`). Its names: a turn's `Run` and the `TurnLineEvent` (kinds `TurnLineEventKind`) every `TurnLineListener` is told; `MemoryTurnLineStore` and `CollectionTurnLineStore` over `WaitingMessagesCollection`; `register_turn_line` for its migrations; `TurnLineFrameHandler` reads and answers a page's frames.
 
 ### models: the bracketed written tool call
 
@@ -599,7 +623,7 @@ so the thread's next model call is not refused for them.
 ### models: ComfyUI's queue
 
 **Added:** `ComfyUIClient.queued()` lists the queue with who queued each graph (`client_id`), the running one first;
-`interrupt()` stops the running graph (only a named one, when given); `delete_queued()` takes waiting graphs off.
+`interrupt()` stops the running graph (only a named one, when given); `delete_queued()` takes waiting graphs off. Each entry is a `QueuedGraph`.
 
 ### @3tears/web-chat
 
