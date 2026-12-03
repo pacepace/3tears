@@ -19,7 +19,9 @@ Why: the reports' browser delta is made from the pipeline's delta files, sized t
 
 from __future__ import annotations
 
+import ast
 import hashlib
+import inspect
 import os
 import pickle
 from collections.abc import Sequence
@@ -41,8 +43,10 @@ from threetears.core.collections.delta_files import (  # noqa: E402
     read_delta_table,
     write_delta_file,
 )
+import threetears.core.collections.epoch_change as epoch_change  # noqa: E402
 from threetears.core.collections.epoch_change import (  # noqa: E402
     RESET_REASON,
+    UNCONFIRMED_WAIT,
     ChangedRow,
     DeltaFileRange,
     EpochChange,
@@ -475,7 +479,7 @@ async def test_an_unnamed_reach_is_unknown_an_unconfirmed_file_waits_and_cleanup
     failed = log.add(_T, whole_table=True, prefixes=prefixes, delta_file=load, delta_file_unconfirmed=True)
     span = await _range(log, landed, failed)
     answer = delta_range_keys(span, _reads(tmp_path, load))
-    assert (answer.outcome, answer.why, answer.token) == ("wait", "unconfirmed", failed)
+    assert (answer.outcome, answer.why, answer.token) == ("wait", UNCONFIRMED_WAIT, failed)
     assert delta_range_keys(span, {}).outcome == "wait", "an unconfirmed file not read still waits"
     confirmed = TableDelta(name=_T, types=_TYPES, key=("state", "geo_id"))
     confirmed.clears(prefixes)
@@ -562,3 +566,34 @@ def test_a_reset_files_bytes_are_bounded_by_the_rows_its_transaction_wrote(tmp_p
     plain.rows(written, ["state", "geo_id", "votes", "payload"])
     commit = (tmp_path / write_delta_file(tmp_path, plain, "commit_aaa")).stat().st_size
     assert commit <= reset <= commit + 16
+
+
+def test_every_reason_delta_range_keys_waits_for_is_an_exported_constant() -> None:
+    """a reader tells a wait's reason by name (the reports' ``moved_keys`` passes ``owed`` and ``log_restoring``,
+    stops at ``unconfirmed``), so every ``why`` a ``wait`` answer carries is a constant ``epoch_change`` exports, never a
+    bare literal: a new wait reason cannot be added without a name a consumer can import. Read from the function's own
+    source, so a new ``DeltaRangeKeys(outcome="wait", ...)`` is held to it as soon as it is written."""
+    tree = ast.parse(inspect.getsource(epoch_change.delta_range_keys))
+    waits = [
+        node
+        for node in ast.walk(tree)
+        if isinstance(node, ast.Call)
+        and isinstance(node.func, ast.Name)
+        and node.func.id == "DeltaRangeKeys"
+        and any(
+            kw.arg == "outcome" and isinstance(kw.value, ast.Constant) and kw.value.value == "wait"
+            for kw in node.keywords
+        )
+    ]
+    assert waits, "delta_range_keys answers wait somewhere"
+    named: set[str] = set()
+    for call in waits:
+        why = next(kw.value for kw in call.keywords if kw.arg == "why")
+        # the reason itself, or a choice between reasons; the test of a choice is not a reason
+        leaves = [why.body, why.orelse] if isinstance(why, ast.IfExp) else [why]
+        for leaf in leaves:
+            assert isinstance(leaf, ast.Name), f"a wait's why is a named constant, not {ast.unparse(leaf)}"
+            assert leaf.id in epoch_change.__all__, f"{leaf.id} is exported by epoch_change"
+            named.add(leaf.id)
+    assert named == {"LOG_RESTORING", "OWED_WAIT", "UNCONFIRMED_WAIT"}
+    assert {getattr(epoch_change, name) for name in named} == {"log_restoring", "owed", "unconfirmed"}
