@@ -1148,6 +1148,7 @@ async def advance_for_write(
     repair: bool = True,
     s_min: int | None = None,
     cleanup_floor: int | None = None,
+    unconfirmed_outcome: Mapping[str, Any] | None = None,
 ) -> str | None:
     """advance ``table_name`` after a write that ran in ``schema``, each record under the tenant its table declares.
 
@@ -1212,6 +1213,11 @@ async def advance_for_write(
         passes the floor its request named (``CLEANUP_FLOOR_FIELD``); ``None`` takes the enclosing ``cleanup_deleting``
         block's (``advance_recording``), none outside one
     :ptype cleanup_floor: int | None
+    :param unconfirmed_outcome: beside ``unconfirmed_delta_file`` on the record of a load that stopped, exactly what of
+        the request landed (``EpochChange.unconfirmed_outcome``): the broker passes its ``L3LoadOutcome`` (the hub
+        reads this parameter from the signature before it passes it). Named only beside an unconfirmed file; ``None``
+        names none, and its writer confirms the file from L3 by key as before
+    :ptype unconfirmed_outcome: Mapping[str, Any] | None
     :return: the token the advance wrote, as :func:`~threetears.core.collections.epoch_change.advance_recording`
     :rtype: str | None
     :raises SchemaTenantUnknownError: when the table is declared per schema, the source records changes itself,
@@ -1256,6 +1262,7 @@ async def advance_for_write(
         scopes=(scopes if scopes is not None else named_commit_scopes()) if keys_unknown and file else None,
         unconfirmed_delta_file=unconfirmed,
         unconfirmed_writer=unconfirmed_writer if unconfirmed is not None else None,
+        unconfirmed_outcome=unconfirmed_outcome if unconfirmed is not None else None,
         repair=repair,
         s_min=lowest,
         cleanup_floor=cleanup_floor,

@@ -2158,6 +2158,12 @@ class _OwnDeltaSaves:
         #: read-only snapshots, each change a new one: never a set another call changes in place
         self._in_flight: frozenset[str] = frozenset()
         self._orphans: tuple[str, ...] = ()
+        #: failed load requests' files kept only for a record that names them unconfirmed, whose broker answered that
+        #: nothing of the request landed (:meth:`settled`'s ``nothing_landed``), oldest first: an orphan once that
+        #: record says so too (:meth:`record_landed_nothing`)
+        self._awaiting_record: tuple[str, ...] = ()
+        #: files whose record said nothing landed while their request was still in flight here
+        self._heard_nothing: frozenset[str] = frozenset()
 
     def saving(self, tables: Collection[str], write_id: str) -> list[str]:
         """note the files a write is about to save, one a table: in flight until its commit settles.
@@ -2174,23 +2180,78 @@ class _OwnDeltaSaves:
         self._in_flight = self._in_flight | frozenset(names)
         return names
 
-    def settled(self, names: Collection[str], *, landed: bool) -> None:
+    def settled(self, names: Collection[str], *, landed: bool, nothing_landed: bool = False) -> None:
         """the commit of ``names`` ended: landed, they are named by its records and leave; not, they are orphans.
 
         A commit whose outcome is unknown (its reply lost) is settled as not landed, as the sweep always took it: a
         record naming a file swept so is the lost-file path's (decision 29), which recreates it. A fold that keeps its
         delta files (:data:`DeltaRetention` ``"keep"``) sweeps only the temporary file, so such a record finds its file.
 
+        A failed load request's file kept for its broker's record (``landed`` True) whose broker answered that nothing
+        of it landed (``nothing_landed``: none committed, no COMMIT in doubt) is kept only until that record says the
+        same (:meth:`record_landed_nothing`), then is an orphan; at once when the record was heard first. Why (sweep
+        row R2's leak, 2026-12-03): kept for a record that may name it, such a file was never confirmed (no copy asks
+        for a record saying nothing landed), never folded, so never deleted. A record that does not say it (a hub
+        whose 3tears records no outcome) leaves the file kept, for the writer's confirm from it.
+
         :param names: the files
         :ptype names: Collection[str]
-        :param landed: whether the commit landed
+        :param landed: whether the commit landed (or, failed, whether a record names the file, so it is kept)
         :ptype landed: bool
+        :param nothing_landed: whether its broker answered that nothing of it landed
+        :ptype nothing_landed: bool
         :return: nothing
         :rtype: None
         """
-        self._in_flight = self._in_flight - frozenset(names)
-        if landed:
+        gone = frozenset(names)
+        self._in_flight = self._in_flight - gone
+        heard = self._heard_nothing & gone
+        self._heard_nothing = self._heard_nothing - gone
+        if landed and nothing_landed:
+            awaiting = [name for name in names if name not in heard and name not in self._awaiting_record]
+            held = (*self._awaiting_record, *awaiting)
+            let_go = held[: max(0, len(held) - _OWN_ORPHANS_HELD)]
+            self._awaiting_record = held[len(let_go) :]
+            for name in let_go:
+                log.warning(
+                    "a kept delta file of a load that landed nothing is let go before its record was heard; its file "
+                    "stays on the volume",
+                    extra={"extra_data": {"file": name, "held": _OWN_ORPHANS_HELD}},
+                )
+            names = [name for name in names if name in heard]
+        elif landed:
             return
+        self.orphaned(names)
+
+    def record_landed_nothing(self, name: str) -> bool:
+        """a record naming ``name`` unconfirmed says nothing of its load landed (none committed, no COMMIT in doubt):
+        a file this process kept for that record (:meth:`settled`'s ``nothing_landed``) is an orphan now, for its
+        fold's sweep; one still in flight is, once settled so. No record can need its rows: a copy applies nothing for
+        such a record, and the writer's confirm of it writes the file empty, reading nothing of it. Any other file
+        (another process's, or one this process does not hold) is left alone. Called on the event loop.
+
+        :param name: the file, under the root
+        :ptype name: str
+        :return: whether it is an orphan now
+        :rtype: bool
+        """
+        if name in self._awaiting_record:
+            self._awaiting_record = tuple(held for held in self._awaiting_record if held != name)
+            self.orphaned([name])
+            return True
+        if name in self._in_flight:
+            self._heard_nothing = self._heard_nothing | {name}
+        return False
+
+    def orphaned(self, names: Collection[str]) -> None:
+        """note ``names`` orphans, for the sweep (files no record needs: a commit that did not land, or a file the
+        writer wrote that holds nothing, ``delta_recreate``); the oldest past :data:`_OWN_ORPHANS_HELD` let go, said.
+
+        :param names: the files
+        :ptype names: Collection[str]
+        :return: nothing
+        :rtype: None
+        """
         orphans = (*self._orphans, *(name for name in names if name not in self._orphans))
         dropped = orphans[: max(0, len(orphans) - _OWN_ORPHANS_HELD)]
         self._orphans = orphans[len(dropped) :]

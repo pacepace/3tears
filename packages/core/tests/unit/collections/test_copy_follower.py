@@ -2137,6 +2137,34 @@ async def test_notes_naming_a_whole_write_leave_the_table_behind_never_read_whol
     assert l3.rows_read == 0
 
 
+async def test_notes_naming_a_whole_write_are_read_once_while_the_table_stays_behind(noted_world: Any) -> None:
+    """Flips if every pass of a copy behind on a table reads its change notes again from the same point once they named
+    a whole-table write (sweep row R12): the copy's mark does not move while behind, so each pass read a bracket that
+    only grew, held the same whole note and got the same answer. A later pass is answered ``notes_whole`` with no notes
+    read; a table caught up reads them again from its new point."""
+    world, registry = noted_world
+    l3, log, lock, backend, follower = world
+    await _warmed(world, 20)
+    before = _copy(backend)
+    l3.put(_rows("OH", 3))
+    log.commit(None, keep=False)
+    notes = _WholeNotes([(datetime.now(UTC), ("OH", "0"))])
+    registry.set_noted_keys_reader(notes)
+    lock.version += 1
+    l3.rows_read = 0
+    assert not await follower.catch_up()
+    read = notes.pages
+    assert read > 0
+    for _ in range(3):
+        assert not await follower.catch_up()
+        assert follower.status().behind == {_TABLE: "notes_whole"}
+    assert notes.pages == read, "a later pass read the same notes again"
+    assert _copy(backend) == before and l3.rows_read == 0
+    # a new point (the copy current since) reads them again: the answer is never kept past it
+    assert await registry.resolve_behind_from_notes(_TABLE, datetime.now(UTC), "inc:9") == "notes_whole"
+    assert notes.pages > read
+
+
 # --- a table the follower's owner derives, held in its checkpoint ---------------------------------------------------
 
 _DERIVED = "totals"

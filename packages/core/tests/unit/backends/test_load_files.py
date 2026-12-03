@@ -9,6 +9,7 @@ files' is refused). The direct pool's load is pinned on real parquet files read 
 
 from __future__ import annotations
 
+import asyncio
 import io
 import json
 from collections.abc import AsyncIterator
@@ -31,6 +32,7 @@ from threetears.core.backends.broker_generation import (
     LOAD_WRITE_VERSION_FIELD,
     STAMPS_EPOCH_FIELD,
     BrokerGenerationSource,
+    collecting_load_answers,
 )
 from threetears.core.backends.nats_proxy import (
     CONSTRAINT_VIOLATION_ERROR_CODE,
@@ -39,8 +41,10 @@ from threetears.core.backends.nats_proxy import (
 from threetears.core.backends.protocol import (
     LOAD_FILES_MAX_WAIT_SECONDS,
     FileLoad,
+    LoadAnswer,
     LoadFile,
     LoadingStore,
+    LoadOutcome,
     LoadResult,
     load_requests,
     load_wait_seconds,
@@ -55,7 +59,7 @@ from threetears.core.collections.schema_backed import (
     Column,
     TableSchema,
 )
-from threetears.core.exceptions import DataLayerUnavailableError
+from threetears.core.exceptions import DataLayerUnavailableError, LoadCountMismatchError
 from threetears.core.testing.l1_tables import TEST_L1_TABLE
 
 SCHEMA = TableSchema(
@@ -287,6 +291,106 @@ async def test_a_load_naming_a_key_already_held_raises_the_unique_violation_a_di
         await _load(broker.proxy())
 
 
+#: a stopped load's reply as the hub answers it (L3LoadFilesError): its committed rows, each file's, and its outcome
+_STOPPED_OUTCOME: dict[str, Any] = {
+    "rows_committed": 0,
+    "whole_files": 0,
+    "stopped_file": 0,
+    "stopped_file_rows": 0,
+    "rows_in_doubt": 0,
+    "not_started_from": 1,
+}
+_STOPPED: dict[str, Any] = {
+    "success": False,
+    "error_code": "QUERY_FAILED",
+    "error_message": "TimeoutError",
+    "row_count": 0,
+    "files": [{"index": 0, "rows_loaded": 0}, {"index": 1, "rows_loaded": 0}],
+    "outcome": _STOPPED_OUTCOME,
+}
+
+
+async def test_a_stopped_load_s_answer_carries_each_file_s_rows_and_exactly_what_landed() -> None:
+    """Flips if a pod reads a stopped load's answer as its row count alone: the hub's per-file counts and its outcome
+    (nothing committed, no COMMIT in doubt) are what let the pod drop and advance nothing, and keep its file only when
+    rows may have landed (sweep rows R1, R2, 2026-12-03)."""
+    answers: list[LoadAnswer] = []
+    with collecting_load_answers(answers), pytest.raises(DataLayerUnavailableError, match="QUERY_FAILED"):
+        await _load(_Broker(_STOPPED).proxy())
+    [answer] = answers
+    assert answer.files == (0, 0)
+    assert answer.outcome == LoadOutcome(
+        rows_committed=0, whole_files=0, stopped_file=0, stopped_file_rows=0, rows_in_doubt=0, not_started_from=1
+    )
+    assert answer.nothing_landed
+
+
+@pytest.mark.parametrize(
+    "outcome",
+    [
+        None,
+        "none",
+        {"rows_committed": 0},
+        {**_STOPPED_OUTCOME, "rows_in_doubt": -1},
+        {**_STOPPED_OUTCOME, "stopped_file": "x"},
+    ],
+    ids=["absent", "not-a-mapping", "fields-missing", "negative", "stopped-file-not-a-count"],
+)
+async def test_a_stopped_load_naming_no_whole_outcome_is_read_as_any_row_may_have_landed(outcome: Any) -> None:
+    """Flips if an answer from a hub before the outcome, or one naming it malformed, is read as nothing landed: a row
+    that landed would then be missed by every replica."""
+    reply = {**_STOPPED, "outcome": outcome}
+    answers: list[LoadAnswer] = []
+    with collecting_load_answers(answers), pytest.raises(DataLayerUnavailableError):
+        await _load(_Broker(reply).proxy())
+    [answer] = answers
+    assert answer.outcome is None and not answer.nothing_landed
+
+
+#: the hub's answer to a load that queued past its pod's whole wait: nothing ran
+_BUSY: dict[str, Any] = {
+    "success": False,
+    "error_code": "LOAD_FILES_BUSY",
+    "error_message": "nothing ran: the request queued past the 242000ms its caller waits for the whole load",
+}
+
+
+@pytest.fixture
+def _pauses(monkeypatch: pytest.MonkeyPatch) -> list[float]:
+    """each wait the proxy takes before sending a busy load again, taken at once."""
+    taken: list[float] = []
+
+    async def pause(seconds: float) -> None:
+        taken.append(seconds)
+
+    monkeypatch.setattr(asyncio, "sleep", pause)
+    return taken
+
+
+async def test_a_load_answered_busy_is_sent_again_unchanged_after_a_doubling_wait(_pauses: list[float]) -> None:
+    """Flips if a load the hub answered LOAD_FILES_BUSY (nothing ran; the same request may be sent again) reaches the
+    caller as a failure, is changed before it is sent again, or is sent again with no wait."""
+    broker = _Broker(_BUSY, _BUSY, _ok())
+    result = await _load(broker.proxy())
+    assert result.row_count == 120_000
+    assert len(broker.requests) == 3 and broker.requests[0] == broker.requests[1] == broker.requests[2]
+    assert _pauses == [1.0, 2.0]
+
+
+async def test_a_load_busy_past_its_own_wait_raises_its_answer_saying_nothing_landed(_pauses: list[float]) -> None:
+    """Flips if a load answered busy is sent again without bound (its waits pass the request's own wait), or if its
+    failure is read as rows that may have landed (every replica would read the load's prefixes back from L3)."""
+    broker = _Broker(*([_BUSY] * 20))
+    answers: list[LoadAnswer] = []
+    with collecting_load_answers(answers), pytest.raises(DataLayerUnavailableError, match="LOAD_FILES_BUSY"):
+        await _load(broker.proxy())
+    # 242 s of waits at most: 1, 2, 4, 8, 16, then 30 each (241 s in all), then the last answer raised
+    assert _pauses == [1.0, 2.0, 4.0, 8.0, 16.0] + [30.0] * 7 and sum(_pauses) <= 242
+    assert len(broker.requests) == 13
+    [answer] = answers
+    assert answer.nothing_landed
+
+
 async def test_the_generation_a_load_s_reply_names_is_handed_to_the_advance_after_it() -> None:
     await _load(_Broker(_ok(generations={"lsf_rows": "inc:12"})).proxy())
     assert await BrokerGenerationSource().advance("lsf_rows") == "inc:12"
@@ -296,6 +400,18 @@ async def test_a_reply_counting_other_than_the_files_hold_is_refused() -> None:
     broker = _Broker(_ok(row_count=119_999))
     with pytest.raises(DataLayerUnavailableError, match="answered 119999 rows; its files hold 120000"):
         await _load(broker.proxy())
+
+
+async def test_a_reply_counting_other_than_the_files_hold_names_each_file_s_counts_on_its_error() -> None:
+    """Flips if a count mismatch reaches the caller as a bare failure of the whole request: it carries each file's
+    declared and committed rows, so the files that landed whole are told from the one in question (sweep row R21)."""
+    broker = _Broker(
+        _ok(row_count=119_999, files=[{"index": 0, "rows_loaded": 119_999}, {"index": 1, "rows_loaded": 0}])
+    )
+    with pytest.raises(LoadCountMismatchError) as raised:
+        await _load(broker.proxy())
+    assert (raised.value.declared, raised.value.committed, raised.value.rows) == ((120_000, 0), (119_999, 0), 119_999)
+    assert raised.value.files_in_question == (0,)
 
 
 @pytest.mark.parametrize(

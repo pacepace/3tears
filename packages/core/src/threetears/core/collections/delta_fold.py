@@ -197,7 +197,7 @@ from threetears.core.collections.delta_files import (
 )
 from threetears.core.collections.complete_copy import DEFAULT_PAGE_SIZE
 from threetears.core.collections.delta_copy_beats import CopyPositionsReader
-from threetears.core.collections.copy_follower import typed_text
+from threetears.core.collections.copy_follower import RETRY_WAITS, typed_text
 from threetears.core.collections.copy_parts import PartRule
 from threetears.core.collections.shared_copy import AppliedTables, ColumnHooks
 from threetears.core.ddl.row_epoch import GONE_COLUMN
@@ -255,7 +255,7 @@ log = get_logger(__name__)
 _ROUNDS = counter(
     "delta_fold_rounds_total",
     description="writer fold rounds over tables that opt in to delta files, by outcome; failed rounds keep their files "
-    "for the round the next commit starts",
+    "and are tried again after a doubling wait, or at the next commit",
     label_names=("outcome",),
 )
 
@@ -368,15 +368,8 @@ _QUIET_MOVED = counter(
     label_names=("table",),
 )
 
-#: tables whose queued files were handed to a recovery by key after straight failed rounds (:data:`_FAILED_ROUNDS_CAP`)
-_QUEUE_CAPPED = counter(
-    "delta_fold_queue_capped_total",
-    description="tables whose fold queue was handed to a recovery by key after straight failed rounds, so the queue "
-    "never grows without bound; by table",
-    label_names=("table",),
-)
-
-#: the commits queued for the next round, every table: grows only while rounds fail, until the cap hands them over
+#: the commits queued for the next round, every table: grows only while rounds fail (one entry a commit, a name and a
+#: token, never a row), and falls once a round retried folds them
 _QUEUED = gauge(
     "delta_fold_queued_files",
     description="commits' delta files queued for the writer's next fold round, every table together",
@@ -426,12 +419,16 @@ _FreshWhy = Literal["reset", "schema_change"]
 #: why a table is recovered (decision 28): a record of its epoch log missing, or its log replaced (a new incarnation)
 #: why a table is recovered by key: its log lost (a record missing, or the log replaced), or a commit too big to list
 #: its rows lost its delta file (decision 29: its keys were only in the file)
-_RecoveryWhy = Literal["log_lost", "new_incarnation", "file_lost", "rounds_failed"]
+_RecoveryWhy = Literal["log_lost", "new_incarnation", "file_lost"]
 
-#: straight failed rounds past which the tables whose files they kept queued are recovered by key instead (decision
-#: 28's recovery reads every file the full does not name, so the queue's entries of them are let go): what bounds the
-#: queue when every round fails (a volume refusing writes), never a timer
-_FAILED_ROUNDS_CAP: Final = 3
+#: the wait before a failed fold round is tried again, the same round from the volume with its files kept: doubled
+#: each failure in a row from the first, up to the second (seconds). The copy follower's own pass retry
+#: (:data:`~threetears.core.collections.copy_follower.RETRY_WAITS`, 1 s to 60 s): a fault that clears is folded within
+#: a second, and one that lasts costs a volume-only round a minute, no L3 read. A commit told meanwhile tries at once.
+#: WHY (sweep F11, 2026-12-03): three failed rounds used to hand every queued table to a recovery by key (decision 28),
+#: an L3 read of every change since the full, for a fault of the volume or the worker that the same round answers once
+#: it clears. Only a file the volume no longer has is handed to a recovery (:meth:`DeltaFolds._hand_gone_to_recovery`)
+_ROUND_RETRY_WAITS: Final = RETRY_WAITS
 
 #: the write id a recovery delta's file is named by, after its term and before its unique part:
 #: ``<table>/v<term>-recovery-<hex>.arrow`` (decision 53)
@@ -587,6 +584,33 @@ class _FoldNow:
 
 
 _Command = _Told | _Started | _Fresh | _LostFile | _Confirmed | _Recheck | _Quiet | _FoldNow
+
+
+@dataclass(frozen=True, slots=True)
+class _KeptRead:
+    """a table's rows a rebuild read whole from L3 whose publish was never reached (another table's read failed): its
+    files kept beside the full, so the next try publishes them instead of reading the table again.
+
+    Why: a failed rebuild cleared every file of its directory, so one table's failed read threw away every other
+    table's finished one and the next try read them all again (sweep F13). Good only while what judged it holds: the
+    writer's term, the why it was owed for, and no ask of the table since its generation was read.
+
+    :ivar term: the writer's term it was read under
+    :ivar why: why the table was owed its rebuild
+    :ivar files: its rows' files, under the root
+    :ivar token: the generation read before its rows
+    :ivar rows: its rows
+    :ivar known: its delta files told before the generation was read (covered by the rows)
+    :ivar asked: the table's asks applied before the generation was read
+    """
+
+    term: int
+    why: str
+    files: tuple[str, ...]
+    token: str
+    rows: int
+    known: frozenset[str]
+    asked: int
 
 
 @dataclass(frozen=True, slots=True)
@@ -869,8 +893,10 @@ class DeltaFolds:
         #: (decision 54). A read-only snapshot replaced whole, of the doomed files alone
         self._doomed_epochs: Mapping[str, str] = MappingProxyType({})
         self._round: asyncio.Task[None] | None = None
-        #: fold rounds failed in a row: past :data:`_FAILED_ROUNDS_CAP` their tables are recovered by key
+        #: fold rounds failed in a row: each is tried again after a wait doubling with it (:data:`_ROUND_RETRY_WAITS`)
         self._failed_rounds = 0
+        #: the wait that tries a failed round again (:meth:`_retry_after`); None while no round failed last
+        self._retry_task: asyncio.Task[None] | None = None
         #: the term the running round folds at: a start of a newer term never waits on it (:meth:`start`)
         self._round_term: int | None = None
         self._unfolded_warned: frozenset[str] = frozenset()
@@ -909,6 +935,9 @@ class DeltaFolds:
         #: what a rebuild from L3 is reading now, ``rebuilding from L3: n of m tables read`` or ``publishing ...``, for a copy's
         #: ask (:attr:`rebuilding`); None while none runs. A str replaced whole by the round, its one writer
         self._rebuilding: str | None = None
+        #: each table a failed rebuild read whole before it failed, kept for the next try (:class:`_KeptRead`): a
+        #: read-only snapshot replaced whole by the round, its one writer
+        self._kept_reads: Mapping[str, _KeptRead] = MappingProxyType({})
         #: the commands callers posted that the round has not applied yet, in order: the one thing a caller adds to
         self._inbox: tuple[_Command, ...] = ()
         #: the starts applied whose walk of the epoch log the round runs next (:meth:`_relearn`)
@@ -1279,18 +1308,35 @@ class DeltaFolds:
                 )
                 continue
             files: dict[str, str] = {}
-            newest_unconfirmed: dict[str, bool] = {}
+            newest: dict[str, EpochChange] = {}
             for change in walk.changes:
                 assert change.delta_file is not None  # noqa: S101 -- refused above
                 files[change.delta_file] = change.token  # a commit of several records: its newest
-                newest_unconfirmed[change.delta_file] = change.delta_file_unconfirmed
+                newest[change.delta_file] = change
             # a failed load request's file, named unconfirmed, is folded only once the writer has confirmed it from L3
             # (ruling C): one not confirmed yet is left out here, and told to the fold when a copy's ask confirms it.
             # Judged by the file's newest record: a load's intent record that the hub's confirmed record superseded is
             # folded at that record, as any whole load's
-            unconfirmed = [file for file, still in newest_unconfirmed.items() if still]
+            unconfirmed = [file for file, change in newest.items() if change.delta_file_unconfirmed]
             if unconfirmed:
                 waiting = await asyncio.to_thread(_not_confirmed, self.root, name, unconfirmed)
+                # a stopped load whose newest record says nothing of it landed (none committed, no COMMIT in doubt;
+                # sweep rows H2, F1 and F4, 2026-12-03) changed no row: never folded (its file holds rows L3 never
+                # took) and never waited for, so no full lists it open, no state is held back for it and no recovery
+                # reads it. Confirmed empty already (the writer's answer to an ask), it is folded below as any
+                # confirmed file, holding nothing; confirmed after this, it is handed to the orphan sweep, never to
+                # the fold (delta_recreate's "A stopped load known to have landed nothing")
+                landed_nothing = [file for file in waiting if _landed_nothing(newest[file])]
+                if landed_nothing:
+                    log.warning(
+                        "a restarted writer left out stopped load requests' files whose records say nothing of them "
+                        "landed: nothing of them is folded and nothing waits for them",
+                        extra={
+                            "extra_data": {"table": name, "files": landed_nothing[:20], "count": len(landed_nothing)}
+                        },
+                    )
+                    files = {file: token for file, token in files.items() if file not in landed_nothing}
+                    waiting = [file for file in waiting if file not in landed_nothing]
                 if waiting:
                     log.warning(
                         "a restarted writer left out failed load requests' files not yet confirmed from L3: each is "
@@ -1744,11 +1790,13 @@ class DeltaFolds:
         :return: nothing
         :rtype: None
         """
-        # the quiet passes first: none posts a round once the fold is ending
+        # the quiet passes and a failed round's retry first: none starts a round once the fold is ending
         quiet, self._quiet_task = self._quiet_task, None
-        if quiet is not None:
-            quiet.cancel()
-            await asyncio.wait({quiet})
+        retry, self._retry_task = self._retry_task, None
+        for task in (quiet, retry):
+            if task is not None:
+                task.cancel()
+                await asyncio.wait({task})
         cut = False
         if within is None:
             await self.wait()
@@ -1826,7 +1874,8 @@ class DeltaFolds:
 
     async def _owned_rounds(self) -> None:
         """run rounds while commits are queued, each after the commands posted are applied, the walk of the log a start
-        owes, and any rebuild or recovery owed; a failed round keeps its files and waits for the next commit. Between
+        owes, and any rebuild or recovery owed; a failed round keeps its files and is tried again, the same round, after
+        a doubling wait (:data:`_ROUND_RETRY_WAITS`) or at the next commit, whichever is first. Between
         its last look at the inbox and its return nothing awaits, so a command posted is never left for no one.
 
         :return: nothing
@@ -1900,25 +1949,32 @@ class DeltaFolds:
                 _ROUNDS.labels(outcome="failed").inc()
                 _ROUND_SECONDS.labels(outcome="failed").observe(time.monotonic() - began)
                 self._failed_rounds += 1
+                first, longest = _ROUND_RETRY_WAITS
+                wait = min(longest, first * 2 ** min(self._failed_rounds - 1, 32))
                 log.error(
-                    "a delta fold round failed; its files are kept for the round the next commit starts",
+                    "a delta fold round failed; its files are kept and the same round is tried again after a wait, or "
+                    "at the next commit",
                     extra={
                         "extra_data": {
                             "files": len(taken),
                             "failed_in_a_row": self._failed_rounds,
+                            "retry_seconds": wait,
                             "error": repr(error),
                         }
                     },
                     exc_info=error,
                 )
-                if self._failed_rounds >= _FAILED_ROUNDS_CAP:
-                    self._hand_queue_to_recovery()
+                gone = await self._hand_gone_to_recovery(taken, pending)
+                self._retry(wait)
                 self._drain()
                 self._measure()
-                if self._relearning:
-                    continue  # a start posted meanwhile walks its log and folds now, as it always did
+                if self._relearning or gone:
+                    # a start posted meanwhile walks its log and folds now, as it always did; a table whose file is
+                    # gone is recovered now, and the round of the rest tried at once
+                    continue
                 return
             self._failed_rounds = 0
+            self._retry(None)
             _ROUND_SECONDS.labels(outcome=answer[3]).observe(time.monotonic() - began)
             self._took(answer)
             self._quiet_due = True
@@ -2019,8 +2075,13 @@ class DeltaFolds:
                 (state.incarnation, state.first_seq, state.last_seq),
                 tuple((name, newest.get(name, 0)) for name in judged),
                 busy,
-                tuple(name for name in judged if name not in self._refolded and not self._outside_round(name)),
+                tuple(name for name in judged if name not in self._refolded),
                 await self._pinned_fulls(),
+                tuple(
+                    (self.tables[name].plain(), tuple(sorted(files)))
+                    for name in judged
+                    if name not in self._refolded and (files := self._outside_round(name))
+                ),
             )
         except asyncio.CancelledError:
             raise
@@ -2063,7 +2124,8 @@ class DeltaFolds:
         copy's ask does (:meth:`fold_states`): the round folds its open deltas from the volume files in the worker and
         marks its part current (:func:`_current_parts`), and the quiet pass after that round moves the table's full to
         the log's head when nothing of it was written since. Asked once per table until the next commit told or quiet
-        pass interval (:attr:`_refolded`), and never while the table has a file outside the round.
+        pass interval (:attr:`_refolded`). A table with a file outside the round is asked only the states that file
+        does not reach (:func:`quiet_round` leaves the rest out), whose parts can be marked current past it.
 
         WHY (Pace, 2026-12-02, option A, fold side): decision 10 folds a state only once its deltas reach half its
         part, and :func:`_quiet_entry` moves a full only when nothing of its table was written after its floor. A state
@@ -2077,16 +2139,12 @@ class DeltaFolds:
         :return: nothing
         :rtype: None
         """
-        # a table with a file no round carries (a commit not ended, a file waiting to be confirmed) is never asked:
-        # _current_parts would not mark its parts, and the round would fold for nothing
+        # a table with a file no round carries (a commit not ended, a file waiting to be confirmed) is asked only the
+        # states it does not reach (quiet_round): _current_parts marks those, and never one it reaches (sweep F10)
         asked = tuple(
             (name, frozenset(scopes))
             for name, scopes in stale
-            if scopes
-            and name not in self._refolded
-            and name not in self._fresh
-            and name not in self._recover
-            and not self._outside_round(name)
+            if scopes and name not in self._refolded and name not in self._fresh and name not in self._recover
         )
         if not asked:
             return
@@ -2123,28 +2181,71 @@ class DeltaFolds:
             return False
         return True
 
-    def _hand_queue_to_recovery(self) -> None:
-        """after :data:`_FAILED_ROUNDS_CAP` straight failed rounds, hand each queued table to a recovery by key
-        (decision 28) and let its queued entries go: the recovery reads every delta file of the table the full does not
-        name, so each queued file's change is in it, and the queue no longer grows with every failed round. Counted
-        and logged. A fold not started (no L3 reader to recover with) keeps its queue: only a writer's start makes one.
+    async def _hand_gone_to_recovery(
+        self, taken: Sequence[tuple[str, str, str]], pending: Sequence[_Share]
+    ) -> tuple[str, ...]:
+        """after a failed round, the one fault the same round can never get past: a file it folds that the volume no
+        longer has. Each such file is handed to a recovery by key as a lost file (:meth:`recover_table`'s, decisions
+        28 and 29: its change read from L3 by its record's keys or states, never from the file), and its queue entries
+        and shares let go, so the round of every other file is tried again without it. Any other failure keeps every
+        file for the same round (:data:`_ROUND_RETRY_WAITS`). One existence check a file of the round, in a thread,
+        each opened by its name, never a listing.
 
+        :param taken: the commits the failed round took, put back in the queue
+        :ptype taken: Sequence[tuple[str, str, str]]
+        :param pending: the shares the failed round carried, still held
+        :ptype pending: Sequence[_Share]
+        :return: the files gone, each handed to a recovery
+        :rtype: tuple[str, ...]
+        """
+        epochs = {(table, file): token for table, file, token in taken} | {
+            (share[0], share[2]): share[3] for share in pending
+        }
+        files = sorted({file for _, file in epochs})
+        present = set(await asyncio.to_thread(_present, self.root, files))
+        gone = tuple(file for file in files if file not in present)
+        if not gone:
+            return ()
+        for (table, file), token in sorted(epochs.items()):
+            if file in present or table not in self.tables or table in self._fresh:
+                continue  # a table owed a rebuild reads L3 whole: it holds the gone file's change
+            self._apply_lost(_LostFile(table=table, epoch=token, file=file))
+        lost = frozenset(gone)
+        self._queued = tuple(item for item in self._queued if item[1] not in lost)
+        self._pending = tuple(share for share in self._pending if share[2] not in lost)
+        log.warning(
+            "a failed delta fold round's files are gone from the volume: each is recovered by key as a lost file, and "
+            "the round of the rest is tried again without it",
+            extra={"extra_data": {"files": list(gone[:20]), "count": len(gone)}},
+        )
+        return gone
+
+    def _retry(self, wait: float | None) -> None:
+        """try a failed round again after ``wait`` seconds (:meth:`_retry_after`), or, with None, drop the wait owed:
+        a round folded. A wait owed before is replaced.
+
+        :param wait: the seconds, or None
+        :ptype wait: float | None
         :return: nothing
         :rtype: None
         """
-        if self._reader is None:
-            return
-        tables = sorted({table for table, _, _ in self._queued})
-        for table in tables:
-            _QUEUE_CAPPED.labels(table=table).inc()
-            if table not in self._recover and table not in self._fresh:
-                self._owe_recovery(
-                    table,
-                    "rounds_failed",
-                    detail=f"{self._failed_rounds} fold rounds failed in a row: its queued files are recovered by key",
-                )
-        self._queued = tuple(item for item in self._queued if item[0] not in tables)
-        self._failed_rounds = 0
+        owed, self._retry_task = self._retry_task, None
+        if owed is not None:
+            owed.cancel()
+        if wait is not None:
+            self._retry_task = asyncio.get_running_loop().create_task(self._retry_after(wait), name="delta folds retry")
+
+    async def _retry_after(self, wait: float) -> None:
+        """start the rounds after ``wait`` seconds: the files a failed round kept queued are folded by the same round,
+        from the volume. A round running then (a commit's) carries them already.
+
+        :param wait: the seconds
+        :ptype wait: float
+        :return: nothing
+        :rtype: None
+        """
+        await asyncio.sleep(wait)
+        self._run_rounds()
 
     def _took(self, answer: tuple[Any, ...]) -> None:
         """keep what a round answered, and count and log it.
@@ -2210,6 +2311,8 @@ class DeltaFolds:
         if not owed:
             return
         if current is not None and current.term > term:
+            self._kept_reads = MappingProxyType({})
+            await asyncio.to_thread(_cleared, self.root / _REBUILD_DIR)
             for name, why in owed.items():
                 _REBUILDS.labels(table=name, why=why, outcome="stale").inc()
             log.warning(
@@ -2222,8 +2325,25 @@ class DeltaFolds:
         known: dict[str, frozenset[str]] = {}
         #: each table's asks (a reset, a lost file) applied before its generation was read: one after is owed again
         asked: dict[str, int] = {}
-        # a rebuild's rows left by a writer that died mid-read: only the writer holding the lease writes there
-        await asyncio.to_thread(_cleared, self.root / _REBUILD_DIR)
+        # a table an earlier try read whole before another's read failed is kept while still good (_KeptRead); every
+        # other file there is a rebuild's rows left by a failed try or a writer that died mid-read: only the writer
+        # holding the lease writes there
+        self._kept_reads = MappingProxyType(
+            {
+                name: read
+                for name, read in self._kept_reads.items()
+                if read.term == term and owed.get(name) == read.why and self._asked.get(name, 0) == read.asked
+            }
+        )
+        await asyncio.to_thread(
+            _cleared,
+            self.root / _REBUILD_DIR,
+            keep=frozenset(file for read in self._kept_reads.values() for file in read.files),
+        )
+        #: each table an earlier try read and kept, published with this try's reads, never read again
+        reused: list[tuple[str, tuple[str, ...], str, int]] = []
+        #: whether the worker was handed the staged files: it unlinks them whatever its outcome, so none is kept after
+        handed = False
         log.info(
             "rebuilding fulls from L3: each table read whole once, several at once, then one full published",
             extra={
@@ -2261,6 +2381,18 @@ class DeltaFolds:
                         extra={"extra_data": {"table": name, "at": at}},
                     )
                     continue
+                kept = self._kept_reads.get(name)
+                if kept is not None and kept.why == why and self._asked.get(name, 0) == kept.asked:
+                    # read whole by an earlier try, nothing asked of it since: its rows, generation and covered files
+                    # as that try judged them, a commit told since open over them as for any read
+                    known[name] = kept.known
+                    asked[name] = kept.asked
+                    reused.append((name, kept.files, kept.token, kept.rows))
+                    log.info(
+                        "a table an earlier rebuild try read is kept: published, never read from L3 again",
+                        extra={"extra_data": {"table": name, "why": why, "rows": kept.rows, "generation": kept.token}},
+                    )
+                    continue
                 known[name] = frozenset(file for table_name, file, _ in self._queued if table_name == name) | {
                     share[2] for share in self._pending if share[0] == name
                 }
@@ -2282,14 +2414,15 @@ class DeltaFolds:
                     continue
                 reads.append((name, why, self.tables[name], token))
             if reads:
-                staged = await self._read_tables(reader, tuple(reads))
-            staged = (*empties, *staged)
+                staged = await self._read_tables(reader, tuple(reads), term=term, known=known, asked=asked)
+            staged = (*empties, *sorted((*reused, *staged)))
             if not staged:
                 self._rebuilding = None
                 return
             self._rebuilding = f"publishing the rebuilt full ({len(staged)} tables)"
             # every ask posted while the rows were read applied first: a file told meanwhile is open, never claimed
             self._drain()
+            handed = True
             answer = await self._workers.run(
                 rebuild_round,
                 str(self.root),
@@ -2306,8 +2439,17 @@ class DeltaFolds:
         except BaseException as error:  # prawduct:allow prawduct/broad-except -- a rebuild never fails a write: logged, counted, retried before the next round
             self._rebuilding = None
             self._recheck = True
-            # every stream's file, of the tables read and those cut mid-read: the rebuild's directory is this writer's
-            await asyncio.to_thread(_cleared, self.root / _REBUILD_DIR)
+            if handed or isinstance(error, asyncio.CancelledError):
+                # the worker unlinks the staged files whatever its outcome (rebuild_round), and a cut round's writer is
+                # stopping or replaced: nothing is kept
+                self._kept_reads = MappingProxyType({})
+            # every stream's file of a table cut mid-read: the rebuild's directory is this writer's. A table read whole
+            # before the failure keeps its files for the next try (_KeptRead's why)
+            await asyncio.to_thread(
+                _cleared,
+                self.root / _REBUILD_DIR,
+                keep=frozenset(file for read in self._kept_reads.values() for file in read.files),
+            )
             if isinstance(error, asyncio.CancelledError):
                 raise
             for name, why in owed.items():
@@ -2319,6 +2461,8 @@ class DeltaFolds:
             )
             return
         self._rebuilding = None
+        # the worker unlinked every staged file, kept ones too: published, or stale under a later writer
+        self._kept_reads = MappingProxyType({})
         outcome, manifest, rebuilt, deleted, full_bytes, covered = answer
         self._measured_fulls(full_bytes)
         self._doom(covered, {})
@@ -2358,15 +2502,28 @@ class DeltaFolds:
             )
 
     async def _read_tables(
-        self, reader: _Reader, reads: tuple[tuple[str, str, FoldedTable, str], ...]
+        self,
+        reader: _Reader,
+        reads: tuple[tuple[str, str, FoldedTable, str], ...],
+        *,
+        term: int,
+        known: Mapping[str, frozenset[str]],
+        asked: Mapping[str, int],
     ) -> tuple[tuple[str, tuple[str, ...], str, int], ...]:
         """read each table's rows from L3 beside the full, up to :attr:`rebuild` ``.tables`` tables and ``.streams``
-        reads at once (:class:`RebuildConcurrency`), saying each table's read as it ends.
+        reads at once (:class:`RebuildConcurrency`), saying each table's read as it ends, and keeping it
+        (:class:`_KeptRead`) so a failure of another table's read never costs it a second read.
 
         :param reader: how L3 is read
         :ptype reader: _Reader
         :param reads: each table's ``(table, why, its FoldedTable, generation)``, the generation read before its rows
         :ptype reads: tuple
+        :param term: the writer's term
+        :ptype term: int
+        :param known: each table's delta files told before its generation was read (read-only here)
+        :ptype known: Mapping[str, frozenset[str]]
+        :param asked: each table's asks applied before its generation was read (read-only here)
+        :ptype asked: Mapping[str, int]
         :return: each table's ``(table, files of its rows, generation, rows)``, in the tables' order
         :rtype: tuple
         """
@@ -2405,6 +2562,19 @@ class DeltaFolds:
                     },
                 )
                 read.append((name, files, tokens[name], rows))
+                self._kept_reads = with_entry(
+                    self._kept_reads,
+                    name,
+                    _KeptRead(
+                        term=term,
+                        why=why,
+                        files=files,
+                        token=tokens[name],
+                        rows=rows,
+                        known=known[name],
+                        asked=asked[name],
+                    ),
+                )
         seconds = time.monotonic() - began
         rows = sum(count for _, _, _, count in read)
         log.info(
@@ -3235,7 +3405,10 @@ def _table_scopes(table: FoldedTable, record: EpochChange) -> tuple[str, ...] | 
     if table.scope is None:
         return ()
     complete = complete_scopes(record.scopes)
-    if complete is None:
+    if not complete:
+        # the mark naming no state (complete_scopes: empty) is recovered as every state, as before it read as unknown:
+        # a lost file's recovery here also reads other commits' keys in the notes bracket, and an empty fallback
+        # refuses a key gone of no known state instead of reading every state (_recover's unstated)
         return None
     return tuple(scope for scope in complete if scope.startswith(table.scope[1]))
 
@@ -3573,6 +3746,20 @@ def _unlink_all(root: Path, files: Sequence[str]) -> None:
         (root / file).unlink(missing_ok=True)
 
 
+def _landed_nothing(record: EpochChange) -> bool:
+    """whether a record naming its file unconfirmed says, beyond doubt, that nothing of its load landed: the hub's
+    outcome beside the file read whole (:attr:`~threetears.core.collections.epoch_change.EpochChange.load_outcome`),
+    none committed and no COMMIT in doubt. An outcome absent or not read whole is not: any row may have landed.
+
+    :param record: the file's newest record
+    :ptype record: EpochChange
+    :return: whether nothing landed
+    :rtype: bool
+    """
+    outcome = record.load_outcome
+    return outcome is not None and outcome.nothing_landed
+
+
 def _not_confirmed(root: Path, table: str, files: Sequence[str]) -> list[str]:
     """each of ``files`` (failed load requests' files, named unconfirmed) that does not read as confirmed from L3:
     missing, unreadable, or still the request's own; blocking. Each is opened by its name, never listed.
@@ -3625,11 +3812,13 @@ def _present(root: Path, files: Sequence[str]) -> list[str]:
     return [file for file in files if (root / file).is_file()]
 
 
-def _cleared(directory: Path) -> None:
-    """remove every file under each table's directory of ``directory``; blocking.
+def _cleared(directory: Path, *, keep: frozenset[str] = frozenset()) -> None:
+    """remove every file under each table's directory of ``directory`` but those ``keep`` names; blocking.
 
-    :param directory: the rebuilds' directory
+    :param directory: the rebuilds' directory (:data:`_REBUILD_DIR` under the root)
     :ptype directory: Path
+    :param keep: files kept, as :data:`_REBUILD_DIR` ``/<table>/<file>`` (a kept read's, :class:`_KeptRead`)
+    :ptype keep: frozenset[str]
     :return: nothing
     :rtype: None
     """
@@ -3638,7 +3827,8 @@ def _cleared(directory: Path) -> None:
     for table in directory.iterdir():
         if table.is_dir():
             for path in table.iterdir():
-                path.unlink(missing_ok=True)
+                if f"{_REBUILD_DIR}/{table.name}/{path.name}" not in keep:
+                    path.unlink(missing_ok=True)
 
 
 def rebuild_round(
@@ -4358,6 +4548,7 @@ def quiet_round(
     busy: tuple[str, ...],
     askable: tuple[str, ...] = (),
     pinned: tuple[str, ...] | None = (),
+    outside: tuple[tuple[tuple[Any, ...], tuple[str, ...]], ...] = (),
 ) -> tuple[Any, ...]:
     """the writer's quiet pass over the current full, in a worker process (:meth:`DeltaFolds._advance_quiet`): each
     judged table the log vouches unchanged since its oldest version, and not open, moved to the log's head; one
@@ -4385,6 +4576,10 @@ def quiet_round(
     :param pinned: the full manifests live copies read now (``CopyPositions.pinned_fulls``), read by the owner before
         this round: every file one names is kept; None (the beats could not be read) deletes no file of the fulls
     :ptype pinned: tuple[str, ...] | None
+    :param outside: each askable table with files outside the round, ``(its FoldedTable.plain(), the files)``: a stale
+        state those files reach is never asked (its part cannot be marked past them, :func:`_current_parts`), the
+        others are; none asked when their states cannot be read
+    :ptype outside: tuple
     :return: ``(outcome, manifest, moved, aged, stale)``: ``"advanced"``, ``"quiet"``, ``"refold"``, ``"stale"`` or
         ``"no_full"``;
         the manifest published (or the current one); the tables moved; the tables whose full the log aged past; each
@@ -4403,6 +4598,7 @@ def quiet_round(
     moved: list[str] = []
     aged: list[str] = []
     stale: list[tuple[str, tuple[str, ...]]] = []
+    open_of = {plain[0]: (Folding.of(plain), files) for plain, files in outside}
     for name, seq in newest:
         entry = current.tables.get(name)
         if entry is None:
@@ -4415,6 +4611,9 @@ def quiet_round(
             moved.append(name)
         elif name in askable:
             scopes = _stale_scopes(entry, incarnation, first_seq, last_seq)
+            if scopes and name in open_of:
+                reached = _outside_reach(base, open_of[name][0], open_of[name][1], entry)
+                scopes = () if reached is None else tuple(scope for scope in scopes if scope not in reached)
             if scopes:
                 stale.append((name, scopes))
     if stale:
@@ -4725,7 +4924,12 @@ def fold_round(
         folded.append((table, scope, how, new_part.rows))
         folded_shares.update(state_shares)
     unfolded = [share for share in shares if share not in folded_shares]
-    moved = _current_parts(tables_now, forced_of, shares, unfolded, outside_of, skip={*fresh, *renewed})
+    reach = {
+        table: _outside_reach(base, config[table], files, current.tables[table])
+        for table, files in outside_of.items()
+        if files and table in forced_of and table in config and table in current.tables
+    }
+    moved = _current_parts(tables_now, forced_of, shares, unfolded, reach, skip={*fresh, *renewed})
     if not folded and not moved:
         # an orphan is no file a share, a part or the full names: swept by name, as after a publish
         unnamed = {share[2] for share in shares} | set(reused) | set(doomed) | current.files()
@@ -4776,20 +4980,60 @@ def fold_round(
     return answer("folded", published.name, folded=folded, deleted=len(deleted), swept=swept)
 
 
+def _outside_reach(base: Path, table: Folding, files: Sequence[str], entry: FullTable) -> frozenset[str] | None:
+    """the states ``files``, a table's files outside the round (:meth:`DeltaFolds._outside_round`), reach, as a round
+    would share them (:func:`_shares`: their rows' states, and each prefix they clear); None when that is not known: a
+    file not on the volume (a save not yet renamed to its name) or unreadable, or a table with no scope. Read in the
+    worker, only for a table a part of which is asked to be marked current.
+
+    :param base: the delta files' root
+    :ptype base: Path
+    :param table: the table
+    :ptype table: Folding
+    :param files: the files, under the root
+    :ptype files: Sequence[str]
+    :param entry: the table's entry in the current full: the states a prefix with no scope column reaches
+    :ptype entry: FullTable
+    :return: the states, as scopes, or None
+    :rtype: frozenset[str] | None
+    """
+    held = {part.scope: 1 for part in entry.parts}
+    reached: set[str] = set()
+    for file in files:
+        try:
+            shares = _shares(base, table, file, "", held)
+        except Exception as error:  # prawduct:allow prawduct/broad-except -- a file whose states cannot be read reaches every state: no part is marked past it, the rule before (logged)
+            log.warning(
+                "a delta file outside the fold's round could not be read for its states: no part of its table is "
+                "marked current past it",
+                extra={"extra_data": {"table": table.name, "file": file, "error": repr(error)}},
+            )
+            return None
+        for share in shares:
+            if share[1] is None:
+                return None
+            reached.add(share[1])
+    return frozenset(reached)
+
+
 def _current_parts(
     tables: dict[str, FullTable],
     forced: Mapping[str, frozenset[str]],
     shares: Sequence[_Share],
     unfolded: Sequence[_Share],
-    outside: Mapping[str, Sequence[str]],
+    outside: Mapping[str, frozenset[str] | None],
     *,
     skip: Collection[str],
 ) -> int:
     """mark each part a copy asked for (``forced``) current to the newest change of its table the fold was told, in
     ``tables`` (function-local to the round): a state with no share left unfolded holds every change of it told up to
-    then, every other state's change told being of another state. Never for a table with a file outside the round (a
-    commit not yet ended, a file waiting to be confirmed): its states are not known here, and the copy asks again at
-    its next look.
+    then, every other state's change told being of another state. Never a state a file outside the round reaches (a
+    commit not yet ended, a file waiting to be confirmed, :func:`_outside_reach`), as for a share left unfolded; never
+    any state of a table whose such file's states are not known. The copy asks again at its next look.
+
+    WHY by state (sweep F10, 2026-12-03): the whole table was left while any such file was open, so one long open file
+    (a failed load's, waiting to be confirmed) kept every other state's part at its version, and the quiet pass's
+    refold could not move them: the table's floor aged past the log's retention, and a recovery by key was owed.
 
     Why (0.96.1, cobalt prod 2026-12-01): a part keeps the version of its state's newest change folded, so a state no
     load wrote lately kept lsf_county_projections' oldest version below the bar of a copy past its held cap, and its
@@ -4813,9 +5057,9 @@ def _current_parts(
     moved = 0
     for table, states in forced.items():
         entry = tables.get(table)
-        if entry is None or table in skip or outside.get(table):
+        if entry is None or table in skip or (table in outside and outside[table] is None):
             continue
-        left = {share[1] for share in unfolded if share[0] == table}
+        left = {share[1] for share in unfolded if share[0] == table} | (outside.get(table) or frozenset())
         told = _newest(table, [entry.version, *(share[3] for share in shares if share[0] == table)])
         head = split_generation_token(told)
         parts: list[FullPart] = []

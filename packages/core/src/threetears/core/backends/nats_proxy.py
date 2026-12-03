@@ -86,7 +86,9 @@ from threetears.core.backends.protocol import (
     L3Page,
     LOAD_FILES_MAX_WAIT_SECONDS,
     FileLoad,
+    LoadAnswer,
     LoadFile,
+    LoadOutcome,
     LoadResult,
     RowcountUnreadableError,
     load_wait_seconds,
@@ -103,6 +105,7 @@ from threetears.core.exceptions import (
     DataLayerUnavailableError,
     DataVersionNotReadyError,
     DataVersionSupersededError,
+    LoadCountMismatchError,
 )
 from threetears.core.namespaces import PLURAL_PREFIX_AGENT, build_namespace_name
 from threetears.core.security.delegated_token import L3_DOOR
@@ -130,6 +133,7 @@ if TYPE_CHECKING:
 
 __all__ = [
     "CONSTRAINT_VIOLATION_ERROR_CODE",
+    "LOAD_FILES_BUSY_ERROR_CODE",
     "DATA_VERSION_NOT_READY_ERROR_CODE",
     "CHANGED_ROWS_FIELD",
     "DATA_VERSION_SUPERSEDED_ERROR_CODE",
@@ -233,6 +237,23 @@ _COPY_ENVELOPE_ALLOWANCE_BYTES = 64 * 1024
 #: optionally, ``detail`` -- from which the proxy rebuilds the asyncpg exception a direct pool
 #: raises. the hub imports this name, so the two halves of the contract spell it once.
 CONSTRAINT_VIOLATION_ERROR_CODE = "CONSTRAINT_VIOLATION"
+
+#: the hub's answer to an ``l3.load_files`` request that queued on its broker replica past its pod's whole wait: nothing
+#: ran (no file fetched, no row committed, no record written), and the same request may be sent again as it is. The pod
+#: waits, doubling from :data:`LOAD_BUSY_FIRST_WAIT_SECONDS`, and sends it again unchanged, its waits together within the
+#: request's own wait; past that it raises as any refusal, its answer saying nothing landed (hub sweep row H4,
+#: 2026-12-03). A hub before it never answers it
+LOAD_FILES_BUSY_ERROR_CODE: Final = "LOAD_FILES_BUSY"
+
+#: the first wait before a load answered :data:`LOAD_FILES_BUSY_ERROR_CODE` is sent again; each next doubles, to
+#: :data:`LOAD_BUSY_MAX_WAIT_SECONDS`
+LOAD_BUSY_FIRST_WAIT_SECONDS: float = 1.0
+LOAD_BUSY_MAX_WAIT_SECONDS: Final = 30.0
+
+#: what a load answered busy left in the table: nothing (no file begun, nothing committed, nothing in doubt)
+_BUSY_OUTCOME: Final = LoadOutcome(
+    rows_committed=0, whole_files=0, stopped_file=None, stopped_file_rows=0, rows_in_doubt=0, not_started_from=0
+)
 
 #: the broker's ``error_code`` for a statement whose ``NOWAIT`` lock another transaction holds
 #: (SQLSTATE 55P03). a reply carrying it also carries that ``sqlstate``; the proxy rebuilds the
@@ -788,6 +809,44 @@ def _format_execute_tag(operation: str, row_count: Any) -> str:
         # ON CONFLICT DO UPDATE. preserve that convention.
         return f"INSERT 0 {count}"
     return f"{verb} {count}"
+
+
+def _load_answer(response: Mapping[str, Any], files: int) -> LoadAnswer:
+    """the broker's answer to an ``l3.load_files`` request, success or failure, read defensively: a count that is not
+    one is read as 0 rows (as before), each file's counts as none unless the reply names exactly one count per file of
+    the request, and the stopped load's outcome as none unless the reply names one whole
+    (:meth:`LoadOutcome.from_wire`). A reply from a hub before a field is read as it was before it.
+
+    :param response: the broker's reply
+    :ptype response: Mapping[str, Any]
+    :param files: the request's file count
+    :ptype files: int
+    :return: the answer
+    :rtype: LoadAnswer
+    """
+    committed = response.get("row_count")
+    rows = committed if isinstance(committed, int) and not isinstance(committed, bool) and committed >= 0 else 0
+    named = response.get("files")
+    each: tuple[int, ...] | None = None
+    if isinstance(named, list) and len(named) == files:
+        counts = [0] * files
+        seen: set[int] = set()  # function-local: the indexes named, each once
+        for entry in named:
+            index = entry.get("index") if isinstance(entry, Mapping) else None
+            loaded = entry.get("rows_loaded") if isinstance(entry, Mapping) else None
+            if (
+                isinstance(index, int)
+                and not isinstance(index, bool)
+                and 0 <= index < files
+                and index not in seen
+                and isinstance(loaded, int)
+                and not isinstance(loaded, bool)
+                and loaded >= 0
+            ):
+                counts[index] = loaded
+                seen.add(index)
+        each = tuple(counts) if len(seen) == files else None
+    return LoadAnswer(rows=rows, files=each, outcome=LoadOutcome.from_wire(response.get("outcome")))
 
 
 def _load_result(response: Mapping[str, Any]) -> LoadResult:
@@ -1542,7 +1601,8 @@ class NatsProxyL3Backend:
             lane's name or comes without ``write_version``
         :raises asyncpg.UniqueViolationError: when a row names a key the table already holds
         :raises DataLayerUnavailableError: if the broker refuses or does not answer (a hub before lanes, for a lane's
-            load), or answers a count other than the files'
+            load); :class:`~threetears.core.exceptions.LoadCountMismatchError` (one) if it answers a count other than
+            the files', carrying each file's declared and committed rows
         """
         if lane is not None:
             lane_record(lane)
@@ -1592,7 +1652,7 @@ class NatsProxyL3Backend:
         }
         _logger.info("l3.load_files sent; waiting for the broker's reply", extra={"extra_data": detail})
         try:
-            response = await self.nats_request(subject, payload, timeout_s=wait)
+            response = await self._load_request(subject, payload, wait, detail)
         except DataLayerUnavailableError:
             _logger.error(
                 "l3.load_files got no reply within its wait: the broker may have lost it (a restart) or may "
@@ -1607,19 +1667,62 @@ class NatsProxyL3Backend:
             )
             raise
         # the broker answered, success or failure: it owns the request's epoch record (a failure that committed rows
-        # names the request's delta file unconfirmed), and the caller is told the rows it committed
-        committed = response.get("row_count")
-        note_load_answer(committed if isinstance(committed, int) and committed >= 0 else 0)
+        # names the request's delta file unconfirmed), and the caller is told the rows it committed, each file's, and,
+        # from a hub that names it, exactly what of a stopped request landed (sweep rows R1, R2, R21: 2026-12-03)
+        answer = _load_answer(response, len(files))
+        if response.get("error_code") == LOAD_FILES_BUSY_ERROR_CODE and answer.outcome is None and not answer.rows:
+            # the hub's word for nothing ran: no row landed and no record names the request
+            answer = LoadAnswer(rows=0, files=answer.files, outcome=_BUSY_OUTCOME)
+        note_load_answer(answer.rows, files=answer.files, outcome=answer.outcome)
         if not response.get("success", False):
             self.raise_for_failed_reply(response, "L3 load_files")
         record_reply_generations(response, ends_write=True)
         result = _load_result(response)
         expected = sum(file.rows for file in files)
         if result.row_count != expected:
-            raise DataLayerUnavailableError(
-                f"L3 load_files of {table!r} answered {result.row_count} rows; its files hold {expected}"
+            # each file's counts on the error, so the files that landed whole are told apart from the ones in question
+            raise LoadCountMismatchError(
+                f"L3 load_files of {table!r} answered {result.row_count} rows; its files hold {expected}",
+                declared=tuple(file.rows for file in files),
+                committed=answer.files or (),
+                rows=result.row_count,
             )
         return result
+
+    async def _load_request(
+        self, subject: str, payload: dict[str, Any], wait: float, detail: Mapping[str, Any]
+    ) -> dict[str, Any]:
+        """send one ``l3.load_files`` request and return the broker's reply; a reply of
+        :data:`LOAD_FILES_BUSY_ERROR_CODE` (nothing ran) is waited out, doubling, and the same request sent again
+        unchanged while the waits together stay within the request's own wait. Never a new export, never anything
+        unconfirmed: nothing ran.
+
+        :param subject: the load's subject
+        :ptype subject: str
+        :param payload: the request, sent as it is each time
+        :ptype payload: dict[str, Any]
+        :param wait: the request's own wait, in seconds: each send's, and the bound on the busy waits together
+        :ptype wait: float
+        :param detail: the load, for the log
+        :ptype detail: Mapping[str, Any]
+        :return: the last reply
+        :rtype: dict[str, Any]
+        :raises DataLayerUnavailableError: when the broker does not answer
+        """
+        waited = 0.0
+        pause = LOAD_BUSY_FIRST_WAIT_SECONDS
+        while True:
+            response = await self.nats_request(subject, payload, timeout_s=wait)
+            busy = not response.get("success", False) and response.get("error_code") == LOAD_FILES_BUSY_ERROR_CODE
+            if not busy or waited + pause > wait:
+                return response
+            _logger.warning(
+                "l3.load_files answered busy: nothing ran; the same request is sent again after a wait",
+                extra={"extra_data": {**detail, "pause_s": pause, "waited_s": waited}},
+            )
+            await asyncio.sleep(pause)
+            waited += pause
+            pause = min(pause * 2, LOAD_BUSY_MAX_WAIT_SECONDS)
 
     def _load_files_payload(
         self,

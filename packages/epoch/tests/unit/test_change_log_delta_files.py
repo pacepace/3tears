@@ -10,7 +10,7 @@ from __future__ import annotations
 import json
 
 from threetears.core.backends.broker_generation import naming_commit_s_min
-from threetears.core.collections.epoch_change import ChangedRow
+from threetears.core.collections.epoch_change import ChangedRow, advance_recording
 from threetears.core.collections.generation import advance_for_write
 from threetears.core.ddl.row_epoch import next_epoch
 from threetears.core.testing.kv import FakeNatsClient
@@ -59,6 +59,50 @@ async def test_a_loads_intent_record_names_its_file_unconfirmed_beside_its_loadi
     record = await EpochGenerationReader(bus).change(_TABLE, written)
     assert record is not None
     assert (record.delta_file, record.delta_file_unconfirmed, record.unconfirmed_writer) == (_FILE, True, writer)
+
+
+async def test_a_stopped_loads_record_carries_its_outcome_beside_its_unconfirmed_file() -> None:
+    """Flips if the log's source drops the hub's outcome of a stopped load (what landed, what is in doubt): the writer
+    then confirms a load that committed nothing by reading its request's keys from L3 (sweep rows H2 and F1)."""
+    bus = FakeNatsClient()
+    source = EpochGenerationSource(bus)
+    await source.start_log()
+    outcome = {
+        "rows_committed": 0,
+        "whole_files": 0,
+        "stopped_file": 0,
+        "stopped_file_rows": 0,
+        "rows_in_doubt": 0,
+        "not_started_from": 1,
+    }
+    written = await advance_for_write(
+        source,
+        _TABLE,
+        None,
+        schema=None,
+        prefixes=[{"state": "VA"}],
+        unconfirmed_delta_file=_FILE,
+        unconfirmed_outcome=outcome,
+    )
+    assert written is not None
+    record = await EpochGenerationReader(bus).change(_TABLE, written)
+    assert record is not None and record.delta_file_unconfirmed
+    assert record.unconfirmed_outcome == outcome
+    assert record.load_outcome is not None and record.load_outcome.nothing_landed
+
+
+async def test_a_run_deleteds_record_carries_each_prefixs_delete_epoch() -> None:
+    """Flips if the log's source drops a run deleted's delete epochs (one a prefix): a copy of a table that opts in to
+    delta files then cannot tell the record from an older writer's load and reloads the table whole (sweep row F20)."""
+    bus = FakeNatsClient()
+    source = EpochGenerationSource(bus)
+    await source.start_log()
+    prefixes = [{"state": "VA", "run_id": "run9"}]
+    written = await advance_recording(source, _TABLE, None, prefixes=prefixes, run_deleted_at=[7 << 40])
+    assert written is not None
+    record = await EpochGenerationReader(bus).change(_TABLE, written)
+    assert record is not None and record.whole_table and record.prefixes == prefixes
+    assert record.run_deleted_at == [7 << 40]
 
 
 async def test_every_record_of_a_commit_carries_its_lowest_row_epoch() -> None:
