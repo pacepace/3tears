@@ -68,6 +68,11 @@ from threetears.core.collections.delta_recreate import (  # noqa: E402
     DeltaRecreator,
     serving_recreates,
 )
+from threetears.core.collections.delta_list import (  # noqa: E402
+    append_delta_list_job,
+    delta_list_entry,
+    delta_list_gap,
+)
 from threetears.core.collections.epoch_change import (  # noqa: E402
     ChangedRow,
     EpochChange,
@@ -75,6 +80,8 @@ from threetears.core.collections.epoch_change import (  # noqa: E402
     key_text,
     walk_by_count,
 )
+from threetears.core.collections.epoch_reads import epoch_range  # noqa: E402
+from threetears.core.process_workers import ProcessWorkers  # noqa: E402
 from threetears.core.collections.schema_backed import (  # noqa: E402
     BIGINT_TYPE,
     DATETIMETZ_TYPE,
@@ -1113,6 +1120,161 @@ async def test_a_reader_asking_for_a_named_file_hears_it_rebuilt_or_exactly_why_
         assert world.recovery.handed == [(_RESULTS, too_large, big)]
     body = json.loads(world.bus.requests[-2])
     assert body == {"table": _RESULTS, "want": "file", "file": big, "token": too_large}
+
+
+@pytest.fixture
+async def workers() -> Any:
+    made = ProcessWorkers(workers=1, name="test delta recreate")
+    try:
+        yield made
+    finally:
+        await made.close()
+
+
+class _Bracket:
+    """the epoch-range reader (the restore index's range read, ``l3.noted_keys``): answers the keys whose version L3
+    holds stamped in the asked bracket, from each key's stamp as the test sets it; records every bracket asked. ``word``
+    answers the reader's refusal instead (``notes_unavailable``: a table that carries no row epoch)."""
+
+    def __init__(self, stamped: Mapping[tuple[str, int], int], word: str | None = None) -> None:
+        self.stamped = dict(stamped)
+        self.word = word
+        self.asked: list[tuple[datetime, datetime]] = []
+
+    async def noted_keys(self, table: str, *, noted_between: tuple[datetime, datetime], **_: Any) -> Any:
+        self.asked.append(noted_between)
+        if self.word is not None:
+            return self.word
+        floor, ceiling = epoch_range(noted_between)
+        keys = tuple((state, str(geo)) for (state, geo), stamp in self.stamped.items() if floor <= stamp <= ceiling)
+        return NotedKeysPage(keys=keys, whole_table=False, next=None)
+
+
+#: the list's incarnation for the tests' tokens (``_Log``'s ``{table}-inc:{count}``)
+_LISTED = f"{_RESULTS}-inc"
+#: a commit's bracket: an epoch's wall part is ``>> 15``; its stamps lie inside one millisecond
+_S_MIN = (1 << 50) + 100
+_S_MAX = _S_MIN + 7
+
+
+def _listed(volume: Path, *changes: EpochChange, gap: tuple[str, str] | None = None) -> None:
+    """the table's durable list: an entry a record, numbered from 1, then a gap entry when given."""
+    entries = [delta_list_entry(index, change) for index, change in enumerate(changes, 1)]
+    if gap is not None:
+        entries.append(delta_list_gap(len(entries) + 1, *gap))
+    append_delta_list_job(str(volume), _RESULTS, _LISTED, f"{_LISTED}:0", tuple(entries))
+
+
+def _aged(token: str, file: str, keys: Sequence[tuple[str, int]], **fields: Any) -> EpochChange:
+    """a record the log no longer holds, as its list entry was made from it."""
+    rows = [ChangedRow(ids=[state, str(geo)]) for state, geo in keys]
+    return EpochChange(table=_RESULTS, token=token, rows=rows, delta_file=file, part=(0, 1), **fields)
+
+
+async def test_a_named_ask_past_the_log_is_rebuilt_from_the_list_s_bracket_marked_partial_starting_no_recovery(
+    _volume: Path, workers: ProcessWorkers
+) -> None:
+    """Flips if a reader's named ask for a lost file whose record has left the log (plan T9) is answered anything but a
+    rebuild from the durable list's entry alone: its keys read back by the commit's bracket ``[s_min, s_max]`` (the
+    bracket asked must hold both ends and be no wider than their milliseconds), their rows by key, a key L3 no longer
+    holds (the commit's delete, its gone marker in the bracket) a delete marker, a key stamped outside the bracket left
+    out; written under its name and marked partial (L3 past the log may lack a key the commit wrote); with no recovery of
+    the table started. A file that still reads whole is answered ``present`` with nothing read. A copy's ask for the
+    same file keeps decision 28's recovery (a copy would apply a partial file as complete)."""
+    db, log, recovery = _Db(), _Log(), _Recovery()
+    stamped = {("VA", 1): _S_MIN, ("VA", 2): _S_MIN + 3, ("VA", 9): _S_MAX, ("VA", 5): _S_MAX + (2 << 15)}
+    bracket = _Bracket(stamped)
+    writer_l3 = _L3(db)
+    recreator = DeltaRecreator(
+        _tables(), writer_l3, log, recovery=recovery, page_size=50, workers=workers, notes=bracket
+    )
+    db.insert(_RESULTS, [_row("VA", 1, 11), _row("VA", 2, 12), _row("VA", 5, 15)])  # VA 9: the commit deleted it
+    original = _save(_volume, _RESULTS, "aged", [_row("VA", 1, 11), _row("VA", 2, 12)], deletes=[("VA", 9)])
+    token = f"{_LISTED}:7"
+    _listed(_volume, _aged(token, original, [("VA", 1), ("VA", 2), ("VA", 9)], s_min=_S_MIN, s_max=_S_MAX))
+
+    assert await recreator.recreate_named(_RESULTS, original, token) == "present"
+    assert writer_l3.statements == 0 and bracket.asked == [], "a file that reads whole is left as it is"
+    (_volume / original).unlink()
+    read_before = _counted("delta_file_recreate_keys_read_total", {"table": _RESULTS})
+    assert await recreator.recreate_named(_RESULTS, original, token) == "recreated"
+
+    assert sorted(_moved(_volume / original)[0], key=lambda row: row["geo_id"]) == [
+        {"state": "VA", "geo_id": 1, "_3tears_deleted": False},
+        {"state": "VA", "geo_id": 2, "_3tears_deleted": False},
+        {"state": "VA", "geo_id": 9, "_3tears_deleted": True},
+    ]
+    read = delta_files.read_delta_key_rows(_volume / original, state_column="state")
+    assert read.recreated and read.recreated_partial
+    [asked] = bracket.asked
+    floor, ceiling = epoch_range(asked)
+    assert floor <= _S_MIN and _S_MAX <= ceiling and ceiling - floor < 1 << 15, (floor, ceiling)
+    assert _counted("delta_file_recreate_keys_read_total", {"table": _RESULTS}) - read_before == 3
+    assert recovery.handed == [], "a reader's named ask started no recovery of the table"
+    (_volume / original).unlink()
+    assert await recreator.recreate(_RESULTS, original, token) == "recovering", "a copy's ask recovers, as before"
+    assert recovery.handed == [(_RESULTS, token, original)]
+
+
+async def test_a_named_ask_past_the_log_the_list_cannot_rebuild_is_answered_why_typed_reading_nothing(
+    _volume: Path, workers: ProcessWorkers
+) -> None:
+    """Flips if a named ask past the log that the durable list cannot rebuild is answered by a guess, a read of L3, a
+    whole-table recovery, or anything but its typed reason (plan T9, C): an entry from a writer built before ``s_max``
+    is ``no_bracket``; a whole-table entry (a load's or a clear's prefixes, which the list does not keep) is
+    ``keys_not_listed``; a token in a gap, past the list's newest entry, at no record, or of a table with no list is
+    ``record_not_in_log``, as a writer given no workers answers every such ask; a table that carries no row epoch (the
+    range reader's ``notes_unavailable``) is ``no_bracket``; an entry naming another file than the one asked is
+    refused."""
+    db, log, recovery = _Db(), _Log(), _Recovery()
+    bracket = _Bracket({("VA", 1): _S_MIN})
+    writer_l3 = _L3(db)
+    recreator = DeltaRecreator(
+        _tables(), writer_l3, log, recovery=recovery, page_size=50, workers=workers, notes=bracket
+    )
+    older = f"{_RESULTS}/older.arrow"
+    load = f"{_RESULTS}/load.arrow"
+    kept = f"{_RESULTS}/kept.arrow"
+    _listed(
+        _volume,
+        _aged(f"{_LISTED}:3", older, [("VA", 1)], s_min=_S_MIN),
+        EpochChange(
+            table=_RESULTS,
+            token=f"{_LISTED}:4",
+            whole_table=True,
+            prefixes=[{"state": "VA"}],
+            delta_file=load,
+            s_min=_S_MIN,
+            s_max=_S_MAX,
+            part=(0, 1),
+        ),
+        _aged(f"{_LISTED}:6", kept, [("VA", 1)], s_min=_S_MIN, s_max=_S_MAX),
+        gap=(f"{_LISTED}:6", f"{_LISTED}:9"),
+    )
+
+    assert await recreator.recreate_named(_RESULTS, older, f"{_LISTED}:3") == "no_bracket"
+    assert await recreator.recreate_named(_RESULTS, load, f"{_LISTED}:4") == "keys_not_listed"
+    assert await recreator.recreate_named(_RESULTS, kept, f"{_LISTED}:5") == "record_not_in_log", "no record at 5"
+    assert await recreator.recreate_named(_RESULTS, kept, f"{_LISTED}:8") == "record_not_in_log", "in the gap"
+    assert await recreator.recreate_named(_RESULTS, kept, f"{_LISTED}:12") == "record_not_in_log", "not listed yet"
+    assert await recreator.recreate_named(_TALLIES, kept, f"{_TALLIES}-inc:6") == "record_not_in_log", "no list"
+    with pytest.raises(ValueError, match="names"):
+        await recreator.recreate_named(_RESULTS, older, f"{_LISTED}:6")
+    unwired = DeltaRecreator(_tables(), writer_l3, log, recovery=recovery, page_size=50, notes=bracket)
+    assert await unwired.recreate_named(_RESULTS, kept, f"{_LISTED}:6") == "record_not_in_log"
+    assert writer_l3.statements == 0 and bracket.asked == [], "nothing read from L3 for any of them"
+    no_epoch = DeltaRecreator(
+        _tables(),
+        writer_l3,
+        log,
+        recovery=recovery,
+        page_size=50,
+        workers=workers,
+        notes=_Bracket({}, "notes_unavailable"),
+    )
+    assert await no_epoch.recreate_named(_RESULTS, kept, f"{_LISTED}:6") == "no_bracket"
+    assert writer_l3.statements == 0 and not (_volume / kept).exists()
+    assert recovery.handed == [], "a reader's named ask started no recovery of the table"
 
 
 async def test_a_writer_older_than_the_named_ask_refuses_it_and_starts_no_recovery(_volume: Path) -> None:

@@ -89,12 +89,14 @@ if TYPE_CHECKING:
 
 __all__ = [
     "DeltaListAt",
+    "DeltaListEntry",
     "DeltaListMismatchError",
     "DeltaListPosition",
     "DeltaListRange",
     "append_delta_list_job",
     "delta_file_ranges_at",
     "delta_list_entry",
+    "delta_list_entry_at",
     "delta_list_gap",
     "delta_list_head_job",
     "delta_list_position",
@@ -587,6 +589,125 @@ async def delta_list_position(
 def _floor_job(root: str, table: str, incarnation: str) -> int:
     """the list's oldest kept block (``floor.json``; 0 when never thinned). Blocking."""
     return _floor(_list_dir(Path(root), table, incarnation))
+
+
+@dataclass(frozen=True, slots=True)
+class DeltaListEntry:
+    """one record's entry in a table's list, as :func:`delta_list_entry_at` finds it (module docstring, "An entry").
+
+    :ivar position: its list position
+    :ivar token: the record's epoch
+    :ivar file: the delta file it names, or None
+    :ivar unconfirmed: it names its file unconfirmed (a failed load request's)
+    :ivar intent: it is a load's intent record
+    :ivar whole_table: its reach is the whole table (a load's or a clear's prefixes, a reset)
+    :ivar reset: it is a reset
+    :ivar keys_unknown: its commit was too big to list its keys
+    :ivar cleanup: it is quiet-time cleanup's own delete
+    :ivar s_min: its commit's lowest row epoch, or None
+    :ivar s_max: its commit's highest row epoch, or None (a writer built before the field)
+    """
+
+    position: int
+    token: str
+    file: str | None
+    unconfirmed: bool
+    intent: bool
+    whole_table: bool
+    reset: bool
+    keys_unknown: bool
+    cleanup: bool
+    s_min: int | None
+    s_max: int | None
+
+
+def _entry_job(root: str, table: str, incarnation: str, seq: int) -> tuple[str, _Entry | None]:
+    """the table's entry whose token is ``{incarnation}:{seq}``, found by name: the newest block by doubling and
+    halving on block numbers (:func:`delta_list_head_job`), the block holding the last record at or before ``seq`` by
+    halving on blocks (:func:`_search_job`), then that one block. Blocking: the worker's job.
+
+    :param root: the delta files' root
+    :ptype root: str
+    :param table: the table
+    :ptype table: str
+    :param incarnation: the log's incarnation
+    :ptype incarnation: str
+    :param seq: the record's sequence
+    :ptype seq: int
+    :return: (status, the entry or None). Status ``ok``, ``no_list``, ``before_list``, ``thinned``, ``list_gap``,
+        ``not_listed_yet`` (past the list's newest entry: the writer's fold has not listed it) or ``no_record`` (the
+        list holds every record of the table there, and none is at ``seq``)
+    :rtype: tuple[str, tuple | None]
+    """
+    base = Path(root)
+    head = delta_list_head_job(root, table, incarnation)
+    if head is None:
+        return "no_list", None
+    head_position, head_token, starts_after, head_block = head
+    if starts_after is not None and seq <= _seq(starts_after):
+        return "before_list", None
+    if head_position == 0 or seq > _seq(head_token):
+        return "not_listed_yet", None
+    floor = _floor(_list_dir(base, table, incarnation))
+    status, position = _search_job(root, table, incarnation, seq, floor, head_block)
+    if status != "ok":
+        return status, None
+    if position < max(floor * _BLOCK, 1):
+        return "thinned", None
+    block = position // _BLOCK
+    held = _read_block(_block_path(base, table, incarnation, block), block)
+    if held is None:
+        return "thinned", None
+    entry = held[0][position - _block_first(block)]
+    if entry[11] is not None:
+        # a gap entry ends at its token: the records in (gap_after, token] are not known, this one among them
+        return "list_gap", None
+    if _seq(entry[1]) != seq:
+        return "no_record", None
+    return "ok", entry
+
+
+async def delta_list_entry_at(root: Path, table: str, token: str, *, workers: ProcessWorkers) -> DeltaListEntry | str:
+    """the table's list entry of the record at ``token``, whatever its age: read from the list alone, never the log.
+    For the writer rebuilding a lost delta file whose record has left the log (``delta_recreate``, plan T9).
+
+    Cost, by name, never a listing: about ``2 * log2(blocks)`` existence checks for the newest block, ``log2(blocks)``
+    block reads to find the block holding the token, and that block (each at most 128 entries, about 30 KB), in a
+    worker process. For 1,000,000 records (7,813 blocks): about 26 existence checks and 14 block reads.
+
+    :param root: the delta files' root
+    :ptype root: Path
+    :param table: the table
+    :ptype table: str
+    :param token: the record's epoch, ``{incarnation}:{N}``
+    :ptype token: str
+    :param workers: the worker processes the blocks are read in
+    :ptype workers: ProcessWorkers
+    :return: the entry; or why there is none: ``no_list``, ``before_list``, ``thinned``, ``list_gap``,
+        ``not_listed_yet``, ``no_record`` (:func:`_entry_job`), ``not_a_token``
+    :rtype: DeltaListEntry | str
+    :raises DeltaListMismatchError: when the list's blocks are not in order
+    """
+    parsed = split_generation_token(token)
+    if parsed is None:
+        return "not_a_token"
+    incarnation, seq = parsed
+    status, entry = await workers.run(_entry_job, str(root), table, incarnation, seq)
+    if status != "ok" or entry is None:
+        return str(status)
+    return DeltaListEntry(
+        position=int(entry[0]),
+        token=str(entry[1]),
+        file=entry[2],
+        unconfirmed=bool(entry[3]),
+        intent=bool(entry[4]),
+        whole_table=bool(entry[5]),
+        reset=bool(entry[6]),
+        keys_unknown=bool(entry[7]),
+        cleanup=bool(entry[8]),
+        s_min=entry[9],
+        s_max=entry[10],
+    )
 
 
 #: one record's facts for a range: (position, token, file, unconfirmed, intent, whole_table, reset, keys_unknown,

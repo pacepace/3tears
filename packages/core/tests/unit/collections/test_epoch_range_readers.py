@@ -27,6 +27,7 @@ from pathlib import Path
 from typing import Any
 
 import pyarrow as pa  # type: ignore[import-untyped]
+import pytest
 
 from packages.core.tests.unit.collections.epoch_range_db import (
     EPOCHS,
@@ -38,9 +39,12 @@ from packages.core.tests.unit.collections.epoch_range_db import (
     RangeDb,
 )
 from threetears.core.collections.change_notes import PoolNotedKeysReader, noted_keys_page
+from threetears.core.collections.copy_follower import FollowedTable
+from threetears.core.collections.delta_recreate import _bracket_keys
 from threetears.core.collections.epoch_change import ChangedRow
 from threetears.core.collections.lost_writes import announce_window
 from threetears.core.collections.noted_keys import NotedKeysPage, noted_key_pages
+from threetears.core.collections.schema_backed import STRING_TYPE, Column
 from threetears.core.ddl.row_epoch import RESTORE_BUCKETS
 from threetears.core.tenancy import schema_tenant
 from threetears.enforcement.no_whole_reads.schema import collect_schema
@@ -305,3 +309,90 @@ async def test_a_lost_delta_file_s_keys_are_recovered_from_the_versions_in_its_b
     pages = [page async for page in noted_key_pages(reader, VERSIONED, (_SINCE, _UNTIL))]
     assert isinstance(pages[0], NotedKeysPage) and pages[0].whole_table, pages
     _assert_bounded(db, tmp_path)
+
+
+class _CountingDb(RangeDb):
+    """the range database, counting the rows each statement of the versioned table and of the scope epochs answers."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.rows_read: dict[str, int] = {VERSIONED: 0, EPOCHS: 0}
+
+    async def fetch(self, query: str, *args: Any) -> list[Any]:
+        rows = await super().fetch(query, *args)
+        for table in self.rows_read:
+            if f'"{table}"' in query:
+                self.rows_read[table] += len(rows)
+        return rows
+
+
+#: the 5-row commit's stamps lie from here on, inside one millisecond
+_COMMIT_FLOOR = _FLOOR + 1_000
+
+
+@pytest.fixture
+def _million() -> _CountingDb:
+    """1,000,000 versions over 50 scopes stamped long before a 5-row commit in CA (four versions and a gone marker,
+    stamped ``_COMMIT_FLOOR + 3`` to ``+ 9``), then every scope written again later. Built synchronously: the bulk
+    inserts are the test's setup, never its loop's work."""
+    db = _CountingDb()
+    for scope in range(50):
+        # 20,000 versions a scope, stamped long before the commit
+        db.bulk_versions(f"S{scope:02d}", "old", 20_000, _FLOOR - 10_000_000)
+    for at, candidate in zip((3, 4, 6, 8), ("ann", "bob", "cal", "dee"), strict=True):
+        db.version("CA", "r1", candidate, _COMMIT_FLOOR + at)
+    db.version("CA", "r1", "eve", _COMMIT_FLOOR + 9, gone=True)
+    later = ((int(_UNTIL.timestamp() * 1000) + 5_000) << 15) + 1
+    for scope in range(50):
+        db.version(f"S{scope:02d}", "new", "x", later)
+    db.version("CA", "r2", "x", later)
+    return db
+
+
+async def test_a_lost_file_s_bracket_reads_the_commit_s_rows_never_the_table_s_at_a_million_rows(
+    tmp_path: Path, _million: _CountingDb
+) -> None:
+    """Flips if the writer's rebuild of a lost delta file past the log (plan T9) reads its commit's keys by anything
+    but the restore index's range of the commit's bracket ``[s_min, s_max]``: a read of the table, of a scope whole, or
+    of a range wider than the bracket's milliseconds. A 5-row commit (four versions and a gone marker, in one scope)
+    in a table of 1,000,000 other versions over 50 scopes, every scope written again since (so every scope is a range
+    the walk opens): the reads answer exactly the commit's 5 rows, one scope epochs row a scope, and every statement
+    of the table binds one scope and the bracket and is judged keyed by its ``(scope, epoch, key)`` index.
+
+    Why the bound holds at 1,000,000 on PostgreSQL and YugabyteDB though DuckDB here scans: each statement is
+    ``scope = $1 AND epoch >= floor AND epoch <= ceiling`` over that index (the judge holds it to it), so the engine
+    touches only the index entries in the bracket, whatever the table's size; the rows a statement answers are the rows
+    it touched. DuckDB answers the same rows, and 1,000,000 rows cost it under a second, so the test uses the real
+    size."""
+    db = _million
+    s_min, s_max = _COMMIT_FLOOR + 3, _COMMIT_FLOOR + 9
+    table = FollowedTable(
+        name=VERSIONED,
+        key=(SCOPE, "run_id", "candidate"),
+        columns=tuple(
+            Column(name=name, column_type=kind)
+            for name, kind in ((SCOPE, STRING_TYPE), ("run_id", STRING_TYPE), ("candidate", STRING_TYPE))
+        ),
+        delta_files=True,
+    )
+    reader = PoolNotedKeysReader(db, notes_schema=SCHEMA, tenant_token=_TENANT)
+    db.sent.clear()
+    db.rows_read = {VERSIONED: 0, EPOCHS: 0}
+
+    keys = await _bracket_keys(reader, table, s_min, s_max)
+
+    assert isinstance(keys, pa.Table), keys
+    assert sorted(zip(*(keys.column(name).to_pylist() for name in table.key), strict=True)) == [
+        ("CA", "r1", name) for name in ("ann", "bob", "cal", "dee", "eve")
+    ]
+    assert db.rows_read[VERSIONED] == 5, db.rows_read
+    # the page reader reads the scopes touched since s_min twice: once to look for a run deleted or a reset in the
+    # bracket (whole_changes), once for its walk; 51 scopes here, never a data row
+    assert db.rows_read[EPOCHS] == 2 * 51, db.rows_read
+    versioned = db.data_reads(VERSIONED)
+    assert len(versioned) == 51, "one range a scope"
+    since_ms, until_ms = s_min >> 15, s_max >> 15
+    for query, args in versioned:
+        assert f't."{SCOPE}" = $1' in query, query
+        assert since_ms << 15 in args and ((until_ms + 1) << 15) - 1 in args, args
+        assert _judged_keyed(tmp_path, query) == [], query
