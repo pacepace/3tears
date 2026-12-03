@@ -85,6 +85,7 @@ from threetears.core.collections.volume_fulls import (  # noqa: E402
 )
 from threetears.core.testing.published_copy import SharedCopy  # noqa: E402
 from threetears.core.exceptions import GenerationUnavailableError  # noqa: E402
+from threetears.core.collections.generation import split_generation_token  # noqa: E402
 from threetears.core.keyed import ThreadedDuckDB, read_keyed_arrow  # noqa: E402
 from threetears.core.process_workers import ProcessWorkers  # noqa: E402
 from threetears.core.testing.l1_tables import TEST_L1_TABLE  # noqa: E402
@@ -1098,12 +1099,25 @@ async def test_the_fold_runs_off_the_serving_process(tmp_path: Path, workers: Pr
     await writer.folds.close()
 
 
-async def test_a_fold_that_fails_never_fails_the_write_and_is_retried_at_the_next_commit(
+async def test_a_fold_that_fails_never_fails_the_write_and_is_retried_with_the_commits_told_during_its_wait(
     tmp_path: Path, workers: ProcessWorkers
 ) -> None:
     """Flips if a fold's failure reaches the writer (the commit call raising or waiting on it), or loses the files of
-    the round that failed instead of folding them at the next commit."""
-    writer = _writer(tmp_path, _votes_schema(), workers)
+    the round that failed instead of folding them, with the commit told during its wait, once the wait ends."""
+    _first_full(tmp_path, "votes")
+    clock = _RetryClock()
+    writer = _Writer(
+        tmp_path,
+        _votes_schema(),
+        DeltaFolds(
+            tmp_path,
+            [FoldedTable.of(_votes_schema(), scope=_SCOPE)],
+            retention="delete",
+            workers=workers,
+            copies=NO_COPIES,
+            retry_sleep=clock.sleep,
+        ),
+    )
     writer.write_open = False  # each commit ends its write: covered by name once folded (decision 53)
     blocked = tmp_path / ".fulls" / "parts" / "votes"
     blocked.parent.mkdir(parents=True)
@@ -1115,6 +1129,9 @@ async def test_a_fold_that_fails_never_fails_the_write_and_is_retried_at_the_nex
     assert _part(tmp_path, "votes", "state:TX") is None and (tmp_path / failed).exists()
     blocked.unlink()
     await writer.commit(_votes("TX", range(3, 6), 2))
+    clock.end()  # the failed round's wait ends: the same round, the commit told meanwhile with it
+    await _until(lambda: not writer.folds.unfolded, "the failed round folded once its wait ended")
+    await writer.folds.wait()
     part = _part(tmp_path, "votes", "state:TX")
     assert part is not None and sorted(row["geo_id"] for row in _part_rows(tmp_path, part)) == list(range(6))
     # deleted once the current and the previous full both cover it (decision 54): one later write's full
@@ -1972,6 +1989,103 @@ async def test_a_writer_restarted_mid_load_lets_go_of_the_load_once_its_record_s
     await folds.close()
 
 
+def _ahead(token: str) -> str:
+    """an epoch of ``token``'s incarnation far past it: a copy's beat past every record of the test."""
+    parsed = split_generation_token(token)
+    assert parsed is not None
+    return f"{parsed[0]}:{parsed[1] + 1_000_000}"
+
+
+@pytest.mark.parametrize("retention", ["delete", "keep"])
+@pytest.mark.parametrize("path", ["walk_reads_the_stop", "walk_after_the_stop_was_heard", "let_go_after_the_walk"])
+async def test_a_stopped_load_s_file_a_restarted_writer_leaves_out_is_deleted_once_every_copy_is_past_its_record(
+    tmp_path: Path, workers: ProcessWorkers, monkeypatch: pytest.MonkeyPatch, path: str, retention: DeltaRetention
+) -> None:
+    """Flips if, deleting, the file of a stopped load whose record says nothing of it landed is never deleted when a
+    restarted writer left it out (its start's walk read the stop record, or its registry heard it first) or let it go
+    after the walk (heard after): no path doomed such a file, the orphan sweep is ruled out on purpose (a copy older
+    than 0.96.6 may still read it), so every writer restart during a stopped load left its file on the volume for
+    ever. Doomed at the stop record's epoch, it is kept while a copy is behind that record and deleted once every copy
+    is past it, as a file heard so in steady state is; a fold that keeps its files (decision 51) deletes nothing."""
+    bus = FakeNatsClient()
+    source, reader = EpochGenerationSource(bus), EpochGenerationReader(bus)
+    await source.advance_with_change("votes", [ChangedRow(ids=["TX", "0"])])
+    runs_head = await source.advance_with_change("runs", [ChangedRow(ids=["TX", "pres", "1"])])
+    copies = SetCopies()
+
+    def folds_made() -> DeltaFolds:
+        return DeltaFolds(
+            tmp_path,
+            [FoldedTable.of(_votes_schema(), scope=_SCOPE), FoldedTable.of(_runs_schema(_NewestRun), scope=_SCOPE)],
+            retention=retention,
+            copies=copies,
+            workers=workers,
+        )
+
+    l3, folds = _l3(), folds_made()
+    await folds.start(l3, source, changes=reader, version=12)
+    loads = _Writer(tmp_path, _votes_schema(), folds)
+    loads.version = 13
+    loaded = loads.save(_votes("TX", range(1000, 1008), 2))
+    intent = await source.advance_with_change(
+        "votes",
+        None,
+        prefixes=[{"state": "TX"}],
+        unconfirmed_delta_file=loaded,
+        unconfirmed_writer="write-ledger.platform.hub-1",
+    )
+    await folds.close()
+    # an old copy still behind the stop record: it may yet read the file
+    copies.set({"old": {"votes": intent, "runs": _ahead(runs_head)}})
+    registry = CollectionRegistry()
+
+    async def stopped(*, heard: bool) -> str:
+        """the hub's record of the stopped load; ``heard``: by the writer process's own registry."""
+        token = await source.advance_with_change(
+            "votes",
+            None,
+            prefixes=[{"state": "TX"}],
+            unconfirmed_delta_file=loaded,
+            unconfirmed_outcome=dict(_NOTHING_LANDED),
+        )
+        if heard:
+            record = await reader.change("votes", token)
+            assert record is not None
+            await registry.apply_epoch_change(record)
+        return token
+
+    folds = loads.folds = folds_made()
+    if path == "walk_reads_the_stop":
+        # a new process: nothing heard; the walk reads the stop record as the file's newest
+        stop = await stopped(heard=False)
+        monkeypatch.setattr(delta_fold, "OWN_DELTA_SAVES", type(OWN_DELTA_SAVES)())
+        assert await folds.start(l3, source, changes=reader, version=14) == ()
+    elif path == "walk_after_the_stop_was_heard":
+        stop = await stopped(heard=True)
+        assert await folds.start(l3, _GenerationsAsOf(source, "votes", intent), changes=reader, version=14) == ()
+    else:
+        assert await folds.start(l3, source, changes=reader, version=14) == ()
+        stop = await stopped(heard=True)
+
+    async def commit(version: int) -> None:
+        """a later commit of another state, its write ended: each publishes a full that covers the file by its name."""
+        loads.version = version
+        file = loads.save(_votes("GA", range(version, version + 1), 5))
+        token = await source.advance_with_change("votes", [ChangedRow(ids=["GA", str(version)])], delta_file=file)
+        folds.committed({"votes": file}, {"votes": token}, version=version, in_flight_from=None)
+        await folds.wait()
+
+    for version in (15, 16, 17):
+        await commit(version)
+    assert (tmp_path / loaded).exists(), "a copy not past the stop record still finds the file"
+    assert loaded not in folds.unfolded, "never folded: its rows never reached L3"
+    copies.set({"old": {"votes": _ahead(stop), "runs": _ahead(runs_head)}})
+    await commit(18)
+    assert (tmp_path / loaded).exists() is (retention == "keep"), "deleted once every copy is past it, when deleting"
+    assert not {row["geo_id"] for row in _held(tmp_path, "votes")} & set(range(1000, 1008))
+    await folds.close()
+
+
 # --- a folded table keyed without its state (decision 27: the state in a row column its markers carry) ----------
 
 
@@ -2360,6 +2474,16 @@ async def test_a_new_incarnation_is_recovered_by_key_and_never_read_whole(
     await folds.close()
 
 
+def _damage(root: Path, file: str) -> None:
+    """flip a byte in the middle of ``file``: its checksum no longer holds. Done once a restarted writer's start has
+    shared the file out (its share pending, below half its part), so no round reads it again: what the copy's ask
+    hands the writer (decision 29) is the one way it learns of the damage. A round that reads a damaged file hands it
+    over itself (test_a_round_s_unreadable_file_is_recovered_by_key_and_every_other_table_folds_in_the_same_round)."""
+    damaged = bytearray((root / file).read_bytes())
+    damaged[len(damaged) // 2] ^= 0x5A
+    (root / file).write_bytes(bytes(damaged))
+
+
 async def test_a_lost_file_handed_over_by_decision_29_is_recovered_once_with_every_part_current_past_its_epoch(
     tmp_path: Path, workers: ProcessWorkers, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -2382,9 +2506,6 @@ async def test_a_lost_file_handed_over_by_decision_29_is_recovered_once_with_eve
     other = await writer.commit(_votes("NC", range(5000, 5002), 3))
     assert writer.folds.unfolded == {lost, other}
     await writer.folds.close()
-    damaged = bytearray((tmp_path / lost).read_bytes())
-    damaged[len(damaged) // 2] ^= 0x5A
-    (tmp_path / lost).write_bytes(bytes(damaged))
     held = {(row["state"], row["geo_id"]): row for row in [*rows, *_votes("GA", range(1, 400), 7)]}
     held.update(
         {
@@ -2412,6 +2533,7 @@ async def test_a_lost_file_handed_over_by_decision_29_is_recovered_once_with_eve
     )
     assert await folds.start(reader, _Generations({"votes": token}), changes=log, version=6) == ()
     await folds.wait()
+    _damage(tmp_path, lost)
     before = (
         REGISTRY.get_sample_value(
             "delta_fold_recoveries_total", {"table": "votes", "why": "file_lost", "outcome": "recovered"}
@@ -2659,7 +2781,8 @@ async def _big_commit_lost(
     root: Path, workers: ProcessWorkers, *, marked: bool = True, also_ga: bool = False
 ) -> tuple[_Writer, str, str, dict[tuple[str, int], dict[str, Any]], _Log]:
     """a writer's history whose one commit too big to list (keys unknown: its record names its notes bracket, its
-    states and its file) lost its file: TX, GA and NC folded; the big commit updated four TX rows, inserted one and
+    states and its file) is to lose its file (:func:`_damage`, once the next writer's start has shared it out): TX, GA
+    and NC folded; the big commit updated four TX rows, inserted one and
     deleted one, then NC took two rows in a commit of its own, unfolded. Returns the writer, the lost file and its
     epoch, what L3 holds, and the epoch log.
 
@@ -2680,9 +2803,6 @@ async def _big_commit_lost(
     other = await writer.commit(_votes("NC", range(5000, 5002), 3))
     assert writer.folds.unfolded == {lost, other}
     await writer.folds.close()
-    damaged = bytearray((root / lost).read_bytes())
-    damaged[len(damaged) // 2] ^= 0x5A
-    (root / lost).write_bytes(bytes(damaged))
     held = {(row["state"], row["geo_id"]): row for row in [*tx, *_votes("GA", range(1, 400), 7), *nc]}
     held.update({(row["state"], row["geo_id"]): row for row in [*big, *_votes("NC", range(5000, 5002), 3)]})
     del held[("TX", 7)]
@@ -2721,6 +2841,7 @@ async def test_a_lost_big_file_within_the_notes_window_is_recovered_from_the_key
         tmp_path, [FoldedTable.of(_votes_schema(), scope=_SCOPE)], retention="delete", copies=NO_COPIES, workers=workers
     )
     assert await folds.start(reader, _Generations({"votes": token}), changes=log, version=6) == ()
+    _damage(tmp_path, lost)
     before = (_lost_file_recoveries("notes"), _lost_file_recoveries("states"))
 
     await folds.recover_table("votes", epoch=epoch, file=lost)
@@ -2762,6 +2883,7 @@ async def test_a_lost_big_file_past_the_notes_window_is_recovered_by_reading_onl
         tmp_path, [FoldedTable.of(_votes_schema(), scope=_SCOPE)], retention="delete", copies=NO_COPIES, workers=workers
     )
     assert await folds.start(reader, _Generations({"votes": token}), changes=log, version=6) == ()
+    _damage(tmp_path, lost)
     before = (_lost_file_recoveries("notes"), _lost_file_recoveries("states"))
 
     await folds.recover_table("votes", epoch=epoch, file=lost)
@@ -2806,6 +2928,7 @@ async def test_a_lost_big_files_states_not_marked_complete_are_never_trusted_eve
         tmp_path, [FoldedTable.of(_votes_schema(), scope=_SCOPE)], retention="delete", copies=NO_COPIES, workers=workers
     )
     assert await folds.start(reader, _Generations({"votes": token}), changes=log, version=6) == ()
+    _damage(tmp_path, lost)
     before = (_lost_file_recoveries("states"), _lost_file_recoveries("every_state"))
 
     await folds.recover_table("votes", epoch=epoch, file=lost)
@@ -2926,6 +3049,27 @@ def _failed_rounds() -> float:
     return REGISTRY.get_sample_value("delta_fold_rounds_total", {"outcome": "failed"}) or 0.0
 
 
+class _RetryClock:
+    """a fold's sleep for a failed round's wait (``DeltaFolds(retry_sleep=...)``): each wait asked is kept, in order,
+    and runs until the test ends it."""
+
+    def __init__(self) -> None:
+        self.waits: list[float] = []
+        self._ends: list[asyncio.Future[None]] = []
+
+    async def sleep(self, seconds: float) -> None:
+        self.waits.append(seconds)
+        end: asyncio.Future[None] = asyncio.get_running_loop().create_future()
+        self._ends.append(end)
+        await end
+
+    def end(self) -> None:
+        """end the oldest wait still running."""
+        running = [end for end in self._ends if not end.done()]
+        assert running, "no failed round's wait runs"
+        running[0].set_result(None)
+
+
 async def _until(done: Any, what: str, *, within: float = 10.0) -> None:
     """wait, a short sleep at a time, until ``done()``; fail the test past ``within`` seconds."""
     ends = time.monotonic() + within
@@ -2939,8 +3083,8 @@ async def test_straight_failed_rounds_keep_their_queue_and_fold_it_once_the_volu
 ) -> None:
     """Flips if straight failed fold rounds hand their queued tables to a recovery by key (an L3 read of every change
     since the full, sweep F11) or lose their changes: the queue keeps every commit's file (the gauge 1, 2, 3), no
-    recovery runs, and once the volume takes parts again the same volume-only round folds them all into the full L3
-    holds, no publish of a rebuild or recovery."""
+    recovery runs, and once the volume takes parts again the same volume-only round, tried after its wait, folds them
+    all into the full L3 holds, no publish of a rebuild or recovery."""
     _no_whole_read(monkeypatch)
     schema = _votes_schema()
     _first_full(tmp_path, "votes")
@@ -2962,7 +3106,7 @@ async def test_straight_failed_rounds_keep_their_queue_and_fold_it_once_the_volu
         retention="delete",
         copies=NO_COPIES,
         workers=workers,
-        retry_waits=(30.0, 60.0),  # no retry inside the test: commits retry
+        retry_sleep=(clock := _RetryClock()).sleep,  # each wait ended by the test
     )
     assert await folds.start(l3, generations, changes=_Log(), version=6) == ()
     writer = _Writer(tmp_path, schema, folds)
@@ -2980,18 +3124,84 @@ async def test_straight_failed_rounds_keep_their_queue_and_fold_it_once_the_volu
         writer.tell(file)
         await folds.wait()
         assert REGISTRY.get_sample_value("delta_fold_queued_files") == count
-    assert _failed_rounds() == failed + 3
-    assert folds.unfolded == set(files), "three straight failures keep every queued file"
+    assert _failed_rounds() == failed + 1, "the commits during the failed round's wait join it, never retry it"
+    clock.end()
+    await _until(lambda: _failed_rounds() == failed + 2, "the failed round tried again once its wait ended")
+    await folds.wait()
+    assert folds.unfolded == set(files), "straight failures keep every queued file"
     blocked.unlink()
     published = folds.published
     file = writer.save(rows[3])
     generations.tokens["votes"] = "inc:4"
     writer.tell(file)
     await folds.wait()
+    assert clock.waits == [1.0, 2.0], "the wait doubles each failure in a row"
+    clock.end()
+    await _until(lambda: not folds.unfolded, "the round folded once the volume takes parts and its wait ended")
+    await folds.wait()
     assert _any_recovery() == before, "a failed round is never swapped for a recovery by key"
     assert folds.published == published, "no rebuild or recovery published"
     assert not folds.unfolded
     assert _held(tmp_path, "votes") == l3.held(), "the volume round folded every queued change"
+    await folds.close()
+
+
+async def test_a_failed_round_waits_its_backoff_however_many_commits_come_and_logs_once_a_wait(
+    tmp_path: Path, workers: ProcessWorkers, caplog: pytest.LogCaptureFixture
+) -> None:
+    """Flips if a commit told during a failed round's wait ends the wait: every commit pokes the rounds, so under a
+    steady flow of commits a failing round (a volume refusing parts) was tried again at once, commit after commit, each
+    a worker round and an ERROR with its traceback, and the doubling did nothing. Here five commits come inside the
+    first wait: no round is tried and no line logged; the wait's end tries one round, which takes every commit."""
+    schema = _votes_schema()
+    _first_full(tmp_path, "votes")
+    clock = _RetryClock()
+    folds = DeltaFolds(
+        tmp_path,
+        [FoldedTable.of(schema, scope=_SCOPE)],
+        retention="delete",
+        copies=NO_COPIES,
+        workers=workers,
+        retry_waits=(1.0, 60.0),
+        retry_sleep=clock.sleep,
+    )
+    writer = _Writer(tmp_path, schema, folds)
+    blocked = tmp_path / ".fulls" / "parts" / "votes"
+    blocked.parent.mkdir(parents=True)
+    blocked.write_bytes(b"not a directory")  # no part can be written: every round fails
+    failed = _failed_rounds()
+    held: list[dict[str, Any]] = []
+
+    def failures() -> int:
+        return sum(1 for record in caplog.records if record.getMessage().startswith("a delta fold round failed"))
+
+    async def commit(count: int) -> None:
+        # two states a commit: no delta can be named as a part, so each round must write one
+        rows = _votes("TX", range(count * 3, count * 3 + 3), count) + _votes(
+            "GA", range(count * 3, count * 3 + 3), count
+        )
+        held.extend(rows)
+        writer.tell(writer.save(rows))
+        await folds.wait()
+
+    with caplog.at_level(logging.ERROR, logger=delta_fold.__name__):
+        await commit(0)
+        assert _failed_rounds() == failed + 1 and failures() == 1 and clock.waits == [1.0]
+        for count in range(1, 6):
+            await commit(count)
+        assert _failed_rounds() == failed + 1, "a commit inside the wait never tries the round"
+        assert failures() == 1, "one line for the wait, not one a commit"
+        clock.end()
+        await _until(lambda: _failed_rounds() == failed + 2, "the round tried once its wait ended")
+        await folds.wait()
+        assert _failed_rounds() == failed + 2 and failures() == 2, "one round a wait"
+        assert clock.waits == [1.0, 2.0], "the wait doubles"
+        blocked.unlink()
+        clock.end()
+        await _until(lambda: not folds.unfolded, "the round after the second wait folds every commit")
+        await folds.wait()
+    assert _failed_rounds() == failed + 2
+    assert _held(tmp_path, "votes") == _sorted(held)
     await folds.close()
 
 
@@ -3091,6 +3301,65 @@ async def test_a_failed_round_s_file_gone_from_the_volume_is_recovered_by_key_an
     assert _recoveries("file_lost") == before + 1
     assert not folds.unfolded
     assert _held(tmp_path, "votes") == l3.held(), "the gone file's change read from L3, the rest kept"
+    await folds.close()
+
+
+def _unreadable_files(table: str) -> float:
+    return REGISTRY.get_sample_value("delta_fold_unreadable_files_total", {"table": table}) or 0.0
+
+
+async def test_a_round_s_unreadable_file_is_recovered_by_key_and_every_other_table_folds_in_the_same_round(
+    tmp_path: Path, workers: ProcessWorkers, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Flips if a round that fails on a delta file on the volume whose bytes are damaged (its checksum does not hold)
+    is retried for ever: every retry reads the same bytes, and one round folds every table, so every opted-in table's
+    fold stops behind that one file. The damaged file is handed to a recovery by key as a lost file (its record's
+    state read from L3 by state, never the file), counted once, and the other table's commit folds in the same round;
+    nothing of either table is missing."""
+    _no_whole_read(monkeypatch)
+    votes_schema, runs_schema = _votes_schema(), _runs_schema(_NewestRun)
+    _first_full(tmp_path, "votes", "runs")
+    tx, ga = _votes("TX", range(3), 1), _votes("GA", range(3), 1)
+    l3 = _KeyedL3([*tx, *ga])
+    generations = _Generations({"votes": "inc:0", "runs": "inc:0"})
+    log = _Log()
+    folds = DeltaFolds(
+        tmp_path,
+        [FoldedTable.of(votes_schema, scope=_SCOPE), FoldedTable.of(runs_schema, scope=_SCOPE)],
+        retention="delete",
+        copies=NO_COPIES,
+        workers=workers,
+        retry_waits=(30.0, 60.0),  # no retry inside the test: only the hand-over gets past the damaged file
+    )
+    assert await folds.start(l3, generations, changes=log, version=6) == ()
+    votes, runs = _Writer(tmp_path, votes_schema, folds), _Writer(tmp_path, runs_schema, folds)
+    votes.version = runs.version = 6
+    kept = votes.save(ga)
+    damaged = votes.save(tx)
+    runs_rows = _runs("TX", "pres", range(3, 4)) + _runs("GA", "sen", range(2, 3))
+    other = runs.save(runs_rows)
+    log.append("votes", "inc:1", kept)
+    log.records[("votes", "inc:2")] = EpochChange(
+        table="votes", token="inc:2", keys_unknown=True, delta_file=damaged, scopes=[EVERY_STATE_NAMED, "state:TX"]
+    )
+    log.append("runs", "inc:1", other)
+    body = bytearray((tmp_path / damaged).read_bytes())
+    body[len(body) // 2] ^= 0xFF  # one flipped byte: its checksum no longer holds
+    (tmp_path / damaged).write_bytes(bytes(body))
+    generations.tokens.update({"votes": "inc:2", "runs": "inc:1"})
+    failed = _failed_rounds()
+    before = _recoveries("file_lost")
+    unreadable = _unreadable_files("votes")
+    votes.tell(kept)
+    votes.tell(damaged)
+    runs.tell(other)
+    await folds.wait()
+    assert not folds.unfolded, "every other file folded, the other table's too"
+    assert _held(tmp_path, "runs") == _sorted(runs_rows), "the other table's fold advanced in the same round"
+    assert _held(tmp_path, "votes") == l3.held(), "the damaged file's change read from L3, the rest kept"
+    assert _failed_rounds() == failed + 1, "one failed round, never retried for ever"
+    assert _recoveries("file_lost") == before + 1, "the damaged file's change recovered by key"
+    assert _unreadable_files("votes") == unreadable + 1, "counted once"
     await folds.close()
 
 
