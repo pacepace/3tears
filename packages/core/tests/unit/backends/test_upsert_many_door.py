@@ -27,6 +27,7 @@ from threetears.core.backends.arrow_copy import (
     APPEND_FIELD,
     CONFLICT_COLUMNS_FIELD,
     COPY_ARROW_FIELD,
+    NO_JSON_VECTOR_DOOR,
     ON_CONFLICT_FIELD,
     UPDATE_COLUMNS_FIELD,
     WRITE_ARROW_FIELD,
@@ -367,13 +368,37 @@ async def test_a_write_outside_a_transaction_to_a_hub_without_the_door_is_the_in
 
 
 async def test_a_write_outside_a_transaction_the_door_declines_opens_none_and_is_the_insert_counted() -> None:
+    # a tenant move is declined whatever the hub announces: no transaction is opened for it
     hub = _Hub()
     before = _slow(SLOW_UPSERT_STATEMENT)
-    await _upserted_alone(hub, "docs", [{"id": "a", "doc": {"k": 1}}])
-    assert _subjects(hub) == ["query"]
-    [statement] = hub.statements()
-    assert statement["query"].startswith("INSERT INTO docs") and "tx_id" not in statement
+    row = {
+        "id": "w1",
+        "customer_id": "0193a2b4-0000-7000-8000-00000000000a",
+        "label": "x",
+        "rows": 1,
+        "date_updated": _WHEN,
+        EPOCH_COLUMN: _LOW,
+    }
+    await _upserted_alone(hub, "moving_widgets", [row])
+    assert "begin" not in _subjects(hub) and hub.copies() == []
+    [statement] = [body for body in hub.statements() if "INSERT INTO moving_widgets (" in body["query"]]
+    assert "tx_id" not in statement
     assert _slow(SLOW_UPSERT_STATEMENT) == before + 1
+
+
+async def test_a_jsonb_write_outside_a_transaction_opens_its_own_and_is_the_insert_counted_to_a_hub_without_it(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # whether the hub carries a jsonb column is in its tx.begin reply alone (write_arrow_json_vector): the write opens
+    # its own transaction to hear it; this hub says nothing of it, so the INSERT goes inside, counted with that reason
+    reasons: list[tuple[str, str]] = []
+    monkeypatch.setattr("threetears.core.backends.sql.slow_path", lambda site, rows, why: reasons.append((site, why)))
+    hub = _Hub()
+    assert await _upserted_alone(hub, "docs", [{"id": "a", "doc": {"k": 1}}]) == 1
+    assert _subjects(hub) == ["begin", "execute", "commit"]
+    [statement] = hub.statements()
+    assert statement["query"].startswith("INSERT INTO docs") and statement["tx_id"] == _TX_ID
+    assert reasons == [(SLOW_UPSERT_STATEMENT, NO_JSON_VECTOR_DOOR)]
 
 
 async def test_one_row_whose_arrow_alone_is_past_the_budget_goes_as_the_insert_counted() -> None:

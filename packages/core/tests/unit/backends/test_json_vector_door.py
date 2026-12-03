@@ -352,6 +352,24 @@ def test_a_vector_s_text_is_python_s_repr_of_each_float_never_arrow_s() -> None:
             assert planned.column("emb").to_pylist() == [encode_vector(column.to_pylist()[0])]
 
 
+# -- handed no transaction -------------------------------------------------------------------------------------------
+
+
+async def test_a_jsonb_write_handed_no_transaction_opens_its_own_and_goes_through_the_door() -> None:
+    # the hub's word on jsonb and vector columns is in its tx.begin reply: the write opens a transaction to hear it
+    hub = _Hub()
+    rows = _rows()
+    written = await _store(hub.proxy()).upsert_many(
+        "docs", rows, max_rows=1000, max_bytes=SchemaBackedCollection.BULK_MAX_BYTES
+    )
+    assert written == len(rows)
+    assert [subject.rpartition(".")[2] for subject, _body, _rows in hub.sent] == ["begin", "copy", "commit"]
+    assert hub.statements() == [] and hub.json_copies() == []
+    [(body, sent)] = hub.copies()
+    assert body["tx_id"] == _TX_ID
+    _assert_text_columns(body, sent)
+
+
 # -- an older hub ----------------------------------------------------------------------------------------------------
 
 

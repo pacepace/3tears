@@ -1793,10 +1793,12 @@ class SqlL3Backend:
         if (
             conn is None
             and self._opens_its_own_transaction(schema)
-            and isinstance(_upsert_form(schema, rows[0], json_vector=False), _UpsertDoor)
+            and isinstance(_upsert_form(schema, rows[0], json_vector=None), _UpsertDoor)
         ):
             # no transaction around it on the rail: one of the store's own, the door being on l3.tx.copy alone (Pace
-            # 2026-12-03: a big write outside a transaction left on the INSERT is a time bomb)
+            # 2026-12-03: a big write outside a transaction left on the INSERT is a time bomb). A jsonb or vector
+            # column opens one too: whether the hub carries it is in its tx.begin reply alone (write_arrow_json_vector),
+            # and inside it the rows go through the door, or as the INSERT counted with that reason
             return await self._in_its_own_transaction(
                 lambda own: self._upsert_rows(schema, table, rows, max_rows=max_rows, max_bytes=max_bytes, conn=own)
             )

@@ -548,6 +548,18 @@ async def test_a_jsonb_column_to_a_hub_without_write_arrow_json_vector_is_writte
     assert len(hub.statements()) == 1
 
 
+async def test_a_jsonb_column_to_a_hub_without_write_arrow_json_vector_is_counted_once_with_that_reason(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Flips if save_arrow counts its own fallback beside the INSERT's, or the INSERT is counted with another reason
+    than the hub's missing write_arrow_json_vector."""
+    reasons: list[tuple[str, str]] = []
+    monkeypatch.setattr(sql, "slow_path", lambda site, rows, why: reasons.append((site, why)))
+    monkeypatch.setattr(schema_backed, "slow_path", lambda site, rows, why: reasons.append((site, why)))
+    await _saved(_Hub(write_arrow=True), pa.table({"id": ["a"], "doc": ['{"k": 1}']}), collection=_collection(_DOCS))
+    assert reasons == [(sql.SLOW_UPSERT_STATEMENT, arrow_copy.NO_JSON_VECTOR_DOOR)]
+
+
 #: vectors of awkward floats, whose text must be Python's repr of each, as save_rows sends it
 _EMB_VALUES = [[27.560086250305176, 1e-7, -0.0], None, [1e22, 5e-324, 1.0]]
 

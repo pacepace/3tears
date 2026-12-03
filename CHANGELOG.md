@@ -465,9 +465,11 @@ failure rolls it back. Before, each batch went as the multi-row `INSERT` on `l3.
 for a caller:** a failure now lands none of the write's rows, where earlier batches stayed. The one such caller, the
 L2-first saver (`SchemaBackedCollection.save_many_to_store`), relies on no part landing: on any failure it saves the
 window again an epoch at a time, a carry being safe repeated. The session runs under the backend's statement timeout,
-the one each `l3.query` statement ran under. Rows the door declines whatever the hub (a jsonb or vector column, a tenant
-move, no pyarrow) open no transaction and go as before; a hub without `write_arrow` gets the `INSERT` inside the
-transaction, counted. A request-bound connection and a direct pool are unchanged. Why: Pace, 2026-12-03, a big write
+the one each `l3.query` statement ran under. Rows the door declines whatever the hub (a tenant move, no pyarrow) open
+no transaction and go as before; a hub without `write_arrow` gets the `INSERT` inside the transaction, counted. A jsonb
+or vector column opens one too, since only the hub's `tx.begin` reply says whether it carries them
+(`write_arrow_json_vector`): through the door when it does, else the `INSERT` inside the transaction, counted with the
+reason `NO_JSON_VECTOR_DOOR`. A request-bound connection and a direct pool are unchanged. Why: Pace, 2026-12-03, a big write
 outside a transaction left on the `INSERT` is a time bomb.
 
 **Changed:** a batch whose Arrow is past one request (the batches are cut by the copy's JSON measure, and Arrow lays out
