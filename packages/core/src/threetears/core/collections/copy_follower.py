@@ -5437,7 +5437,7 @@ class CopyFollower:
         manifest = await asyncio.to_thread(current_full_manifest, fulls.root)
         entry = None if manifest is None else manifest.tables.get(name)
         kept = [plan.filter(pc.invert(pc.is_in(plan.column("file"), value_set=pa.array(gone, pa.string()))))]
-        held = 0
+        waiting = 0
         for file in gone:
             lost = plan.filter(pc.equal(plan.column("file"), file))
             scope = lost.column("scope")[0].as_py()
@@ -5448,7 +5448,7 @@ class CopyFollower:
             if part is not None and scope is not None and self._asks_ranged() is not None:
                 # WHY (decision 57): loaded whole here, 100% of the state's rows; the writer cuts it once for every copy
                 self._hold_for_range(name, scope, lost)
-                held += lost.num_rows
+                waiting += lost.num_rows
                 continue
             if part is not None:
                 _RANGED_FALLBACKS.labels(table=name, why=self._ranged_fallback_why()).inc()
@@ -5466,7 +5466,7 @@ class CopyFollower:
                     "gone": gone,
                     "missing": exc.filename,
                     "runs": replanned.num_rows,
-                    "waiting_for_the_writer": held,
+                    "waiting_for_the_writer": waiting,
                 }
             },
         )
