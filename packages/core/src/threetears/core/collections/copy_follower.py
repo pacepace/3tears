@@ -79,7 +79,8 @@ the version of the current full's part of that state, and compares with the fing
 carries (:func:`~threetears.core.collections.volume_fulls.rows_fingerprint`, one definition both sides use): a local
 read of the copy and a worker process's hash, never L3. A state whose scope column leads the key is read by that
 prefix, and one of a table keyed without its state by its scope column: every row the copy holds of it, so an extra
-row is seen. Any other by the keys its part holds. A state the copy holds at another version is not comparable and is skipped.
+row is seen. Any other by the keys its part holds. A state the copy holds at another version is not comparable and is skipped. A state found equal to the same part
+before, that no change, reload or start has written since, is not read again (``unchanged``).
 A mismatch sets ``copy_follower_drift_parts{table,state}`` to 1 until a check finds the state equal again, and is
 logged at WARNING; every check is counted by outcome (``copy_follower_drift_checks_total``). The version a copy holds a
 state at is the newest epoch it applied of that state, from the full it loaded and each key's epochs since
@@ -508,14 +509,15 @@ _DRIFT_PARTS = gauge(
     label_names=("table", "state"),
 )
 
-#: the drift checks of each part, by table and outcome: ``equal``, ``drift``, ``skipped`` (the copy holds the state at
-#: another version than the part's: not comparable), ``not_current`` (the table has a change pending, staged, waiting
+#: the drift checks of each part, by table and outcome: ``equal``, ``drift``, ``unchanged`` (found equal to the same
+#: part before, and no change, reload or start has written the state since: not read again), ``skipped`` (the copy
+#: holds the state at another version than the part's: not comparable), ``not_current`` (the table has a change pending, staged, waiting
 #: or behind), ``version_unknown`` (a change of the state was applied with no epoch), ``no_fingerprint`` (an older
 #: writer's part), ``other_columns`` (the copy holds other columns)
 _DRIFT_CHECKS = counter(
     "copy_follower_drift_checks_total",
     description="a copy's checks of its states against the full's fingerprints, by table and outcome (equal, drift, "
-    "skipped: held at another version, not_current, version_unknown, no_fingerprint, other_columns)",
+    "unchanged: equal before and not written since, skipped: held at another version, not_current, version_unknown, no_fingerprint, other_columns)",
     label_names=("table", "outcome"),
 )
 
@@ -2639,6 +2641,11 @@ class CopyFollower:
         #: load, then the newest epoch applied of the state; :data:`_VERSION_UNKNOWN` once a change of it applied with
         #: no epoch. A table read whole or by partition since its load holds none (:meth:`_hold_state_versions`)
         self._state_versions: Mapping[str, Mapping[str | None, str]] = frozen()
+        #: each (table, state) the drift check last found equal to its part, and that part's version and fingerprint,
+        #: until a change, a reload or a start writes the state's rows again (:meth:`_drift_rows_written`): checked
+        #: again only then, or once the part moves. ``(version, None)`` while a check of it runs: a write meanwhile
+        #: takes it out, so the check that ends after it records nothing. The owner's, replaced whole
+        self._drift_equal: Mapping[tuple[str, str | None], tuple[str, str | None]] = frozen()
         #: for each table a start loaded from a full (its mark the full's floor), each state's part's version, until the
         #: first pass has dropped the keys heard at an epoch their state's part holds (:meth:`_past_start_parts`)
         self._start_versions: Mapping[str, Mapping[str | None, str]] = frozen()
@@ -4029,6 +4036,7 @@ class CopyFollower:
         self._registry.generation_marks.adopt_generation(table, floor)
         self._current_marks = with_entry(self._current_marks, table, floor)
         self._state_versions = with_entry(self._state_versions, table, frozen(found.versions[table]))
+        self._drift_rows_written(table, None)
         if table in found.entries:
             # the table whole from this full: what it covers by name is in the copy
             self._loaded_entries = with_entry(self._loaded_entries, table, found.entries[table])
@@ -4121,6 +4129,7 @@ class CopyFollower:
         if held is not None:
             # each reloaded state is at its part's version; every other state at the version it was
             self._state_versions = with_entry(self._state_versions, table, with_entries(held, versions))
+        self._drift_rows_written(table, frozenset(states))
         label = self._status.stamp
         self._stamp(mark, label, self._current_marks)
         # one record: what was heard, less what the parts hold, the prefixes heard cleared past them, and no full
@@ -4777,6 +4786,7 @@ class CopyFollower:
             return False
         followed_missing = {name: why for name, why in staged.missing.items() if name in self._tables}
         self._mark += 1
+        self._drift_equal = frozen()
         await self._backend.apply_staged(staged.changes, mark=self._mark)
         self._applied_mark = self._mark
         # the loaded tables' marks alone: a table still to be read whole has no mark a checkpoint may record
@@ -4843,6 +4853,7 @@ class CopyFollower:
         async with self._lock:
             await self._drained()
             self._mark += 1
+            self._drift_rows_written(change.table, None)
             await self._backend.apply_staged([change], mark=self._mark)
 
     async def _load_full(self, full: StagedFull, staged: Any) -> bool:
@@ -4872,6 +4883,7 @@ class CopyFollower:
         self._stamp(self._mark, None, marks)
         self._current_marks = frozen(marks)
         self._state_versions = frozen({name: frozen(held) for name, held in full.versions.items()})
+        self._drift_equal = frozen()
         # a table a checkpoint moved past the full is at its checkpoint's mark, not the full's parts
         self._start_versions = frozen(
             {name: frozen(held) for name, held in full.versions.items() if marks.get(name) == full.marks.get(name)}
@@ -5036,6 +5048,7 @@ class CopyFollower:
                 return False
             try:
                 self._mark += 1
+                self._drift_rows_written(change.table, None)
                 await self._backend.apply_staged([change], mark=self._mark)
             except BaseException:
                 await asyncio.to_thread(self._backend.drop_stage, *(stage for stage in (change.rows,) if stage))
@@ -6740,6 +6753,16 @@ class CopyFollower:
         :return: nothing
         :rtype: None
         """
+        partitioned = {name for name, partitions in self._partitions_staged.items() if partitions}
+        for name in self._staged:
+            # the states the apply wrote: a keyed stage's, by the states its keys' rows are of; a whole read's or a
+            # partition's, or a key of no known state, every state of the table
+            newest = versions.get(name)
+            whole = name in self._staged_whole or name in partitioned or newest is None
+            if whole or (None in newest and self._tables[name].scope is not None):
+                self._drift_rows_written(name, None)
+            else:
+                self._drift_rows_written(name, frozenset(newest))
         self._state_versions = without_entries(
             self._state_versions,
             (*self._staged_whole, *(name for name, partitions in self._partitions_staged.items() if partitions)),
@@ -6759,6 +6782,21 @@ class CopyFollower:
                     },
                 ),
             )
+
+    def _drift_rows_written(self, table: str, states: frozenset[str | None] | None) -> None:
+        """the copy's rows of these states of ``table`` (None: every state) were written: the drift check reads them
+        again at its next look (:attr:`_drift_equal`).
+
+        :param table: the table
+        :ptype table: str
+        :param states: the states written, as scopes; None for every one
+        :ptype states: frozenset[str | None] | None
+        :return: nothing
+        :rtype: None
+        """
+        gone = [key for key in self._drift_equal if key[0] == table and (states is None or key[1] in states)]
+        if gone:
+            self._drift_equal = without_entries(self._drift_equal, gone)
 
     def _forget_tables_now(self, names: Sequence[str]) -> None:
         """put back what these tables' stages hold, to be read again; their stages are dropped by the next pass.
@@ -8439,6 +8477,12 @@ class CopyFollower:
                 return "version_unknown"
             if held != part.version:
                 return "skipped"
+            checked = (table.name, part.scope)
+            if self._drift_equal.get(checked) == (part.version, part.fingerprint):
+                # Why (sweep C22, 2026-12-03): every check read every state of the copy and hashed it, on each replica
+                # every period, though a state no change wrote since it was found equal to the same part cannot differ
+                return "unchanged"
+            self._drift_equal = with_entry(self._drift_equal, checked, (part.version, None))
             # the state pinned as the lock holds it (no apply moves it), and read and fingerprinted after, the lock let
             # go: a job over the pinned state (a query worker over a shared copy, its rows never crossing)
             pinned = await self._copy.current()
@@ -8449,8 +8493,12 @@ class CopyFollower:
             await pinned.close()
         state = part.scope if part.scope is not None else ""
         if mine == part.fingerprint:
+            if self._drift_equal.get(checked) == (part.version, None):
+                # nothing wrote the state while it was read: not read again until something does
+                self._drift_equal = with_entry(self._drift_equal, checked, (part.version, part.fingerprint))
             _DRIFT_PARTS.labels(table=table.name, state=state).set(0)
             return "equal"
+        self._drift_equal = without_entry(self._drift_equal, checked)
         _DRIFT_PARTS.labels(table=table.name, state=state).set(1)
         log.warning(
             "a copy's rows of a state differ from the full's at the same version",

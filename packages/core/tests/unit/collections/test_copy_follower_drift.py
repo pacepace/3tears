@@ -383,6 +383,40 @@ async def test_a_state_held_at_another_version_than_its_part_is_skipped_until_th
     assert world.l3.statements == 0
 
 
+async def test_a_state_no_change_wrote_since_it_was_found_equal_is_not_read_again(
+    _volume: Path, workers: ProcessWorkers, key: tuple[str, ...], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Flips if a drift check reads and hashes again a state found equal to the same part by the last check, with no
+    change, reload or start writing it since (sweep C22, 2026-12-03: every state, every period, on each replica), or if
+    a state a change wrote (VA) is not read again once its part holds that change. Counted ``unchanged``; no L3."""
+    world = _World(_volume, workers, key)
+    await world.started()
+    reads: list[str | None] = []
+    real = world.follower._state_read
+
+    def counted(table: Any, part: Any, keys: Any) -> Any:
+        reads.append(part.scope)
+        return real(table, part, keys)
+
+    monkeypatch.setattr(world.follower, "_state_read", counted)
+    assert set((await world.follower.check_drift()).values()) == {"equal"}
+    reads.clear()
+    unchanged_before = _checks(_RESULTS, "unchanged")
+    outcomes = await world.follower.check_drift()
+    assert set(outcomes.values()) == {"unchanged"}
+    assert reads == [], "no state is read again"
+    assert _checks(_RESULTS, "unchanged") == unchanged_before + 2
+    # a change of VA, and the full folding it: VA alone is read again, and equal
+    world.write(_RESULTS, [("VA", 1, 111)])
+    assert await world.follower.catch_up()
+    world.publish(2, {_RESULTS: {"VA": "inc:2", "IL": "inc:1"}, _TALLIES: {"VA": "inc:1", "IL": "inc:1"}})
+    outcomes = await world.follower.check_drift()
+    assert outcomes[(_RESULTS, "state:VA")] == "equal"
+    assert {outcome for check, outcome in outcomes.items() if check != (_RESULTS, "state:VA")} == {"unchanged"}
+    assert reads == ["state:VA"]
+    assert world.l3.statements == 0
+
+
 @pytest.mark.parametrize("shape", ["state_led", "state_not_in_key"])
 async def test_an_extra_copy_row_of_a_state_flips_the_gauge(_volume: Path, workers: ProcessWorkers, shape: str) -> None:
     """Flips if a row the copy holds of a state and the full's part does not (VA geo 99, never written) is not seen
