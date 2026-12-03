@@ -288,8 +288,9 @@ def test_a_hashed_map_reads_as_a_dict_changed_the_same_way_and_its_snapshots_sta
             )
     with pytest.raises(KeyError):
         hashed_map({1: "a"})[2]
+    one: HashedMap[Any, str] = hashed_map({1: "a"})
     with pytest.raises(TypeError):
-        [] in hashed_map({1: "a"})  # noqa: B015 -- an unhashable key is refused, as a dict refuses it
+        [] in one  # noqa: B015 -- an unhashable key is refused, as a dict refuses it
 
 
 def test_a_hashed_map_change_copies_its_path_not_the_map() -> None:
