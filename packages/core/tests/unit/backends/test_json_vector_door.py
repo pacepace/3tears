@@ -43,7 +43,7 @@ from threetears.core.backends.arrow_copy import (
 from threetears.core.backends.nats_proxy import NatsProxyL3Backend
 from threetears.core.backends.schema_sql import encode_vector
 from threetears.core.backends.sql import SLOW_UPSERT_STATEMENT, SqlL3Backend
-from threetears.core.collections.asyncpg_init import _encoder as hub_jsonb_codec
+from threetears.core.collections.asyncpg_init import register_jsonb_text_codec
 from threetears.core.collections.caller_transaction import CallerTransaction
 from threetears.core.collections.registry import CollectionRegistry
 from threetears.core.collections.schema_backed import (
@@ -226,7 +226,16 @@ async def _appended(hub: _Hub, rows: list[dict[str, Any]]) -> None:
         await collection.save_rows(rows, conn=conn)
 
 
-def _hub_bound(statement: dict[str, Any], width: int) -> list[list[Any]]:
+async def _hub_jsonb_codec() -> Callable[[Any], str]:
+    """the jsonb encoder the hub's pool binds a jsonb parameter with: 3tears' own, as it registers it."""
+    connection = MagicMock()
+    connection.set_type_codec = AsyncMock()
+    await register_jsonb_text_codec(connection)
+    [encoder] = {call.kwargs["encoder"] for call in connection.set_type_codec.call_args_list}
+    return encoder
+
+
+def _hub_bound(statement: dict[str, Any], width: int, hub_jsonb_codec: Callable[[Any], str]) -> list[list[Any]]:
     """what today's ``INSERT`` binds at the hub for each row: its parameters as the hub decoded them, a jsonb one
     through the hub's jsonb codec (3tears' own, ``asyncpg_init``), a vector one as its text (bound ``::text``)."""
     params = statement["params"]
@@ -313,7 +322,7 @@ async def test_each_value_is_the_text_today_s_insert_binds_byte_for_byte(table: 
     [(body, sent)] = door_hub.copies()
     assert body["columns"] == ["id", "doc", "emb"]
     door = [[row["id"], row["doc"], row["emb"]] for row in sent.to_pylist()]
-    assert door == _hub_bound(statement, 3)
+    assert door == _hub_bound(statement, 3, await _hub_jsonb_codec())
 
 
 async def test_the_nulls_are_arrow_nulls_exactly_where_the_insert_binds_null() -> None:
@@ -335,10 +344,11 @@ def test_a_vector_s_text_is_python_s_repr_of_each_float_never_arrow_s() -> None:
     arrow_text = pc.cast(pa.array(_AWKWARD, pa.float64()), pa.string()).to_pylist()
     assert arrow_text != [repr(value) for value in _AWKWARD]
     for values in (_AWKWARD, [float(v) for v in pa.array(_AWKWARD[:2], pa.float32()).to_pylist()]):
-        column = pa.array([values], pa.list_(pa.float64()))
-        assert arrow_copy.text_cast_array(column, "vector").to_pylist() == [encode_vector(values)]
-        floats32 = pa.array([values], pa.list_(pa.float32()))
-        assert arrow_copy.text_cast_array(floats32, "vector").to_pylist() == [encode_vector(floats32.to_pylist()[0])]
+        for column in (pa.array([values], pa.list_(pa.float64())), pa.array([values], pa.list_(pa.float32()))):
+            planned = arrow_copy.planned_write_table(
+                pa.table({"emb": column}), [("emb", "emb", pa.string())], text_cast={"emb": "vector"}
+            )
+            assert planned.column("emb").to_pylist() == [encode_vector(column.to_pylist()[0])]
 
 
 # -- an older hub ----------------------------------------------------------------------------------------------------
