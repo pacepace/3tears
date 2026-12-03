@@ -5097,6 +5097,10 @@ def _derived_keys(
                 for column in key
             }
         )
+        # in key order: the batches come in the settle's own row order, which differs from run to run, and a reader
+        # of the keys (a checkpoint's patch, a test) is given one order for one change. At most the table's declared
+        # bound of rows.
+        texts = texts.sort_by([(column, "ascending") for column in key])
         sink = pa.BufferOutputStream()
         with ipc.new_stream(sink, texts.schema) as writer:
             writer.write_table(texts)
