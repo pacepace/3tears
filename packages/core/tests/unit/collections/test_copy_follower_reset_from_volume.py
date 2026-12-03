@@ -1016,18 +1016,20 @@ def _recovered(world: _World, at: str, folded: tuple[str, ...]) -> None:
 
 @pytest.mark.parametrize("shared", [False, True], ids=["duckdb", "worker_backend"])
 async def test_a_copy_whose_log_was_lost_reloads_only_the_states_the_recovered_full_folded_again(
-    _volume: Path, monkeypatch: pytest.MonkeyPatch, shared: bool
+    _volume: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture, shared: bool
 ) -> None:
     """Flips if a copy whose opted-in table's epoch log was lost (replaced under a new incarnation) reloads every
     state of the table from the writer's recovered full (sweep C6, 2026-12-03): the recovery folded again only VA,
     which its leftover delta files reach, and kept IL's part as it was (its file and fingerprint, its version carried
     to the recovery's), so only VA's part is read off the volume. The copy still ends as the whole reload left it: equal
     to L3, its mark the recovered full's under the new log, every later commit applied from its file, nothing read from
-    L3."""
+    L3. Counted as the partial reload it is, ``why="lost_log_parts"`` with its one part said at WARNING, never as a
+    whole reload."""
     world = _World(_volume, shared=shared)
     read = _parts_read(monkeypatch, world)
     await world.started()
     read.clear()
+    before = _reloads()
     world.write(_RESET, [("VA", 1, 111)])
     assert await world.follower.catch_up()
     # the log is lost while a VA commit lands: L3 changed, no record of it anywhere
@@ -1038,8 +1040,12 @@ async def test_a_copy_whose_log_was_lost_reloads_only_the_states_the_recovered_f
     assert _RESET in world.follower.status().waiting_for_full
     _recovered(world, recovered_at, ("state:VA",))
 
-    await world.reloaded(_RESET)
+    with caplog.at_level("WARNING"):
+        await world.reloaded(_RESET)
     assert read == ["state:VA"], "only the state the recovery folded again is read off the volume"
+    assert _counted(before) == {"lost_log_parts": 1}
+    said = [r.extra_data for r in caplog.records if getattr(r, "extra_data", {}).get("why") == "lost_log_parts"]  # type: ignore[attr-defined]
+    assert [(d["table"], d["parts"], d["of"]) for d in said] == [(_RESET, 1, 2)]
     world.write(_RESET, [("IL", 3, 333), ("VA", 3, 334)])
     assert await world.follower.catch_up()
     assert world.same()
@@ -1054,11 +1060,12 @@ async def test_a_copy_whose_log_was_lost_with_no_change_since_reads_no_part_and_
     """Flips if a copy whose opted-in table's epoch log was lost, with no commit of it since the copy last applied one,
     reads any part off the volume (sweep C6): the recovery reached no state, so every part of its full is the one the
     copy holds. The copy takes the recovered full's mark under the new log with nothing applied, and follows the new
-    log from there, ending equal to L3."""
+    log from there, ending equal to L3. Nothing reloaded, nothing counted (``collection_whole_reloads_total``)."""
     world = _World(_volume)
     read = _parts_read(monkeypatch, world)
     await world.started()
     read.clear()
+    before = _reloads()
     held = world.copy(_RESET)
     recovered_at = world.log.lose(_RESET, "new")
     await world.follower.catch_up()
@@ -1067,6 +1074,7 @@ async def test_a_copy_whose_log_was_lost_with_no_change_since_reads_no_part_and_
 
     await world.reloaded(_RESET)
     assert read == [], "a part the copy holds as it is was read off the volume"
+    assert _counted(before) == {}
     assert world.copy(_RESET) == held
     assert world.registry.generation_marks.recorded(_RESET) == recovered_at
     world.write(_RESET, [("IL", 3, 333)])
@@ -1903,6 +1911,7 @@ _RELOAD_WHYS = (
     "reset",
     "schema_change",
     "lost_log",
+    "lost_log_parts",
     "lost_file",
     "lost_writes",
     "held_past_cap",
@@ -1977,16 +1986,28 @@ async def test_a_lost_epoch_log_is_counted_as_a_lost_log_reload_and_said_at_warn
     _volume: Path, caplog: pytest.LogCaptureFixture
 ) -> None:
     """Flips if a copy that can no longer walk an opted-in table's epoch log (replaced under a new incarnation, or a
-    record gone) waits for the writer's recovered full without counting it under ``why="lost_log"`` or saying so at
-    WARNING with the table: a recovery reload is never silent, and a replay fails on one."""
+    record gone) reloads every part of the writer's recovered full without counting it under ``why="lost_log"`` or
+    saying so at WARNING with the table: a recovery reload is never silent, and a replay fails on one. Counted once
+    the reload lands (sweep C6, 2026-12-03: only then is it known what it reloads), never while it waits."""
     world = _World(_volume)
     await world.started()
     before, other = _reloads(), _reloads(_OTHER)
     world.l3.put(_RESET, [("IL", 2, 222)])
-    world.log.lose(_RESET, "new")
+    recovered_at = world.log.lose(_RESET, "new")
     with caplog.at_level("WARNING"):
         await world.follower.catch_up()
-    assert _RESET in world.follower.status().waiting_for_full
+        assert _RESET in world.follower.status().waiting_for_full
+        assert _counted(before) == {}
+        # the writer's recovery wrote every part again: the copy reloads the whole table
+        publish_full_manifest(
+            _volume,
+            term=2,
+            tables={
+                _RESET: _entry(_volume, _RESET, world.l3.held(_RESET), recovered_at),
+                _OTHER: _entry(_volume, _OTHER, world.l3.held(_OTHER), f"inc:{world.log.count[_OTHER]}"),
+            },
+        )
+        await world.reloaded(_RESET)
     assert _counted(before) == {"lost_log": 1}
     assert _said_at_warning(caplog, "lost_log") == [_RESET]
 
@@ -1995,6 +2016,16 @@ async def test_a_lost_epoch_log_is_counted_as_a_lost_log_reload_and_said_at_warn
     del world.log.records[(_OTHER, f"inc:{world.log.count[_OTHER]}")]
     await world.follower.catch_up()
     assert _OTHER in world.follower.status().waiting_for_full
+    assert _counted(other, _OTHER) == {}
+    publish_full_manifest(
+        _volume,
+        term=3,
+        tables={
+            _RESET: _entry(_volume, _RESET, world.l3.held(_RESET), f"new:{world.log.count[_RESET]}"),
+            _OTHER: _entry(_volume, _OTHER, world.l3.held(_OTHER), f"inc:{world.log.count[_OTHER]}"),
+        },
+    )
+    await world.reloaded(_OTHER)
     assert _counted(other, _OTHER) == {"lost_log": 1}
     world.follower.stop()
 

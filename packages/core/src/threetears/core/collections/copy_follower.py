@@ -190,7 +190,7 @@ from threetears.core.collections.epoch_change import EVERY_STATE, EpochChangeRea
 from threetears.core.collections.generation import split_generation_token
 from threetears.core.collections.registry import UNCONFIRMED_FILE_WAIT, CacheInvalidationMessage, WantedFile
 from threetears.core.collections.scope_epochs import ScopeEpochs
-from threetears.core.collections.whole_reloads import LOST_FILE, LOST_LOG, WHOLE_RELOADS
+from threetears.core.collections.whole_reloads import LOST_FILE, LOST_LOG, LOST_LOG_PARTS, WHOLE_RELOADS
 from threetears.core.collections.shared_copy import part_runs_job
 from threetears.core.collections.volume_fulls import (
     START_PLAN_ORDER,
@@ -3478,18 +3478,45 @@ class CopyFollower:
             "serves it as it held it meanwhile",
             extra={"extra_data": {"table": table, "reason": reason, "read": token, "full_after": after.token}},
         )
-        self._count_reload(table, after.why)
+        # counted once its reload lands, as what it reloaded (_count_recovered): only then is it known
         # a stage is put back as the keys it held, which are held with the rest of what was heard
         self._forget_tables_now([table])
         self._put(table, replace(self._states[table], whole=None, full_after=after))
         self._say_full_reach(table, after)
         self._look_for_full(table, after.why)
 
+    def _count_recovered(self, table: str, entry: FullTable, moved: frozenset[str] | None) -> None:
+        """count a lost log's reload once it landed, as what it reloaded (``collection_whole_reloads_total``): ``lost_log``
+        when it reloaded every part of the recovered full, ``lost_log_parts`` when only some (their number said at
+        WARNING), nothing when none (the copy held every part as it is). Why (sweep C6, 2026-12-03): counted as the wait
+        began, every such reload said ``lost_log``, though it reloaded only the parts the recovery moved, or none.
+
+        :param table: the table
+        :ptype table: str
+        :param entry: the recovered full's entry of the table
+        :ptype entry: FullTable
+        :param moved: the states reloaded (:meth:`_recovered_parts_moved`); None for every one
+        :ptype moved: frozenset[str] | None
+        :return: nothing
+        :rtype: None
+        """
+        if moved is None:
+            WHOLE_RELOADS.count(LOST_LOG, table=table)
+            return
+        parts = sum(1 for part in entry.parts if part.scope in moved)
+        if not parts:
+            return
+        if parts == len(entry.parts):
+            WHOLE_RELOADS.count(LOST_LOG, table=table)
+            return
+        WHOLE_RELOADS.count(LOST_LOG_PARTS, detail={"parts": parts, "of": len(entry.parts)}, table=table)
+
     def _count_reload(self, table: str, why: _ReloadWhy) -> None:
         """count the whole reload a wait for ``table``'s full makes (``collection_whole_reloads_total``), said at
         WARNING for a recovery (Pace, 2026-11-26: a recovery reload is never silent, and a replay fails on one).
 
-        Counted as the wait begins, so a reload still waiting when a replay ends is seen. One count a reload: a why
+        Counted as the wait begins, so a reload still waiting when a replay ends is seen; a lost log's is counted only
+        once it lands, as what it reloaded (:meth:`_count_recovered`). One count a reload: a why
         joining a wait already counted under the same why (a second lost file, a second reset) is the same reload; one
         of another kind (a lost file while a reset waits) counts too. Before the wait is recorded
         (:attr:`_TableState.full_after`).
@@ -3831,6 +3858,8 @@ class CopyFollower:
                     # a lost log's recovery: the table's mark and every state's version are the full's, as a whole
                     # reload's, whether every part was loaded or only those the copy did not hold
                     swapped, done = await self._swap_in_full(table, found, after, entry=entry, states=moved)
+                    if swapped:
+                        self._count_recovered(table, entry, moved)
                 elif states is None:
                     swapped, done = await self._swap_in_full(table, found, after)
                 else:

@@ -15,6 +15,11 @@ a schema change the replay itself caused is allowed, and named in its report.
 reload still waiting at a replay's end is counted as well. Once a reload: a second lost file or a second reset joining
 a wait already counted under the same why is the same reload; one of another kind (a lost file while a reset waits)
 counts too.
+
+**A lost log's reload is counted when it lands, as what it was** (sweep C6, 2026-12-03). The copy reloads only the parts
+of the writer's recovered full it does not already hold as they are, which it knows only once the full is published:
+:data:`LOST_LOG` when it reloaded every part, :data:`LOST_LOG_PARTS` when it reloaded some (the number in its WARNING
+line), nothing when it reloaded none. While it waits, the copy's status says so (``waiting_for_full``).
 """
 
 from __future__ import annotations
@@ -23,10 +28,13 @@ from typing import Final
 
 from threetears.core.keyed import WholeReads
 
-__all__ = ["LOST_FILE", "LOST_LOG", "LOST_WRITES", "WHOLE_RELOADS"]
+__all__ = ["LOST_FILE", "LOST_LOG", "LOST_LOG_PARTS", "LOST_WRITES", "WHOLE_RELOADS"]
 
 #: the copy can no longer walk the table's epoch log from its mark (replaced, a record gone, aged out)
 LOST_LOG: Final = "lost_log"
+
+#: as :data:`LOST_LOG`, but the writer's recovered full moved only some of the table's parts, and only those reloaded
+LOST_LOG_PARTS: Final = "lost_log_parts"
 
 #: a delta file the copy waited for never comes (lost, or swept by a fold because a full covers it)
 LOST_FILE: Final = "lost_file"
@@ -44,6 +52,8 @@ WHOLE_RELOADS: Final = WholeReads(
         "reset": "an operator's reset of the table: reloaded from the writer's full past the reset",
         "schema_change": "a table dropped or recreated: reloaded from the writer's full past the change",
         LOST_LOG: "the copy cannot walk the table's epoch log from its mark: reloaded from the writer's recovered full",
+        LOST_LOG_PARTS: "the copy cannot walk the table's epoch log from its mark: only the parts the writer's "
+        "recovered full moved were reloaded from it, their number said at WARNING",
         LOST_FILE: "a delta file the copy waited for never comes: reloaded from a full holding its change",
         LOST_WRITES: "a dead writer's window held a whole change (a reset, a run deleted): the backstop recorded it again",
         "held_past_cap": "a table waiting for a delta file held more changes than its cap: reloaded from the next full",
