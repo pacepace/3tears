@@ -1012,5 +1012,17 @@ async def test_rows_written_through_save_rows_are_counted_as_a_slow_path_and_the
     before, rows = _slow(site), _slow_rows(site)
     await _saved(_Hub(write_arrow=True), _table(3))
     assert _slow(site) == before
-    await _saved(_Hub(), _table(3))
+    # a copy to a hub without the door: save_rows copies the rows as Arrow again, and only this fallback is slower
+    await _saved(_Hub(), _table(3), copy=True)
     assert (_slow(site), _slow_rows(site)) == (before + 1, rows + 3)
+
+
+async def test_a_fallback_to_the_insert_is_counted_once_where_its_cause_is_known() -> None:
+    """Flips if save_arrow's fallback counts its own slow path beside the bulk INSERT's (sql.upsert_many_statement): one
+    slow write, counted twice."""
+    site, insert = "schema_backed.save_arrow", sql.SLOW_UPSERT_STATEMENT
+    before = (_slow(site), _slow(insert), _slow_rows(insert))
+    hub = _Hub()
+    await _saved(hub, _table(3))
+    assert [statement["query"].startswith("INSERT INTO results") for statement in hub.statements()] == [True]
+    assert (_slow(site), _slow(insert), _slow_rows(insert)) == (before[0], before[1] + 1, before[2] + 3)
