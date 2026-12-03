@@ -40,8 +40,9 @@ pa_ipc = pytest.importorskip("pyarrow.ipc")
 
 from nats.errors import NoRespondersError  # noqa: E402
 from prometheus_client import REGISTRY  # noqa: E402
-from threetears.nats import DEFAULT_REQUEST_TIMEOUT  # noqa: E402
+from threetears.nats import DEFAULT_REQUEST_TIMEOUT, DELTA_FILES_FORWARD_FAMILY  # noqa: E402
 from threetears.nats.errors import RequestError  # noqa: E402
+from threetears.nats.forward import serve_owner  # noqa: E402
 from threetears.nats.subjects import Subject  # noqa: E402
 from threetears.nats.transport import IncomingMessage  # noqa: E402
 
@@ -854,28 +855,135 @@ async def test_a_recreated_file_takes_its_delete_flags_from_l3_now_not_from_the_
     ]
 
 
-async def test_a_recreated_file_of_a_commit_split_over_records_names_only_the_asked_records_keys(
+@pytest.mark.parametrize("asked", [(0,), (1,), (2,), (2, 0), (1, 2, 0)], ids=lambda order: "-".join(map(str, order)))
+async def test_a_recreated_file_of_a_commit_split_over_records_names_every_records_keys_whichever_is_asked(
+    _volume: Path, asked: tuple[int, ...]
+) -> None:
+    """Flips if a commit too large for one record (several consecutive records naming one file, ``changed_row_runs``)
+    is rebuilt from the asked record alone, or a later ask for another record renames the file over with fewer keys: a
+    maker reading the file's keys would miss the other records'. Asked in each order, the file names the union of the
+    records' keys, the neighbouring records of the table naming other files are left out, and it is not partial.
+
+    Corrected (plan T8, 2026-12-02): this pinned that the rebuilt file named the asked record's keys alone (VA 2 gone).
+    That lost keys: a copy at the next record heard ``key_not_in_file``, asked for that record, and the file was renamed
+    over with only its keys. The writer now reads the whole run from the log by the table's key and rebuilds from it."""
+    world = _world()
+    rows = [_row("VA", 1, 11), _row("VA", 2, 12), _row("VA", 3, 13)]
+    world.db.insert(_RESULTS, [*rows, _row("VA", 8, 18), _row("VA", 9, 19)])
+    before = _save(_volume, _RESULTS, "before", [_row("VA", 8, 18)])
+    original = _save(_volume, _RESULTS, "split", rows)
+    after = _save(_volume, _RESULTS, "after", [_row("VA", 9, 19)])
+    world.log.commit(_RESULTS, [("VA", 8)], before)
+    epochs = [world.log.commit(_RESULTS, [("VA", geo)], original) for geo in (1, 2, 3)]
+    world.log.commit(_RESULTS, [("VA", 9)], after)
+    (_volume / original).unlink()
+    union = [{"state": "VA", "geo_id": geo, "_3tears_deleted": False} for geo in (1, 2, 3)]
+    first, *rest = asked
+    assert await world.recreator.recreate(_RESULTS, original, epochs[first]) == "recreated"
+    assert _moved(_volume / original)[0] == union
+    for index in rest:
+        # a later ask for another record of the run finds every key it names: the file is left as it is
+        assert await world.recreator.recreate(_RESULTS, original, epochs[index]) == "present"
+        assert _moved(_volume / original)[0] == union
+    read = delta_files.read_delta_key_rows(_volume / original, state_column="state")
+    assert read.recreated and not read.recreated_partial
+
+
+class _FrontLog(_Log):
+    """a log whose front has passed every count at or below ``front``: those records are gone, and a walk starting
+    below it says ``aged_out`` (the real log's answer)."""
+
+    def __init__(self, front: int) -> None:
+        super().__init__()
+        self.front = front
+
+    async def change(self, table_name: str, token: str) -> EpochChange | None:
+        if int(token.rpartition(":")[2]) <= self.front:
+            return None
+        return await super().change(table_name, token)
+
+    async def changes_after(self, table_name: str, after: str, upto: str) -> EpochWalk:
+        walk = await super().changes_after(table_name, after, upto)
+        if int(after.rpartition(":")[2]) < self.front:
+            return EpochWalk(changes=walk.changes, complete=False, first_missing=walk.first_missing, reason="aged_out")
+        return walk
+
+
+async def test_a_split_commit_whose_first_records_the_log_no_longer_holds_is_rebuilt_from_the_rest_marked_partial(
     _volume: Path,
 ) -> None:
-    """Pins (does not endorse) that a commit too large for one record (several consecutive records naming one file,
-    ``changed_row_runs``) is recreated from the one record the request names: the recreated file names that record's
-    keys alone, not the commit's. A maker reading its keys would miss the other records' keys."""
-    world = _world()
-    world.db.insert(_RESULTS, [_row("VA", 1, 11), _row("VA", 2, 12)])
-    original = _save(_volume, _RESULTS, "split", [_row("VA", 1, 11), _row("VA", 2, 12)])
-    first = world.log.commit(_RESULTS, [("VA", 1)], original)
-    world.log.commit(_RESULTS, [("VA", 2)], original)
+    """Flips if a run whose start the log cannot show (its front passed the epochs before the asked record) is rebuilt
+    as if whole: its keys may be fewer than the commit's, so the file must say partial for a keys reader to treat the
+    table's keys as unknown; a copy still applies it. Flips too if the rebuild drops the records the log still holds."""
+    log = _FrontLog(front=1)
+    db = _Db()
+    recreator = DeltaRecreator(_tables(), _L3(db), log, page_size=50)
+    db.insert(_RESULTS, [_row("VA", 1, 11), _row("VA", 2, 12), _row("VA", 3, 13)])
+    original = _save(_volume, _RESULTS, "front", [_row("VA", 1, 11), _row("VA", 2, 12), _row("VA", 3, 13)])
+    for geo in (1, 2, 3):
+        log.commit(_RESULTS, [("VA", geo)], original)  # VA 1's record is past the front
     (_volume / original).unlink()
-    assert await world.recreator.recreate(_RESULTS, original, first) == "recreated"
-    rows, _prefixes = _moved(_volume / original)
-    assert rows == [{"state": "VA", "geo_id": 1, "_3tears_deleted": False}], "VA 2, the second record's, is gone"
+    assert await recreator.recreate(_RESULTS, original, f"{_RESULTS}-inc:3") == "recreated"
+    assert [row["geo_id"] for row in _moved(_volume / original)[0]] == [2, 3]
+    read = delta_files.read_delta_key_rows(_volume / original, state_column="state")
+    assert read.recreated and read.recreated_partial
+
+
+async def test_a_reader_asking_for_a_named_file_hears_it_rebuilt_or_exactly_why_not_and_starts_no_recovery(
+    _volume: Path,
+) -> None:
+    """Flips if a reader that is not a copy cannot ask for a lost delta file by table, file and epoch through the
+    writer's served path, or if its ask for a file whose record the log no longer holds, or whose commit lists no keys,
+    hands the table to a whole-table recovery (the copy's answer) instead of saying why: ``record_not_in_log``,
+    ``keys_not_listed``. A copy's ask for the same file still recovers, as before."""
+    world = _world()
+    ask = DeltaRecreateRequester(world.bus, _KEY_OF)
+    world.db.insert(_RESULTS, [_row("VA", 1, 11)])
+    kept = _save(_volume, _RESULTS, "kept", [_row("VA", 1, 11)])
+    epoch = world.log.commit(_RESULTS, [("VA", 1)], kept)
+    big = f"{_RESULTS}/big.arrow"
+    too_large = world.log.too_large(_RESULTS, big)
+    aged = f"{_RESULTS}-inc:99"
+
+    assert await ask.named_file(_RESULTS, kept, epoch) == "no_writer"
+    async with serving_recreates(world.bus, _KEY_OF, world.recreator):
+        assert await ask.named_file(_RESULTS, kept, epoch) == "present"
+        (_volume / kept).unlink()
+        assert await ask.named_file(_RESULTS, kept, epoch) == "recreated"
+        assert _moved(_volume / kept)[0] == [{"state": "VA", "geo_id": 1, "_3tears_deleted": False}]
+        assert await ask.named_file(_RESULTS, f"{_RESULTS}/aged.arrow", aged) == "record_not_in_log"
+        assert await ask.named_file(_RESULTS, big, too_large) == "keys_not_listed"
+        assert world.recovery.handed == [], "a reader's named ask started no recovery of the table"
+        assert await ask(_RESULTS, big, too_large) == "recovering", "a copy's ask recovers, as before"
+        assert world.recovery.handed == [(_RESULTS, too_large, big)]
+    body = json.loads(world.bus.requests[-2])
+    assert body == {"table": _RESULTS, "want": "file", "file": big, "token": too_large}
+
+
+async def test_a_writer_older_than_the_named_ask_refuses_it_and_starts_no_recovery(_volume: Path) -> None:
+    """Flips if a writer that reads only the copy's request (``table``, ``file``, ``epoch``) takes a reader's named ask
+    as a copy's: it would answer a lost record with a whole-table recovery. The named ask names its epoch ``token``, so
+    an older writer refuses it (the reader hears ``failed`` and asks again)."""
+    world = _world()
+
+    async def older(payload: bytes) -> bytes:
+        body = json.loads(payload)
+        if not all(isinstance(body.get(name), str) and body[name] for name in ("table", "file", "epoch")):
+            raise ValueError(f"a recreate request names a table, a file and an epoch, as text: got {body!r}")
+        return (await world.recreator.recreate(body["table"], body["file"], body["epoch"])).encode()
+
+    ask = DeltaRecreateRequester(world.bus, _KEY_OF)
+    async with serve_owner(world.bus, _KEY_OF, older, family=DELTA_FILES_FORWARD_FAMILY):
+        assert await ask.named_file(_RESULTS, f"{_RESULTS}/aged.arrow", f"{_RESULTS}-inc:99") == "failed"
+    assert world.recovery.handed == []
 
 
 async def test_a_recreated_delete_of_a_table_keyed_without_its_state_carries_no_state(_volume: Path) -> None:
     """Pins (does not endorse) that the writer recreates a delete marker of a table whose key does not name its state
     (decision 27's ``delta_scope``) with no state: the original's marker carries the delete's state, the recreated
-    one's state column is null (the recreator's delta declares no scope column). A maker filing deletes by state could
-    not place it."""
+    one's state column is null (no record names a delete's state; plan T8 item 2's writer half is not built). Flips
+    too if the keys read does not report that marker as state unknown, typed, row by row: a maker filing deletes by
+    state must send it to every state's cut, never read the null as a state."""
     by_geo = "by_geo"
     db, log = _Db(), _Log()
     db.db.execute(
@@ -896,6 +1004,8 @@ async def test_a_recreated_delete_of_a_table_keyed_without_its_state_carries_no_
     (_volume / original).unlink()
     assert await recreator.recreate(by_geo, original, epoch) == "recreated"
     assert _moved(_volume / original)[0] == [{"geo_id": 7, "state": None, "_3tears_deleted": True}]
+    read = delta_files.read_delta_key_rows(_volume / original, state_column="state")
+    assert read.state_unknown.to_pylist() == [True]
 
 
 async def test_a_recreated_file_carries_the_recreate_mark_with_its_time_and_an_original_does_not(_volume: Path) -> None:

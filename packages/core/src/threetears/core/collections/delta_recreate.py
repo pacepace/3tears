@@ -25,15 +25,37 @@ so it may be newer than the original; later changes apply over it, newest per ke
 directory flushed, so a reader sees the old file or the whole new one. A file that reads whole when asked is answered
 ``present`` and left alone. Requests for one file while it is being recreated wait for that one recreation.
 
-**A recreated file says it is one** (owner, 2026-12-02). Its metadata carries the recreate's time
+**Exactly the commit's keys** (plan T8, 2026-12-02). A commit too large for one record is several consecutive records
+of the table naming one file (``changed_row_runs``). Whichever of them is asked for, the writer reads the whole run
+from the log by the table's key (:meth:`DeltaRecreator._run_of`: windows of sequences either side of the asked record,
+until a record naming another file), checks the file against every record's keys and rebuilds it from all of them,
+once. So a rebuilt file names exactly the keys and prefixes its commit's records name, whichever record a reader asked
+for, and in whatever order readers ask.
+
+**What a rebuilt file guarantees, and what not.** Its metadata carries the rebuild's time
 (:data:`~threetears.core.collections.delta_files._RECREATED_METADATA`, read as
-:attr:`~threetears.core.collections.delta_files.DeltaKeyRows.recreated`); an original never does. Why: it is made from
-the one record the request names and L3 as it is now, so its delete flags are L3's at the recreate, a commit split
-over several records keeps only the asked record's keys, and a delete of a table keyed without its state carries no
-state (``test_delta_recreate`` pins each). A copy applies it as before (newest per key); a reader taking the changed
-keys from delta files (the reports' browser delta) treats the table as keys unknown and starts again from a full
-(:func:`~threetears.core.collections.epoch_change.delta_range_keys`). A failed load's file confirmed from L3 (below)
-is not marked: its keys are the request's own, read from the file.
+:attr:`~threetears.core.collections.delta_files.DeltaKeyRows.recreated`); an original never does. Kept as information,
+never a verdict. Guaranteed: its KEY SET and prefixes are the commit's. Not guaranteed: (a) its delete flags are L3's at
+the rebuild, not the commit's (a key written then deleted since is a delete marker, and the reverse a row); (b) its row
+values are L3's at the rebuild, so they may be newer than the commit; (c) a delete marker of a table keyed without its
+state (decision 27's ``delta_scope``) carries no state, since no record names a delete's state (the writer's half,
+plan T8 item 2, is not built): the keys-only read reports each such marker as state unknown
+(:attr:`~threetears.core.collections.delta_files.DeltaKeyRows.state_unknown`), never a null taken for a state. A copy
+applies it as before (newest per key, later records over it). A reader taking only the changed KEYS from delta files
+(the reports' browser delta), which decides upsert or delete by whether its own copy holds the key, takes them from a
+rebuilt file as from the original (:func:`~threetears.core.collections.epoch_change.delta_range_keys`), and sends a
+delete of unknown state to every state's cut. Where the log could not show the run's ends (its front is past the epochs
+before the run, or the table's newest epoch cannot be read), the file is rebuilt from the records the log holds and
+marked partial (:attr:`~threetears.core.collections.delta_files.DeltaKeyRows.recreated_partial`): its keys may be
+fewer than the commit's, and that reader treats the table's keys as unknown. A failed load's file confirmed from L3
+(below) is not marked: its keys are the request's own, read from the file.
+
+**A reader's named ask** (:meth:`DeltaRecreateRequester.named_file`). A reader that is not a copy (one taking the
+changed keys from delta files) that finds a file missing or unreadable asks for it by table, file and epoch, over the
+same forward (``{"table": ..., "want": "file", "file": ..., "token": ...}``), and is answered as a copy is, but never
+by a recovery of the whole table: an epoch whose record the log no longer holds is answered ``record_not_in_log``, a
+commit that lists no keys ``keys_not_listed``. A writer older than the ask finds no ``epoch`` in it and refuses it, so
+it too starts no recovery for it.
 
 **A commit too big to list its rows** (a keys-unknown record, decision 21) had its keys only in the file, so it cannot
 be recreated by key: the table is handed to decision 28's recovery (:class:`LostDeltaRecovery`), which reads the keys
@@ -136,7 +158,7 @@ if TYPE_CHECKING:
     from threetears.core.collections.generation import GenerationSource
     from threetears.nats.forward import ForwardTransport
 
-    from threetears.core.collections.epoch_change import EpochChange, EpochChangeReader
+    from threetears.core.collections.epoch_change import ChangedRow, EpochChange, EpochChangeReader
 
 __all__ = [
     "DeltaRecreateRequester",
@@ -151,6 +173,66 @@ log = get_logger(__name__)
 #: for the largest listed change. A copy that times out hears ``no_writer`` and asks again at its next look, which the
 #: writer answers ``present`` once the first recreation is done
 _TIMEOUT: Final = timedelta(seconds=60)
+
+#: the first window of the log's sequences read on each side of an asked record for the rest of its commit's records
+#: (:meth:`DeltaRecreator._run_of`), each next window twice the last: a commit's records are appended one after
+#: another, so the first window holds the run's neighbours unless other tables' appends fell between them
+_RUN_WINDOW: Final = 64
+
+
+@dataclass(frozen=True, slots=True)
+class _Run:
+    """every record of one commit naming one file, oldest first (:meth:`DeltaRecreator._run_of`).
+
+    :ivar tokens: the records' epochs
+    :ivar rows: every key the records name, in the order named
+    :ivar prefixes: every key prefix they name, each once
+    :ivar keys_unknown: a record of the run lists no keys (a commit too big to list): its keys are only in the file
+    :ivar bounded: the log showed where the run starts and ends; False when it may hold records the log no longer does
+    """
+
+    tokens: tuple[str, ...]
+    rows: tuple[ChangedRow, ...]
+    prefixes: tuple[dict[str, str], ...]
+    keys_unknown: bool
+    bounded: bool
+
+    @classmethod
+    def of(cls, records: Sequence[EpochChange], *, bounded: bool) -> _Run:
+        """the run of ``records``.
+
+        :param records: the records, oldest first
+        :ptype records: Sequence[EpochChange]
+        :param bounded: whether the log showed the run's ends
+        :ptype bounded: bool
+        :return: the run
+        :rtype: _Run
+        """
+        prefixes: list[dict[str, str]] = []
+        for record in records:
+            prefixes.extend(dict(prefix) for prefix in record.prefixes or () if dict(prefix) not in prefixes)
+        return cls(
+            tokens=tuple(record.token for record in records),
+            rows=tuple(row for record in records for row in record.rows),
+            prefixes=tuple(prefixes),
+            keys_unknown=any(record.keys_unknown for record in records),
+            bounded=bounded,
+        )
+
+
+@runtime_checkable
+class _Heads(Protocol):
+    """reads a table's newest epoch: the writer's generations, or a log that reads them itself."""
+
+    async def current(self, table_name: str) -> str:
+        """the table's newest epoch, ``{incarnation}:{N}``.
+
+        :param table_name: the table
+        :ptype table_name: str
+        :return: the epoch
+        :rtype: str
+        """
+        ...
 
 
 class _Outcome(StrEnum):
@@ -175,6 +257,13 @@ class _Outcome(StrEnum):
     #: the file is gone and the current full covers it by its name (decisions 53 and 54: a fold that deletes took it
     #: once every copy known was past it): never written again from L3; the copy takes that change from the full
     COVERED = "covered"
+    #: a reader's ask for a named file (:meth:`DeltaRecreateRequester.named_file`) whose epoch's record the log no
+    #: longer holds (past its retention, or lost): nothing written, and no recovery of the table started for it
+    RECORD_NOT_IN_LOG = "record_not_in_log"
+    #: a reader's ask for a named file whose commit lists no keys (a commit too big to list, or a failed load's
+    #: request whose file is gone): its keys were only in the file, so it cannot be rebuilt by key; nothing written,
+    #: and no recovery of the table started for it (a copy's ask starts decision 28's)
+    KEYS_NOT_LISTED = "keys_not_listed"
 
 
 #: recreations by the writer, by table and outcome (``recreated``, ``present``, ``recovering``, ``refused``, ``failed``)
@@ -210,6 +299,11 @@ _PROGRESS_SEPARATOR: Final = "\n"
 #: the body's ``want`` naming a request for a table's full, not a file
 _WANT_FULL: Final = "full"
 
+#: the body's ``want`` naming a reader's ask for one named file (:meth:`DeltaRecreateRequester.named_file`), its epoch
+#: under ``token``: a writer older than this ask finds no ``epoch`` in it and refuses it (the reader hears ``failed``),
+#: so an older writer never answers it with a whole-table recovery
+_WANT_FILE: Final = "file"
+
 
 class _RefusedError(ValueError):
     """a recreate request the writer refuses: a table that does not opt in, a record that does not name the file asked
@@ -228,6 +322,8 @@ class _Request:
     :ivar states: for a full, the states the copy asks to be folded now (module docstring, "Some states now"); empty
         for the table's full as before. A writer older than 0.96.1 ignores it and answers for the table's full
     :ivar at: beside ``states``, the generation the copy needs their parts current to (for the log)
+    :ivar named: a reader's ask for the named file (:data:`_WANT_FILE`), not a copy's: it is answered
+        ``record_not_in_log`` or ``keys_not_listed`` where a copy's starts decision 28's recovery of the table
     """
 
     table: str
@@ -236,6 +332,7 @@ class _Request:
     full: bool = False
     states: tuple[str, ...] = ()
     at: str = ""
+    named: bool = False
 
     def encode(self) -> bytes:
         """the request's body: JSON.
@@ -248,6 +345,10 @@ class _Request:
             return json.dumps(body).encode()
         if self.full:
             return json.dumps({"table": self.table, "want": _WANT_FULL}).encode()
+        if self.named:
+            return json.dumps(
+                {"table": self.table, "want": _WANT_FILE, "file": self.file, "token": self.epoch}
+            ).encode()
         return json.dumps({"table": self.table, "file": self.file, "epoch": self.epoch}).encode()
 
     @classmethod
@@ -276,6 +377,11 @@ class _Request:
             ):
                 raise ValueError(f"a request for a full's states names them, and the generation, as text: got {body!r}")
             return cls(table=table, file="", epoch="", full=True, states=tuple(sorted(set(states))), at=at)
+        if isinstance(body, dict) and body.get("want") == _WANT_FILE:
+            named = [body.get(name) for name in ("table", "file", "token")]
+            if not all(isinstance(value, str) and value for value in named):
+                raise ValueError(f"an ask for a named file names a table, a file and a token, as text: got {body!r}")
+            return cls(table=str(named[0]), file=str(named[1]), epoch=str(named[2]), named=True)
         fields = [body.get(name) if isinstance(body, dict) else None for name in ("table", "file", "epoch")]
         if not all(isinstance(value, str) and value for value in fields):
             raise ValueError(f"a recreate request names a table, a file and an epoch, as text: got {body!r}")
@@ -480,6 +586,8 @@ class DeltaRecreator:
             return (await self.full_of_states(request.table, frozenset(request.states), at=request.at)).encode()
         if request.full:
             return (await self.full(request.table)).encode()
+        if request.named:
+            return (await self.recreate_named(request.table, request.file, request.epoch)).encode()
         return (await self.recreate(request.table, request.file, request.epoch)).encode()
 
     async def full(self, table: str) -> str:
@@ -555,21 +663,50 @@ class DeltaRecreator:
         :raises LookupError: when the epoch log holds no record of the epoch, or a commit too big to list has no
             recovery wired
         """
-        request = _Request(table=table, file=file, epoch=epoch)
-        flight = self._flight.get(request.file)
+        return await self._recreate_flown(_Request(table=table, file=file, epoch=epoch))
+
+    async def recreate_named(self, table: str, file: str, token: str) -> str:
+        """a reader's ask for one named file (:meth:`DeltaRecreateRequester.named_file`): rebuilt exactly as a copy's
+        ask rebuilds it, and once however many ask; but where a copy's ask would start a recovery of the whole table
+        (the log no longer holds the epoch's record, or its commit lists no keys), this answers why and starts none.
+
+        :param table: the table
+        :ptype table: str
+        :param file: the file's name, as the epoch's record names it
+        :ptype file: str
+        :param token: the epoch whose record names it
+        :ptype token: str
+        :return: ``recreated``, ``present``, ``covered``, ``pending``, ``superseded``, ``record_not_in_log`` or
+            ``keys_not_listed``
+        :rtype: str
+        :raises ValueError: as :meth:`recreate`
+        """
+        return await self._recreate_flown(_Request(table=table, file=file, epoch=token, named=True))
+
+    async def _recreate_flown(self, request: _Request) -> str:
+        """``request`` recreated once: an ask of the same kind for the file while one is being made waits for it.
+
+        :param request: the ask
+        :ptype request: _Request
+        :return: the outcome
+        :rtype: str
+        """
+        # a reader's named ask and a copy's are flown apart: they answer a lost record differently
+        flown = f"{request.file}#named" if request.named else request.file
+        flight = self._flight.get(flown)
         if flight is None or flight.done():
             flight = asyncio.get_running_loop().create_task(
-                self._recreate_once(request), name=f"recreate delta file {request.file}"
+                self._recreate_once(request, flown), name=f"recreate delta file {request.file}"
             )
             # WHY (2026-11-24): a copy whose wait timed out leaves the shielded flight with no waiter, and its failure
             # went unretrieved ("Task exception was never retrieved", a local replay's writer log); the flight's own
             # callback retrieves and logs it whether or not anyone still waits
             flight.add_done_callback(_flight_ended)
-            self._flight = MappingProxyType({**self._flight, request.file: flight})
+            self._flight = MappingProxyType({**self._flight, flown: flight})
         # shielded: a copy whose request is cancelled (its timeout) does not cancel the recreation the others wait for
         return (await asyncio.shield(flight)).value
 
-    async def _recreate_once(self, request: _Request) -> _Outcome:
+    async def _recreate_once(self, request: _Request, flown: str) -> _Outcome:
         try:
             outcome = await self._recreate(request)
         except _RefusedError:
@@ -581,9 +718,9 @@ class DeltaRecreator:
             raise
         finally:
             # the flight lets its own entry go as it ends: a request after it starts a recreation of its own
-            if self._flight.get(request.file) is asyncio.current_task():
+            if self._flight.get(flown) is asyncio.current_task():
                 self._flight = MappingProxyType(
-                    {file: flight for file, flight in self._flight.items() if file != request.file}
+                    {file: flight for file, flight in self._flight.items() if file != flown}
                 )
         _RECREATIONS.labels(table=request.table, outcome=outcome.value).inc()
         return outcome
@@ -611,9 +748,12 @@ class DeltaRecreator:
                 if held is not None:
                     return held
             return await self._confirm(table, request, root)
+        # every record of the commit naming this file (a commit split over several, changed_row_runs), whichever was
+        # asked: checked and rebuilt from all of their keys, once (module docstring, "Exactly the commit's keys")
+        run = await self._run_of(table.name, record)
         path = root / request.file
         try:
-            lacking = await asyncio.to_thread(_keys_lacking, path, table, record)
+            lacking = await asyncio.to_thread(_keys_lacking, path, table, run.rows)
         except FileNotFoundError:
             if await asyncio.to_thread(_covered_by_full, root, table.name, request.file):
                 # deleted by a fold that deletes once its full covered it (decision 54): the full holds the change, so
@@ -631,22 +771,32 @@ class DeltaRecreator:
                 return _Outcome.PRESENT
             # it reads, and holds no change of a key its record names: a copy cannot apply that key from it
             why = f"key_not_in_file: {lacking} of the record's keys"
-        if record.keys_unknown:
+        if run.keys_unknown:
             return await self._recover(table, request, why)
-        delta, keys = await self._delta_from_l3(table, record)
+        delta, keys = await self._delta_from_l3(table, run.rows, run.prefixes)
         write_id = Path(request.file).stem
-        # marked recreated (module docstring): its keys may not be the original's, which a keys reader must know
-        written = await asyncio.to_thread(write_delta_file, root, delta, write_id, recreated_at=datetime.now(UTC))
+        # marked recreated (module docstring): a reader knows its delete flags are L3's at the rebuild; marked partial
+        # too when the log could not show where the commit's records start or end
+        written = await asyncio.to_thread(
+            write_delta_file,
+            root,
+            delta,
+            write_id,
+            recreated_at=datetime.now(UTC),
+            recreated_partial=not run.bounded,
+        )
         if written != request.file:
             raise ValueError(f"{table.name}: the recreated file was named {written!r}, not {request.file!r}")
         log.warning(
-            "the writer recreated a delta file from L3 by key: a copy found it missing or unreadable",
+            "the writer recreated a delta file from L3 by key: a reader found it missing or unreadable",
             extra={
                 "extra_data": {
                     "table": table.name,
                     "epoch": request.epoch,
                     "file": request.file,
                     "why": why,
+                    "records": len(run.tokens),
+                    "bounded": run.bounded,
                     "keys": keys,
                     "prefixes": len(delta.prefixes),
                     "entries": delta.entries,
@@ -654,6 +804,109 @@ class DeltaRecreator:
             },
         )
         return _Outcome.RECREATED
+
+    async def _run_of(self, table: str, record: EpochChange) -> _Run:
+        """every record of ``record``'s commit that names its file: the run of the table's records next to it, each
+        naming the same file (a commit too large for one record is several consecutive records naming one file,
+        :func:`~threetears.core.collections.epoch_change.changed_row_runs`). Read by the table's key from the epoch log
+        (:meth:`~threetears.core.collections.epoch_change.EpochChangeReader.changes_after`), a window of sequences at a
+        time on each side, each window twice the last, until a record of the table naming another file (or none) is
+        found; never a scan of the log, never L3.
+
+        Why: the rebuilt file is the commit's, so it must hold every record's keys whichever record a reader asked
+        for; rebuilt from the asked record alone, a later ask for the next record renamed the file over with only
+        that record's keys, and a reader of the first lost them.
+
+        **Bounded.** The run is known whole when each side ends at a record of the table naming another file, at the
+        table's newest epoch (forwards), or at the start of the log's incarnation (backwards). It is not when the log
+        no longer holds the epochs before it (its front passed them: the run may have begun there) or the table's
+        newest epoch cannot be read; the rebuild then holds the keys of the records the log holds and says it is
+        partial.
+
+        :param table: the table
+        :ptype table: str
+        :param record: the asked record
+        :ptype record: EpochChange
+        :return: the run, oldest first
+        :rtype: _Run
+        """
+        file = record.delta_file
+        incarnation, _, count = record.token.rpartition(":")
+        if file is None or not count.isdigit():
+            return _Run.of((record,), bounded=False)
+        seq = int(count)
+        before, back = await self._run_before(table, file, incarnation, seq)
+        after, forth = await self._run_after(table, file, incarnation, seq)
+        return _Run.of((*before, record, *after), bounded=back and forth)
+
+    async def _run_before(
+        self, table: str, file: str, incarnation: str, seq: int
+    ) -> tuple[tuple[EpochChange, ...], bool]:
+        """the records of the table just before ``seq`` naming ``file``, oldest first, and whether the run's start
+        was found (:meth:`_run_of`).
+
+        :param table: the table
+        :ptype table: str
+        :param file: the file
+        :ptype file: str
+        :param incarnation: the log's incarnation
+        :ptype incarnation: str
+        :param seq: the asked record's sequence
+        :ptype seq: int
+        :return: the records, and whether the start was found
+        :rtype: tuple[tuple[EpochChange, ...], bool]
+        """
+        found: list[EpochChange] = []
+        high, width = seq - 1, _RUN_WINDOW
+        while high >= 1:
+            low = max(0, high - width)
+            walk = await self._changes.changes_after(table, f"{incarnation}:{low}", f"{incarnation}:{high}")
+            for change in reversed(walk.changes):
+                if change.delta_file != file:
+                    return tuple(reversed(found)), True
+                found.append(change)
+            if not walk.complete and walk.reason == "aged_out":
+                # the log's front is past the window's start: a record of the run may have been there
+                return tuple(reversed(found)), False
+            high, width = low, width * 2
+        # the incarnation's start: nothing of the table before it
+        return tuple(reversed(found)), True
+
+    async def _run_after(
+        self, table: str, file: str, incarnation: str, seq: int
+    ) -> tuple[tuple[EpochChange, ...], bool]:
+        """the records of the table just after ``seq`` naming ``file``, oldest first, and whether the run's end was
+        found (:meth:`_run_of`): up to the table's newest epoch, read from the generations (or the log itself).
+
+        :param table: the table
+        :ptype table: str
+        :param file: the file
+        :ptype file: str
+        :param incarnation: the log's incarnation
+        :ptype incarnation: str
+        :param seq: the asked record's sequence
+        :ptype seq: int
+        :return: the records, and whether the end was found
+        :rtype: tuple[tuple[EpochChange, ...], bool]
+        """
+        heads = self._generations if self._generations is not None else self._changes
+        if not isinstance(heads, _Heads):
+            return (), False
+        head_incarnation, _, head_count = (await heads.current(table)).rpartition(":")
+        if head_incarnation != incarnation or not head_count.isdigit():
+            # another incarnation's head (the log was put back since): the run's end cannot be read in this one
+            return (), False
+        found: list[EpochChange] = []
+        low, head, width = seq, int(head_count), _RUN_WINDOW
+        while low < head:
+            high = min(head, low + width)
+            walk = await self._changes.changes_after(table, f"{incarnation}:{low}", f"{incarnation}:{high}")
+            for change in walk.changes:
+                if change.delta_file != file:
+                    return tuple(found), True
+                found.append(change)
+            low, width = high, width * 2
+        return tuple(found), True
 
     async def _intent_held(self, table: FollowedTable, request: _Request, writer: str) -> _Outcome | None:
         """a load's intent record: ``superseded`` once a later record of the table names its file, ``pending`` while its
@@ -758,6 +1011,22 @@ class DeltaRecreator:
         return _Outcome.RECREATED
 
     async def _recover(self, table: FollowedTable, request: _Request, why: str) -> _Outcome:
+        if request.named:
+            # a reader's named ask never starts a recovery of the table (module docstring, "A reader's named ask")
+            outcome = _Outcome.RECORD_NOT_IN_LOG if why == "record_missing" else _Outcome.KEYS_NOT_LISTED
+            log.warning(
+                "a reader asked for a delta file that cannot be rebuilt by key; answered why, and no recovery started",
+                extra={
+                    "extra_data": {
+                        "table": table.name,
+                        "epoch": request.epoch,
+                        "file": request.file,
+                        "why": why,
+                        "outcome": outcome.value,
+                    }
+                },
+            )
+            return outcome
         log.warning(
             "a commit too big to list lost its delta file (its keys were only in the file), or the log lost an epoch's "
             "record: the table goes to the recovery delta (decision 28), whose full the copies wait for",
@@ -770,21 +1039,25 @@ class DeltaRecreator:
         await self._recovery.recover_table(table.name, epoch=request.epoch, file=request.file)
         return _Outcome.RECOVERING
 
-    async def _delta_from_l3(self, table: FollowedTable, record: EpochChange) -> tuple[TableDelta, int]:
+    async def _delta_from_l3(
+        self, table: FollowedTable, rows: Sequence[ChangedRow], prefixes: Sequence[Mapping[str, str]]
+    ) -> tuple[TableDelta, int]:
         """the change's rows as L3 holds them now: its prefixes' rows a page at a time, then its keys by key; a key L3
         no longer holds a delete marker.
 
         :param table: the table
         :ptype table: FollowedTable
-        :param record: the change's record
-        :ptype record: EpochChange
+        :param rows: the keys the commit's records name (every record of its run, :meth:`_run_of`)
+        :ptype rows: Sequence[ChangedRow]
+        :param prefixes: the key prefixes they name, each once
+        :ptype prefixes: Sequence[Mapping[str, str]]
         :return: the delta, and the keys read by key
         :rtype: tuple[TableDelta, int]
         """
         types = rail_arrow_types(table.columns)
         every = [column.name for column in table.columns]
         delta = TableDelta(name=table.name, types=types, key=tuple(table.key))
-        prefixes = [dict(prefix) for prefix in record.prefixes or ()]
+        prefixes = [dict(prefix) for prefix in prefixes]
         if prefixes:
             # cleared before its rows, as the original file cleared them (decision 23)
             delta.clears(prefixes)
@@ -809,8 +1082,8 @@ class DeltaRecreator:
         # what L3 answers is matched against them in Arrow, never a key held as a Python object
         # an instant key in its one canonical text (key_text with ``instant``), as L3's rows are matched below
         keys = (
-            _first_written(key_text_table(_record_keys(record, table.key), table.key, table.instant_keys), table.key)
-            if record.rows
+            _first_written(key_text_table(_record_keys(rows, table.key), table.key, table.instant_keys), table.key)
+            if rows
             else None
         )
         if keys is None or not keys.num_rows:
@@ -898,24 +1171,24 @@ def _flight_ended(flight: asyncio.Task[_Outcome]) -> None:
         )
 
 
-def _record_keys(record: EpochChange, key: Sequence[str]) -> Any:
-    """the keys a record names, as text key columns: one row a key, in the order named (the record holds each key's
-    text already, ``key_text``'s spelling).
+def _record_keys(rows: Sequence[ChangedRow], key: Sequence[str]) -> Any:
+    """the keys records name, as text key columns: one row a key, in the order named (a record holds each key's text
+    already, ``key_text``'s spelling).
 
-    :param record: the record
-    :ptype record: EpochChange
+    :param rows: the records' rows
+    :ptype rows: Sequence[ChangedRow]
     :param key: the key columns, in key order
     :ptype key: Sequence[str]
     :return: the keys
     :rtype: pyarrow.Table
     """
     return pa.table(
-        {column: pa.array([row.ids[index] for row in record.rows], pa.string()) for index, column in enumerate(key)}
+        {column: pa.array([row.ids[index] for row in rows], pa.string()) for index, column in enumerate(key)}
     )
 
 
-def _keys_lacking(path: Path, table: FollowedTable, record: EpochChange) -> int:
-    """how many of the keys a record names its file holds no change of, nor clears a prefix of: the file's checksum
+def _keys_lacking(path: Path, table: FollowedTable, rows: Sequence[ChangedRow]) -> int:
+    """how many of the keys a commit's records name its file holds no change of, nor clears a prefix of: the file's checksum
     verified and every array validated in full (:func:`~threetears.core.collections.delta_files.read_delta_table`),
     then its keys matched against the record's in Arrow, never a row of the file decoded to Python. Blocking: run it on
     a thread.
@@ -928,21 +1201,21 @@ def _keys_lacking(path: Path, table: FollowedTable, record: EpochChange) -> int:
     :ptype path: Path
     :param table: the table
     :ptype table: FollowedTable
-    :param record: the epoch's record
-    :ptype record: EpochChange
-    :return: how many keys it lacks; 0 for a record that lists none
+    :param rows: the keys every record of the commit names (:meth:`DeltaRecreator._run_of`)
+    :ptype rows: Sequence[ChangedRow]
+    :return: how many keys it lacks; 0 for records that list none
     :rtype: int
     :raises FileNotFoundError: when it is not there
     :raises DeltaFileUnreadableError: when it is there and is not the table's delta file
     """
     delta = read_delta_table(path, table=table.name)
-    if not record.rows:
+    if not rows:
         return 0
     instants = table.instant_keys
     # every side in key_text's one canonical spelling (an instant's with ``instant``): a file's ``...Z`` and the
     # record's ``...+00:00`` of one instant are one key; matched as given, every such key read as lacking
     held = _key_texts([_text_column(delta.rows.column(column), instant=column in instants) for column in table.key])
-    named = key_text_table(_record_keys(record, table.key), table.key, instants)
+    named = key_text_table(_record_keys(rows, table.key), table.key, instants)
     lacking = np.asarray(
         pc.invert(pc.is_in(joined_key_texts(named, table.key), value_set=held)).to_numpy(zero_copy_only=False),
         dtype=bool,
@@ -1004,6 +1277,28 @@ class DeltaRecreateRequester:
         :rtype: str
         """
         return await self._asked(_Request(table=table, file=file, epoch=epoch))
+
+    async def named_file(self, table: str, file: str, token: str) -> str:
+        """ask once that the writer rebuild one named delta file, for a reader that is not a copy (module docstring,
+        "A reader's named ask"): one that takes the changed keys from delta files and found the file missing or
+        unreadable. The writer rebuilds it from L3 by key as for a copy, and never starts a recovery of the table for
+        it.
+
+        :param table: the table
+        :ptype table: str
+        :param file: the file's name, as the epoch's record names it
+        :ptype file: str
+        :param token: the epoch whose record names it
+        :ptype token: str
+        :return: ``recreated`` (rebuilt: read it again), ``present`` (it reads whole: nothing written), ``covered``
+            (deleted once the current full covered it: never rebuilt), ``pending`` or ``superseded`` (a load's intent
+            record: ask again, or take the later record naming the file), ``record_not_in_log`` (the log no longer
+            holds the epoch's record), ``keys_not_listed`` (its commit lists no keys: its keys were only in the file),
+            ``no_writer`` (none answered: ask again) or ``failed`` (refused, its rebuild raised, the request did not
+            cross, or a writer older than this ask: ask again)
+        :rtype: str
+        """
+        return await self._asked(_Request(table=table, file=file, epoch=token, named=True))
 
     async def full(self, table: str) -> str:
         """ask once for ``table``'s full, which the volume's current full lacks (module docstring, "No full at all").

@@ -6,6 +6,23 @@ packages (bumped in lock-step).
 
 ## Unreleased
 
+### core: a rebuilt delta file names exactly its commit's keys
+
+**Changed:** `DeltaRecreator` rebuilds a lost or unreadable delta file from every record of its commit that names it
+(a commit split over several records), found by walking the table's own records in the epoch log by key, whichever
+record was asked for; before, it rebuilt the asked record's keys alone and a later ask renamed the file over with
+another record's. `epoch_change.delta_range_keys` therefore no longer answers `unknown`/`recreated` for a rebuilt file
+(`DeltaKeyRows.recreated` is still read, as information); it answers `unknown`/`recreated_partial` for a file rebuilt
+when the log could not show where the commit's records start or end (`DeltaKeyRows.recreated_partial`,
+`write_delta_file(recreated_partial=)`).
+
+**New:** `read_delta_key_rows` answers `DeltaKeyRows.state_unknown`, one boolean a row: a delete marker whose state the
+file does not hold (a rebuilt delete of a table keyed without its state). A reader filing deletes by state sends such a
+key to every state. `DeltaRecreateRequester.named_file(table, file, token)` lets a reader that is not a copy ask the
+writer to rebuild a named file and hear `recreated`, `present`, `covered`, `pending`, `superseded`,
+`record_not_in_log` or `keys_not_listed`; it never starts a recovery of the table (a writer older than it refuses it).
+The reports pod's `src/aibots_reports/pod/moved_keys.py` is the planned caller.
+
 ### core: a copy's rows of a few keys read by binary search over its parts in key order
 
 **New:** `arrow_keys.rows_at_keys(held, keys, key, casts=...)` finds each asked key's row in a part in key order by

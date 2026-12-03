@@ -951,8 +951,9 @@ class DeltaRangeKeys:
     :ivar outcome: ``known``: every key the range moved is in its files' rows and prefixes, so a change sized to them
         is the whole change; ``unknown``: some are not (the reader starts again from a full of the table); ``wait``: a
         record names its file unconfirmed and nothing has confirmed or superseded it yet, so no reader may pass it
-    :ivar why: what decided it (``aged_out``, ``incomplete``, ``reset``, ``no_file``, ``file_unread``, ``recreated``,
-        ``unnamed_reach``, ``unconfirmed``); None when known
+    :ivar why: what decided it (``aged_out``, ``incomplete``, ``reset``, ``no_file``, ``file_unread``,
+        ``recreated_partial``, ``unnamed_reach``, ``unconfirmed``); None when known. ``recreated`` is no longer
+        answered (plan T8): a recreated file names its commit's keys
     :ivar token: the epoch whose record decided it; None when known, or when the range itself did
     """
 
@@ -977,11 +978,16 @@ def delta_range_keys(span: DeltaFileRange, reads: Mapping[str, DeltaKeyRows]) ->
     - a reset: unknown, the table's old files no longer describe it;
     - a record naming no file, or whose file is not in ``reads`` (lost, unreadable, deleted once a full covered it):
       unknown, its keys are nowhere a reader can take them;
-    - a file the writer recreated (:attr:`~threetears.core.collections.delta_files.DeltaKeyRows.recreated`): unknown.
-      A recreated file is made from the one record the request named and L3 as it was then, so its delete flags are
-      L3's at the recreate, a commit split over several records keeps only that record's keys, and a delete of a table
-      keyed without its state carries no state (``test_delta_recreate`` pins each). A copy may apply it; a keys reader
-      cannot trust it;
+    - a file the writer recreated (:attr:`~threetears.core.collections.delta_files.DeltaKeyRows.recreated`) is taken as
+      the original: it names exactly its commit's keys and prefixes, every record of a commit split over several
+      (``delta_recreate``). Its delete flags are L3's at the recreate, which a reader deciding upsert or delete by its
+      own copy never reads, and a delete of a table keyed without its state may carry none, which the read reports per
+      row (:attr:`~threetears.core.collections.delta_files.DeltaKeyRows.state_unknown`) for the reader to send to every
+      state. The mark stays readable as information. Why (plan T8, 2026-12-02): answered unknown before, every lost file
+      sent the reader back to a full of the table;
+    - a recreated file marked partial (:attr:`~threetears.core.collections.delta_files.DeltaKeyRows.recreated_partial`:
+      the log could not show where its commit's records start or end): unknown, its keys may be fewer than the
+      commit's;
     - a whole-table record whose file names no prefix: unknown, its reach is not in the file;
     - else known, a keys-unknown record (:attr:`DeltaFileRecord.keys_unknown`) included: its keys are not in the record
       but are all in its file, and a lost keys-unknown file is never recreated (it goes to the recovery, which deletes
@@ -1009,8 +1015,8 @@ def delta_range_keys(span: DeltaFileRange, reads: Mapping[str, DeltaKeyRows]) ->
             return DeltaRangeKeys(outcome="unknown", why="no_file", token=record.token)
         if read is None:
             return DeltaRangeKeys(outcome="unknown", why="file_unread", token=record.token)
-        if read.recreated:
-            return DeltaRangeKeys(outcome="unknown", why="recreated", token=record.token)
+        if read.recreated_partial:
+            return DeltaRangeKeys(outcome="unknown", why="recreated_partial", token=record.token)
         if record.whole_table and not read.prefixes:
             return DeltaRangeKeys(outcome="unknown", why="unnamed_reach", token=record.token)
     return DeltaRangeKeys(outcome="known")

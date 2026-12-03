@@ -303,6 +303,33 @@ def test_a_table_keyed_without_its_state_has_its_deletes_state_from_the_scope_co
     ]
     keys_only = read_delta_key_rows(tmp_path / name, state_column=None, table=_T)
     assert keys_only.rows.column_names == ["geo_id", "_3tears_deleted"]
+    assert read.state_unknown.to_pylist() == [False, False], "every original marker carries its state"
+    assert keys_only.state_unknown is None, "no state column asked, none answered"
+
+
+def test_a_delete_marker_without_its_state_reads_as_state_unknown_never_as_a_null_state(tmp_path: Path) -> None:
+    """Flips if a delete marker of a table keyed without its state whose state the file does not hold (a recreated
+    delete: no record names a delete's state) is not flagged per row as state unknown, or a written row with no state,
+    or a marker of a table keyed with its state, is: a maker filing deletes by state would drop the delete from every
+    cut, or send every write to every cut."""
+    stateless = TableDelta(name=_T, types=_TYPES, key=("geo_id",))
+    stateless.rows([{"geo_id": 1, "votes": 10}], ["geo_id", "votes"])
+    stateless.deletes([(7,)])
+    name = write_delta_file(tmp_path, stateless, "stateless", recreated_at=datetime(2026, 12, 2, 3, 54, tzinfo=UTC))
+    read = read_delta_key_rows(tmp_path / name, state_column="state", table=_T)
+    assert read.rows.to_pylist() == [
+        {"geo_id": 1, "state": None, "_3tears_deleted": False},
+        {"geo_id": 7, "state": None, "_3tears_deleted": True},
+    ]
+    assert read.state_unknown.type == pa.bool_()
+    assert read.state_unknown.to_pylist() == [False, True]
+
+    keyed = TableDelta(name=_T, types=_TYPES, key=("state", "geo_id"))
+    keyed.deletes([("VA", 9)])
+    keyed_name = write_delta_file(tmp_path, keyed, "keyed")
+    assert read_delta_key_rows(tmp_path / keyed_name, state_column="state", table=_T).state_unknown.to_pylist() == [
+        False
+    ]
 
 
 def test_the_keys_read_answers_the_files_prefix_clears_and_pickles_for_a_worker(tmp_path: Path) -> None:
@@ -339,26 +366,31 @@ def test_the_keys_read_refuses_a_bad_trailer_another_tables_file_and_a_missing_s
 # --- whether a range's changed keys are known ----------------------------------------------------------------------
 
 
-def _file(root: Path, write: str, *, recreated: bool = False, prefixes: bool = False) -> str:
+def _file(root: Path, write: str, *, recreated: bool = False, prefixes: bool = False, partial: bool = False) -> str:
     delta = TableDelta(name=_T, types=_TYPES, key=("state", "geo_id"))
     if prefixes:
         delta.clears([{"state": "IL"}])
     delta.rows([_row("IL" if prefixes else "VA", 1, 10)], ["state", "geo_id", "votes"])
-    at = datetime(2026, 12, 2, 3, 54, tzinfo=UTC) if recreated else None
-    return write_delta_file(root, delta, write, recreated_at=at)
+    at = datetime(2026, 12, 2, 3, 54, tzinfo=UTC) if recreated or partial else None
+    return write_delta_file(root, delta, write, recreated_at=at, recreated_partial=partial)
 
 
 def _reads(root: Path, *files: str) -> dict[str, DeltaKeyRows]:
     return {file: read_delta_key_rows(root / file, state_column="state", table=_T) for file in files}
 
 
-async def test_a_ranges_keys_are_known_from_original_files_and_unknown_once_a_file_was_recreated(
+async def test_a_ranges_keys_are_known_from_original_and_recreated_files_and_unknown_from_a_partial_recreate(
     tmp_path: Path,
 ) -> None:
     """Flips if a range whose files are originals (a keyed commit, a load's prefixes, a commit too big to list, whose
-    keys are all in its file) reads as keys unknown (a full for every change), or if one recreated file among them reads
-    as known: a recreated file's keys may not be the commit's (its delete flags are L3's at the recreate, a commit split
-    over records keeps one record's keys), so a browser delta made from it could miss a key."""
+    keys are all in its file) or a recreated file reads as keys unknown (a full for every change, and for every lost
+    file), or if a recreate marked partial reads as known: the log could not show its commit's every record, so a
+    browser delta made from it could miss a key.
+
+    Corrected (plan T8, 2026-12-02): this pinned a recreated file as ``unknown, recreated``. That was right while a
+    recreate rebuilt only the asked record of a commit split over several. A recreate now rebuilds every record of the
+    commit naming the file (``test_delta_recreate``), so its key set is the commit's; its delete flags are L3's at the
+    recreate, which a reader deciding upsert or delete from its own copy never reads. The mark stays readable."""
     log = _Log()
     start = log.commit(_T, None)
     keyed, load, big = _file(tmp_path, "keyed"), _file(tmp_path, "load", prefixes=True), _file(tmp_path, "big")
@@ -373,8 +405,20 @@ async def test_a_ranges_keys_are_known_from_original_files_and_unknown_once_a_fi
     recreated = _file(tmp_path, "again", recreated=True)
     later = log.commit(_T, recreated)
     span = await _range(log, start, later)
-    answer = delta_range_keys(span, {**reads, **_reads(tmp_path, recreated)})
-    assert (answer.outcome, answer.why, answer.token) == ("unknown", "recreated", later)
+    with_recreated = {**reads, **_reads(tmp_path, recreated)}
+    assert with_recreated[recreated].recreated, "the mark is still read, as information"
+    answer = delta_range_keys(span, with_recreated)
+    assert (answer.outcome, answer.why, answer.token) == ("known", None, None)
+
+    partial = _file(tmp_path, "partial", partial=True)
+    last = log.commit(_T, partial)
+    span = await _range(log, start, last)
+    read = _reads(tmp_path, partial)
+    assert read[partial].recreated and read[partial].recreated_partial
+    answer = delta_range_keys(span, {**with_recreated, **read})
+    assert (answer.outcome, answer.why, answer.token) == ("unknown", "recreated_partial", last)
+    with pytest.raises(ValueError, match="only a recreated file"):
+        write_delta_file(tmp_path, TableDelta(name=_T, types=_TYPES, key=("state",)), "x", recreated_partial=True)
 
 
 async def test_a_reset_a_gap_and_a_file_not_read_make_the_keys_unknown() -> None:
