@@ -24,24 +24,63 @@ fails the jobs it held (``BrokenProcessPool``) and the pool is replaced at the n
 shuts it down; at interpreter exit ``concurrent.futures`` joins it anyway. Each worker starts below the serving
 process's priority, with its native thread pools bounded by the CPUs it may use, and exits when the serving process
 dies (:func:`~threetears.core.processes.start_pool_worker`).
+
+**What a job cost, measured where it ran.** Every job reports a :class:`JobCost`, read in the worker around the job
+itself and sent back with its answer, in the same message: the worker's CPU seconds (user and system, every thread of
+the process: :func:`time.process_time`), the wall seconds inside the worker, and the peak memory the job reached. A
+caller timing the call from the serving process measures the machine (the queue, the pipe, a busy host), not the job.
+:meth:`ProcessWorkers.run_costed` and :meth:`ProcessWorkers.run_each_costed` give each answer with its cost;
+:class:`~threetears.core.shared_arrow.SharedArrowPool` gives it as ``JobResult.cost``; a job that raises carries its
+cost on the error it raises (:func:`job_cost`); and each pool counts every job's cost by pool and job name
+(:func:`meter_job_cost`). A worker that died sends nothing: its ``BrokenProcessPool`` carries no cost.
+
+The peak is a high-water mark reset as the job starts, so it is this job's, never an earlier job's in a reused worker
+(:class:`MemoryMeasure` says which, and :attr:`JobCost.added_bytes` is the peak less the job's start):
+
+- Linux (production): ``5`` written to ``/proc/self/clear_refs`` resets the process's resident high-water mark
+  (``VmHWM``) to its resident memory now (Linux 4.0+); ``VmHWM`` read after the job is the job's peak. It is resident
+  memory, so it counts every page the job touched for the first time in the worker, the shared Arrow store's mapped
+  files (``RssShmem``, ``RssFile``) among them, although those pages are the page cache's and not the job's own:
+  measured, a job reading 40 MiB of a mapped ``/dev/shm`` file rose ``VmHWM`` by 40 MiB with ``RssAnon`` unmoved. A
+  page the worker already held resident (a version kept mapped from its last job) is in the start, not the rise.
+- macOS (development): ``proc_reset_footprint_interval`` resets the process's interval high-water of its physical
+  footprint, and ``proc_pid_rusage`` (``RUSAGE_INFO_V4``) reads it after the job. The footprint is the process's
+  own dirty and compressed memory: a read-only mapped file's clean pages are not in it.
+- Elsewhere, or where the reset is refused (a sandbox): :attr:`MemoryMeasure.NOT_MEASURED`, and the bytes are None,
+  never a zero. ``resource.getrusage``'s ``ru_maxrss`` is not used: it is the process's lifetime high-water (in KiB on
+  Linux, bytes on macOS) and never resets on macOS, so a reused worker's second job would report its first job's peak.
+  A job run ``inline`` runs on the caller's thread in the serving process: its CPU is that thread's
+  (:func:`time.thread_time`) and its memory is not measured (the serving process's high-water is every thread's).
+
+The cost of measuring, per job, in the worker (:class:`JobMeter`, 10,000 runs each, 2026-12-03): Linux (a container,
+Python 3.14), the reset and two reads of ``/proc/self/status``, 18 microseconds; macOS, the reset and two
+``proc_pid_rusage`` calls, 3 microseconds.
+The cost crosses as a five-element tuple of plain data in the job's own result message: no extra round trip.
 """
 
 from __future__ import annotations
 
 import asyncio
+import ctypes
+import enum
 import os
+import sys
 import threading
+import time
+import traceback
 from collections.abc import Callable, Sequence
 from concurrent.futures import Future, ProcessPoolExecutor
 from concurrent.futures.process import BrokenProcessPool
-from typing import Any
+from dataclasses import dataclass
+from typing import Any, Final
 
 from threetears.core.processes import start_pool_worker, start_worker_server
 from threetears.core.utils.cpu_quota import arrow_io_threads, effective_cpu_count
 from threetears.interfaces.errors import sendable_error
 from threetears.observe import get_logger
+from threetears.observe.metrics import counter, gauge
 
-__all__ = ["ProcessWorkers"]
+__all__ = ["JobCost", "JobMeter", "MemoryMeasure", "ProcessWorkers", "job_cost", "meter_job_cost", "with_job_cost"]
 
 log = get_logger(__name__)
 
@@ -77,6 +116,372 @@ def require_plain(value: Any, *, what: str) -> None:
         )
 
 
+class MemoryMeasure(enum.StrEnum):
+    """how a job's peak memory was measured (the module docstring says what each counts)."""
+
+    #: Linux: the resident high-water mark (``VmHWM``), reset through ``/proc/self/clear_refs`` as the job starts;
+    #: counts the shared pages the job touched
+    RESIDENT_HIGH_WATER = "resident_high_water"
+    #: macOS: the physical footprint's interval high-water, reset by ``proc_reset_footprint_interval``
+    FOOTPRINT_HIGH_WATER = "footprint_high_water"
+    #: no per-job peak on this platform (or the reset was refused, or the job ran inline): the bytes are None
+    NOT_MEASURED = "not_measured"
+
+
+#: what a job's cost crosses the process as: cpu seconds, wall seconds, how its memory was measured, the bytes at its
+#: start and at its peak (None for not measured). Plain data (:func:`require_plain`)
+PlainCost = tuple[float, float, str, int | None, int | None]
+
+
+@dataclass(frozen=True, slots=True)
+class JobCost:
+    """what one job cost the process that ran it, measured there around the job.
+
+    :ivar cpu_seconds: the CPU seconds, user and system, the worker process spent during the job, every thread of it
+        (an inline job's: its thread's)
+    :ivar wall_seconds: the seconds the job took inside the worker, from its start to its end
+    :ivar memory: how the bytes were measured; :attr:`MemoryMeasure.NOT_MEASURED` with both bytes None
+    :ivar start_bytes: the measure at the job's start (the high-water mark just reset: the memory held then)
+    :ivar peak_bytes: the highest the measure reached while the job ran
+    """
+
+    cpu_seconds: float
+    wall_seconds: float
+    memory: MemoryMeasure
+    start_bytes: int | None
+    peak_bytes: int | None
+
+    @property
+    def added_bytes(self) -> int | None:
+        """the memory the job added at its peak: its peak less its start; None where not measured.
+
+        :return: bytes
+        :rtype: int | None
+        """
+        if self.peak_bytes is None or self.start_bytes is None:
+            return None
+        return max(0, self.peak_bytes - self.start_bytes)
+
+    @classmethod
+    def of_plain(cls, plain: PlainCost) -> JobCost:
+        """the cost a worker sent (:meth:`JobMeter.ended`).
+
+        :param plain: the cost as it crossed
+        :ptype plain: PlainCost
+        :return: the cost
+        :rtype: JobCost
+        """
+        cpu, wall, memory, start, peak = plain
+        return cls(cpu_seconds=cpu, wall_seconds=wall, memory=MemoryMeasure(memory), start_bytes=start, peak_bytes=peak)
+
+
+class _RusageInfoV4(ctypes.Structure):
+    """macOS ``struct rusage_info_v4`` (``<sys/resource.h>``): only the footprint fields are read."""
+
+    _fields_ = [
+        ("ri_uuid", ctypes.c_uint8 * 16),
+        *(
+            (name, ctypes.c_uint64)
+            for name in (
+                "ri_user_time",
+                "ri_system_time",
+                "ri_pkg_idle_wkups",
+                "ri_interrupt_wkups",
+                "ri_pageins",
+                "ri_wired_size",
+                "ri_resident_size",
+                "ri_phys_footprint",
+                "ri_proc_start_abstime",
+                "ri_proc_exit_abstime",
+                "ri_child_user_time",
+                "ri_child_system_time",
+                "ri_child_pkg_idle_wkups",
+                "ri_child_interrupt_wkups",
+                "ri_child_pageins",
+                "ri_child_elapsed_abstime",
+                "ri_diskio_bytesread",
+                "ri_diskio_byteswritten",
+                "ri_cpu_time_qos_default",
+                "ri_cpu_time_qos_maintenance",
+                "ri_cpu_time_qos_background",
+                "ri_cpu_time_qos_utility",
+                "ri_cpu_time_qos_legacy",
+                "ri_cpu_time_qos_user_initiated",
+                "ri_cpu_time_qos_user_interactive",
+                "ri_billed_system_time",
+                "ri_serviced_system_time",
+                "ri_logical_writes",
+                "ri_lifetime_max_phys_footprint",
+                "ri_instructions",
+                "ri_cycles",
+                "ri_billed_energy",
+                "ri_serviced_energy",
+                "ri_interval_max_phys_footprint",
+                "ri_runnable_time",
+            )
+        ),
+    ]
+
+
+#: ``RUSAGE_INFO_V4``, the flavor ``proc_pid_rusage`` fills :class:`_RusageInfoV4` for
+_RUSAGE_INFO_V4: Final = 4
+
+#: Linux's file whose ``5`` resets the process's resident high-water mark (``VmHWM``) to its resident memory now
+_CLEAR_REFS: Final = "/proc/self/clear_refs"
+
+
+def _darwin_calls() -> tuple[Any, Any] | None:
+    """macOS's ``proc_reset_footprint_interval`` and ``proc_pid_rusage``, from the C library this process loaded;
+    None where they are not (not macOS, or a macOS without them).
+
+    :return: the two calls
+    :rtype: tuple[Any, Any] | None
+    """
+    if sys.platform != "darwin":
+        return None
+    libc = ctypes.CDLL(None, use_errno=True)
+    reset = getattr(libc, "proc_reset_footprint_interval", None)
+    rusage = getattr(libc, "proc_pid_rusage", None)
+    if reset is None or rusage is None:
+        return None
+    reset.argtypes = [ctypes.c_int]
+    reset.restype = ctypes.c_int
+    rusage.argtypes = [ctypes.c_int, ctypes.c_int, ctypes.POINTER(_RusageInfoV4)]
+    rusage.restype = ctypes.c_int
+    return reset, rusage
+
+
+#: macOS's footprint calls, found once as the module loads; None elsewhere
+_DARWIN: Final = _darwin_calls()
+
+#: how this platform measures a job's peak, before any reset is tried (a refused reset measures none)
+_PLATFORM_MEASURE: Final = (
+    MemoryMeasure.RESIDENT_HIGH_WATER
+    if os.path.exists(_CLEAR_REFS)
+    else MemoryMeasure.FOOTPRINT_HIGH_WATER
+    if _DARWIN is not None
+    else MemoryMeasure.NOT_MEASURED
+)
+
+
+def _status_bytes(field: str) -> int | None:
+    """a ``kB`` field of ``/proc/self/status``, in bytes; None where it is not there.
+
+    :param field: the field, with its colon (``VmHWM:``)
+    :ptype field: str
+    :return: bytes
+    :rtype: int | None
+    """
+    with open("/proc/self/status") as status:
+        for line in status:
+            if line.startswith(field):
+                return int(line.split()[1]) * 1024
+    return None
+
+
+def _footprint_high_water() -> int | None:
+    """macOS: the physical footprint's interval high-water; None when the call fails.
+
+    :return: bytes
+    :rtype: int | None
+    """
+    if _DARWIN is None:
+        return None
+    info = _RusageInfoV4()
+    if _DARWIN[1](os.getpid(), _RUSAGE_INFO_V4, ctypes.byref(info)) != 0:
+        return None
+    return int(info.ri_interval_max_phys_footprint)
+
+
+def _reset_high_water() -> tuple[MemoryMeasure, int | None]:
+    """reset this process's high-water mark to its memory now, and read it: a job's start.
+
+    :return: how it is measured, and the bytes now; (``NOT_MEASURED``, None) where it cannot be reset
+    :rtype: tuple[MemoryMeasure, int | None]
+    """
+    try:
+        if _PLATFORM_MEASURE is MemoryMeasure.RESIDENT_HIGH_WATER:
+            with open(_CLEAR_REFS, "w") as clear:
+                clear.write("5")
+            start = _status_bytes("VmHWM:")
+        elif _PLATFORM_MEASURE is MemoryMeasure.FOOTPRINT_HIGH_WATER and _DARWIN is not None:
+            start = None if _DARWIN[0](os.getpid()) != 0 else _footprint_high_water()
+        else:
+            return MemoryMeasure.NOT_MEASURED, None
+    except OSError:
+        # NOSILENT: the reset refused (a sandbox's /proc): this job's peak is not measured, said so on its cost
+        return MemoryMeasure.NOT_MEASURED, None
+    if start is None:
+        return MemoryMeasure.NOT_MEASURED, None
+    return _PLATFORM_MEASURE, start
+
+
+def _high_water(memory: MemoryMeasure) -> int | None:
+    """the high-water mark now, as ``memory`` measures it: a job's peak, read at its end.
+
+    :param memory: how the job's start was measured
+    :ptype memory: MemoryMeasure
+    :return: bytes; None for not measured
+    :rtype: int | None
+    """
+    try:
+        if memory is MemoryMeasure.RESIDENT_HIGH_WATER:
+            return _status_bytes("VmHWM:")
+        if memory is MemoryMeasure.FOOTPRINT_HIGH_WATER:
+            return _footprint_high_water()
+    except OSError:
+        # NOSILENT: /proc unreadable at the job's end: its peak is not measured, said so on its cost
+        return None
+    return None
+
+
+class JobMeter:
+    """a job's cost, measured in the process that runs it: started just before the job, ended just after
+    (:meth:`ended`). One job at a time a process: the high-water mark it resets is the process's.
+
+    :param inline: the job runs on a thread of the serving process (``inline=True``): that thread's CPU, and no memory
+    :ptype inline: bool
+    """
+
+    __slots__ = ("_cpu", "_inline", "_memory", "_start", "_wall")
+
+    def __init__(self, *, inline: bool = False) -> None:
+        self._inline = inline
+        if inline:
+            self._memory, self._start = MemoryMeasure.NOT_MEASURED, None
+        else:
+            self._memory, self._start = _reset_high_water()
+        self._cpu = time.thread_time() if inline else time.process_time()
+        self._wall = time.perf_counter()
+
+    def ended(self) -> PlainCost:
+        """the job's cost, as it crosses back (:meth:`JobCost.of_plain`).
+
+        :return: the cost
+        :rtype: PlainCost
+        """
+        wall = time.perf_counter() - self._wall
+        cpu = (time.thread_time() if self._inline else time.process_time()) - self._cpu
+        peak = _high_water(self._memory)
+        if peak is None:
+            return cpu, wall, MemoryMeasure.NOT_MEASURED.value, None, None
+        return cpu, wall, self._memory.value, self._start, peak
+
+
+#: the attribute a job's error carries its cost on, in the serving process (:func:`with_job_cost`)
+_COST_ATTRIBUTE: Final = "threetears_job_cost"
+
+
+def with_job_cost(error: BaseException, cost: JobCost) -> BaseException:
+    """``error``, carrying the cost of the job that raised it (:func:`job_cost`); set in the serving process, after
+    the error crossed, so it never rides the error's own pickle.
+
+    :param error: the job's error
+    :ptype error: BaseException
+    :param cost: the job's cost
+    :ptype cost: JobCost
+    :return: the error
+    :rtype: BaseException
+    """
+    setattr(error, _COST_ATTRIBUTE, cost)
+    return error
+
+
+def job_cost(error: BaseException) -> JobCost | None:
+    """the cost of the worker job that raised ``error``, as :class:`ProcessWorkers` and
+    :class:`~threetears.core.shared_arrow.SharedArrowPool` raise it; None for an error no job raised (a worker that
+    died, ``BrokenProcessPool``, sends none).
+
+    :param error: the error a pool raised
+    :ptype error: BaseException
+    :return: the job's cost
+    :rtype: JobCost | None
+    """
+    cost = getattr(error, _COST_ATTRIBUTE, None)
+    return cost if isinstance(cost, JobCost) else None
+
+
+_JOBS = counter(
+    "threetears_worker_jobs",
+    description="worker jobs ended (returned or raised), by pool, job and how their peak memory was measured",
+    label_names=("pool", "job", "memory"),
+)
+_JOB_CPU = counter(
+    "threetears_worker_job_cpu_seconds",
+    description="CPU seconds (user and system) worker processes spent in jobs, by pool and job",
+    label_names=("pool", "job"),
+)
+_JOB_WALL = counter(
+    "threetears_worker_job_wall_seconds",
+    description="seconds worker jobs took inside their workers, by pool and job",
+    label_names=("pool", "job"),
+)
+_JOB_ADDED = counter(
+    "threetears_worker_job_peak_added_bytes",
+    description="memory worker jobs added at their peak, summed over the jobs whose peak was measured, by pool and job",
+    label_names=("pool", "job"),
+)
+_JOB_PEAK = gauge(
+    "threetears_worker_job_peak_bytes",
+    description="the last measured worker job's peak memory (its worker's high-water mark), by pool and job",
+    label_names=("pool", "job"),
+)
+
+
+def _job_name(job: Callable[..., Any]) -> str:
+    """a job's name for its metrics: its module and qualified name (a module function's, one per job in the code).
+
+    :param job: the job
+    :ptype job: Callable[..., Any]
+    :return: the name
+    :rtype: str
+    """
+    return f"{getattr(job, '__module__', None) or '?'}.{getattr(job, '__qualname__', type(job).__name__)}"
+
+
+def meter_job_cost(pool: str, job: Callable[..., Any], cost: JobCost) -> None:
+    """count a job's cost in the serving process's metrics, by pool and job name: jobs, CPU and wall seconds, and,
+    where measured, the memory added at the peak and the last peak.
+
+    :param pool: the pool's name
+    :ptype pool: str
+    :param job: the job
+    :ptype job: Callable[..., Any]
+    :param cost: what it cost
+    :ptype cost: JobCost
+    :return: nothing
+    :rtype: None
+    """
+    name = _job_name(job)
+    _JOBS.labels(pool=pool, job=name, memory=cost.memory.value).inc()
+    _JOB_CPU.labels(pool=pool, job=name).inc(cost.cpu_seconds)
+    _JOB_WALL.labels(pool=pool, job=name).inc(cost.wall_seconds)
+    added = cost.added_bytes
+    if added is not None and cost.peak_bytes is not None:
+        _JOB_ADDED.labels(pool=pool, job=name).inc(added)
+        _JOB_PEAK.labels(pool=pool, job=name).set(cost.peak_bytes)
+
+
+class _RemoteTraceback(Exception):
+    """the traceback a job's error had in its worker, set as the error's cause in the serving process (as
+    ``concurrent.futures`` sets it for an error a worker raises).
+
+    :param text: the formatted traceback
+    :ptype text: str
+    """
+
+    def __init__(self, text: str) -> None:
+        super().__init__(text)
+        self.text = text
+
+    def __str__(self) -> str:
+        """
+        :return: the traceback
+        :rtype: str
+        """
+        return self.text
+
+
 def _private_bytes() -> int:
     """this process's private memory: its anonymous resident pages (Linux ``RssAnon``), never the shared files it maps;
     0 where there is no ``/proc`` (a laptop: nothing judged). As ``shared_arrow.private_bytes`` reads it.
@@ -95,42 +500,38 @@ def _private_bytes() -> int:
     return 0
 
 
-def _measured_call(job: Callable[..., Any], args: tuple[Any, ...]) -> tuple[Any, int]:
-    """:func:`_worker_call`, with the worker's private memory after the job (:func:`_private_bytes`).
+#: what a worker sends back for one job: its answer (None when it raised); its error as it crosses (None when it
+#: returned) and that error's traceback in the worker; its cost (:class:`JobMeter`); and the worker's private bytes
+#: after it, for a pool that judges its workers by them (None for one that does not)
+_Sent = tuple[Any, BaseException | None, str | None, PlainCost, int | None]
+
+
+def _worker_call(job: Callable[..., Any], args: tuple[Any, ...], judged: bool) -> _Sent:
+    """:func:`_plain_call` in a worker, measured (:class:`JobMeter`): what the job raises goes back, with its cost, as
+    itself when it survives a pickle round trip, else as its text with its type named
+    (:func:`~threetears.interfaces.errors.sendable_error`). An error the serving process cannot rebuild fails the
+    executor's result thread, which breaks the whole pool (``BrokenProcessPool``) and every job it holds, for one
+    job's error. The error is sent as part of the answer, not raised, so its cost crosses with it whatever the error
+    pickles (as :class:`~threetears.core.shared_arrow.SharedArrowPool`'s jobs send theirs).
 
     :param job: the job, a module function
     :ptype job: Callable[..., Any]
     :param args: its arguments
     :ptype args: tuple[Any, ...]
-    :return: its answer, and the worker's private bytes after it
-    :rtype: tuple[Any, int]
+    :param judged: the pool judges its workers by their private memory after a job (:func:`_private_bytes`)
+    :ptype judged: bool
+    :return: what the worker sends back (:data:`_Sent`)
+    :rtype: _Sent
     """
-    return _worker_call(job, args), _private_bytes()
-
-
-def _worker_call(job: Callable[..., Any], args: tuple[Any, ...]) -> Any:
-    """:func:`_plain_call` in a worker: what the job raises goes back as itself when it survives a pickle round trip,
-    else as its text with its type named (:func:`~threetears.interfaces.errors.sendable_error`). An error the serving
-    process cannot rebuild fails the executor's result thread, which breaks the whole pool (``BrokenProcessPool``) and
-    every job it holds, for one job's error.
-
-    :param job: the job, a module function
-    :ptype job: Callable[..., Any]
-    :param args: its arguments
-    :ptype args: tuple[Any, ...]
-    :return: its answer
-    :rtype: Any
-    :raises Exception: what the job raised, or its text as a ``RuntimeError``
-    """
+    meter = JobMeter()
     try:
-        return _plain_call(job, args)
-    except (
-        Exception
-    ) as exc:  # prawduct:allow prawduct/broad-except -- re-raised: itself, or its text when it cannot cross
-        sent = sendable_error(exc)
-        if sent is exc:
-            raise
-        raise sent from None
+        answer = _plain_call(job, args)
+    except Exception as exc:  # prawduct:allow prawduct/broad-except -- sent back and raised in the serving process: itself, or its text when it cannot cross
+        cost = meter.ended()
+        trace = "".join(traceback.format_exception(exc))
+        return None, sendable_error(exc), trace, cost, _private_bytes() if judged else None
+    cost = meter.ended()
+    return answer, None, None, cost, _private_bytes() if judged else None
 
 
 def _worker_start(
@@ -240,7 +641,8 @@ class ProcessWorkers:
         return self._workers
 
     async def run(self, job: Callable[..., Any], *args: Any, inline: bool = False) -> Any:
-        """``job(*args)`` in a worker, or on the caller's thread when ``inline``; the loop only waits.
+        """``job(*args)`` in a worker, or on the caller's thread when ``inline``; the loop only waits. Its cost is
+        counted (:func:`meter_job_cost`); :meth:`run_costed` gives it too.
 
         :param job: the job: a module function, importable by name in a fresh process
         :ptype job: Callable[..., Any]
@@ -252,16 +654,46 @@ class ProcessWorkers:
         :rtype: Any
         :raises TypeError: when an argument or the answer is not plain data
         :raises BrokenProcessPool: when its worker died (the pool is replaced at the next job)
-        :raises Exception: what the job raised
+        :raises Exception: what the job raised, carrying its cost (:func:`job_cost`)
         """
-        require_plain(args, what=f"the arguments of {job.__qualname__}")
-        if inline:
-            return _plain_call(job, args)
-        [answer] = await self.run_each(job, [args])
+        answer, _ = await self.run_costed(job, *args, inline=inline)
         return answer
 
+    async def run_costed(self, job: Callable[..., Any], *args: Any, inline: bool = False) -> tuple[Any, JobCost]:
+        """:meth:`run`, with what the job cost, measured where it ran (:class:`JobCost`).
+
+        :param job: the job: a module function, importable by name in a fresh process
+        :ptype job: Callable[..., Any]
+        :param args: its arguments: plain data
+        :ptype args: Any
+        :param inline: run it here, for work below the caller's measured bound: its CPU is the caller's thread's, its
+            memory not measured
+        :ptype inline: bool
+        :return: its answer, plain data, and its cost
+        :rtype: tuple[Any, JobCost]
+        :raises TypeError: when an argument or the answer is not plain data
+        :raises BrokenProcessPool: when its worker died (the pool is replaced at the next job)
+        :raises Exception: what the job raised, carrying its cost (:func:`job_cost`)
+        """
+        require_plain(args, what=f"the arguments of {job.__qualname__}")
+        if not inline:
+            [costed] = await self.run_each_costed(job, [args])
+            return costed
+        meter = JobMeter(inline=True)
+        try:
+            answer = _plain_call(job, args)
+        except Exception as exc:  # prawduct:allow prawduct/broad-except -- re-raised as itself, its cost on it
+            cost = JobCost.of_plain(meter.ended())
+            meter_job_cost(self._name, job, cost)
+            with_job_cost(exc, cost)
+            raise
+        cost = JobCost.of_plain(meter.ended())
+        meter_job_cost(self._name, job, cost)
+        return answer, cost
+
     async def run_each(self, job: Callable[..., Any], argument_sets: Sequence[tuple[Any, ...]]) -> list[Any]:
-        """``job`` once per argument set, side by side across the workers; the answers in the sets' order.
+        """``job`` once per argument set, side by side across the workers; the answers in the sets' order. Each
+        run's cost is counted (:func:`meter_job_cost`); :meth:`run_each_costed` gives them too.
 
         :param job: the job: a module function, importable by name in a fresh process
         :ptype job: Callable[..., Any]
@@ -269,6 +701,26 @@ class ProcessWorkers:
         :ptype argument_sets: Sequence[tuple[Any, ...]]
         :return: each run's answer
         :rtype: list[Any]
+        :raises TypeError: when an argument or an answer is not plain data
+        :raises BrokenProcessPool: when a worker died (the pool is replaced at the next job)
+        :raises Exception: what a run raised (the first in the sets' order), carrying its cost (:func:`job_cost`)
+        """
+        return [answer for answer, _ in await self.run_each_costed(job, argument_sets)]
+
+    async def run_each_costed(
+        self, job: Callable[..., Any], argument_sets: Sequence[tuple[Any, ...]]
+    ) -> list[tuple[Any, JobCost]]:
+        """:meth:`run_each`, with what each run cost, measured in its worker (:class:`JobCost`).
+
+        Every run ends before any error is raised: a run's error is the first in the sets' order, carrying its cost
+        (:func:`job_cost`), and every run's cost is counted.
+
+        :param job: the job: a module function, importable by name in a fresh process
+        :ptype job: Callable[..., Any]
+        :param argument_sets: each run's arguments: plain data
+        :ptype argument_sets: Sequence[tuple[Any, ...]]
+        :return: each run's answer and cost
+        :rtype: list[tuple[Any, JobCost]]
         :raises TypeError: when an argument or an answer is not plain data
         :raises BrokenProcessPool: when a worker died (the pool is replaced at the next job)
         :raises Exception: what a run raised
@@ -279,7 +731,7 @@ class ProcessWorkers:
             return []
         futures = await asyncio.to_thread(self._submitted, job, list(argument_sets))
         try:
-            answers = list(await asyncio.gather(*(asyncio.wrap_future(future) for future in futures)))
+            sent: list[_Sent] = list(await asyncio.gather(*(asyncio.wrap_future(future) for future in futures)))
         except BrokenProcessPool as error:
             if not self._broken:
                 log.warning(
@@ -292,16 +744,38 @@ class ProcessWorkers:
                 f"a worker process of the {self._name!r} pool died running {job.__qualname__} (killed, or a crash in "
                 "native code: its stderr holds the fault's traceback); the pool is replaced at the next job"
             ) from error
-        if self._private_bytes is None:
-            return answers
-        held = max(private for _, private in answers)
+        costed: list[tuple[Any, JobCost]] = []
+        failed: BaseException | None = None
+        for answer, raised, trace, plain, _ in sent:
+            cost = JobCost.of_plain(plain)
+            meter_job_cost(self._name, job, cost)
+            if raised is not None and failed is None:
+                # the worker's traceback as the cause, as the executor sets it for an error raised in a worker
+                raised.__cause__ = None if trace is None else _RemoteTraceback(trace)
+                failed = with_job_cost(raised, cost)
+            costed.append((answer, cost))
+        self._judge([private for *_, private in sent if private is not None])
+        if failed is not None:
+            raise failed
+        return costed
+
+    def _judge(self, privates: list[int]) -> None:
+        """mark the pool stale when a worker held past ``private_bytes`` after a job: replaced at the next job.
+
+        :param privates: each run's worker's private bytes after it (none for a pool that judges none)
+        :ptype privates: list[int]
+        :return: nothing
+        :rtype: None
+        """
+        if self._private_bytes is None or not privates:
+            return
+        held = max(privates)
         if held > self._private_bytes and not self._stale:
             log.info(
                 "a worker process held past its private memory after a job; its pool is replaced at the next job",
                 extra={"extra_data": {"pool": self._name, "private_bytes": held, "bound": self._private_bytes}},
             )
             self._stale = True
-        return [answer for answer, _ in answers]
 
     def _submitted(self, job: Callable[..., Any], argument_sets: list[tuple[Any, ...]]) -> list[Future[Any]]:
         """submit each run to the pool, made (or replaced, after a worker died) first: on a thread.
@@ -340,8 +814,8 @@ class ProcessWorkers:
                 )
                 self._broken = False
             pool = self._pool
-            call = _worker_call if self._private_bytes is None else _measured_call
-            return [pool.submit(call, job, args) for args in argument_sets]
+            judged = self._private_bytes is not None
+            return [pool.submit(_worker_call, job, args, judged) for args in argument_sets]
 
     async def close(self, *, wait: bool = True) -> None:
         """shut the workers down; the next job starts a fresh pool.

@@ -117,6 +117,7 @@ from threetears.core.eviction import (
     policy_declare,
 )
 from threetears.core.loop_turns import LoopTurns
+from threetears.core.process_workers import JobCost, JobMeter, PlainCost, meter_job_cost, with_job_cost
 from threetears.core.processes import exit_with_parent, name_process, start_worker_server
 from threetears.interfaces.errors import sendable_error
 from threetears.observe import BuildOnce, FrozenWeakKeys, FrozenWeakSet, contain, get_logger, remove_tree, slow_path
@@ -4956,10 +4957,15 @@ class JobResult:
     :ivar value: what the job returned (pickled back: keep it small)
     :ivar segment: the result tables it wrote, mapped here and the caller's to close; None when it wrote none or was
         given no slot
+    :ivar cost: what the job cost its worker, measured there around its run (mapping its version and tables, the job,
+        letting them go): CPU and wall seconds and the peak memory it reached
+        (:class:`~threetears.core.process_workers.JobCost`). A job that raises carries it on its error
+        (:func:`~threetears.core.process_workers.job_cost`)
     """
 
     value: Any
     segment: MappedSegment | None
+    cost: JobCost
 
 
 def private_bytes() -> int:
@@ -5044,9 +5050,9 @@ def _run_job(
     args: tuple[Any, ...],
     handed: HandedTables | None = None,
     private_limit: int | None = None,
-) -> tuple[Any, BaseException | None, int, int, tuple[int, int]]:
+) -> tuple[Any, BaseException | None, int, int, tuple[int, int], PlainCost]:
     """a worker's job: ``job(context, *args)``, over the version leased for it, the tables handed to it, and with the
-    slot reserved for it.
+    slot reserved for it; measured around the whole run (:class:`~threetears.core.process_workers.JobMeter`).
 
     :param root: the store's directory
     :ptype root: str
@@ -5065,13 +5071,17 @@ def _run_job(
     :ptype private_limit: int | None
     :return: its value; what it raised (None for nothing); this worker's peak private bytes while it ran
         (:class:`_PrivatePeak`); its process id; and
-        whether its version was found kept, as (hits, misses) this job added (the serving process counts them)
-    :rtype: tuple[Any, BaseException | None, int, int, tuple[int, int]]
+        whether its version was found kept, as (hits, misses) this job added (the serving process counts them); and
+        what the run cost (:meth:`~threetears.core.process_workers.JobMeter.ended`), its error or not
+    :rtype: tuple[Any, BaseException | None, int, int, tuple[int, int], PlainCost]
     """
     value: Any = None
     error: BaseException | None = None
     hits, misses = _KEPT_VERSIONS.counts()
     watch = _PrivatePeak(private_limit)
+    # after the sampler starts, so its reading of the start is not the job's; its samples' CPU is (tens of
+    # microseconds every 20 ms)
+    meter = JobMeter()
     try:
         with contextlib.ExitStack() as held:
             tables = None if handed is None else held.enter_context(handed.mapped())
@@ -5081,9 +5091,10 @@ def _run_job(
         contain(exc, log=log, what="a shared Arrow job failed; raised in the serving process", level="warning")
         # proven to round trip, never only to pickle: one that cannot be rebuilt here breaks the whole pool
         error = sendable_error(exc)
+    cost = meter.ended()
     after_hits, after_misses = _KEPT_VERSIONS.counts()
     # the job's peak, sampled while it ran: what the pool judges the worker by (_PrivatePeak's why)
-    return value, error, watch.peak(), os.getpid(), (after_hits - hits, after_misses - misses)
+    return value, error, watch.peak(), os.getpid(), (after_hits - hits, after_misses - misses), cost
 
 
 def _process_exists(pid: int) -> bool:
@@ -5566,7 +5577,9 @@ class SharedArrowPool:
         try:
             # a dead worker's BrokenProcessPool is said, and its pool marked for replacing, by the future's own
             # callback (:meth:`_reap_if_broken`), before this await hears it
-            value, error, private, worker, (hits, misses) = await asyncio.wrap_future(future)
+            value, error, private, worker, (hits, misses), plain = await asyncio.wrap_future(future)
+            cost = JobCost.of_plain(plain)
+            meter_job_cost(self._name, job, cost)
             self._jobs += 1
             self._last_private = private
             if hits:
@@ -5580,7 +5593,7 @@ class SharedArrowPool:
                 )
                 self._stale = True
             if error is not None:
-                raise error
+                raise with_job_cost(error, cost)
             segment = None
             if run.slot is not None:
                 # the claim maps the result on a thread; a caller that stops waiting meanwhile has it closed there
@@ -5591,7 +5604,7 @@ class SharedArrowPool:
                     claiming.add_done_callback(_close_claimed)
                     raise
             claimed = True
-            return JobResult(value=value, segment=segment)
+            return JobResult(value=value, segment=segment, cost=cost)
         finally:
             if not claimed:
                 await _abandoned(run, future)
@@ -5605,7 +5618,7 @@ class SharedArrowPool:
         tables: Mapping[str, Any] | None = None,
         tables_bytes: int | None = None,
         pieces: tuple[int, int | None, int | None] | None = None,
-    ) -> tuple[_Run, Future[tuple[Any, BaseException | None, int, int, tuple[int, int]]]]:
+    ) -> tuple[_Run, Future[tuple[Any, BaseException | None, int, int, tuple[int, int], PlainCost]]]:
         """lease the version, hand the tables over, reserve the slot and submit the job to the current pool, or a
         fresh one; on a thread, the job's turn taken (:class:`_Turns`) and given back once the job is done, or now
         when it is never submitted.
@@ -5627,7 +5640,7 @@ class SharedArrowPool:
         :ptype pieces: tuple[int, int | None, int | None] | None
         :return: the run (its lease, hand-off and slot) and the job's future (the lease and the handed tables are released when it is
             done)
-        :rtype: tuple[_Run, Future[tuple[Any, BaseException | None, int, int, tuple[int, int]]]]
+        :rtype: tuple[_Run, Future[tuple[Any, BaseException | None, int, int, tuple[int, int], PlainCost]]]
         """
         try:
             lease = None if read is False else self._store.lease(None if read is True else read)

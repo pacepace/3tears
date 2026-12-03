@@ -1,0 +1,237 @@
+"""What a worker job cost, measured in the worker around the job and sent back with its answer
+(:class:`~threetears.core.process_workers.JobCost`, :meth:`ProcessWorkers.run_costed`).
+
+Why: a consumer must show that a job is cheap (reports' browser file updates: CPU seconds and peak memory per job).
+Timed from the serving process, a job measures the machine -- the queue, the pipe, a busy host -- never the job.
+"""
+
+from __future__ import annotations
+
+import mmap
+import os
+import sys
+import time
+from collections.abc import AsyncIterator
+
+import pytest
+from prometheus_client import REGISTRY
+
+from threetears.core.process_workers import JobCost, MemoryMeasure, ProcessWorkers, job_cost
+
+#: the bytes the memory tests allocate
+_MIB = 1 << 20
+_BIG = 64 * _MIB
+
+#: what a big job touches past :data:`_BIG`: the worker's other memory moves a little while a job runs (an arena
+#: let go: 1 MiB measured on Linux), so the job touches more than it is held to have added
+_SLACK = 4 * _MIB
+
+#: how this platform measures a job's peak: a resettable high-water mark on Linux and macOS, none elsewhere
+_EXPECTED = (
+    MemoryMeasure.RESIDENT_HIGH_WATER
+    if sys.platform.startswith("linux")
+    else MemoryMeasure.FOOTPRINT_HIGH_WATER
+    if sys.platform == "darwin"
+    else MemoryMeasure.NOT_MEASURED
+)
+
+#: the loop :func:`_burns` turns, about 30 ms of one CPU on a laptop: the calibration's unit
+_TURNS = 2_000_000
+
+
+def _burns(turns: int) -> int:
+    """spend CPU: ``turns`` additions.
+
+    :param turns: how many
+    :ptype turns: int
+    :return: the worker's process id
+    :rtype: int
+    """
+    total = 0
+    for turn in range(turns):
+        total += turn
+    return os.getpid()
+
+
+def _sleeps(seconds: float) -> int:
+    """spend wall time and no CPU.
+
+    :param seconds: how long
+    :ptype seconds: float
+    :return: the worker's process id
+    :rtype: int
+    """
+    time.sleep(seconds)
+    return os.getpid()
+
+
+def _touches(nbytes: int) -> int:
+    """map ``nbytes`` of anonymous memory, touch every page, and let it go: a peak the job holds only while it runs.
+
+    :param nbytes: how much
+    :ptype nbytes: int
+    :return: the worker's process id
+    :rtype: int
+    """
+    if nbytes:
+        held = mmap.mmap(-1, nbytes)
+        for index in range(0, nbytes, mmap.PAGESIZE):
+            held[index] = 1
+        held.close()
+    return os.getpid()
+
+
+def _burns_then_raises(turns: int) -> None:
+    """spend CPU, then fail.
+
+    :param turns: how many additions first
+    :ptype turns: int
+    :return: never
+    :rtype: None
+    :raises ValueError: always
+    """
+    _burns(turns)
+    raise ValueError("burnt out")
+
+
+@pytest.fixture
+async def one() -> AsyncIterator[ProcessWorkers]:
+    """one worker, so every job of a test runs in the same reused process.
+
+    :return: the pool, shut down after the test
+    :rtype: AsyncIterator[ProcessWorkers]
+    """
+    made = ProcessWorkers(workers=1, name="costs")
+    try:
+        yield made
+    finally:
+        await made.close()
+
+
+class TestCpu:
+    async def test_a_job_s_cpu_seconds_scale_with_the_work_it_does(self, one: ProcessWorkers) -> None:
+        """Flips if a job's CPU seconds are not the worker's own around the job: four times the work, measured on the
+        same worker against a calibration run of one, reports about four times the CPU (2.5 to 6, for the machine)."""
+        await one.run_costed(_burns, _TURNS)  # warm: the worker's first job imports this module
+        calibration = (await one.run_costed(_burns, _TURNS))[1].cpu_seconds
+        pid, four = await one.run_costed(_burns, 4 * _TURNS)
+
+        assert pid != os.getpid()
+        assert calibration > 0
+        assert 2.5 * calibration <= four.cpu_seconds <= 6 * calibration, (calibration, four)
+        assert four.wall_seconds > 0
+
+    async def test_a_job_that_waits_reports_its_wall_seconds_and_little_cpu(self, one: ProcessWorkers) -> None:
+        """Flips if CPU is the wall's (a sleeping job would look busy) or the wall is not the job's own inside its
+        worker."""
+        await one.run_costed(_burns, 1)
+        _, slept = await one.run_costed(_sleeps, 0.2)
+
+        assert slept.wall_seconds >= 0.2
+        assert slept.cpu_seconds < slept.wall_seconds / 4, slept
+
+    async def test_each_run_of_a_batch_reports_its_own_cost(self, one: ProcessWorkers) -> None:
+        costed = await one.run_each_costed(_burns, [(1,), (4 * _TURNS,)])
+
+        assert [type(cost) for _, cost in costed] == [JobCost, JobCost]
+        assert costed[1][1].cpu_seconds > costed[0][1].cpu_seconds
+
+    async def test_an_inline_job_reports_its_thread_s_cpu_and_no_memory(self, one: ProcessWorkers) -> None:
+        """Flips if an inline job (on the serving process's thread) reports a memory figure: the serving process's
+        high-water is every thread's, never the job's."""
+        pid, cost = await one.run_costed(_burns, _TURNS, inline=True)
+
+        assert pid == os.getpid()
+        assert cost.cpu_seconds > 0
+        assert cost.memory is MemoryMeasure.NOT_MEASURED
+        assert (cost.start_bytes, cost.peak_bytes, cost.added_bytes) == (None, None, None)
+
+
+class TestMemory:
+    async def test_a_job_that_allocates_reports_a_peak_that_much_above_one_that_allocates_nothing(
+        self, one: ProcessWorkers
+    ) -> None:
+        """Flips if a job's peak memory is not measured around the job where the platform can (a resettable
+        high-water mark on Linux and macOS), or is a made-up figure where it cannot."""
+        await one.run_costed(_touches, 0)
+        _, nothing = await one.run_costed(_touches, 0)
+        _, big = await one.run_costed(_touches, _BIG + _SLACK)
+
+        assert nothing.memory is _EXPECTED and big.memory is _EXPECTED
+        if _EXPECTED is MemoryMeasure.NOT_MEASURED:
+            assert (big.peak_bytes, big.added_bytes, nothing.peak_bytes) == (None, None, None)
+            return
+        assert big.peak_bytes is not None and nothing.peak_bytes is not None
+        assert big.added_bytes is not None and nothing.added_bytes is not None
+        assert big.added_bytes >= _BIG, big
+        assert nothing.added_bytes < 8 * _MIB, nothing
+        assert big.peak_bytes - nothing.peak_bytes >= _BIG, (nothing, big)
+
+    async def test_a_reused_worker_s_small_job_does_not_inherit_a_big_job_s_peak(self, one: ProcessWorkers) -> None:
+        """Flips if a worker's high-water mark is not reset as each job starts: ``ru_maxrss`` is the process's lifetime
+        peak, so a reused worker's every job after a big one would report the big one's."""
+        first, big = await one.run_costed(_touches, _BIG + _SLACK)
+        second, small = await one.run_costed(_touches, 0)
+
+        assert first == second, "the same worker ran both"
+        if _EXPECTED is MemoryMeasure.NOT_MEASURED:
+            assert small.peak_bytes is None
+            return
+        assert big.peak_bytes is not None and small.peak_bytes is not None and small.added_bytes is not None
+        assert small.peak_bytes <= big.peak_bytes - _BIG // 2, (big, small)
+        assert small.added_bytes < 8 * _MIB, small
+
+
+class TestARaisingJob:
+    async def test_a_job_that_raises_carries_its_cost_on_its_error(self, one: ProcessWorkers) -> None:
+        """Flips if a failed job's cost is lost: its error, raised as itself, carries what the job spent."""
+        with pytest.raises(ValueError, match="burnt out") as raised:
+            await one.run(_burns_then_raises, _TURNS)
+
+        cost = job_cost(raised.value)
+        assert cost is not None
+        assert cost.cpu_seconds > 0
+        assert cost.memory is _EXPECTED
+        assert "_burns_then_raises" in str(raised.value.__cause__), "the worker's traceback is the error's cause"
+
+    async def test_an_inline_job_that_raises_carries_its_cost_on_its_error(self, one: ProcessWorkers) -> None:
+        with pytest.raises(ValueError, match="burnt out") as raised:
+            await one.run(_burns_then_raises, 1, inline=True)
+
+        cost = job_cost(raised.value)
+        assert cost is not None and cost.memory is MemoryMeasure.NOT_MEASURED
+
+    async def test_a_batch_runs_every_run_and_raises_the_first_error_with_its_cost(self, one: ProcessWorkers) -> None:
+        with pytest.raises(ValueError, match="burnt out") as raised:
+            await one.run_each(_burns_then_raises, [(1,), (2,)])
+
+        assert job_cost(raised.value) is not None
+
+    def test_an_error_no_job_raised_has_no_cost(self) -> None:
+        assert job_cost(ValueError("not a job's")) is None
+
+
+class TestMetrics:
+    async def test_each_job_s_cost_is_counted_by_pool_and_job(self, one: ProcessWorkers) -> None:
+        """Flips if a job's CPU seconds and peak memory are not exposed as metrics by pool and job name (the 3tears
+        way: counters and a gauge; alerting is the dashboards')."""
+        name = f"{__name__}._touches"
+        labels = {"pool": "costs", "job": name}
+
+        def sample(metric: str, **more: str) -> float:
+            return REGISTRY.get_sample_value(metric, {**labels, **more}) or 0.0
+
+        jobs_before = sample("threetears_worker_jobs_total", memory=_EXPECTED.value)
+        cpu_before = sample("threetears_worker_job_cpu_seconds_total")
+        added_before = sample("threetears_worker_job_peak_added_bytes_total")
+
+        _, cost = await one.run_costed(_touches, _BIG + _SLACK)
+
+        assert sample("threetears_worker_jobs_total", memory=_EXPECTED.value) == jobs_before + 1
+        assert sample("threetears_worker_job_cpu_seconds_total") == pytest.approx(cpu_before + cost.cpu_seconds)
+        assert sample("threetears_worker_job_wall_seconds_total") > 0
+        if cost.added_bytes is None:
+            assert sample("threetears_worker_job_peak_added_bytes_total") == added_before
+        else:
+            assert sample("threetears_worker_job_peak_added_bytes_total") == added_before + cost.added_bytes
+            assert sample("threetears_worker_job_peak_bytes") == cost.peak_bytes
