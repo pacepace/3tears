@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import json
 from collections.abc import Callable
+from dataclasses import replace
 from typing import Any, Final
 
 import pytest
@@ -23,7 +24,7 @@ from threetears.core.collections.epoch_change import (
     owed_delta_file_name,
 )
 from threetears.core.collections.table_restore import RestoredTable, VersionedTable
-from threetears.core.tenancy import TENANT_BY_SCHEMA, epoch_change_key, schema_tenant
+from threetears.core.tenancy import TENANT_BY_SCHEMA, epoch_change_key, schema_tenant, tenant_column, value_tenant
 from threetears.core.testing.kv import FakeNatsClient
 from threetears.epoch import EPOCH_CHANGES_BUCKET, EpochGenerationSource
 from threetears.nats import set_default_namespace
@@ -52,6 +53,9 @@ def _relation(schema: str) -> RestoredTable:
 
 _A: Final = _relation(_OWNER_A)
 _B: Final = _relation(_OWNER_B)
+
+#: owner A's key: a by-schema table's records go under its schema's tenant, the one key its owner reads
+_A_KEY: Final = schema_tenant(_OWNER_A)
 
 
 def _a_declares(relation: RestoredTable) -> bool:
@@ -139,14 +143,17 @@ class TestARestoreOfAnOwnerThatWritesOwedFilesNamesOne:
     async def test_a_reset_owes_the_clear_alone(self) -> None:
         """Flips if a restored reset, its marker saying reset, owes anything but the clear alone."""
         [record] = await _restored(
-            NotedChange(table=_TABLE, whole_table=True, reason=RESET_REASON, declared=_A), lambda relation: True
+            NotedChange(table=_TABLE, tenant=_A_KEY, whole_table=True, reason=RESET_REASON, declared=_A),
+            lambda relation: True,
         )
         assert record.reason == RESET_REASON and record.delta_file_owed == "cleared" and record.delta_file_unconfirmed
         assert str(record.delta_file).startswith(f"{_TABLE}/owed-")
 
     async def test_a_whole_note_naming_no_reach_owes_nothing(self) -> None:
         """Flips if the plain whole table (notes naming no reach) is given an owed file no kind describes."""
-        [record] = await _restored(NotedChange(table=_TABLE, whole_table=True, declared=_A), lambda relation: True)
+        [record] = await _restored(
+            NotedChange(table=_TABLE, tenant=_A_KEY, whole_table=True, declared=_A), lambda relation: True
+        )
         assert record.delta_file is None and record.delta_file_owed is None
 
     async def test_a_load_s_prefixes_and_rows_owe_keys_files_one_a_record(self) -> None:
@@ -154,15 +161,20 @@ class TestARestoreOfAnOwnerThatWritesOwedFilesNamesOne:
         ``keys`` file, or two records share one (a restored record is a change of its own: its file holds its keys)."""
         prefixes = ({"race": "r1"},)
         [load] = await _restored(
-            NotedChange(table=_TABLE, whole_table=True, prefixes=prefixes, declared=_A), lambda relation: True
+            NotedChange(table=_TABLE, tenant=_A_KEY, whole_table=True, prefixes=prefixes, declared=_A),
+            lambda relation: True,
         )
         assert load.prefixes == [{"race": "r1"}] and load.delta_file_owed == "keys"
         rows = tuple(ChangedRow(ids=[f"r{i}" + "x" * 300, str(i)]) for i in range(2_000))
-        records = await _restored(NotedChange(table=_TABLE, rows=rows, declared=_A), lambda relation: True)
+        records = await _restored(
+            NotedChange(table=_TABLE, tenant=_A_KEY, rows=rows, declared=_A), lambda relation: True
+        )
         assert len(records) > 1 and all(record.delta_file_owed == "keys" for record in records)
         assert len({record.delta_file for record in records}) == len(records), "one file a record"
         body = epoch_change_body(_TABLE, [ChangedRow(ids=["r1", "1"])])
-        folded = await _restored(NotedChange(table=_TABLE, bodies=(body, body), declared=_A), lambda relation: True)
+        folded = await _restored(
+            NotedChange(table=_TABLE, tenant=_A_KEY, bodies=(body, body), declared=_A), lambda relation: True
+        )
         assert len(folded) == 2 and all(record.delta_file_owed == "keys" for record in folded)
         assert folded[0].rows == [ChangedRow(ids=["r1", "1"])] and folded[0].delta_file != folded[1].delta_file
 
@@ -177,6 +189,29 @@ class TestARestoreOfAnOwnerThatWritesOwedFilesNamesOne:
 
         [record] = await _restored(NotedChange(table=_TABLE, whole_table=True, reason=RESET_REASON), owners)
         assert record.delta_file is None and record.delta_file_owed is None and asked == []
+
+    async def test_only_a_change_under_the_key_the_owner_reads_owes_a_file(self) -> None:
+        """Flips if a restored change names an owed file under a key its owner's reader never reads
+        (``PodTenants(schema=<its schema>).keys_for(<its tenancy>)``): the owner writes the file only from a record it
+        finds, so that file is never written and every platform reader of ``*.<table>.e`` waits on it for ever. A
+        by-schema table's change under ``_all``, or a column table's under a customer's, names none (as before owed
+        files); a column table's under ``_all`` names one."""
+
+        def yes(relation: RestoredTable) -> bool:
+            return True
+
+        [stray] = await _restored(NotedChange(table=_TABLE, whole_table=True, reason=RESET_REASON, declared=_A), yes)
+        assert stray.reason == RESET_REASON and stray.delta_file is None and stray.delta_file_owed is None
+        column = replace(_A, tenancy=tenant_column("race"))
+        rows = (ChangedRow(ids=["r1", "1"], tenant=value_tenant("r1")),)
+        [customer] = await _restored(
+            NotedChange(table=_TABLE, tenant=value_tenant("r1"), rows=rows, declared=column), yes
+        )
+        assert customer.rows and customer.delta_file is None and customer.delta_file_owed is None
+        [everyone] = await _restored(
+            NotedChange(table=_TABLE, rows=(ChangedRow(ids=["r1", "1"]),), declared=column), yes
+        )
+        assert everyone.rows and everyone.delta_file_owed == "keys"
 
 
 async def _key_records(bus: FakeNatsClient, owner: str) -> list[dict[str, Any]]:

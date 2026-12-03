@@ -6,6 +6,52 @@ packages (bumped in lock-step).
 
 ## Unreleased
 
+### core, epoch: an owed file is named only under the key its owner reads
+
+**Fixed:** one change recorded under several tenant keys named an owed file under each of them. The owner writes an
+owed file only from a record its own reader finds, and that reader is `PodTenants(schema=<its schema>)`: it reads a
+table under `keys_for(<its tenancy>)`, which is `s-<schema>` for a by-schema table and `_all` for every other one. So
+the owner confirmed the file under its own key and never saw the other records. Each of those named a file nobody
+writes, and a platform reader of `*.<table>.e` (registry catch-up, a copy, `delta_range_keys`) waited on it for ever.
+The case that hit it: a lost-write window of more rows than one record names, on a table whose declaration names no
+tenancy (a tool pod's own). Its bracket goes under `s-<schema>` and `_all`, and each named a fresh owed file; the owner
+refused the `s-` record (`GenerationUnavailableError`, not under its keys). Now only the record under the owner's key
+names an owed file. A record under any other key is what it was before owed files: it names none.
+
+**New:** `tenancy.owner_reads(schema, tenancy, tenant)`: whether the owner of a table of `tenancy` in `schema` reads
+its records under `tenant`. It is `PodTenants(schema=schema).keys_for(tenancy)`, the owner's own reader, not a second
+rule. Every producer asks it:
+
+| producer | one change under several keys | now |
+| --- | --- | --- |
+| lost-write window: a bracket of too many rows (`lost_writes._changes_of`) | one record per tenant (`recovery_tenants`): a table no class declares goes under each schema holding it and `_all` | owed file named only on the owner's key (`_all` for such a table) |
+| lost-write window: named rows | a column table's rows go under each row's tenant | split into one advance per tenant (`_under_owner_key`); only the owner's (`_all`) rows owe |
+| lost-write window: a reset, a run deleted | one record, under its tenant | owes only when that tenant is the owner's key (a column table's run named by its tenant: none) |
+| migration window, its retries, the hub's cascade (`announce_window(tables=)`) | the same three paths | the same |
+| log restore (`_restored_records`) | one record per noted change, under the change's tenant | owes only under the owner's key of `NotedChange.declared` |
+| `EpochGenerationSource.advance_with_change(owed_delta_file=)` | its split of rows per tenant | refused (`ValueError`) when an owed file's rows are of more than one tenant |
+| `advance_for_write(owed_delta_file=)` (the hub's resets) | rowless under the schema's tenant or `_all`; rows of a column table per row | refused (`ValueError`) when any record would go under a key the owner of `schema` does not read; the hub's rowless resets always pass |
+
+**Consumers (the hub):** nothing to pass. The gate stays `Callable[[RestoredTable], bool]`; the key comes from the
+relation it is asked with (`relation.schema`, `relation.tenancy`). A hub that calls `advance_for_write` or
+`advance_with_change` with an owed file and rows of a column table is now refused; none does today.
+
+**Known, not changed:** a platform reader of every key still sees both records of the pair. Registry catch-up applies
+both: it pages the `s-` bracket's keys from L3 (`registry.py` keys-unknown branch) and applies the `_all` one from the
+owner's file. `delta_range_keys` answers the `s-` record `unknown` (`no_file`), so a reader of every key starts again
+from a full there. Both are what such a reader did before owed files. Linking the two records of one change needs a
+new record field and is not built.
+
+**Known, not changed (two keys that disagree with the owner's reader):** `epoch_reads.tenant_of_relation` puts a
+no-tenancy table's rows in a pod schema under `s-<schema>`, while the owner's reader and the restore
+(`tenant_value_sql`) use `_all`. So a lost-write window's named rows of such a table name no owed file now, and the
+owner's reader never sees them at all (as before). And `advance_for_write` takes the tenancy from the classes the hub
+imported (`tenancy_of_table`), not the pod's: a pod table the hub does not declare is reset on `_all` even when the
+pod declares it by schema.
+
+**Upgrade:** none. No stored form changes; records under the owner's key are as before. The records under other keys
+no longer name an owed file. A file named that way was never written, so nothing that worked changes.
+
 ### core: every reason `delta_range_keys` waits for is a named constant
 
 **New:** `epoch_change.OWED_WAIT` (`"owed"`) and `epoch_change.UNCONFIRMED_WAIT` (`"unconfirmed"`), beside

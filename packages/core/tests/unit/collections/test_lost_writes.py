@@ -19,20 +19,45 @@ from __future__ import annotations
 import asyncio
 import json
 from collections.abc import Sequence
+from dataclasses import replace
 from datetime import UTC, datetime, timedelta
+from pathlib import Path
 from typing import Any, Final
 
 import pytest
 from prometheus_client import REGISTRY
 
-from packages.core.tests.unit.collections.epoch_range_db import RESULTS, RUNS, STAMPED, VERSIONED, RangeDb
-from threetears.core.collections.epoch_change import ChangedRow, EpochChange
+from packages.core.tests.unit.collections.epoch_range_db import (
+    EPOCHS,
+    RESULTS,
+    RUNS,
+    SCOPE,
+    STAMPED,
+    VERSIONED,
+    RangeDb,
+)
+from threetears.core.collections import load_declared_collections
+from threetears.core.collections.change_notes import PoolNotedKeysReader
+from threetears.core.collections.copy_follower import FollowedTable
+from threetears.core.collections.delta_files import read_delta_key_rows
+from threetears.core.collections.delta_recreate import DeltaRecreator
+from threetears.core.collections.epoch_change import (
+    ChangedRow,
+    EpochChange,
+    delta_file_ranges,
+    delta_range_keys,
+    read_epoch_change_body,
+)
+from threetears.core.collections.schema_backed import BIGINT_TYPE, STRING_TYPE, Column, TableSchema
+from threetears.core.ddl.row_epoch import row_versions
+from threetears.core.eviction import Declared, Policy
 from threetears.core.collections.epoch_reads import epoch_range
 from threetears.core.collections.lost_writes import (
     WriteBackstop,
     WriterBeats,
     _Advance,
     _owed_of,
+    _under_owner_key,
     announce_window,
 )
 from threetears.core.collections.noted_change import NotedChange
@@ -40,10 +65,10 @@ from threetears.core.collections.table_restore import RestoredTable, restored_ta
 from threetears.core.coordination.lease import KVLease
 from threetears.core.ddl.run_markers import RUN_MARKERS_TABLE
 from threetears.core.exceptions import GenerationUnavailableError
-from threetears.core.tenancy import epoch_change_key, schema_tenant
+from threetears.core.tenancy import PodTenants, epoch_change_key, schema_tenant, tenant_column
 from threetears.core.testing.kv import FakeNatsClient
 from threetears.core.utils.write_ledger import CLOCK_SKEW, WRITE_GRACE, WriteLedger
-from threetears.epoch import EPOCH_CHANGES_BUCKET, EpochGenerationSource
+from threetears.epoch import EPOCH_CHANGES_BUCKET, EpochGenerationReader, EpochGenerationSource
 
 _TABLE = "lost_writes_rows"
 _START = 1_800_000_000.0
@@ -595,3 +620,156 @@ async def test_a_relation_of_too_many_rows_never_hides_another_owner_s_run_delet
     b = await _owner_records(bus, _OWNER_B)
     assert any(record.get("whole_table") and record.get("prefixes") for record in b), "owner B's run deleted"
     assert not any(record.get("keys_unknown") for record in b), "owner B's window held no row: no bracket of A's"
+
+
+# --- owed files: one change under several keys names its owed file under the owner's key alone ------------------------
+
+#: the owner's own schema, holding a table no class declares (a tool pod's own, its declaration naming no tenancy)
+_POD: Final = "agent_owner"
+
+#: the versioned table as a pod declares it naming no tenancy: its restore declaration says so, and no class in this
+#: process declares the table, so a recovery keys a rowless record of it under each schema holding it and ``_all``
+_UNDECLARED_RESULTS: Final = TableSchema(
+    name=VERSIONED,
+    primary_key=(SCOPE, "run_id", "candidate"),
+    columns=[
+        Column(SCOPE, STRING_TYPE),
+        Column("run_id", STRING_TYPE),
+        Column("candidate", STRING_TYPE),
+        Column("votes", BIGINT_TYPE),
+    ],
+    row_epoch=row_versions(SCOPE, epochs=EPOCHS, scope_prefix="state:"),
+    l1_eviction=Declared(Policy.EVICTABLE, "a test's versioned table naming no tenancy"),
+)
+
+
+def _bulk_pool(declared: TableSchema) -> _Pool:
+    """the owner's schema holding the versioned table, more rows in the window than one record names."""
+    pool = _Pool()
+    pool.declared = {VERSIONED: declared}
+    pool.owner_schema(_POD)
+    pool.bulk_versions("CA", "run1", 10_001, (int(_START * 1000) + 5) << 15, schema=_POD)
+    return pool
+
+
+async def _by_key(bus: FakeNatsClient, tenant: str | None) -> list[EpochChange]:
+    """every record of the versioned table under one key, read by that key."""
+    entries = await bus.change_log(EPOCH_CHANGES_BUCKET).records_after(epoch_change_key(VERSIONED, tenant), 0, 1 << 40)
+    return [read_epoch_change_body(entry.value, VERSIONED, f"inc:{entry.seq}") for entry in entries]
+
+
+def _owner_followed() -> FollowedTable:
+    return FollowedTable(
+        name=VERSIONED,
+        key=(SCOPE, "run_id", "candidate"),
+        columns=tuple(Column(name, STRING_TYPE) for name in (SCOPE, "run_id", "candidate")),
+        delta_files=True,
+    )
+
+
+async def test_an_undeclared_tables_bracket_names_its_owed_file_under_the_owner_s_key_alone_and_no_reader_waits(
+    tmp_path: Path,
+) -> None:
+    """Flips if a window of too many rows of a table naming no tenancy (a tool pod's own) names an owed file under
+    every key its bracket goes under: the owner's reader (``PodTenants(schema=...)``) reads such a table under ``_all``
+    alone, so it confirms that record's file only, and the ``s-<schema>`` record's file is never written: a platform
+    reader of ``*.<table>.e`` waits on it for ever. The bracket still goes under both keys, the ``s-`` one naming no
+    file (the record made before owed files); the owner finds and writes the one owed file; then a platform reader of
+    every key waits on nothing."""
+    await asyncio.to_thread(load_declared_collections)
+    pool = _bulk_pool(_UNDECLARED_RESULTS)
+    bus = FakeNatsClient()
+    source = await _logged_on(bus)
+    start = f"{(await source.log_state()).incarnation}:0"  # type: ignore[union-attr]
+    since, until = _at(_START - 1), _at(_START + 1)
+    await announce_window(
+        pool,
+        generation_source=source,
+        notes_schema="platform",
+        since=since,
+        until=until,
+        why="recovery",
+        owners_write_owed=lambda relation: relation.schema == _POD,
+    )
+    pods, everyone = await _by_key(bus, schema_tenant(_POD)), await _by_key(bus, None)
+    assert [record.keys_unknown for record in pods] == [True], "the bracket still goes under the schema's key"
+    assert pods[0].delta_file is None and pods[0].delta_file_owed is None, "naming no file, as before owed files"
+    assert [(record.keys_unknown, record.delta_file_owed) for record in everyone] == [(True, "keys")]
+    assert (everyone[0].s_min, everyone[0].s_max) == epoch_range((since, until))
+
+    # the owner reads its own key, finds the owed record there, and writes its file
+    owner = EpochGenerationReader(bus, tenants=PodTenants(schema=_POD))
+    head = await owner.read(VERSIONED)
+    assert head is not None
+    walk = await owner.changes_after(VERSIONED, start, head)
+    owed = [record for record in walk.changes if record.delta_file_owed is not None]
+    assert [record.delta_file for record in owed] == [everyone[0].delta_file]
+    recreator = DeltaRecreator(
+        [_owner_followed()],
+        pool,
+        owner,
+        root=tmp_path,
+        notes=PoolNotedKeysReader(pool, notes_schema="platform", tenant_token=schema_tenant(_POD)),
+    )
+    platform = EpochGenerationReader(bus)
+    named = [
+        record
+        for record in (await platform.changes_after(VERSIONED, start, await platform.read(VERSIONED) or head)).changes
+        if record.delta_file_owed is not None
+    ]
+    for record in named:
+        # every owed file any record names is one the owner's own reader finds and writes
+        assert await recreator.confirm_owed(VERSIONED, record) == "recreated"
+
+    # a platform reader of every key: nothing left to wait on
+    (span,) = await delta_file_ranges(platform, {VERSIONED: (start, await platform.read(VERSIONED) or head)})
+    reads = {
+        str(record.file): read_delta_key_rows(tmp_path / str(record.file), state_column=SCOPE, table=VERSIONED)
+        for record in span.records
+        if record.file is not None
+    }
+    assert delta_range_keys(span, reads).outcome != "wait"
+
+
+async def test_a_by_schema_tables_bracket_still_names_its_owed_file_under_its_schema_s_key() -> None:
+    """Flips if the owner-key rule moves a by-schema table's owed bracket off ``s-<schema>``, the one key its owner
+    reads (``TENANT_BY_SCHEMA``)."""
+    pool = _bulk_pool(RESULTS)
+    bus = FakeNatsClient()
+    source = await _logged_on(bus)
+    await announce_window(
+        pool,
+        generation_source=source,
+        notes_schema="platform",
+        since=_at(_START - 1),
+        until=_at(_START + 1),
+        why="recovery",
+        owners_write_owed=lambda relation: relation.schema == _POD,
+    )
+    pods, everyone = await _by_key(bus, schema_tenant(_POD)), await _by_key(bus, None)
+    assert [(record.keys_unknown, record.delta_file_owed) for record in pods] == [(True, "keys")]
+    assert everyone == []
+
+
+async def test_a_column_tables_rows_owe_a_file_on_the_owner_s_key_alone_and_every_other_key_s_rows_are_as_before() -> (
+    None
+):
+    """Flips if a window's rows of a column table (each under its own tenant's key) are one advance naming one owed
+    file: its records then go under each customer's key, which the table's owner (``PodTenants(schema=...)``, reading
+    such a table under ``_all``) never reads, so the file is never written whole. Each tenant's rows are their own
+    advance; only the ``_all`` rows owe; a customer's rows name none, as before owed files."""
+    pool = _Pool()
+    pool.declared = {VERSIONED: RESULTS}
+    pool.owner_schema(_POD)
+    (relation,) = [replace(r, tenancy=tenant_column("run_id")) for r in await restored_tables(pool) if r.schema == _POD]
+    rows = [
+        ChangedRow(ids=["CA", "r1", "c1"], tenant="v-r1"),
+        ChangedRow(ids=["CA", "r1", "c2"], tenant="v-r1"),
+        ChangedRow(ids=["CA", "r2", "c1"]),
+    ]
+    keyed = _under_owner_key([_Advance(rows=rows), _Advance(tenant="v-r1", keys_unknown=True)], relation)
+    assert [([row.ids for row in a.rows or ()], a.tenant, owes) for a, owes in keyed] == [
+        ([["CA", "r1", "c1"], ["CA", "r1", "c2"]], None, False),
+        ([["CA", "r2", "c1"]], None, True),
+        ([], "v-r1", False),
+    ]

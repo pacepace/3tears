@@ -56,6 +56,7 @@ from threetears.core.tenancy import (
     PodTenants,
     epoch_change_filter,
     epoch_change_key,
+    owner_reads,
 )
 from threetears.core.collections.epoch_change import (
     EPOCH_CHANGE_MAX_AGE,
@@ -997,7 +998,10 @@ def _restored_records(
     or a run's prefixes and each record of rows a ``keys`` file. One file a record, since a restored record is a change
     of its own (no parts): its keys are the record's alone. The owner is asked by the change's relation
     (``NotedChange.declared``: its schema, table and tenancy), never its bare name, which two owners' schemas may both
-    hold; a change naming no relation is asked of no owner and names no file.
+    hold; a change naming no relation is asked of no owner and names no file. Only a change under a key the owner's
+    reader reads names one (:func:`~threetears.core.tenancy.owner_reads`: ``s-<schema>`` for a schema table, ``_all``
+    for any other): the owner writes the file from a record it finds, so one under another key (a column table's rows
+    under a customer's) is never written, and names none, as before owed files.
 
     :param changes: what the notes say changed, per table
     :ptype changes: Sequence[NotedChange]
@@ -1010,7 +1014,15 @@ def _restored_records(
     """
     records: list[tuple[str, bytes]] = []
     for change in changes:
-        owes = owed is not None and change.declared is not None and owed(change.declared)
+        declared = change.declared
+        # only a record under a key the owner's own reader reads (owner_reads): it writes the file from that record
+        # alone, and a record under any other key is the one recorded before owed files (it names none)
+        owes = (
+            owed is not None
+            and declared is not None
+            and owner_reads(declared.schema, declared.tenancy, change.tenant)
+            and owed(declared)
+        )
         if change.whole_table:
             prefixes = list(change.prefixes) or None
             kind = _owed_whole(change) if owes else None
@@ -1322,18 +1334,28 @@ class EpochGenerationSource(_ChangeLogReading):
         :ptype keys_delta_file: str | None
         :param owed_delta_file: a file the table's owning writer owes
             (:attr:`~threetears.core.collections.epoch_change.EpochChange.delta_file_owed`), named by every record the
-            write appends beside ``owed_kind``, stored under its own field so an older reader never waits on it
+            write appends beside ``owed_kind``, stored under its own field so an older reader never waits on it. Its
+            records go under one key, the owner's (:func:`~threetears.core.tenancy.owner_reads`), so rows of more than
+            one tenant naming one are refused
         :ptype owed_delta_file: str | None
         :param owed_kind: what the owed file holds (``cleared`` or ``keys``)
         :ptype owed_kind: OwedKind | None
         :return: the generation token the advance wrote
         :rtype: str
         :raises GenerationUnavailableError: when the epoch could not be appended
-        :raises ValueError: when ``keys_unknown`` is set with rows, before anything is appended
+        :raises ValueError: when ``keys_unknown`` is set with rows, or an owed file is named on rows of more than one
+            tenant, before anything is appended
         """
         check_change_form(rows, keys_unknown=keys_unknown)
         if tenant is not None and rows:
             rows = [row if row.tenant is not None else row.model_copy(update={"tenant": tenant}) for row in rows]
+        if owed_delta_file is not None and rows and len({row.tenant for row in rows}) > 1:
+            # the owner writes an owed file from the records its own reader finds, all under its one key
+            # (threetears.core.tenancy.owner_reads): split over two keys, part of it is under a key it never reads
+            raise ValueError(
+                f"an owed file of {table_name!r} is named under one key, its owner's; these rows are of "
+                f"{len({row.tenant for row in rows})} tenants: advance each tenant's rows apart, naming it on the owner's"
+            )
         # each tenant's rows under its own key; a rowless record under the write's tenant, else ``_all``
         named_file = (
             delta_file is not None

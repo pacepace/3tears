@@ -40,6 +40,14 @@ rows a ``keys`` file of the window's bracket ``[s_min, s_max]`` (:func:`~threete
 then: a reader applies the clear, then reads every named key's current row, so a row written after a reset in the
 window stays (a reset recorded after it would clear it again).
 
+**Only under the key the owner reads** (:func:`_under_owner_key`). The owner writes an owed file only from a record its
+own reader finds: ``PodTenants(schema=<its schema>).keys_for(<the relation's tenancy>)``
+(:func:`~threetears.core.tenancy.owner_reads`), ``s-<schema>`` for a schema table and ``_all`` for every other. One
+change may be recorded under several keys (a table no class declares: its bracket under each schema holding it and
+``_all``; a column table's rows under each row's tenant), so only its record under the owner's key names an owed file;
+every other key's record is the one recorded before owed files (it names none). A record naming one under a key the
+owner never reads is a file nobody writes, and every platform reader of ``*.<table>.e`` waits on it for ever.
+
 **One relation at a time.** Owners keep their tables in schemas of their own, so two schemas may hold a table of one
 name. A window is read and recorded a relation at a time (:func:`_announce_table_window`): each relation's rows, its
 whole changes and its owed files are its own, never one advance shared across owners, so one owner's owed file is
@@ -91,6 +99,7 @@ from threetears.core.collections.recovery_tenants import recovery_tenants
 from threetears.core.collections.undeclared_tables import is_undeclared_table
 from threetears.core.collections.whole_reloads import LOST_WRITES, WHOLE_RELOADS
 from threetears.core.declared import whole_read_block
+from threetears.core.tenancy import owner_reads
 from threetears.core.utils.write_ledger import CLOCK_SKEW, WRITE_GRACE, WriteLedger, process_write_ledger
 
 __all__ = [
@@ -368,6 +377,37 @@ def _owed_of(table: str, advance: _Advance) -> tuple[str | None, OwedKind | None
     return name, OWED_KEYS, None, None
 
 
+def _under_owner_key(advances: Sequence[_Advance], relation: RestoredTable) -> list[tuple[_Advance, bool]]:
+    """each advance with whether it names an owed file: only one whose records go under a key the relation's owner
+    reads (:func:`~threetears.core.tenancy.owner_reads`, the owner's own ``PodTenants.keys_for``). The owner alone
+    writes an owed file, from a record its reader finds; one named under another key is never written, and every
+    platform reader of the table waits on it for ever. A rowless advance goes under its tenant; an advance of rows is
+    split by its rows' tenants (a column table's), each tenant's its own advance, so no owed file spans two keys. Every
+    advance under another key is the record it was before owed files: it names none.
+
+    :param advances: the relation's advances
+    :ptype advances: Sequence[_Advance]
+    :param relation: the relation
+    :ptype relation: RestoredTable
+    :return: ``(advance, owes)`` per advance, in order
+    :rtype: list[tuple[_Advance, bool]]
+    """
+    keyed: list[tuple[_Advance, bool]] = []
+    for advance in advances:
+        if advance.rows is None:
+            keyed.append((advance, owner_reads(relation.schema, relation.tenancy, advance.tenant)))
+            continue
+        # function-local: at most one record's worth of rows (_MAX_NOTED_ROWS), grouped by their key
+        groups: dict[str | None, list[ChangedRow]] = {}
+        for row in advance.rows:
+            groups.setdefault(row.tenant, []).append(row)
+        keyed.extend(
+            (_Advance(rows=rows), owner_reads(relation.schema, relation.tenancy, tenant))
+            for tenant, rows in groups.items()
+        )
+    return keyed
+
+
 async def _announce_table_window(
     pool: SqlConnection,
     *,
@@ -451,7 +491,8 @@ async def _announce_relation_window(
     :ptype since: datetime
     :param until: the window's end
     :ptype until: datetime
-    :param owed: the relation's owner writes owed files: each advance names one (module docstring), whole changes first
+    :param owed: the relation's owner writes owed files: each advance under a key its reader reads names one (module
+        docstring, "Only under the key the owner reads"), whole changes first
     :ptype owed: bool
     :param tokens: each advance's token, added to (function-local to the caller)
     :ptype tokens: list[str | None]
@@ -475,13 +516,16 @@ async def _announce_relation_window(
         until=until,
         tenants=tenants,
     )
+    keyed = _under_owner_key(advances, relation) if owed else [(advance, False) for advance in advances]
     if owed:
         # the clears first, then the keys: a reader reads each named key's current row after the clear, so a row
         # written after a reset in the window is kept (module docstring)
-        advances = [a for a in advances if a.whole is not None] + [a for a in advances if a.whole is None]
-    for advance in advances:
+        keyed = [each for each in keyed if each[0].whole is not None] + [
+            each for each in keyed if each[0].whole is None
+        ]
+    for advance, owes in keyed:
         whole = advance.whole
-        owed_file, owed_kind, s_min, s_max = _owed_of(table, advance) if owed else (None, None, None, None)
+        owed_file, owed_kind, s_min, s_max = _owed_of(table, advance) if owes else (None, None, None, None)
         # the caller holds the window itself for a retry: a failed advance here is not handed to the ledger again
         token = await advance_recording(
             generation_source,
