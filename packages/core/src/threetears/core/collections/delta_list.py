@@ -49,6 +49,14 @@ then halving: about ``2 * log2(blocks)`` existence checks).
 the stop, complete, with where the reader stands after it. A caller passing a wait takes those keys and reads on from
 there next pass: each block is opened once, never again to take the keys before the stop.
 
+**What the reads cost** (``DeltaListAt.costs``, ``DeltaListRange.costs``). Each answer carries the
+:class:`~threetears.core.process_workers.JobCost` of every worker job its call ran, one a job, in the order run,
+measured in the worker, beside :attr:`DeltaListRange.blocks_read`: a consumer accounts for its list reads without
+running them itself. The pool's own metrics count each job once, as for any job (``ProcessWorkers.run_costed``); the
+costs here are the same measures, handed on, never a second count. A job that raises carries its cost on the error
+(``process_workers.job_cost``). A part already read (:attr:`DeltaListRange.held`) carries none: its jobs are counted
+once, on the answer that read them, as its blocks are.
+
 **Crash between a commit and its entry.** The writer saves a commit's delta file, commits, then the record is
 appended to the log; the list entry is written by a later fold round, which walks the log by key from the list's last
 token. A writer that dies after the commit and before the round loses nothing: the next round (its own after a
@@ -105,7 +113,7 @@ import json
 import os
 import re
 from collections.abc import Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Final
 
@@ -124,7 +132,9 @@ from threetears.core.collections.generation import split_generation_token
 from threetears.core.utils.atomic_write import atomic_write_sync
 
 if TYPE_CHECKING:
-    from threetears.core.process_workers import ProcessWorkers
+    from collections.abc import Callable
+
+    from threetears.core.process_workers import JobCost, ProcessWorkers
 
 __all__ = [
     "DeltaListAt",
@@ -205,12 +215,16 @@ class DeltaListRange:
         :attr:`reached` next pass, never reading the same blocks again for them (its own :attr:`blocks_read` is 0:
         they are counted once, on this answer). None when complete, or when nothing stands between the reader's
         position and the stop
+    :ivar costs: what each worker job the read ran cost, measured in its worker, in the order run (module docstring,
+        "What the reads cost"): one for a range the list was read for, none for one answered without a job; never
+        part of the answer's equality. :attr:`held`'s is empty: counted once, here
     """
 
     span: DeltaFileRange
     reached: DeltaListPosition | None
     blocks_read: int
     held: DeltaListRange | None = None
+    costs: tuple[JobCost, ...] = field(default=(), compare=False)
 
 
 @dataclass(frozen=True, slots=True)
@@ -223,11 +237,14 @@ class DeltaListAt:
     :ivar blocks_read: the list blocks opened to find it, as :attr:`DeltaListRange.blocks_read` counts them (an absent
         one tried counts): the newest block's, and each the halving opened; the existence checks that found the newest
         block by name are not block reads
+    :ivar costs: what each worker job the search ran cost, measured in its worker, in the order run (module
+        docstring, "What the reads cost"); never part of the answer's equality
     """
 
     position: DeltaListPosition | None
     reason: str | None = None
     blocks_read: int = 0
+    costs: tuple[JobCost, ...] = field(default=(), compare=False)
 
 
 def _incarnation_dir(incarnation: str) -> str:
@@ -676,6 +693,15 @@ def _search_job(root: str, table: str, incarnation: str, seq: int, low: int, hig
     return "ok", position, opened
 
 
+async def _costed(workers: ProcessWorkers, costs: list[JobCost], job: Callable[..., Any], *args: Any) -> Any:
+    """``job(*args)`` on ``workers``, its cost added to ``costs`` (the call's own list, function-local to it): the
+    answer as :meth:`~threetears.core.process_workers.ProcessWorkers.run` gives it. A job that raises carries its cost
+    on the error (``process_workers.job_cost``)."""
+    answer, cost = await workers.run_costed(job, *args)
+    costs.append(cost)
+    return answer
+
+
 async def delta_list_position(
     reader: EpochChangeReader, root: Path, table: str, token: str, *, workers: ProcessWorkers
 ) -> DeltaListAt:
@@ -696,7 +722,8 @@ async def delta_list_position(
     :ptype token: str
     :param workers: the worker processes the list's blocks are read in
     :ptype workers: ProcessWorkers
-    :return: the position, or why there is none, with the list blocks opened (:attr:`DeltaListAt.blocks_read`)
+    :return: the position, or why there is none, with the list blocks opened (:attr:`DeltaListAt.blocks_read`) and
+        what each worker job it ran cost (:attr:`DeltaListAt.costs`)
     :rtype: DeltaListAt
     :raises GenerationUnavailableError: when the log cannot be read
     :raises DeltaListMismatchError: when the list's blocks are not in order
@@ -705,33 +732,40 @@ async def delta_list_position(
     if parsed is None:
         raise ValueError(f"not a generation token: {token!r}")
     incarnation, seq = parsed
-    head = await workers.run(delta_list_head_job, str(root), table, incarnation)
+    costs: list[JobCost] = []
+    head = await _costed(workers, costs, delta_list_head_job, str(root), table, incarnation)
     # the head job opens one block: the newest, or the floor's, tried and found absent
     opened = 1
     if head is None:
-        return DeltaListAt(None, await workers.run(_no_list_job, str(root), table), opened)
+        reason = await _costed(workers, costs, _no_list_job, str(root), table)
+        return DeltaListAt(None, reason, opened, tuple(costs))
     head_position, head_token, starts_after, head_block = head
     if starts_after is not None and seq < _seq(starts_after):
-        return DeltaListAt(None, "before_list", opened)
+        return DeltaListAt(None, "before_list", opened, tuple(costs))
     if head_position == 0 and seq <= _seq(head_token):
         # a list begun and holding no entry yet: its head token is where it starts, so the reader stands there, before
         # its first entry. Never a halving over its blocks, which hold none to compare (block 0 empty)
-        return DeltaListAt(DeltaListPosition(token=token, position=0), blocks_read=opened)
+        return DeltaListAt(DeltaListPosition(token=token, position=0), blocks_read=opened, costs=tuple(costs))
     if seq <= _seq(head_token):
-        floor = await workers.run(_floor_job, str(root), table, incarnation)
-        status, position, searched = await workers.run(
-            _search_job, str(root), table, incarnation, seq, floor, head_block
+        floor = await _costed(workers, costs, _floor_job, str(root), table, incarnation)
+        status, position, searched = await _costed(
+            workers, costs, _search_job, str(root), table, incarnation, seq, floor, head_block
         )
         opened += searched
         if status != "ok":
-            return DeltaListAt(None, status, opened)
+            return DeltaListAt(None, status, opened, tuple(costs))
         if floor > 0 and position < floor * _BLOCK:
-            return DeltaListAt(None, "thinned", opened)
-        return DeltaListAt(DeltaListPosition(token=token, position=position), blocks_read=opened)
+            return DeltaListAt(None, "thinned", opened, tuple(costs))
+        return DeltaListAt(DeltaListPosition(token=token, position=position), blocks_read=opened, costs=tuple(costs))
     walk = await reader.changes_after(table, head_token, token)
     if not walk.complete:
-        return DeltaListAt(None, "list_behind_log" if walk.reason == "aged_out" else walk.reason, opened)
-    return DeltaListAt(DeltaListPosition(token=token, position=head_position + len(walk.changes)), blocks_read=opened)
+        reason = "list_behind_log" if walk.reason == "aged_out" else walk.reason
+        return DeltaListAt(None, reason, opened, tuple(costs))
+    return DeltaListAt(
+        DeltaListPosition(token=token, position=head_position + len(walk.changes)),
+        blocks_read=opened,
+        costs=tuple(costs),
+    )
 
 
 def _floor_job(root: str, table: str, incarnation: str) -> int:
@@ -905,6 +939,7 @@ def _incomplete(
     opened: int,
     missing: str | None = None,
     listed: Sequence[_Fact] = (),
+    costs: tuple[JobCost, ...] = (),
 ) -> DeltaListRange:
     span = DeltaFileRange(
         table=table,
@@ -914,7 +949,9 @@ def _incomplete(
         reason=reason,
         first_missing=missing or after.token,
     )
-    return DeltaListRange(span=span, reached=None, blocks_read=opened, held=_held(table, after, missing, listed))
+    return DeltaListRange(
+        span=span, reached=None, blocks_read=opened, held=_held(table, after, missing, listed), costs=costs
+    )
 
 
 def _held(table: str, after: DeltaListPosition, missing: str | None, listed: Sequence[_Fact]) -> DeltaListRange | None:
@@ -1008,9 +1045,9 @@ async def _range_at(
     if low[1] >= high[1]:
         span = DeltaFileRange(table=table, after=after.token, upto=upto, outcome="complete")
         return DeltaListRange(span=span, reached=after, blocks_read=0)
-    status, entries, opened, ended, gap_after = await workers.run(
-        _read_list_job, str(root), table, low[0], after.token, after.position, upto
-    )
+    read, cost = await workers.run_costed(_read_list_job, str(root), table, low[0], after.token, after.position, upto)
+    status, entries, opened, ended, gap_after = read
+    costs = (cost,)
     if bridged and status in ("no_list", LIST_NOT_STARTED):
         # the writer has not started the restored log's list yet: what it has not reached comes from the log, by key,
         # from the restored log's start, exactly as for any list not reached yet
@@ -1018,9 +1055,9 @@ async def _range_at(
     facts: list[_Fact] = [_fact(entry) for entry in entries]
     if status == "list_gap":
         missing = f"{low[0]}:{_seq(gap_after) + 1}" if gap_after is not None else None
-        return _incomplete(table, after, upto, "list_gap", opened, missing, facts)
+        return _incomplete(table, after, upto, "list_gap", opened, missing, facts, costs)
     if status != "ok":
-        return _incomplete(table, after, upto, status, opened)
+        return _incomplete(table, after, upto, status, opened, costs=costs)
     position = entries[-1][0] if entries else after.position
     if ended:
         start = entries[-1][1] if entries else after.token
@@ -1033,12 +1070,14 @@ async def _range_at(
                 for change in _before(walk.changes, walk.first_missing):
                     position += 1
                     facts.append(_fact(delta_list_entry(position, change)))
-                return _incomplete(table, after, upto, reason, opened, walk.first_missing, facts)
+                return _incomplete(table, after, upto, reason, opened, walk.first_missing, facts, costs)
             for change in walk.changes:
                 position += 1
                 facts.append(_fact(delta_list_entry(position, change)))
     span = DeltaFileRange(table=table, after=after.token, upto=upto, outcome="complete", records=_records(facts))
-    return DeltaListRange(span=span, reached=DeltaListPosition(token=upto, position=position), blocks_read=opened)
+    return DeltaListRange(
+        span=span, reached=DeltaListPosition(token=upto, position=position), blocks_read=opened, costs=costs
+    )
 
 
 async def delta_file_ranges_at(
@@ -1066,7 +1105,8 @@ async def delta_file_ranges_at(
     :ptype ranges: Mapping[str, tuple[DeltaListPosition, str]]
     :param workers: the worker processes the blocks are read in
     :ptype workers: ProcessWorkers
-    :return: each table's range, in the order given
+    :return: each table's range, in the order given, each with what its worker job cost
+        (:attr:`DeltaListRange.costs`)
     :rtype: tuple[DeltaListRange, ...]
     :raises GenerationUnavailableError: when the log cannot be read
     :raises DeltaListMismatchError: when the list disagrees with a consumer's position

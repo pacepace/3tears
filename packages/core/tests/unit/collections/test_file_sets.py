@@ -33,7 +33,7 @@ from threetears.core.collections.file_sets import (
     live_files,
 )
 from threetears.core.collections.file_set_files import file_set_dir, file_set_time
-from threetears.core.process_workers import ProcessWorkers
+from threetears.core.process_workers import JobCost, MemoryMeasure, ProcessWorkers, job_cost
 from threetears.core.shared_arrow import SharedArrowStore
 
 _COUNTS = pa.schema(
@@ -430,6 +430,43 @@ async def test_a_delta_before_any_full_or_out_of_order_is_refused(writer: FileSe
     await writer.write_full(spec, 5, night.tables(), data_time=_at(5))
     with pytest.raises(ValueError, match="not after"):
         await writer.write_version(spec, 3, *night.step(), data_time=_at(3))
+
+
+def _measured(cost: JobCost | None) -> None:
+    """a cost a worker job that did work reports: CPU above zero, its memory measured with bytes, or said not measured
+    with none (never 0 bytes for "not measured")."""
+    assert cost is not None
+    assert cost.cpu_seconds > 0 and cost.wall_seconds > 0, cost
+    if cost.memory is MemoryMeasure.NOT_MEASURED:
+        assert cost.start_bytes is None and cost.peak_bytes is None, cost
+    else:
+        assert cost.peak_bytes is not None and cost.peak_bytes > 0 and cost.added_bytes is not None, cost
+
+
+async def test_each_write_answers_its_jobs_cost_and_a_refused_write_carries_it_on_its_error(
+    writer: FileSetWriter,
+) -> None:
+    """Flips if a write's record does not carry the one worker job that wrote it, measured in the worker (CPU above
+    zero, memory measured or said not measured, never 0 bytes), so a caller cannot account for its write stage; if a
+    record read back claims a job; if the cost changes the record's equality; or if a write its job refused loses that
+    job's cost (``job_cost``)."""
+    spec = _spec("costed")
+    night = _Night(5)
+    with pytest.raises(LookupError) as refused:
+        await writer.write_version(spec, 1, *night.step(), data_time=_at(1))
+    _measured(job_cost(refused.value))
+    full = await writer.write_full(spec, 0, night.tables(), data_time=_at(0))
+    assert len(full.costs) == 1
+    _measured(full.costs[0])
+    delta = await writer.write_version(spec, 1, *night.step(), data_time=_at(1))
+    assert len(delta.costs) == 1
+    _measured(delta.costs[0])
+    first = await writer.write_first(spec, 1, {"view": pa.table({"n": [1, 2]})})
+    assert len(first.costs) == 1
+    _measured(first.costs[0])
+    again = await writer.record(spec.set_name, spec.cut, 1)
+    assert again is not None and again.costs == ()
+    assert again == first, "the cost is not part of the record"
 
 
 def _gzip_of(root: Path, spec: FileSetSpec, entry: Any) -> Path:

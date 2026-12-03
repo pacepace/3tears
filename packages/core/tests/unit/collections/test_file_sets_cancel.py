@@ -25,7 +25,7 @@ import pyarrow as pa
 import pytest
 
 from threetears.core.collections.file_sets import FileSetSpec, FileSetTable, FileSetVersion, FileSetWriter, SegmentRows
-from threetears.core.process_workers import ProcessWorkers
+from threetears.core.process_workers import JobCost, JobMeter, ProcessWorkers
 from threetears.core.shared_arrow import MappedSegment, SegmentTables, SharedArrowStore
 
 _COUNTS = pa.schema(
@@ -87,8 +87,10 @@ class _GatedWorkers(ProcessWorkers):
         self.gate = _Gate()
         self.outcome: Any = None
 
-    async def run(self, job: Callable[..., Any], *args: Any, inline: bool = False) -> Any:
-        def held() -> Any:
+    async def run_costed(self, job: Callable[..., Any], *args: Any, inline: bool = False) -> tuple[Any, JobCost]:
+        # ``run`` answers through this, and the writer asks for its job's cost: either way the job is gated here
+        def held() -> tuple[Any, JobCost]:
+            meter = JobMeter(inline=True)
             try:
                 self.gate.stop_here()
                 self.outcome = job(*args)
@@ -97,7 +99,7 @@ class _GatedWorkers(ProcessWorkers):
                 raise
             finally:
                 self.gate.left.set()
-            return self.outcome
+            return self.outcome, JobCost.of_plain(meter.ended())
 
         return await asyncio.to_thread(held)
 

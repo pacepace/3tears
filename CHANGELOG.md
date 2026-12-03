@@ -6,6 +6,36 @@ packages (bumped in lock-step).
 
 ## Unreleased
 
+### core: the file-set write and the delta list reads answer their worker jobs' costs
+
+**Fixed:** `FileSetWriter.write_version` (and `write_full`, `write_first`), `delta_list.delta_file_ranges_at` and
+`delta_list.delta_list_position` ran their jobs on the caller's `ProcessWorkers` and dropped each job's `JobCost`: a
+consumer could not account for its write stage or its list reads (reports' `update_costs` said the write stage "not
+reported", `UpdateCosts.write_cost` None).
+
+**New**, one pattern: the call's result type carries `costs: tuple[JobCost, ...]`, one per worker job the call ran, in
+the order run, measured in the worker (`ProcessWorkers.run_costed`). It is not part of the answer's equality
+(`compare=False`) and changes no other field. What the reports consumer reads:
+
+- write stage: `FileSetVersion.costs`, on the record `write_version` answers: one cost, the writer's job (a version
+  already written, answered as it stands, still one: its job read it). A record read back (`record`, `record_at`)
+  carries `()`.
+- list reads: `DeltaListRange.costs` on each range `delta_file_ranges_at` answers: one for a range the list was read
+  for (`no_list` included), `()` for one answered with no job (an empty range, a restore's bridge refused);
+  `DeltaListRange.held.costs` is `()`, counted once on the answer that read it, as `blocks_read` is.
+  `DeltaListAt.costs` on `delta_list_position`: three for a position found by halving (newest block, floor, halving),
+  two with no list, one for every other answer (before the list, a list holding no entry yet, past its newest entry).
+
+**Errors:** a call whose job raises raises that error, its job's cost on it (`process_workers.job_cost(error)`).
+Only the raising job's: a multi-job call (`delta_list_position`, or `delta_file_ranges_at` over several tables) that
+ran other jobs before the error carries theirs nowhere.
+
+**Not double counted:** the pool's `threetears_worker_job_*` metrics count each job once, in `run_costed`, as before
+(`run` answers through it); the costs on the result are the same measures handed on.
+
+**Changed for test stubs:** these calls now call `ProcessWorkers.run_costed`. A `ProcessWorkers` subclass that
+overrides only `run` to intercept jobs no longer sees them; override `run_costed` (`run` goes through it).
+
 ### core: a worker job reports what it cost, measured in the worker
 
 **New:** every job run on `ProcessWorkers` or `SharedArrowPool` is measured in its worker around the job and sends a

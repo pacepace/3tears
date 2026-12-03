@@ -81,7 +81,7 @@ from threetears.core.collections.volume_fulls import (  # noqa: E402
     publish_full_manifest,
 )
 from threetears.core.exceptions import GenerationUnavailableError  # noqa: E402
-from threetears.core.process_workers import ProcessWorkers  # noqa: E402
+from threetears.core.process_workers import JobCost, MemoryMeasure, ProcessWorkers, job_cost  # noqa: E402
 from threetears.core.testing.l1_tables import TEST_L1_TABLE  # noqa: E402
 from threetears.nats.change_log import ChangeLogState  # noqa: E402
 
@@ -632,6 +632,75 @@ async def test_a_range_stopped_by_a_wait_carries_what_it_listed_so_each_block_is
     assert following.reached == DeltaListPosition(upto, newest + 1)
     assert following.blocks_read == 1, "the one block holding the reader's next place"
     assert waiting.blocks_read + following.blocks_read == len(spans) + 1
+
+
+# --- what the reads cost ---------------------------------------------------------------------------------------------
+
+
+def _measured(costs: Sequence[JobCost | None]) -> None:
+    """costs worker jobs that did work report: CPU above zero, memory measured with bytes, or said not measured with
+    none (never 0 bytes for "not measured")."""
+    for cost in costs:
+        assert cost is not None
+        assert cost.cpu_seconds > 0 and cost.wall_seconds > 0, cost
+        if cost.memory is MemoryMeasure.NOT_MEASURED:
+            assert cost.start_bytes is None and cost.peak_bytes is None, cost
+        else:
+            assert cost.peak_bytes is not None and cost.peak_bytes > 0 and cost.added_bytes is not None, cost
+
+
+async def test_each_list_read_answers_one_cost_per_worker_job_and_a_refused_read_carries_it_on_its_error(
+    tmp_path: Path, workers: ProcessWorkers
+) -> None:
+    """Flips if a read by position or an adoption does not carry one cost per worker job it ran, each measured in the
+    worker (CPU above zero, memory measured or said not measured, never 0 bytes), so a consumer cannot account for its
+    list reads: a range read from the list one job, a range answered without the list none, a range cut short by a
+    wait one (its part already read none: counted once); an adoption by halving three (the newest block, the floor,
+    the halving), one with no list two, one past the list one. Flips too if the cost changes the answer's equality, or
+    a read the list refuses loses its job's cost (``job_cost``)."""
+    log = _Log()
+    tokens = [log.commit(_T, f"{_T}/v1-a{n}.arrow") for n in range(1, 300)]
+    _write(tmp_path, _listed(log))
+
+    read, other, nothing = await delta_file_ranges_at(
+        log,
+        tmp_path,
+        {
+            _T: (DeltaListPosition(tokens[0], 1), tokens[-1]),
+            _OTHER: (DeltaListPosition(tokens[0], 0), tokens[-1]),
+            "quiet": (DeltaListPosition(tokens[5], 0), tokens[5]),
+        },
+        workers=workers,
+    )
+    assert read.span.outcome == "complete" and len(read.costs) == 1
+    assert other.span.reason == "no_list" and len(other.costs) == 1
+    assert nothing.span.outcome == "complete" and nothing.costs == (), "no job ran: no cost"
+    _measured([*read.costs, *other.costs])
+    again = await _at(log, tmp_path, workers, DeltaListPosition(tokens[0], 1), tokens[-1])
+    assert again == read, "the cost is not part of the answer"
+
+    halved = await delta_list_position(log, tmp_path, _T, tokens[150], workers=workers)
+    assert halved.position == DeltaListPosition(tokens[150], 151) and len(halved.costs) == 3
+    no_list = await delta_list_position(log, tmp_path / "none", _T, tokens[0], workers=workers)
+    assert no_list.reason == "no_list" and len(no_list.costs) == 2
+    past = log.commit(_T, None)
+    counted = await delta_list_position(log, tmp_path, _T, past, workers=workers)
+    assert counted.position == DeltaListPosition(past, 300) and len(counted.costs) == 1
+    _measured([*halved.costs, *no_list.costs, *counted.costs])
+
+    tail = _TailNotYet(missing=log.seq + 1)
+    tail.records, tail.seq = dict(log.records), log.seq + 1
+    tail.records[tail.seq] = EpochChange(
+        table=_T, token=f"{_INC}:{tail.seq}", rows=[ChangedRow(ids=["TX", "1"])], delta_file=f"{_T}/vlast.arrow"
+    )
+    waiting = await _at(tail, tmp_path, workers, DeltaListPosition(tokens[-3], 297), f"{_INC}:{tail.seq}")
+    assert waiting.span.reason == "record_missing" and waiting.held is not None
+    assert len(waiting.costs) == 1 and waiting.held.costs == (), "its part already read is counted once, on it"
+    _measured(waiting.costs)
+
+    with pytest.raises(DeltaListMismatchError) as refused:
+        await _at(log, tmp_path, workers, DeltaListPosition(tokens[3], 1), tokens[-1])
+    _measured([job_cost(refused.value)])
 
 
 # --- adopting a position ---------------------------------------------------------------------------------------------
