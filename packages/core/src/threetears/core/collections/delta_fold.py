@@ -197,6 +197,13 @@ from threetears.core.collections.complete_copy import DEFAULT_PAGE_SIZE
 from threetears.core.collections.delta_copy_beats import CopyPositionsReader
 from threetears.core.collections.copy_follower import typed_text
 from threetears.core.collections.delta_keep import DeltaKeepRule
+from threetears.core.collections.delta_list import (
+    append_delta_list_job,
+    delta_list_entry,
+    delta_list_gap,
+    delta_list_head_job,
+    thin_delta_list_job,
+)
 from threetears.core.collections.epoch_change import (
     EVERY_STATE,
     RESET_REASON,
@@ -337,6 +344,29 @@ _CUTS = counter(
 #: the writer's quiet passes over its fulls (:meth:`DeltaFolds._advance_quiet`), by outcome: ``advanced`` (a manifest
 #: published moving a quiet table's version to the log's head), ``quiet`` (nothing to move), ``stale`` (a later
 #: writer's full is current), ``no_full``, ``unreadable`` (the log could not be read) or ``failed``
+#: the writer's rounds adding to its tables' durable lists of records (:mod:`~threetears.core.collections.delta_list`),
+#: by outcome: ``written``, ``current`` (nothing new), ``gap`` (records left the log before any round heard them),
+#: ``unreadable`` (the log or the generation could not be read; the next round walks again) and ``failed``
+_LIST_ROUNDS = counter(
+    "delta_list_rounds_total",
+    description="the writer's rounds adding a table's epoch records to its durable delta list, by outcome",
+    label_names=("outcome",),
+)
+
+#: the entries the writer added to its tables' durable lists, by table
+_LIST_ENTRIES = counter(
+    "delta_list_entries_total",
+    description="entries the writer added to a table's durable delta list",
+    label_names=("table",),
+)
+
+#: the bytes the writer wrote to its tables' durable lists (the open block replaced whole), by table
+_LIST_BYTES = counter(
+    "delta_list_bytes_total",
+    description="bytes the writer wrote to a table's durable delta list",
+    label_names=("table",),
+)
+
 _QUIET_ROUNDS = counter(
     "delta_fold_quiet_rounds_total",
     description="the writer's passes moving a quiet table's full to the epoch log's head (NATS and the manifest only, "
@@ -830,6 +860,10 @@ class DeltaFolds:
         #: commit told or quiet pass interval: never asked again before then, so a fold that could not move a part (a
         #: file outside the round) never loops the round. A frozenset replaced whole by the owner
         self._refolded: frozenset[str] = frozenset()
+        #: each table's durable list (:mod:`~threetears.core.collections.delta_list`) as this writer last wrote it:
+        #: (incarnation, newest position, the token the list holds every record through). Learned from the volume by
+        #: name at the first round; a read-only snapshot replaced whole by the owner
+        self._lists: Mapping[str, tuple[str, int, str]] = MappingProxyType({})
 
     @property
     def unfolded(self) -> frozenset[str]:
@@ -1761,6 +1795,7 @@ class DeltaFolds:
                 if self._quiet_due and self._reader is not None:
                     # once a burst of rounds ends, never between two of them: one manifest for the burst
                     self._quiet_due = False
+                    await self._advance_lists()
                     await self._advance_quiet()
                     continue
                 return
@@ -1956,6 +1991,148 @@ class DeltaFolds:
                 "a later writer's full is current: this writer's quiet pass publishes nothing",
                 extra={"extra_data": {"term": term, "manifest": manifest}},
             )
+
+    async def _advance_lists(self) -> None:
+        """add to each folded table's durable list every record the epoch log holds after the list's last token
+        (:mod:`~threetears.core.collections.delta_list`): one walk of the log by key per table, then one write in the
+        worker of each block the new entries reach (the open block replaced whole). Never raises but on cancellation:
+        a failure is logged and counted, and the next round walks again from the same token, so a commit whose entry a
+        crash or a failure kept out is written then, exactly.
+
+        WHY here (owner, 2026-12-02, option E): the fold is the one writer under the write lease, and a walk of the log
+        hears every record of the table (a commit split over several records, a load's intent and the hub's
+        confirmation, cleanup), which the commits told to the fold do not carry. Run once a burst of rounds ends and
+        every quiet pass interval, beside the quiet pass. A walk the log can no longer complete because its records aged
+        out before any round heard them is written as a gap entry, never skipped.
+
+        :return: nothing
+        :rtype: None
+        """
+        changes, reader = self._changes, self._reader
+        if changes is None or reader is None:
+            return
+        front: str | None = None
+        if isinstance(changes, EpochLogNewest):
+            try:
+                state, _ = await changes.newest_epochs(())
+            except GenerationUnavailableError as error:
+                # NOSILENT: logged and counted; the next round reads the log again
+                _LIST_ROUNDS.labels(outcome="unreadable").inc()
+                log.warning(
+                    "the writer could not read the epoch log's front for its delta lists; the next round reads again",
+                    extra={"extra_data": {"error": str(error)}},
+                )
+                return
+            if state is not None:
+                front = f"{state.incarnation}:{max(state.first_seq - 1, 0)}"
+        for name in sorted(self.tables):
+            try:
+                await self._advance_list(name, reader.generations, changes, front)
+            except asyncio.CancelledError:
+                raise
+            except GenerationUnavailableError as error:
+                # NOSILENT: logged and counted; the next round walks again from the same token
+                _LIST_ROUNDS.labels(outcome="unreadable").inc()
+                log.warning(
+                    "the writer could not walk the epoch log for a table's delta list; the next round walks again",
+                    extra={"extra_data": {"table": name, "error": str(error)}},
+                )
+            except Exception as error:  # prawduct:allow prawduct/broad-except -- a list round never fails a write: contained, counted, walked again next round
+                _LIST_ROUNDS.labels(outcome="failed").inc()
+                contain(
+                    error,
+                    log=log,
+                    what="the writer's round adding to a table's delta list failed; walked again next round",
+                )
+
+    async def _advance_list(
+        self, name: str, generations: GenerationSource, changes: EpochChangeReader, front: str | None
+    ) -> None:
+        """one table's part of :meth:`_advance_lists`.
+
+        :param name: the table
+        :ptype name: str
+        :param generations: the writer's generation source: the table's newest record
+        :ptype generations: GenerationSource
+        :param changes: the epoch log
+        :ptype changes: EpochChangeReader
+        :param front: the token before the oldest record the log holds, where a list started now starts; None when the
+            log cannot say (the list then starts at the table's generation)
+        :ptype front: str | None
+        :return: nothing
+        :rtype: None
+        :raises GenerationUnavailableError: when the generation or the log cannot be read
+        """
+        now = await generations.current(name)
+        parsed = split_generation_token(now)
+        if parsed is None:
+            return
+        incarnation, newest = parsed
+        held = self._lists.get(name)
+        starts_after = now
+        if held is None or held[0] != incarnation:
+            head = await self._workers.run(delta_list_head_job, str(self.root), name, incarnation)
+            if head is None:
+                same = front is not None and front.rpartition(":")[0] == incarnation
+                starts_after = front if same and front is not None else now
+                held = (incarnation, 0, starts_after)
+            else:
+                held = (incarnation, head[0], head[1])
+        _, position, through = held
+        entries: list[tuple[Any, ...]] = []
+        if split_generation_token(through) is not None and newest > int(through.rpartition(":")[2]):
+            walk = await changes.changes_after(name, through, now)
+            if walk.complete:
+                entries = [delta_list_entry(position + index, change) for index, change in enumerate(walk.changes, 1)]
+            elif walk.reason == "aged_out":
+                entries = [delta_list_gap(position + 1, through, now)]
+                _LIST_ROUNDS.labels(outcome="gap").inc()
+                log.warning(
+                    "records of a table left the epoch log before the writer listed them: its delta list names the "
+                    "span as a gap, and a reader reaching it is told so",
+                    extra={"extra_data": {"table": name, "after": through, "upto": now}},
+                )
+            else:
+                _LIST_ROUNDS.labels(outcome="unreadable").inc()
+                log.warning(
+                    "the epoch log's walk for a table's delta list was not complete; the next round walks again",
+                    extra={"extra_data": {"table": name, "after": through, "upto": now, "reason": walk.reason}},
+                )
+                return
+            through = now
+        if not entries and self._lists.get(name) is not None and self._lists[name][2] == through:
+            _LIST_ROUNDS.labels(outcome="current").inc()
+            return
+        files, size = await self._workers.run(
+            append_delta_list_job, str(self.root), name, incarnation, starts_after, tuple(entries)
+        )
+        if entries:
+            position = int(entries[-1][0])
+            _LIST_ENTRIES.labels(table=name).inc(len(entries))
+        _LIST_BYTES.labels(table=name).inc(size)
+        _LIST_ROUNDS.labels(outcome="written" if files else "current").inc()
+        self._lists = with_entry(self._lists, name, (incarnation, position, through))
+
+    async def _thin_lists(self, gone: Collection[str]) -> None:
+        """in the delete step that deleted ``gone``, remove each table's list blocks whose every file is gone
+        (:func:`~threetears.core.collections.delta_list.thin_delta_list_job`): the list kept exactly as long as the
+        files. Never raises but on cancellation.
+
+        :param gone: the delta files just deleted
+        :ptype gone: Collection[str]
+        :return: nothing
+        :rtype: None
+        """
+        for name in sorted({file.split("/", 1)[0] for file in gone}):
+            held = self._lists.get(name)
+            if held is None:
+                continue
+            try:
+                await self._workers.run(thin_delta_list_job, str(self.root), name, held[0])
+            except asyncio.CancelledError:
+                raise
+            except Exception as error:  # prawduct:allow prawduct/broad-except -- thinning never fails a write: contained, tried at the next delete
+                contain(error, log=log, what="thinning a table's delta list after its files were deleted failed")
 
     def _refold_stale(self, stale: Sequence[tuple[str, tuple[str, ...]]]) -> None:
         """ask the next round to fold each stale state (:func:`_stale_scopes`) whatever its share of its part, as a
@@ -3008,6 +3185,7 @@ class DeltaFolds:
                 extra={"extra_data": {"table": table, "file": file, "epoch": epoch, "beats": positions.said(table)}},
             )
         if gone:
+            await self._thin_lists(gone)
             self._doomed = tuple(file for file in self._doomed if file not in gone)
             self._reused = tuple(file for file in self._reused if file not in gone)
             self._doomed_epochs = MappingProxyType(

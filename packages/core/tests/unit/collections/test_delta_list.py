@@ -1,0 +1,573 @@
+"""the durable list of each table's epoch records, kept as long as the delta files and read by list position
+(``threetears.core.collections.delta_list``; build plan ``resilient-file-sets`` chunk T7).
+
+The contract this pins:
+
+- the writer's fold adds one entry per record of each folded table, in log order, numbered densely by the list: a
+  commit split over several records, another writer's record and every flag included, another table's never;
+- a commit that landed but whose entry a crash kept out is listed by the next writer's round, exactly; a file saved for
+  a commit that never landed is never named; records that left the log before any round heard them are a gap entry;
+- a read by position answers the same typed records the log's range read answers (superseded and confirmed derived the
+  same way), each with its position, whatever the range's age, and where the reader stands after; the part the list
+  has not reached yet comes from the log, numbered on; a range the list cannot give is a typed reason, never
+  ``aged_out``; a position that disagrees with the list is a typed error;
+- cost: adding one record writes one block of bounded size, and reading R records opens at most ceil(R / 128) + 1
+  blocks, over a history of 100,000 records;
+- a token-only position is adopted once: its list position found in the list by name, or counted from the log past it;
+- deleting, blocks whose every file is gone are removed with them, and a read below is told ``thinned``.
+"""
+
+from __future__ import annotations
+
+import json
+import math
+from collections.abc import AsyncIterator, Sequence
+from pathlib import Path
+from typing import Any
+
+import pytest
+
+pa = pytest.importorskip("pyarrow")
+
+from threetears.core.collections.delta_files import TableDelta, versioned_write_id, write_delta_file  # noqa: E402
+from threetears.core.collections.delta_fold import DeltaFolds, FoldedTable  # noqa: E402
+from threetears.core.collections.delta_list import (  # noqa: E402
+    DeltaListMismatchError,
+    DeltaListPosition,
+    append_delta_list_job,
+    delta_file_ranges_at,
+    delta_list_entry,
+    delta_list_gap,
+    delta_list_head_job,
+    delta_list_position,
+    thin_delta_list_job,
+)
+from threetears.core.collections.epoch_change import (  # noqa: E402
+    ChangedRow,
+    EpochChange,
+    EpochWalk,
+    delta_file_ranges,
+    delta_range_keys,
+)
+from threetears.core.collections.schema_backed import (  # noqa: E402
+    BIGINT_TYPE,
+    STRING_TYPE,
+    Column,
+    TableSchema,
+    rail_arrow_types,
+)
+from threetears.core.collections.volume_fulls import FullTable, publish_full_manifest  # noqa: E402
+from threetears.core.process_workers import ProcessWorkers  # noqa: E402
+from threetears.core.testing.l1_tables import TEST_L1_TABLE  # noqa: E402
+from threetears.nats.change_log import ChangeLogState  # noqa: E402
+
+_T, _OTHER, _INC = "votes", "tallies", "inc"
+#: the entries a block holds, as the list declares it (``delta_list``'s module docstring)
+_BLOCK = 128
+
+
+def delta_list_block_path(root: Path, table: str, incarnation: str, block: int) -> Path:
+    """where the list keeps a block, by its layout: ``<root>/<table>/records/<incarnation>/<block>.json``."""
+    return root / table / "records" / incarnation / f"{block}.json"
+
+
+_SCOPE = ("state", "state:")
+
+
+class _Log:
+    """the broker's epoch log: every table's records at one sequence, its oldest ``first`` held (retention took the
+    ones before). Also the writer's generation source: a table's generation is its newest record's token."""
+
+    def __init__(self) -> None:
+        self.records: dict[int, EpochChange] = {}
+        self.seq = 0
+        self.first = 1
+        self.walks = 0
+
+    def add(self, table: str, **fields: Any) -> str:
+        self.seq += 1
+        token = f"{_INC}:{self.seq}"
+        self.records[self.seq] = EpochChange(table=table, token=token, **fields)
+        return token
+
+    def commit(self, table: str, file: str | None) -> str:
+        return self.add(table, rows=[ChangedRow(ids=["TX", "1"])], delta_file=file)
+
+    def age_out(self) -> None:
+        """retention takes every record held: the log's front moves past them."""
+        self.first = self.seq + 1
+
+    async def change(self, table_name: str, token: str) -> EpochChange | None:
+        seq = int(token.rpartition(":")[2])
+        record = self.records.get(seq) if seq >= self.first else None
+        return record if record is not None and record.table == table_name else None
+
+    async def changes_after(self, table_name: str, after: str, upto: str) -> EpochWalk:
+        self.walks += 1
+        low, high = int(after.rpartition(":")[2]), int(upto.rpartition(":")[2])
+        if self.first > low + 1:
+            return EpochWalk(changes=(), complete=False, first_missing=f"{_INC}:{low + 1}", reason="aged_out")
+        found = tuple(
+            record for seq, record in sorted(self.records.items()) if low < seq <= high and record.table == table_name
+        )
+        return EpochWalk(changes=found, complete=True)
+
+    async def current(self, table_name: str) -> str:
+        newest = max((seq for seq, record in self.records.items() if record.table == table_name), default=0)
+        return f"{_INC}:{newest}"
+
+    async def advance(self, table_name: str) -> str | None:
+        raise AssertionError("the list never advances a generation")
+
+
+class _LogWithFront(_Log):
+    """a log that says where its front is (``EpochLogNewest``), as the broker's does."""
+
+    async def newest_epochs(self, tables: Sequence[str]) -> tuple[ChangeLogState | None, dict[str, int]]:
+        state = ChangeLogState(first_seq=self.first, last_seq=self.seq, bytes=0, max_bytes=None, incarnation=_INC)
+        newest = {name: int((await self.current(name)).rpartition(":")[2]) for name in tables}
+        return state, newest
+
+
+@pytest.fixture
+async def workers() -> AsyncIterator[ProcessWorkers]:
+    made = ProcessWorkers(workers=1, name="test delta list")
+    try:
+        yield made
+    finally:
+        await made.close()
+
+
+def _listed(log: _Log, table: str = _T) -> list[tuple[Any, ...]]:
+    """every record of ``table`` the log holds, as list entries numbered from 1."""
+    found = [record for _, record in sorted(log.records.items()) if record.table == table]
+    return [delta_list_entry(index, record) for index, record in enumerate(found, 1)]
+
+
+def _write(root: Path, entries: Sequence[tuple[Any, ...]], starts_after: str = f"{_INC}:0") -> tuple[int, int]:
+    return append_delta_list_job(str(root), _T, _INC, starts_after, tuple(entries))
+
+
+def _entries_on_disk(root: Path, table: str = _T) -> list[tuple[Any, ...]]:
+    """every entry of the table's list, block by block by name, for the test's own checks."""
+    entries: list[tuple[Any, ...]] = []
+    block = 0
+    while (path := delta_list_block_path(root, table, _INC, block)).is_file():
+        body = json.loads(path.read_bytes())
+        entries.extend(
+            (
+                item["k"],
+                item["token"],
+                item["file"],
+                item["unconfirmed"],
+                item["intent"],
+                item["whole_table"],
+                item["reset"],
+                item["keys_unknown"],
+                item["cleanup"],
+                item["s_min"],
+                item["s_max"],
+                item["gap_after"],
+            )
+            for item in body["entries"]
+        )
+        block += 1
+    return entries
+
+
+async def _at(log: _Log, root: Path, workers: ProcessWorkers, after: DeltaListPosition, upto: str) -> Any:
+    (answer,) = await delta_file_ranges_at(log, root, {_T: (after, upto)}, workers=workers)
+    return answer
+
+
+# --- the read by position --------------------------------------------------------------------------------------------
+
+
+async def test_a_read_by_position_answers_the_records_their_positions_and_where_the_reader_stands(
+    tmp_path: Path, workers: ProcessWorkers
+) -> None:
+    """Flips if a read by position answers a record at or before the reader's position, one past its copy position,
+    another table's, out of order or numbered other than the list numbers it, or says the reader stands anywhere but
+    (its copy position, the position of the last record at or before it)."""
+    log = _Log()
+    tokens = []
+    for n in range(1, 8):
+        tokens.append(log.commit(_T, f"{_T}/v1-a{n}.arrow"))
+        log.commit(_OTHER, f"{_OTHER}/v1-b{n}.arrow")
+    _write(tmp_path, _listed(log))
+    quiet_mark = f"{_INC}:{int(tokens[5].rpartition(':')[2]) + 1}"  # another table's record: no record of ours
+    answer = await _at(log, tmp_path, workers, DeltaListPosition(tokens[1], 2), quiet_mark)
+    assert answer.span.outcome == "complete"
+    assert [r.token for r in answer.span.records] == tokens[2:6]
+    assert [r.position for r in answer.span.records] == [3, 4, 5, 6]
+    assert [r.file for r in answer.span.records] == [f"{_T}/v1-a{n}.arrow" for n in range(3, 7)]
+    assert answer.reached == DeltaListPosition(quiet_mark, 6)
+    assert log.walks == 0, "the list held the whole range: the log was not read"
+    again = await _at(log, tmp_path, workers, answer.reached, tokens[6])
+    assert [r.position for r in again.span.records] == [7] and again.reached == DeltaListPosition(tokens[6], 7)
+
+
+async def test_a_range_past_the_log_s_retention_is_read_from_the_list_never_aged_out(
+    tmp_path: Path, workers: ProcessWorkers
+) -> None:
+    """Flips if a range the list holds is answered ``aged_out`` once the log's retention passed it: a consumer three
+    months behind must read exactly as one a minute behind."""
+    log = _Log()
+    tokens = [log.commit(_T, f"{_T}/v1-a{n}.arrow") for n in range(1, 6)]
+    _write(tmp_path, _listed(log))
+    log.age_out()
+    (by_log,) = await delta_file_ranges(log, {_T: (tokens[0], tokens[4])})
+    assert by_log.outcome == "aged_out"
+    answer = await _at(log, tmp_path, workers, DeltaListPosition(tokens[0], 1), tokens[4])
+    assert answer.span.outcome == "complete" and [r.token for r in answer.span.records] == tokens[1:]
+
+
+async def test_what_the_list_has_not_reached_comes_from_the_log_numbered_on_and_the_list_agrees_later(
+    tmp_path: Path, workers: ProcessWorkers
+) -> None:
+    """Flips if the records past the list's newest entry are dropped, numbered other than the writer later numbers
+    them, or a tail the log no longer holds is answered ``aged_out`` (it is ``list_behind_log``)."""
+    log = _Log()
+    tokens = [log.commit(_T, f"{_T}/v1-a{n}.arrow") for n in range(1, 4)]
+    _write(tmp_path, _listed(log))
+    tokens += [log.commit(_T, f"{_T}/v1-a{n}.arrow") for n in range(4, 6)]
+    answer = await _at(log, tmp_path, workers, DeltaListPosition(tokens[0], 1), tokens[4])
+    assert [(r.token, r.position) for r in answer.span.records] == [(t, k) for k, t in enumerate(tokens, 1)][1:]
+    assert answer.reached == DeltaListPosition(tokens[4], 5)
+    _write(tmp_path, _listed(log)[3:])
+    assert [e[:2] for e in _entries_on_disk(tmp_path)] == [(k, t) for k, t in enumerate(tokens, 1)]
+    later = log.commit(_T, f"{_T}/v1-a6.arrow")
+    assert [r.position for r in (await _at(log, tmp_path, workers, answer.reached, later)).span.records] == [6]
+    # the list stopped at 5 and the log aged past it before the writer listed 6: typed, not aged_out
+    log.age_out()
+    behind = await _at(log, tmp_path, workers, answer.reached, later)
+    assert behind.span.outcome == "incomplete" and behind.span.reason == "list_behind_log" and behind.reached is None
+
+
+async def test_a_range_the_list_cannot_give_is_a_typed_reason_and_a_wrong_position_a_typed_error(
+    tmp_path: Path, workers: ProcessWorkers
+) -> None:
+    """Flips if a table with no list, a range before the list's start, a range into a gap or across incarnations is
+    answered as anything but its own reason (never ``aged_out``), or a position the list disagrees with is read past."""
+    log = _Log()
+    tokens = [log.commit(_T, f"{_T}/v1-a{n}.arrow") for n in range(1, 5)]
+    none = await _at(log, tmp_path, workers, DeltaListPosition(tokens[0], 0), tokens[3])
+    assert (none.span.outcome, none.span.reason) == ("incomplete", "no_list")
+    _write(tmp_path, [delta_list_entry(1, log.records[3]), delta_list_entry(2, log.records[4])], starts_after=tokens[1])
+    before = await _at(log, tmp_path, workers, DeltaListPosition(tokens[0], 0), tokens[3])
+    assert before.span.reason == "before_list"
+    other = await _at(log, tmp_path, workers, DeltaListPosition(tokens[1], 0), "inc2:9")
+    assert other.span.reason == "incarnation"
+    with pytest.raises(DeltaListMismatchError):
+        await _at(log, tmp_path, workers, DeltaListPosition(tokens[3], 1), f"{_INC}:9")
+    with pytest.raises(DeltaListMismatchError):
+        await _at(log, tmp_path, workers, DeltaListPosition(tokens[1], 1), tokens[3])
+    gap_after = tokens[3]
+    later = [log.commit(_T, f"{_T}/v1-b{n}.arrow") for n in range(3)]
+    _write(tmp_path, [delta_list_gap(3, gap_after, later[1]), delta_list_entry(4, log.records[7])])
+    gap = await _at(log, tmp_path, workers, DeltaListPosition(tokens[3], 2), later[2])
+    assert (gap.span.outcome, gap.span.reason) == ("incomplete", "list_gap")
+    assert gap.span.first_missing == f"{_INC}:{int(gap_after.rpartition(':')[2]) + 1}"
+    past = await _at(log, tmp_path, workers, DeltaListPosition(later[1], 3), later[2])
+    assert [r.token for r in past.span.records] == [later[2]]
+
+
+async def test_superseded_and_confirmed_are_derived_as_the_log_s_read_derives_them(
+    tmp_path: Path, workers: ProcessWorkers
+) -> None:
+    """Flips if an entry's flags are anything but its record's final facts: a load's intent written in one round and
+    the record that supersedes it in a later one must read, over any range, exactly as the log's own range read
+    answers it (superseded only with the later record in range; else unconfirmed, a wait)."""
+    log = _Log()
+    prefixes = [{"state": "TX"}]
+    start = log.commit(_T, f"{_T}/v1-a.arrow")
+    load = f"{_T}/v2-load.arrow"
+    intent = log.add(
+        _T, whole_table=True, prefixes=prefixes, delta_file=load, delta_file_unconfirmed=True, unconfirmed_writer="w"
+    )
+    _write(tmp_path, _listed(log))
+    confirmed = log.add(_T, whole_table=True, prefixes=prefixes, delta_file=load)
+    _write(tmp_path, _listed(log)[2:])
+    for upto in (intent, confirmed):
+        (by_log,) = await delta_file_ranges(log, {_T: (start, upto)})
+        by_list = (await _at(log, tmp_path, workers, DeltaListPosition(start, 1), upto)).span
+        assert [(r.token, r.file, r.confirmed, r.superseded, r.whole_table, r.reset) for r in by_list.records] == [
+            (r.token, r.file, r.confirmed, r.superseded, r.whole_table, r.reset) for r in by_log.records
+        ]
+        assert delta_range_keys(by_list, {}) == delta_range_keys(by_log, {})
+    assert delta_range_keys(by_list, {}).outcome == "unknown"  # superseded, then the confirmed load's file is unread
+
+
+# --- cost ------------------------------------------------------------------------------------------------------------
+
+
+async def test_adding_a_record_writes_one_bounded_block_and_a_range_opens_ceil_r_over_128_plus_one_whatever_the_history(
+    tmp_path: Path, workers: ProcessWorkers
+) -> None:
+    """Flips if adding one record to a list of 100,000 writes more than one block or a block larger than 128 entries
+    could make, or a read of R records opens more than ceil(R / 128) + 1 blocks: the cost of a commit and of a read
+    must not grow with the table's history. Counted, never timed."""
+    from_list = 100_000
+    entries = [
+        (
+            k,
+            f"{_INC}:{2 * k}",
+            f"{_T}/v{k}-{'a' * 32}.arrow",
+            False,
+            False,
+            False,
+            False,
+            False,
+            False,
+            10**15,
+            None,
+            None,
+        )
+        for k in range(1, from_list + 1)
+    ]
+    # the history is built in the worker, as the writer's fold writes it
+    files, _ = await workers.run(append_delta_list_job, str(tmp_path), _T, _INC, f"{_INC}:0", tuple(entries))
+    assert files == math.ceil((from_list + 1) / _BLOCK)
+    one = (from_list + 1, f"{_INC}:{2 * from_list + 2}", f"{_T}/v1-{'b' * 32}.arrow", *entries[0][3:])
+    files, size = await workers.run(append_delta_list_job, str(tmp_path), _T, _INC, f"{_INC}:0", (one,))
+    per_entry = len(
+        json.dumps(
+            dict(
+                zip(
+                    (
+                        "k",
+                        "token",
+                        "file",
+                        "unconfirmed",
+                        "intent",
+                        "whole_table",
+                        "reset",
+                        "keys_unknown",
+                        "cleanup",
+                        "s_min",
+                        "s_max",
+                        "gap_after",
+                    ),
+                    one,
+                    strict=True,
+                )
+            )
+        )
+    )
+    assert files == 1 and size <= _BLOCK * (per_entry + 8) + 64, (files, size)
+    head = await workers.run(delta_list_head_job, str(tmp_path), _T, _INC)
+    assert head is not None and tuple(head[:2]) == (from_list + 1, one[1])
+    log = _Log()  # never read: the list holds every range asked
+    for start in (1, 50_000, 99_000):
+        for count in (0, 1, 127, 128, 129, 1_000):
+            upto = f"{_INC}:{2 * (start + count)}"
+            answer = await _at(log, tmp_path, workers, DeltaListPosition(f"{_INC}:{2 * start}", start), upto)
+            assert answer.span.outcome == "complete" and len(answer.span.records) == count
+            assert answer.reached == DeltaListPosition(upto, start + count)
+            assert answer.blocks_read <= math.ceil(count / _BLOCK) + 1, (start, count, answer.blocks_read)
+    assert log.walks == 0
+
+
+# --- adopting a position ---------------------------------------------------------------------------------------------
+
+
+async def test_a_token_only_position_is_adopted_from_the_list_by_name_or_counted_from_the_log_past_it(
+    tmp_path: Path, workers: ProcessWorkers
+) -> None:
+    """Flips if a consumer's token is given any position but the count of the table's records at or before it: deep in
+    a long list past the log's retention, at a quiet mark between records, or past the list's newest entry (counted
+    from the log); or if a token before the list, in a gap, or with no list is given a position at all."""
+    log = _Log()
+    assert (await delta_list_position(log, tmp_path, _T, f"{_INC}:1", workers=workers)).reason == "no_list"
+    tokens = []
+    for n in range(1, 400):
+        tokens.append(log.commit(_T, f"{_T}/v1-a{n}.arrow"))
+        log.commit(_OTHER, None)
+    _write(tmp_path, _listed(log))
+    log.first = int(tokens[-1].rpartition(":")[2]) + 1  # retention took every record of ours the list holds
+    for index in (0, 126, 127, 128, 300, 398):
+        at = await delta_list_position(log, tmp_path, _T, tokens[index], workers=workers)
+        assert at.position == DeltaListPosition(tokens[index], index + 1)
+        quiet = f"{_INC}:{int(tokens[index].rpartition(':')[2]) + 1}"
+        assert (await delta_list_position(log, tmp_path, _T, quiet, workers=workers)).position == DeltaListPosition(
+            quiet, index + 1
+        )
+    newer = [log.commit(_T, f"{_T}/v1-c{n}.arrow") for n in range(3)]
+    at = await delta_list_position(log, tmp_path, _T, newer[1], workers=workers)
+    assert at.position == DeltaListPosition(newer[1], 401)
+    gapped = tmp_path / "gapped"
+    _write(gapped, [delta_list_entry(1, log.records[1]), delta_list_gap(2, tokens[0], tokens[5])], starts_after="inc:0")
+    assert (await delta_list_position(log, gapped, _T, tokens[2], workers=workers)).reason == "list_gap"
+    late = tmp_path / "late"
+    _write(late, [delta_list_entry(1, log.records[11])], starts_after=tokens[4])
+    assert (await delta_list_position(log, late, _T, tokens[1], workers=workers)).reason == "before_list"
+
+
+# --- the writer ------------------------------------------------------------------------------------------------------
+
+
+def _schema() -> TableSchema:
+    return TableSchema(
+        name=_T,
+        primary_key=("state", "geo_id"),
+        columns=[
+            Column("state", STRING_TYPE),
+            Column("geo_id", BIGINT_TYPE),
+            Column("votes", BIGINT_TYPE, nullable=True),
+        ],
+        l1_eviction=TEST_L1_TABLE,
+        delta_files=True,
+    )
+
+
+def _save(root: Path, name: str, version: int = 5) -> str:
+    """a commit's delta file, saved before its commit."""
+    schema = _schema()
+    delta = TableDelta(
+        name=_T, types=rail_arrow_types(schema.columns), key=tuple(schema.pk_columns), scope_column="state"
+    )
+    delta.rows([{"state": "TX", "geo_id": 1, "votes": 3}], ["votes"])
+    return write_delta_file(root, delta, versioned_write_id(version, name))
+
+
+class _NoL3:
+    """L3 the writer never reads: its full holds the table."""
+
+    async def fetch(self, sql: str, *params: Any) -> list[dict[str, Any]]:
+        raise AssertionError(f"the list's writer read L3: {sql}")
+
+
+async def _started(root: Path, log: _Log, workers: ProcessWorkers, version: int = 5) -> DeltaFolds:
+    folds = DeltaFolds(root, [FoldedTable.of(_schema(), scope=_SCOPE)], retention="keep", workers=workers)
+    await folds.start(_NoL3(), log, changes=log, version=version)
+    await folds.wait()
+    return folds
+
+
+async def _told(folds: DeltaFolds, log: _Log, file: str) -> str:
+    token = log.commit(_T, file)
+    folds.committed({_T: file}, {_T: token}, version=5, in_flight_from=None)
+    await folds.wait()
+    return token
+
+
+async def test_the_writer_lists_every_record_of_the_table_in_log_order_numbered_by_the_list(
+    tmp_path: Path, workers: ProcessWorkers
+) -> None:
+    """Flips if the fold's round leaves out a record of the table (a commit split over two records, a record another
+    writer appended that the fold was never told of), names another table's, or numbers them other than 1, 2, 3 ... in
+    log order."""
+    publish_full_manifest(tmp_path, term=1, tables={_T: FullTable(version=f"{_INC}:0")})
+    log = _Log()
+    folds = await _started(tmp_path, log, workers)
+    assert _entries_on_disk(tmp_path) == [] and delta_list_head_job(str(tmp_path), _T, _INC) == (
+        0,
+        f"{_INC}:0",
+        f"{_INC}:0",
+        0,
+    )
+    await _told(folds, log, _save(tmp_path, "w0001"))
+    split = _save(tmp_path, "w0002")
+    log.commit(_T, split)
+    log.commit(_OTHER, None)
+    token = log.commit(_T, split)
+    folds.committed({_T: split}, {_T: token}, version=5, in_flight_from=None)
+    await folds.wait()
+    log.add(_T, keys_unknown=True, delta_file=_save(tmp_path, "hub1", version=6))  # another writer's, never told
+    await _told(folds, log, _save(tmp_path, "w0003"))
+    assert _entries_on_disk(tmp_path) == _listed(log)
+    assert [e[0] for e in _entries_on_disk(tmp_path)] == [1, 2, 3, 4, 5]
+    await folds.close()
+
+
+async def test_a_commit_a_crash_kept_off_the_list_is_listed_by_the_next_writer_and_one_that_never_landed_is_not(
+    tmp_path: Path, workers: ProcessWorkers
+) -> None:
+    """Flips if a commit that landed (its file saved, its record in the log) while its writer died before the round is
+    missing from the list after the next writer's start, listed twice, or if a file saved for a commit that never
+    landed (no record) is ever named."""
+    publish_full_manifest(tmp_path, term=1, tables={_T: FullTable(version=f"{_INC}:0")})
+    log = _Log()
+    folds = await _started(tmp_path, log, workers)
+    await _told(folds, log, _save(tmp_path, "w0001"))
+    await folds.close()
+    landed = _save(tmp_path, "w0002")
+    log.commit(_T, landed)  # committed and recorded: the writer died before telling its fold
+    never = _save(tmp_path, "w0003")  # saved, then the commit failed: no record
+    again = await _started(tmp_path, log, workers, version=6)
+    listed = _entries_on_disk(tmp_path)
+    assert listed == _listed(log)
+    assert [e[2] for e in listed].count(landed) == 1 and never not in [e[2] for e in listed]
+    await again.close()
+
+
+async def test_records_that_left_the_log_before_any_round_heard_them_are_a_gap_the_reader_is_told_of(
+    tmp_path: Path, workers: ProcessWorkers
+) -> None:
+    """Flips if the writer, finding records of the table gone from the log before it listed them (it was down past the
+    log's retention), skips them silently or invents entries: the list names the span as a gap, carries on after it,
+    and a reader whose range reaches into it is told ``list_gap``."""
+    publish_full_manifest(tmp_path, term=1, tables={_T: FullTable(version=f"{_INC}:0")})
+    log = _Log()
+    folds = await _started(tmp_path, log, workers)
+    first = await _told(folds, log, _save(tmp_path, "w0001"))
+    await folds.close()
+    lost = log.commit(_T, _save(tmp_path, "w0002"))
+    log.age_out()
+    # a later writer's full already holds the lost commit (its recovery), so the start re-learns nothing
+    publish_full_manifest(tmp_path, term=5, tables={_T: FullTable(version=lost)})
+    again = await _started(tmp_path, log, workers, version=6)
+    after = await _told(again, log, _save(tmp_path, "w0003"))
+    listed = _entries_on_disk(tmp_path)
+    assert [e[0] for e in listed] == [1, 2, 3]
+    assert listed[1][1] == lost and listed[1][11] == first and listed[1][2] is None
+    assert listed[2][1] == after
+    gap = await _at(log, tmp_path, workers, DeltaListPosition(first, 1), after)
+    assert (gap.span.outcome, gap.span.reason) == ("incomplete", "list_gap")
+    await again.close()
+
+
+async def test_a_list_started_now_holds_every_record_the_log_still_holds(
+    tmp_path: Path, workers: ProcessWorkers
+) -> None:
+    """Flips if a list started after this change begins anywhere but the log's front: the records the log still holds
+    are backfilled from it, by key, exactly, and a range before them is ``before_list``."""
+    log = _LogWithFront()
+    gone = log.commit(_T, f"{_T}/v1-old.arrow")
+    log.age_out()
+    kept = [log.commit(_T, _save(tmp_path, f"w000{n}")) for n in range(1, 3)]
+    publish_full_manifest(tmp_path, term=1, tables={_T: FullTable(version=kept[-1])})
+    folds = await _started(tmp_path, log, workers)
+    assert [e[1] for e in _entries_on_disk(tmp_path)] == kept
+    assert json.loads(delta_list_block_path(tmp_path, _T, _INC, 0).read_bytes())["starts_after"] == gone
+    answer = await _at(log, tmp_path, workers, DeltaListPosition(f"{_INC}:0", 0), kept[-1])
+    assert answer.span.reason == "before_list"
+    await folds.close()
+
+
+# --- retention -------------------------------------------------------------------------------------------------------
+
+
+async def test_deleting_removes_the_blocks_whose_every_file_is_gone_and_a_read_below_is_told_thinned(
+    tmp_path: Path, workers: ProcessWorkers
+) -> None:
+    """Flips if a block naming a file still on the volume is removed, the newest block is ever removed, or a read below
+    the removed blocks is answered as anything but ``thinned``."""
+    log = _Log()
+    files = [f"{_T}/v1-a{n}.arrow" for n in range(1, 3 * _BLOCK)]
+    for file in files:
+        log.commit(_T, file)
+    _write(tmp_path, _listed(log))
+    kept = files[_BLOCK + 5]
+    (tmp_path / kept).parent.mkdir(parents=True, exist_ok=True)
+    (tmp_path / kept).write_bytes(b"x")
+    removed, floor = thin_delta_list_job(str(tmp_path), _T, _INC)
+    assert (removed, floor) == (1, 1), "block 0 named only gone files; block 1 names a kept one"
+    assert not delta_list_block_path(tmp_path, _T, _INC, 0).exists()
+    thinned = await _at(log, tmp_path, workers, DeltaListPosition(f"{_INC}:1", 1), f"{_INC}:9")
+    assert thinned.span.reason == "thinned"
+    (tmp_path / kept).unlink()
+    removed, floor = thin_delta_list_job(str(tmp_path), _T, _INC)
+    assert (removed, floor) == (1, 2) and delta_list_block_path(tmp_path, _T, _INC, 2).exists()
+    head = delta_list_head_job(str(tmp_path), _T, _INC)
+    assert head is not None and head[0] == len(files)

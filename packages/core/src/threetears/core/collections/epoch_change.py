@@ -823,6 +823,8 @@ class DeltaFileRecord:
     :ivar cleanup: the record is quiet-time cleanup's own delete (:attr:`EpochChange.cleanup_floor`): it removed only
         rows stamped below its floor, which no follower reads, so it moves no key a reader of the copy sees; it names no
         file
+    :ivar position: the record's position in the table's durable list (:mod:`~threetears.core.collections.delta_list`),
+        where the read gave one (``delta_list.delta_file_ranges_at``); None from the log's own range read
     """
 
     token: str
@@ -833,6 +835,7 @@ class DeltaFileRecord:
     reset: bool
     keys_unknown: bool
     cleanup: bool = False
+    position: int | None = None
 
 
 @dataclass(frozen=True, slots=True)
