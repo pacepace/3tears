@@ -201,3 +201,28 @@ async def test_a_long_wait_is_logged_with_how_many_were_ahead_and_measured(
     assert detail["waited_seconds"] >= 0.4
     waited = [value for value, attributes in samples if attributes["outcome"] == "acquired" and value > 0]
     assert len(waited) == 1 and waited[0] >= 0.4
+
+
+@pytest.mark.asyncio
+async def test_a_slow_login_counts_against_the_statements_timeout() -> None:
+    """the SET LOCAL is read from the caller's deadline when it is sent: a 1.5 s login leaves 9 s of 10 (R29).
+
+    Nothing waits on the semaphore here; the login alone takes the time. The old driver read the timeout once the
+    semaphore was held, before the login, and sent all 10 s: the statement could run on in the warehouse for as long
+    as the login took after its caller's deadline.
+    """
+    warehouse = _Warehouse()
+
+    def _slow_login(**kwargs: Any) -> MagicMock:
+        threading.Event().wait(1.5)
+        return warehouse.connect(**kwargs)
+
+    with patch(_CONNECT, side_effect=_slow_login):
+        driver = _driver()
+        try:
+            assert await asyncio.wait_for(driver.fetch("SELECT 2", timeout_seconds=10), timeout=8) == [{"col": 1}]
+        finally:
+            await driver.close()
+    index = warehouse.statements.index("SELECT 2")
+    set_local = [sql for sql in warehouse.statements[:index] if "SET LOCAL statement_timeout" in sql][-1]
+    assert "9000" in set_local, set_local
