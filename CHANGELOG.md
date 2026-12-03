@@ -6,6 +6,51 @@ packages (bumped in lock-step).
 
 ## Unreleased
 
+### core: a keep rule declared as data, and the held units a copy keeps beside its table
+
+**New** (the owner's decision of 2026-12-03, "rows a keep rule lets go", step 2 of 4): a table may declare its keep
+rule as data instead of as code. 3tears then knows which units the rule stops keeping, which a writer needs to name them
+as copy-only drops (step 3, not in this entry).
+
+- `threetears.core.collections.delta_keep.KeepNewestUnits(unit, group, order, computed=())`, declared as
+  `TableSchema.delta_keep_units` beside `TableSchema.delta_keep` (never both). Each group keeps its units at the newest
+  order value. A unit is a leading slice of the key; a scoped table's unit and group hold its scope column. A unit's
+  order value is its largest in the group. A tie at the newest keeps every unit of it, a unit with a row of no order
+  value is never let go, and a unit lying in two groups is kept while either keeps it. A computed column is
+  `(name, "string" | "bigint", sql)`: one row-local SQL expression over the row's own columns, evaluated by DuckDB in
+  the worker. An aggregate, a window or a `;` is refused, and so is an order value that is not an integer, where the
+  rule is declared. The rule is monotone for writes that add units or rows, as a code rule must be. Also new there:
+  `HELD_ORDER` (`"unit_order"`) and `HELD_UNORDERED` (`"unit_unordered"`), the held-units table's two columns.
+- `threetears.core.collections.keep_units`: `held_units_of(rule, rows)` (each group and unit of some rows, its largest
+  order value and whether it holds a row of no order value), `units_let_go(rule, held, written)` (the units the rule
+  stops keeping, as their key prefix columns; the one decision of the rule), `held_units_schema(rule, source)` and
+  `check_rule(rule, source)`. Arrow in, Arrow out; grouped by key codes and NumPy, never Acero.
+- The fold applies a rule as data where it applies a code rule (`FoldedTable.keep_units`, from the schema), through
+  `units_let_go`. `FoldedTable.kept(rows)` answers what a part keeps of some rows by either rule.
+- A copy keeps a held-units table beside a table keeping by a rule as data: `FollowedTable.keep_units` (from the
+  schema, by `FollowedTable.of`) and `FollowedTable.held_units`, the derived table `<table>__held_units`, scoped like the
+  table, keyed by the group then the unit, so a group's held units are one key prefix (`keyed_version_prefix_rows`,
+  already there). Give the backend the rule, `SharedCopyBackend(keeps={table: rule})`, and hold the held-units table
+  in its schemas, rules, part declaration and checkpoint as any derived table. A copy without it, or with other
+  columns, key or scope, is refused at its start. The apply worker keeps it per change by key in the change's own
+  publish. It reads each changed unit's rows from the version before by the unit's key prefix and writes that unit's
+  held rows (a keys page, then its rows); a table replaced whole, reloaded by scope or re-cut is derived again over
+  the scopes the change wrote. A whole settle derives it from the copy (`derives_whole` is now true for a copy with
+  held-units tables and no hooks). A hook letting rows of such a table go, or writing its held-units table, is
+  refused: the rule lets its rows go. `Applied.held_rows_read`, `Applied.held_parts_read` and
+  `Applied.held_rows_written` count the upkeep.
+
+Measured at night size (999,600 rows in 51 scopes; LSF county projections' rule, a 5-row change of one run of one
+race): 49 rows read (the unit's, by its key prefix), 1 part mapped, 2 held-units rows written, parts published of
+that state alone (the table's and its held units'). No L3 read or statement. A group's held units: one prefix read
+of one part, its rows the group's runs.
+
+**Consumers (reports):** declare `lsf_county_projections`' rule as data and stop its code rule and its settle's let-go
+of the table in step 4. Add `FollowedTable.held_units` to the copy's derived tables, and pass the rule as
+`SharedCopyBackend(keeps=)`.
+
+**Upgrade:** none. A table declaring no rule as data behaves as before.
+
 ### core, epoch: a copy-only clear applies after the commit's rows; a bulk load carries copy-only drops
 
 **Changed** (the owner's decision of 2026-12-03): one load can hold two runs of one group (a backfill, a model

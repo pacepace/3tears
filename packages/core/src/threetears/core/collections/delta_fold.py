@@ -206,7 +206,8 @@ from threetears.core.collections.copy_follower import typed_text
 from threetears.core.collections.copy_parts import PartRule
 from threetears.core.collections.shared_copy import AppliedTables, ColumnHooks
 from threetears.core.ddl.row_epoch import GONE_COLUMN
-from threetears.core.collections.delta_keep import DeltaKeepRule
+from threetears.core.collections.delta_keep import DeltaKeepRule, KeepNewestUnits
+from threetears.core.collections.keep_units import check_rule, held_units_of, units_let_go
 from threetears.core.collections.delta_list import (
     append_delta_list_job,
     begin_delta_list_job,
@@ -227,7 +228,7 @@ from threetears.core.collections.epoch_change import (
 from threetears.core.frozen_state import EMPTY, frozen, with_entry, without_entry
 from threetears.core.collections.noted_keys import NotedKeysPage, NotedKeysReader, noted_key_pages
 from threetears.core.collections.generation import GenerationSource, split_generation_token, vouched_generation
-from threetears.core.collections.schema_backed import DATETIMETZ_TYPE, TableSchema, rail_arrow_types, sql_cast
+from threetears.core.collections.schema_backed import DATETIMETZ_TYPE, Column, TableSchema, rail_arrow_types, sql_cast
 from threetears.core.declared import whole_read
 from threetears.core.exceptions import FilelessResetError, GenerationUnavailableError
 from threetears.core.keyed import KeyBatch, read_keyed_arrow
@@ -255,7 +256,7 @@ import pyarrow as pa
 import pyarrow.compute as pc
 import pyarrow.ipc as pa_ipc
 
-from threetears.core.arrow_keys import PREFIX_WIDTH, key_codes, prefix_widths
+from threetears.core.arrow_keys import PREFIX_WIDTH, key_codes, prefix_widths, rows_not_named
 
 __all__ = ["DeltaFolds", "FoldedTable", "RebuildConcurrency"]
 
@@ -674,6 +675,9 @@ class FoldedTable:
         names it
     :ivar keep: the rows a part keeps (:attr:`~threetears.core.collections.schema_backed.TableSchema.delta_keep`); None
         keeps every row
+    :ivar keep_units: the same rule declared as data
+        (:attr:`~threetears.core.collections.schema_backed.TableSchema.delta_keep_units`), applied where a code rule
+        is (:meth:`kept`); never with :attr:`keep`. None for none
     :ivar kinds: each column's type tag, ``(column, column_type)`` in :attr:`columns`' order: how the writer's rebuild
         reads the table from L3 (:meth:`DeltaFolds.start`); empty for a table never rebuilt
     """
@@ -704,10 +708,24 @@ class FoldedTable:
     #: alone (row-local, or within the state): the copy computes the same columns over every state at once at a whole
     #: load, so a column across states would differ. None: none
     computed: str | None = None
+    keep_units: KeepNewestUnits | None = None
 
     def __post_init__(self) -> None:
         if self.computed is not None:
             column_hooks(self.computed)  # refused here, at the declaration, never first in the fold's worker
+        if self.keep_units is not None:
+            if self.keep is not None:
+                raise ValueError(f"{self.name}: a table keeps by one rule: a code rule or one as data, not both")
+            # refused here, at the declaration, never first in the fold's worker: its unit, columns and scope, and its
+            # computed columns evaluated over no rows of the table's columns as its delta files type them
+            self.keep_units.checked_against(
+                self.key, frozenset(self.columns), None if self.scope is None else self.scope[0]
+            )
+            if self.kinds:
+                check_rule(
+                    self.keep_units,
+                    pa.schema(rail_arrow_types([Column(name, kind) for name, kind in self.kinds]).items()),
+                )
         if self.store is not None and (self.scope is None or self.scope[0] not in self.key):
             raise ValueError(f"{self.name}: a store schema is written a state's part at a time: a scope in the key")
         if self.store is not None:
@@ -773,6 +791,7 @@ class FoldedTable:
             columns=tuple(rail_arrow_types(schema.columns)),
             scope=scope,
             keep=schema.delta_keep,
+            keep_units=schema.delta_keep_units,
             kinds=tuple((column.name, column.column_type) for column in schema.columns),
             delta_scope=schema.delta_scope,
             runs=runs,
@@ -792,8 +811,9 @@ class FoldedTable:
     def plain(self) -> tuple[Any, ...]:
         """the table as a worker process is handed it: plain data, and its keep rule's class by name.
 
-        :return: ``(name, key, columns, scope column, scope prefix, keep, instant keys, runs, store, computed)``; the
-            newer items last, so an older caller's seven (or eight) still read (:meth:`Folding.of`)
+        :return: ``(name, key, columns, scope column, scope prefix, keep, instant keys, runs, store, computed, keep
+            units)``; the newer items last, so an older caller's seven (or eight) still read (:meth:`Folding.of`); the
+            rule as data as its plain tuple (``KeepNewestUnits.plain``)
         :rtype: tuple
         """
         column, prefix = self.scope if self.scope is not None else (None, None)
@@ -809,7 +829,19 @@ class FoldedTable:
             # the schema as Arrow IPC bytes, as a delta save hands its worker a schema (delta_save)
             None if self.store is None else bytes(self.store.serialize().to_pybytes()),
             self.computed,
+            None if self.keep_units is None else self.keep_units.plain(),
         )
+
+    def kept(self, rows: Any) -> Any:
+        """the rows a part of the table keeps of ``rows``: its keep rule, a code rule or one as data, exactly as the
+        fold's worker applies it to each state's folded rows. Blocking, CPU: a test's, or a worker's.
+
+        :param rows: some of the table's rows, its columns
+        :ptype rows: pyarrow.Table
+        :return: the rows kept, in ``rows``' order
+        :rtype: pyarrow.Table
+        """
+        return _kept(Folding.of(self.plain()), rows)
 
     def as_stored(self, rows: Any) -> Any:
         """one state's rows (its columns, in key order) as the writer writes them for the copy's store: its store
@@ -4991,7 +5023,7 @@ def _parts_of_rows(root: Path, table: Folding, rows: Any, token: str) -> tuple[F
             states.append((state, rows.filter(pc.is_in(values, value_set=pa.array(named, values.type)))))
     parts: list[FullPart] = []
     for scope, held in sorted(states, key=lambda state: str(state[0])):
-        kept = table.keep.keep(held) if table.keep is not None else held
+        kept = _kept(table, held)
         if kept.num_rows:
             # in key order, each key once, uncompressed: a copy loads it as it is (volume_fulls, 0.96.2)
             parts.append(
@@ -5436,6 +5468,7 @@ class Folding:
     runs: tuple[str, ...] | None = None
     store: pa.Schema | None = None
     computed: str | None = None
+    units: KeepNewestUnits | None = None
 
     @classmethod
     def of(cls, plain: tuple[Any, ...]) -> Folding:
@@ -5452,7 +5485,10 @@ class Folding:
         held = rest[1] if len(rest) > 1 else None
         store = None if held is None else pa_ipc.read_schema(pa.py_buffer(held))
         computed = rest[2] if len(rest) > 2 else None
-        return cls(name, tuple(key), tuple(columns), column, prefix, keep, frozenset(instants), runs, store, computed)
+        units = KeepNewestUnits.of(rest[3]) if len(rest) > 3 and rest[3] is not None else None
+        return cls(
+            name, tuple(key), tuple(columns), column, prefix, keep, frozenset(instants), runs, store, computed, units
+        )
 
     @property
     def stored(self) -> Any:
@@ -5464,6 +5500,30 @@ class Folding:
         """a row's state from its scope column's value (a delete marker's included: the key's, or the state the
         table's markers carry), as the writer's seqlock names it."""
         return f"{self.scope_prefix}{value}"
+
+
+def _kept(table: Folding, rows: Any) -> Any:
+    """the rows a part keeps of ``rows`` by the table's keep rule: a code rule's ``keep``, or a rule as data's units
+    (:func:`~threetears.core.collections.keep_units.units_let_go` over the rows' held units, nothing held beside them:
+    the one decision a writer naming copy-only drops makes too), every row of a unit it lets go left out, the others
+    in their order; every row for a table of no rule.
+
+    :param table: the table
+    :ptype table: Folding
+    :param rows: the rows (a state's folded rows)
+    :ptype rows: pyarrow.Table
+    :return: the rows kept
+    :rtype: pyarrow.Table
+    """
+    if table.keep is not None:
+        return table.keep.keep(rows)
+    if table.units is None or not rows.num_rows:
+        return rows
+    units = held_units_of(table.units, rows)
+    gone = units_let_go(table.units, units.schema.empty_table(), units)
+    if not gone.num_rows:
+        return rows
+    return rows.take(rows_not_named(rows, gone, table.units.unit))
 
 
 def _read_ipc(path: Path) -> Any:
@@ -5651,8 +5711,7 @@ def _fold_state(
     folded = fold_delta_tables(
         table.key, held, deltas, {field.name: field.type for field in schema}, instants=table.instants
     )
-    if table.keep is not None:
-        folded = table.keep.keep(folded)
+    folded = _kept(table, folded)
     # never with a store schema: the delta is in fold columns, and a part named as it would carry no pieces, so the
     # copy would convert it rather than take it as is
     if table.store is None and last_only_state and last is not None and _same_rows(table, schema, folded, last):

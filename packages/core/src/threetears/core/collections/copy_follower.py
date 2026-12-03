@@ -177,6 +177,7 @@ from threetears.core.collections.copy_key_work import (
 )
 from threetears.core.collections.copy_reads import CopyReads, PinnedCopy, QueriedReads, keyed_job
 from threetears.core.collections.delta_copy_beats import CopyBeats
+from threetears.core.collections.delta_keep import HELD_ORDER, HELD_UNORDERED, KeepNewestUnits
 from threetears.core.collections.delta_files import (
     CheckedFile,
     DeltaFileUnreadableError,
@@ -1495,8 +1496,19 @@ class FollowedTable:
     #: (``copy_parts.PartRule.across_scopes``), the checkpoint refuses one over its part's rows. None: the table is
     #: followed, or derived by its scope
     across_scopes: int | None = None
+    #: the table's keep rule declared as data (``TableSchema.delta_keep_units``): the copy keeps, beside it, each
+    #: group's held units (:attr:`held_units`, a derived table of 3tears' own, kept per change by key). None for none
+    keep_units: KeepNewestUnits | None = None
 
     def __post_init__(self) -> None:
+        if self.keep_units is not None:
+            # a unit off the key's lead, a column the copy neither holds nor computes, a scoped table's unit or group
+            # without its scope column: refused here, never first in the apply worker
+            self.keep_units.checked_against(
+                tuple(self.key),
+                frozenset(column.name for column in self.columns),
+                None if self.scope is None else self.scope[0],
+            )
         if self.across_scopes is not None and (self.scope is not None or self.across_scopes < 1):
             raise ValueError(
                 f"{self.name}: a table kept across scopes declares no scope and a positive row bound; got scope "
@@ -1599,6 +1611,35 @@ class FollowedTable:
             order=tuple(order),
             l3_kinds=kinds,
             delta_files=schema.delta_files,
+            keep_units=schema.delta_keep_units,
+        )
+
+    @property
+    def held_units(self) -> FollowedTable | None:
+        """the held-units table the copy keeps beside this one when it declares a keep rule as data (:attr:`keep_units`):
+        a derived table (L3 holds none) named ``<table>__held_units``, scoped like this one, keyed by the rule's group
+        then its unit (``KeepNewestUnits.held_key``) so a group's held units are one key prefix, each row a unit's
+        largest order value in the group (``unit_order``, null for none) and whether it holds a row of the group with
+        no order value (``unit_unordered``). List it with the copy's derived tables (its part declaration, its
+        checkpoint), and give the backend the rule (``SharedCopyBackend(keeps=)``), which keeps it per change by key.
+
+        :return: the table; None for a table with no rule as data
+        :rtype: FollowedTable | None
+        """
+        rule = self.keep_units
+        if rule is None:
+            return None
+        held = {column.name: column for column in self.columns}
+        computed = rule.computed_types
+        columns = [
+            Column(name, computed[name]) if name in computed else replace(held[name], nullable=False)
+            for name in rule.held_key
+        ]
+        return FollowedTable(
+            name=KeepNewestUnits.held_name(self.name),
+            key=rule.held_key,
+            columns=(*columns, Column(HELD_ORDER, BIGINT_TYPE, nullable=True), Column(HELD_UNORDERED, BOOL_TYPE)),
+            scope=self.scope,
         )
 
     @property

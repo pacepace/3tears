@@ -144,6 +144,7 @@ from threetears.core.arrow_keys import (
     SplicedOrder,
     canonical_texts,
     checked_prefixes,
+    distinct_keys,
     key_codes,
     last_rows,
     merged_order,
@@ -205,6 +206,8 @@ from threetears.core.collections.delta_files import (
     part_rows_of,
     unverified_volume_body,
 )
+from threetears.core.collections.delta_keep import KeepNewestUnits
+from threetears.core.collections.keep_units import check_rule, held_units_of, held_units_schema
 from threetears.core.declared import whole_read
 from threetears.core.frozen_state import EMPTY, frozen
 from threetears.core.shared_arrow import (
@@ -876,6 +879,14 @@ class Applied:
     #: than once. What a follower's checkpoint patches that table's one part by
     #: (``copy_stages.SharedCopyStages.take_derived_keys``); empty for none
     derived_keys: Mapping[str, pa.Table] = EMPTY
+    #: the rows the held-units tables' upkeep read (``SharedCopyBackend(keeps=)``): a change's units' rows of the table
+    #: before it, read by the unit's key prefix (:func:`_held_units_change`); a scope's rows when it is reloaded or
+    #: replaced. Counted, never timed
+    held_rows_read: int = 0
+    #: the parts that upkeep mapped finding them: the units' scopes' (and tiers') parts, no other
+    held_parts_read: int = 0
+    #: the held-units rows it wrote: each changed unit's row of each group (and the rows its keys page names)
+    held_rows_written: int = 0
 
 
 @dataclass(frozen=True, slots=True)
@@ -989,6 +1000,8 @@ class ApplyPlan:
     :ivar landed: tables whose whole change earlier jobs landed a state at a time, each with the parts they wrote: the
         version holds them, so this job writes none of them, drops every other part the table holds, and gives the
         hooks the landed parts as the change
+    :ivar keeps: each table keeping by a rule as data and its rule (``SharedCopyBackend(keeps=)``): its held-units
+        table is kept by the change (:func:`_held_units_change`); none while a whole settle is due
     """
 
     root: str
@@ -1009,6 +1022,7 @@ class ApplyPlan:
     places: tuple[tuple[tuple[int, int], ...], ...] = ()
     landing: frozenset[str] = frozenset()
     landed: tuple[tuple[str, frozenset[str]], ...] = ()
+    keeps: tuple[tuple[str, KeepNewestUnits], ...] = ()
 
 
 @dataclass(frozen=True, slots=True)
@@ -1047,6 +1061,10 @@ class _Outcome:
     #: each table kept across scopes the hooks' derived pages or let-go touched, and the keys they name as one Arrow
     #: IPC stream of its key columns as text (:func:`_derived_keys`): at most the table's declared bound of rows
     derived_keys: tuple[tuple[str, bytes], ...] = ()
+    #: the held-units upkeep's rows read, parts mapped and rows written (:attr:`Applied.held_rows_read`)
+    held_read: int = 0
+    held_parts: int = 0
+    held_written: int = 0
 
 
 @dataclass(frozen=True, slots=True)
@@ -5014,6 +5032,150 @@ def _derived(value: Sequence[ChangePage] | DerivedPages) -> DerivedPages:
     return value if isinstance(value, DerivedPages) else DerivedPages(pages=tuple(value))
 
 
+@dataclass(frozen=True, slots=True)
+class _HeldUnits:
+    """what the held-units upkeep derives from a change (:func:`_held_units_change`): its pages, the held-units tables
+    it replaces whole, and what it cost.
+
+    :ivar pages: each held-units table's pages: a keys page of its changed units' rows as held, then their rows now
+    :ivar whole: the held-units tables replaced whole (their table replaced whole)
+    :ivar read: the table's rows read
+    :ivar parts: the table's parts mapped reading them
+    """
+
+    pages: tuple[ChangePage, ...] = ()
+    whole: frozenset[str] = frozenset()
+    read: int = 0
+    parts: int = 0
+
+    @property
+    def written(self) -> int:
+        """the held-units rows its pages name."""
+        return sum(page.rows.num_rows for page in self.pages)
+
+
+def _held_rows(rule: KeepNewestUnits, rows: pa.Table, schema: pa.Schema) -> pa.Table:
+    """``rows``' held units as the held-units table holds them (:func:`~threetears.core.collections.keep_units.
+    held_units_of`, in its columns' types)."""
+    return held_units_of(rule, rows).select(schema.names).cast(schema)
+
+
+def _held_units_change(keeps: Sequence[tuple[str, KeepNewestUnits]], applied: AppliedTables) -> _HeldUnits:
+    """each held-units table kept by a change, by key: for each table keeping by a rule as data (``keeps``), the
+    units the change wrote or deleted rows of, and of those units alone, their held-units rows as they were (a keys
+    page) and as they are now (a rows page), in the change's own publish. Never rebuilt per change.
+
+    **A unit's rows** before the change are read from the version it applies to by the unit's key prefix
+    (``keyed_parts.keyed_prefix_rows``: the unit's scope's part, and its tier for a per-run table, searched at both ends
+    of the unit's run, never read whole); after it, they are those rows but the keys the change named, plus the rows it
+    wrote. Rows read: the changed units' rows; rows written: their held units'. No other scope is read, and nothing of
+    L3.
+
+    **A table the change replaced** is kept as wholly as it was written: replaced whole (a whole change, a whole reload),
+    its held units are derived from its rows and replace the held-units table whole; reloaded by scope, or rewritten
+    whole in a new shape (its parts not the shape its rule names), its touched scopes' held units are derived from
+    those scopes' rows and replace the held units of those scopes by key. Each reads what the change itself wrote.
+
+    :param keeps: each table keeping by a rule as data, and its rule
+    :ptype keeps: Sequence[tuple[str, KeepNewestUnits]]
+    :param applied: what the change did, and the version with it applied
+    :ptype applied: AppliedTables
+    :return: the pages, the tables replaced whole, the cost
+    :rtype: _HeldUnits
+    """
+    pages: list[ChangePage] = []
+    whole: set[str] = set()
+    read = parts = 0
+    for table, rule in keeps:
+        held = KeepNewestUnits.held_name(table)
+        schema, held_schema = applied.schemas[table], applied.schemas[held]
+        part_rule = applied.rules[table]
+        if table in applied.whole:
+            # replaced whole: the change wrote every row of it, and its held units are every row's
+            rows = applied.table(table)
+            read += rows.num_rows
+            pages.append(ChangePage(ROWS, held, _held_rows(rule, rows, held_schema)))
+            whole.add(held)
+            continue
+        if table in applied.reloaded or _misshapen(part_rule, frozenset(_parts_of(applied.files, table))):
+            # its touched scopes were put in place (a reload) or rewritten in a new shape: those scopes' held units
+            # are derived again from their rows, and their held rows replaced by key
+            scopes = applied.touched
+            rows = applied.table(table, scopes)
+            was = applied.table(held, scopes)
+            read += rows.num_rows + was.num_rows
+            pages.append(ChangePage(KEYS, held, was.select(list(rule.held_key))))
+            pages.append(ChangePage(ROWS, held, _held_rows(rule, rows, held_schema)))
+            continue
+        written = applied.rows.get(table)
+        gone = applied.deleted_rows.get(table)
+        named = [rows for rows in (written, gone) if rows is not None and rows.num_rows]
+        if not named:
+            continue
+        key = list(part_rule.key)
+        unit_schema = pa.schema([schema.field(column) for column in rule.unit])
+        key_schema = pa.schema([schema.field(column) for column in key])
+        units = distinct_keys(
+            pa.concat_tables([rows.select(list(rule.unit)).cast(unit_schema) for rows in named]), rule.unit
+        )
+        # the units' rows as the version held them, by the unit's key prefix: its scope's part (and tier) alone
+        before = keyed_prefix_rows(
+            _parts_of(applied.files, table),
+            part_rule,
+            units,
+            schema,
+            packs=_index_of(applied.files, table) if part_rule.split else None,
+        )
+        read += before.counts.taken
+        parts += before.counts.parts_mapped
+        was_rows = before.rows.cast(schema)
+        changed = pa.concat_tables([rows.select(key).cast(key_schema) for rows in named])
+        now = [was_rows.take(rows_not_named(was_rows, changed, key))]
+        if written is not None and written.num_rows:
+            now.append(written.select(schema.names).cast(schema))
+        pages.append(ChangePage(KEYS, held, _held_rows(rule, was_rows, held_schema).select(list(rule.held_key))))
+        pages.append(ChangePage(ROWS, held, _held_rows(rule, pa.concat_tables(now), held_schema)))
+    return _HeldUnits(pages=tuple(pages), whole=frozenset(whole), read=read, parts=parts)
+
+
+def _held_units_every_scope(keeps: Sequence[tuple[str, KeepNewestUnits]], applied: AppliedTables) -> _HeldUnits:
+    """every held-units table derived from its table's every row, each replaced whole: the whole settle's after a start
+    not wholly from a checkpoint (:func:`_settle_whole_job`), from the pod's own copy, as the product's derived tables
+    are then."""
+    pages: list[ChangePage] = []
+    read = 0
+    for table, rule in keeps:
+        held = KeepNewestUnits.held_name(table)
+        rows = applied.table(table)
+        read += rows.num_rows
+        pages.append(ChangePage(ROWS, held, _held_rows(rule, rows, applied.schemas[held])))
+    return _HeldUnits(
+        pages=tuple(pages), whole=frozenset(KeepNewestUnits.held_name(table) for table, _ in keeps), read=read
+    )
+
+
+def _refuse_kept_by_rule(
+    keeps: Sequence[tuple[str, KeepNewestUnits]], derived: DerivedPages, let_go: Sequence[tuple[str, pa.Table]]
+) -> None:
+    """refuse hooks writing a held-units table, or letting go rows of a table keeping by a rule as data or of its
+    held-units table: the rule lets that table's rows go (a writer's copy-only drops, applied as deletes the upkeep
+    sees), and the held units are 3tears' own, so neither may change behind the upkeep.
+
+    :raises ValueError: as said
+    """
+    kept = {table for table, _ in keeps} | {KeepNewestUnits.held_name(table) for table, _ in keeps}
+    written = sorted({page.table for page in derived.pages} | set(derived.whole)) if keeps else []
+    held = sorted(table for table in written if table in kept and table not in {t for t, _ in keeps})
+    if held:
+        raise ValueError(f"the hooks write held-units tables, which 3tears keeps itself: {held}")
+    let = sorted(table for table, _ in let_go if table in kept)
+    if let:
+        raise ValueError(
+            f"the hooks let go rows of {let}: a table keeping by a rule as data lets its rows go by its rule (a "
+            "writer's copy-only drops), never by a hook, so its held units stay its rows'"
+        )
+
+
 def _let_go_by_table(tables: _Tables, let_go: Sequence[LetGoRows]) -> tuple[tuple[str, pa.Table], ...]:
     """a hook's let-go rows, each table's together (one set of columns a table), each a table the copy holds and
     columns of it.
@@ -5276,7 +5438,7 @@ def _settle_whole_job(context: JobContext, plan: ApplyPlan) -> _Outcome:
     :raises ValueError: for hooks with no ``derive_whole``, or a whole settle deriving rows of a table it lets go of
     """
     hooks = plan.hooks
-    if not isinstance(hooks, WholeHooks):
+    if not isinstance(hooks, WholeHooks) and not (hooks is None and plan.keeps):
         raise ValueError("a whole settle needs hooks with derive_whole (WholeHooks)")
     if context.version is None or not isinstance(context.result, (PiecedSlot, SegmentSlot)):
         raise ValueError("a whole settle reads a version and writes into a result slot")
@@ -5297,14 +5459,24 @@ def _settle_whole_job(context: JobContext, plan: ApplyPlan) -> _Outcome:
             schemas=tables.schemas,
         )
         derived = whole_read(
-            hooks.derive_whole(applied),
+            hooks.derive_whole(applied) if isinstance(hooks, WholeHooks) else DerivedPages(),
             kind="cold_start",
             reason="a start not wholly from a checkpoint (a first start, one at another schema digest, or the delta-files volume's fulls) derives every scope of the pod's own copy once, reading no L3",
             ruling="Pace 2026-11-26: a pod start from the delta-files volume may rebuild the derived tables whole at every start, a CPU pass over the pod's own copy with no L3 read, counted as a cold start",
             proof="packages/core/tests/unit/collections/test_copy_stages.py::test_the_whole_settle_job_runs_once_at_a_start_not_wholly_from_a_checkpoint_never_on_a_pass",
             speed="packages/core/tests/unit/collections/test_copy_settle_hooks.py::test_a_whole_settle_of_100k_rows_keeps_its_budget",
         )
+        kept = whole_read(
+            _held_units_every_scope(plan.keeps, applied),
+            kind="cold_start",
+            reason="a start not wholly from a checkpoint derives the held-units tables of every scope of the pod's own copy once, as the product's derived tables are derived then, reading no L3",
+            ruling="Pace 2026-11-26: a pod start from the delta-files volume may rebuild the derived tables whole at every start, a CPU pass over the pod's own copy with no L3 read, counted as a cold start",
+            proof="packages/core/tests/unit/collections/test_keep_units.py::test_a_whole_settle_derives_every_scopes_held_units_and_a_change_after_keeps_them_by_key",
+            speed="packages/core/tests/unit/collections/test_copy_settle_hooks.py::test_a_whole_settle_of_100k_rows_keeps_its_budget",
+        )
         let_go = _let_go_by_table(tables, derived.let_go)
+        _refuse_kept_by_rule(plan.keeps, derived, let_go)
+        derived = replace(derived, pages=(*derived.pages, *kept.pages), whole=frozenset(derived.whole) | kept.whole)
         written = {page.table for page in derived.pages} | set(derived.whole)
         both = sorted(written & {table for table, _ in let_go})
         if both:
@@ -5327,6 +5499,8 @@ def _settle_whole_job(context: JobContext, plan: ApplyPlan) -> _Outcome:
     return _Outcome(
         parts=parts,
         derived_keys=derived_keys,
+        held_read=kept.read,
+        held_written=kept.written,
         rows=sum(change.rows.num_rows for change in settled.values()),
         written_bytes=result.written_bytes,
         worker=os.getpid(),
@@ -5413,9 +5587,13 @@ def apply_job(context: JobContext, plan: ApplyPlan) -> _Outcome:
         )
         rows += sum(change.rows.num_rows for change in settled.values())
         derived_keys: tuple[tuple[str, bytes], ...] = ()
-        if plan.hooks is not None:
+        kept = _HeldUnits()
+        if plan.hooks is not None or plan.keeps:
             applied = _applied_tables(plan, version, tables, files, settled, after, view, result)
-            derived = _derived(plan.hooks.derive(applied))
+            derived = _derived(plan.hooks.derive(applied)) if plan.hooks is not None else DerivedPages()
+            kept = _held_units_change(plan.keeps, applied)
+            _refuse_kept_by_rule(plan.keeps, derived, _let_go_by_table(tables, derived.let_go))
+            derived = replace(derived, pages=(*derived.pages, *kept.pages), whole=frozenset(derived.whole) | kept.whole)
             pages_derived = [(p.kind, p.table, p.rows) for p in derived.pages if p.table not in settled]
             replaced = frozenset(derived.whole) - frozenset(settled)
             across = sorted(table for table in replaced if tables.rules[table].across_scopes is not None)
@@ -5451,6 +5629,9 @@ def apply_job(context: JobContext, plan: ApplyPlan) -> _Outcome:
         pack_due=due,
         let_go=let_go,
         derived_keys=derived_keys,
+        held_read=kept.read,
+        held_parts=kept.parts,
+        held_written=kept.written,
         resorted=result.resorted,
         located=result.located,
         reordered=result.reordered,
@@ -6095,6 +6276,12 @@ class SharedCopyBackend:
     :param columns: columns computed over each change's rows in the apply worker before it is written
         (:class:`ColumnHooks`); None for none
     :ptype columns: ColumnHooks | None
+    :param keeps: each table keeping by a rule as data (``TableSchema.delta_keep_units``,
+        ``copy_follower.FollowedTable.keep_units``) and its rule: the copy keeps its held-units table
+        (``FollowedTable.held_units``, which ``schemas`` and ``rules`` must hold, scoped like the table) per change by
+        key in the apply worker, in the change's own publish, and derives it from the copy at a whole settle. Its rows
+        are then let go by the rule alone (a writer's copy-only drops): a hook letting them go is refused
+    :ptype keeps: Mapping[str, KeepNewestUnits]
     :raises ValueError: for a rule of a table with no schema, a schema missing a rule's column, an instant or canonical
         column that is not a text key column of its table, a canonical type with no one spelling, or a computed column
         that is not a non-key column of a table the copy holds
@@ -6118,6 +6305,7 @@ class SharedCopyBackend:
         run_times: RunTimes | None = None,
         declared: PartDeclaration | None = None,
         columns: ColumnHooks | None = None,
+        keeps: Mapping[str, KeepNewestUnits] = EMPTY,
     ) -> None:
         if pack_below < 0 or pack_target <= 0 or max_files <= 0:
             raise ValueError(f"pack bounds and a file bound are positive: {pack_below}, {pack_target}, {max_files}")
@@ -6149,6 +6337,9 @@ class SharedCopyBackend:
         if columns is not None:
             _check_computed(self._schemas, self._rules, columns)
         self._columns = columns
+        _check_keeps(self._schemas, self._rules, keeps)
+        #: each table keeping by a rule as data and its rule, in name order (:attr:`ApplyPlan.keeps`)
+        self._keeps: tuple[tuple[str, KeepNewestUnits], ...] = tuple(sorted(keeps.items()))
         #: whether a whole settle is due (:meth:`defer_hooks_until_whole`): until it publishes, changes apply with no
         #: ``derive``
         self._whole_due = False
@@ -6212,10 +6403,11 @@ class SharedCopyBackend:
         """whether the hooks derive from the whole copy at once (:class:`WholeHooks`): a whole settle may be deferred
         to (:meth:`defer_hooks_until_whole`).
 
-        :return: True for :class:`WholeHooks`
+        :return: True for :class:`WholeHooks`, and for no hooks beside held-units tables (``keeps``): they are
+            derived whole then
         :rtype: bool
         """
-        return isinstance(self._hooks, WholeHooks)
+        return isinstance(self._hooks, WholeHooks) or (self._hooks is None and bool(self._keeps))
 
     @property
     def schemas(self) -> Mapping[str, pa.Schema]:
@@ -6266,6 +6458,8 @@ class SharedCopyBackend:
             whole=frozenset(whole),
             # a whole settle due derives every scope at once: a change's own derive before it is work thrown away
             hooks=None if self._whole_due else self._hooks,
+            # a whole settle due derives the held units of every scope at once, as it derives the hooks' tables
+            keeps=() if self._whole_due else self._keeps,
             merges=self._merges,
             instants=self._instants,
             reloads=reloads,
@@ -6492,6 +6686,9 @@ class SharedCopyBackend:
             matched=outcome.matched,
             stamped=outcome.stamped,
             derived_keys=_keys_of(outcome.derived_keys),
+            held_rows_read=outcome.held_read,
+            held_parts_read=outcome.held_parts,
+            held_rows_written=outcome.held_written,
         )
 
     async def _land_by_state(
@@ -6708,9 +6905,10 @@ class SharedCopyBackend:
 
         :return: nothing
         :rtype: None
-        :raises ValueError: for hooks with no ``derive_whole`` (:class:`WholeHooks`)
+        :raises ValueError: for hooks with no ``derive_whole`` (:class:`WholeHooks`), unless the copy has no hooks and
+            keeps held-units tables (:attr:`derives_whole`)
         """
-        if not isinstance(self._hooks, WholeHooks):
+        if not self.derives_whole:
             raise ValueError("a whole settle needs hooks with derive_whole (WholeHooks)")
         self._whole_due = True
 
@@ -6728,7 +6926,7 @@ class SharedCopyBackend:
 
     async def _settled_whole(self) -> Applied | None:
         hooks = self._hooks
-        if not isinstance(hooks, WholeHooks):
+        if not self.derives_whole:
             raise ValueError("a whole settle needs hooks with derive_whole (WholeHooks)")
         async with self._applying:
             current = self._store.current
@@ -6736,7 +6934,7 @@ class SharedCopyBackend:
                 return None
             done = await self._pool.run(
                 _settle_whole_job,
-                replace(self._plan((), ()), hooks=hooks),
+                replace(self._plan((), ()), hooks=hooks, keeps=self._keeps),
                 read=current.name,
                 # which derived tables it writes is the hooks' to find: a piece of the least, each file growing its
                 # own (:data:`~threetears.core.collections.copy_pieces._APPLY_STORE_SHARE`'s why), never a GiB held for the settle's whole run
@@ -6780,6 +6978,9 @@ class SharedCopyBackend:
             matched=outcome.matched,
             stamped=outcome.stamped,
             derived_keys=_keys_of(outcome.derived_keys),
+            held_rows_read=outcome.held_read,
+            held_parts_read=outcome.held_parts,
+            held_rows_written=outcome.held_written,
         )
 
     def _held_largest(self, base: str | None, pages: Sequence[ChangePage]) -> Mapping[str, int]:
@@ -7061,6 +7262,39 @@ def _canonical_keys(
         if columns:
             found.append((table, tuple(sorted(columns.items()))))
     return tuple(found)
+
+
+def _check_keeps(
+    schemas: Mapping[str, pa.Schema], rules: Mapping[str, PartRule], keeps: Mapping[str, KeepNewestUnits]
+) -> None:
+    """refuse a held-units table the copy cannot keep, at the copy's start, never first in the apply worker: a table
+    keeping by a rule the copy does not hold, its held-units table not held in exactly its columns
+    (``keep_units.held_units_schema``), keyed by the rule's group then unit, and scoped as the table is, a unit that is
+    no leading slice of the table's key or lacks its scope column, or computed columns that do not evaluate.
+
+    :raises ValueError: as said
+    """
+    for table, rule in sorted(keeps.items()):
+        held = KeepNewestUnits.held_name(table)
+        if table not in schemas or table not in rules:
+            raise ValueError(f"a keep rule for {table!r}, a table the copy does not hold")
+        part_rule = rules[table]
+        rule.checked_against(tuple(part_rule.key), frozenset(schemas[table].names), part_rule.scope_column)
+        check_rule(rule, schemas[table])
+        expected = held_units_schema(rule, schemas[table])
+        # by name and type: whether a field says it is nullable is the schema maker's spelling, not the rows'
+        shape = [(field.name, field.type) for field in expected]
+        if held not in schemas or held not in rules or [(f.name, f.type) for f in schemas[held]] != shape:
+            raise ValueError(
+                f"{table} keeps by a rule as data: the copy holds its held-units table {held!r} in exactly "
+                f"{expected} (copy_follower.FollowedTable.held_units); it holds {schemas.get(held)}"
+            )
+        held_rule = rules[held]
+        if tuple(held_rule.key) != rule.held_key or held_rule.scope_column != part_rule.scope_column:
+            raise ValueError(
+                f"{held} is keyed by its rule's group then unit {list(rule.held_key)} and scoped as {table} is "
+                f"({part_rule.scope_column!r}); its rule is {held_rule}"
+            )
 
 
 def _check_computed(schemas: Mapping[str, pa.Schema], rules: Mapping[str, PartRule], columns: ColumnHooks) -> None:
