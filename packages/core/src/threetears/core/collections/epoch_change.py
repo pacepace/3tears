@@ -155,7 +155,9 @@ __all__ = [
     "quiet_pass_interval",
 ]
 
-#: the one reason a whole-table record names: an operator's reset (``SchemaBackedCollection.reset``), which a follower
+#: the one reason a whole-table record names: a reset (``SchemaBackedCollection.reset``, ``reset_table``). A reset of a
+#: table that opts in to delta files names its file from 0.97 (the clear, the empty prefix, then its rows), and a
+#: follower applies it from that file; one naming no file (an older writer's, a table that does not opt in) a follower
 #: reads as that table's cold start. A whole-table record naming no reason and no key prefix is an older writer's
 RESET_REASON: Final = "reset"
 
@@ -890,7 +892,9 @@ class DeltaFileRecord:
     :ivar whole_table: the record reaches the whole table: a reset, or a load's or a clear's key prefixes (which its
         file names, as :attr:`~threetears.core.collections.delta_files.DeltaKeyRows.prefixes`)
     :ivar reset: the record is an operator's reset (:data:`RESET_REASON`), or an older writer's whole table naming no
-        reach: the table's old files no longer describe it, so a reader starts again from a full
+        reach: the table's old files no longer describe it. When it names its file (:attr:`file`), that file says the
+        clear (the empty prefix) and the rows written after it, and a reader applies it as any change; when it names
+        none, a reader starts again from a full
     :ivar keys_unknown: a commit too big to list its rows in the record: its keys are only in its file
     :ivar cleanup: the record is quiet-time cleanup's own delete (:attr:`EpochChange.cleanup_floor`): it removed only
         rows stamped below its floor, which no follower reads, so it moves no key a reader of the copy sees; it names no
@@ -1050,7 +1054,12 @@ def delta_range_keys(span: DeltaFileRange, reads: Mapping[str, DeltaKeyRows]) ->
       no key a reader sees;
     - a record naming its file unconfirmed whose read is not :attr:`~threetears.core.collections.delta_files
       .DeltaKeyRows.confirmed`: wait (the writer confirms it, or a later record supersedes it);
-    - a reset: unknown, the table's old files no longer describe it;
+    - a reset naming its file (a writer from 0.97, study of unknown keys 2026-12-02, cause 2): known, when the file
+      says the clear, the one empty prefix (``{}`` among :attr:`~threetears.core.collections.delta_files.DeltaKeyRows
+      .prefixes`): the read carries the clear and then the keys the reset's transaction wrote after it, so a reader
+      drops every row of the table it holds and applies those keys, as for any prefix a file clears. A reset naming no
+      file (an older writer's), or a file that does not say the clear: unknown, the table's old files no longer
+      describe it; a reset whose file could not be read: unknown, ``file_unread``;
     - a record naming no file, or whose file is not in ``reads`` (lost, unreadable, deleted once a full covered it):
       unknown, its keys are nowhere a reader can take them;
     - a file the writer recreated (:attr:`~threetears.core.collections.delta_files.DeltaKeyRows.recreated`) is taken as
@@ -1084,7 +1093,10 @@ def delta_range_keys(span: DeltaFileRange, reads: Mapping[str, DeltaKeyRows]) ->
         read = reads.get(record.file) if record.file is not None else None
         if not record.confirmed and (read is None or not read.confirmed):
             return DeltaRangeKeys(outcome="wait", why="unconfirmed", token=record.token)
-        if record.reset:
+        if record.reset and (record.file is None or read is None or {} not in read.prefixes):
+            if record.file is not None and read is None:
+                return DeltaRangeKeys(outcome="unknown", why="file_unread", token=record.token)
+            # an older writer's reset, naming no file (or a file that does not say the clear): its keys are nowhere
             return DeltaRangeKeys(outcome="unknown", why="reset", token=record.token)
         if record.file is None:
             return DeltaRangeKeys(outcome="unknown", why="no_file", token=record.token)

@@ -30,7 +30,7 @@ from threetears.core.backends.nats_proxy import NatsProxyL3Backend
 from threetears.core.backends.protocol import LoadFile
 from threetears.core.collections import WRITE_GENERATION, CollectionRegistry
 from threetears.core.collections.caller_transaction import CallerTransaction
-from threetears.core.collections.delta_files import DeltaFileRefusedError
+from threetears.core.collections.delta_files import DeltaFileRefusedError, write_delta_file
 from threetears.core.testing.delta_files import read_delta_file
 from threetears.core.collections.epoch_change import (
     ChangedRow,
@@ -197,6 +197,8 @@ class _Source:
 
     def __init__(self) -> None:
         self.files: list[tuple[str, str | None]] = []
+        #: each advance's whole-table reason, in order (None for any other)
+        self.reasons: list[str | None] = []
 
     async def current(self, table_name: str) -> str:
         return f"inc:{len(self.files)}"
@@ -218,6 +220,7 @@ class _Source:
         delta_file: str | None = None,
     ) -> str:
         self.files.append((table_name, delta_file))
+        self.reasons.append(reason)
         return f"inc:{len(self.files)}"
 
 
@@ -759,3 +762,131 @@ async def test_a_trigger_advanced_tables_write_tells_the_copy_its_keys_at_the_co
     async with CallerTransaction(direct):
         await results.save_rows(_ROWS, conn=direct)
     assert told == [(1, None)], "a commit no broker reply named was told an epoch"
+
+
+# --- a reset names its file (study of unknown keys, 2026-12-02, cause 2) -------------------------------------------
+
+
+def _reset_file(root: Path, rows: Sequence[Mapping[str, Any]] = ()) -> str:
+    """a reset's delta file as its writer saves it: the clear (the one empty prefix), then ``rows``."""
+    delta = _collection(CollectionRegistry(), "results", opted_in=True).table_delta()
+    delta.clears_table()
+    delta.rows(list(rows), ["office_key", "geo_id", "votes"])
+    return write_delta_file(root, delta, f"reset{len(rows)}")
+
+
+async def test_a_reset_settled_with_its_file_names_it_on_its_record(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Flips if the record a reset of an opted-in table writes (``settle_reset``, on a direct pool) names no file while
+    its commit saved one, or stops being a reset: a reader following by key then meets keys unknown at every reset."""
+    monkeypatch.setenv("THREETEARS_DELTA_FILES_DIR", str(tmp_path))
+    source, registry = _Source(), CollectionRegistry()
+    registry.set_generation_source(source)
+    results = _collection(registry, "results", opted_in=True)
+    name = _reset_file(tmp_path, _ROWS)
+    with naming_delta_files({"results": name}):
+        await results.settle_reset()
+    assert source.files == [("results", name)] and source.reasons == ["reset"]
+
+
+def test_an_older_reader_reads_a_reset_naming_its_file_as_a_reset() -> None:
+    """Flips if a reset's record naming its file stops reading, to a reader built before it (0.96: it applies a reset
+    whatever file it names), as the whole table with the reset's reason and no key prefix: that reader would then take
+    the reset for a load or a keyed commit and keep the old table's rows. Expand only: nothing it reads changed."""
+
+    class _Reader096(BaseModel):
+        table: str
+        whole_table: bool = False
+        prefixes: list[dict[str, str]] | None = None
+        partition: dict[str, str] | None = None
+        reason: str | None = None
+        delta_file: str | None = None
+
+    body = epoch_change_body("results", None, reason="reset", delta_file=_FILE)
+    older = _Reader096.model_validate_json(body)
+    assert older.whole_table and older.reason == "reset" and older.prefixes is None and older.partition is None
+
+
+class _Told:
+    """a derived cache taking files (a copy), recording what the registry told it."""
+
+    def __init__(self, registry: CollectionRegistry, *, takes_files: bool = True) -> None:
+        self.said: list[tuple[str, Any]] = []
+        registry.register_derived_cache(
+            "results",
+            on_row=lambda message: self.said.append(("row", message.ids)),
+            on_table_dropped=lambda: self.said.append(("dropped", None)),
+            on_partition=lambda partition: self.said.append(("partition", dict(partition))),
+            on_table_reset=lambda token: self.said.append(("reset", token)),
+            on_file_prefixes=(
+                (lambda prefixes, epoch: self.said.append(("cleared", ([dict(p) for p in prefixes], epoch))))
+                if takes_files
+                else None
+            ),
+            on_keys=lambda keys, epoch: self.said.append(("keys", (keys.num_rows, epoch))),
+        )
+
+
+async def test_a_reader_applies_a_reset_naming_its_file_from_it_and_one_naming_none_as_before(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Flips if the registry, given a reset's record naming its file, tells a copy anything but the clear (the empty
+    prefix) and then the file's keys at the reset's epoch; or given a reset naming no file (an older writer's), or one
+    whose file cannot be had, anything but the reset as before (the copy reloads it, an allowed whole reload)."""
+    monkeypatch.setenv("THREETEARS_DELTA_FILES_DIR", str(tmp_path))
+    registry = CollectionRegistry()
+    copy = _Told(registry)
+    name = _reset_file(tmp_path, [*_ROWS, {"office_key": "sn_NC1", "geo_id": "00002", "votes": 2}])
+    await registry.apply_epoch_change(
+        EpochChange(table="results", token="inc:7", whole_table=True, reason="reset", delta_file=name)
+    )
+    assert copy.said == [("cleared", ([{}], "inc:7")), ("keys", (2, "inc:7"))]
+
+    copy.said.clear()
+    await registry.apply_epoch_change(EpochChange(table="results", token="inc:8", whole_table=True, reason="reset"))
+    assert copy.said == [("reset", "inc:8")], "a reset naming no file is read as before"
+
+    copy.said.clear()
+    await registry.apply_epoch_change(
+        EpochChange(table="results", token="inc:9", whole_table=True, reason="reset", delta_file="results/gone.arrow")
+    )
+    assert copy.said == [("reset", "inc:9")], "a lost reset file is the reset as before, never a wait"
+
+    copy.said.clear()
+    plain = _collection(CollectionRegistry(), "results", opted_in=True).table_delta()
+    plain.rows(list(_ROWS), ["office_key", "geo_id", "votes"])
+    unclear = write_delta_file(tmp_path, plain, "unclear")
+    await registry.apply_epoch_change(
+        EpochChange(table="results", token="inc:10", whole_table=True, reason="reset", delta_file=unclear)
+    )
+    assert copy.said == [("reset", "inc:10")], "a file that does not say the clear is never applied as the reset"
+
+
+async def test_a_cache_taking_no_file_hears_a_reset_naming_its_file_as_a_reset(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Flips if a derived cache that takes no files (one built before delta files) is told only the reset's keys,
+    keeping every row of the old table."""
+    monkeypatch.setenv("THREETEARS_DELTA_FILES_DIR", str(tmp_path))
+    registry = CollectionRegistry()
+    older = _Told(registry, takes_files=False)
+    name = _reset_file(tmp_path, _ROWS)
+    await registry.apply_epoch_change(
+        EpochChange(table="results", token="inc:3", whole_table=True, reason="reset", delta_file=name)
+    )
+    assert older.said[0] == ("reset", "inc:3")
+
+
+async def test_a_pods_truncate_hands_the_broker_its_clear_only_file() -> None:
+    """Flips if a pod's ``l3.truncate`` of an opted-in table stops carrying the clear-only file its reset saved, for a
+    broker that knows the field to name in the reset's record, or a truncate naming none carries the field (a broker
+    that does not know it ignores it: its record names none, read as before)."""
+    broker = _Broker({"success": True})
+    await broker.proxy().truncate("results")
+    assert DELTA_FILES_FIELD not in broker.body("l3.truncate")
+
+    broker = _Broker({"success": True})
+    with naming_delta_files({"results": _FILE}):
+        await broker.proxy().truncate("results", reason="reset")
+    assert broker.body("l3.truncate")[DELTA_FILES_FIELD] == {"results": _FILE}
