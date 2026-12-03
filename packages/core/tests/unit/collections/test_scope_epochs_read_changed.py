@@ -4,33 +4,29 @@ reading the leg again from its start (sweep R15). Run against a real table (:mod
 from __future__ import annotations
 
 from collections.abc import Iterable
+from types import SimpleNamespace
 from typing import Any
 
 from threetears.core.collections.caller_transaction import CallerTransaction
 from threetears.core.collections.scope_epochs import ScopeEpochs
 
-from packages.core.tests.unit.collections.scope_epochs_db import EpochsCollection, EpochsDb
+from packages.core.tests.unit.collections.scope_epochs_db import TABLE, EpochsCollection, EpochsDb
 
 
-class _Counted(EpochsCollection):
-    """the epochs table's collection whose pool counts the rows each read outside a transaction answers."""
+class _CountingPool:
+    """the epochs table's pool, counting the rows each read outside a transaction answers."""
 
     def __init__(self, db: EpochsDb) -> None:
-        super().__init__(db)
+        self._pool = db.pool
         self.rows = 0
-        pool = db.pool
-        counted = self
 
-        class _Pool:
-            async def fetch(self, sql: str, *params: Any) -> list[dict[str, Any]]:
-                answered = await pool.fetch(sql, *params)
-                counted.rows += len(answered)
-                return answered
+    async def fetch(self, sql: str, *params: Any) -> list[dict[str, Any]]:
+        answered = await self._pool.fetch(sql, *params)
+        self.rows += len(answered)
+        return answered
 
-            def acquire(self) -> Any:
-                return pool.acquire()
-
-        self.required_l3_pool = _Pool()
+    def acquire(self) -> Any:
+        return self._pool.acquire()
 
 
 async def _write(db: EpochsDb, epochs: ScopeEpochs, scopes: Iterable[str]) -> int:
@@ -50,16 +46,16 @@ async def test_a_change_of_more_scopes_than_half_a_page_reads_each_changed_scope
     db = EpochsDb()
     writer = ScopeEpochs(EpochsCollection(db))  # type: ignore[arg-type]
     await _write(db, writer, {"state:VA"})
-    collection = _Counted(db)
-    reader = ScopeEpochs(collection, page_size=8)  # type: ignore[arg-type]
+    pool = _CountingPool(db)
+    reader = ScopeEpochs(SimpleNamespace(table_name=TABLE, required_l3_pool=pool), page_size=8)  # type: ignore[arg-type]
     await reader.snapshot()
     changed = {f"race:r{index:02d}" for index in range(10)}
     version = await _write(db, writer, changed)
-    collection.rows = 0
+    pool.rows = 0
 
     snapshot = await reader.snapshot()
 
     assert all(snapshot.epoch(scope) == version for scope in changed)
     assert snapshot == await ScopeEpochs(EpochsCollection(db)).snapshot()  # type: ignore[arg-type]
     # the writer's record, and each moved scope once
-    assert collection.rows == 1 + len(changed), collection.rows
+    assert pool.rows == 1 + len(changed), pool.rows
