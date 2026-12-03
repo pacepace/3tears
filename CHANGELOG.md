@@ -6,6 +6,246 @@ packages (bumped in lock-step).
 
 ## Unreleased
 
+### datasources: the Redshift driver bounds a statement's wait for a connection, ends a statement its caller left, and labels every statement
+
+**Fixed:** a statement waited for one of the driver's own connections (its semaphore, sized to
+`connection_cache_size`) with no bound and no log line, before its warehouse `statement_timeout` started, so an export
+queued behind the worker's other reads waited minutes unseen (2026-12-02: 1,000-row exports took 205-246 s). The wait
+now counts against the statement's deadline (`timeout_seconds`, or `query_timeout_seconds` when it names none); past
+it the statement is refused `DriverConnectionWaitError` and nothing runs. It is a `DriverPoolBusyError`, so a host that
+answers a busy pool `DATASOURCE_BUSY` answers it the same. A wait past 5 s is logged at WARNING while it waits and when
+it ends, with how many statements were ahead. Every wait is one sample of the `datasource.driver.connection.wait`
+histogram (seconds), `outcome` `acquired` or `expired`.
+
+**Fixed:** a statement's `SET LOCAL statement_timeout` was the caller's whole timeout, set after the connection wait,
+the login and the session setup, so a statement could run on in the warehouse after its caller left. It is now what is
+left of the caller's deadline when the statement is sent, never less than 1 s.
+
+**Fixed:** a statement whose caller left (its task cancelled) had its socket closed first, then its session terminated,
+so the terminate could fail on a session already going and the statement could run on in the warehouse. The driver now
+terminates the session first (`pg_terminate_backend` by the pid read at open, from a fresh login), then closes the
+socket, each within the 5 s cancel bound, and never returns the connection to the cache. `fetch_iter` takes the same
+path; it used to close the socket only. Each such statement is one count of
+`datasource.driver.statement.cancelled_on_leave`, `outcome` `terminated`, `terminate_failed` or `no_pid`. A statement
+with no pid is logged at WARNING; a terminate that fails or does not finish is logged naming the pid.
+
+**Added:** every statement runs under a fixed warehouse label of its kind, `SET LOCAL query_group` in its own
+transaction, so the warehouse's query history shows which statements are 3tears' and of what kind: `3tears_read`
+(fetches, `fetch_within`, `fetch_iter`), `3tears_export` (UNLOAD), `3tears_fprint` (fingerprints, `table_hashes`) and
+`3tears_house` (execute, ping, catalogue reads). The labels are `QUERY_GROUP_READ`, `QUERY_GROUP_EXPORT`,
+`QUERY_GROUP_FINGERPRINT` and `QUERY_GROUP_HOUSEKEEPING`; `set_query_group_sql(label)` builds the statement and refuses
+any other text. Cost: one more statement per statement sent. A label routes a statement to a WLM queue only when the
+warehouse's owner lists it as a query group.
+
+### datasources: a part that changed while it was read or exported is read again alone, after a doubling wait
+
+**Fixed:** `read_partitions` (and `read_partitions_arrow`) read a whole batch of parts again, at once, when one part's
+fingerprint moved or one of its pages came back over-full. Now only that part is read again, from fresh page starts,
+after a wait of `CHANGED_READ_BACKOFF_SECONDS` (1 s) doubled each read; the parts that held still are kept. Still three
+reads in all (`CHANGED_READ_ATTEMPTS`), and nothing of a batch is handed back until every part of it is proven. A read
+of named parts does the same for an over-full page. `read_all`'s re-read of a relation that changed waits the same way.
+
+**Fixed:** a page too large for one reply (`RESULT_TOO_LARGE`) sent its whole batch to be read again part by part,
+every page already read discarded. Now only that page's key range is read again, in smaller pages; the batch's other
+pages stand. After a refusal, the pager sizes its pages from the first whole page's bytes a row and the reply budget
+(the hub's announced cap or the bus's, the smaller), and the next read of the same relation starts at that size. It
+used to grow back to the asked size and be refused again. **Added:** `DatasourceQueryClient.bus_max_payload`, the
+bus's announced message limit (None while unknown).
+
+**Fixed:** `export_partitions` refused the whole export when one part's fingerprint moved, and the caller redid the
+whole UNLOAD. Now each moved part is exported again alone (to `<destination>-again<n>`), after the same doubling wait,
+up to three exports in all; the parts that held still keep their files, each held to the manifest's count of it. A part
+still moving on the third export, or a moved NULL part, refuses the read as before. Every export a read asked is
+deleted on the way out, refused, read or stopped.
+
+### core: a stopped load's answer and record say exactly what landed; a load that landed nothing changes nothing
+
+**Added:** `LoadOutcome` (`rows_committed`, `whole_files`, `stopped_file`, `stopped_file_rows`, `rows_in_doubt`,
+`not_started_from`; `nothing_landed` when none committed and no COMMIT is in doubt), the hub's `L3LoadOutcome` field
+for field. A stopped load's reply carries it as `outcome`, and each file's committed rows as `files`; the pod collects
+both as a `LoadAnswer` (`collecting_load_answers` now collects `LoadAnswer`s, not ints). The record the hub writes after
+a load stopped carries it beside the unconfirmed file: `EpochChange.unconfirmed_outcome`, read as
+`EpochChange.load_outcome`, passed by the broker through `advance_for_write(unconfirmed_outcome=)`
+(`advance_recording`, `epoch_change_body` and `EpochGenerationSource.advance_with_change` carry it). An outcome that
+does not read whole is read as none, never as a malformed record.
+
+**Fixed:** a load of a table with no delta file that failed with nothing landed still dropped its prefixes and advanced
+the table, so every replica read the prefixes back from L3. When every request's broker answered that nothing of it
+landed (or the request was never sent), nothing is dropped and nothing advanced, counted by
+`threetears_load_failures_nothing_landed_total{table}`. A cancel, a lost reply or a broker naming no outcome still
+drops and advances.
+
+**Fixed:** a pod kept a failed request's delta file only when its broker answered rows committed, so a load whose
+intent record or COMMIT in doubt named the file with 0 rows committed had that file swept, and the writer's confirm of
+it became a recovery by key. The file is now kept while any record may name it: rows committed, a COMMIT in doubt, or
+a file begun. `threetears_load_requests_failed_total{owner="hub"}` now counts a kept file and `owner="hub_none"` a load
+where nothing ran. A file kept although its answer says nothing landed is handed to the orphan sweep once the record
+saying the same is heard, or at once if it was heard first; it used to stay on the volume for ever.
+
+**Fixed:** the writer confirmed every stopped load's file by reading the request's keys from L3 by key, 0 rows
+committed included. A file whose record says nothing landed is now written again empty under its name, marked
+confirmed, reading nothing from L3 or from the file, and handed to the orphan sweep, never to the fold.
+
+**Fixed:** every copy held a stopped load's states and asked the writer every few seconds until it confirmed a file of
+a load that wrote nothing. The registry now applies such a record as no change: nothing applied, dropped or waited
+for, the writer not asked, the volume not read; a wait for the same file under the load's intent record ends too.
+Counted by `collection_unconfirmed_delta_files_landed_nothing_total{table}`.
+
+**Fixed:** the writer's fold never folds such a file and never waits for it, so no full lists it open and no state is
+held back. A writer restarted while the load still ran (its walk read the intent record as the file's newest) lets go
+of the file once a newer record of the same incarnation saying nothing landed is heard; it used to list the file open
+in every full until the log's retention passed the table's states.
+
+**Rolling:** the reply's `outcome` and `files` and the record's `unconfirmed_outcome` are added fields. A pod older
+than this reads only the reply's `row_count`; a reader older than this ignores the record's field and confirms the file
+from L3 as before. A reply or record without them is read as today: any row may have landed. The hub passes
+`unconfirmed_outcome` only when its 3tears takes it. A copy older than this still asks the writer for such a file, and
+a writer of this version confirms it empty without reading L3.
+
+### core: a load the hub answers busy is sent again; a count mismatch names each file
+
+**Added:** `LOAD_FILES_BUSY_ERROR_CODE` (`LOAD_FILES_BUSY`), the hub's answer to an `l3.load_files` request that
+queued on its broker past its whole wait: nothing ran. The pod sends the same request again unchanged after a wait of
+`LOAD_BUSY_FIRST_WAIT_SECONDS` (1 s), doubling to `LOAD_BUSY_MAX_WAIT_SECONDS` (30 s), each logged at WARNING, its waits
+together within the request's own wait; past that it raises as any refusal, its answer saying nothing landed. Rolling: a
+hub before this never answers it; a pod before this raises it as a refused load.
+
+**Changed:** a load answered a success whose row count is not its files' raises `LoadCountMismatchError`, a
+`DataLayerUnavailableError` as before, carrying `declared` and `committed` (each file's rows, in request order),
+`rows` and `files_in_question` (every file when the reply named no file's count).
+
+### core: a failed fold round is tried again from the volume; a failed rebuild keeps the tables it read; an open file holds back only its states
+
+**Fixed:** three failed fold rounds in a row handed every queued table to a recovery by key, an L3 read of every change
+since the full, for a fault of the volume or the worker that the same round gets past once it clears. A failed round now
+keeps its files and is tried again, the same round from the volume, after a wait of 1 s doubling to 60 s (the copy
+follower's `RETRY_WAITS`), or at once on the next commit. Only a file the volume no longer has is handed to a recovery,
+as a lost file, and the round of the rest is tried again without it. The `delta_fold_queue_capped_total` counter and
+the `rounds_failed` why of `delta_fold_recoveries_total` are gone.
+
+**Fixed:** a rebuild of fulls from L3 that failed on one table's read cleared every file it had staged, and the next
+try read every table again. A table read whole before the failure now keeps its files, and the next try publishes it
+without reading it again, while the writer's term, the why it was owed for and the asks applied to it are unchanged.
+
+**Fixed:** a table with any file outside the fold's round (a commit not ended, a failed load's file waiting to be
+confirmed) had no part marked current and was never asked to refold, so one long open file kept every other state's
+part at its version until the table's floor aged past the log's retention and a recovery by key was owed. Now only the
+states that file reaches are held back; the rest are marked current and refolded. A file whose states cannot be read
+still holds back the whole table.
+
+### core: a dead writer's window: its run deleted names each prefix's delete epoch, and a table that failed is tried again after a doubling wait
+
+**Added:** `EpochChange.run_deleted_at`: on the whole-table record of a run deleted that the lost-write backstop
+announces for a dead writer's window, each prefix's newest run marker epoch, one a prefix in its order (L3 hides every
+row under the prefix stamped below it). `advance_recording`, `epoch_change_body` and
+`EpochGenerationSource.advance_with_change` carry it, handed only to a source that takes it; it is refused on any
+record but one of prefixes naming no file and no reason. No follower reads it yet: a copy of a table that opts in to
+delta files still refuses such a record and reloads the table from the next full. The window's whole changes are now
+recorded before its named or bracketed rows. Rolling: a reader before this ignores the field; one that does not read
+whole is read as none.
+
+**Fixed:** a dead writer's window that failed for one table was announced again whole at every pass (every 5 s beat),
+every table of it, each costing every follower a re-read of the window's keys. Now only the tables that failed are
+announced again, after a wait of one beat doubling to 60 s, logged at WARNING. `collection_lost_write_writers{state=
+"stale"}` counts the windows waiting too. The memory of a window announced in part is the recovering process's own: a
+recoverer that takes the lease over announces the window whole once, as before.
+
+### core: a scope epochs read continues a full leg past its cut
+
+**Fixed:** when one leg of `ScopeEpochs`' changed-scopes read filled its half page, both legs were read again from
+their start and the first statement's rows thrown away. Each leg is now continued past the last row the statement read
+of it, the pending leg first.
+
+### core: the registry reads a commit marked complete that names no state as empty; a whole-table note is read once a stretch
+
+**Fixed:** `complete_scopes` answered None (not known, read as the whole table) for a record marked complete that names
+no state, a commit whose delta files hold no row and no delete marker. It answers `()` now, and `WantedFile.scopes` is
+empty: nothing to reload. The writer's lost-file recovery still reads such a record as every state.
+
+**Fixed:** a copy behind on a table whose change notes name a whole-table write read the same notes again at every
+pass, from the same `since`, a bracket that only grew, for the same `notes_whole` answer. The registry now answers a
+pass from the same `since` `notes_whole` with no notes read, says so once at WARNING, and reads again from a new
+`since` or once the table is caught up. `BEHIND_REASONS["notes_whole"]` says what ends it.
+
+### core: a copy reloads only what a lost file, a refused prefix, a lost log or a whole-table note moved
+
+**Fixed:** a covered or lost delta file of a load or a clear reloaded the whole table from the full, since its record
+names no scopes. It now reloads the states its prefixes name, and a refused prefix record does the same; either reloads
+the whole table when a prefix does not name the state column or the key does not hold it.
+
+**Fixed:** a lost file whose commit is known to have written no state (`complete_scopes` empty) sent the table waiting
+for the whole table's full, every state held. It is no longer waited for, and a wait whose states are known and none
+ends with nothing reloaded. A wait past the held cap merged with a lost or covered file's keeps the states it still
+has to name, instead of widening to the whole table.
+
+**Fixed:** a copy whose epoch log was lost reloaded the whole table from the writer's recovered full. It now loads only
+the parts whose file, fingerprint or version differ from those it loaded and has applied since, and reads nothing when
+none differ; any doubt (a key of no known state, a table back filling its start, a table with no state split) reloads
+the table whole. The reload is counted once it lands, as what it reloaded: `collection_whole_reloads_total{why=
+"lost_log"}` for every part, the new `lost_log_parts` for some (their number at WARNING), nothing for none.
+
+**Fixed:** a copy behind on a table whose change notes name a whole-table write stayed behind until a restart. A table
+that starts from the volume now waits for a full holding it at or past the generation it read (the new reload why
+`notes_whole`), asks the writer to fold every state to there (the ask a wait past the held cap makes), and reloads the
+table from it as a lost log's reload does, never from L3; its next catch-up walks the log from the full's version.
+Counted as `notes_whole` or `notes_whole_parts`. A lost log replaces such a wait for a full of an older incarnation.
+
+### core: a copy's failures back off and keep what they finished
+
+**Fixed:** a poke ended a failed pass's retry wait, and every key heard pokes, so under a steady flow of changes a
+failing pass was tried again at once, pass after pass. The wait (1 s doubling to 60 s, `retry_waits`) is now kept,
+poked or not; what is heard meanwhile joins the next pass.
+
+**Fixed:** a reload from the volume that failed was tried again every `poll_seconds` (1 s), staging the table from the
+volume each time. It now waits from the first of `retry_waits` (or `poll_seconds`, the longer), doubling to the
+longest; the status says when it looks again.
+
+**Fixed:** a writer that answered `no_writer` or `failed` to a copy's ask for a file was asked again at every file
+poll, for as long as the wait lasted. Each such answer in a row now doubles the wait before the next ask, from
+`file_poll_seconds` to the longest of `retry_waits`; the file itself is still looked for at every poll.
+
+**Fixed:** a lost stage (`LookupError`) or a delta file staged by name that left the volume made the copy forget every
+table's stage and read every change again. Now only the tables whose stage the backend no longer lists
+(`staged_stages`), or whose staged file is gone, are forgotten; every other table keeps its stage. When nothing names
+what was lost, every stage is forgotten as before.
+
+**Fixed:** a pass that failed mid-read of a table (an L3 timeout, a file error) dropped the table's whole stage,
+earlier passes' included. The pages it finished, each with its keys and rows staged, are now kept with the earlier
+stage, and the next pass reads only the keys not staged. A keys page staged without its rows, or rows staged from files
+after the pages, still drops the stage.
+
+**Changed:** the drift check does not read again a state it found equal to the same part, version and fingerprint,
+until a change, a reload or a start writes the state's rows. Counted as the new `unchanged` outcome of
+`copy_follower_drift_checks_total`.
+
+### core: a copy's start defers settles before its first apply, and plans a part whose runs are not ranges of it as one range
+
+**Fixed:** a start from the volume deferred its settles only after the start returned, so its newest-first steps each
+re-derived pages that the whole settle after the start derives again (cobalt prod 2026-12-03: six steps at 64-68 s
+each, a reports pod 13.5 min to start). The backend is now told before the start's first apply, and the whole settle
+runs once, at a pass after the start.
+
+**Fixed:** one part of a per-run table whose runs are not ranges of it made the whole table load whole, with no newest
+first and no back fill. That part is now planned as one range of all its rows, loaded first; the rest of the table
+loads newest first (`VolumeFulls.part_plan(..., whole=True)`, said at WARNING).
+
+**Added:** INFO lines for a start's timing: a per-run table's start plan (parts, runs, seconds), and an apply's derived
+pages after its settle hooks (hook seconds, page seconds, pages, rows). `test_copy_start_prod_shape` (loop_timing)
+times a start at a reports pod's shape, a tenth of its rows by default (`THREETEARS_PROD_SHAPE_SCALE=full` for all),
+under an 8 GiB memory guard.
+
+### core: a per-scope reload staged under a rule the table no longer has is re-cut, never read again
+
+**Fixed:** a per-scope reload staged under a table's rule that changed meanwhile (the table crossed the tier floor) was
+refused with `ReloadStale` and read again from the volume. The shared copy now applies it under the rule now, as a
+change: the scope values' held rows deleted by key, the staged rows upserted. Cost: the scope values' own held rows,
+read for their keys. `ReloadStale` is no longer raised; it stays for callers that name it.
+
+### ci: pull requests into `release/0.96.x` run the checks
+
+**Changed:** `ci.yml` runs on pull requests into `release/0.96.x`, the 0.96 maintenance line cut from v0.96.5, and
+`web.yml` on pushes to it, as for `develop` and `main`. Hosts need do nothing.
+
 ## v0.96.5 -- 2026-12-02
 
 ### core: a copy starts from a volume that numbers its files above 2**63
