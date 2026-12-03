@@ -6,6 +6,30 @@ packages (bumped in lock-step).
 
 ## Unreleased
 
+### core: the update pass, the fourth stage of file sets that follow a copy (from the reports product)
+
+**New:** `threetears.core.collections.cut_updates`: one claimed cut's next file, written from what moved since its
+listing (the moved keys, the copy's rows of them by key, one version through `FileSetWriter.write_version` with the
+rows lent, `cleared=` the prefixes cleared, `start=`/`reached=` the positions). `UpdatePass` (what a pass reads from:
+pool, log, delta root, list workers, file asks, `sources` with the set's `CutRule`, copy, `wanted`, `data_time`,
+`every` for a set cut whole), `write_cut_update`, `update_cuts` and `update_cut` (each cut claimed by its lease, at
+most `concurrency` at once; `key_prefix=` the caller's lease prefix), `CutUpdate`, `CutWrite`, `Wrote` (written,
+nothing moved, a table cannot advance, no file), `CannotAdvance` and `CannotAdvanceKind` (keys unknown, the copy
+refused the keyed read, a cleared prefix the file-set key cannot say). A table that cannot advance writes nothing of
+any table and nothing in its place; no L3 is read.
+
+`threetears.core.testing.l3_tripwire`: every L3 door rigged to fail loudly in the test's process and in each worker
+(`tripwires`, `install`, `uses`, `touch_l3_job`, `L3TouchedError`). `threetears.core.testing.change_costs`: the
+night's load and the change-cost bounds (`night_load`, `night_pass_job`, `calibrated`, `calibrated_in`,
+`assert_costs_the_change`).
+
+**Consumers (the reports product):** `pod/update_files.py` keeps its `BROWSER_CUTS`, `BROWSER_CUT_LEASE_PREFIX` and
+`update_spec` (its `cut_spec`), and calls `cut_updates` with them: `UpdatePass(sources=` its `moved_source` of each
+definition table `, every=definition.cut == "report")`, `update_cuts(..., key_prefix=BROWSER_CUT_LEASE_PREFIX)`. Its
+tests' `l3_tripwire.py` and the night-load helpers of `test_no_l3_while_making.py` move to the two testing modules.
+
+**Upgrade:** none. Nothing stored changes; the lease keys stay the caller's.
+
 ### core: the cache token's second list of scopes, `item_scopes`
 
 **New:** `threetears.core.http_cache.ITEM_SCOPES_CLAIM` (`"item_scopes"`). A route granted per item (its template
