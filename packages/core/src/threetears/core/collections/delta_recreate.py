@@ -26,11 +26,12 @@ directory flushed, so a reader sees the old file or the whole new one. A file th
 ``present`` and left alone. Requests for one file while it is being recreated wait for that one recreation.
 
 **Exactly the commit's keys** (plan T8, 2026-12-02). A commit too large for one record is several consecutive records
-of the table naming one file (``changed_row_runs``). Whichever of them is asked for, the writer reads the whole run
-from the log by the table's key (:meth:`DeltaRecreator._run_of`: windows of sequences either side of the asked record,
-until a record naming another file), checks the file against every record's keys and rebuilds it from all of them,
-once. So a rebuilt file names exactly the keys and prefixes its commit's records name, whichever record a reader asked
-for, and in whatever order readers ask.
+of the table naming one file (``changed_row_runs``), appended one by one, so another commit's record of the table may
+sit between them. Each names its place among them (``EpochChange.part``, and where the first went). Whichever is asked
+for, the writer reads the rest from the log by the table's key (:meth:`DeltaRecreator._run_of`: between the first and
+the asked record, then windows after it until every part is held), checks the file against every record's keys and
+rebuilds it from all of them, once. So a rebuilt file names exactly the keys and prefixes its commit's records name,
+whichever record a reader asked for, in whatever order readers ask, and whatever was appended between them.
 
 **What a rebuilt file guarantees, and what not.** Its metadata carries the rebuild's time
 (:data:`~threetears.core.collections.delta_files._RECREATED_METADATA`, read as
@@ -44,9 +45,10 @@ plan T8 item 2, is not built): the keys-only read reports each such marker as st
 applies it as before (newest per key, later records over it). A reader taking only the changed KEYS from delta files
 (the reports' browser delta), which decides upsert or delete by whether its own copy holds the key, takes them from a
 rebuilt file as from the original (:func:`~threetears.core.collections.epoch_change.delta_range_keys`), and sends a
-delete of unknown state to every state's cut. Where the log could not show the run's ends (its front is past the epochs
-before the run, or the table's newest epoch cannot be read), the file is rebuilt from the records the log holds and
-marked partial (:attr:`~threetears.core.collections.delta_files.DeltaKeyRows.recreated_partial`): its keys may be
+delete of unknown state to every state's cut. Where the writer could not hold every part of the commit (the log's front
+passed one, its last ones are not appended yet, the log was put back between them, or the records come from a writer
+built before parts, whose run cannot be known whole), the file is rebuilt from the records the log holds and marked
+partial (:attr:`~threetears.core.collections.delta_files.DeltaKeyRows.recreated_partial`): its keys may be
 fewer than the commit's, and that reader treats the table's keys as unknown. A failed load's file confirmed from L3
 (below) is not marked: its keys are the request's own, read from the file.
 
@@ -174,9 +176,9 @@ log = get_logger(__name__)
 #: writer answers ``present`` once the first recreation is done
 _TIMEOUT: Final = timedelta(seconds=60)
 
-#: the first window of the log's sequences read on each side of an asked record for the rest of its commit's records
-#: (:meth:`DeltaRecreator._run_of`), each next window twice the last: a commit's records are appended one after
-#: another, so the first window holds the run's neighbours unless other tables' appends fell between them
+#: the first window of the log's sequences read after an asked record for the rest of its commit's records (and, for a
+#: record naming no place among them, before it) (:meth:`DeltaRecreator._run_of`), each next window twice the last: a
+#: commit's records are appended one after another, so the first window holds them unless other appends fell between
 _RUN_WINDOW: Final = 64
 
 
@@ -188,7 +190,8 @@ class _Run:
     :ivar rows: every key the records name, in the order named
     :ivar prefixes: every key prefix they name, each once
     :ivar keys_unknown: a record of the run lists no keys (a commit too big to list): its keys are only in the file
-    :ivar bounded: the log showed where the run starts and ends; False when it may hold records the log no longer does
+    :ivar bounded: every record of the commit is held (each part, :meth:`DeltaRecreator._run_of`); False when it may
+        lack one
     """
 
     tokens: tuple[str, ...]
@@ -218,6 +221,27 @@ class _Run:
             keys_unknown=any(record.keys_unknown for record in records),
             bounded=bounded,
         )
+
+
+def _take_parts(changes: Sequence[EpochChange], file: str, total: int, found: dict[int, EpochChange]) -> None:
+    """add to ``found`` each record of ``changes`` that is a part of ``file``'s commit of ``total`` records, by its
+    index; the first of an index is kept (a retried append writes the same rows again). A record naming another file,
+    or none, is another commit's, whatever it sits between (:meth:`DeltaRecreator._run_of`).
+
+    :param changes: the table's records, oldest first
+    :ptype changes: Sequence[EpochChange]
+    :param file: the commit's file
+    :ptype file: str
+    :param total: how many records the commit has
+    :ptype total: int
+    :param found: the parts held, by index, added to
+    :ptype found: dict[int, EpochChange]
+    :return: nothing
+    :rtype: None
+    """
+    for change in changes:
+        if change.delta_file == file and change.part is not None and change.part[1] == total:
+            found.setdefault(change.part[0], change)
 
 
 @runtime_checkable
@@ -806,28 +830,35 @@ class DeltaRecreator:
         return _Outcome.RECREATED
 
     async def _run_of(self, table: str, record: EpochChange) -> _Run:
-        """every record of ``record``'s commit that names its file: the run of the table's records next to it, each
-        naming the same file (a commit too large for one record is several consecutive records naming one file,
-        :func:`~threetears.core.collections.epoch_change.changed_row_runs`). Read by the table's key from the epoch log
-        (:meth:`~threetears.core.collections.epoch_change.EpochChangeReader.changes_after`), a window of sequences at a
-        time on each side, each window twice the last, until a record of the table naming another file (or none) is
-        found; never a scan of the log, never L3.
+        """every record of ``record``'s commit that names its file (a commit too large for one record is several
+        naming one file, :func:`~threetears.core.collections.epoch_change.changed_row_runs`), read by the table's key
+        from the epoch log (:meth:`~threetears.core.collections.epoch_change.EpochChangeReader.changes_after`); never a
+        scan of the log, never L3.
 
         Why: the rebuilt file is the commit's, so it must hold every record's keys whichever record a reader asked
         for; rebuilt from the asked record alone, a later ask for the next record renamed the file over with only
         that record's keys, and a reader of the first lost them.
 
-        **Bounded.** The run is known whole when each side ends at a record of the table naming another file, at the
-        table's newest epoch (forwards), or at the start of the log's incarnation (backwards). It is not when the log
-        no longer holds the epochs before it (its front passed them: the run may have begun there) or the table's
-        newest epoch cannot be read; the rebuild then holds the keys of the records the log holds and says it is
-        partial.
+        **Found by its parts, whatever sits between.** The commit's records are appended one by one with no lock on
+        the table (:meth:`threetears.epoch.generation.EpochGenerationSource.advance_with_change`), so another commit's
+        record of the table (another writer's, or a load's intent) may land between two of them. Each record names
+        its place among them (:attr:`~threetears.core.collections.epoch_change.EpochChange.part`, ``(index,
+        count)``), and each later one where the first went (``part_from``): the earlier parts are read between
+        ``part_from`` and the asked record, the later ones a window at a time after it, each window twice the last,
+        until every index is held or the table's newest epoch is reached. The run is whole (``bounded``) exactly when
+        every index is held; otherwise (the log no longer holds a part, the commit's last records are not appended
+        yet, or the log was put back between them) the rebuild holds the parts found and says it is partial.
+
+        **A record from a writer built before parts** names no place: its run is gathered as before, the
+        neighbouring records of the table naming its file until one names another (:meth:`_run_before`,
+        :meth:`_run_after`), and is never known whole, since a concurrent commit's record may have stopped the walk
+        short: the rebuild says it is partial.
 
         :param table: the table
         :ptype table: str
         :param record: the asked record
         :ptype record: EpochChange
-        :return: the run, oldest first
+        :return: the run, oldest first (by part, for a record naming its place)
         :rtype: _Run
         """
         file = record.delta_file
@@ -835,15 +866,62 @@ class DeltaRecreator:
         if file is None or not count.isdigit():
             return _Run.of((record,), bounded=False)
         seq = int(count)
-        before, back = await self._run_before(table, file, incarnation, seq)
-        after, forth = await self._run_after(table, file, incarnation, seq)
-        return _Run.of((*before, record, *after), bounded=back and forth)
+        if record.part is None:
+            before, _ = await self._run_before(table, file, incarnation, seq)
+            after, _ = await self._run_after(table, file, incarnation, seq)
+            return _Run.of((*before, record, *after), bounded=False)
+        index, total = record.part
+        found: dict[int, EpochChange] = {index: record}
+        first = record.part_from
+        if index > 0 and first is not None and first < seq:
+            walk = await self._changes.changes_after(table, f"{incarnation}:{first - 1}", f"{incarnation}:{seq - 1}")
+            _take_parts(walk.changes, file, total, found)
+        if len(found) < total:
+            await self._parts_after(table, file, total, incarnation, seq, found)
+        return _Run.of(tuple(found[part] for part in sorted(found)), bounded=len(found) == total)
+
+    async def _parts_after(
+        self, table: str, file: str, total: int, incarnation: str, seq: int, found: dict[int, EpochChange]
+    ) -> None:
+        """add to ``found`` the parts of ``file``'s commit after ``seq``, a window of the table's records at a time,
+        each twice the last, until every one of ``total`` is held or the table's newest epoch is reached
+        (:meth:`_run_of`).
+
+        :param table: the table
+        :ptype table: str
+        :param file: the commit's file
+        :ptype file: str
+        :param total: how many records the commit has
+        :ptype total: int
+        :param incarnation: the log's incarnation
+        :ptype incarnation: str
+        :param seq: the asked record's sequence
+        :ptype seq: int
+        :param found: the parts held, by index, added to
+        :ptype found: dict[int, EpochChange]
+        :return: nothing
+        :rtype: None
+        """
+        heads = self._generations if self._generations is not None else self._changes
+        if not isinstance(heads, _Heads):
+            return
+        head_incarnation, _, head_count = (await heads.current(table)).rpartition(":")
+        if head_incarnation != incarnation or not head_count.isdigit():
+            # another incarnation's head (the log was put back since): the rest cannot be read in this one
+            return
+        low, head, width = seq, int(head_count), _RUN_WINDOW
+        while low < head and len(found) < total:
+            high = min(head, low + width)
+            walk = await self._changes.changes_after(table, f"{incarnation}:{low}", f"{incarnation}:{high}")
+            _take_parts(walk.changes, file, total, found)
+            low, width = high, width * 2
 
     async def _run_before(
         self, table: str, file: str, incarnation: str, seq: int
     ) -> tuple[tuple[EpochChange, ...], bool]:
-        """the records of the table just before ``seq`` naming ``file``, oldest first, and whether the run's start
-        was found (:meth:`_run_of`).
+        """the records of the table just before ``seq`` naming ``file``, oldest first, and whether a record naming
+        another file (or the incarnation's start) was reached: for a record naming no place among its commit's
+        (:meth:`_run_of`).
 
         :param table: the table
         :ptype table: str
@@ -875,8 +953,9 @@ class DeltaRecreator:
     async def _run_after(
         self, table: str, file: str, incarnation: str, seq: int
     ) -> tuple[tuple[EpochChange, ...], bool]:
-        """the records of the table just after ``seq`` naming ``file``, oldest first, and whether the run's end was
-        found (:meth:`_run_of`): up to the table's newest epoch, read from the generations (or the log itself).
+        """the records of the table just after ``seq`` naming ``file``, oldest first, and whether a record naming
+        another file (or the table's newest epoch) was reached: for a record naming no place among its commit's
+        (:meth:`_run_of`). Up to the table's newest epoch, read from the generations (or the log itself).
 
         :param table: the table
         :ptype table: str

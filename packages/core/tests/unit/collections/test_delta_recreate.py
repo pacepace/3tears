@@ -24,7 +24,7 @@ import asyncio
 import gc
 import hashlib
 import json
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -189,7 +189,9 @@ class _L3:
 
 
 class _Log:
-    """each table's write generation and its change records, each naming its commit's delta file."""
+    """each table's write generation and its change records, each naming its commit's delta file and, as the log's
+    writer names it, its place among its commit's records naming it (a one-record commit's ``(0, 1)``; a split one's
+    from :meth:`split`). ``legacy`` writes a record as a writer built before parts did: naming no place."""
 
     def __init__(self) -> None:
         self.counts: dict[str, int] = {_RESULTS: 0, _TALLIES: 0}
@@ -202,15 +204,64 @@ class _Log:
     async def current(self, table: str) -> str:
         return self._token(table, self.counts[table])
 
-    def commit(self, table: str, keys: Sequence[tuple[str, int]], delta_file: str | None) -> str:
-        return self._record(table, rows=[ChangedRow(ids=[s, str(g)]) for s, g in keys], delta_file=delta_file)
+    def commit(
+        self,
+        table: str,
+        keys: Sequence[tuple[str, int]],
+        delta_file: str | None,
+        *,
+        legacy: bool = False,
+        part: tuple[int, int] | None = None,
+        part_from: int | None = None,
+    ) -> str:
+        if part is None and delta_file is not None and not legacy:
+            part = (0, 1)
+        return self._record(
+            table,
+            rows=[ChangedRow(ids=[s, str(g)]) for s, g in keys],
+            delta_file=delta_file,
+            part=part,
+            part_from=part_from,
+        )
+
+    def split(self, table: str, records: Sequence[Sequence[tuple[str, int]]], delta_file: str) -> Iterator[str]:
+        """one commit's records naming ``delta_file``, one per item of ``records``, as the log's writer appends them:
+        each naming its place, a later one where the first went. Yields each record's epoch as it is appended, so a
+        caller appends other records between them."""
+        first = None
+        for index, keys in enumerate(records):
+            token = self.commit(
+                table, keys, delta_file, part=(index, len(records)), part_from=None if first is None else first
+            )
+            if first is None:
+                first = int(token.rpartition(":")[2])
+            yield token
 
     def too_large(self, table: str, delta_file: str) -> str:
-        return self._record(table, keys_unknown=True, noted_between=(_BORN, _BORN), delta_file=delta_file, rows=[])
+        return self._record(
+            table, keys_unknown=True, noted_between=(_BORN, _BORN), delta_file=delta_file, rows=[], part=(0, 1)
+        )
 
     def cleared(self, table: str, prefixes: Sequence[Mapping[str, str]], delta_file: str) -> str:
         return self._record(
-            table, whole_table=True, rows=[], prefixes=[dict(prefix) for prefix in prefixes], delta_file=delta_file
+            table,
+            whole_table=True,
+            rows=[],
+            prefixes=[dict(prefix) for prefix in prefixes],
+            delta_file=delta_file,
+            part=(0, 1),
+        )
+
+    def intent(self, table: str, prefixes: Sequence[Mapping[str, str]], delta_file: str, writer: str) -> str:
+        """a load's intent record: its file named unconfirmed, beside its loading writer's beat."""
+        return self._record(
+            table,
+            whole_table=True,
+            prefixes=[dict(prefix) for prefix in prefixes],
+            delta_file=delta_file,
+            delta_file_unconfirmed=True,
+            unconfirmed_writer=writer,
+            part=(0, 1),
         )
 
     def _record(self, table: str, **fields: Any) -> str:
@@ -874,7 +925,7 @@ async def test_a_recreated_file_of_a_commit_split_over_records_names_every_recor
     original = _save(_volume, _RESULTS, "split", rows)
     after = _save(_volume, _RESULTS, "after", [_row("VA", 9, 19)])
     world.log.commit(_RESULTS, [("VA", 8)], before)
-    epochs = [world.log.commit(_RESULTS, [("VA", geo)], original) for geo in (1, 2, 3)]
+    epochs = list(world.log.split(_RESULTS, [[("VA", geo)] for geo in (1, 2, 3)], original))
     world.log.commit(_RESULTS, [("VA", 9)], after)
     (_volume / original).unlink()
     union = [{"state": "VA", "geo_id": geo, "_3tears_deleted": False} for geo in (1, 2, 3)]
@@ -920,13 +971,117 @@ async def test_a_split_commit_whose_first_records_the_log_no_longer_holds_is_reb
     recreator = DeltaRecreator(_tables(), _L3(db), log, page_size=50)
     db.insert(_RESULTS, [_row("VA", 1, 11), _row("VA", 2, 12), _row("VA", 3, 13)])
     original = _save(_volume, _RESULTS, "front", [_row("VA", 1, 11), _row("VA", 2, 12), _row("VA", 3, 13)])
-    for geo in (1, 2, 3):
-        log.commit(_RESULTS, [("VA", geo)], original)  # VA 1's record is past the front
+    # VA 1's record is past the front
+    assert list(log.split(_RESULTS, [[("VA", geo)] for geo in (1, 2, 3)], original))[-1] == f"{_RESULTS}-inc:3"
     (_volume / original).unlink()
     assert await recreator.recreate(_RESULTS, original, f"{_RESULTS}-inc:3") == "recreated"
     assert [row["geo_id"] for row in _moved(_volume / original)[0]] == [2, 3]
     read = delta_files.read_delta_key_rows(_volume / original, state_column="state")
     assert read.recreated and read.recreated_partial
+
+
+class _CountedLog(_Log):
+    """a log that counts the records each walk of a table reads."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.walked = 0
+
+    async def changes_after(self, table_name: str, after: str, upto: str) -> EpochWalk:
+        walk = await super().changes_after(table_name, after, upto)
+        self.walked += len(walk.changes)
+        return walk
+
+
+def _recreator_over(log: _Log) -> tuple[DeltaRecreator, _Db]:
+    db = _Db()
+    return DeltaRecreator(_tables(), _L3(db), log, page_size=50), db
+
+
+@pytest.mark.parametrize("asked", [0, 1, 2])
+async def test_a_split_commit_with_other_commits_records_between_its_own_is_rebuilt_whole_whichever_is_asked(
+    _volume: Path, asked: int
+) -> None:
+    """Flips if another commit's records of the table appended between a split commit's records (two commits of the
+    table appended at once interleave: nothing holds a table's appends together) stop the walk for the commit's
+    records short, so the rebuilt file lacks the records past them and is still reported whole. Here a commit naming
+    another file, one naming none and a load's intent naming yet another sit between each of the commit's records;
+    whichever record is asked, the file names all three records' keys, none of the others', and is not partial."""
+    log = _Log()
+    recreator, db = _recreator_over(log)
+    rows = [_row("VA", 1, 11), _row("VA", 2, 12), _row("VA", 3, 13)]
+    db.insert(_RESULTS, [*rows, _row("VA", 8, 18), _row("VA", 9, 19)])
+    original = _save(_volume, _RESULTS, "split", rows)
+    other = _save(_volume, _RESULTS, "other", [_row("VA", 8, 18)])
+    intent = _save(_volume, _RESULTS, "intent", [_row("VA", 9, 19)])
+    epochs = []
+    for epoch in log.split(_RESULTS, [[("VA", geo)] for geo in (1, 2, 3)], original):
+        epochs.append(epoch)
+        log.commit(_RESULTS, [("VA", 8)], other)
+        log.commit(_RESULTS, [("VA", 9)], None)
+        log.intent(_RESULTS, [{"state": "VA"}], intent, "writer-beat")
+    (_volume / original).unlink()
+    assert await recreator.recreate(_RESULTS, original, epochs[asked]) == "recreated"
+    assert [row["geo_id"] for row in _moved(_volume / original)[0]] == [1, 2, 3]
+    read = delta_files.read_delta_key_rows(_volume / original, state_column="state")
+    assert read.recreated and not read.recreated_partial
+
+
+async def test_a_split_commit_whose_last_records_are_not_appended_yet_is_rebuilt_from_those_there_marked_partial(
+    _volume: Path,
+) -> None:
+    """Flips if a commit whose later records the log does not hold yet (its writer is still appending them, or its
+    append failed and the ledger's retry has not landed) is rebuilt as if whole: the table's newest epoch is reached
+    with a part missing, so the file holds the parts found and says partial."""
+    log = _Log()
+    recreator, db = _recreator_over(log)
+    db.insert(_RESULTS, [_row("VA", 1, 11), _row("VA", 2, 12), _row("VA", 3, 13)])
+    original = _save(_volume, _RESULTS, "unfinished", [_row("VA", 1, 11), _row("VA", 2, 12), _row("VA", 3, 13)])
+    appending = log.split(_RESULTS, [[("VA", geo)] for geo in (1, 2, 3)], original)
+    first, _second = next(appending), next(appending)
+    log.commit(_RESULTS, [("VA", 8)], None)
+    (_volume / original).unlink()
+    assert await recreator.recreate(_RESULTS, original, first) == "recreated"
+    assert [row["geo_id"] for row in _moved(_volume / original)[0]] == [1, 2]
+    read = delta_files.read_delta_key_rows(_volume / original, state_column="state")
+    assert read.recreated and read.recreated_partial
+
+
+async def test_a_split_commit_from_a_writer_built_before_parts_is_rebuilt_from_its_neighbours_marked_partial(
+    _volume: Path,
+) -> None:
+    """Flips if records naming no place among their commit's (a writer built before parts) are rebuilt as if the run
+    were known whole: a concurrent commit's record between them would have stopped the walk short, unseen. The
+    neighbouring records naming the file are still gathered (so a later ask does not rename the file over with fewer
+    keys), and the file says partial."""
+    log = _Log()
+    recreator, db = _recreator_over(log)
+    db.insert(_RESULTS, [_row("VA", 1, 11), _row("VA", 2, 12), _row("VA", 3, 13)])
+    original = _save(_volume, _RESULTS, "legacy", [_row("VA", 1, 11), _row("VA", 2, 12), _row("VA", 3, 13)])
+    epochs = [log.commit(_RESULTS, [("VA", geo)], original, legacy=True) for geo in (1, 2, 3)]
+    (_volume / original).unlink()
+    assert await recreator.recreate(_RESULTS, original, epochs[1]) == "recreated"
+    assert [row["geo_id"] for row in _moved(_volume / original)[0]] == [1, 2, 3]
+    read = delta_files.read_delta_key_rows(_volume / original, state_column="state")
+    assert read.recreated and read.recreated_partial
+
+
+async def test_a_one_record_commit_is_rebuilt_whole_reading_no_other_record(_volume: Path) -> None:
+    """Flips if a commit of one record (``part`` ``(0, 1)``) sends the writer walking the table's records for parts
+    that do not exist: the rebuild's work is the commit's, and it is whole."""
+    log = _CountedLog()
+    recreator, db = _recreator_over(log)
+    db.insert(_RESULTS, [_row("VA", 1, 11), _row("VA", 8, 18)])
+    original = _save(_volume, _RESULTS, "single", [_row("VA", 1, 11)])
+    log.commit(_RESULTS, [("VA", 8)], None)
+    epoch = log.commit(_RESULTS, [("VA", 1)], original)
+    log.commit(_RESULTS, [("VA", 8)], None)
+    (_volume / original).unlink()
+    assert await recreator.recreate(_RESULTS, original, epoch) == "recreated"
+    assert log.walked == 0
+    read = delta_files.read_delta_key_rows(_volume / original, state_column="state")
+    assert read.recreated and not read.recreated_partial
+    assert [row["geo_id"] for row in _moved(_volume / original)[0]] == [1]
 
 
 async def test_a_reader_asking_for_a_named_file_hears_it_rebuilt_or_exactly_why_not_and_starts_no_recovery(

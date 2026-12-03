@@ -132,6 +132,7 @@ __all__ = [
     "EpochQuiet",
     "EpochWalk",
     "epoch_change_body",
+    "epoch_body_from",
     "keyed_record_form",
     "read_epoch_change_body",
     "read_logged_epoch_change",
@@ -347,6 +348,17 @@ class EpochChange(BaseModel):
         other write, ``broker_generation.cleanup_mix_refusal``), and a gate fed by the change log
         (``LoadGate.from_change_log``) does not hear it as a load. ``None`` for every other write, and from
         a writer built before the field
+    :ivar part: on every record of a commit that names a delta file, ``(index, count)``: this record is the commit's
+        ``index``-th of ``count`` records naming that file (a commit too large for one record is several,
+        :func:`changed_row_runs`). The commit's records are appended one by one, and a concurrent commit's record of
+        the table may land between them, so a reader gathering a commit's records (the writer rebuilding its file,
+        :meth:`~threetears.core.collections.delta_recreate.DeltaRecreator._run_of`) knows it has them all when it holds
+        every index, whatever sits between. ``None`` from a writer built before the field, whose run cannot be known
+        whole
+    :ivar part_from: beside :attr:`part` on every record of the commit but its first, the log sequence the first was
+        appended at, in the record's own incarnation: the commit's earlier records lie at or after it, so a reader
+        finds them by key between it and this record, never walking further back. ``None`` on the first record, a
+        commit of one record, and from a writer built before the field
     """
 
     table: str
@@ -365,6 +377,8 @@ class EpochChange(BaseModel):
     unconfirmed_writer: str | None = None
     s_min: int | None = None
     cleanup_floor: int | None = None
+    part: tuple[int, int] | None = None
+    part_from: int | None = None
 
     @model_validator(mode="after")
     def _names_its_reach(self) -> EpochChange:
@@ -393,6 +407,7 @@ class EpochChange(BaseModel):
         _check_unconfirmed_writer(self.unconfirmed_writer, self.delta_file if self.delta_file_unconfirmed else None)
         _check_s_min(self.s_min)
         _check_cleanup_floor(self.cleanup_floor)
+        _check_part(self.part, self.part_from, named_file=self.delta_file is not None)
         return self
 
 
@@ -407,6 +422,35 @@ def _check_s_min(s_min: int | None) -> None:
     """
     if s_min is not None and not 0 < s_min < 1 << 63:
         raise ValueError(f"a record's s_min is a row epoch, a positive BIGINT: got {s_min}")
+
+
+def _check_part(part: tuple[int, int] | None, part_from: int | None, *, named_file: bool) -> None:
+    """refuse a :attr:`EpochChange.part` that is no place among a commit's records, or one on a record naming no file;
+    and a :attr:`EpochChange.part_from` that is no log sequence, or on a record that is not a later part.
+
+    :param part: ``(index, count)``, or None
+    :ptype part: tuple[int, int] | None
+    :param part_from: the commit's first record's sequence, or None
+    :ptype part_from: int | None
+    :param named_file: the record names a delta file (confirmed or not)
+    :ptype named_file: bool
+    :return: nothing
+    :rtype: None
+    :raises ValueError: when it is refused
+    """
+    if part is not None:
+        index, count = part
+        if not named_file:
+            raise ValueError(
+                "a record's part is its place among its commit's records naming one delta file: it names one"
+            )
+        if not 0 <= index < count:
+            raise ValueError(f"a record's part is (index, count) with 0 <= index < count: got {part}")
+    if part_from is not None:
+        if part is None or part[0] == 0:
+            raise ValueError("a record names its commit's first record's sequence only as a later part of the commit")
+        if part_from < 1:
+            raise ValueError(f"a record's part_from is a log sequence, at least 1: got {part_from}")
 
 
 def _check_cleanup_floor(floor: int | None) -> None:
@@ -1555,6 +1599,13 @@ class _EpochBody(BaseModel):
     #: on a record of quiet-time cleanup's own delete, the floor it was worked out against; after s_min, so a keyed
     #: record's form (cut from a record naming none) is unchanged, and a reader built before it ignores it
     cleanup_floor: int | None = None
+    #: on a record naming a delta file, its place among its commit's records naming it (:attr:`EpochChange.part`);
+    #: after cleanup_floor, so a keyed record's form (cut from a record naming no file) is unchanged, and a reader
+    #: built before it ignores it
+    part: tuple[int, int] | None = None
+    #: last of all: a later part's first record's sequence (:attr:`EpochChange.part_from`), added to a body already
+    #: made once that record is appended (:func:`epoch_body_from`)
+    part_from: int | None = None
 
 
 def epoch_change_body(
@@ -1573,6 +1624,7 @@ def epoch_change_body(
     unconfirmed_writer: str | None = None,
     s_min: int | None = None,
     cleanup_floor: int | None = None,
+    part: tuple[int, int] | None = None,
 ) -> bytes:
     """the stored form of a change for a log whose sequence is the epoch, so the record carries no token.
 
@@ -1613,6 +1665,10 @@ def epoch_change_body(
     :param cleanup_floor: for a record of quiet-time cleanup's own delete, its floor (:attr:`EpochChange
         .cleanup_floor`); ``None`` for any other write
     :ptype cleanup_floor: int | None
+    :param part: on a record naming a delta file, ``(index, count)`` among its commit's records naming it
+        (:attr:`EpochChange.part`); a later part's ``part_from`` is added once the first is appended
+        (:func:`epoch_body_from`). ``None`` names none
+    :ptype part: tuple[int, int] | None
     :return: the stored body
     :rtype: bytes
     :raises ValueError: when ``keys_unknown`` is set with rows, a partition with either, or a delta file name that is
@@ -1633,6 +1689,7 @@ def epoch_change_body(
     _check_unconfirmed_writer(unconfirmed_writer, unconfirmed_delta_file)
     _check_s_min(s_min)
     _check_cleanup_floor(cleanup_floor)
+    _check_part(part, None, named_file=delta_file is not None or unconfirmed_delta_file is not None)
     body = _EpochBody(
         table=table_name,
         whole_table=rows is None and not keys_unknown,
@@ -1649,10 +1706,36 @@ def epoch_change_body(
         unconfirmed_writer=unconfirmed_writer,
         s_min=s_min,
         cleanup_floor=cleanup_floor,
+        part=part,
     )
     stored = body.model_dump_json(exclude_none=True).encode("utf-8")
     carries_values = rows is not None and any(row.value is not None for row in rows)
     return stored if carries_values else _within_bound(stored, table_name)
+
+
+#: the stored body's last field, a later part's first record's sequence (:attr:`EpochChange.part_from`)
+_PART_FROM_FIELD: Final = b',"part_from":'
+
+
+def epoch_body_from(body: bytes, first: int) -> bytes:
+    """``body`` (:func:`epoch_change_body`'s, a later part of its commit) naming the sequence its commit's first record
+    was appended at (:attr:`EpochChange.part_from`): known only once that record is appended, after every body was
+    made and checked, so added as the body's last field (:class:`_EpochBody` orders it last), not by making the body
+    again. The few bytes it adds are within the record overhead every row run keeps free (:func:`changed_row_runs`).
+
+    :param body: a stored body naming a later part (``part`` with index above 0) and no ``part_from``
+    :ptype body: bytes
+    :param first: the first record's log sequence
+    :ptype first: int
+    :return: the body naming it
+    :rtype: bytes
+    :raises ValueError: when ``first`` is no sequence, or ``body`` is not a JSON object or names one already
+    """
+    if first < 1:
+        raise ValueError(f"a record's part_from is a log sequence, at least 1: got {first}")
+    if not body.endswith(b"}") or _PART_FROM_FIELD in body:
+        raise ValueError("a later part's body is a stored record naming no part_from yet")
+    return body[:-1] + _PART_FROM_FIELD + str(first).encode() + b"}"
 
 
 @dataclass(frozen=True, slots=True)
@@ -1751,6 +1834,8 @@ def read_epoch_change_body(raw: bytes, table_name: str, token: str) -> EpochChan
             unconfirmed_writer=body.unconfirmed_writer,
             s_min=body.s_min,
             cleanup_floor=body.cleanup_floor,
+            part=body.part,
+            part_from=body.part_from,
         )
         if body.unconfirmed_delta_file is not None and body.delta_file is not None:
             raise ValueError("a record names a delta file confirmed or unconfirmed, never both")

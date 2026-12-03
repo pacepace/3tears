@@ -63,6 +63,7 @@ from threetears.core.collections.epoch_change import (
     EpochWalk,
     changed_row_runs,
     check_change_form,
+    epoch_body_from,
     epoch_change_body,
     read_epoch_change_body,
     read_logged_epoch_change,
@@ -1235,6 +1236,7 @@ class EpochGenerationSource(_ChangeLogReading):
         if tenant is not None and rows:
             rows = [row if row.tenant is not None else row.model_copy(update={"tenant": tenant}) for row in rows]
         # each tenant's rows under its own key; a rowless record under the write's tenant, else ``_all``
+        named_file = delta_file is not None or unconfirmed_delta_file is not None
         bodies: list[tuple[str | None, bytes]]
         if rows is None or not rows:
             bodies = [
@@ -1255,10 +1257,15 @@ class EpochGenerationSource(_ChangeLogReading):
                         unconfirmed_writer=unconfirmed_writer,
                         s_min=s_min,
                         cleanup_floor=cleanup_floor,
+                        part=(0, 1) if named_file else None,
                     ),
                 )
             ]
         else:
+            runs = [(tenant, run) for tenant, group in _by_tenant(rows) for run in changed_row_runs(table_name, group)]
+            # every record naming the commit's file says its place among them (EpochChange.part): another commit's
+            # record of the table may be appended between two of them, so the writer rebuilding the file knows it
+            # holds the whole commit by its indexes, never by where the records sit
             bodies = [
                 (
                     tenant,
@@ -1269,16 +1276,20 @@ class EpochGenerationSource(_ChangeLogReading):
                         delta_file=delta_file,
                         s_min=s_min,
                         cleanup_floor=cleanup_floor,
+                        part=(index, len(runs)) if named_file else None,
                     ),
                 )
-                for tenant, group in _by_tenant(rows)
-                for run in changed_row_runs(table_name, group)
+                for index, (tenant, run) in enumerate(runs)
             ]
         if any(owner is None for owner, _ in bodies):
             _note_untenanted(table_name)
         state = self._declared or await self._declare()
         seq = 0
-        for owner, body in bodies:
+        first: int | None = None
+        for owner, stored in bodies:
+            # a later part names where its commit's first record went (EpochChange.part_from): a reader finds the
+            # commit's earlier records between the two by key
+            body = stored if first is None else epoch_body_from(stored, first)
             try:
                 seq = await self._append(table_name, body, owner)
             except KvBucketNotFoundError:
@@ -1289,6 +1300,8 @@ class EpochGenerationSource(_ChangeLogReading):
                     raise GenerationUnavailableError(
                         f"the epoch change log vanished as {table_name!r} advanced"
                     ) from exc
+            if first is None and named_file and len(bodies) > 1:
+                first = seq
         # the log this source last declared may have been put back since by another process (the keeper's
         # restore, under a new incarnation): the append landed in whichever log is there now, so its token
         # names that log's incarnation, read after the append
