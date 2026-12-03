@@ -160,6 +160,7 @@ __all__ = [
     "MappedVersion",
     "Parts",
     "PiecedSlot",
+    "SegmentGoneError",
     "SegmentSlot",
     "SharedArrowFullError",
     "SharedArrowPool",
@@ -395,6 +396,13 @@ def epochs_version(epochs: Mapping[str, int]) -> str:
 class SharedArrowFullError(RuntimeError):
     """a write or a reservation would pass the bytes it may take (the store's, or its own bound); nothing of it was
     kept."""
+
+
+class SegmentGoneError(LookupError):
+    """a lent result (:class:`SegmentTables`) closed by its lender and its files removed before the worker mapped it:
+    the lender broke the lending's lifetime rule (keep the result open until the job has its answer). A
+    ``LookupError``, as a hand-off released too soon is, so a caller catching that still does; typed, so a job over
+    lent tables tells a lender gone from anything else it looks up, and it crosses the pool as itself."""
 
 
 def _locked(path: Path, operation: int, lock_file: str = _LOCK_FILE, *, verify: bool = True) -> int | None:
@@ -2700,7 +2708,7 @@ class SegmentTables:
     up the result, and it closes it as ever. The worker holds the result's shared lock while it maps the tables
     (:meth:`mapped`), so a close of the result meanwhile (its caller cancelled) leaves the files until the worker lets
     go, and the first sweep after removes them. A result closed before the worker maps it is gone to the worker
-    (``LookupError``), as a hand-off released too soon is.
+    (:class:`SegmentGoneError`, a ``LookupError``), as a hand-off released too soon is.
 
     :ivar root: the store's directory
     :ivar slot_id: the result's slot
@@ -2717,16 +2725,19 @@ class SegmentTables:
 
         :return: the mapped tables
         :rtype: MappedTables
-        :raises LookupError: when the result is gone (closed and swept before the worker mapped it)
+        :raises SegmentGoneError: when the result is gone (closed and swept before the worker mapped it)
         :raises KeyError: when a lent table is not in it
         """
         _require_arrow()
         path = Path(self.root) / _SEGMENTS_DIR / _valid_name(self.slot_id, "slot")
         try:
             mapped = MappedTables(self.slot_id, path, lock=True, only=frozenset(self.tables))
-        except FileNotFoundError as exc:
-            # its lock taken as a sweep renamed it away: gone all the same
-            raise LookupError(f"shared Arrow result {self.slot_id!r} is gone") from exc
+        except (FileNotFoundError, LookupError) as exc:
+            # its directory removed (LookupError: no lock to take), or its lock taken as a sweep renamed it away:
+            # gone all the same, and said as the lender's, typed
+            raise SegmentGoneError(
+                f"shared Arrow result {self.slot_id!r} is gone: its lender closed it before this job mapped it"
+            ) from exc
         missing = sorted(set(self.tables) - set(mapped.tables))
         if missing:
             mapped.close()
@@ -3270,6 +3281,9 @@ class SharedArrowStore:
         #: each written hand-off's bytes, counted once as its write ends, until its files are gone (a publish's room)
         self._handed_bytes: Mapping[str, int] = EMPTY
         self._handoffs_made = 0
+        #: the bytes every hand-off made wrote, summed: what serving processes copied into shared memory to hand jobs
+        #: their tables (a lent table costs none, :class:`SegmentTables`), read by :meth:`status`
+        self._handoff_bytes_made = 0
         self._published = 0
         self._retired = 0
         self._refused = 0
@@ -3484,6 +3498,8 @@ class SharedArrowStore:
             # in the directory: the open ones, and those released that a worker still maps
             "handoffs_held": held_handoffs,
             "handoffs_made": self._handoffs_made,
+            # the bytes those hand-offs wrote, summed: what handing jobs their tables copied (lending copies none)
+            "handoff_bytes_made": self._handoff_bytes_made,
             "held_bytes": held_bytes,
             # of held_bytes, what superseded versions held only by idle workers hold (EVICTABLE), and the rest (KEEP)
             "evictable_bytes": evictable,
@@ -3995,6 +4011,7 @@ class SharedArrowStore:
             self._handed = self._handed | {handoff_id}
             self._handed_bytes = with_entries(self._handed_bytes, {handoff_id: written})
             self._handoffs_made += 1
+            self._handoff_bytes_made += written
         return HandedTables(root=str(self._root), handoff_id=handoff_id, tables=tuple(tables), nbytes=written)
 
     def release(self, handed: HandedTables) -> None:
