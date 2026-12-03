@@ -32,7 +32,8 @@ import signal
 import subprocess
 import threading
 import time
-from collections.abc import Iterator, Sequence
+from collections.abc import Callable, Iterator, Sequence
+from functools import partial
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -215,10 +216,10 @@ def _plain_rows(name: str, per_state: int, state: int) -> Any:
 
 def _full(volume: Path) -> dict[str, int]:
     """the full at prod's shape, a part a state of each table; blocking (the test's setup). Each table's rows."""
-    makers = {
+    makers: dict[str, Callable[[int], Any]] = {
         _LSF: _lsf_rows,
-        **{name: (lambda s, n=name, r=runs, p=per: _feed_rows(n, r, p, s)) for name, runs, per in _FEEDS},
-        **{name: (lambda s, n=name, p=per: _plain_rows(n, p, s)) for name, per in _PLAIN},
+        **{name: partial(_feed_rows, name, runs, per) for name, runs, per in _FEEDS},
+        **{name: partial(_plain_rows, name, per) for name, per in _PLAIN},
     }
     tables = {}
     counts = {}
