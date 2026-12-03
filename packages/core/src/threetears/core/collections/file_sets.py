@@ -54,12 +54,15 @@ from typing import Any, Final
 from threetears.core.collections.file_set_files import (
     DATA_TIME_KEY,
     DELETED_COLUMN,
+    FileSetPositions,
     LentRows,
     MergeKind,
+    PositionPairs,
     TablePlan,
     file_set_dir,
     file_set_gzip_path,
     file_set_time,
+    read_live_positions,
     read_live_record,
     read_record_at,
     read_version_record,
@@ -78,6 +81,7 @@ except ImportError:  # NOSILENT: the arrow extra is optional; a file set refuses
     _PYARROW = False
 
 __all__ = [
+    "FileSetPositions",
     "FileSetSpec",
     "FileSetTable",
     "FileSetVersion",
@@ -93,6 +97,12 @@ _FAN_OUT: Final = 10
 _FULL_SHARE: Final = 0.5
 #: the columns no declared table may carry: the delete marker is the writer's, the most-recent flag the browser's
 _RESERVED: Final = frozenset({DELETED_COLUMN, "most_recent_ind"})
+#: the most sources one file's positions name, and the most characters a source's name or a position has. Why: the
+#: positions ride in every file's entry of ``live.json``, which every reader of a set fetches (a chain is up to about
+#: 20 files), so they are bounded like the rest of it: a reports cut has a few pipeline tables, each position
+#: ``{incarnation}:{N}`` about 60 characters, far inside both. A caller past them is passing data, not positions.
+_POSITIONS_MAX: Final = 64
+_POSITION_TEXT_MAX: Final = 128
 
 
 @dataclass(frozen=True, slots=True)
@@ -219,6 +229,8 @@ class FileSetVersion:
         (:meth:`FileSetWriter.write_first`) last in both once one is written for the version
     :ivar data_time: the time of the version's data, UTC (``data_time`` in the record and its live chain); None for a
         record written before times were recorded
+    :ivar positions: the source positions the version starts from and reaches, as its writer gave them (each file in
+        ``written`` and the live chain carries its own, :meth:`FileSetPositions.of`); both None when not recorded
     """
 
     version: int
@@ -226,6 +238,7 @@ class FileSetVersion:
     written: tuple[Mapping[str, Any], ...]
     live: Mapping[str, Any]
     data_time: datetime | None = None
+    positions: FileSetPositions = field(default_factory=FileSetPositions)
 
     @classmethod
     def decode(cls, raw: str) -> FileSetVersion:
@@ -245,6 +258,7 @@ class FileSetVersion:
             written=tuple(body["written"]),
             live=body["live"],
             data_time=None if held is None else datetime.fromisoformat(held),
+            positions=FileSetPositions.of(body),
         )
 
 
@@ -318,10 +332,13 @@ class FileSetWriter:
         self._workers = workers
         self._handoff = handoff
 
-    async def _run(self, tables: Mapping[str, Any], job: Any, *args: Any) -> FileSetVersion:
+    async def _run(
+        self, tables: Mapping[str, Any], job: Any, *args: Any, after: tuple[Any, ...] = ()
+    ) -> FileSetVersion:
         """``job`` in a worker over ``tables`` (the job's name -> a ``pyarrow.Table`` or :class:`SegmentRows`): the
         plain tables handed (one hand-off, released whichever way the job ends), the lent ones crossing as their
-        results' names alone (:data:`~threetears.core.collections.file_set_files.LentRows`), never copied."""
+        results' names alone (:data:`~threetears.core.collections.file_set_files.LentRows`), never copied. ``after``
+        follows the rows' arguments (the positions), so the jobs' earlier arguments keep their places."""
         plain_tables = {name: table for name, table in tables.items() if not isinstance(table, SegmentRows)}
         lent = _lent({name: table for name, table in tables.items() if isinstance(table, SegmentRows)})
         handed: HandedTables | None = None
@@ -331,14 +348,20 @@ class FileSetWriter:
             plain = (
                 None if handed is None else (handed.root, handed.handoff_id, tuple(handed.tables), int(handed.nbytes))
             )
-            raw = await self._workers.run(job, *args, plain, lent)
+            raw = await self._workers.run(job, *args, plain, lent, *after)
         finally:
             if handed is not None:
                 await asyncio.to_thread(self._handoff.release, handed)
         return FileSetVersion.decode(raw)
 
     async def write_full(
-        self, spec: FileSetSpec, version: int, rows: Mapping[str, Any], *, data_time: datetime
+        self,
+        spec: FileSetSpec,
+        version: int,
+        rows: Mapping[str, Any],
+        *,
+        data_time: datetime,
+        reached: Mapping[str, str] | None = None,
     ) -> FileSetVersion:
         """write the cut's full from every row it holds at ``version`` (its first version, or after a reset's clear),
         and make it the live chain alone. A table left out is empty.
@@ -352,12 +375,17 @@ class FileSetWriter:
         :ptype rows: Mapping[str, pyarrow.Table | SegmentRows]
         :param data_time: the time of the version's data, aware (held as UTC)
         :ptype data_time: datetime
+        :param reached: source -> the opaque position the rows are at (:class:`FileSetPositions`), listed on the
+            full, its record and the live chain; None lists none. A full has no ``start``: it holds every row.
+        :ptype reached: Mapping[str, str] | None
         :return: the version's record
         :rtype: FileSetVersion
-        :raises ValueError: when the version is not after the live one, or the time is naive
+        :raises ValueError: when the version is not after the live one, the time is naive, or a position is not a
+            short string (:func:`_crossing_positions`)
         """
         stamp = file_set_time(data_time)
         _check_known(spec, rows)
+        reached_pairs = _crossing_positions(spec, "reached", reached)
         names = {name: f"f{index}" for index, name in enumerate(sorted(rows))}
         handed = {names[name]: table for name, table in rows.items()}
         job_tables = tuple(sorted(names.items()))
@@ -371,6 +399,7 @@ class FileSetWriter:
             stamp,
             spec.plans(),
             job_tables,
+            after=(reached_pairs,),
         )
 
     async def write_version(
@@ -381,6 +410,8 @@ class FileSetWriter:
         deletes: Mapping[str, Any],
         *,
         data_time: datetime,
+        start: Mapping[str, str] | None = None,
+        reached: Mapping[str, str] | None = None,
     ) -> FileSetVersion:
         """write ``version``'s delta, and the bundle and full it fills; a version already written is answered as it
         stands, nothing written again.
@@ -396,14 +427,30 @@ class FileSetWriter:
         :ptype deletes: Mapping[str, pyarrow.Table | SegmentRows]
         :param data_time: the time of the version's data, aware (held as UTC)
         :ptype data_time: datetime
+        :param start: source -> the opaque position the version's changes start from (:class:`FileSetPositions`);
+            None lists none. Every source it names, ``reached`` names too
+        :ptype start: Mapping[str, str] | None
+        :param reached: source -> the position they reach; None lists none. Both are listed on the delta, the
+            bundle and full it fills (a full, ``reached`` only), the record and the live chain; a version already
+            written is answered as it stands, with the positions its first writer listed
+        :ptype reached: Mapping[str, str] | None
         :return: the version's record
         :rtype: FileSetVersion
         :raises LookupError: when the cut has no full yet
-        :raises ValueError: when the version is not after the live one, a key is both written and deleted, or the time
-            is naive
+        :raises ValueError: when the version is not after the live one, a key is both written and deleted, the time
+            is naive, a position is not a short string, or ``start`` names a source ``reached`` does not
         """
         stamp = file_set_time(data_time)
         _check_known(spec, {**rows, **deletes})
+        start_pairs = _crossing_positions(spec, "start", start)
+        reached_pairs = _crossing_positions(spec, "reached", reached)
+        if start_pairs is not None:
+            missing = sorted(set(dict(start_pairs)) - set(dict(reached_pairs or ())))
+            if missing:
+                raise ValueError(
+                    f"file set {spec.set_name}/{spec.cut}: a delta that starts from sources {missing} says where "
+                    "it reaches for them (reached)"
+                )
         handed: dict[str, Any] = {}
         changes: list[tuple[str, str | None, str | None]] = []
         for index, name in enumerate(sorted({*rows, *deletes})):
@@ -431,6 +478,7 @@ class FileSetWriter:
             spec.fan_out,
             spec.levels,
             spec.full_share,
+            after=(start_pairs, reached_pairs),
         )
 
     async def write_first(self, spec: FileSetSpec, version: int, tables: Mapping[str, Any]) -> FileSetVersion:
@@ -438,7 +486,8 @@ class FileSetWriter:
         plain IPC stream per table, in name order, rows as given, no ``_deleted``), its gzip beside it, written once. The
         version's record names it from then on, and the live chain lists it while the version is live; a newer version
         drops it from the chain, its file and the older record's naming of it kept. A first view already written for
-        the version stands and is the answer.
+        the version stands and is the answer. Its entry reaches where its version's record does (``reached``, taken
+        from the record: a first view takes no positions of its own, so it cannot disagree with its version).
 
         :param spec: the set's cut (its declared tables play no part: a first view's tables are the caller's)
         :ptype spec: FileSetSpec
@@ -499,6 +548,21 @@ class FileSetWriter:
         """
         return await asyncio.to_thread(read_live_record, self._root, set_name, cut, with_times=with_times)
 
+    async def live_positions(self, set_name: str, cut: str) -> FileSetPositions | None:
+        """where the cut's live chain stands per source: its newest ``reached`` (and a delta version's ``start``), from
+        ``live.json`` alone, no data file opened (:func:`~threetears.core.collections.file_set_files.
+        read_live_positions`); None before the cut's first full, both None when not recorded.
+
+        :param set_name: the set, one to four plain segments joined by ``/``
+        :ptype set_name: str
+        :param cut: the cut
+        :ptype cut: str
+        :return: the positions
+        :rtype: FileSetPositions | None
+        :raises ValueError: when the set's name or the cut is not well formed
+        """
+        return await asyncio.to_thread(read_live_positions, self._root, set_name, cut)
+
     async def record_at(self, set_name: str, cut: str, at: datetime) -> FileSetVersion | None:
         """the record of the version that was live at ``at``: the newest version whose data's time is at or before
         it, or None when there is none. Reads the version records newest first until one fits, not the time index
@@ -530,6 +594,26 @@ def _check_known(spec: FileSetSpec, tables: Mapping[str, Any]) -> None:
                 f"file set {spec.set_name}/{spec.cut}: table {name!r} is given as Arrow rows, a pyarrow Table or "
                 "SegmentRows"
             )
+
+
+def _crossing_positions(spec: FileSetSpec, what: str, given: Mapping[str, str] | None) -> PositionPairs | None:
+    """source positions as they cross to the worker (sorted pairs), checked: at most :data:`_POSITIONS_MAX` sources,
+    each name and position a non-empty string of at most :data:`_POSITION_TEXT_MAX` characters. None stays None (no
+    positions listed). Checked here, before any job, so a refused call writes nothing."""
+    if given is None:
+        return None
+    where = f"file set {spec.set_name}/{spec.cut}: {what}"
+    if not isinstance(given, Mapping):
+        raise TypeError(f"{where} is a mapping of source -> position, got {type(given).__name__}")
+    if len(given) > _POSITIONS_MAX:
+        raise ValueError(f"{where} names {len(given)} sources, more than {_POSITIONS_MAX}")
+    for source, position in given.items():
+        for part, text in (("source", source), ("position", position)):
+            if not isinstance(text, str):
+                raise TypeError(f"{where}: a {part} is a string, got {type(text).__name__} ({source!r})")
+            if not 0 < len(text) <= _POSITION_TEXT_MAX:
+                raise ValueError(f"{where}: a {part} is 1 to {_POSITION_TEXT_MAX} characters, got {len(text)}")
+    return tuple(sorted(given.items()))
 
 
 def _lent(tables: Mapping[str, SegmentRows]) -> LentRows:

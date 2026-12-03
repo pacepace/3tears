@@ -49,6 +49,7 @@ from threetears.core.testing.sqla_parity import (
     inline_fk_signatures,
 )
 from threetears.core.testing.tcp_proxy import PROXY_DROP, PROXY_FORWARD, PROXY_STALL, StallingTcpProxy
+from threetears.core.testing.virtual_time import VirtualTimeLoop, in_virtual_time
 
 __all__ = [
     "CONTAINER_STAGGER_ENV",
@@ -57,6 +58,7 @@ __all__ = [
     "PROXY_FORWARD",
     "PROXY_STALL",
     "StallingTcpProxy",
+    "VirtualTimeLoop",
     "assert_tables_equivalent",
     "check_docker_available",
     "column_signature",
@@ -64,6 +66,7 @@ __all__ = [
     "entity_collection_stub",
     "fk_constraint_signature",
     "index_signature",
+    "in_virtual_time",
     "inline_fk_signatures",
     "nats_reachable",
     "skip_without_docker_marker",
