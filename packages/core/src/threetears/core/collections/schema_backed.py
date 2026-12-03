@@ -94,6 +94,7 @@ from threetears.core.backends.protocol import (
     DurableStore,
     GoneMarkingStore,
     KeyLedReadingStore,
+    LoadAnswer,
     LoadFile,
     LoadingStore,
     OrderedDurableStore,
@@ -327,6 +328,18 @@ def _load_requests_failed() -> Any:
             "'unanswered' (no answer: a cancel or a lost reply; no record is written here)"
         ),
         label_names=("table", "owner"),
+    )
+
+
+def _load_failures_nothing_landed() -> Any:
+    # fetched where it is moved, never held at import: a fresh import of the package would register it twice
+    return counter(
+        "threetears_load_failures_nothing_landed_total",
+        description=(
+            "load_files of a table with no delta file that failed with every request's broker answering that no row "
+            "of it landed: nothing dropped and nothing advanced, so no replica read its prefixes back from L3"
+        ),
+        label_names=("table",),
     )
 
 
@@ -4548,6 +4561,10 @@ class SchemaBackedCollection(BaseCollection[EntityT], Generic[EntityT]):
         slots = asyncio.Semaphore(connections)
         # each file's rows the caller gave, by the file: a request's delta file holds its files' rows alone
         given = {id(file): rows for file, rows in zip(files, delta.rows, strict=True)} if delta is not None else {}
+        # one entry a request sent, function-local to this load: whether rows of it may be in L3. A request whose
+        # broker answered, beyond doubt, that none landed (LoadAnswer.nothing_landed) is the only one counted out; a
+        # cancel, a lost reply or a broker naming no outcome may have landed rows (sweep row R1, 2026-12-03)
+        may_have_landed: list[bool] = []
 
         async def one(request: Sequence[LoadFile]) -> int:
             async with slots:
@@ -4558,8 +4575,9 @@ class SchemaBackedCollection(BaseCollection[EntityT], Generic[EntityT]):
                 # broker's reply on a pod, from this process's advance on a direct pool
                 before = committed_generations_record()
                 advanced: dict[str, str] = {}
-                # the broker's answer, success or failure: the rows it committed (function-local, this request's)
-                answers: list[int] = []
+                # the broker's answer, success or failure: the rows it committed, each file's and a stopped load's
+                # outcome (function-local, this request's)
+                answers: list[LoadAnswer] = []
                 # the request names its file: the broker's epoch record of it does, and so does this process's own
                 # advance on a direct pool (decision 11: saved before the request's commits)
                 landed = False
@@ -4569,6 +4587,8 @@ class SchemaBackedCollection(BaseCollection[EntityT], Generic[EntityT]):
                         collecting_advanced_generations(advanced),
                         collecting_load_answers(answers),
                     ):
+                        sent = len(may_have_landed)
+                        may_have_landed.append(True)
                         try:
                             result = await store.load_files(
                                 self.table_name,
@@ -4581,10 +4601,12 @@ class SchemaBackedCollection(BaseCollection[EntityT], Generic[EntityT]):
                                 **laned,
                             )
                         except (Exception, asyncio.CancelledError) as exc:
+                            may_have_landed[sent] = not (answers and answers[-1].nothing_landed)
                             if named:
                                 # kept (named by an unconfirmed record), or an orphan for the sweep
                                 landed = await self._after_failed_request(named, reach, answers, exc)
                             raise
+                        may_have_landed[sent] = result.row_count > 0
                         if delta is not None:
                             # one epoch a request, each naming its own file: a file holding a later request's rows
                             # would hand a copy rows L3 does not hold yet, or never will once that request fails
@@ -4616,9 +4638,26 @@ class SchemaBackedCollection(BaseCollection[EntityT], Generic[EntityT]):
             # the load commits as it goes: the requests and transactions before a failure stay
             # committed, and a reply lost or timed out may follow a load the broker finished. A table that opts in to
             # delta files had each failed request's record settled by its owner (_after_failed_request): never a record
-            # of this process's naming no file, which every copy would read back from L3 (ruling C of 2026-11-23)
+            # of this process's naming no file, which every copy would read back from L3 (ruling C of 2026-11-23).
+            # A load none of whose requests can have landed a row (each answered nothing landed, or never sent)
+            # changed nothing: nothing is dropped and nothing advanced, so no replica reads its prefixes back from L3
+            # (sweep row R1, 2026-12-03: a load that stopped with 0 rows committed sent every replica to L3)
             if delta is None:
-                await self._drop_and_advance_after_failure("load from files failed", exc, reach=reach)
+                if any(may_have_landed):
+                    await self._drop_and_advance_after_failure("load from files failed", exc, reach=reach)
+                else:
+                    _load_failures_nothing_landed().labels(table=self.table_name).inc()
+                    log.warning(
+                        "a load from files failed and its broker answered that no row of it landed: nothing is dropped "
+                        "and nothing advanced",
+                        extra={
+                            "extra_data": {
+                                "table": self.table_name,
+                                "requests": len(may_have_landed),
+                                "failure": type(exc).__name__,
+                            }
+                        },
+                    )
             raise
         if reload and written >= ANALYZE_AFTER_ROWS and isinstance(store, AnalyzingStore):
             # Only a reload is analysed here, once, after its last request (coordinator 2026-11-15, within Pace's
@@ -4649,7 +4688,7 @@ class SchemaBackedCollection(BaseCollection[EntityT], Generic[EntityT]):
         return written
 
     async def _after_failed_request(
-        self, named: Mapping[str, str], reach: WholeReach, answers: Sequence[int], failure: BaseException
+        self, named: Mapping[str, str], reach: WholeReach, answers: Sequence[LoadAnswer], failure: BaseException
     ) -> bool:
         """settle the epoch record of a load request of a table that opts in to delta files that failed (ruling C of
         2026-11-23). The request commits a transaction per ``rows_per_transaction`` rows, so a leading part of its file's
@@ -4669,8 +4708,8 @@ class SchemaBackedCollection(BaseCollection[EntityT], Generic[EntityT]):
         :ptype named: Mapping[str, str]
         :param reach: the load's key prefixes
         :ptype reach: WholeReach
-        :param answers: the rows the broker answered it committed, one an answer (none: no answer)
-        :ptype answers: Sequence[int]
+        :param answers: the broker's answers, one an answer (none: no answer)
+        :ptype answers: Sequence[LoadAnswer]
         :param failure: the request's failure
         :ptype failure: BaseException
         :return: whether a record names the file (unconfirmed), so it is kept rather than swept as an orphan
@@ -4696,7 +4735,7 @@ class SchemaBackedCollection(BaseCollection[EntityT], Generic[EntityT]):
                 )
             return True
         if answers:
-            committed = answers[-1]
+            committed = answers[-1].rows
             _load_requests_failed().labels(table=self.table_name, owner="hub" if committed else "hub_none").inc()
             log.warning(
                 "a load request failed and its broker answered: the broker's record names its file unconfirmed when "

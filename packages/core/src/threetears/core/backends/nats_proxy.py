@@ -86,7 +86,9 @@ from threetears.core.backends.protocol import (
     L3Page,
     LOAD_FILES_MAX_WAIT_SECONDS,
     FileLoad,
+    LoadAnswer,
     LoadFile,
+    LoadOutcome,
     LoadResult,
     RowcountUnreadableError,
     load_wait_seconds,
@@ -788,6 +790,44 @@ def _format_execute_tag(operation: str, row_count: Any) -> str:
         # ON CONFLICT DO UPDATE. preserve that convention.
         return f"INSERT 0 {count}"
     return f"{verb} {count}"
+
+
+def _load_answer(response: Mapping[str, Any], files: int) -> LoadAnswer:
+    """the broker's answer to an ``l3.load_files`` request, success or failure, read defensively: a count that is not
+    one is read as 0 rows (as before), each file's counts as none unless the reply names exactly one count per file of
+    the request, and the stopped load's outcome as none unless the reply names one whole
+    (:meth:`LoadOutcome.from_wire`). A reply from a hub before a field is read as it was before it.
+
+    :param response: the broker's reply
+    :ptype response: Mapping[str, Any]
+    :param files: the request's file count
+    :ptype files: int
+    :return: the answer
+    :rtype: LoadAnswer
+    """
+    committed = response.get("row_count")
+    rows = committed if isinstance(committed, int) and not isinstance(committed, bool) and committed >= 0 else 0
+    named = response.get("files")
+    each: tuple[int, ...] | None = None
+    if isinstance(named, list) and len(named) == files:
+        counts = [0] * files
+        seen: set[int] = set()  # function-local: the indexes named, each once
+        for entry in named:
+            index = entry.get("index") if isinstance(entry, Mapping) else None
+            loaded = entry.get("rows_loaded") if isinstance(entry, Mapping) else None
+            if (
+                isinstance(index, int)
+                and not isinstance(index, bool)
+                and 0 <= index < files
+                and index not in seen
+                and isinstance(loaded, int)
+                and not isinstance(loaded, bool)
+                and loaded >= 0
+            ):
+                counts[index] = loaded
+                seen.add(index)
+        each = tuple(counts) if len(seen) == files else None
+    return LoadAnswer(rows=rows, files=each, outcome=LoadOutcome.from_wire(response.get("outcome")))
 
 
 def _load_result(response: Mapping[str, Any]) -> LoadResult:
@@ -1607,9 +1647,10 @@ class NatsProxyL3Backend:
             )
             raise
         # the broker answered, success or failure: it owns the request's epoch record (a failure that committed rows
-        # names the request's delta file unconfirmed), and the caller is told the rows it committed
-        committed = response.get("row_count")
-        note_load_answer(committed if isinstance(committed, int) and committed >= 0 else 0)
+        # names the request's delta file unconfirmed), and the caller is told the rows it committed, each file's, and,
+        # from a hub that names it, exactly what of a stopped request landed (sweep rows R1, R2, R21: 2026-12-03)
+        answer = _load_answer(response, len(files))
+        note_load_answer(answer.rows, files=answer.files, outcome=answer.outcome)
         if not response.get("success", False):
             self.raise_for_failed_reply(response, "L3 load_files")
         record_reply_generations(response, ends_write=True)

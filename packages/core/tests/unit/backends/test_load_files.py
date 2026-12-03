@@ -31,6 +31,7 @@ from threetears.core.backends.broker_generation import (
     LOAD_WRITE_VERSION_FIELD,
     STAMPS_EPOCH_FIELD,
     BrokerGenerationSource,
+    collecting_load_answers,
 )
 from threetears.core.backends.nats_proxy import (
     CONSTRAINT_VIOLATION_ERROR_CODE,
@@ -39,8 +40,10 @@ from threetears.core.backends.nats_proxy import (
 from threetears.core.backends.protocol import (
     LOAD_FILES_MAX_WAIT_SECONDS,
     FileLoad,
+    LoadAnswer,
     LoadFile,
     LoadingStore,
+    LoadOutcome,
     LoadResult,
     load_requests,
     load_wait_seconds,
@@ -285,6 +288,62 @@ async def test_a_load_naming_a_key_already_held_raises_the_unique_violation_a_di
     )
     with pytest.raises(asyncpg.UniqueViolationError):
         await _load(broker.proxy())
+
+
+#: a stopped load's reply as the hub answers it (L3LoadFilesError): its committed rows, each file's, and its outcome
+_STOPPED_OUTCOME: dict[str, Any] = {
+    "rows_committed": 0,
+    "whole_files": 0,
+    "stopped_file": 0,
+    "stopped_file_rows": 0,
+    "rows_in_doubt": 0,
+    "not_started_from": 1,
+}
+_STOPPED: dict[str, Any] = {
+    "success": False,
+    "error_code": "QUERY_FAILED",
+    "error_message": "TimeoutError",
+    "row_count": 0,
+    "files": [{"index": 0, "rows_loaded": 0}, {"index": 1, "rows_loaded": 0}],
+    "outcome": _STOPPED_OUTCOME,
+}
+
+
+async def test_a_stopped_load_s_answer_carries_each_file_s_rows_and_exactly_what_landed() -> None:
+    """Flips if a pod reads a stopped load's answer as its row count alone: the hub's per-file counts and its outcome
+    (nothing committed, no COMMIT in doubt) are what let the pod drop and advance nothing, and keep its file only when
+    rows may have landed (sweep rows R1, R2, 2026-12-03)."""
+    answers: list[LoadAnswer] = []
+    with collecting_load_answers(answers), pytest.raises(DataLayerUnavailableError, match="QUERY_FAILED"):
+        await _load(_Broker(_STOPPED).proxy())
+    [answer] = answers
+    assert answer.files == (0, 0)
+    assert answer.outcome == LoadOutcome(
+        rows_committed=0, whole_files=0, stopped_file=0, stopped_file_rows=0, rows_in_doubt=0, not_started_from=1
+    )
+    assert answer.nothing_landed
+
+
+@pytest.mark.parametrize(
+    "outcome",
+    [
+        None,
+        "none",
+        {"rows_committed": 0},
+        {**_STOPPED_OUTCOME, "rows_in_doubt": -1},
+        {**_STOPPED_OUTCOME, "stopped_file": "x"},
+    ],
+    ids=["absent", "not-a-mapping", "fields-missing", "negative", "stopped-file-not-a-count"],
+)
+async def test_a_stopped_load_naming_no_whole_outcome_is_read_as_any_row_may_have_landed(outcome: Any) -> None:
+    """Flips if an answer from a hub before the outcome, or one naming it malformed, is read as nothing landed: a row
+    that landed would then be missed by every replica."""
+    reply = {**_STOPPED, "outcome": outcome}
+    answers: list[LoadAnswer] = []
+    with collecting_load_answers(answers), pytest.raises(DataLayerUnavailableError):
+        await _load(_Broker(reply).proxy())
+    [answer] = answers
+    assert answer.outcome is None and not answer.nothing_landed
 
 
 async def test_the_generation_a_load_s_reply_names_is_handed_to_the_advance_after_it() -> None:
