@@ -2077,6 +2077,25 @@ async def test_a_keeping_fold_judges_a_file_of_a_load_that_landed_nothing_by_the
     await writer.folds.close()
 
 
+@pytest.mark.parametrize("held_by", ["pod_kept", "writer_confirmed_empty"])
+async def test_a_keeping_fold_beside_a_0_96_5_copy_whose_beat_carries_no_marks_deletes_no_file_of_a_load_that_landed_nothing(
+    tmp_path: Path, workers: ProcessWorkers, held_by: str
+) -> None:
+    """Flips if, under ``"keep"``, a failed load's file whose record says nothing of it landed is deleted while a 0.96.5
+    keeping copy is live: its pins-only beat carries no marks (an empty beat, not a starting one), so nothing says it
+    is past the record, and decision 51's amendment (rolling upgrade) rests on such a beat keeping every file
+    (``missing_table``). Once that copy is gone and every copy left is past the record, the file is deleted."""
+    copies = SetCopies({"old": {}, "new": {"votes": "inc:99"}})
+    writer, loaded, _ = await _landed_nothing_load(tmp_path, workers, held_by, "keep", copies)
+    await _one_write_each(writer, 3)
+    assert (tmp_path / loaded).exists(), "a copy whose beat says no marks keeps the file"
+    copies.set({"new": {"votes": "inc:99"}})
+    await _one_write_each(writer, 1)
+    assert not (tmp_path / loaded).exists(), "every copy left past the record: deleted"
+    assert all((tmp_path / file).exists() for file in writer.files), "every file whose rows landed is kept"
+    await writer.folds.close()
+
+
 async def test_a_volume_error_on_the_delete_of_a_file_of_a_load_that_landed_nothing_keeps_it_for_the_next_round(
     tmp_path: Path, workers: ProcessWorkers, monkeypatch: pytest.MonkeyPatch
 ) -> None:
