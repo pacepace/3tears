@@ -38,6 +38,7 @@ from typing import Any, Final
 
 import asyncpg
 
+from threetears.core.utils._asyncpg_internals import StatementHandover
 from threetears.observe import contain, get_logger
 from threetears.observe.metrics import counter, gauge
 
@@ -299,8 +300,13 @@ def write_ledger_connection_class(
     the statement that opens it (``BEGIN``, through ``execute``) and ended by the first statement after which the
     connection is outside one (``COMMIT``, ``ROLLBACK``, a pool's reset), or by the connection closing. Every public
     statement method is tracked: ``execute``, ``executemany``, the ``fetch`` family and the ``copy`` family. A
-    prepared statement run outside a transaction is not (none of 3tears' writers do; one inside a transaction is
-    covered by the transaction's start).
+    statement described first (:func:`~threetears.core.utils.described_statement.describe_statement`, for its
+    parameters' types) runs through these same methods, so it is tracked as they are, outside a transaction too.
+    A ``PreparedStatement`` from asyncpg's own ``prepare`` runs past them: one outside a transaction is not tracked
+    (one inside is covered by the transaction's start); run such a statement described instead.
+
+    The class is built on ``StatementHandover`` (the handover ``describe_statement`` needs) under ``base`` when
+    ``base`` is not already.
 
     :param base: the connection class to extend
     :ptype base: type[asyncpg.Connection]
@@ -310,8 +316,13 @@ def write_ledger_connection_class(
     :rtype: type[asyncpg.Connection]
     """
     kept = ledger if ledger is not None else _PROCESS_LEDGER
+    root: type[asyncpg.Connection] = (
+        base
+        if issubclass(base, StatementHandover)
+        else type(f"Described{base.__name__}", (StatementHandover, base), {"__module__": __name__})
+    )
 
-    class _WriteLedgerConnection(base):  # type: ignore[misc]
+    class _WriteLedgerConnection(root):  # type: ignore[misc]
         """an asyncpg connection that keeps the start of each of its writes in the process's ledger."""
 
         def __init__(self, *args: Any, **kwargs: Any) -> None:
