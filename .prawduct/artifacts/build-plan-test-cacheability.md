@@ -69,6 +69,11 @@ cache key for every suite. The sources:
 - 03: hypothesis's whole storage directory (examples, the constants cache) moves out of the checkout through `HYPOTHESIS_STORAGE_DIRECTORY`, set in the root conftest to the user's cache directory: it covers every run (pool, shards, local) where a suite `env` or test.sh would not, and the temp directory would cost a `random` draw at import (`tempfile.gettempdir`).
 - 03: measured on the pool (`tests/test_hypothesis_profile.py::test_a_property_test_runs_under_it`, two runs): uncacheable as `clock` at hypothesis `core.py` `StateForActualGivenExecution.__init__` (`time.time`, unconditional in 6.168.5) before the move, and as that plus a `file` read of its storage after. No setting removes either, so the 14 `@given` tests are declared, not converted: the root conftest marks every Hypothesis test `uncacheable` with why (now `declared` on the pool). Converting them to fixed splitmix64 draws would give up generation and shrinking for 14 items; that is the owner's call.
 - 03: before: `determinism-scan` 12 `test-clock-import` + 1 tool-state (87 `test-clock-fake`, phase 2); testament's unit suite 6,715 of 64,446 cacheable at b29d875aa. After: the scan reports 0 `test-clock-import` and 0 tool-state (87 `test-clock-fake` unchanged); the unit suite's after count waits on the boundary run.
+- Boundary measurement (main session 2026-12-03): the full unit run at tree 80dbc6784 (recorded as evidence: 64,469
+  passed, 0 failed) gives, by `testament cacheability --offline`, 11,151 of 64,517 cacheable and 19 declared. The
+  baseline at b29d875aa was 6,715 of 64,446. The largest remaining cause is the loop-stall guard's thread CPU clock
+  (process scope, frees 10,822 alone), a testament recorder fix that ships after testament v0.88.0. The rest is evals
+  (out of scope: the ambient plan's follow-up) and phase 2's long tail.
 
 **Level:** High. Each cause is named with its site, and testament's guide gives the tags syntax.
 
