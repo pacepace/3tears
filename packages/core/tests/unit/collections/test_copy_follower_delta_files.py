@@ -67,6 +67,7 @@ from threetears.core.collections.delta_files import TableDelta, read_delta_file_
 from threetears.core.collections.delta_recreate import DeltaRecreator  # noqa: E402
 from threetears.core.collections.epoch_change import (  # noqa: E402
     EVERY_STATE_NAMED,
+    RESET_REASON,
     ChangedRow,
     EpochChange,
     EpochWalk,
@@ -968,6 +969,91 @@ async def test_a_commit_of_several_records_naming_one_file_is_applied_once(
     assert l3.statements == 0
     assert len(reads) == 1
     assert sum(merge.applied for merge in merges) == 3, "VA 1's two changes and VA 2's one, each once"
+
+
+def _whole_work(table: str = _TABLE) -> float:
+    """every whole read and whole reload of ``table`` the process counted (``copy_follower_whole_reads_total``,
+    ``collection_whole_reloads_total``), whatever the why."""
+    total = 0.0
+    for metric in REGISTRY.collect():
+        if metric.name not in ("copy_follower_whole_reads", "collection_whole_reloads"):
+            continue
+        for sample in metric.samples:
+            if sample.name.endswith("_total") and sample.labels.get("table") == table:
+                total += sample.value
+    return total
+
+
+def _resets_from_file() -> float:
+    return REGISTRY.get_sample_value("copy_follower_resets_from_file_total", {"table": _TABLE}) or 0.0
+
+
+async def test_a_reset_naming_its_file_is_applied_from_it_with_no_reload_and_no_l3_statement(_volume: Path) -> None:
+    """Flips if a copy meets a reset whose record names its delta file (the clear, the one empty prefix, then the three
+    rows the reset's transaction wrote) and reloads the table whole, reads L3, keeps a row of the old table, keeps a
+    change heard before the reset, or misses the commit after it (an update and a delete of the reset's own rows).
+    Study of unknown keys, 2026-12-02, cause 2: a reset's record named no file and every copy reloaded the table."""
+    world = _world()
+    l3, log, lock, backend, follower = world
+    await _warmed(world)
+    every = list(_NAMES)
+    # a commit before the reset, heard in the same catch-up: the reset leaves nothing of it
+    before = _save(_volume, "w1", ("rows", [_row("VA", 1, 99, "second")], every))
+    l3.update(("VA", 1), votes=99, note="second")
+    log.commit([("VA", 1)], delta_file=before)
+    # the reset and its three rows, one transaction, one record naming its file
+    cleared = TableDelta(name=_TABLE, types=_TYPES, key=_KEY)
+    cleared.clears_table()
+    reset_rows = [
+        _row("VA", 1, 5, "after", _LATER),
+        _row("IL", 7, 6, "after", _LATER),
+        _row("OH", 2, 8, "after", _LATER),
+    ]
+    cleared.rows(reset_rows, every)
+    reset_file = write_delta_file(_volume, cleared, "w2")
+    l3.db.execute(f"DELETE FROM {_TABLE}")  # noqa: S608
+    l3.insert(reset_rows)
+    log.count += 1
+    reset = f"inc:{log.count}"
+    log.records[reset] = EpochChange(
+        table=_TABLE, token=reset, whole_table=True, reason=RESET_REASON, delta_file=reset_file
+    )
+    # a commit after it: one of the reset's rows updated, another deleted
+    after = _save(_volume, "w3", ("rows", [_row("IL", 7, 60, "later", _LATER)], every), ("deletes", [("OH", 2)], ()))
+    l3.update(("IL", 7), votes=60, note="later")
+    l3.delete(("OH", 2))
+    log.commit([("IL", 7), ("OH", 2)], delta_file=after)
+    lock.commit("state:VA", "state:IL", "state:OH")
+    whole_before, resets_before = _whole_work(), _resets_from_file()
+    assert await follower.catch_up()
+    assert await _same_now(backend, l3)
+    assert sorted(row[:3] for row in _copy(backend)) == [("IL", 7, 60), ("VA", 1, 5)]
+    assert l3.statements == 0, "nothing read from L3"
+    assert _whole_work() == whole_before, "no whole read and no whole reload"
+    assert _resets_from_file() == resets_before + 1
+
+
+async def test_a_reset_naming_its_file_alone_empties_the_copy(_volume: Path) -> None:
+    """Flips if a reset that wrote no row (its file the clear alone) leaves any row of the old table in the copy, or is
+    answered by a reload."""
+    world = _world()
+    l3, log, lock, backend, follower = world
+    await _warmed(world)
+    cleared = TableDelta(name=_TABLE, types=_TYPES, key=_KEY)
+    cleared.clears_table()
+    reset_file = write_delta_file(_volume, cleared, "w1")
+    l3.db.execute(f"DELETE FROM {_TABLE}")  # noqa: S608
+    log.count += 1
+    reset = f"inc:{log.count}"
+    log.records[reset] = EpochChange(
+        table=_TABLE, token=reset, whole_table=True, reason=RESET_REASON, delta_file=reset_file
+    )
+    lock.commit("state:VA", "state:IL")
+    whole_before = _whole_work()
+    assert await follower.catch_up()
+    assert _copy(backend) == []
+    assert l3.statements == 0
+    assert _whole_work() == whole_before
 
 
 #: the rows of the bounded-memory pass below: a tenth of the audit's 200,000, enough that a Python object a row stands

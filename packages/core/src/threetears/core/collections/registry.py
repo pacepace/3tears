@@ -1308,7 +1308,9 @@ class CollectionRegistry:
         :rtype: None
         """
         if change.whole_table:
-            if change.reason == RESET_REASON:
+            if change.reason == RESET_REASON and change.delta_file is not None and await self._apply_file_reset(change):
+                pass
+            elif change.reason == RESET_REASON:
                 self.drop_table(
                     change.table, reason=f"epoch {change.token} reset the table", why="reset", token=change.token
                 )
@@ -1459,6 +1461,68 @@ class CollectionRegistry:
                     "epoch": change.token,
                     "file": change.delta_file,
                     "cleared": [dict(prefix) for prefix in reach.prefixes[:20]],
+                    "keys": reach.keys.num_rows,
+                }
+            },
+        )
+        return True
+
+    async def _apply_file_reset(self, change: EpochChange) -> bool:
+        """apply a reset's epoch from the delta file its record names (a writer from 0.97): the clear, the one empty
+        prefix, then the rows the reset's transaction wrote after it. This process's own caches of the table drop it
+        whole (its L1 rows and cached scans: what they hold of the old table, by name, no read); a derived cache that
+        takes files (``on_file_prefixes``, a copy) is told the clear and the epoch, then every key the file names; one
+        that takes none is told the reset as before (``on_table_reset``, or dropped).
+
+        Why (study of unknown keys, 2026-12-02, cause 2): a reset's record named no file, so every copy started the table
+        again from a full and every reader following by key met "keys unknown" there. The file says the change exactly:
+        the copy empties its table and applies the file's keys, work the size of the rows the reset wrote.
+
+        :param change: a reset's record naming its delta file
+        :ptype change: EpochChange
+        :return: ``True`` once applied; ``False`` when the file cannot be had or does not say the clear, for the reset to
+            be applied as one naming no file (the table read again as on a first start): a lost reset file is one of the
+            allowed whole reloads, never a wait for a recreate (nothing recreates a clear)
+        :rtype: bool
+        :raises OSError: when the volume itself fails the read (an errno): the pass fails and is tried again
+        """
+        assert change.delta_file is not None  # noqa: S101 -- the caller's condition
+        reach = await self._file_reach(change)
+        if isinstance(reach, str) or {} not in reach.prefixes:
+            log.warning(
+                "a reset's delta file cannot be had or does not say the clear: the table is read again as on a first "
+                "start",
+                extra={
+                    "extra_data": {
+                        "table": change.table,
+                        "epoch": change.token,
+                        "file": change.delta_file,
+                        "why": reach if isinstance(reach, str) else "no_clear",
+                    }
+                },
+            )
+            return False
+        # counted as the reset it is (collection_whole_table_drops_total{why="reset"}): this process's own L1 and scans
+        WHOLE_TABLE_DROPS.count("reset", table=change.table)
+        self.drop_local_scans(change.table)
+        collection = self._collections.get(change.table)
+        rows = collection.drop_cached_table() if collection is not None else 0
+        for registration in tuple(self._derived_caches.get(change.table, ())):
+            if registration.on_file_prefixes is not None:
+                registration.on_file_prefixes([{}], change.token)
+            elif registration.on_table_reset is not None:
+                registration.on_table_reset(change.token)
+            else:
+                registration.on_table_dropped()
+        await self._tell_keys(change.table, change.token, reach)
+        log.info(
+            "a reset's epoch applied from its delta file: the table cleared, then its rows",
+            extra={
+                "extra_data": {
+                    "table": change.table,
+                    "epoch": change.token,
+                    "file": change.delta_file,
+                    "l1_rows": rows,
                     "keys": reach.keys.num_rows,
                 }
             },

@@ -238,6 +238,15 @@ class _ResetSettling(Protocol):
         """
         ...
 
+    @property
+    def writes_delta_files(self) -> bool:
+        """whether the table opts in to delta files: its reset then owes a file, the clear and its rows after it.
+
+        :return: whether it does
+        :rtype: bool
+        """
+        ...
+
     async def settle_reset(self) -> None:
         """settle every cache of the table once the transaction that reset it has ended: the whole table, a reset, the
         rows it appended after the marker among them.
@@ -806,6 +815,21 @@ class CallerTransaction:
         if collection.writes_delta_files:
             self._delta_of(collection).clears(prefixes)
 
+    def record_reset(self, collection: BaseCollection[Any]) -> None:
+        """record that ``collection`` reset its table in this transaction (:meth:`enroll_reset`), as its delta file
+        names it: the whole table cleared, the one empty prefix (:meth:`~threetears.core.collections.delta_files
+        .TableDelta.clears_table`), before the rows the transaction appends after the marker; nothing for a table that
+        does not opt in.
+
+        :param collection: the collection that reset it
+        :ptype collection: BaseCollection
+        :return: nothing
+        :rtype: None
+        :raises ValueError: when the transaction recorded rows of the table first
+        """
+        if collection.writes_delta_files:
+            self._delta_of(collection).clears_table()
+
     @staticmethod
     def enclosing(conn: Any) -> CallerTransaction | None:
         """the outermost :class:`CallerTransaction` open on ``conn`` in this context, or ``None``.
@@ -1240,8 +1264,10 @@ class CallerTransaction:
 
         As a run marker is, a reset marker may be followed by appends of the table in the same transaction
         (:meth:`enroll_all`, each stamped newer than the marker, so none is hidden), never preceded: a marker after the
-        transaction's own rows would hide them. Those rows are settled by the reset, never key by key, and the table
-        owes no delta file: a reset's record names none, by design (a copy and the fold read the table afresh).
+        transaction's own rows would hide them. Those rows are settled by the reset, never key by key. A table that opts
+        in to delta files owes a file like any commit (:meth:`record_reset`): the clear, then those rows, and the reset's
+        record names it, so a reader following changes by key applies the reset as it applies any change (study of
+        unknown keys, 2026-12-02, cause 2: a reset's record named no file, and every reader met "keys unknown" there).
 
         :param collection: the collection that reset it
         :ptype collection: _ResetSettling
@@ -1525,8 +1551,8 @@ class CallerTransaction:
         enrolled = tuple(chain.from_iterable(self._enrolled))
         reaches = self._reaches
         deltas = self._deltas
-        # a table reset in the transaction owes no file: its record is a reset, which names none
-        resets = frozenset(collection.table_name for collection in self._resets)
+        # a table reset in the transaction owes its file like any commit: the clear, then the rows appended after it
+        resets = frozenset(collection.table_name for collection in self._resets if collection.writes_delta_files)
         if not deltas and len(enrolled) < _SETTLE_OFF_LOOP_ROWS:
             owed = _owed_deltas(enrolled, reaches, deltas, resets)
         elif not deltas and not enrolled:
@@ -1784,7 +1810,7 @@ def _owed_and_states(
     :ptype reaches: Sequence[tuple[_PrefixSettling, Sequence[Mapping[str, str]]]]
     :param deltas: what its writes recorded, by table
     :ptype deltas: Mapping[str, TableDelta]
-    :param resets: the tables it reset, which owe no file
+    :param resets: the tables it reset that opt in to delta files, each owing the clear
     :ptype resets: frozenset[str]
     :return: the owed deltas, and their states
     :rtype: tuple[dict[str, TableDelta], frozenset[str] | None]
@@ -1809,8 +1835,11 @@ def _owed_deltas(
     """the delta each table that opts in owes a file for, checked whole: every key a write enrolled for the table is
     a row or delete marker some write recorded, and nothing was recorded that no write enrolled. Pure, for a thread.
 
-    A table the transaction reset (``resets``) owes none: its commit is recorded as a reset, which names no file (a
-    copy and the fold read the table afresh), so what its writes recorded is left out whole.
+    A table the transaction reset (``resets``, each opting in) owes one like any commit: its delta names the clear (the
+    one empty prefix, :meth:`~threetears.core.collections.delta_files.TableDelta.clears_table`) and the rows appended
+    after the marker, each counted as any keyed write's; its run markers' prefixes beside the reset are within the
+    clear, so they are not counted. A reset recorded without its clear is refused: its record would name a file whose
+    rows a reader applies over the old table.
 
     :param enrolled: the transaction's enrollments
     :ptype enrolled: Sequence[tuple[BaseCollection, Any, dict[str, Any] | None]]
@@ -1818,16 +1847,22 @@ def _owed_deltas(
     :ptype reaches: Sequence[tuple[_PrefixSettling, Sequence[Mapping[str, str]]]]
     :param deltas: what its writes recorded, by table
     :ptype deltas: Mapping[str, TableDelta]
-    :param resets: the tables it reset, which owe no file
+    :param resets: the tables it reset that opt in to delta files, each owing the clear
     :ptype resets: frozenset[str]
     :return: table -> its delta, for each table that opts in
     :rtype: dict[str, TableDelta]
     :raises DeltaFileRefusedError: when a table that opts in is not wholly recorded
     """
+    for table in sorted(resets):
+        if table not in deltas or deltas[table].prefixes != ({},):
+            raise DeltaFileRefusedError(
+                f"{table}: the transaction reset a table that opts in to delta files and did not record the clear for "
+                f"its file (record_reset); refused rather than committed with a file a reader would apply over the "
+                f"old table"
+            )
     if resets:
-        enrolled = [enrollment for enrollment in enrolled if enrollment[0].table_name not in resets]
+        # a reset's run markers beside it are within its clear (the file names the clear alone, never their prefixes)
         reaches = [reach for reach in reaches if reach[0].table_name not in resets]
-        deltas = {table: delta for table, delta in deltas.items() if table not in resets}
     # counted, as keys are: an enrolled prefix is its values as text (str), a recorded one as a key names them
     # (prefix_text), and the two spell a time differently; each holds a prefix once
     reached: dict[str, int] = {}
@@ -1849,13 +1884,13 @@ def _owed_deltas(
                 f"{table}: the transaction wrote {count} keys of a table that opts in to delta files and recorded "
                 f"{recorded} for its file; a write that records none is refused rather than committed without them"
             )
-    unenrolled = sorted(set(deltas) - set(counts) - set(reached))
+    unenrolled = sorted(set(deltas) - set(counts) - set(reached) - resets)
     if unenrolled:
         raise DeltaFileRefusedError(
             f"{unenrolled}: rows were recorded for a delta file that no write enrolled, a write that would reach L3 "
             f"without settling its keys; it is refused"
         )
-    return {table: deltas[table] for table in (*counts, *reached)}
+    return {table: deltas[table] for table in (*counts, *reached, *sorted(resets))}
 
 
 async def save_delta_files(deltas: Mapping[str, TableDelta], *, version: int | None) -> dict[str, str]:

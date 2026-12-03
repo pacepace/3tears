@@ -12,8 +12,8 @@ Why: the reports' browser delta is made from the pipeline's delta files, sized t
 - the keys read answers only the key columns, the state column and the delete flag, typed, and the prefixes; a payload
   column is never decoded (a payload made invalid under a good checksum still reads); a bad trailer is refused;
 - one rule says, from a range and its files' keys reads, whether the table's changed keys are known: a file the
-  writer recreated, a reset, a gap, a file that could not be read or a whole-table record naming no prefix make them
-  unknown; an unconfirmed file not yet confirmed means wait; a keys-unknown commit's original file, a superseded intent
+  writer recreated, a reset naming no file (or whose file does not say the clear), a gap, a file that could not be
+  read or a whole-table record naming no prefix make them unknown; a reset naming its file is known from it; an unconfirmed file not yet confirmed means wait; a keys-unknown commit's original file, a superseded intent
   and quiet-time cleanup's record do not.
 """
 
@@ -481,3 +481,84 @@ async def test_an_unnamed_reach_is_unknown_an_unconfirmed_file_waits_and_cleanup
     confirmed.clears(prefixes)
     write_delta_file(tmp_path, confirmed, "load", confirmed=True)
     assert delta_range_keys(span, _reads(tmp_path, load)).outcome == "known"
+
+
+# --- a reset naming its file (study of unknown keys, 2026-12-02, cause 2) ------------------------------------------
+
+
+def _reset_file(root: Path, write: str, rows: Sequence[dict[str, Any]], *, clear: bool = True) -> str:
+    """a reset's file as its writer saves it: the clear (the one empty prefix), then the rows written after it."""
+    delta = TableDelta(name=_T, types=_TYPES, key=("state", "geo_id"))
+    if clear:
+        delta.clears_table()
+    delta.rows(list(rows), ["state", "geo_id", "votes", "payload"])
+    return write_delta_file(root, delta, write)
+
+
+_AFTER_RESET = [_row("VA", 1, 5), _row("IL", 7, 70), _row("OH", 2, 20)]
+
+
+def test_a_reset_then_three_rows_is_a_file_saying_the_clear_and_the_three_keys(tmp_path: Path) -> None:
+    """Flips if a reset's file does not say, in the form every reader reads, that the table was cleared (the one empty
+    prefix) and then exactly the keys the reset's transaction wrote: a reader would keep the old table's rows, or miss
+    one written after the clear."""
+    read = read_delta_key_rows(tmp_path / _reset_file(tmp_path, "reset", _AFTER_RESET), state_column="state", table=_T)
+    assert read.prefixes == ({},)
+    assert read.rows.to_pylist() == [
+        {"state": "IL", "geo_id": 7, "_3tears_deleted": False},
+        {"state": "OH", "geo_id": 2, "_3tears_deleted": False},
+        {"state": "VA", "geo_id": 1, "_3tears_deleted": False},
+    ]
+
+
+async def test_a_range_over_a_commit_a_reset_naming_its_file_and_a_commit_is_known_end_to_end(tmp_path: Path) -> None:
+    """Flips if [commit, reset with its rows naming its file, commit] reads as keys unknown (every reader following by
+    key starts again from a full at every reset), or the reset's record stops reading as a reset (a reader extending a
+    chain would keep the old table's files)."""
+    log = _Log()
+    start = log.commit(_T, None)
+    before, reset, after = (
+        _file(tmp_path, "before"),
+        _reset_file(tmp_path, "reset", _AFTER_RESET),
+        _file(tmp_path, "after"),
+    )
+    log.commit(_T, before)
+    log.add(_T, whole_table=True, reason=RESET_REASON, delta_file=reset)
+    end = log.commit(_T, after)
+    span = await _range(log, start, end)
+    (resets,) = [record for record in span.records if record.reset]
+    assert resets.whole_table and resets.file == reset
+    answer = delta_range_keys(span, _reads(tmp_path, before, reset, after))
+    assert (answer.outcome, answer.why, answer.token) == ("known", None, None)
+
+
+async def test_a_reset_naming_a_file_not_read_or_not_saying_the_clear_is_unknown(tmp_path: Path) -> None:
+    """Flips if a reset naming a file the reader did not read reads as anything but that file unread, or one whose
+    file does not say the clear reads as known: the reader would apply the reset's rows over the old table."""
+    log = _Log()
+    start = log.commit(_T, None)
+    reset = log.add(_T, whole_table=True, reason=RESET_REASON, delta_file=f"{_T}/lost.arrow")
+    answer = delta_range_keys(await _range(log, start, reset), {})
+    assert (answer.outcome, answer.why, answer.token) == ("unknown", "file_unread", reset)
+
+    unclear = _reset_file(tmp_path, "unclear", _AFTER_RESET, clear=False)
+    log = _Log()
+    start = log.commit(_T, None)
+    reset = log.add(_T, whole_table=True, reason=RESET_REASON, delta_file=unclear)
+    answer = delta_range_keys(await _range(log, start, reset), _reads(tmp_path, unclear))
+    assert (answer.outcome, answer.why, answer.token) == ("unknown", "reset", reset)
+
+
+@pytest.mark.parametrize("rows", [0, 1, 3, 200])
+def test_a_reset_files_bytes_are_bounded_by_the_rows_its_transaction_wrote(tmp_path: Path, rows: int) -> None:
+    """Flips if a reset's file grows with anything but the rows its transaction wrote after the clear (the old table's
+    size, a list of what it cleared). The bound: at most an ordinary commit file of the same rows plus 16 bytes. The
+    clear is ``[{}]`` where a commit's prefix list is ``[]``: two bytes of schema metadata, which the IPC file holds
+    twice (its schema message and its footer), each padded to 8-byte alignment. A reset with no rows is a clear-only
+    file of at most an empty commit file's bytes plus 16."""
+    written = [_row("VA", geo_id, geo_id) for geo_id in range(rows)]
+    reset = (tmp_path / _reset_file(tmp_path, "reset_aaaa", written)).stat().st_size
+    plain = TableDelta(name=_T, types=_TYPES, key=("state", "geo_id"))
+    plain.rows(written, ["state", "geo_id", "votes", "payload"])
+    commit = (tmp_path / write_delta_file(tmp_path, plain, "commit_aaa")).stat().st_size
+    assert commit <= reset <= commit + 16
