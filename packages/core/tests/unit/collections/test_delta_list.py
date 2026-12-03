@@ -302,13 +302,16 @@ async def test_superseded_and_confirmed_are_derived_as_the_log_s_read_derives_th
 # --- cost ------------------------------------------------------------------------------------------------------------
 
 
-async def test_adding_a_record_writes_one_bounded_block_and_a_range_opens_ceil_r_over_128_plus_one_whatever_the_history(
-    tmp_path: Path, workers: ProcessWorkers
-) -> None:
-    """Flips if adding one record to a list of 100,000 writes more than one block or a block larger than 128 entries
-    could make, or a read of R records opens more than ceil(R / 128) + 1 blocks: the cost of a commit and of a read
-    must not grow with the table's history. Counted, never timed."""
-    from_list = 100_000
+_HISTORY = 100_000
+
+
+@pytest.fixture
+def _history(tmp_path: Path) -> tuple[tuple[Any, ...], int]:
+    """a list of 100,000 entries on disk, written by the job the writer's fold runs, and the blocks it took.
+
+    Built here, synchronously, never through ``workers.run`` inside the test: that call checks its argument is plain
+    data on the event loop, and 100,000 twelve-field tuples took 0.26 s of loop CPU there against the 0.25 s stall
+    limit, so the test failed whenever the host was busy. The same job writes the same blocks either way."""
     entries = [
         (
             k,
@@ -324,12 +327,22 @@ async def test_adding_a_record_writes_one_bounded_block_and_a_range_opens_ceil_r
             None,
             None,
         )
-        for k in range(1, from_list + 1)
+        for k in range(1, _HISTORY + 1)
     ]
-    # the history is built in the worker, as the writer's fold writes it
-    files, _ = await workers.run(append_delta_list_job, str(tmp_path), _T, _INC, f"{_INC}:0", tuple(entries))
+    files, _ = _write(tmp_path, entries)
+    return entries[0], files
+
+
+async def test_adding_a_record_writes_one_bounded_block_and_a_range_opens_ceil_r_over_128_plus_one_whatever_the_history(
+    tmp_path: Path, workers: ProcessWorkers, _history: tuple[tuple[Any, ...], int]
+) -> None:
+    """Flips if adding one record to a list of 100,000 writes more than one block or a block larger than 128 entries
+    could make, or a read of R records opens more than ceil(R / 128) + 1 blocks: the cost of a commit and of a read
+    must not grow with the table's history. Counted, never timed."""
+    from_list = _HISTORY
+    first, files = _history
     assert files == math.ceil((from_list + 1) / _BLOCK)
-    one = (from_list + 1, f"{_INC}:{2 * from_list + 2}", f"{_T}/v1-{'b' * 32}.arrow", *entries[0][3:])
+    one = (from_list + 1, f"{_INC}:{2 * from_list + 2}", f"{_T}/v1-{'b' * 32}.arrow", *first[3:])
     files, size = await workers.run(append_delta_list_job, str(tmp_path), _T, _INC, f"{_INC}:0", (one,))
     per_entry = len(
         json.dumps(
