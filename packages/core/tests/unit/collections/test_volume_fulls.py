@@ -479,6 +479,51 @@ async def test_no_manifest_waits_saying_so_and_never_reads_l3_then_loads_the_ful
     assert l3.statements == 0
 
 
+async def test_a_start_whose_look_meets_a_volume_error_on_the_manifests_looks_again_and_loads_the_full(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Flips if a volume error (EIO: an outage, not an answer) on the manifests directory's lookup during a copy's
+    start fails the start: the error left the start, and every table it had applied was applied again by the next
+    one. It is one more failed look: the copy waits saying so, looks again at the volume's pace, and loads the full
+    once the volume answers, never reading L3."""
+    _full(tmp_path, 1, VA=3)
+    manifests = os.fspath(tmp_path / ".fulls" / "manifests")
+    real_stat = os.stat
+    failed: list[str] = []
+
+    def stat(path: Any, *args: Any, **kwargs: Any) -> os.stat_result:
+        if os.fspath(path) == manifests and not failed:
+            failed.append(manifests)
+            raise OSError(errno.EIO, "Input/output error", manifests)
+        return real_stat(path, *args, **kwargs)
+
+    monkeypatch.setattr(os, "stat", stat)
+    l3, backend, registry = _L3(), _backend(), CollectionRegistry()
+    registry.follow_generation(_TABLE)
+
+    async def generation(table: str) -> str:
+        return "inc:5"
+
+    published = PublishedCopy(backend)
+    follower = CopyFollower(
+        registry,
+        [_FOLLOWED],
+        published,
+        l3,
+        settled=lambda: asyncio.sleep(0, result=0),
+        generation=generation,
+        changes=None,
+        stamp_table="scope_epochs",
+        fulls=VolumeFulls(tmp_path, [_FOLLOWED], poll_seconds=0.01),
+        queries=published.queries,
+    )
+    assert await asyncio.wait_for(follower.start(), 5) is False
+    assert failed == [manifests], "the volume's error was met by a look"
+    assert follower.status().phase is FollowerPhase.FOLLOWING
+    assert _held(backend) == [("VA", i, 1) for i in range(3)]
+    assert l3.statements == 0
+
+
 async def test_a_full_without_every_opted_in_table_is_waited_on(tmp_path: Path) -> None:
     """Flips if a copy loads a full that lacks one of its opted-in tables (that table would then have to be read whole
     from L3)."""

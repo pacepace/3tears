@@ -762,6 +762,21 @@ def _no_record(table: str, epoch: str) -> str:
     return f"{table}/no record of epoch {epoch}"
 
 
+def _volume_failed(exc: OSError) -> FullAbsent:
+    """a start's look at the full that the volume failed (EIO, ESTALE: an outage, not an answer) as one more failed
+    look: no table named lacking, so the copy asks the writer for nothing over a volume blip, and looks again at the
+    volume's pace. Why not raised: the error left the start, which failed with every table it had applied this start
+    lost, so the next start applied them all again; before the lookups raised a volume error, the same look read "no
+    full yet" and waited.
+
+    :param exc: the volume's error
+    :ptype exc: OSError
+    :return: the failed look
+    :rtype: FullAbsent
+    """
+    return FullAbsent(f"the volume failed a lookup of the full ({exc!r}); looking again")
+
+
 @dataclass(frozen=True, slots=True)
 class _WaitedReach:
     """what a waited-for delta file reaches: the prefixes it clears, and its keys as text (Arrow), once each, in order.
@@ -5143,7 +5158,8 @@ class CopyFollower:
         status says the follower is waiting for the full, and it looks again every ``poll_seconds``. A copy never reads
         an opted-in table whole from L3 (decision 14 of the delta-files design: the writer rebuilds the full from L3
         once). A part the manifest names that is gone (a newer full was published and the old one swept) is looked
-        for again the same way.
+        for again the same way, and so is a look the volume fails with an error of its own (:func:`_volume_failed`):
+        the tables already applied this start are kept, never applied again.
 
         :param fulls: the volume's fulls
         :ptype fulls: VolumeFulls
@@ -5168,31 +5184,45 @@ class CopyFollower:
             nonlocal staged, said, heard
             if self._status.phase is FollowerPhase.STOPPED:
                 return True
-            # pinned in the copy's beat for the look: the writer sweeps no part of it while the start reads it
-            manifest = await self._taken_full(fulls.root)
-
-            def done(table: str, backfill: Any) -> None:
-                if manifest is not None:
-                    loaded[table] = manifest.tables[table]
-                if backfill is not None:
-                    backfills[table] = backfill
-
+            found: StagedFull | FullAbsent
             try:
-                # a table at a time, each applied before the next is staged (_apply_from_full): never the whole full;
-                # a per-run table newest first, in steps of START_SEGMENT_ROWS, its older runs left to _back_fill
-                found = await fulls.stage(
-                    self._backend,
-                    manifest=manifest,
-                    apply_each=self._apply_from_full,
-                    loaded=frozen(loaded),
-                    part_runs=self._part_runs,
-                    segment_rows=START_SEGMENT_ROWS,
-                    on_loaded=done,
-                )
-            except FileNotFoundError as exc:
-                found = FullAbsent(f"a part of the current full is not on the volume ({exc.filename}); looking again")
-            finally:
-                await self._let_full_go(manifest)
+                # pinned in the copy's beat for the look: the writer sweeps no part of it while the start reads it
+                manifest = await self._taken_full(fulls.root)
+            except OSError as exc:
+                if exc.errno is None:
+                    raise
+                manifest, found = None, _volume_failed(exc)
+            else:
+
+                def done(table: str, backfill: Any) -> None:
+                    if manifest is not None:
+                        loaded[table] = manifest.tables[table]
+                    if backfill is not None:
+                        backfills[table] = backfill
+
+                try:
+                    # a table at a time, each applied before the next is staged (_apply_from_full): never the whole
+                    # full; a per-run table newest first, in steps of START_SEGMENT_ROWS, its older runs left to
+                    # _back_fill
+                    found = await fulls.stage(
+                        self._backend,
+                        manifest=manifest,
+                        apply_each=self._apply_from_full,
+                        loaded=frozen(loaded),
+                        part_runs=self._part_runs,
+                        segment_rows=START_SEGMENT_ROWS,
+                        on_loaded=done,
+                    )
+                except FileNotFoundError as exc:
+                    found = FullAbsent(
+                        f"a part of the current full is not on the volume ({exc.filename}); looking again"
+                    )
+                except OSError as exc:
+                    if exc.errno is None:
+                        raise
+                    found = _volume_failed(exc)
+                finally:
+                    await self._let_full_go(manifest)
             if isinstance(found, StagedFull):
                 staged = replace(found, backfill=frozen(backfills))
                 return True
