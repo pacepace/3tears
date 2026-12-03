@@ -61,10 +61,24 @@ Rulings taken in this module, recorded here per the Gate A precedent:
   ordinary fetch fails.
 - **The robots memo lives and dies inside one call** (§3.5). It is not a
   response cache and D14 is untouched.
+- **A page is read in one job, from one parse**
+  (:func:`~threetears.search.page_read.page_article`): its text, title and
+  date come from one lxml tree, and the date is htmldate's ordinary search
+  given the address that answered unless the page names its own address,
+  never its extensive search.
+- **A worker's death is not the page's failure.** A read whose worker
+  process died is recorded ``failed`` with "the page could not be read: the
+  process reading it stopped before it finished" and "try again"; a page
+  the extractor found no text in is recorded ``failed`` with "the page has
+  no readable text". The two reasons stay distinct, so a host's telemetry
+  tells a lost worker from a page that could not be read.
 """
 
 from __future__ import annotations
 
+import builtins
+import os
+import socket
 import time
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from concurrent.futures.process import BrokenProcessPool
@@ -98,7 +112,6 @@ from threetears.search.page_read import (
     TRAFILATURA_INSTALLED,
     WEB_SCHEMES,
     page_article,
-    page_facts,
     page_pointer,
     page_written,
 )
@@ -269,7 +282,8 @@ _SHOWN_URL_CHARS: Final[int] = 500
 #: The least time worth spending on a frame; less than this left and it is not followed.
 _FRAME_MINIMUM_SECONDS: Final[float] = 1.0
 
-#: Why a read whose worker process died was not read, and what next: the worker is replaced at the next read.
+#: :data:`EXTRACTION_REASON_FACET` of a read whose worker process died, and what next: the worker is replaced at the
+#: next read. Never the reason a page the extractor could not read is recorded with, so a host tells the two apart.
 _READER_DIED_REASON: Final[str] = "the page could not be read: the process reading it stopped before it finished"
 _READER_DIED_NEXT_STEP: Final[str] = "try again"
 
@@ -464,7 +478,9 @@ async def extract(
     :ptype source: bool
     :param workers: where a fetched carrier is read to text (:class:`PageWorkers`), so the CPU of
         decoding and extracting it never holds the caller's loop; None reads it on the caller's
-        thread
+        thread. A page is one job. A failure the read absorbs (its title and date unreadable) is
+        recorded in this process, wherever the job ran. A worker that dies records the read failed,
+        "try again", with a reason of its own (module docstring)
     :ptype workers: PageWorkers | None
     :return: the candidate with content, fidelity and extraction facets recorded; on a
         per-candidate failure, the candidate with its status, reason and next step and no content
@@ -795,26 +811,17 @@ async def _read_carrier(
             rendered=heavy_fetcher is not None,
         )
     try:
-        text, charset = await _cpu(workers, page_article, response.body, content_type)
+        text, charset, title, day, unread_facts, absorbed, read_in = await _cpu(
+            workers, page_article, response.body, content_type, response.final_url or url
+        )
     except BrokenProcessPool as exc:
         return _reader_died(exc, response)
-    title: str | None = None
-    published_at: datetime | None = None
+    _record_from_elsewhere(absorbed, read_in)
+    published_at: datetime | None = None if day is None else datetime.fromisoformat(day)
     notes: tuple[str, ...] = ()
-    if text:
-        try:
-            title, day = await _cpu(workers, page_facts, response.body, content_type)
-        except BrokenProcessPool as exc:
-            return _reader_died(exc, response)
-        except Exception as exc:  # noqa: BLE001 -- metadata is extra: the page is still read, and says it was read without it
-            contain(exc, log=_logger, what="a page's metadata could not be read; the page is read without it")
-            # the exception's type, not its message: a message can quote the page, and this
-            # sentence reaches the reader
-            notes = (
-                f"The page's own title and date could not be read ({type(exc).__name__}); it was read without them.",
-            )
-        else:
-            published_at = None if day is None else datetime.fromisoformat(day)
+    if unread_facts is not None:
+        # the failure's type name, never its message: a message can quote the page, and this sentence reaches the reader
+        notes = (f"The page's own title and date could not be read ({unread_facts}); it was read without them.",)
     method = _METHOD_HEAVY if heavy_fetcher is not None else _METHOD_TRAFILATURA
     if not text:
         return _Unread(
@@ -832,6 +839,58 @@ async def _read_carrier(
         notes=notes,
         method=method,
     )
+
+
+def _record_from_elsewhere(absorbed: tuple[tuple[str, str, str, str, str], ...], read_in: tuple[str, int]) -> None:
+    """Record, in this process, what a page read that ran in another one absorbed.
+
+    The job recorded it where it ran, which in a worker process is the worker's log and counters, read by no operator.
+    A job that ran here (no workers, or a pool that ran it inline) has already recorded it, and is not counted twice.
+
+    :param absorbed: what the job absorbed, each as (what it recorded, its type's module, its type's qualified name,
+        its message, its traceback)
+    :ptype absorbed: tuple[tuple[str, str, str, str, str], ...]
+    :param read_in: the host name and process id the job ran in
+    :ptype read_in: tuple[str, int]
+    :return: nothing
+    :rtype: None
+    """
+    if read_in == (socket.gethostname(), os.getpid()):
+        return
+    for what, module, name, message, trace in absorbed:
+        contain(
+            _rebuilt(module, name, message),
+            log=_logger,
+            what=what,
+            extra={"stage_host": read_in[0], "stage_pid": read_in[1], "stage_traceback": trace},
+        )
+
+
+def _rebuilt(module: str, name: str, message: str) -> Exception:
+    """A failure that crossed from a worker as text, as an exception again.
+
+    A built-in type is rebuilt as itself, so the record is counted under its own type and a programming error
+    (``AttributeError``, ``TypeError``) reads as one. Any other type is not imported from a name a worker sent: it is a
+    ``RuntimeError`` naming it.
+
+    :param module: the type's module
+    :ptype module: str
+    :param name: the type's qualified name
+    :ptype name: str
+    :param message: the failure's message
+    :ptype message: str
+    :return: the failure
+    :rtype: Exception
+    """
+    if module == "builtins":
+        kind = getattr(builtins, name, None)
+        if isinstance(kind, type) and issubclass(kind, Exception):
+            try:
+                return kind(message)
+            except TypeError:
+                # NOSILENT: a built-in type that takes more than a message (UnicodeDecodeError) is named instead
+                pass
+    return RuntimeError(f"{module}.{name}: {message}")
 
 
 def _reader_died(exc: BrokenProcessPool, response: TransportResponse) -> _Unread:

@@ -6,6 +6,39 @@ packages (bumped in lock-step).
 
 ## Unreleased
 
+### search: Extract reads a page in one job, from one parse, and dates it by its address
+
+**Breaking:** `threetears.search.page_read.page_facts` is gone, and `page_read.page_article` takes the address that
+answered as a third argument and answers seven values: the text, the charset, the title, the day, the type name of a
+failure that kept the title and day from being read, every failure the read absorbed, and the host and process it ran
+in. A host that only passes `extract(..., workers=...)` changes nothing; one that calls `page_read` itself moves to
+the new `page_article`.
+
+**Changed:** `extract(..., workers=...)` hands a page to the host's workers as one job, not two. The title and the
+date are read from the tree the text was extracted from. Before, a second job ran a full
+`trafilatura.metadata.extract_metadata` parse that also read an author, a site name, categories, tags and a licence
+that nothing records. Over 24 real pages, warm, this halves Extract's CPU (3.3 s to 1.6 s), with identical text and
+titles.
+
+**Changed:** a page's date comes from htmldate's ordinary search, given the address that answered unless the page
+names its own address (a canonical link, `og:url`). htmldate's *extensive* search is no longer used. On those 24
+pages the extensive search was the only source of a date on 3 pages, and all 3 were wrong: a citation's date in the
+body, a year in running text, and a year that appears nowhere as a date. Passing the address also corrects pages
+whose address carries the day: one dated 2010-01-01 before now reads 2020-03-25, the day in its URL. A page that
+states no date of its own now has `published_at` None.
+
+**Fixed:** a page whose JSON-LD could not be read, in a worker process, is recorded in the host's process. Before,
+trafilatura logged it only inside the worker, which no operator reads. A failure absorbed in a worker is recorded in
+the host with the worker's host name, pid and traceback (`stage_host`, `stage_pid`, `stage_traceback`); a built-in
+failure type keeps its type, and any other is recorded as a `RuntimeError` naming it. A read run in the host's own
+process records each failure once.
+
+**Unchanged, and now pinned:** a read whose worker process died is recorded `failed` with the reason "the page could
+not be read: the process reading it stopped before it finished" and "try again"; a page with no readable text is
+recorded `failed` with "the page has no readable text". The two reasons stay distinct.
+
+**Dependencies:** the `[extract]` extra names `htmldate`, which trafilatura already installs.
+
 ### models: OpenRouter `max_retries=0` is one attempt, and the retry contract is documented
 
 **Fixed:** `create_openrouter_chat(..., max_retries=0)` retried a 5XX for up to an hour. `langchain-openrouter`
