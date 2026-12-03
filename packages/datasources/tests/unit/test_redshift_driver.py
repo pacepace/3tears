@@ -35,6 +35,7 @@ from threetears.datasources.drivers.sync_bridge import AsyncSyncBridge
 from threetears.datasources.entities import DataSourceType
 
 from .helpers.driver_shims import RedshiftConnectionWithSocket
+from .helpers.executor_shims import keep_executor_work
 
 
 def _is_set_stmt_timeout(sql: str) -> bool:
@@ -347,6 +348,27 @@ class TestConstruction:
         ):
             driver = RedshiftDriver(redshift_config)
             await driver.fetch("SELECT 1")
+        conn.close.assert_not_called()
+        del driver
+        gc.collect()
+        conn.close.assert_called_once()
+
+    @pytest.mark.asyncio
+    async def test_finalize_runs_while_executors_keep_their_work(
+        self,
+        redshift_config: RedshiftConnectionConfig,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """an executor still holding its finished work does not keep the driver alive: one collection closes it."""
+        kept = keep_executor_work(monkeypatch)
+        conn = _build_mock_connection(fetchall_rows=[], description=[])
+        with patch(
+            "threetears.datasources.drivers.redshift_driver.redshift_connector.connect",
+            return_value=conn,
+        ):
+            driver = RedshiftDriver(redshift_config)
+            await driver.fetch("SELECT 1")
+        assert kept, "the fetch ran no work on an executor"
         conn.close.assert_not_called()
         del driver
         gc.collect()

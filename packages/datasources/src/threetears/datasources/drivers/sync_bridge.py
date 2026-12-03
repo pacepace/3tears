@@ -51,6 +51,51 @@ log = get_logger(__name__)
 T = TypeVar("T")
 
 
+class _WorkerResult[R]:
+    """a worker's result, emptied by the one :meth:`take` that hands it to the awaiting caller."""
+
+    __slots__ = ("_value",)
+
+    def __init__(self, value: R) -> None:
+        self._value: R | None = value
+
+    def take(self) -> R:
+        """the result; this box holds nothing afterwards.
+
+        :return: the callable's result
+        :rtype: R
+        """
+        value, self._value = self._value, None
+        return value  # type: ignore[return-value]  # set from fn()'s R; taken once
+
+
+class _RunOnce[R]:
+    """``fn`` for a worker thread, let go of the moment it has run, its result handed over in a box the caller empties.
+
+    A :class:`concurrent.futures.ThreadPoolExecutor` worker keeps its work item -- the callable, and the future with
+    its result -- until a moment AFTER the result is set: the awaiting coroutine can resume, return, and its caller
+    drop the driver while the worker still holds them. A ``fn`` that is a bound method or closes over the driver then
+    keeps the driver alive past its last user reference, and a ``gc.collect()`` in that moment does not run its
+    finalize (the ``test_init_registers_finalize`` flake, 2026-12-03: worker -> ``_WorkItem`` -> task -> ``partial``
+    -> ``RedshiftDriver._reset_session_sync``). So ``fn`` is dropped as soon as it returns, and the result goes in a
+    :class:`_WorkerResult` the caller empties.
+    """
+
+    __slots__ = ("_fn",)
+
+    def __init__(self, fn: Callable[[], R]) -> None:
+        self._fn: Callable[[], R] | None = fn
+
+    def __call__(self) -> _WorkerResult[R]:
+        fn, self._fn = self._fn, None
+        if fn is None:
+            raise RuntimeError("_RunOnce called twice")
+        try:
+            return _WorkerResult(fn())
+        finally:
+            fn = None
+
+
 class AsyncSyncBridge:
     """bounded executor + cancel-aware ``to_thread`` for sync-backed drivers.
 
@@ -151,7 +196,8 @@ class AsyncSyncBridge:
         if self._closed:
             raise RuntimeError(f"AsyncSyncBridge[{self._name}] is closed; cannot submit new work")
         loop = asyncio.get_running_loop()
-        future = self._executor.submit(fn)
+        # _RunOnce: the worker must not keep ``fn`` -- often bound to the driver -- after the result is set
+        future = self._executor.submit(_RunOnce(fn))
         wrapped = asyncio.wrap_future(future, loop=loop)
         try:
             result = await wrapped
@@ -171,7 +217,7 @@ class AsyncSyncBridge:
                     extra={"bridge": self._name, "error": str(exc)},
                 )
             raise
-        return result
+        return result.take()
 
     async def close(self) -> None:
         """release the executor.
