@@ -14,7 +14,8 @@ table's declared Arrow schema, key columns, merge kind (``newest`` or ``sequence
 column (:class:`FileSetTable`); the tiering (:class:`FileSetSpec`: fan-out, default 10; one or two bundle levels; a new
 full at 50% of the last one's bytes). Then, once, the cut's every row at its first version (:meth:`FileSetWriter.
 write_full`; again after a reset's clear, so nothing names pre-reset data), and at every later version that version's
-changed rows and deleted keys per table (:meth:`FileSetWriter.write_version`), each with the time of its data
+changed rows and deleted keys per table, and the key prefixes it cleared (every key starting with given values gone,
+written before its rows; :meth:`FileSetWriter.write_version`'s ``cleared``), each with the time of its data
 (``data_time``, aware; the record and the live chain carry it under ``data_time``, :func:`~threetears.core.collections.
 file_set_files.file_set_time`). Optionally, once a version is live, its first view (:meth:`FileSetWriter.write_first`):
 the caller's own small tables of a page's default view, which the live chain lists while that version is live.
@@ -46,7 +47,7 @@ from __future__ import annotations
 
 import asyncio
 import json
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
@@ -55,6 +56,7 @@ from typing import Any, Final
 from threetears.core.collections.file_set_files import (
     DATA_TIME_KEY,
     DELETED_COLUMN,
+    FILE_SET_KINDS,
     FileSetPositions,
     LentRows,
     MergeKind,
@@ -77,11 +79,14 @@ from threetears.core.shared_arrow import HandedTables, MappedSegment, SharedArro
 try:
     import pyarrow as pa
 
+    from threetears.core.arrow_keys import KeyPrefixError
+
     _PYARROW = True
 except ImportError:  # NOSILENT: the arrow extra is optional; a file set refuses without it, saying so
     _PYARROW = False
 
 __all__ = [
+    "FILE_SET_KINDS",
     "FileSetPositions",
     "FileSetSpec",
     "FileSetTable",
@@ -436,9 +441,22 @@ class FileSetWriter:
         data_time: datetime,
         start: Mapping[str, str] | None = None,
         reached: Mapping[str, str] | None = None,
+        cleared: Mapping[str, Sequence[Any]] | None = None,
     ) -> FileSetVersion:
         """write ``version``'s delta, and the bundle and full it fills; a version already written is answered as it
         stands, nothing written again.
+
+        **A cleared prefix.** ``cleared`` says, per table, that every key starting with given values is gone: the
+        change removed a key range whose keys the caller can no longer list (they are no longer in its copy). Each
+        prefix is the key's first ``k`` columns, one prefix a row (``arrow_keys.checked_prefixes``' form); each table
+        given holds one width's prefixes, so a table clearing two widths gives two. A table of no column is the empty
+        prefix: every row of the table is cleared (a reset), and ``rows`` are the rows the change wrote after it. A
+        version applies its clears, then its deletes, then its upserts, so ``rows`` may hold keys under a cleared
+        prefix (the range written again) and a key both deleted and written ends written. The delta is
+        listed as ``md`` (a bundle over it ``mb1``/``mb2``), which a reader from before clears refuses rather than
+        mis-applies (:mod:`~threetears.core.collections.file_set_files`, "A file with clears is listed under a marked
+        kind"): every reader of the set must know clears before a caller passes one. The file's bytes are the rows'
+        and the prefixes', never the table's other rows.
 
         :param spec: the set's cut
         :ptype spec: FileSetSpec
@@ -458,14 +476,21 @@ class FileSetWriter:
             bundle and full it fills (a full, ``reached`` only), the record and the live chain; a version already
             written is answered as it stands, with the positions its first writer listed
         :ptype reached: Mapping[str, str] | None
+        :param cleared: table -> the key prefixes the version cleared from it, each a ``pyarrow.Table`` or
+            :class:`SegmentRows` of the key's first ``k`` columns (any column order), one prefix a row, or of no
+            column (every row); None clears none
+        :ptype cleared: Mapping[str, Sequence[pyarrow.Table | SegmentRows]] | None
         :return: the version's record
         :rtype: FileSetVersion
         :raises LookupError: when the cut has no full yet
-        :raises ValueError: when the version is not after the live one, a key is both written and deleted, the time
-            is naive, a position is not a short string, or ``start`` names a source ``reached`` does not
+        :raises ValueError: when the version is not after the live one, the time is naive, a position is not a
+            short string, ``start`` names a source ``reached`` does not, or a cleared
+            prefix's columns are not a leading slice of its table's key or it holds a null
+            (:class:`~threetears.core.arrow_keys.KeyPrefixError` for the first)
         """
         stamp = file_set_time(data_time)
         _check_known(spec, {**rows, **deletes})
+        clears = _check_cleared(spec, cleared or {})
         start_pairs = _crossing_positions(spec, "start", start)
         reached_pairs = _crossing_positions(spec, "reached", reached)
         if start_pairs is not None:
@@ -477,7 +502,8 @@ class FileSetWriter:
                 )
         handed: dict[str, Any] = {}
         changes: list[tuple[str, str | None, str | None]] = []
-        for index, name in enumerate(sorted({*rows, *deletes})):
+        clear_names: list[tuple[str, tuple[str, ...]]] = []
+        for index, name in enumerate(sorted({*rows, *deletes, *clears})):
             written = rows.get(name)
             deleted = deletes.get(name)
             rows_name = deletes_name = None
@@ -487,7 +513,11 @@ class FileSetWriter:
             if deleted is not None and _arrow_of(deleted).num_rows:
                 deletes_name = f"x{index}"
                 handed[deletes_name] = deleted
-            if rows_name is not None or deletes_name is not None:
+            prefix_names = [f"c{index}_{part}" for part in range(len(clears.get(name, ())))]
+            handed.update(zip(prefix_names, clears.get(name, ()), strict=True))
+            if prefix_names:
+                clear_names.append((name, tuple(prefix_names)))
+            if rows_name is not None or deletes_name is not None or prefix_names:
                 changes.append((name, rows_name, deletes_name))
         return await self._run(
             handed,
@@ -502,7 +532,8 @@ class FileSetWriter:
             spec.fan_out,
             spec.levels,
             spec.full_share,
-            after=(start_pairs, reached_pairs),
+            # the clears only when given, so a version without one crosses to the worker as it always did
+            after=(start_pairs, reached_pairs, tuple(clear_names)) if clear_names else (start_pairs, reached_pairs),
         )
 
     async def write_first(self, spec: FileSetSpec, version: int, tables: Mapping[str, Any]) -> FileSetVersion:
@@ -618,6 +649,38 @@ def _check_known(spec: FileSetSpec, tables: Mapping[str, Any]) -> None:
                 f"file set {spec.set_name}/{spec.cut}: table {name!r} is given as Arrow rows, a pyarrow Table or "
                 "SegmentRows"
             )
+
+
+def _check_cleared(spec: FileSetSpec, cleared: Mapping[str, Sequence[Any]]) -> dict[str, tuple[Any, ...]]:
+    """the prefixes a version clears, checked before any job from their columns alone (no row read): each a table the
+    set declares, given as Arrow rows whose columns are a leading slice of its key (none: the empty prefix); prefix
+    tables with columns and no row left out.
+    The worker checks the values (:func:`~threetears.core.arrow_keys.checked_prefixes`, and no null)."""
+    if not isinstance(cleared, Mapping):
+        raise TypeError(f"file set {spec.set_name}/{spec.cut}: cleared maps a table to its prefixes")
+    kept: dict[str, tuple[Any, ...]] = {}
+    for name, given in cleared.items():
+        if isinstance(given, (pa.Table, SegmentRows)) or not isinstance(given, Sequence):
+            raise TypeError(
+                f"file set {spec.set_name}/{spec.cut}: table {name!r}'s cleared prefixes are a sequence of tables, "
+                "one a width"
+            )
+        for prefixes in given:
+            _check_known(spec, {name: prefixes})
+            key = spec.tables[name].key
+            columns = _arrow_of(prefixes).column_names
+            if len(columns) > len(key) or set(columns) != set(key[: len(columns)]):
+                raise KeyPrefixError(
+                    f"file set {spec.set_name}/{spec.cut}: a prefix cleared from {name!r} names the key's first "
+                    f"columns {list(key)} and no other, got {columns}"
+                )
+        # a table of no column is the empty prefix whatever its row count; any other with no row clears nothing
+        held = tuple(
+            prefixes for prefixes in given if _arrow_of(prefixes).num_rows or not _arrow_of(prefixes).num_columns
+        )
+        if held:
+            kept[name] = held
+    return kept
 
 
 def _crossing_positions(spec: FileSetSpec, what: str, given: Mapping[str, str] | None) -> PositionPairs | None:
