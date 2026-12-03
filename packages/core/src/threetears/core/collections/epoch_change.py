@@ -96,6 +96,20 @@ named no file, so every reader following by key met "keys unknown" there. They n
 reader ignores the field and reads the record as before (keys unknown, or the whole table), so it never opens the file
 and never applies its null columns. A newer reader takes the keys from it as from any file
 (:func:`delta_range_keys`: known); a copy reads those keys' current rows by key from the durable store.
+
+**A record may name a file its table's owning writer still owes** (stored as ``owed_delta_file`` and ``owed_kind``;
+read as :attr:`EpochChange.delta_file` with :attr:`EpochChange.delta_file_unconfirmed` and
+:attr:`EpochChange.delta_file_owed` set; study of resets the hub makes itself, 2026-12-02, option (c)). Some records
+are written by a process that cannot write the table's file: it has no access to the owner's volume and does not know
+the table's typed columns (the platform's own table resets, lost-write recovery, a restore of the log after a loss).
+Such a record names the file the owner must write and, by its kind (:data:`_OWED_KINDS`), what it must hold:
+``cleared`` (the table was emptied and this change wrote nothing: the file is the clear alone, the one empty prefix) or
+``keys`` (a keys-only file of the keys the record itself describes: the rows it lists, or every key stamped in its
+bracket ``[s_min, s_max]``, after the clears of the prefixes it names, the empty prefix for a reset). Every reader
+waits on it as on any unconfirmed file, keeping what it holds; the owner writes it marked confirmed
+(:mod:`~threetears.core.collections.owed_files`) and every reader then applies it. Under fields of its own: an older
+reader ignores them and reads the record as before (a reset naming no file, keys unknown, or its rows), never a file
+not yet written. Named only by a producer told that the table's owner confirms owed files.
 """
 
 from __future__ import annotations
@@ -104,6 +118,7 @@ import asyncio
 import inspect
 import json
 import re
+import uuid
 
 from collections.abc import Iterable, Mapping, Sequence
 from datetime import UTC, datetime, timedelta
@@ -125,6 +140,9 @@ if TYPE_CHECKING:
 
 __all__ = [
     "EPOCH_CHANGE_MAX_AGE",
+    "OWED_CLEARED",
+    "OWED_KEYS",
+    "OwedKind",
     "RESET_REASON",
     "WholeReach",
     "key_text",
@@ -158,6 +176,7 @@ __all__ = [
     "changed_row_runs",
     "check_change_form",
     "check_delta_file",
+    "owed_delta_file_name",
     "check_whole_reach",
     "epoch_change_record",
     "read_epoch_change",
@@ -169,6 +188,16 @@ __all__ = [
 #: follower applies it from that file; one naming no file (an older writer's, a table that does not opt in) a follower
 #: reads as that table's cold start. A whole-table record naming no reason and no key prefix is an older writer's
 RESET_REASON: Final = "reset"
+
+#: what an owed file must hold (module docstring, "A record may name a file its table's owning writer still owes"):
+#: ``cleared``, the clear alone (a reset that wrote nothing); ``keys``, a keys-only file of the keys the record describes
+OwedKind = Literal["cleared", "keys"]
+#: the owed kind of a reset that wrote nothing: its file is the clear alone, written with no read
+OWED_CLEARED: Final = "cleared"
+#: the owed kind of a change the record describes by its keys, its bracket or its prefixes: a keys-only file
+OWED_KEYS: Final = "keys"
+#: every owed kind a record may name
+_OWED_KINDS: Final[frozenset[str]] = frozenset({OWED_CLEARED, OWED_KEYS})
 
 
 @dataclass(frozen=True, slots=True)
@@ -379,7 +408,11 @@ class EpochChange(BaseModel):
     :ivar delta_file_keys_only: the file names the change's keys without their rows (stored as ``keys_delta_file``,
         module docstring; :data:`~threetears.core.collections.delta_files._KEYS_ONLY_METADATA`): a reader taking keys
         takes them from it as from any file; a reader taking rows reads those keys' current rows by key from the
-        durable store, never the file's null columns. Never beside an unconfirmed file
+        durable store, never the file's null columns. Never beside an unconfirmed file, but an owed one of kind
+        ``keys`` (:attr:`delta_file_owed`)
+    :ivar delta_file_owed: the file is owed by the table's owning writer, of this kind (stored as ``owed_delta_file``
+        and ``owed_kind``, module docstring): :attr:`delta_file` names it, :attr:`delta_file_unconfirmed` is set, so
+        every reader waits until the owner writes it marked confirmed. ``None`` on every other record
     """
 
     table: str
@@ -402,6 +435,7 @@ class EpochChange(BaseModel):
     part_from: int | None = None
     s_max: int | None = None
     delta_file_keys_only: bool = False
+    delta_file_owed: OwedKind | None = None
 
     @model_validator(mode="after")
     def _names_its_reach(self) -> EpochChange:
@@ -425,15 +459,33 @@ class EpochChange(BaseModel):
         _check_noted_between(self.noted_between, keys_unknown=self.keys_unknown)
         _check_delta_file(self.delta_file)
         _check_scopes(self.scopes, keys_unknown=self.keys_unknown)
-        if self.delta_file_unconfirmed:
-            _check_unconfirmed(self.delta_file, None, whole_table=self.whole_table, prefixes=self.prefixes)
-        _check_unconfirmed_writer(self.unconfirmed_writer, self.delta_file if self.delta_file_unconfirmed else None)
         _check_s_min(self.s_min)
         _check_s_max(self.s_max, self.s_min)
+        if self.delta_file_owed is not None:
+            if not self.delta_file_unconfirmed or self.unconfirmed_writer is not None:
+                raise ValueError("an owed delta file is read as unconfirmed, and names no loading writer")
+            _check_owed(
+                self.delta_file,
+                self.delta_file_owed,
+                rows=bool(self.rows),
+                reason=self.reason,
+                prefixes=self.prefixes,
+                s_min=self.s_min,
+                s_max=self.s_max,
+            )
+            if self.delta_file_keys_only != (self.delta_file_owed == OWED_KEYS):
+                raise ValueError("an owed file of kind keys is read as keys-only, and one of kind cleared is not")
+        elif self.delta_file_unconfirmed:
+            _check_unconfirmed(self.delta_file, None, whole_table=self.whole_table, prefixes=self.prefixes)
+        _check_unconfirmed_writer(self.unconfirmed_writer, self.delta_file if self.delta_file_unconfirmed else None)
         _check_cleanup_floor(self.cleanup_floor)
         _check_part(self.part, self.part_from, named_file=self.delta_file is not None)
-        if self.delta_file_keys_only and (self.delta_file is None or self.delta_file_unconfirmed):
-            raise ValueError("a record marks a delta file keys-only only when it names one, and never unconfirmed")
+        if self.delta_file_keys_only and (
+            self.delta_file is None or (self.delta_file_unconfirmed and self.delta_file_owed is None)
+        ):
+            raise ValueError(
+                "a record marks a delta file keys-only only when it names one, and never unconfirmed but owed"
+            )
         return self
 
 
@@ -541,6 +593,93 @@ def _check_unconfirmed(
         raise ValueError("a record names a delta file confirmed or unconfirmed, never both")
     if not whole_table or not prefixes:
         raise ValueError("an unconfirmed delta file is named only on a whole-table record of a load's key prefixes")
+
+
+def _check_owed(
+    owed: str | None,
+    kind: str | None,
+    *,
+    rows: bool,
+    reason: str | None,
+    prefixes: Sequence[Mapping[str, str]] | None,
+    s_min: int | None,
+    s_max: int | None,
+) -> None:
+    """refuse an owed file (module docstring) a record cannot describe: a name that is no delta file's, a kind not
+    known, a ``cleared`` file on anything but a reset that names no rows, or a ``keys`` file on a record naming none of
+    the keys, a bracket, a prefix or a reset.
+
+    :param owed: the owed file's name
+    :ptype owed: str | None
+    :param kind: its kind, one of :data:`_OWED_KINDS`
+    :ptype kind: str | None
+    :param rows: the record lists rows
+    :ptype rows: bool
+    :param reason: the record's whole-table reason
+    :ptype reason: str | None
+    :param prefixes: the record's key prefixes
+    :ptype prefixes: Sequence[Mapping[str, str]] | None
+    :param s_min: the record's lowest row epoch
+    :ptype s_min: int | None
+    :param s_max: the record's highest row epoch
+    :ptype s_max: int | None
+    :return: nothing
+    :rtype: None
+    :raises ValueError: when it is refused
+    """
+    if owed is None or kind is None:
+        raise ValueError("a record names an owed delta file with its kind, both or neither")
+    _check_delta_file(owed)
+    if kind not in _OWED_KINDS:
+        raise ValueError(f"an owed delta file's kind is one of {sorted(_OWED_KINDS)}, not {kind!r}")
+    if kind == OWED_CLEARED and (reason != RESET_REASON or rows or prefixes):
+        raise ValueError("an owed file of kind cleared is named only on a reset that wrote nothing")
+    bracket = s_min is not None and s_max is not None
+    if kind == OWED_KEYS and not (rows or bracket or prefixes or reason == RESET_REASON):
+        raise ValueError(
+            "an owed file of kind keys is named only on a record naming its keys, its bracket [s_min, s_max], its "
+            "prefixes or a reset: the owner writes the file from them alone"
+        )
+
+
+def _check_owed_alone(
+    owed: str | None,
+    kind: str | None,
+    *,
+    others: Sequence[str | None],
+    rows: bool,
+    reason: str | None,
+    prefixes: Sequence[Mapping[str, str]] | None,
+    s_min: int | None,
+    s_max: int | None,
+) -> None:
+    """refuse an owed file named beside another file, or one :func:`_check_owed` refuses; nothing when none is named.
+
+    :param owed: the owed file's name, or None
+    :ptype owed: str | None
+    :param kind: its kind, or None
+    :ptype kind: str | None
+    :param others: the record's other files (confirmed, unconfirmed, keys-only)
+    :ptype others: Sequence[str | None]
+    :param rows: the record lists rows
+    :ptype rows: bool
+    :param reason: the record's reason
+    :ptype reason: str | None
+    :param prefixes: the record's prefixes
+    :ptype prefixes: Sequence[Mapping[str, str]] | None
+    :param s_min: the record's lowest row epoch
+    :ptype s_min: int | None
+    :param s_max: the record's highest row epoch
+    :ptype s_max: int | None
+    :return: nothing
+    :rtype: None
+    :raises ValueError: when it is refused
+    """
+    if owed is None and kind is None:
+        return
+    if any(other is not None for other in others):
+        raise ValueError("a record names an owed delta file alone, never beside another file")
+    _check_owed(owed, kind, rows=rows, reason=reason, prefixes=prefixes, s_min=s_min, s_max=s_max)
 
 
 def _check_unconfirmed_writer(writer: str | None, unconfirmed: str | None) -> None:
@@ -715,6 +854,21 @@ def _check_delta_file(delta_file: str | None) -> None:
     """
     if delta_file is not None and (len(delta_file) > _DELTA_FILE_MAX_CHARS or not _DELTA_FILE_NAME.match(delta_file)):
         raise ValueError(f"a record names a delta file as <table>/<write id>.arrow, got {delta_file!r}")
+
+
+def owed_delta_file_name(table: str) -> str:
+    """a fresh name for an owed delta file of ``table`` (module docstring), as a write's file is named
+    (``<table>/<write id>.arrow``): its write id ``owed-`` and a random hex, so two producers never name one file.
+
+    :param table: the table
+    :ptype table: str
+    :return: the name
+    :rtype: str
+    :raises ValueError: when the name would be refused (a table name no record carries)
+    """
+    name = f"{table}/owed-{uuid.uuid4().hex}.arrow"
+    _check_delta_file(name)
+    return name
 
 
 def check_delta_file(delta_file: str | None) -> None:
@@ -939,6 +1093,8 @@ class DeltaFileRecord:
         where the read gave one (``delta_list.delta_file_ranges_at``); None from the log's own range read
     :ivar keys_only: :attr:`file` names the change's keys without their rows (:attr:`EpochChange.delta_file_keys_only`):
         a reader taking keys takes them from it; a reader taking rows reads those keys' rows by key
+    :ivar owed: :attr:`file` is owed by the table's owning writer, of this kind (:attr:`EpochChange.delta_file_owed`):
+        a reader waits until the owner writes it marked confirmed; None on every other record
     """
 
     token: str
@@ -951,6 +1107,7 @@ class DeltaFileRecord:
     cleanup: bool = False
     position: int | None = None
     keys_only: bool = False
+    owed: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -1036,6 +1193,7 @@ async def _delta_file_range(reader: EpochChangeReader, table: str, after: str, u
                 keys_unknown=change.keys_unknown,
                 cleanup=change.cleanup_floor is not None,
                 keys_only=change.delta_file_keys_only,
+                owed=change.delta_file_owed,
             )
             for change in walk.changes
         ),
@@ -1071,7 +1229,7 @@ class DeltaRangeKeys:
         is the whole change; ``unknown``: some are not (the reader starts again from a full of the table); ``wait``: a
         record names its file unconfirmed and nothing has confirmed or superseded it yet, so no reader may pass it
     :ivar why: what decided it (``aged_out``, ``incomplete``, ``reset``, ``no_file``, ``file_unread``,
-        ``recreated_partial``, ``unnamed_reach``, ``unconfirmed``); None when known. ``recreated`` is no longer
+        ``recreated_partial``, ``unnamed_reach``, ``unconfirmed``, ``owed``); None when known. ``recreated`` is no longer
         answered (plan T8): a recreated file names its commit's keys
     :ivar token: the epoch whose record decided it; None when known, or when the range itself did
     """
@@ -1093,7 +1251,8 @@ def delta_range_keys(span: DeltaFileRange, reads: Mapping[str, DeltaKeyRows]) ->
       record naming its file carries it; quiet-time cleanup's (:attr:`DeltaFileRecord.cleanup`) is skipped: it moves
       no key a reader sees;
     - a record naming its file unconfirmed whose read is not :attr:`~threetears.core.collections.delta_files
-      .DeltaKeyRows.confirmed`: wait (the writer confirms it, or a later record supersedes it);
+      .DeltaKeyRows.confirmed`: wait (the writer confirms it, or a later record supersedes it); ``owed`` for a file the
+      table's owner owes (:attr:`DeltaFileRecord.owed`), which it writes marked confirmed: then known as any file;
     - a reset naming its file (a writer from 0.97, study of unknown keys 2026-12-02, cause 2): known, when the file
       says the clear, the one empty prefix (``{}`` among :attr:`~threetears.core.collections.delta_files.DeltaKeyRows
       .prefixes`): the read carries the clear and then the keys the reset's transaction wrote after it, so a reader
@@ -1136,7 +1295,11 @@ def delta_range_keys(span: DeltaFileRange, reads: Mapping[str, DeltaKeyRows]) ->
             continue
         read = reads.get(record.file) if record.file is not None else None
         if not record.confirmed and (read is None or not read.confirmed):
-            return DeltaRangeKeys(outcome="wait", why="unconfirmed", token=record.token)
+            # an owed file (written by its table's owner, module docstring) is waited on as any unconfirmed one: the
+            # reader keeps what it holds and passes it once the owner has written it marked confirmed
+            return DeltaRangeKeys(
+                outcome="wait", why="owed" if record.owed is not None else "unconfirmed", token=record.token
+            )
         if record.reset and (record.file is None or read is None or {} not in read.prefixes):
             if record.file is not None and read is None:
                 return DeltaRangeKeys(outcome="unknown", why="file_unread", token=record.token)
@@ -1302,6 +1465,8 @@ async def advance_recording(
     cleanup_floor: int | None = None,
     s_max: int | None = None,
     keys_delta_file: str | None = None,
+    owed_delta_file: str | None = None,
+    owed_kind: OwedKind | None = None,
 ) -> str | None:
     """advance ``table_name``'s generation through ``source``, storing the change when the source records changes.
 
@@ -1367,6 +1532,12 @@ async def advance_recording(
     :param keys_delta_file: a keys-only file naming the change's keys (:attr:`EpochChange.delta_file_keys_only`),
         for a source that records it; one built before it records the change naming no file, as before
     :ptype keys_delta_file: str | None
+    :param owed_delta_file: a file the table's owning writer owes (:attr:`EpochChange.delta_file_owed`, module
+        docstring), with ``owed_kind``, for a source that records it; one built before it records the change naming no
+        file, as before. Never beside another file
+    :ptype owed_delta_file: str | None
+    :param owed_kind: what the owed file holds, one of :data:`_OWED_KINDS`
+    :ptype owed_kind: OwedKind | None
     :return: the token the advance wrote, as :meth:`GenerationSource.advance`
     :rtype: str | None
     :raises GenerationUnavailableError: when the advance, or the record of its change, failed
@@ -1374,6 +1545,16 @@ async def advance_recording(
     """
     check_change_form(rows, keys_unknown=keys_unknown)
     _check_keys_file(keys_delta_file, delta_file, unconfirmed_delta_file)
+    _check_owed_alone(
+        owed_delta_file,
+        owed_kind,
+        others=(delta_file, unconfirmed_delta_file, keys_delta_file),
+        rows=bool(rows),
+        reason=reason,
+        prefixes=prefixes,
+        s_min=s_min,
+        s_max=s_max,
+    )
     _check_s_min(s_min)
     _check_s_max(s_max, s_min)
     _check_delta_file(delta_file)
@@ -1406,6 +1587,8 @@ async def advance_recording(
             cleanup_floor=cleaning,
             s_max=s_max,
             keys_delta_file=keys_delta_file,
+            owed_delta_file=owed_delta_file,
+            owed_kind=owed_kind,
         )
     kept_rows = None if rows is None else list(rows)
 
@@ -1428,6 +1611,8 @@ async def advance_recording(
             cleanup_floor=cleaning,
             s_max=s_max,
             keys_delta_file=keys_delta_file,
+            owed_delta_file=owed_delta_file,
+            owed_kind=owed_kind,
         )
 
     try:
@@ -1459,6 +1644,8 @@ async def _advance_recording_once(
     cleanup_floor: int | None = None,
     s_max: int | None = None,
     keys_delta_file: str | None = None,
+    owed_delta_file: str | None = None,
+    owed_kind: OwedKind | None = None,
 ) -> str | None:
     """one try of :func:`advance_recording`, its change already checked.
 
@@ -1496,6 +1683,10 @@ async def _advance_recording_once(
     :ptype s_max: int | None
     :param keys_delta_file: a keys-only file naming the change's keys
     :ptype keys_delta_file: str | None
+    :param owed_delta_file: a file the table's owner owes
+    :ptype owed_delta_file: str | None
+    :param owed_kind: what it holds
+    :ptype owed_kind: OwedKind | None
     :return: the token the advance wrote
     :rtype: str | None
     :raises GenerationUnavailableError: when the advance, or the record of its change, failed
@@ -1535,6 +1726,10 @@ async def _advance_recording_once(
         if keys_delta_file is not None and _takes(source, "keys_delta_file"):
             # a source built before it records the change naming no file: read as before, never a file's null rows
             extra["keys_delta_file"] = keys_delta_file
+        if owed_delta_file is not None and _takes(source, "owed_delta_file") and _takes(source, "owed_kind"):
+            # a source built before it records the change naming no file: read as before, never a file not yet written
+            extra["owed_delta_file"] = owed_delta_file
+            extra["owed_kind"] = owed_kind
         if cleanup_floor is not None and _takes(source, "cleanup_floor"):
             # a source built before it records cleanup's delete as any write's: a change-log gate then hears it
             extra["cleanup_floor"] = cleanup_floor
@@ -1723,6 +1918,10 @@ class _EpochBody(BaseModel):
     #: a keys-only file (module docstring), never beside delta_file or unconfirmed_delta_file; before part_from, which
     #: stays last; a reader built before it ignores it and reads the record as naming no file
     keys_delta_file: str | None = None
+    #: a file the table's owning writer owes (module docstring), alone, beside its kind; before part_from, which stays
+    #: last; a reader built before them ignores both and reads the record as naming no file
+    owed_delta_file: str | None = None
+    owed_kind: OwedKind | None = None
     #: last of all: a later part's first record's sequence (:attr:`EpochChange.part_from`), added to a body already
     #: made once that record is appended (:func:`epoch_body_from`)
     part_from: int | None = None
@@ -1747,6 +1946,8 @@ def epoch_change_body(
     part: tuple[int, int] | None = None,
     s_max: int | None = None,
     keys_delta_file: str | None = None,
+    owed_delta_file: str | None = None,
+    owed_kind: OwedKind | None = None,
 ) -> bytes:
     """the stored form of a change for a log whose sequence is the epoch, so the record carries no token.
 
@@ -1796,6 +1997,11 @@ def epoch_change_body(
     :param keys_delta_file: a keys-only file naming the change's keys (:attr:`EpochChange.delta_file_keys_only`),
         stored under its own field; never beside ``delta_file`` or ``unconfirmed_delta_file``. ``None`` names none
     :ptype keys_delta_file: str | None
+    :param owed_delta_file: a file the table's owner owes (:attr:`EpochChange.delta_file_owed`), stored under its own
+        field beside ``owed_kind``; never beside another file. ``None`` names none
+    :ptype owed_delta_file: str | None
+    :param owed_kind: what the owed file holds, one of :data:`_OWED_KINDS`
+    :ptype owed_kind: OwedKind | None
     :return: the stored body
     :rtype: bytes
     :raises ValueError: when ``keys_unknown`` is set with rows, a partition with either, or a delta file name that is
@@ -1818,10 +2024,23 @@ def epoch_change_body(
     _check_s_max(s_max, s_min)
     _check_cleanup_floor(cleanup_floor)
     _check_keys_file(keys_delta_file, delta_file, unconfirmed_delta_file)
+    _check_owed_alone(
+        owed_delta_file,
+        owed_kind,
+        others=(delta_file, unconfirmed_delta_file, keys_delta_file),
+        rows=bool(rows),
+        reason=reason,
+        prefixes=prefixes,
+        s_min=s_min,
+        s_max=s_max,
+    )
     _check_part(
         part,
         None,
-        named_file=delta_file is not None or unconfirmed_delta_file is not None or keys_delta_file is not None,
+        named_file=delta_file is not None
+        or unconfirmed_delta_file is not None
+        or keys_delta_file is not None
+        or owed_delta_file is not None,
     )
     body = _EpochBody(
         table=table_name,
@@ -1842,6 +2061,8 @@ def epoch_change_body(
         part=part,
         s_max=s_max,
         keys_delta_file=keys_delta_file,
+        owed_delta_file=owed_delta_file,
+        owed_kind=owed_kind,
     )
     stored = body.model_dump_json(exclude_none=True).encode("utf-8")
     carries_values = rows is not None and any(row.value is not None for row in rows)
@@ -1963,20 +2184,24 @@ def read_epoch_change_body(raw: bytes, table_name: str, token: str) -> EpochChan
             database=body.database,
             # an unconfirmed file is read under the one name every reader of a record's file takes, marked so: each
             # that applies a file checks the mark (module docstring)
-            delta_file=body.keys_delta_file
+            delta_file=body.owed_delta_file
+            if body.owed_delta_file is not None
+            else body.keys_delta_file
             if body.keys_delta_file is not None
             else body.delta_file
             if body.unconfirmed_delta_file is None
             else body.unconfirmed_delta_file,
             scopes=body.scopes,
-            delta_file_unconfirmed=body.unconfirmed_delta_file is not None,
+            # an owed file is read as unconfirmed, so every reader that waits on one waits on it (module docstring)
+            delta_file_unconfirmed=body.unconfirmed_delta_file is not None or body.owed_delta_file is not None,
             unconfirmed_writer=body.unconfirmed_writer,
             s_min=body.s_min,
             cleanup_floor=body.cleanup_floor,
             part=body.part,
             part_from=body.part_from,
             s_max=body.s_max,
-            delta_file_keys_only=body.keys_delta_file is not None,
+            delta_file_keys_only=body.keys_delta_file is not None or body.owed_kind == OWED_KEYS,
+            delta_file_owed=body.owed_kind if body.owed_delta_file is not None else None,
         )
         if body.unconfirmed_delta_file is not None and body.delta_file is not None:
             raise ValueError("a record names a delta file confirmed or unconfirmed, never both")
@@ -1984,6 +2209,11 @@ def read_epoch_change_body(raw: bytes, table_name: str, token: str) -> EpochChan
             body.delta_file is not None or body.unconfirmed_delta_file is not None
         ):
             raise ValueError("a record names a keys-only file alone, never beside another file")
+        if (body.owed_delta_file is None) != (body.owed_kind is None) or (
+            body.owed_delta_file is not None
+            and any(f is not None for f in (body.delta_file, body.unconfirmed_delta_file, body.keys_delta_file))
+        ):
+            raise ValueError("a record names an owed file with its kind, alone")
     except (ValidationError, ValueError) as exc:
         raise GenerationUnavailableError(
             f"the change record of {table_name!r} at {token!r} is malformed: {exc}"

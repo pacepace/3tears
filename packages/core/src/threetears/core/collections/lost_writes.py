@@ -29,6 +29,15 @@ window as their bracket, which each follower pages from the same read (``l3.note
 run marker, :mod:`~threetears.core.ddl.run_markers`) is re-recorded whole by its prefixes: the ONE whole change this
 module records, and only for the window's own deletes.
 
+**Owed files** (``owners_write_owed``). For a table whose owner declared it writes owed files (the capability is the
+owner's, so the caller says it per table; ``None``, the default, is today's records), each advance names an owed file
+(:mod:`~threetears.core.collections.epoch_change`) its owner writes by key, so no reader meets keys unknown or reloads:
+named rows and a run deleted (its prefixes) owe a ``keys`` file, a reset a ``cleared`` one, and a window of too many
+rows a ``keys`` file of the window's bracket ``[s_min, s_max]`` (:func:`~threetears.core.collections.epoch_reads
+.epoch_range`, the bracket the owner reads by the restore index's range read). The whole changes are recorded first
+then: a reader applies the clear, then reads every named key's current row, so a row written after a reset in the
+window stays (a reset recorded after it would clear it again).
+
 **What a table is switched on by.** Its epoch: every table whose writes advance a generation carries ``epoch BIGINT
 NOT NULL`` (:func:`tables_switched_by_epoch`), versioned or stamped, its restore index declaring it in the catalog
 (:func:`~threetears.core.collections.table_restore.restored_tables`), which a writer that imports no class for the
@@ -54,7 +63,15 @@ from threetears.observe import contain, get_logger
 from threetears.observe.periodic import PeriodicTask
 from threetears.observe.metrics import counter, gauge
 
-from threetears.core.collections.epoch_change import ChangedRow, advance_recording
+from threetears.core.collections.epoch_change import (
+    OWED_CLEARED,
+    OWED_KEYS,
+    RESET_REASON,
+    ChangedRow,
+    OwedKind,
+    advance_recording,
+    owed_delta_file_name,
+)
 from threetears.core.collections.epoch_reads import epoch_range, range_rows, tenant_of_relation, whole_changes
 from threetears.core.collections.noted_change import NotedChange
 from threetears.core.collections.table_restore import RestoredTable, restored_tables
@@ -319,6 +336,30 @@ async def _changes_of(
     return [*unnamed, *(_Advance(tenant=change.tenant, whole=change) for change in whole)]
 
 
+def _owed_of(table: str, advance: _Advance) -> tuple[str | None, OwedKind | None, int | None, int | None]:
+    """the owed file one advance names, its kind, and its bracket: a reset's clear alone, else the keys it names (its
+    rows, its run's prefixes, or its window's bracket).
+
+    :param table: the table
+    :ptype table: str
+    :param advance: the advance
+    :ptype advance: _Advance
+    :return: ``(name, kind, s_min, s_max)``; all ``None`` for a whole change no owed file describes (a whole change
+        naming no prefixes that is no reset: none is recorded today)
+    :rtype: tuple[str | None, OwedKind | None, int | None, int | None]
+    """
+    whole = advance.whole
+    name = owed_delta_file_name(table)
+    if whole is not None and not whole.prefixes:
+        if whole.reason != RESET_REASON:
+            return None, None, None, None
+        return name, OWED_CLEARED, None, None
+    if advance.noted_between is not None:
+        s_min, s_max = epoch_range(advance.noted_between)
+        return name, OWED_KEYS, s_min, s_max
+    return name, OWED_KEYS, None, None
+
+
 async def _announce_table_window(
     pool: SqlConnection,
     *,
@@ -329,6 +370,7 @@ async def _announce_table_window(
     until: datetime,
     relations: Sequence[RestoredTable],
     schema: str | None = None,
+    owed: bool = False,
 ) -> _TableAnnounced:
     """advance ``table`` once for each change its rows stamped in the window name; nothing when there are none.
 
@@ -348,6 +390,8 @@ async def _announce_table_window(
     :ptype relations: Sequence[RestoredTable]
     :param schema: the one schema the window's writes ran in (a migration run's); ``None`` for any
     :ptype schema: str | None
+    :param owed: the table's owner writes owed files: each advance names one (module docstring), whole changes first
+    :ptype owed: bool
     :return: what was recorded
     :rtype: _TableAnnounced
     :raises GenerationUnavailableError: when an advance failed; the advances before it stand
@@ -364,7 +408,7 @@ async def _announce_table_window(
     )
     tokens: list[str | None] = []
     records: list[Mapping[str, Any]] = []
-    for advance in await _changes_of(
+    advances = await _changes_of(
         pool,
         platform_schema=notes_schema,
         table=table,
@@ -372,8 +416,14 @@ async def _announce_table_window(
         since=since,
         until=until,
         tenants=tenants,
-    ):
+    )
+    if owed:
+        # the clears first, then the keys: a reader reads each named key's current row after the clear, so a row
+        # written after a reset in the window is kept (module docstring)
+        advances = [a for a in advances if a.whole is not None] + [a for a in advances if a.whole is None]
+    for advance in advances:
         whole = advance.whole
+        owed_file, owed_kind, s_min, s_max = _owed_of(table, advance) if owed else (None, None, None, None)
         # the caller holds the window itself for a retry: a failed advance here is not handed to the ledger again
         token = await advance_recording(
             generation_source,
@@ -385,6 +435,10 @@ async def _announce_table_window(
             prefixes=list(whole.prefixes) or None if whole is not None else None,
             reason=whole.reason if whole is not None else None,
             repair=False,
+            s_min=s_min,
+            s_max=s_max,
+            owed_delta_file=owed_file,
+            owed_kind=owed_kind,
         )
         tokens.append(token)
         records.append(
@@ -395,6 +449,7 @@ async def _announce_table_window(
                 "keys_unknown": advance.keys_unknown,
                 "bracket": None if advance.noted_between is None else [t.isoformat() for t in advance.noted_between],
                 "whole": None if whole is None else {"reason": whole.reason, "prefixes": len(whole.prefixes)},
+                "owed": owed_kind,
             }
         )
     return _TableAnnounced(table=table, tokens=tuple(tokens), records=tuple(records))
@@ -422,6 +477,7 @@ async def announce_window(
     why: str,
     schema: str | None = None,
     tables: Mapping[str, tuple[RestoredTable, ...]] | None = None,
+    owners_write_owed: Callable[[str], bool] | None = None,
 ) -> _WindowAnnounced:
     """advance every switched table the window's change notes name, each from its own notes.
 
@@ -444,6 +500,9 @@ async def announce_window(
     :ptype schema: str | None
     :param tables: the switched tables (:func:`_switched_tables`); ``None`` reads them
     :ptype tables: Mapping[str, tuple[RestoredTable, ...]] | None
+    :param owners_write_owed: whether a table's owner declared it writes owed files (module docstring), so its
+        advances name them; ``None``, the default, names none (today's records)
+    :ptype owners_write_owed: Callable[[str], bool] | None
     :return: what was done
     :rtype: _WindowAnnounced
     """
@@ -465,6 +524,7 @@ async def announce_window(
                 until=until,
                 relations=relations,
                 schema=schema,
+                owed=owners_write_owed is not None and owners_write_owed(table),
             )
         # prawduct:allow prawduct/broad-except -- one table that cannot be advanced is reported and retried by the caller; the rest are announced
         except Exception as exc:
@@ -483,9 +543,10 @@ async def announce_window(
             if why == "recovery":
                 # a dead writer's whole change recorded again: every copy reloads the table whole, a recovery never
                 # silent (counted and said at WARNING, a replay fails on it; Pace, 2026-11-26). A migration's window
-                # (and its retry, ``repair``) is the run's own write, not a lost one
+                # (and its retry, ``repair``) is the run's own write, not a lost one. One naming an owed file is no
+                # reload: every copy applies the owner's file
                 for record in done.records:
-                    if record["whole"] is not None:
+                    if record["whole"] is not None and record["owed"] is None:
                         WHOLE_RELOADS.count(LOST_WRITES, table=table)
             log.info(
                 "a table was advanced from the change notes of a lost write's window",
@@ -649,6 +710,9 @@ class WriteBackstop:
     :ptype recover: bool
     :param clock: wall-clock seconds since the epoch
     :ptype clock: Callable[[], float]
+    :param owners_write_owed: whether a table's owner declared it writes owed files, so a window's advances of it
+        name them (:func:`announce_window`); ``None``, the default, names none (today's records)
+    :ptype owners_write_owed: Callable[[str], bool] | None
     """
 
     def __init__(
@@ -664,6 +728,7 @@ class WriteBackstop:
         beat_seconds: float = _BEAT_SECONDS,
         stale_seconds: float = _STALE_SECONDS,
         clock: Callable[[], float] = time.time,
+        owners_write_owed: Callable[[str], bool] | None = None,
     ) -> None:
         if stale_seconds <= beat_seconds:
             raise ValueError("a writer is stale only after more than one beat was missed")
@@ -679,6 +744,7 @@ class WriteBackstop:
         self._beat_seconds = beat_seconds
         self._stale_seconds = stale_seconds
         self._clock = clock
+        self._owed = owners_write_owed
         # the passes, each its own loop; a failed pass is logged and the next one runs
         self._loops = [
             # the first beat runs at once, in the loop, not in start(): the hub declares the leases bucket, and a
@@ -783,6 +849,7 @@ class WriteBackstop:
             why="migration",
             schema=schema,
             tables=switched,
+            owners_write_owed=self._owed,
         )
         for table, error in done.failed.items():
             self._ledger.lost_advance(table, self._retry_table(table, switched[table], start, end, schema), error=error)
@@ -798,6 +865,7 @@ class WriteBackstop:
                 until=until,
                 why="repair",
                 schema=schema,
+                owners_write_owed=self._owed,
             )
             if done.failed:
                 raise GenerationUnavailableError(f"a held window's tables are still not advanced: {dict(done.failed)}")
@@ -818,6 +886,7 @@ class WriteBackstop:
                 until=until,
                 relations=relations,
                 schema=schema,
+                owed=self._owed is not None and self._owed(table),
             )
 
         return again
@@ -869,6 +938,7 @@ class WriteBackstop:
                 until=until,
                 why="recovery",
                 tables=switched,
+                owners_write_owed=self._owed,
             )
             if done.failed:
                 # kept: the next pass announces the window again (a table advanced twice costs its followers a re-read

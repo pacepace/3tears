@@ -102,6 +102,10 @@ def _unconfirmed_files_waited() -> Any:
 #: request's own file, only the one the writer wrote again from L3; or none at all, when a later record supersedes it
 UNCONFIRMED_FILE_WAIT: Final = "file_unconfirmed"
 
+#: why a catch-up stops at a reset whose record names a file its table's owner still owes
+#: (``EpochChange.delta_file_owed``): the behind reason it holds the mark with, until the owner has written it
+OWED_FILE_WAIT: Final = "owed_file"
+
 
 #: every reason a followed table falls behind, and what ends it: the one list the metric's description and the
 #: ERROR are built from, so neither can leave a reason out
@@ -146,6 +150,12 @@ BEHIND_REASONS: Final[dict[str, str]] = {
         "the same pass keeps a quiet table's full at the log's head, so it ages out only past a writer away longer "
         "than the retention. Any other follower: a restart ends it only where the start takes the mark at "
         "the head (a first sight); one restarted from a checkpoint whose mark the log aged past meets it again"
+    ),
+    OWED_FILE_WAIT: (
+        "a reset's record names a file the table's owning writer still owes (a reset the platform made itself, or "
+        "restored): the catch-up stops before it, applies nothing past it and serves what it holds; ends on its own "
+        "once the owner has written the file (its start or its durable list's walk finds the record; a copy's ask "
+        "does too), then the reset is applied from it. Never a reload"
     ),
     "notes_whole": (
         "the change notes since the table was last current name a whole-table write (a reset, a file load, a large "
@@ -1265,6 +1275,17 @@ class CollectionRegistry:
                 applied_any = True
                 _epochs_applied().labels(table=table_name).inc()
                 continue
+            if (
+                change.whole_table
+                and change.delta_file_owed is not None
+                and not change.prefixes
+                and not marks.heard_in_full(table_name, change.token)
+                and not await self._owed_written(change)
+            ):
+                # a reset whose file its owner still owes: nothing past it is applied (a later write applied before
+                # the clear would be cleared by it), the table keeps what it holds, and the next pass reads again
+                hole = hole or (change.token, OWED_FILE_WAIT)
+                break
             if hole is None:
                 reached = change.token
             if marks.heard_in_full(table_name, change.token):
@@ -1308,7 +1329,12 @@ class CollectionRegistry:
         :rtype: None
         """
         if change.whole_table:
-            if change.reason == RESET_REASON and change.delta_file is not None and await self._apply_file_reset(change):
+            if change.reason == RESET_REASON and change.delta_file_owed is not None and await self._owed_unread(change):
+                # its owner has not written its file yet: never a drop of the table (the catch-up waits on it)
+                pass
+            elif (
+                change.reason == RESET_REASON and change.delta_file is not None and await self._apply_file_reset(change)
+            ):
                 pass
             elif change.reason == RESET_REASON:
                 self.drop_table(
@@ -1659,6 +1685,39 @@ class CollectionRegistry:
                 },
             )
             return "file_unreadable"
+
+    async def _owed_written(self, change: EpochChange) -> bool:
+        """whether an owed file (``EpochChange.delta_file_owed``) may be applied: its owner wrote it, marked confirmed;
+        or no delta files' volume is mounted here, so no file is ever read here and the record is applied as a reset
+        naming a file this process cannot have (as before).
+
+        :param change: a record naming an owed file
+        :ptype change: EpochChange
+        :return: whether it may be applied now
+        :rtype: bool
+        :raises OSError: when the volume itself fails the read (an errno): the pass fails and is tried again
+        """
+        if delta_files_root() is None:
+            return True
+        reach = await self._file_reach(change)
+        return not isinstance(reach, str) and reach.confirmed
+
+    async def _owed_unread(self, change: EpochChange) -> bool:
+        """an owed reset handed here whose file is not written yet (the catch-up never hands one, :data:`OWED_FILE_WAIT`):
+        applied as nothing, said, never as a drop of the table; the catch-up's next pass applies it from its file.
+
+        :param change: an owed reset's record
+        :ptype change: EpochChange
+        :return: True when it was not applied (the file is not written), False to apply it as before
+        :rtype: bool
+        """
+        if await self._owed_written(change):
+            return False
+        log.warning(
+            "an owed reset's file is not written yet: nothing applied here, the table kept as held",
+            extra={"extra_data": {"table": change.table, "epoch": change.token, "file": change.delta_file}},
+        )
+        return True
 
     async def _file_wanted(self, change: EpochChange, why: str, *, keys_unknown: bool) -> bool:
         """an epoch's file cannot be had: when a derived cache waits for files (``on_file_wanted``, a copy), the epoch

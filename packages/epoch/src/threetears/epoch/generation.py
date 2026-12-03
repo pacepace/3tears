@@ -41,6 +41,7 @@ Why on the record: :mod:`threetears.core.collections.epoch_change`'s module docs
 from __future__ import annotations
 
 import asyncio
+import json
 import time
 from collections.abc import AsyncGenerator, AsyncIterable, AsyncIterator, Awaitable, Callable, Mapping, Sequence
 from contextlib import aclosing
@@ -61,10 +62,15 @@ from threetears.core.collections.epoch_change import (
     EpochChange,
     EpochQuiet,
     EpochWalk,
+    OWED_CLEARED,
+    OWED_KEYS,
+    RESET_REASON,
+    OwedKind,
     changed_row_runs,
     check_change_form,
     epoch_body_from,
     epoch_change_body,
+    owed_delta_file_name,
     read_epoch_change_body,
     read_logged_epoch_change,
 )
@@ -932,7 +938,43 @@ def _by_tenant(rows: Sequence[ChangedRow]) -> list[tuple[str | None, list[Change
     return list(groups.items())
 
 
-def _restored_records(changes: Sequence[NotedChange], database: str | None) -> list[tuple[str, bytes]]:
+def _owed_whole(change: NotedChange) -> OwedKind | None:
+    """the owed file's kind a restored whole-table change names: a reset's clear alone, a load's or a run's prefixes
+    as a keys file of no keys; ``None`` for the plain whole table (notes naming no reach: no file describes it).
+
+    :param change: the change
+    :ptype change: NotedChange
+    :return: the kind, or None
+    :rtype: OwedKind | None
+    """
+    if change.prefixes:
+        return OWED_KEYS
+    return OWED_CLEARED if change.reason == RESET_REASON else None
+
+
+def _owing(body: bytes, table: str) -> bytes:
+    """a keyed record's body from the keeper's worker, naming an owed ``keys`` file of its own: the two fields spliced
+    in before its closing brace, a copy of the bytes and no decode (the body is one JSON object the worker assembled
+    from :func:`~threetears.core.collections.epoch_change.keyed_record_form`, which names neither field; the record is
+    read by its fields' names, never their order).
+
+    :param body: the record's body
+    :ptype body: bytes
+    :param table: its table
+    :ptype table: str
+    :return: the body naming a fresh owed file
+    :rtype: bytes
+    :raises ValueError: when the body is no JSON object
+    """
+    if not body.endswith(b"}"):
+        raise ValueError("a restored record's body is one JSON object")
+    named = json.dumps(owed_delta_file_name(table)).encode()
+    return body[:-1] + b',"owed_delta_file":' + named + b',"owed_kind":"' + OWED_KEYS.encode() + b'"}'
+
+
+def _restored_records(
+    changes: Sequence[NotedChange], database: str | None, owed: Callable[[str], bool] | None = None
+) -> list[tuple[str, bytes]]:
     """the records a restore of ``changes`` appends: per table its row runs within the record bound (or the records
     the keeper's worker already wrote of them), or the whole table.
 
@@ -940,17 +982,26 @@ def _restored_records(changes: Sequence[NotedChange], database: str | None) -> l
     (one prefix also as the older ``partition``), or an operator's reset. Only notes naming no reach come back as the
     plain whole table.
 
+    For a table whose owner writes owed files (``owed``), each record names one of its own the owner writes by key
+    (:mod:`~threetears.core.collections.epoch_change`, "owed files"): a reset the clear alone (``cleared``), a load's
+    or a run's prefixes and each record of rows a ``keys`` file. One file a record, since a restored record is a change
+    of its own (no parts): its keys are the record's alone.
+
     :param changes: what the notes say changed, per table
     :ptype changes: Sequence[NotedChange]
     :param database: the database whose notes they are, named on each record (the worker's bodies name it already)
     :ptype database: str | None
+    :param owed: whether a table's owner declared it writes owed files; ``None``, the default, names none
+    :ptype owed: Callable[[str], bool] | None
     :return: ``(key, body)`` per record
     :rtype: list[tuple[str, bytes]]
     """
     records: list[tuple[str, bytes]] = []
     for change in changes:
+        owes = owed is not None and owed(change.table)
         if change.whole_table:
             prefixes = list(change.prefixes) or None
+            kind = _owed_whole(change) if owes else None
             bodies = [
                 epoch_change_body(
                     change.table,
@@ -960,17 +1011,27 @@ def _restored_records(changes: Sequence[NotedChange], database: str | None) -> l
                     reason=change.reason,
                     database=database,
                     s_min=change.s_min,
+                    owed_delta_file=None if kind is None else owed_delta_file_name(change.table),
+                    owed_kind=kind,
                 )
             ]
         elif change.rows:
             bodies = [
-                epoch_change_body(change.table, run, database=database, s_min=change.s_min)
+                epoch_change_body(
+                    change.table,
+                    run,
+                    database=database,
+                    s_min=change.s_min,
+                    owed_delta_file=owed_delta_file_name(change.table) if owes else None,
+                    owed_kind=OWED_KEYS if owes else None,
+                )
                 for run in changed_row_runs(change.table, change.rows)
             ]
         elif change.bodies:
             # folded and written in the keeper's worker process (threetears.core.change_note_fold), each within the
-            # record bound: appended as they are, never decoded here
-            bodies = list(change.bodies)
+            # record bound: appended as they are, never decoded here (an owed file's two fields are spliced in, a
+            # copy of the bytes; the bound keeps _RECORD_OVERHEAD_BYTES free for them)
+            bodies = [_owing(body, change.table) for body in change.bodies] if owes else list(change.bodies)
         else:
             continue
         records.extend((generation_kv_key(change.table, change.tenant), body) for body in bodies)
@@ -1026,6 +1087,7 @@ class EpochGenerationSource(_ChangeLogReading):
         restored_from_l3: bool = False,
         restore_wait: timedelta = _RESTORE_WAIT,
         database: str | None = None,
+        owners_write_owed: Callable[[str], bool] | None = None,
     ) -> None:
         """capture the client; no I/O.
 
@@ -1041,10 +1103,14 @@ class EpochGenerationSource(_ChangeLogReading):
         :param database: the database this process writes, by its change-note ring's schema, named on every record
             it appends (module docstring); set in every writer of a log another database shares. ``None`` names none
         :ptype database: str | None
+        :param owners_write_owed: whether a table's owner declared it writes owed files, so a restore's records of it
+            name them (:func:`_restored_records`); ``None``, the default, names none (today's records)
+        :ptype owners_write_owed: Callable[[str], bool] | None
         :return: nothing
         :rtype: None
         """
         super().__init__(nats_client, database=database)
+        self._owners_write_owed = owners_write_owed
         self._change_retention = change_retention
         self._restored_from_l3 = restored_from_l3
         self._restore_wait = restore_wait
@@ -1176,6 +1242,8 @@ class EpochGenerationSource(_ChangeLogReading):
         cleanup_floor: int | None = None,
         s_max: int | None = None,
         keys_delta_file: str | None = None,
+        owed_delta_file: str | None = None,
+        owed_kind: OwedKind | None = None,
     ) -> str:
         """append the epochs of one committed write: the rows it changed, the whole table, or keys unknown.
 
@@ -1237,6 +1305,12 @@ class EpochGenerationSource(_ChangeLogReading):
             (:attr:`~threetears.core.collections.epoch_change.EpochChange.delta_file_keys_only`): lost-write recovery's
             or a log restore's, stored under its own field so an older reader never opens it; requires ``rows=None``
         :ptype keys_delta_file: str | None
+        :param owed_delta_file: a file the table's owning writer owes
+            (:attr:`~threetears.core.collections.epoch_change.EpochChange.delta_file_owed`), named by every record the
+            write appends beside ``owed_kind``, stored under its own field so an older reader never waits on it
+        :ptype owed_delta_file: str | None
+        :param owed_kind: what the owed file holds (``cleared`` or ``keys``)
+        :ptype owed_kind: OwedKind | None
         :return: the generation token the advance wrote
         :rtype: str
         :raises GenerationUnavailableError: when the epoch could not be appended
@@ -1246,7 +1320,12 @@ class EpochGenerationSource(_ChangeLogReading):
         if tenant is not None and rows:
             rows = [row if row.tenant is not None else row.model_copy(update={"tenant": tenant}) for row in rows]
         # each tenant's rows under its own key; a rowless record under the write's tenant, else ``_all``
-        named_file = delta_file is not None or unconfirmed_delta_file is not None or keys_delta_file is not None
+        named_file = (
+            delta_file is not None
+            or unconfirmed_delta_file is not None
+            or keys_delta_file is not None
+            or owed_delta_file is not None
+        )
         bodies: list[tuple[str | None, bytes]]
         if rows is None or not rows:
             bodies = [
@@ -1270,6 +1349,8 @@ class EpochGenerationSource(_ChangeLogReading):
                         part=(0, 1) if named_file else None,
                         s_max=s_max,
                         keys_delta_file=keys_delta_file,
+                        owed_delta_file=owed_delta_file,
+                        owed_kind=owed_kind,
                     ),
                 )
             ]
@@ -1290,6 +1371,9 @@ class EpochGenerationSource(_ChangeLogReading):
                         cleanup_floor=cleanup_floor,
                         part=(index, len(runs)) if named_file else None,
                         s_max=s_max,
+                        # an owed file of the listed keys is named by every record of them, as a delta file is
+                        owed_delta_file=owed_delta_file,
+                        owed_kind=owed_kind,
                     ),
                 )
                 for index, (tenant, run) in enumerate(runs)
@@ -1537,7 +1621,7 @@ class EpochGenerationSource(_ChangeLogReading):
         """
         budget = None if not state.max_bytes else state.max_bytes * RESTORE_BUDGET_RATIO - state.bytes
         if isinstance(changes, Sequence):
-            needed = _restored_bytes(_restored_records(changes, self._database))
+            needed = _restored_bytes(_restored_records(changes, self._database, self._owners_write_owed))
             if budget is not None and needed > budget:
                 raise RestoreTooLargeError(
                     f"the restore of {lost!r} needs {needed} bytes and the log holds {state.bytes} of "
@@ -1548,7 +1632,7 @@ class EpochGenerationSource(_ChangeLogReading):
         used = 0
         try:
             async for change in _each(changes):
-                for key, body in _restored_records([change], self._database):
+                for key, body in _restored_records([change], self._database, self._owners_write_owed):
                     used += _restored_bytes([(key, body)])
                     if budget is not None and used > budget:
                         raise RestoreTooLargeError(

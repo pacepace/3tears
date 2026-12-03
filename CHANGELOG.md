@@ -6,6 +6,89 @@ packages (bumped in lock-step).
 
 ## Unreleased
 
+### core, epoch: a record may name a file its table's owner owes; the owner writes it by key, every reader waits then applies
+
+**New:** a record may name an OWED delta file: one its table's owning writer still has to write, with a declared kind
+saying what it holds. `cleared`: the table was emptied and the change wrote nothing (a reset), so the file is the clear
+alone. `keys`: a keys-only file of the keys the record itself describes (the rows it lists, or every key stamped in its
+bracket `[s_min, s_max]`), after the clears of the prefixes it names (the empty prefix for a reset). Why: study of
+resets the hub makes itself (2026-12-02), option (c); study of unknown keys, causes 2, 5 and 6. Some records are
+written by a process that cannot write the table's file (no access to the owner's volume, no knowledge of its typed
+columns): the platform's own table resets, lost-write recovery, a restore of the log after a loss. Each wrote a
+file-less record, and every reader reloaded or rebuilt the table.
+
+- Stored as `owed_delta_file` and `owed_kind` (`advance_recording(owed_delta_file=, owed_kind=)`,
+  `advance_for_write(...)`, `epoch_change_body(...)`, `EpochGenerationSource.advance_with_change(...)`, on every
+  record of a change too large for one), never beside another file. Read as `EpochChange.delta_file` with
+  `delta_file_unconfirmed` set and `EpochChange.delta_file_owed` the kind; a `keys` file is read keys-only
+  (`delta_file_keys_only`). Public: `OwedKind`, `OWED_CLEARED`, `OWED_KEYS`, `owed_delta_file_name`.
+- `DeltaFileRecord.owed`; `delta_range_keys` answers `wait` with why `owed` until the owner's file reads confirmed,
+  then known as for any file.
+- The durable list's entry carries the kind (`"owed"` on disk, only on such an entry; `DeltaListEntry.owed`). Its
+  `unconfirmed` is true, so an older list reader waits on it as on any unconfirmed file; the confirmation is the file's
+  own mark.
+
+**New:** the owner writes it: `DeltaRecreator.confirm_owed(table, record)`, and a copy's or a reader's ask for the
+file reaches the same write (one flight a file). From the record alone, marked confirmed, never a whole read:
+
+- `cleared`: the clear alone, reading nothing (0 L3 statements).
+- `keys` of listed keys: every record of the change (one too large for one record is several, found by their parts),
+  reading nothing; a change whose records are not all appended yet is answered `pending`, never written partial.
+- `keys` of a bracket: the restore index's range read the lost-file rebuild uses (`_bracket_keys`). Counted at
+  1,000,000 rows over 50 scopes: a 5-row change reads exactly 5 rows of the table, every statement judged keyed.
+- Past the log, from the durable list's entry: a `cleared` entry, and a `keys` entry known by its bracket. One of
+  listed keys or a load's prefixes is `keys_not_listed` (the list keeps neither).
+- Idempotent (a file reading confirmed is `present`). Two writers racing (a lease handed over mid-write) each write
+  through a temporary name of their own (`write_table_file(racing=True)`) renamed into place: a reader sees no file
+  or one whole one, either correct.
+- The fold is told: a `cleared` file as any confirmed file (folded as the reset it is); a `keys` file through
+  `keys_confirmed` (its keys' rows read from L3 by key).
+
+**Bound, stated:** a bracket is exact only while quiet-time cleanup removed nothing in it. Cleanup removes, below its
+floor F (the oldest record the log holds), superseded versions and gone markers with their key's older versions, so a
+key deleted in the bracket whose marker cleanup removed comes back from no read. That can happen exactly when F passed
+the bracket's `s_min` before the owner read it (the record left the log unconfirmed, or the bracket predates the log's
+oldest record). The owner reads F first; above `s_min`, or not readable, the file is written marked partial
+(`recreated_partial`) and a keys reader treats the table's keys as unknown. Not built here: holding cleanup's floor
+below the oldest unconfirmed owed bracket (the keeper's), which would close it.
+
+**New:** every reader waits, then applies; nothing reloads or rebuilds for an owed record.
+
+- Registry catch-up: an owed reset whose file is not written yet stops the walk there (`OWED_FILE_WAIT`, behind
+  reason `owed_file`), keeping what the cache holds (the change before it, complete), and the next pass applies it
+  once the file reads confirmed. `apply_epoch_change` never drops a table for an owed reset not yet written. With no
+  delta volume mounted the record applies as before. Owed rows and keys-only owed records apply through the paths
+  they already had (row messages; a copy asks the owner for a file it lacks).
+- The fold: `DeltaFolds.confirm_owed_by(confirmer)` (a `DeltaRecreator`) has the writer write
+  each owed file its walks meet: the start walk (`_relearn`) and the durable list's walk while running
+  (`_advance_list`). Both are the existing keyed `changes_after` reads of the table's records from the full's floor
+  or the list's head, so finding owed records adds no log read; each owed file costs one footer open to see it is
+  unwritten. An owed reset is folded from its file, never started fresh; an owed `keys` file is recovered by key
+  (`keys_only_file`). With no confirmer the table is set aside holding its data, never rebuilt, and folds once
+  the owner's file is written (`DeltaFolds.keys_confirmed` for a keys file).
+
+**New:** the producers in 3tears name owed files, each gated per table on its owner's declaration
+(`owners_write_owed: Callable[[str], bool] | None`, default `None`: today's records). `owed_delta_file_name(table)`
+mints a fresh name (`<table>/owed-<hex>.arrow`).
+
+- Lost writes (`announce_window(owners_write_owed=)`, `WriteBackstop(owners_write_owed=)`): each advance names an
+  owed file: named rows and a run deleted (its prefixes) a `keys` file, a reset `cleared`, a window of too many rows a
+  `keys` file of the window's bracket (`epoch_range` of it as `s_min`/`s_max`). Whole changes are recorded first so
+  a row written after a reset in the window is kept. A dead writer's whole change naming an owed file is no longer
+  counted as a whole reload (`collection_whole_reloads_total{why="lost_writes"}`): every copy applies the file.
+- The log restore (`EpochGenerationSource(owners_write_owed=)`): a reset whose marker says reset owes `cleared`; a
+  load's or run's prefixes, and every record of rows, a `keys` file of its own (a restored record has no parts, so
+  its file holds its keys alone). The keeper worker's bodies get the two fields spliced in before their closing
+  brace, a copy of the bytes, never decoded. The plain whole table (notes naming no reach) still names nothing.
+- Not built: the incarnation bridge into the delta list's first block. `EpochLogExtent.continues` answers `None`
+  both for a log that continues nothing and for one still being restored (not labelled yet), so the list's first
+  block, written once, cannot tell whether to wait for a bridge; it needs a third answer (restoring) or a bridge
+  kept beside the block and written once the label lands.
+
+**Upgrade (expand only):** an older reader ignores both fields and reads the record as before (a reset naming no file,
+keys unknown, or its rows): it never waits on, or opens, a file not yet written. An older source is handed neither
+and records the change naming no file.
+
 ### core, epoch: a keys-only change file, so a change known only by its keys names a file
 
 **New:** a keys-only delta file: the keys a change moved, and the prefixes it cleared, without their rows ("these keys

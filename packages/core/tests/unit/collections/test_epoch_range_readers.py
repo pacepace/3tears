@@ -40,8 +40,9 @@ from packages.core.tests.unit.collections.epoch_range_db import (
 )
 from threetears.core.collections.change_notes import PoolNotedKeysReader, noted_keys_page
 from threetears.core.collections.copy_follower import FollowedTable
-from threetears.core.collections.delta_recreate import _bracket_keys
-from threetears.core.collections.epoch_change import ChangedRow
+from threetears.core.collections.delta_files import read_delta_key_rows
+from threetears.core.collections.delta_recreate import DeltaRecreator, _bracket_keys
+from threetears.core.collections.epoch_change import ChangedRow, EpochChange
 from threetears.core.collections.lost_writes import announce_window
 from threetears.core.collections.noted_keys import NotedKeysPage, noted_key_pages
 from threetears.core.collections.schema_backed import STRING_TYPE, Column
@@ -395,4 +396,69 @@ async def test_a_lost_file_s_bracket_reads_the_commit_s_rows_never_the_table_s_a
     for query, args in versioned:
         assert f't."{SCOPE}" = $1' in query, query
         assert since_ms << 15 in args and ((until_ms + 1) << 15) - 1 in args, args
+        assert _judged_keyed(tmp_path, query) == [], query
+
+
+class _OwedLog:
+    """the epoch log holding one record, an owed keys file known by its bracket; its state names the cleanup floor F
+    its owner published (``None``: cleanup removed nothing)."""
+
+    def __init__(self, record: EpochChange, floor: int | None) -> None:
+        self.record = record
+        self.floor = floor
+
+    async def change(self, table_name: str, token: str) -> EpochChange | None:
+        return self.record if token == self.record.token else None
+
+    async def changes_after(self, table_name: str, after: str, upto: str) -> Any:
+        raise AssertionError("a bracket's owed file reads no other record")
+
+    async def log_state(self) -> Any:
+        return type("State", (), {"cleanup_floor": self.floor})()
+
+
+@pytest.mark.parametrize(("floor", "partial"), [(None, False), (_COMMIT_FLOOR + 4, True)])
+async def test_an_owed_bracket_s_file_reads_the_change_s_rows_never_the_table_s_at_a_million_rows(
+    tmp_path: Path, _million: _CountingDb, floor: int | None, partial: bool
+) -> None:
+    """Flips if the owner's write of an owed ``keys`` file known by its bracket (lost-write recovery's, a restore's)
+    reads anything but the restore index's range of ``[s_min, s_max]``: the 5-row change among 1,000,000 versions
+    reads exactly its 5 rows. And flips if a bracket cleanup may have reached is written as exact: with the log's
+    cleanup floor F above ``s_min``, a key deleted in the bracket may have lost its gone marker, so the file is marked
+    partial (a keys reader then treats the table's keys as unknown, never the change's as complete)."""
+    db = _million
+    s_min, s_max = _COMMIT_FLOOR + 3, _COMMIT_FLOOR + 9
+    table = FollowedTable(
+        name=VERSIONED,
+        key=(SCOPE, "run_id", "candidate"),
+        columns=tuple(
+            Column(name=name, column_type=kind)
+            for name, kind in ((SCOPE, STRING_TYPE), ("run_id", STRING_TYPE), ("candidate", STRING_TYPE))
+        ),
+        delta_files=True,
+    )
+    owed = f"{VERSIONED}/0123456789abcdef0123456789abcdef.arrow"
+    record = EpochChange(
+        table=VERSIONED,
+        token="inc:9",
+        keys_unknown=True,
+        delta_file=owed,
+        delta_file_unconfirmed=True,
+        delta_file_owed="keys",
+        delta_file_keys_only=True,
+        s_min=s_min,
+        s_max=s_max,
+    )
+    reader = PoolNotedKeysReader(db, notes_schema=SCHEMA, tenant_token=_TENANT)
+    recreator = DeltaRecreator([table], db, _OwedLog(record, floor), root=tmp_path, notes=reader)
+    db.sent.clear()
+    db.rows_read = {VERSIONED: 0, EPOCHS: 0}
+
+    assert await recreator.confirm_owed(VERSIONED, record) == "recreated"
+
+    assert db.rows_read[VERSIONED] == 5, db.rows_read
+    read = read_delta_key_rows(tmp_path / owed, state_column=SCOPE, table=VERSIONED)
+    assert read.confirmed and read.keys_only and read.recreated_partial is partial
+    assert sorted(read.rows.column("candidate").to_pylist()) == ["ann", "bob", "cal", "dee", "eve"]
+    for query, _args in db.data_reads(VERSIONED):
         assert _judged_keyed(tmp_path, query) == [], query

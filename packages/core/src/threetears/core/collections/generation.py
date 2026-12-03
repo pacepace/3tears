@@ -53,7 +53,7 @@ from threetears.core.exceptions import GenerationUnavailableError, SchemaTenantU
 if TYPE_CHECKING:
     from collections.abc import Iterable, Mapping, Sequence
 
-    from threetears.core.collections.epoch_change import ChangedRow
+    from threetears.core.collections.epoch_change import ChangedRow, OwedKind
 
 __all__ = [
     "L2_WRITE_GENERATION",
@@ -1143,6 +1143,8 @@ async def advance_for_write(
     s_min: int | None = None,
     cleanup_floor: int | None = None,
     s_max: int | None = None,
+    owed_delta_file: str | None = None,
+    owed_kind: OwedKind | None = None,
 ) -> str | None:
     """advance ``table_name`` after a write that ran in ``schema``, each record under the tenant its table declares.
 
@@ -1212,6 +1214,12 @@ async def advance_for_write(
         the commit being settled in this context named (``naming_commit_s_max``), and only with that commit's
         ``s_min``: a write that joined no transaction names none (its statement stamp is a lowest, never a bracket)
     :ptype s_max: int | None
+    :param owed_delta_file: a file the table's owning writer owes (``EpochChange.delta_file_owed``): for a writer that
+        cannot write the table's file itself (the hub resetting a table, lost-write recovery), named only for an owner
+        that declared it confirms owed files. Never beside another file: a commit naming its own file names no owed one
+    :ptype owed_delta_file: str | None
+    :param owed_kind: what the owed file holds, ``cleared`` or ``keys``
+    :ptype owed_kind: OwedKind | None
     :return: the token the advance wrote, as :func:`~threetears.core.collections.epoch_change.advance_recording`
     :rtype: str | None
     :raises SchemaTenantUnknownError: when the table is declared per schema, the source records changes itself,
@@ -1230,10 +1238,11 @@ async def advance_for_write(
                 f"_all, where none of its pods read it. Name the writer's schema "
                 f"(CollectionRegistry.set_l3_schema, or the broker's schema=)"
             )
-    file = delta_file if delta_file is not None else named_delta_files().get(table_name)
+    # an owed file is the record's only file: the context's commit names none for a write it did not make
+    file = delta_file if delta_file is not None or owed_delta_file is not None else named_delta_files().get(table_name)
     unconfirmed = (
         unconfirmed_delta_file
-        if unconfirmed_delta_file is not None
+        if unconfirmed_delta_file is not None or owed_delta_file is not None
         else named_unconfirmed_delta_files().get(table_name)
     )
     # a one-statement stamped write is its own commit, so its record names its own stamp (taken_statement_stamp); a
@@ -1263,6 +1272,8 @@ async def advance_for_write(
         s_min=lowest,
         cleanup_floor=cleanup_floor,
         s_max=highest,
+        owed_delta_file=owed_delta_file,
+        owed_kind=owed_kind,
     )
     if isinstance(token, str) and token:
         # a commit settling in this context collects it: a writer folds its delta files by the generation it wrote

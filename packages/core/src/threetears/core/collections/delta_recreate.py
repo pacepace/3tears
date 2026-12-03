@@ -129,6 +129,35 @@ older than 0.96.1 reads it as an ask for the table's full and answers ``present`
 folds a state only once its changes reach half its part, so the full such a copy waited for never came (cobalt prod,
 2026-12-01: lsf_county_projections past the cap at 539,090 held changes, the reports site held from 03:54 on).
 
+**An owed file** (``EpochChange.delta_file_owed``; study of resets the hub makes itself, 2026-12-02, option (c)). A
+record written by a process that cannot write the table's file (the platform's own reset, lost-write recovery, a
+restore of the log) names the file the owner owes and its kind. The owner writes it (:meth:`DeltaRecreator.confirm_owed`),
+marked confirmed, from the record alone and by key, never a whole read: ``cleared``, the clear alone (the one empty
+prefix), reading nothing; ``keys``, a keys-only file of the keys every record of the change lists (no read), or of
+every key L3 holds stamped in its bracket ``[s_min, s_max]`` (the restore index's range read, :func:`_bracket_keys`, as
+the rebuild past the log reads it), after the clears of its prefixes (the empty prefix for a reset). Asked by a copy,
+a reader's named ask, or the owner's own fold as it walks its tables' records (at its start, and as its durable list
+follows them). Idempotent: a file that already reads confirmed is answered ``present`` and left as it is. Two writers
+racing (a lease handed over mid-write) each write a complete file under the name through
+:func:`~threetears.core.collections.delta_files.write_table_file`'s temporary name and atomic rename, so a reader sees
+none or one whole file, and either is a correct one; within one writer, one flight a file (:meth:`_recreate_flown`). A
+change whose records are not all appended yet is answered ``pending`` (written once every part is held, never partial).
+
+**What a bracket can still say, and what not.** Keys listed by the record are exact, however late the owner comes. A
+bracket read is exact only while quiet-time cleanup has removed nothing in it: cleanup removes, below its floor F (the
+oldest record the epoch log holds), superseded versions and every gone marker with its key's older versions, so a key
+DELETED in the bracket whose gone marker cleanup removed is no longer stamped there and comes back from no read: a
+reader holding it would keep it, unreported. That key can exist exactly when F has passed the bracket's ``s_min`` before
+the owner reads it: the record left the log unconfirmed (no owner up for the log's retention), or the bracket predates
+the log's oldest record. So the owner reads F (:func:`~threetears.core.collections.quiet_cleanup.log_window_floor`)
+before the bracket: at or below ``s_min``, nothing in the bracket was cleaned and the file is exact; above it, or not
+readable, the file is written marked partial (:attr:`~threetears.core.collections.delta_files.DeltaKeyRows
+.recreated_partial`) and a keys reader treats the table's keys as unknown, never as the change's. What would close it
+for good: cleanup's floor held below the oldest unconfirmed owed bracket (the floor's owner, the hub's keeper, reading
+the owed records it holds), not built here. Other keys of the bracket (another commit's stamped in the same span, or a
+stamped table's key a later write lifted past ``s_max``) are harmless: a reader decides upsert or delete from each key's
+current row, and a later write's own record names the lifted key.
+
 Counted (``delta_file_recreations_total`` by outcome, ``delta_file_recreate_keys_read_total``,
 ``delta_full_requests_total``) and logged at WARNING.
 """
@@ -158,6 +187,7 @@ from threetears.core.collections.delta_files import (
     DeltaFileUnreadableError,
     TableDelta,
     _first_written,
+    _write_keys_file,
     _key_texts,
     _text_column,
     _under_texts,
@@ -167,10 +197,13 @@ from threetears.core.collections.delta_files import (
     read_delta_file_keys,
     read_delta_table,
     write_delta_file,
+    write_table_file,
 )
 from threetears.core.collections.delta_fold import _typed_texts
 from threetears.core.collections.delta_list import DeltaListEntry, delta_list_entry_at
-from threetears.core.collections.epoch_change import names_file_after
+from threetears.core.collections.epoch_change import OWED_CLEARED, RESET_REASON, EpochChange, names_file_after
+from threetears.core.collections.quiet_cleanup import ChangeLogStateReading, log_window_floor
+from threetears.core.exceptions import GenerationUnavailableError
 from threetears.core.collections.epoch_reads import epoch_range
 from threetears.core.collections.noted_keys import NotedKeysPage, NotedKeysReader, noted_key_pages
 from threetears.core.collections.schema_backed import rail_arrow_types, sql_cast
@@ -191,7 +224,7 @@ if TYPE_CHECKING:
     from threetears.core.process_workers import ProcessWorkers
     from threetears.nats.forward import ForwardTransport
 
-    from threetears.core.collections.epoch_change import ChangedRow, EpochChange, EpochChangeReader
+    from threetears.core.collections.epoch_change import ChangedRow, EpochChangeReader
 
 __all__ = [
     "DeltaRecreateRequester",
@@ -534,6 +567,26 @@ class _ConfirmedFolds(Protocol):
 
 
 @runtime_checkable
+class _KeysConfirmedFolds(Protocol):
+    """the writer's fold, told an owed keys-only file its owner wrote: its keys' rows are read from L3 by key
+    (:meth:`~threetears.core.collections.delta_fold.DeltaFolds.keys_confirmed`), never the file's null columns."""
+
+    def keys_confirmed(self, table: str, *, file: str, epoch: str) -> None:
+        """note an owed keys-only file written, at its record's epoch; never waits, never raises for a fold.
+
+        :param table: the table
+        :ptype table: str
+        :param file: the file, under the root
+        :ptype file: str
+        :param epoch: the epoch whose record names it
+        :ptype epoch: str
+        :return: nothing
+        :rtype: None
+        """
+        ...
+
+
+@runtime_checkable
 class _StatesFolds(Protocol):
     """the writer's fold, asked to fold some states of a table now (0.96.1, module docstring "Some states now"):
     :meth:`~threetears.core.collections.delta_fold.DeltaFolds.fold_states` is the fold's own.
@@ -754,6 +807,24 @@ class DeltaRecreator:
         """
         return await self._recreate_flown(_Request(table=table, file=file, epoch=token, named=True))
 
+    async def confirm_owed(self, table: str, record: EpochChange) -> str:
+        """write an owed file (module docstring, "An owed file") its owner found by walking its own tables' records:
+        the fold at its start and as its durable list follows them. Flown with any copy's ask for the same file, so it
+        is written once.
+
+        :param table: the table
+        :ptype table: str
+        :param record: a record naming an owed file (``EpochChange.delta_file_owed``)
+        :ptype record: EpochChange
+        :return: ``recreated`` (written now), ``present`` (it already read confirmed), ``pending`` (a part of the
+            change is not appended yet) or ``no_bracket``
+        :rtype: str
+        :raises ValueError: when the record names no owed file, or the table is not one this writer writes
+        """
+        if record.delta_file_owed is None or record.delta_file is None:
+            raise _RefusedError(f"{table}: the record of {record.token} names no owed file")
+        return await self._recreate_flown(_Request(table=table, file=record.delta_file, epoch=record.token))
+
     async def _recreate_flown(self, request: _Request) -> str:
         """``request`` recreated once: an ask of the same kind for the file while one is being made waits for it.
 
@@ -817,6 +888,9 @@ class DeltaRecreator:
             raise _RefusedError(
                 f"{table.name}: the record of {request.epoch} names {record.delta_file!r}, not {request.file!r}"
             )
+        if record.delta_file_owed is not None:
+            # written by its table's owner from the record alone, never from L3's rows (module docstring, "An owed file")
+            return await self._confirm_owed(table, record, root)
         if record.delta_file_unconfirmed:
             if record.unconfirmed_writer is not None:
                 held = await self._intent_held(table, request, record.unconfirmed_writer)
@@ -906,6 +980,16 @@ class DeltaRecreator:
             raise _RefusedError(
                 f"{table.name}: the list's entry of {request.epoch} names {entry.file!r}, not {request.file!r}"
             )
+        if entry.owed is not None:
+            owed = _owed_of_entry(table.name, entry)
+            if owed is None:
+                return self._not_rebuilt(
+                    table,
+                    request,
+                    _Outcome.KEYS_NOT_LISTED,
+                    "an owed entry of listed keys or prefixes: the list keeps none",
+                )
+            return await self._confirm_owed(table, owed, root)
         if entry.whole_table or entry.unconfirmed or entry.intent:
             # its reach is key prefixes (a load's, a clear's) or a failed load's unconfirmed file: the list keeps no
             # prefix, and a bracket read finds rows, never the prefixes a file clears
@@ -1269,6 +1353,139 @@ class DeltaRecreator:
             self._folds.confirmed(table.name, file=request.file, epoch=request.epoch)
         return _Outcome.RECREATED
 
+    async def _confirm_owed(self, table: FollowedTable, record: EpochChange, root: Path) -> _Outcome:
+        """write an owed file from its record alone (module docstring, "An owed file"), marked confirmed; the fold
+        told it.
+
+        :param table: the table
+        :ptype table: FollowedTable
+        :param record: the record naming it owed
+        :ptype record: EpochChange
+        :param root: the delta files' directory
+        :ptype root: Path
+        :return: ``recreated``, ``present``, ``pending`` or ``no_bracket``
+        :rtype: _Outcome
+        """
+        assert record.delta_file is not None and record.delta_file_owed is not None  # noqa: S101 -- the caller's
+        file = record.delta_file
+        try:
+            held = await asyncio.to_thread(read_delta_file_keys, root / file, table=table.name)
+        except FileNotFoundError:
+            held = None  # NOSILENT: owed, not yet written: written below
+        except DeltaFileUnreadableError as exc:
+            # a write cut short is never renamed into place (write_table_file), so this is damage: written again
+            log.warning(
+                "an owed delta file is on the volume and unreadable: the owner writes it again",
+                extra={"extra_data": {"table": table.name, "file": file, "error": str(exc)}},
+            )
+            held = None
+        if held is not None and held.confirmed:
+            return _Outcome.PRESENT
+        key_types = {column: rail_arrow_types(table.columns)[column] for column in table.key}
+        partial = False
+        read = 0
+        if record.delta_file_owed == OWED_CLEARED:
+            # the table was emptied and this change wrote nothing: the clear alone, nothing read
+            keys = pa.table({column: pa.array([], pa.string()) for column in table.key})
+            prefixes: list[dict[str, str]] = [{}]
+        else:
+            prefixes = [dict(prefix) for prefix in record.prefixes or ()]
+            if record.whole_table and record.reason == RESET_REASON and {} not in prefixes:
+                prefixes.insert(0, {})
+            if record.rows:
+                # every record of the change naming the file (a change too large for one is several): its keys, exact
+                run = await self._run_of(table.name, record)
+                if not run.bounded:
+                    log.info(
+                        "an owed file's change has records not appended yet: it is written once every part is held",
+                        extra={"extra_data": {"table": table.name, "epoch": record.token, "file": file}},
+                    )
+                    return _Outcome.PENDING
+                keys = _record_keys(run.rows, table.key)
+            elif record.s_min is not None and record.s_max is not None:
+                if self._notes is None:
+                    return self._not_rebuilt(
+                        table,
+                        _Request(table=table.name, file=file, epoch=record.token),
+                        _Outcome.NO_BRACKET,
+                        "no epoch-range reader wired for an owed file's bracket",
+                    )
+                partial = not await self._bracket_whole(record.s_min)
+                found = await _bracket_keys(self._notes, table, record.s_min, record.s_max)
+                if isinstance(found, str):
+                    return self._not_rebuilt(
+                        table,
+                        _Request(table=table.name, file=file, epoch=record.token),
+                        _Outcome.NO_BRACKET,
+                        f"range read: {found}",
+                    )
+                keys = found
+                read = int(keys.num_rows)
+                _KEYS_READ.labels(table=table.name).inc(read)
+            else:
+                keys = pa.table({column: pa.array([], pa.string()) for column in table.key})
+        written = (
+            await asyncio.to_thread(
+                _write_keys_file,
+                root,
+                table.name,
+                key_types,
+                keys,
+                prefixes,
+                Path(file).stem,
+                confirmed=True,
+                partial=partial,
+                racing=True,
+            )
+            if record.delta_file_owed != OWED_CLEARED
+            else await asyncio.to_thread(_write_cleared, root, table, Path(file).stem)
+        )
+        if written != file:
+            raise ValueError(f"{table.name}: the owed file was written as {written!r}, not {file!r}")
+        log.warning(
+            "the owner wrote an owed delta file from its record, by key",
+            extra={
+                "extra_data": {
+                    "table": table.name,
+                    "epoch": record.token,
+                    "file": file,
+                    "kind": record.delta_file_owed,
+                    "keys": int(keys.num_rows),
+                    "keys_read": read,
+                    "prefixes": len(prefixes),
+                    "partial": partial,
+                }
+            },
+        )
+        if record.delta_file_owed == OWED_CLEARED:
+            if self._folds is not None:
+                self._folds.confirmed(table.name, file=file, epoch=record.token)
+        elif isinstance(self._folds, _KeysConfirmedFolds):
+            self._folds.keys_confirmed(table.name, file=file, epoch=record.token)
+        return _Outcome.RECREATED
+
+    async def _bracket_whole(self, s_min: int) -> bool:
+        """whether quiet-time cleanup can have removed nothing stamped at or above ``s_min``: its floor F (the oldest
+        record the epoch log holds, :func:`~threetears.core.collections.quiet_cleanup.log_window_floor`) is at or below
+        it, or no floor is published (cleanup then removes nothing). False when the log's state cannot be read.
+
+        :param s_min: the bracket's lowest stamp
+        :ptype s_min: int
+        :return: whether a bracket read from ``s_min`` holds every key stamped there
+        :rtype: bool
+        """
+        if not isinstance(self._changes, ChangeLogStateReading):
+            return False
+        try:
+            floor = await log_window_floor(self._changes)
+        except GenerationUnavailableError as exc:
+            log.warning(
+                "the epoch log's cleanup floor could not be read: an owed file's bracket is written marked partial",
+                extra={"extra_data": {"error": str(exc)}},
+            )
+            return False
+        return floor is None or floor <= s_min
+
     async def _recover(self, table: FollowedTable, request: _Request, why: str) -> _Outcome:
         if request.named:
             # a reader's named ask never starts a recovery of the table (module docstring, "A reader's named ask")
@@ -1480,6 +1697,77 @@ def _flight_ended(flight: asyncio.Task[_Outcome]) -> None:
             "a delta file's recreation failed; a copy asking again starts another",
             extra={"extra_data": {"task": flight.get_name(), "error": repr(failure)}},
         )
+
+
+def _owed_of_entry(table: str, entry: DeltaListEntry) -> EpochChange | None:
+    """the record an owed list entry stands for, when the entry alone says what the file holds: a ``cleared`` reset,
+    or a ``keys`` change known by its bracket (a reset's among them: its clear is the empty prefix, whatever prefixes it
+    named). None for one of listed keys or of a load's or a clear's prefixes, which the list does not keep.
+
+    :param table: the table
+    :ptype table: str
+    :param entry: the durable list's entry
+    :ptype entry: DeltaListEntry
+    :return: the record, or None
+    :rtype: EpochChange | None
+    """
+    if entry.file is None:
+        return None
+    if entry.owed == OWED_CLEARED:
+        return EpochChange(
+            table=table,
+            token=entry.token,
+            whole_table=True,
+            reason=RESET_REASON,
+            delta_file=entry.file,
+            delta_file_unconfirmed=True,
+            delta_file_owed="cleared",
+        )
+    if entry.s_min is None or entry.s_max is None or (entry.whole_table and not entry.reset):
+        return None
+    return EpochChange(
+        table=table,
+        token=entry.token,
+        whole_table=entry.reset,
+        keys_unknown=not entry.reset,
+        reason=RESET_REASON if entry.reset else None,
+        delta_file=entry.file,
+        delta_file_unconfirmed=True,
+        delta_file_owed="keys",
+        delta_file_keys_only=True,
+        s_min=entry.s_min,
+        s_max=entry.s_max,
+    )
+
+
+def _cleared(table: FollowedTable) -> TableDelta:
+    """a change that clears the table and writes nothing: the clear alone, the one empty prefix.
+
+    :param table: the table
+    :ptype table: FollowedTable
+    :return: the delta
+    :rtype: TableDelta
+    """
+    delta = TableDelta(name=table.name, types=rail_arrow_types(table.columns), key=tuple(table.key))
+    delta.clears_table()
+    return delta
+
+
+def _write_cleared(root: Path, table: FollowedTable, write_id: str) -> str:
+    """save an owed ``cleared`` file: the clear alone, marked confirmed, under a temporary name of this write's own
+    (two writers may race to confirm it). Blocking.
+
+    :param root: the delta files' directory
+    :ptype root: Path
+    :param table: the table
+    :ptype table: FollowedTable
+    :param write_id: the file's write id, its owed name's
+    :ptype write_id: str
+    :return: the file's name under ``root``
+    :rtype: str
+    """
+    delta = _cleared(table)
+    return write_table_file(root, delta.name, write_id, delta.table(write_id, confirmed=True), racing=True)
 
 
 def _record_keys(rows: Sequence[ChangedRow], key: Sequence[str]) -> Any:

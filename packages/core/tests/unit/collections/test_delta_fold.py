@@ -36,7 +36,8 @@ from threetears.core.collections.delta_files import (  # noqa: E402
     write_delta_file,
 )
 from threetears.core.testing.delta_files import apply_delta_row, read_delta_file
-from threetears.core.collections.delta_files import _write_keys_file  # noqa: E402
+from threetears.core.collections.delta_files import _write_keys_file, read_delta_file_keys  # noqa: E402
+from threetears.core.collections.delta_recreate import DeltaRecreator  # noqa: E402
 from threetears.core.testing.keyed_statements import bound_values
 from threetears.core.collections import delta_files, delta_fold  # noqa: E402
 from threetears.core.testing.delta_copies import NO_COPIES, SetCopies  # noqa: E402
@@ -3370,3 +3371,136 @@ async def test_a_trickle_written_states_part_never_falls_behind_the_logs_retenti
     held = {(row["state"], row["geo_id"]): row["votes"] for row in _held(tmp_path, "votes")}
     assert [held[("GA", geo)] for geo in range(4)] == [50, 51, 52, 53], "state B's trickle folded into its part"
     await folds.close()
+
+
+# --- an owed file: the owner writes it as its start walks its tables' records; no rebuild owed ----------------------
+
+
+class TestOwedFiles:
+    """a reset the platform made itself (or restored) names a file its owner owes (``EpochChange.delta_file_owed``):
+    the owner's start writes it and folds it as the reset it is; with no one to write it, the table waits holding what
+    it held. Never a fresh rebuild from L3, never a recovery of the table."""
+
+    @staticmethod
+    async def _past_an_owed_reset(tmp_path: Path, workers: ProcessWorkers) -> tuple[_Writer, _Log, str, Any]:
+        schema = _votes_schema()
+        writer = _writer(tmp_path, schema, workers)
+        log = _Log()
+        await writer.commit(_votes("TX", range(500), 1))
+        log.append("votes", "inc:1", writer.files[-1])
+        await writer.commit(_votes("TX", range(3), 2))
+        log.append("votes", "inc:2", writer.files[-1])
+        await writer.folds.close()
+        owed = "votes/0123456789abcdef0123456789abcdef.arrow"
+        log.records[("votes", "inc:3")] = EpochChange(
+            table="votes",
+            token="inc:3",
+            whole_table=True,
+            reason=RESET_REASON,
+            delta_file=owed,
+            delta_file_unconfirmed=True,
+            delta_file_owed="cleared",
+        )
+        # the reset took the table's generation inc:3: the writer's next commit is inc:4
+        writer.files.append(owed)
+        return writer, log, owed, schema
+
+    async def test_the_first_writer_up_writes_an_owed_reset_and_folds_it_reading_nothing(
+        self, tmp_path: Path, workers: ProcessWorkers
+    ) -> None:
+        """Flips if a writer starting past an owed reset (no owner ran when the platform reset the table) starts the
+        table fresh from L3 or recovers it, instead of writing the clear itself and folding it as the reset: the full
+        then holds nothing of before the reset, and later rows on it, L3 never read."""
+        writer, log, owed, schema = await self._past_an_owed_reset(tmp_path, workers)
+        held = _held(tmp_path, "votes")
+        assert held, "the full holds the table before the reset"
+        l3 = _L3({"votes": []}, {"votes": ("state", "geo_id")})
+        fresh, recovered = _rebuilds("reset"), _recoveries("log_lost")
+        writer.folds = DeltaFolds(
+            tmp_path, [FoldedTable.of(schema, scope=_SCOPE)], retention="delete", copies=NO_COPIES, workers=workers
+        )
+        writer.folds.confirm_owed_by(
+            DeltaRecreator([FollowedTable.of(schema)], l3, log, root=tmp_path, folds=writer.folds)
+        )
+        await writer.folds.start(l3, _Generations({"votes": "inc:3"}), changes=log, version=6)
+        await writer.folds.wait()
+        assert read_delta_file_keys(tmp_path / owed, table="votes").confirmed
+        assert _held(tmp_path, "votes") == []
+        after = _votes("OH", range(1), 9)
+        writer.version = 6
+        writer.tell(writer.save(after))
+        await writer.folds.wait()
+        await writer.folds.close()
+        assert _rebuilds("reset") == fresh and _recoveries("log_lost") == recovered
+        assert l3.statements == Counter()
+        assert _held(tmp_path, "votes") == _sorted(after)
+
+    async def test_with_no_one_to_write_it_the_table_waits_holding_what_it_held_then_folds_it_once_written(
+        self, tmp_path: Path, workers: ProcessWorkers
+    ) -> None:
+        """Flips if a writer that does not write owed files (none wired) owes the table a rebuild or a recovery at an
+        owed reset, or publishes past it: its full keeps the table as it was, complete, and once the owner has written
+        the file (a copy's ask reaching the recreator) the fold applies it by itself."""
+        writer, log, owed, schema = await self._past_an_owed_reset(tmp_path, workers)
+        before = _held(tmp_path, "votes")
+        l3 = _L3({"votes": []}, {"votes": ("state", "geo_id")})
+        fresh, recovered = _rebuilds("reset"), _recoveries("log_lost")
+        writer.folds = DeltaFolds(
+            tmp_path, [FoldedTable.of(schema, scope=_SCOPE)], retention="delete", copies=NO_COPIES, workers=workers
+        )
+        await writer.folds.start(l3, _Generations({"votes": "inc:3"}), changes=log, version=6)
+        await writer.folds.wait()
+        assert not (tmp_path / owed).exists()
+        assert _held(tmp_path, "votes") == before, "waiting: the pre-reset table, complete"
+        assert _rebuilds("reset") == fresh and _recoveries("log_lost") == recovered
+
+        recreator = DeltaRecreator([FollowedTable.of(schema)], l3, log, root=tmp_path, folds=writer.folds)
+        assert await recreator.recreate("votes", owed, "inc:3") == "recreated"
+        await writer.folds.wait()
+        await writer.folds.close()
+        assert _held(tmp_path, "votes") == []
+        assert l3.statements == Counter()
+
+    async def test_an_owed_keys_file_met_at_the_start_is_written_and_its_keys_read_by_key(
+        self, tmp_path: Path, workers: ProcessWorkers, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Flips if a writer starting past an owed ``keys`` record (lost-write recovery's) folds it as rows, owes a
+        rebuild, or reads L3 for more than its keys: it writes the keys-only file from the record and recovers by
+        key, exactly those keys, as for any keys-only file."""
+        schema = _votes_schema()
+        writer = _writer(tmp_path, schema, workers)
+        log = _Log()
+        rows: list[dict[str, Any]] = [{"state": "TX", "geo_id": g, "votes": g, "note": f"n{g}"} for g in range(50)]
+        log.append("votes", "inc:1", await writer.commit(rows))
+        l3 = {(row["state"], row["geo_id"]): dict(row) for row in rows}
+        l3[("TX", 3)] = {**l3[("TX", 3)], "votes": 333}
+        l3.pop(("TX", 4))
+        owed = "votes/0123456789abcdef0123456789abcdef.arrow"
+        log.records[("votes", "inc:2")] = EpochChange(
+            table="votes",
+            token="inc:2",
+            rows=[ChangedRow(ids=["TX", str(g)]) for g in (3, 4, 5)],
+            delta_file=owed,
+            delta_file_unconfirmed=True,
+            delta_file_owed="keys",
+            delta_file_keys_only=True,
+            part=(0, 1),
+        )
+        await writer.folds.close()
+
+        _no_whole_read(monkeypatch)
+        before, fresh = _recoveries("keys_only_file"), _rebuilds("reset")
+        reader = _KeyedL3(list(l3.values()))
+        folds = DeltaFolds(
+            tmp_path, [FoldedTable.of(schema, scope=_SCOPE)], retention="delete", copies=NO_COPIES, workers=workers
+        )
+        folds.confirm_owed_by(DeltaRecreator([FollowedTable.of(schema)], reader, log, root=tmp_path, folds=folds))
+        await folds.start(reader, _Generations({"votes": "inc:2"}), changes=log, version=6)
+        await folds.wait()
+
+        assert read_delta_file_keys(tmp_path / owed, table="votes").keys_only
+        assert _recoveries("keys_only_file") == before + 1 and _rebuilds("reset") == fresh
+        assert _held(tmp_path, "votes") == reader.held(), "the recovered full is what L3 holds"
+        (by_key,) = reader.statements
+        assert sorted(_bound_keys(by_key)) == [("TX", "3"), ("TX", "4"), ("TX", "5")], "exactly its keys, by key"
+        await folds.close()

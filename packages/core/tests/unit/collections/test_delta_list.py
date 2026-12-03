@@ -29,7 +29,14 @@ import pytest
 
 pa = pytest.importorskip("pyarrow")
 
-from threetears.core.collections.delta_files import TableDelta, versioned_write_id, write_delta_file  # noqa: E402
+from threetears.core.collections.copy_follower import FollowedTable  # noqa: E402
+from threetears.core.collections.delta_files import (  # noqa: E402
+    TableDelta,
+    read_delta_key_rows,
+    versioned_write_id,
+    write_delta_file,
+)
+from threetears.core.collections.delta_recreate import DeltaRecreator  # noqa: E402
 from threetears.core.collections.delta_fold import DeltaFolds, FoldedTable  # noqa: E402
 from threetears.core.collections.delta_list import (  # noqa: E402
     DeltaListMismatchError,
@@ -635,3 +642,36 @@ async def test_deleting_removes_the_blocks_whose_every_file_is_gone_and_a_read_b
     assert (removed, floor) == (1, 2) and delta_list_block_path(tmp_path, _T, _INC, 2).exists()
     head = delta_list_head_job(str(tmp_path), _T, _INC)
     assert head is not None and head[0] == len(files)
+
+
+async def test_the_owner_hears_an_owed_file_as_its_list_follows_the_table_and_writes_it(
+    tmp_path: Path, workers: ProcessWorkers
+) -> None:
+    """Flips if a running writer does not hear an owed file (a reset the platform made while it ran) through the walk
+    its durable list already makes of its table's records by key, or the list moves past the record before the file is
+    written (a failed write would then never be met again while it runs): the file is written, confirmed, the entry
+    keeps its kind, and the walk is the list's own (no other read of the log)."""
+    publish_full_manifest(tmp_path, term=1, tables={_T: FullTable(version=f"{_INC}:0")})
+    log = _Log()
+    folds = await _started(tmp_path, log, workers)
+    table = FollowedTable.of(_schema())
+    recreator = DeltaRecreator([table], _NoL3(), log, root=tmp_path, folds=folds, generations=log)
+    folds.confirm_owed_by(recreator)
+    owed = f"{_T}/0123456789abcdef0123456789abcdef.arrow"
+    reset = log.add(
+        _T,
+        whole_table=True,
+        reason="reset",
+        delta_file=owed,
+        delta_file_unconfirmed=True,
+        delta_file_owed="cleared",
+    )
+    walks = log.walks
+    await _told(folds, log, _save(tmp_path, "w0001"))
+
+    read = read_delta_key_rows(tmp_path / owed, state_column="state", table=_T)
+    assert read.confirmed and read.prefixes == ({},)
+    assert log.walks - walks == 1, "heard on the list's own walk"
+    listed = {entry[1]: entry for entry in _entries_on_disk(tmp_path)}
+    assert reset in listed
+    await folds.close()

@@ -26,13 +26,22 @@ import pytest
 from prometheus_client import REGISTRY
 
 from packages.core.tests.unit.collections.epoch_range_db import RESULTS, RUNS, STAMPED, VERSIONED, RangeDb
-from threetears.core.collections.epoch_change import ChangedRow
-from threetears.core.collections.lost_writes import WriteBackstop, WriterBeats
+from threetears.core.collections.epoch_change import ChangedRow, EpochChange
+from threetears.core.collections.epoch_reads import epoch_range
+from threetears.core.collections.lost_writes import (
+    WriteBackstop,
+    WriterBeats,
+    _Advance,
+    _owed_of,
+    announce_window,
+)
+from threetears.core.collections.noted_change import NotedChange
 from threetears.core.coordination.lease import KVLease
 from threetears.core.ddl.run_markers import RUN_MARKERS_TABLE
 from threetears.core.exceptions import GenerationUnavailableError
 from threetears.core.testing.kv import FakeNatsClient
 from threetears.core.utils.write_ledger import CLOCK_SKEW, WRITE_GRACE, WriteLedger
+from threetears.epoch import EpochGenerationSource
 
 _TABLE = "lost_writes_rows"
 _START = 1_800_000_000.0
@@ -360,3 +369,112 @@ async def test_only_a_lost_writes_window_reaches_the_whole_changes_and_a_live_wr
     assert pool.data_reads(VERSIONED), "the dead writer's window is read"
     assert pool.data_reads(RUN_MARKERS_TABLE), "the dead writer's window's whole changes are read"
     assert _lost_writes_reloads(VERSIONED) == before + 1, "the run deleted in the window is recorded whole again"
+
+
+# --- owed files: a window's advances name a file the table's owner writes by key ---------------------------------------
+
+
+async def _logged() -> EpochGenerationSource:
+    source = EpochGenerationSource(FakeNatsClient(), database="platform")
+    await source.start_log()
+    return source
+
+
+async def _recorded(source: EpochGenerationSource, table: str) -> list[EpochChange]:
+    """every record the window advanced ``table`` with, in log order."""
+    head = await source.current(table)
+    walk = await source.changes_after(table, f"{head.rpartition(':')[0]}:0", head)
+    return list(walk.changes)
+
+
+class _RowsAndRunPool(_RunDeletedPool):
+    """the run deleted as the window began, and a version written in the window after it."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.version("CA", "run9", "c1", (int(_START * 1000) + 5) << 15)
+
+
+@pytest.mark.parametrize("owners", [None, lambda table: False])
+async def test_a_window_of_an_owner_that_writes_no_owed_files_is_recorded_as_today(owners: Any) -> None:
+    """Flips if a window of a table whose owner declared no owed files names one (an older owner would never write it,
+    and every reader would wait on it for ever)."""
+    source = await _logged()
+    done = await announce_window(
+        _RowsAndRunPool(),
+        generation_source=source,
+        notes_schema="platform",
+        since=_at(_START - 1),
+        until=_at(_START + 1),
+        why="recovery",
+        owners_write_owed=owners,
+    )
+    assert done.advanced == (VERSIONED,)
+    records = await _recorded(source, VERSIONED)
+    assert records and all(record.delta_file is None and record.delta_file_owed is None for record in records)
+    assert [record.whole_table for record in records] == [False, True], "rows then the run, as recorded today"
+
+
+async def test_a_window_of_an_owner_that_writes_owed_files_names_one_each_advance_clears_first_and_reloads_nothing() -> (
+    None
+):
+    """Flips if, for a table whose owner writes owed files, a window's advance names none (a reader then meets keys
+    unknown or reloads), the run deleted is not recorded before the rows written after it (a reader applying its clear
+    after the rows' keys would drop a row L3 holds), a record's kind is not ``keys`` (its prefixes, its rows), or the
+    dead writer's whole change is still counted as a whole reload (every copy applies the owner's file)."""
+    source = await _logged()
+    before = _lost_writes_reloads(VERSIONED)
+    done = await announce_window(
+        _RowsAndRunPool(),
+        generation_source=source,
+        notes_schema="platform",
+        since=_at(_START - 1),
+        until=_at(_START + 1),
+        why="recovery",
+        owners_write_owed=lambda table: table == VERSIONED,
+    )
+    assert done.advanced == (VERSIONED,)
+    run, rows = await _recorded(source, VERSIONED)
+    assert run.whole_table and run.prefixes and run.delta_file_owed == "keys" and run.delta_file_unconfirmed
+    assert not rows.whole_table and rows.rows and rows.delta_file_owed == "keys"
+    assert run.delta_file != rows.delta_file and all(
+        str(record.delta_file).startswith(f"{VERSIONED}/") for record in (run, rows)
+    )
+    assert _lost_writes_reloads(VERSIONED) == before, "an owed file is no reload"
+
+
+async def test_a_window_of_too_many_rows_owes_a_keys_file_of_its_bracket_never_keys_unknown_alone() -> None:
+    """Flips if a window holding more rows than one record names, for an owner that writes owed files, is recorded
+    with no owed file, or with no bracket ``[s_min, s_max]`` the owner reads its keys by (the window's epoch range)."""
+    pool = _Pool()
+    pool.declared = {VERSIONED: RESULTS}
+    pool.bulk_versions("CA", "run1", 10_001, (int(_START * 1000) + 5) << 15)
+    source = await _logged()
+    since, until = _at(_START - 1), _at(_START + 1)
+    await announce_window(
+        pool,
+        generation_source=source,
+        notes_schema="platform",
+        since=since,
+        until=until,
+        why="recovery",
+        owners_write_owed=lambda table: True,
+    )
+    records = await _recorded(source, VERSIONED)
+    assert records and all(record.delta_file_owed == "keys" and record.delta_file_keys_only for record in records)
+    assert {(record.s_min, record.s_max) for record in records} == {epoch_range((since, until))}
+
+
+def test_a_reset_in_a_window_owes_the_clear_alone() -> None:
+    """Flips if a reset recorded again from a lost window, for an owner that writes owed files, owes anything but the
+    clear alone (``cleared``), or a whole change no owed file describes is given one."""
+    reset = _Advance(whole=NotedChange(table=VERSIONED, whole_table=True, reason="reset"))
+    name, kind, s_min, s_max = _owed_of(VERSIONED, reset)
+    assert name is not None and name.startswith(f"{VERSIONED}/owed-") and kind == "cleared"
+    assert (s_min, s_max) == (None, None)
+    assert _owed_of(VERSIONED, _Advance(whole=NotedChange(table=VERSIONED, whole_table=True))) == (
+        None,
+        None,
+        None,
+        None,
+    )
