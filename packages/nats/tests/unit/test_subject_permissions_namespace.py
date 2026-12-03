@@ -24,6 +24,7 @@ from threetears.nats.subject_permissions import (
     build_permissions,
     retired_subscriptions,
 )
+from threetears.nats.errors import NamespaceNotConfiguredError
 from threetears.nats.result_delivery import result_stream_name
 from threetears.nats.subjects import set_default_namespace
 from threetears.nats.testing import reset_default_namespace
@@ -156,7 +157,7 @@ class TestGivenNamespace:
 
 def test_omitted_with_no_namespace_bound_still_refuses(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.delenv("THREETEARS_NATS_SUBJECT_NAMESPACE", raising=False)
-    with pytest.raises(subjects.NamespaceNotConfiguredError):
+    with pytest.raises(NamespaceNotConfiguredError):
         build_permissions(Principal.HUB, conn_id="hub-1")
 
 
