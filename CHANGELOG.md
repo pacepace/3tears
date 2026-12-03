@@ -30,6 +30,14 @@ tally: a `MeasuringPool` keeping each worker job's `JobCost` by its `Stage`, and
 files, bytes and rows written, `l3_requests`, the tables waiting and that cannot advance by reason, and each stage's
 `StageCosts`; `assert_no_l3` raises `L3ReadWhileMakingError`).
 
+`threetears.core.collections.cut_claims`: who makes a cut's next file, by a `KVLease` on the cut taken without
+waiting, and where the cut stands, read from its listing (`FileSetWriter.live_positions`). `CutClaims` (`claim`, and
+`advance_behind`: every cut behind tried once a pass, at most `concurrency` held at once; a cut another process holds
+is skipped with nothing read; a lost lease cancels the work and nothing more is listed; an advance whose listing is not
+what it answered fails), `CutKey`, `CutStanding` (`NoFile` or `Recorded`), `CutPosition`, `Advance`, `CutOutcome`,
+`Outcome`, `ListingWithoutPositionsError`, `standing_of`, `reaches`, `cut_lease_key` and the lease's
+`CUT_LEASE_PREFIX`, `CUT_LEASE_TTL` (30 s) and `CUT_LEASE_RENEW_EVERY` (10 s).
+
 **Fixed:** `delta_files.read_delta_key_rows` raised `TypeError` on every file on this line (a merge joined it with
 `_checked_ipc` answering `(body, digest)`).
 

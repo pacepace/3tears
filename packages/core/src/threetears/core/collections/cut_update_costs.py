@@ -14,7 +14,7 @@ raised, ``job_cost(error)``), and only read here. Per job:
 - CPU seconds: the user and system CPU the worker process spent while the job ran, every thread of it
   (``time.process_time`` in the worker). Not the wall: a busy host, the queue and the pipe do not move it.
 - Added memory: the job's peak memory less its memory at its start (``JobCost.added_bytes``), the high-water mark
-  reset as the job starts, so a reused worker never sets an earlier job's peak. On Linux it is resident memory
+  reset as the job starts, so a reused worker never reports an earlier job's peak. On Linux it is resident memory
   (``VmHWM``): every page the job touched for the first time in the worker counts, the copy's mapped part files among
   them, so a whole part or a whole table read shows as its bytes; the kernel maps a mapped file's pages in runs around
   each one read, so even a keyed read of a few keys touches most of a part of about 1 MB (measured: 1.1 MB for a

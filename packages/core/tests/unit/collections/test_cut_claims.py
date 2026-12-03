@@ -1,0 +1,482 @@
+"""``cut_claims``: one pod makes a cut's next file, the others do nothing for it, a dead holder's cut is carried
+on from the listed position, and where a cut stands is read from its listing on the volume alone.
+
+Two "pods" are two :class:`CutClaims` over one leases bucket (3tears' in-memory ``FakeKvBucket``, each pod through
+its own link to it, so one pod's link can be cut as a dead pod's is) and one volume: a tmp directory each pod writes
+through its own real 3tears :class:`FileSetWriter` (small Arrow tables, the merges in real worker processes). Where a
+cut stands is what the writer listed in ``live.json``; nothing is held in either pod.
+
+Every test runs in virtual time (:func:`threetears.core.testing.in_virtual_time`): the lease's renewals, its expiry
+timer and the callbacks' waits run on the loop's clock, which jumps to the next timer whenever nothing is ready. No
+wall-clock wait, no sleep to let anything settle: work is counted.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import io
+import os
+from collections.abc import AsyncIterator, Mapping
+from contextlib import asynccontextmanager
+from datetime import UTC, datetime, timedelta
+from pathlib import Path
+from typing import Any, cast
+
+import pyarrow as pa
+import pytest
+from threetears.core.collections.delta_list import DeltaListPosition
+from threetears.core.collections.file_set_files import file_set_dir, read_live_positions
+from threetears.core.collections.file_sets import FileSetPositions, FileSetSpec, FileSetTable, FileSetWriter
+from threetears.core.coordination import KVLease
+from threetears.core.process_workers import ProcessWorkers
+from threetears.core.serialization import json_datetime, serialize_to_json
+from threetears.core.shared_arrow import SharedArrowStore
+from threetears.core.testing import in_virtual_time
+from threetears.core.testing.kv import FakeKvBucket, FakeNatsClient
+from threetears.nats.kv import KvBucketLike
+
+from threetears.core.collections.moved_keys import listed_at, position_text
+from threetears.core.collections.cut_claims import (
+    CutClaims,
+    CutKey,
+    CutOutcome,
+    CutPosition,
+    CutStanding,
+    ListingWithoutPositionsError,
+    NoFile,
+    Outcome,
+    Recorded,
+    cut_lease_key,
+    reaches,
+    standing_of,
+)
+
+_SET = "items/2026-autumn/counts"
+_COUNTS = pa.schema(
+    [
+        pa.field("item_id", pa.string(), nullable=False),
+        pa.field("part", pa.int32(), nullable=False),
+        pa.field("amount", pa.int64()),
+    ]
+)
+_TABLES = {"counts": FileSetTable(schema=_COUNTS, key=("item_id", "part"), kind="newest")}
+_T0 = datetime(2026, 11, 3, 23, 0, tzinfo=UTC)
+_DATA_SUFFIXES = (".arrow", ".gz")
+
+
+def _cut(cut: str) -> CutKey:
+    return CutKey(_SET, cut)
+
+
+def _spec(cut: CutKey) -> FileSetSpec:
+    return FileSetSpec(set_name=cut.set_name, cut=cut.cut, tables=_TABLES, full_share=1e9)
+
+
+def _counts(version: int) -> pa.Table:
+    rows = range(version * 3, version * 3 + 4)
+    return pa.table(
+        {
+            "item_id": pa.array([f"r{n % 7}" for n in rows], pa.string()),
+            "part": pa.array(list(rows), pa.int32()),
+            "amount": pa.array([version * 100 + n for n in rows], pa.int64()),
+        },
+        schema=_COUNTS,
+    )
+
+
+class _Volume:
+    """the shared volume: its root, and the worker processes and hand-off store every pod's writer uses."""
+
+    def __init__(self, root: Path, workers: ProcessWorkers, store: SharedArrowStore) -> None:
+        self.root = root
+        self.workers = workers
+        self.store = store
+
+    def writer(self) -> FileSetWriter:
+        """a fresh writer over the volume, as a pod (or a restarted one) makes its own."""
+        return FileSetWriter(self.root, workers=self.workers, handoff=self.store)
+
+    async def list_at(self, cut: CutKey, *positions: CutPosition | None) -> None:
+        """the cut listed as an earlier pod left it: a full reaching the first position, then a delta per next one
+        (None: written without positions, as before the writer recorded them)."""
+        writer = self.writer()
+        first, *rest = positions
+        await writer.write_full(_spec(cut), 0, {"counts": _counts(0)}, data_time=_T0, reached=first)
+        start = first
+        for version, reached in enumerate(rest, start=1):
+            await writer.write_version(
+                _spec(cut),
+                version,
+                {"counts": _counts(version)},
+                {},
+                data_time=_T0 + timedelta(minutes=version),
+                start=start,
+                reached=reached,
+            )
+            start = reached
+
+    def positions(self, cut: CutKey) -> FileSetPositions | None:
+        return read_live_positions(self.root, cut.set_name, cut.cut)
+
+
+@asynccontextmanager
+async def _volume(tmp_path: Path) -> AsyncIterator[_Volume]:
+    workers = ProcessWorkers(workers=2, name="test cut claims")
+    try:
+        yield _Volume(tmp_path / "volume", workers, SharedArrowStore(tmp_path / "shm", max_bytes=1 << 28))
+    finally:
+        await workers.close()
+        # the reads' threads joined here, with no timeout: ``asyncio.run`` joins them under a 300-second timer,
+        # which the virtual clock reaches at once while a thread is still winding down
+        await asyncio.get_running_loop().shutdown_default_executor()
+
+
+class _Link:
+    """one pod's way to the shared bucket; cut, every call fails as an unreachable broker's does."""
+
+    def __init__(self, bucket: FakeKvBucket) -> None:
+        self._bucket = bucket
+        self.cut = False
+
+    def __getattr__(self, name: str) -> Any:
+        found = getattr(self._bucket, name)
+        if not callable(found):
+            return found
+
+        async def call(*args: Any, **kwargs: Any) -> Any:
+            if self.cut:
+                raise ConnectionError("kv is unreachable")
+            return await found(*args, **kwargs)
+
+        return call
+
+
+class _Pod:
+    """one pod: its lease, its own writer over the volume, its claims, and a count of everything it did. Its advance
+    writes the cut's next file through the real 3tears writer, as the contract says: a delta from where the cut
+    stood for a recorded listing, a full otherwise."""
+
+    def __init__(
+        self,
+        name: str,
+        bucket: FakeKvBucket,
+        volume: _Volume,
+        *,
+        gate: asyncio.Event | None = None,
+        answer_other: bool = False,
+    ) -> None:
+        self.name = name
+        self.link = _Link(bucket)
+        self.writer = volume.writer()
+        self.gate = gate
+        self.answer_other = answer_other
+        self.advanced: list[tuple[CutKey, CutStanding]] = []
+        self.listed: list[CutKey] = []
+        self.in_flight = 0
+        self.most_in_flight = 0
+        self.wanted: Mapping[CutKey, CutPosition] = {}
+        lease = KVLease(None, bucket=cast(KvBucketLike, self.link), pod_id=name)
+        self.claims = CutClaims(lease, listing=self.writer, advance=self._advance)
+
+    async def _advance(self, cut: CutKey, standing: CutStanding) -> CutPosition:
+        self.advanced.append((cut, standing))
+        self.in_flight += 1
+        self.most_in_flight = max(self.most_in_flight, self.in_flight)
+        try:
+            await asyncio.sleep(1)  # the job's start, on the virtual clock
+            if self.gate is not None:
+                await self.gate.wait()
+            reached = self.wanted[cut]
+            live = await self.writer.live(cut.set_name, cut.cut)
+            version = 0 if live is None else int(live["version"]) + 1
+            at = _T0 + timedelta(minutes=version)
+            if isinstance(standing, Recorded):
+                rows = {"counts": _counts(version)}
+                await self.writer.write_version(
+                    _spec(cut), version, rows, {}, data_time=at, start=standing.reached, reached=reached
+                )
+            else:
+                await self.writer.write_full(
+                    _spec(cut), version, {"counts": _counts(version)}, data_time=at, reached=reached
+                )
+            self.listed.append(cut)
+            return dict.fromkeys(reached, "other:1") if self.answer_other else reached
+        finally:
+            self.in_flight -= 1
+
+    async def pass_over(self, behind: Mapping[CutKey, CutPosition], concurrency: int = 3) -> tuple[CutOutcome, ...]:
+        self.wanted = {**self.wanted, **behind}
+        return await self.claims.advance_behind(tuple(behind.items()), concurrency=concurrency)
+
+
+async def _bucket() -> FakeKvBucket:
+    return await FakeNatsClient().kv_bucket(name="leases")
+
+
+async def _expire(bucket: FakeKvBucket, cut: CutKey, holder: str) -> None:
+    """the holder's entry past its expiry, as a dead pod's is once its TTL has run (the 3tears lease tests' way)."""
+    key = cut_lease_key(cut)
+    entry = await bucket.get_entry(key=key)
+    assert entry is not None
+    past = datetime.now(UTC) - timedelta(seconds=120)
+    expired = serialize_to_json(
+        {
+            "holder": holder,
+            "expires_at": json_datetime(past),
+            "acquired_at": json_datetime(past - timedelta(seconds=30)),
+        }
+    )
+    assert await bucket.update(key=key, value=expired, revision=entry[1]) is not None
+
+
+def test_the_two_standings_come_from_the_listing_typed() -> None:
+    assert standing_of(None) == NoFile()
+    recorded = standing_of(FileSetPositions(start={"items": "i:1"}, reached={"items": "i:2"}))
+    assert isinstance(recorded, Recorded)
+    assert (dict(recorded.reached), dict(recorded.start or {})) == ({"items": "i:2"}, {"items": "i:1"})
+
+
+@in_virtual_time
+async def test_of_two_pods_that_see_one_cut_behind_one_makes_the_file_and_the_other_does_nothing(
+    tmp_path: Path,
+) -> None:
+    async with _volume(tmp_path) as volume:
+        await volume.list_at(_cut("TX"), {"items": "i:3"})
+        bucket, gate = await _bucket(), asyncio.Event()
+        a, b = _Pod("pod-a", bucket, volume, gate=gate), _Pod("pod-b", bucket, volume)
+        behind = {_cut("TX"): {"items": "i:7"}}
+        first = asyncio.create_task(a.pass_over(behind))
+        while not a.advanced:
+            await asyncio.sleep(0)
+        (skipped,) = await b.pass_over(behind)
+        gate.set()
+        (made,) = await first
+    assert (made.outcome, skipped.outcome) == (Outcome.ADVANCED, Outcome.HELD_ELSEWHERE)
+    assert a.advanced == [(_cut("TX"), Recorded(reached={"items": "i:3"}))] and made.reached == {"items": "i:7"}
+    assert (b.advanced, b.listed, skipped.standing) == ([], [], None), "the pod without the lease read or did work"
+    assert volume.positions(_cut("TX")) == FileSetPositions(start={"items": "i:3"}, reached={"items": "i:7"})
+
+
+@in_virtual_time
+async def test_two_pods_advance_six_cuts_each_once_at_most_three_at_once_each(tmp_path: Path) -> None:
+    async with _volume(tmp_path) as volume:
+        bucket = await _bucket()
+        a, b = _Pod("pod-a", bucket, volume), _Pod("pod-b", bucket, volume)
+        behind = {_cut(scope): {"items": "i:2", "geo": "g:1"} for scope in ("AZ", "GA", "MI", "NV", "PA", "WI")}
+        await asyncio.gather(a.pass_over(behind), b.pass_over(behind))
+        made = [cut for cut, _ in a.advanced + b.advanced]
+        assert sorted(made, key=lambda cut: cut.cut) == sorted(behind, key=lambda cut: cut.cut), "made twice, or not"
+        assert a.advanced and b.advanced, "one pod did every cut: the two did not share them"
+        assert a.most_in_flight <= 3 and b.most_in_flight <= 3
+        assert {type(standing) for _, standing in a.advanced + b.advanced} == {NoFile}
+        # a later pass by either pod finds every cut current and makes nothing
+        again = (*await a.pass_over(behind), *await b.pass_over(behind))
+    assert {outcome.outcome for outcome in again} == {Outcome.CURRENT}
+    assert len(a.advanced) + len(b.advanced) == 6
+
+
+@in_virtual_time
+async def test_a_holder_that_dies_mid_work_lists_nothing_and_the_other_pod_carries_on_from_the_listed_delta(
+    tmp_path: Path,
+) -> None:
+    async with _volume(tmp_path) as volume:
+        # the last listed file is a delta reaching i:40
+        await volume.list_at(_cut("PA"), {"items": "i:36"}, {"items": "i:40"})
+        bucket = await _bucket()
+        a = _Pod("pod-a", bucket, volume, gate=asyncio.Event())  # its work never finishes: the pod dies in it
+        b = _Pod("pod-b", bucket, volume)
+        behind = {_cut("PA"): {"items": "i:44"}}
+        dying = asyncio.create_task(a.pass_over(behind))
+        while not a.advanced:
+            await asyncio.sleep(0)
+        a.link.cut = True  # the pod is gone: it renews no more
+        await _expire(bucket, _cut("PA"), "pod-a")  # and its TTL has run
+        assert volume.positions(_cut("PA")) == FileSetPositions(start={"items": "i:36"}, reached={"items": "i:40"})
+        (carried,) = await b.pass_over(behind)
+        (lost,) = await dying  # the dead holder's own lease sets the loss on the loop's clock
+        live = await b.writer.live(_SET, "PA")
+    assert lost.outcome is Outcome.LOST and a.listed == [], "the lost holder's half-done work was listed"
+    assert carried.outcome is Outcome.ADVANCED
+    assert b.advanced == [(_cut("PA"), Recorded(reached={"items": "i:40"}, start={"items": "i:36"}))]
+    assert volume.positions(_cut("PA")) == FileSetPositions(start={"items": "i:40"}, reached={"items": "i:44"})
+    assert live is not None and live["files"][-1]["kind"] == "d", "the carrying pod did not write a delta"
+
+
+@in_virtual_time
+async def test_a_pod_taking_the_lease_after_the_holder_finished_reads_the_position_again_and_does_nothing(
+    tmp_path: Path,
+) -> None:
+    async with _volume(tmp_path) as volume:
+        await volume.list_at(_cut("GA"), {"items": "i:1"})
+        bucket = await _bucket()
+        a, b = _Pod("pod-a", bucket, volume), _Pod("pod-b", bucket, volume)
+        behind = {_cut("GA"): {"items": "i:5"}}
+        (made,) = await a.pass_over(behind)
+        (found,) = await b.pass_over(behind)  # it saw the cut behind before a's file was listed
+    assert (made.outcome, found.outcome) == (Outcome.ADVANCED, Outcome.CURRENT)
+    assert found.standing == Recorded(reached={"items": "i:5"}, start={"items": "i:1"}) and b.advanced == []
+
+
+@in_virtual_time
+async def test_a_fresh_instance_reads_the_same_position_from_the_listing(tmp_path: Path) -> None:
+    async with _volume(tmp_path) as volume:
+        bucket = await _bucket()
+        behind = {_cut("NV"): {"items": "i:3"}}
+        (made,) = await _Pod("pod-a", bucket, volume).pass_over(behind)
+        restarted = _Pod("pod-a-again", bucket, volume)  # a fresh writer and claims: nothing carried over in memory
+        (found,) = await restarted.pass_over(behind)
+    assert made.outcome is Outcome.ADVANCED and made.standing == NoFile()
+    assert found.outcome is Outcome.CURRENT and found.standing == Recorded(reached={"items": "i:3"})
+    assert restarted.advanced == []
+
+
+@in_virtual_time
+async def test_reading_where_a_cut_stands_opens_only_its_live_json(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    cut = _cut("WI")
+    async with _volume(tmp_path) as volume:
+        await volume.list_at(cut, {"items": "i:1"}, {"items": "i:2"}, {"items": "i:3"})
+        directory = file_set_dir(volume.root, cut.set_name, cut.cut)
+        data = [path for path in directory.rglob("*") if path.is_file() and path.name.endswith(_DATA_SUFFIXES)]
+        assert data
+        for path in data:
+            path.unlink()
+        pod = _Pod("pod-a", await _bucket(), volume)
+        opened: list[str] = []
+        real_io_open, real_os_open = io.open, os.open
+
+        def counted_io_open(file: Any, *args: Any, **kwargs: Any) -> Any:
+            opened.append(str(file))
+            return real_io_open(file, *args, **kwargs)
+
+        def counted_os_open(path: Any, *args: Any, **kwargs: Any) -> Any:
+            opened.append(str(path))
+            return real_os_open(path, *args, **kwargs)
+
+        monkeypatch.setattr(io, "open", counted_io_open)
+        monkeypatch.setattr(os, "open", counted_os_open)
+        (found,) = await pod.pass_over({cut: {"items": "i:3"}})
+        monkeypatch.undo()
+    assert found.outcome is Outcome.CURRENT and found.standing == Recorded(
+        reached={"items": "i:3"}, start={"items": "i:2"}
+    )
+    assert opened == [str(directory / "live.json")], "reading where the cut stands opened more than its listing"
+
+
+def test_a_listing_without_positions_is_an_error_that_says_so() -> None:
+    """Flips if a listing that names files but records no position is read as a standing (a full made over it):
+    nothing this system writes is so, and the error names what is wrong and what to do."""
+    with pytest.raises(ListingWithoutPositionsError, match="records no position per source table") as raised:
+        standing_of(FileSetPositions())
+    assert "remove the cut's directory" in str(raised.value)
+
+
+@in_virtual_time
+async def test_a_claim_over_a_listing_without_positions_fails_and_makes_nothing(tmp_path: Path) -> None:
+    """Flips if a cut whose listing records no position is advanced (a full written over it) or stops the pass: the
+    claim fails, the callback is never called, and the listing is left as it was."""
+    async with _volume(tmp_path) as volume:
+        await volume.list_at(_cut("MI"), None, None)  # files listed with no position: no writer of this system's
+        a = _Pod("pod-a", await _bucket(), volume)
+        (failed, made) = await a.pass_over({_cut("MI"): {"items": "i:9"}, _cut("GA"): {"items": "i:9"}})
+    assert failed.outcome is Outcome.FAILED and failed.standing is None
+    assert made.outcome is Outcome.ADVANCED
+    assert a.advanced == [(_cut("GA"), NoFile())], "the listing without positions was advanced"
+    assert volume.positions(_cut("MI")) == FileSetPositions()
+
+
+@in_virtual_time
+async def test_a_cut_with_no_file_needs_a_full(tmp_path: Path) -> None:
+    async with _volume(tmp_path) as volume:
+        a = _Pod("pod-a", await _bucket(), volume)
+        (made,) = await a.pass_over({_cut("whole"): {"items": "i:9"}})
+    assert made.standing == NoFile() and a.advanced == [(_cut("whole"), NoFile())]
+    assert volume.positions(_cut("whole")) == FileSetPositions(reached={"items": "i:9"})
+
+
+@in_virtual_time
+async def test_an_advance_whose_listing_is_not_its_answer_fails_once_and_lets_the_cut_go(tmp_path: Path) -> None:
+    async with _volume(tmp_path) as volume:
+        await volume.list_at(_cut("AZ"), {"items": "i:1"})
+        bucket = await _bucket()
+        wrong = _Pod("pod-a", bucket, volume, answer_other=True)  # lists i:4, answers other:1
+        (failed,) = await wrong.pass_over({_cut("AZ"): {"items": "i:4"}})
+        # the lease was let go: the next claim anywhere takes the cut, and finds the listing at i:4
+        (next_claim,) = await _Pod("pod-b", bucket, volume).pass_over({_cut("AZ"): {"items": "i:4"}})
+    assert failed.outcome is Outcome.FAILED and failed.reached == {"items": "other:1"}
+    assert len(wrong.advanced) == 1, "the failed advance was retried"
+    assert next_claim.outcome is Outcome.CURRENT
+
+
+@in_virtual_time
+async def test_a_table_at_another_incarnation_is_behind(tmp_path: Path) -> None:
+    async with _volume(tmp_path) as volume:
+        await volume.list_at(_cut("NV"), {"items": "old:90"})
+        a = _Pod("pod-a", await _bucket(), volume)
+        (made,) = await a.pass_over({_cut("NV"): {"items": "new:2"}})
+    assert made.outcome is Outcome.ADVANCED and a.advanced == [(_cut("NV"), Recorded(reached={"items": "old:90"}))]
+
+
+def test_a_position_records_its_token_and_its_place_in_the_durable_delta_list() -> None:
+    """Flips if a recorded position loses its list place or its token (the next delta could not be read from the list
+    by position, or would start from the wrong record), or a token alone (a full's) is taken for one with a place,
+    whatever the incarnation's spelling."""
+    at = DeltaListPosition(token="i:5", position=3)
+    assert position_text(at) == "i:5@3" and listed_at("i:5@3") == ("i:5", at)
+    assert listed_at("i:5") == ("i:5", None)
+    odd = DeltaListPosition(token="a@1:b:7", position=12)
+    assert listed_at(position_text(odd)) == ("a@1:b:7", odd) and listed_at("a@1:b:7") == ("a@1:b:7", None)
+
+
+def test_a_position_with_its_list_place_reaches_by_its_token_alone() -> None:
+    """Flips if the list place is compared as a count (a cut at ``i:5@3`` taken as past ``i:6``, or behind ``i:5``):
+    the place says where the token is in the list, never how far."""
+    standing = Recorded(reached={"items": "i:5@3"})
+    assert reaches(standing, {"items": "i:5"}) and reaches(standing, {"items": "i:4"})
+    assert not reaches(standing, {"items": "i:6"}) and not reaches(standing, {"items": "j:5"})
+
+
+@in_virtual_time
+async def test_a_cut_listed_at_a_list_place_reads_back_the_same_text_and_advances_from_it(tmp_path: Path) -> None:
+    async with _volume(tmp_path) as volume:
+        await volume.list_at(_cut("GA"), {"items": "i:1"}, {"items": "i:5@3"})
+        a = _Pod("pod-a", await _bucket(), volume)
+        (current,) = await a.pass_over({_cut("GA"): {"items": "i:5"}})
+        (made,) = await a.pass_over({_cut("GA"): {"items": "i:9"}})
+    assert current.outcome is Outcome.CURRENT and a.advanced[0][1] == Recorded(
+        reached={"items": "i:5@3"}, start={"items": "i:1"}
+    )
+    assert made.outcome is Outcome.ADVANCED
+
+
+@in_virtual_time
+async def test_an_advance_that_lists_nothing_is_unchanged_and_the_listing_is_not_read_again(tmp_path: Path) -> None:
+    """Flips if an advance that answers None (it wrote nothing: nothing moved for the cut, or a table it cannot
+    advance by its keys) is taken as a failure or an advance, or makes the claim read the listing again."""
+    async with _volume(tmp_path) as volume:
+        await volume.list_at(_cut("OH"), {"items": "i:1"})
+        reads: list[CutStanding] = []
+
+        async def nothing(cut: CutKey, standing: CutStanding) -> CutPosition | None:
+            reads.append(standing)
+            return None
+
+        writer = volume.writer()
+        claims = CutClaims(
+            KVLease(None, bucket=cast(KvBucketLike, await _bucket()), pod_id="pod-a"), listing=writer, advance=nothing
+        )
+        listed = 0
+        real = writer.live_positions
+
+        async def counted(set_name: str, cut: str) -> FileSetPositions | None:
+            nonlocal listed
+            listed += 1
+            return await real(set_name, cut)
+
+        writer.live_positions = counted  # type: ignore[method-assign]
+        (outcome,) = await claims.advance_behind([(_cut("OH"), {"items": "i:4"})], concurrency=1)
+    assert outcome.outcome is Outcome.UNCHANGED and outcome.standing == Recorded(reached={"items": "i:1"})
+    assert outcome.reached is None and reads == [Recorded(reached={"items": "i:1"})]
+    assert listed == 1, "the listing was read again after an advance that listed nothing"
+    assert volume.positions(_cut("OH")) == FileSetPositions(reached={"items": "i:1"})
