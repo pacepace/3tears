@@ -61,6 +61,7 @@ from threetears.core.collections.epoch_change import (
     EpochChange,
     EpochQuiet,
     EpochWalk,
+    OwedKind,
     changed_row_runs,
     check_change_form,
     epoch_body_from,
@@ -1176,6 +1177,8 @@ class EpochGenerationSource(_ChangeLogReading):
         cleanup_floor: int | None = None,
         s_max: int | None = None,
         keys_delta_file: str | None = None,
+        owed_delta_file: str | None = None,
+        owed_kind: OwedKind | None = None,
     ) -> str:
         """append the epochs of one committed write: the rows it changed, the whole table, or keys unknown.
 
@@ -1237,6 +1240,12 @@ class EpochGenerationSource(_ChangeLogReading):
             (:attr:`~threetears.core.collections.epoch_change.EpochChange.delta_file_keys_only`): lost-write recovery's
             or a log restore's, stored under its own field so an older reader never opens it; requires ``rows=None``
         :ptype keys_delta_file: str | None
+        :param owed_delta_file: a file the table's owning writer owes
+            (:attr:`~threetears.core.collections.epoch_change.EpochChange.delta_file_owed`), named by every record the
+            write appends beside ``owed_kind``, stored under its own field so an older reader never waits on it
+        :ptype owed_delta_file: str | None
+        :param owed_kind: what the owed file holds (``cleared`` or ``keys``)
+        :ptype owed_kind: OwedKind | None
         :return: the generation token the advance wrote
         :rtype: str
         :raises GenerationUnavailableError: when the epoch could not be appended
@@ -1246,7 +1255,12 @@ class EpochGenerationSource(_ChangeLogReading):
         if tenant is not None and rows:
             rows = [row if row.tenant is not None else row.model_copy(update={"tenant": tenant}) for row in rows]
         # each tenant's rows under its own key; a rowless record under the write's tenant, else ``_all``
-        named_file = delta_file is not None or unconfirmed_delta_file is not None or keys_delta_file is not None
+        named_file = (
+            delta_file is not None
+            or unconfirmed_delta_file is not None
+            or keys_delta_file is not None
+            or owed_delta_file is not None
+        )
         bodies: list[tuple[str | None, bytes]]
         if rows is None or not rows:
             bodies = [
@@ -1270,6 +1284,8 @@ class EpochGenerationSource(_ChangeLogReading):
                         part=(0, 1) if named_file else None,
                         s_max=s_max,
                         keys_delta_file=keys_delta_file,
+                        owed_delta_file=owed_delta_file,
+                        owed_kind=owed_kind,
                     ),
                 )
             ]
@@ -1290,6 +1306,9 @@ class EpochGenerationSource(_ChangeLogReading):
                         cleanup_floor=cleanup_floor,
                         part=(index, len(runs)) if named_file else None,
                         s_max=s_max,
+                        # an owed file of the listed keys is named by every record of them, as a delta file is
+                        owed_delta_file=owed_delta_file,
+                        owed_kind=owed_kind,
                     ),
                 )
                 for index, (tenant, run) in enumerate(runs)

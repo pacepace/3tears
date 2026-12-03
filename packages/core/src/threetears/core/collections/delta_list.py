@@ -120,7 +120,10 @@ _SAFE_NAME: Final = re.compile(r"^[A-Za-z0-9_.-]+$")
 #: without their rows, ``EpochChange.delta_file_keys_only``). A gap entry has no file, every flag False, and
 #: ``gap_after`` set. Why the mark only where it is true: every other entry keeps its twelve fields on disk and in a
 #: worker's answer, as every list written before it holds them, so the list's format stays 1 and an older reader of
-#: the list reads a keys-only entry as a file it takes keys from, which is all a list reader takes
+#: the list reads a keys-only entry as a file it takes keys from, which is all a list reader takes. An owed file's entry
+#: (``EpochChange.delta_file_owed``) carries ``(keys_only, kind)``: written ``"owed": kind`` on disk, only there. Its
+#: ``unconfirmed`` is true, so an older reader of the list waits on it as on any unconfirmed file until the file reads
+#: confirmed: its confirmation is the file's own mark, which every reader of a range reads with the entries
 _Entry = tuple[Any, ...]
 
 
@@ -249,8 +252,16 @@ def delta_list_entry(position: int, change: EpochChange) -> _Entry:
         change.s_min,
         change.s_max,
         None,
-        *((True,) if change.delta_file_keys_only else ()),
+        *_tail(change.delta_file_keys_only, change.delta_file_owed),
     )
+
+
+def _tail(keys_only: bool, owed: str | None) -> tuple[Any, ...]:
+    """an entry's optional tail (:data:`_Entry`): nothing for most, ``(True,)`` for a keys-only file's, and
+    ``(keys_only, kind)`` for an owed file's."""
+    if owed is not None:
+        return (keys_only, owed)
+    return (True,) if keys_only else ()
 
 
 def delta_list_gap(position: int, after: str, upto: str) -> _Entry:
@@ -288,6 +299,8 @@ def _encoded_entry(entry: Sequence[Any]) -> dict[str, Any]:
     encoded = dict(zip(_FIELDS, entry[: len(_FIELDS)], strict=True))
     if len(entry) > len(_FIELDS) and entry[len(_FIELDS)]:
         encoded["keys_only"] = True  # written only where true (_Entry)
+    if len(entry) > len(_FIELDS) + 1 and entry[len(_FIELDS) + 1] is not None:
+        encoded["owed"] = entry[len(_FIELDS) + 1]  # written only on an owed file's entry (_Entry)
     return encoded
 
 
@@ -306,7 +319,7 @@ def _decoded_entry(body: Mapping[str, Any]) -> _Entry:
         body["s_max"],
         body["gap_after"],
         # only on a keys-only file's entry (_Entry); absent from every other, and from a list written before it
-        *((True,) if body.get("keys_only") else ()),
+        *_tail(bool(body.get("keys_only")), body.get("owed")),
     )
 
 
@@ -629,6 +642,7 @@ class DeltaListEntry:
     :ivar cleanup: it is quiet-time cleanup's own delete
     :ivar s_min: its commit's lowest row epoch, or None
     :ivar s_max: its commit's highest row epoch, or None (a writer built before the field)
+    :ivar owed: the kind of the file its table's owner owes (``EpochChange.delta_file_owed``), or None
     """
 
     position: int
@@ -642,6 +656,7 @@ class DeltaListEntry:
     cleanup: bool
     s_min: int | None
     s_max: int | None
+    owed: str | None = None
 
 
 def _entry_job(root: str, table: str, incarnation: str, seq: int) -> tuple[str, _Entry | None]:
@@ -730,17 +745,19 @@ async def delta_list_entry_at(root: Path, table: str, token: str, *, workers: Pr
         cleanup=bool(entry[8]),
         s_min=entry[9],
         s_max=entry[10],
+        owed=entry[len(_FIELDS) + 1] if len(entry) > len(_FIELDS) + 1 else None,
     )
 
 
 #: one record's facts for a range: (position, token, file, unconfirmed, intent, whole_table, reset, keys_unknown,
-#: cleanup, keys_only)
-_Fact = tuple[int, str, "str | None", bool, bool, bool, bool, bool, bool, bool]
+#: cleanup, keys_only, owed)
+_Fact = tuple[int, str, "str | None", bool, bool, bool, bool, bool, bool, bool, "str | None"]
 
 
 def _fact(entry: Sequence[Any]) -> _Fact:
     """an entry's facts for a range (:data:`_Fact`): its first nine, then whether its file is keys-only."""
-    return (*entry[:9], len(entry) > len(_FIELDS) and bool(entry[len(_FIELDS)]))  # type: ignore[return-value]
+    owed = entry[len(_FIELDS) + 1] if len(entry) > len(_FIELDS) + 1 else None
+    return (*entry[:9], len(entry) > len(_FIELDS) and bool(entry[len(_FIELDS)]), owed)
 
 
 def _records(facts: Sequence[_Fact]) -> tuple[DeltaFileRecord, ...]:
@@ -762,6 +779,7 @@ def _records(facts: Sequence[_Fact]) -> tuple[DeltaFileRecord, ...]:
             cleanup=fact[8],
             position=fact[0],
             keys_only=fact[9],
+            owed=fact[10],
         )
         for index, fact in enumerate(facts)
     )

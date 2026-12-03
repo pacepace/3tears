@@ -6,6 +6,33 @@ packages (bumped in lock-step).
 
 ## Unreleased
 
+### core, epoch: a record may name a file its table's owner owes; the owner writes it by key, every reader waits then applies
+
+**New:** a record may name an OWED delta file: one its table's owning writer still has to write, with a declared kind
+saying what it holds. `cleared`: the table was emptied and the change wrote nothing (a reset), so the file is the clear
+alone. `keys`: a keys-only file of the keys the record itself describes (the rows it lists, or every key stamped in its
+bracket `[s_min, s_max]`), after the clears of the prefixes it names (the empty prefix for a reset). Why: study of
+resets the hub makes itself (2026-12-02), option (c); study of unknown keys, causes 2, 5 and 6. Some records are
+written by a process that cannot write the table's file (no access to the owner's volume, no knowledge of its typed
+columns): the platform's own table resets, lost-write recovery, a restore of the log after a loss. Each wrote a
+file-less record, and every reader reloaded or rebuilt the table.
+
+- Stored as `owed_delta_file` and `owed_kind` (`advance_recording(owed_delta_file=, owed_kind=)`,
+  `advance_for_write(...)`, `epoch_change_body(...)`, `EpochGenerationSource.advance_with_change(...)`, on every
+  record of a change too large for one), never beside another file. Read as `EpochChange.delta_file` with
+  `delta_file_unconfirmed` set and `EpochChange.delta_file_owed` the kind; a `keys` file is read keys-only
+  (`delta_file_keys_only`). Public: `OwedKind`, `OWED_CLEARED`, `OWED_KEYS`, `OWED_KINDS`, `check_owed` (a producer
+  checks what it names by the record's own rule).
+- `DeltaFileRecord.owed`; `delta_range_keys` answers `wait` with why `owed` until the owner's file reads confirmed,
+  then known as for any file.
+- The durable list's entry carries the kind (`"owed"` on disk, only on such an entry; `DeltaListEntry.owed`). Its
+  `unconfirmed` is true, so an older list reader waits on it as on any unconfirmed file; the confirmation is the file's
+  own mark.
+
+**Upgrade (expand only):** an older reader ignores both fields and reads the record as before (a reset naming no file,
+keys unknown, or its rows): it never waits on, or opens, a file not yet written. An older source is handed neither
+and records the change naming no file.
+
 ### core, epoch: a keys-only change file, so a change known only by its keys names a file
 
 **New:** a keys-only delta file: the keys a change moved, and the prefixes it cleared, without their rows ("these keys
