@@ -2164,6 +2164,10 @@ class _OwnDeltaSaves:
         self._awaiting_record: tuple[str, ...] = ()
         #: files whose record said nothing landed while their request was still in flight here
         self._heard_nothing: frozenset[str] = frozenset()
+        #: each (file, epoch) of a record heard here that names the file unconfirmed and says nothing of its load
+        #: landed, oldest first, the newest :data:`_OWN_ORPHANS_HELD` kept: what this process's fold lets go of
+        #: (:attr:`records_landed_nothing`), whoever saved the file
+        self._records_landed_nothing: tuple[tuple[str, str], ...] = ()
 
     def saving(self, tables: Collection[str], write_id: str) -> list[str]:
         """note the files a write is about to save, one a table: in flight until its commit settles.
@@ -2223,18 +2227,28 @@ class _OwnDeltaSaves:
             return
         self.orphaned(names)
 
-    def record_landed_nothing(self, name: str) -> bool:
+    def record_landed_nothing(self, name: str, *, epoch: str | None = None) -> bool:
         """a record naming ``name`` unconfirmed says nothing of its load landed (none committed, no COMMIT in doubt):
         a file this process kept for that record (:meth:`settled`'s ``nothing_landed``) is an orphan now, for its
         fold's sweep; one still in flight is, once settled so. No record can need its rows: a copy applies nothing for
         such a record, and the writer's confirm of it writes the file empty, reading nothing of it. Any other file
         (another process's, or one this process does not hold) is left alone. Called on the event loop.
 
+        With ``epoch`` (the record's), the record is kept for this process's fold too
+        (:attr:`records_landed_nothing`), whoever saved the file: a writer restarted while the load still ran left the
+        file waiting to be confirmed (its walk read the load's intent record as the newest), and no copy asks for a
+        record saying nothing landed, so nothing else would ever let it go.
+
         :param name: the file, under the root
         :ptype name: str
+        :param epoch: the record's epoch; None keeps no record for the fold
+        :ptype epoch: str | None
         :return: whether it is an orphan now
         :rtype: bool
         """
+        if epoch is not None and (name, epoch) not in self._records_landed_nothing:
+            heard = (*self._records_landed_nothing, (name, epoch))
+            self._records_landed_nothing = heard[max(0, len(heard) - _OWN_ORPHANS_HELD) :]
         if name in self._awaiting_record:
             self._awaiting_record = tuple(held for held in self._awaiting_record if held != name)
             self.orphaned([name])
@@ -2269,6 +2283,17 @@ class _OwnDeltaSaves:
         :rtype: frozenset[str]
         """
         return self._in_flight
+
+    @property
+    def records_landed_nothing(self) -> tuple[tuple[str, str], ...]:
+        """each (file, epoch) of a record heard here naming the file unconfirmed and saying nothing of its load landed
+        (:meth:`record_landed_nothing`), oldest first: a fold lets go of such a file it holds waiting to be confirmed
+        at an older record (``DeltaFolds``).
+
+        :return: the records' files and epochs
+        :rtype: tuple[tuple[str, str], ...]
+        """
+        return self._records_landed_nothing
 
     @property
     def orphans(self) -> tuple[str, ...]:

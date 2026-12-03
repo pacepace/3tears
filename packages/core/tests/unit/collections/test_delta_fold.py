@@ -1821,6 +1821,99 @@ async def test_a_restarted_writer_never_holds_open_a_stopped_load_that_landed_no
     await writer.folds.close()
 
 
+class _GenerationsAsOf:
+    """a writer's generation source as its start read it: ``table`` at ``token`` (read before a later record of it
+    landed), every other table as ``source`` answers."""
+
+    def __init__(self, source: EpochGenerationSource, table: str, token: str) -> None:
+        self.source, self.table, self.token = source, table, token
+
+    async def current(self, table_name: str) -> str:
+        return self.token if table_name == self.table else await self.source.current(table_name)
+
+    async def advance(self, table_name: str) -> str | None:
+        raise AssertionError("a start advances nothing")
+
+
+@pytest.mark.parametrize("heard_first", [False, True], ids=["relearn_first", "record_heard_first"])
+async def test_a_writer_restarted_mid_load_lets_go_of_the_load_once_its_record_says_nothing_landed(
+    tmp_path: Path, workers: ProcessWorkers, monkeypatch: pytest.MonkeyPatch, heard_first: bool
+) -> None:
+    """Flips if a writer restarted while a hub load was still running (its intent record the newest at the start's
+    walk, so the file is left out waiting to be confirmed) keeps holding the file open once the hub's record says the
+    load stopped with nothing landed (0 committed, no COMMIT in doubt). No copy asks for such a record, so the writer's
+    confirm never comes: every full listed the file open for ever and the states it reaches were never marked current
+    (sweep F10's hold). The writer's own registry hears the record, before or after the start's walk, and the fold lets
+    the file go; a later restart in a new process holds nothing either."""
+    bus = FakeNatsClient()
+    source, reader = EpochGenerationSource(bus), EpochGenerationReader(bus)
+    await source.advance_with_change("votes", [ChangedRow(ids=["TX", "0"])])
+    await source.advance_with_change("runs", [ChangedRow(ids=["TX", "pres", "1"])])
+    l3, folds = _l3(), _folds(tmp_path, workers)
+    await folds.start(l3, source, changes=reader, version=12)
+    loads = _Writer(tmp_path, _votes_schema(), folds)
+    loads.version = 13
+    loaded = loads.save(_votes("TX", range(1000, 1008), 2))
+    # the hub's load begins: its intent record names the file unconfirmed, beside its own beat; the writer restarts
+    intent = await source.advance_with_change(
+        "votes",
+        None,
+        prefixes=[{"state": "TX"}],
+        unconfirmed_delta_file=loaded,
+        unconfirmed_writer="write-ledger.platform.hub-1",
+    )
+    await folds.close()
+    registry = CollectionRegistry()
+
+    async def stopped_with_nothing_landed() -> None:
+        """the hub's record of the stopped load, heard by the writer process's own registry."""
+        token = await source.advance_with_change(
+            "votes",
+            None,
+            prefixes=[{"state": "TX"}],
+            unconfirmed_delta_file=loaded,
+            unconfirmed_outcome=dict(_NOTHING_LANDED),
+        )
+        record = await reader.change("votes", token)
+        assert record is not None and record.load_outcome is not None and record.load_outcome.nothing_landed
+        await registry.apply_epoch_change(record)
+
+    folds = loads.folds = _folds(tmp_path, workers)
+    if heard_first:
+        # heard while the start ran: its walk read votes' generation before the hub's record landed
+        await stopped_with_nothing_landed()
+        assert await folds.start(l3, _GenerationsAsOf(source, "votes", intent), changes=reader, version=14) == ()
+    else:
+        assert await folds.start(l3, source, changes=reader, version=14) == ()
+        await stopped_with_nothing_landed()
+
+    async def current_with_nothing_open(version: int) -> None:
+        """a later commit of another state, a copy asking for every state: the full lists nothing of the stopped load
+        open, and every part, TX's too (the state the load's file reaches), is marked current to that commit."""
+        loads.version = version
+        file = loads.save(_votes("GA", range(version, version + 1), 5))
+        token = await source.advance_with_change("votes", [ChangedRow(ids=["GA", str(version)])], delta_file=file)
+        assert folds.fold_states("votes", frozenset({EVERY_STATE}))
+        folds.committed({"votes": file}, {"votes": token}, version=version, in_flight_from=None)
+        await folds.wait()
+        manifest = current_full_manifest(tmp_path)
+        assert manifest is not None
+        assert loaded not in manifest.tables["votes"].open, "nothing of the stopped load landed: nothing held open"
+        assert await _versions(tmp_path, "votes") == {token}, "every state of votes is marked current"
+        assert loaded not in folds.unfolded, "never folded: its rows never reached L3"
+        assert not {row["geo_id"] for row in _held(tmp_path, "votes")} & set(range(1000, 1008))
+
+    await current_with_nothing_open(15)
+    await folds.close()
+    # another restart, in a new process: its own saves know nothing of the load; the walk reads the hub's record
+    monkeypatch.setattr(delta_fold, "OWN_DELTA_SAVES", type(OWN_DELTA_SAVES)())
+    folds = loads.folds = _folds(tmp_path, workers)
+    assert await folds.start(l3, source, changes=reader, version=16) == ()
+    await current_with_nothing_open(17)
+    assert l3.statements == Counter({"votes": 1, "runs": 1}), "the first start's reads alone: no recovery"
+    await folds.close()
+
+
 # --- a folded table keyed without its state (decision 27: the state in a row column its markers carry) ----------
 
 
