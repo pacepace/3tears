@@ -3680,7 +3680,9 @@ def apply_job(context: JobContext, plan: ApplyPlan) -> _Outcome:
         rows += sum(change.rows.num_rows for change in settled.values())
         if plan.hooks is not None:
             applied = _applied_tables(plan, version, tables, files, settled, after, view, result)
+            began = time.monotonic()
             derived = _derived(plan.hooks.derive(applied))
+            hooked = time.monotonic()
             pages_derived = [(p.kind, p.table, p.rows) for p in derived.pages if p.table not in settled]
             replaced = frozenset(derived.whole) - frozenset(settled)
             if pages_derived or replaced:
@@ -3696,6 +3698,21 @@ def apply_job(context: JobContext, plan: ApplyPlan) -> _Outcome:
                 rows += sum(change.rows.num_rows for change in more.values())
             # held in the result for the let-go's own publish after this one, never a part of this version
             let_go = tuple((table, result.hold(gone)) for table, gone in _let_go_by_table(tables, derived.let_go))
+            # WHY (cobalt prod 2026-12-03): a whole newest-first step's apply ran ~60 s after its settle hooks returned
+            # and no line timed it; this one does, beside the hooks' own seconds
+            log.info(
+                "a change's derived pages applied after its settle hooks",
+                extra={
+                    "extra_data": {
+                        "version": version,
+                        "hooks_seconds": round(hooked - began, 3),
+                        "pages_seconds": round(time.monotonic() - hooked, 3),
+                        "pages": len(pages_derived),
+                        "page_rows": sum(page.num_rows for _kind, _table, page in pages_derived),
+                        "replaced": sorted(replaced),
+                    }
+                },
+            )
         due = _pack_due(tables, files, result)
     parts, staged = _settled_parts(base, view.swaps, result.parts)
     return _Outcome(

@@ -31,7 +31,9 @@ import numpy as np  # noqa: E402
 
 import threetears.core.collections.copy_follower as copy_follower  # noqa: E402
 from packages.core.tests.copy_workers_support import COPY_WORKERS  # noqa: E402
+from packages.core.tests.unit.collections import copy_hooks  # noqa: E402
 from threetears.core.collections import CollectionRegistry  # noqa: E402
+from threetears.core.collections.copy_parts import PartRule  # noqa: E402
 from threetears.core.collections.copy_follower import CopyFollower, FollowedTable, PartialStamp  # noqa: E402
 from threetears.core.collections.epoch_change import EpochChange, EpochWalk, walk_by_count  # noqa: E402
 from threetears.core.collections.schema_backed import (  # noqa: E402
@@ -255,10 +257,10 @@ class _Steps(logging.Handler):
 
 
 class _World:
-    def __init__(self, volume: Path) -> None:
+    def __init__(self, volume: Path, shared: SharedCopy | None = None) -> None:
         self.volume = volume
         self.l3, self.log, self.lock = _L3(), _Log(), _Scopes()
-        self.shared = SharedCopy(list(_TABLES))
+        self.shared = SharedCopy(list(_TABLES)) if shared is None else shared
         registry = CollectionRegistry()
         for table in _TABLES:
             registry.follow_generation(table.name)
@@ -400,6 +402,50 @@ async def test_a_start_loads_each_states_newest_runs_first_then_works_back_by_ti
                 f"{table.name}: older runs arrived out of time order: {list(zip(arrived, minutes, strict=True))}"
             )
             assert len(arrived) + len(_newest_runs(table)) == len(whole[table.name])
+
+
+async def test_a_start_from_the_volume_derives_nothing_until_the_one_whole_settle_after_it(
+    _volume: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Flips if a start from the volume runs a change's settle hooks while it applies its tables (whole, newest first,
+    or a back fill step), or ends without exactly one whole settle after it. Why (cobalt prod 2026-12-03, a reports pod
+    13.5 min to start): six whole newest-first steps at 64-68 s each re-derived 46 states' pages, never served, that
+    the whole settle after the start derives again."""
+    said = _volume / "hooks-said"
+    shared = SharedCopy(
+        list(_TABLES),
+        derived={copy_hooks.TABLE_ROWS: (copy_hooks.TABLE_ROWS_SCHEMA, PartRule(copy_hooks.TABLE_ROWS, ("state",)))},
+        hooks=copy_hooks.CountedTableRows(path=str(said), sources=tuple(table.name for table in _TABLES)),
+        preload=(copy_hooks.__name__,),
+    )
+
+    def runs() -> list[str]:
+        return said.read_text(encoding="utf-8").split() if said.exists() else []
+
+    async with _World(_volume, shared=shared) as world:
+        backend = shared.copy.backend
+        assert world.steps.rows, "the start staged no step"
+        assert runs() == [], f"the start's applies ran the settle hooks: {runs()}"
+        assert shared.rows(copy_hooks.TABLE_ROWS) == []
+        assert backend.whole_settle_due
+        settles: list[str] = []
+        settle_whole = backend.settle_whole
+
+        async def counted() -> Any:
+            settles.append("asked")
+            return await settle_whole()
+
+        monkeypatch.setattr(backend, "settle_whole", counted)
+        for _ in range(200):
+            caught = await world.follower.catch_up()
+            if world.caught_up(caught) and not backend.whole_settle_due:
+                break
+        assert world.caught_up(caught)
+        assert settles == ["asked"]
+        assert runs() == ["whole"], f"settle hooks run other than the one whole settle: {runs()}"
+        assert not backend.whole_settle_due
+        hows = {how for *_rest, how in shared.rows(copy_hooks.TABLE_ROWS)}
+        assert hows == {"whole"}
 
 
 def _swept_lsf(volume: Path) -> None:

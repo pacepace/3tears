@@ -1730,6 +1730,7 @@ class VolumeFulls:
         :return: the plan; None when a part's runs are not ranges of it (the table loads whole)
         :raises FileNotFoundError: when a part is not on the volume
         """
+        began = time.monotonic()
         plans: list[Any] = []  # function-local: a plan a part (a state), never a row
         for part in entry.parts:
             found = await self.part_plan(table, part, part_runs)
@@ -1740,7 +1741,20 @@ class VolumeFulls:
                 )
                 return None
             plans.append(found)
-        return pa.concat_tables(plans) if plans else START_PLAN_SCHEMA.empty_table()
+        plan = pa.concat_tables(plans) if plans else START_PLAN_SCHEMA.empty_table()
+        # WHY (cobalt prod 2026-12-03): lsf_projections' plan was inferred at 57 s, no line marking its end
+        log.info(
+            "a start planned a per-run table's runs",
+            extra={
+                "extra_data": {
+                    "table": table.name,
+                    "parts": len(entry.parts),
+                    "runs": plan.num_rows,
+                    "seconds": round(time.monotonic() - began, 3),
+                }
+            },
+        )
+        return plan
 
     async def part_plan(
         self,

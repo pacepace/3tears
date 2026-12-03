@@ -4624,7 +4624,16 @@ class CopyFollower:
             self._beating = asyncio.create_task(self._keep_beating(self._beats), name="copy beat")
         self.register()
         if self._fulls is not None:
-            whole = await self._start_from_volume(self._fulls)
+            # a start from the volume is never whole (_start_from_volume): settles deferred BEFORE its first apply, as
+            # the back fill's are. WHY (cobalt prod 2026-12-03, a reports pod 13.5 min to start): deferred only after
+            # the start, six whole newest-first steps at 64-68 s each re-derived 46 states' pages, never served, that
+            # the whole settle after the start derives again. The follower's due flag is set once the start ends (a
+            # start that failed part way too: its applies derived nothing), so only a pass after it asks that settle.
+            due = isinstance(self._backend, _SettlesWhole) and self._backend.defer_settles_until_whole()
+            try:
+                whole = await self._start_from_volume(self._fulls)
+            finally:
+                self._whole_settle = due
         elif self._checkpoints is None:
             await self.warm()
             whole = False
