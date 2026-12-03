@@ -144,7 +144,7 @@ from threetears.core.collections.delta_files import (
     TableDelta,
     check_delta_scope,
 )
-from threetears.core.collections.delta_keep import DeltaKeepRule
+from threetears.core.collections.delta_keep import DeltaKeepRule, KeepNewestUnits
 from threetears.core.collections.epoch_change import RESET_REASON, EpochChange, WholeReach, records_changes
 from threetears.core.collections.flush import FlushStrategy
 from threetears.core.collections.l2_order import L2_EPOCH_COLUMN, L2_ORDER_COLUMNS, L2_REVISION_COLUMN
@@ -1466,6 +1466,12 @@ class TableSchema:
         process as its name); None keeps every row. Read only for a table that opts in (:attr:`delta_files`): the
         same rule the table's copy keeps by, so a full holds what a copy holds (``docs/design-pod-delta-files.md``,
         decision 13)
+    :cvar delta_keep_units: the same rule declared as data
+        (:class:`~threetears.core.collections.delta_keep.KeepNewestUnits`: each group keeps its units at the newest
+        order value), beside :attr:`delta_keep`, never with it. The fold applies it as it applies a code rule, and the
+        table's copy keeps each group's held units beside it (``FollowedTable.held_units``), so a writer can name the
+        units it stops keeping as copy-only drops. Checked against the key, the columns and :attr:`delta_state_scope`
+        where declared
     :cvar delta_scope: for a table that opts in to delta files and whose key does not name a row's state (AP results,
         keyed by the race, ``office_key``, with the state in ``join_state_code``), the row column holding the state: a
         delete marker carries the key alone otherwise, and fulls are cut per state, so each of the table's deletes
@@ -1572,6 +1578,9 @@ class TableSchema:
     # the rows of each state a full of the table keeps at a fold (threetears.core.collections.delta_fold); a class,
     # compared and hashed by its name like every other field, so the schema stays a value
     delta_keep: type[DeltaKeepRule] | None = None
+    # the same, declared as data (threetears.core.collections.delta_keep.KeepNewestUnits): each group keeps its units
+    # at the newest order value. Beside delta_keep, never with it: a table keeps by one rule
+    delta_keep_units: KeepNewestUnits | None = None
     # the row column a delete marker carries the row's state in, for a table whose key does not name it (decision 27):
     # the table's declared state column (DeclaredScope), the one a local copy's state read is pinned by
     delta_scope: Annotated[str | None, DeclaredScope] = None
@@ -1636,6 +1645,16 @@ class TableSchema:
             self._check_delta_scope(pk_cols)
         if self.delta_state_scope is not None:
             self._check_delta_state_scope(pk_cols)
+        if self.delta_keep_units is not None:
+            if self.delta_keep is not None:
+                raise ValueError(f"{self.name}: a table keeps by one rule: delta_keep or delta_keep_units, not both")
+            # refused where it is declared: a unit off the key's lead, a column neither held nor computed, a scoped
+            # table's unit or group without its state
+            self.delta_keep_units.checked_against(
+                pk_cols,
+                frozenset(column.name for column in self.columns),
+                None if self.delta_state_scope is None else self.delta_state_scope[0],
+            )
         # coerce partition columns to immutable so callers do not have
         # to declare both flags. partition columns identify the slot a
         # row belongs to; mutating the value would corrupt the partition
