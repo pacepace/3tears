@@ -105,6 +105,7 @@ from threetears.core.exceptions import (
     DataLayerUnavailableError,
     DataVersionNotReadyError,
     DataVersionSupersededError,
+    LoadCountMismatchError,
 )
 from threetears.core.namespaces import PLURAL_PREFIX_AGENT, build_namespace_name
 from threetears.core.security.delegated_token import L3_DOOR
@@ -1582,7 +1583,8 @@ class NatsProxyL3Backend:
             lane's name or comes without ``write_version``
         :raises asyncpg.UniqueViolationError: when a row names a key the table already holds
         :raises DataLayerUnavailableError: if the broker refuses or does not answer (a hub before lanes, for a lane's
-            load), or answers a count other than the files'
+            load); :class:`~threetears.core.exceptions.LoadCountMismatchError` (one) if it answers a count other than
+            the files', carrying each file's declared and committed rows
         """
         if lane is not None:
             lane_record(lane)
@@ -1657,8 +1659,12 @@ class NatsProxyL3Backend:
         result = _load_result(response)
         expected = sum(file.rows for file in files)
         if result.row_count != expected:
-            raise DataLayerUnavailableError(
-                f"L3 load_files of {table!r} answered {result.row_count} rows; its files hold {expected}"
+            # each file's counts on the error, so the files that landed whole are told apart from the ones in question
+            raise LoadCountMismatchError(
+                f"L3 load_files of {table!r} answered {result.row_count} rows; its files hold {expected}",
+                declared=tuple(file.rows for file in files),
+                committed=answer.files or (),
+                rows=result.row_count,
             )
         return result
 

@@ -20,6 +20,7 @@ __all__ = [
     "InvalidL2ScopeError",
     "L2EpochRegressedError",
     "L2WriteRefusedError",
+    "LoadCountMismatchError",
     "L2ScopeError",
     "L2ScopeNotConfiguredError",
     "SchemaTenantUnknownError",
@@ -133,6 +134,41 @@ class DataLayerUnavailableError(Exception):
 
     def __init__(self, message: str) -> None:
         super().__init__(message)
+
+
+class LoadCountMismatchError(DataLayerUnavailableError):
+    """Raised when the broker answers a load request a success whose rows are not its files' rows.
+
+    Carries each file's count, the declared and the committed, so a caller can tell the files that landed whole from
+    the ones whose rows are in question (sweep row R21, 2026-12-03), rather than the request as one failure. A
+    :class:`DataLayerUnavailableError`, as before, so every caller catching that still catches it.
+
+    :ivar declared: each file's rows as the request declared them, in request order
+    :ivar committed: each file's rows the broker answered it committed, in request order (empty when it named none)
+    :ivar rows: every file's rows the broker answered it committed
+    """
+
+    def __init__(self, message: str, *, declared: tuple[int, ...], committed: tuple[int, ...], rows: int) -> None:
+        super().__init__(message)
+        self.declared = declared
+        self.committed = committed
+        self.rows = rows
+
+    @property
+    def files_in_question(self) -> tuple[int, ...]:
+        """the request's files (by index) whose committed rows are not their declared rows, or every file when the
+        answer named no file's.
+
+        :return: the files' indexes
+        :rtype: tuple[int, ...]
+        """
+        if len(self.committed) != len(self.declared):
+            return tuple(range(len(self.declared)))
+        return tuple(
+            index
+            for index, (declared, committed) in enumerate(zip(self.declared, self.committed, strict=True))
+            if declared != committed
+        )
 
 
 class DataVersionSupersededError(DataLayerUnavailableError):

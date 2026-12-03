@@ -58,7 +58,7 @@ from threetears.core.collections.schema_backed import (
     Column,
     TableSchema,
 )
-from threetears.core.exceptions import DataLayerUnavailableError
+from threetears.core.exceptions import DataLayerUnavailableError, LoadCountMismatchError
 from threetears.core.testing.l1_tables import TEST_L1_TABLE
 
 SCHEMA = TableSchema(
@@ -355,6 +355,18 @@ async def test_a_reply_counting_other_than_the_files_hold_is_refused() -> None:
     broker = _Broker(_ok(row_count=119_999))
     with pytest.raises(DataLayerUnavailableError, match="answered 119999 rows; its files hold 120000"):
         await _load(broker.proxy())
+
+
+async def test_a_reply_counting_other_than_the_files_hold_names_each_file_s_counts_on_its_error() -> None:
+    """Flips if a count mismatch reaches the caller as a bare failure of the whole request: it carries each file's
+    declared and committed rows, so the files that landed whole are told from the one in question (sweep row R21)."""
+    broker = _Broker(
+        _ok(row_count=119_999, files=[{"index": 0, "rows_loaded": 119_999}, {"index": 1, "rows_loaded": 0}])
+    )
+    with pytest.raises(LoadCountMismatchError) as raised:
+        await _load(broker.proxy())
+    assert (raised.value.declared, raised.value.committed, raised.value.rows) == ((120_000, 0), (119_999, 0), 119_999)
+    assert raised.value.files_in_question == (0,)
 
 
 @pytest.mark.parametrize(
