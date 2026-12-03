@@ -200,7 +200,8 @@ from threetears.core.collections.delta_files import (
 )
 from threetears.core.collections.complete_copy import DEFAULT_PAGE_SIZE
 from threetears.core.collections.delta_copy_beats import CopyPositionsReader
-from threetears.core.collections.copy_follower import RETRY_WAITS, typed_text
+from threetears.core.collections.copy_follower import typed_text
+from threetears.core.collections.retry_waits import RETRY_WAITS
 from threetears.core.collections.copy_parts import PartRule
 from threetears.core.collections.shared_copy import AppliedTables, ColumnHooks
 from threetears.core.ddl.row_epoch import GONE_COLUMN
@@ -435,7 +436,7 @@ _RecoveryWhy = Literal["log_lost", "new_incarnation", "file_lost"]
 
 #: the wait before a failed fold round is tried again, the same round from the volume with its files kept: doubled
 #: each failure in a row from the first, up to the second (seconds). The copy follower's own pass retry
-#: (:data:`~threetears.core.collections.copy_follower.RETRY_WAITS`, 1 s to 60 s): a fault that clears is folded within
+#: (:data:`~threetears.core.collections.retry_waits.RETRY_WAITS`, 1 s to 60 s): a fault that clears is folded within
 #: a second, and one that lasts costs a volume-only round a minute, no L3 read. A commit told meanwhile only joins
 #: the round tried after the wait, never ends it: every commit pokes the rounds, so under a steady flow of commits a
 #: failing round was tried again at once, commit after commit, each a worker round and an ERROR with its traceback,

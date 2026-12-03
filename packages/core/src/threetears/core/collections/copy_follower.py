@@ -190,6 +190,7 @@ from threetears.core.collections.epoch_change import EVERY_STATE, EpochChangeRea
 from threetears.core.collections.copy_full_wait import RECOVERED_WHYS, FullWait, ReloadWhy, merged_wait
 from threetears.core.collections.generation import split_generation_token
 from threetears.core.collections.registry import UNCONFIRMED_FILE_WAIT, CacheInvalidationMessage, WantedFile
+from threetears.core.collections.retry_waits import RETRY_WAITS
 from threetears.core.collections.scope_epochs import ScopeEpochs
 from threetears.core.collections.whole_reloads import (
     LOST_LOG,
@@ -325,10 +326,6 @@ _BEHIND_SINCE = gauge(
 
 #: consecutive failed passes after which the follower says FAILING (it keeps trying, at the longest wait)
 FAILING_AFTER: Final = 5
-
-#: the wait before a failed pass is tried again: doubled each failure from the first, up to the second (seconds)
-RETRY_WAITS: Final = (1.0, 60.0)
-
 
 #: passes that only relabelled the copy: nothing heard or staged, the writer's stamp moved. Such a pass relabels the
 #: change the copy already holds in place and asks the backend for no apply (see ``CopyFollower._relabel``)
