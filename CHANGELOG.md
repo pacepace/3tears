@@ -6,6 +6,25 @@ packages (bumped in lock-step).
 
 ## Unreleased
 
+### core: the shared test vectors ship in the wheel, one owner each
+
+**New:** `threetears.core.testing.shared_vectors`, package data in the `3tears` wheel: `item_access_cases.json` (a
+cache route granted per item, the every-scope part; `threetears.core.http_cache`) and `file_set_clears_vectors.json`
+(file set versions that clear key prefixes; `FileSetWriter.write_version(cleared=)`), each with a `format` number
+(both 1; `VECTORS_FORMATS`). `load_vectors(name)` answers a file parsed and refuses a format it does not know;
+`vectors_bytes(name)` answers its exact bytes, what a consumer's copy must equal. `python -m
+threetears.core.testing.shared_vectors write|check DIR [NAME ...]` writes the files out of the installed package for
+a consumer whose tests cannot import Python (the hub's edge Worker, the SDK's browser packages), or exits 1 naming
+every copy under `DIR` that is missing or differs. The module docstring documents each file's shape.
+
+**Changed:** the two files moved out of `packages/core/tests/unit` (where no installed 3tears carried them, so the hub
+and the SDK each kept a copy nothing held equal to 3tears' on a released wheel). The 3tears tests read them from the
+package and still run every case through 3tears' own code: `test_item_access.py` (and now fails on a group it does
+not run), `test_file_set_clears.py` (which writes the clears file with `--write-vectors` and checks, every run, that
+the writer still writes those files and they apply to `expected`). The clears vectors gain a sixth case: an empty
+table first in a full and a version that only clears, each stream one batch of no row. A test builds the wheel and
+reads every file from it.
+
 ### core: a call that runs several worker jobs and raises carries every job's cost
 
 **Fixed:** `delta_list.delta_list_position` (up to three jobs) and `delta_list.delta_file_ranges_at` over several

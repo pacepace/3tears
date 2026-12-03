@@ -1,12 +1,12 @@
 """a cache route granted per item as well as per scope, and the every-scope part: the contract the hub and the edge share.
 
-Every case in ``item_access_cases.json`` runs here; the hub and the edge Worker are to run the same file.
+Every case in the shared vectors ``item_access_cases`` (shipped in the wheel, :mod:`threetears.core.testing.shared_vectors`)
+runs here, through :mod:`threetears.core.http_cache` where 3tears answers the group; the hub and the edge Worker run the
+same file, written out of the installed package.
 """
 
 from __future__ import annotations
 
-import json
-from pathlib import Path
 from typing import Any
 
 import pytest
@@ -27,8 +27,9 @@ from threetears.core.http_cache import (
     split_gated_scope,
     template_item_param,
 )
+from threetears.core.testing.shared_vectors import load_vectors
 
-_CASES: dict[str, Any] = json.loads((Path(__file__).parent / "item_access_cases.json").read_text(encoding="utf-8"))
+_CASES: dict[str, Any] = load_vectors("item_access_cases")
 
 #: the edge's scope check as the Worker's ``scopePermitted`` and the hub's ``scope_permitted`` spell it,
 #: unchanged: the every-scope part must be enforced by it as it stands
@@ -69,6 +70,12 @@ def _old_match(template: str, path: str) -> dict[str, str] | None:
                 bound = None
                 break
     return bound
+
+
+def test_every_group_in_the_file_is_run_here() -> None:
+    """a group added to the file without a test here would ship unchecked"""
+    run = {"old_matcher_cases", "item_cases", "claim_cases", "claim_refusals", "grant_cases", "scope_cases"}
+    assert set(_CASES) == {"format", "about", "old_matcher", "items_claim", "every_scope_part", *run}
 
 
 def test_the_cases_name_the_constants_as_spelled() -> None:
