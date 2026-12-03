@@ -4957,8 +4957,8 @@ def _run_job(
     # place first, and the pool judges the worker by what it holds after that (_release_private's why); one under the
     # bound is judged by its peak, which is under it
     peak = watch.peak()
-    held = _release_private() if private_limit is not None and peak > private_limit else peak
-    return value, error, peak, held, os.getpid(), (after_hits - hits, after_misses - misses)
+    holds = _release_private() if private_limit is not None and peak > private_limit else peak
+    return value, error, peak, holds, os.getpid(), (after_hits - hits, after_misses - misses)
 
 
 def _spawned() -> int:
