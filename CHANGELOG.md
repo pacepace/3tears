@@ -689,6 +689,16 @@ key; no order to rely on. `with_entry` and `without_entry` keep one a `HashedMap
 **Removed:** `frozen_state.logged()` (no caller outside 3tears). A map read by range is a `SortedMap`, one read a key
 at a time a `HashedMap`.
 
+### mcp: the grant cache's read marks are held only while a read they order is in flight
+
+**Fixed:** `LocalGrantAuthorizer` kept, per grant, the number its newest keyed read landed at (so a slower read that
+started earlier cannot put back what a newer one found) until the next fill, which comes only at the cold start and a
+whole-table change: one mark a grant ever changed, revoked ones included, growing for as long as grants changed. A mark
+now goes as soon as no read in flight (a keyed read or a fill) started before it: none while nothing is in flight, at
+most one a keyed read landed since the oldest read in flight otherwise. 50,000 keyed changes over 3,000 grants with no
+fill held 3,000 marks before and none at rest now, at most one batch's while one read of it was held open. Every
+ordering holds as before. **Added:** `LocalGrantAuthorizer.read_marks_held`, the count. Nothing for a consumer to change.
+
 ### ci: pull requests into `release/0.96.x` run the checks
 
 **Changed:** `ci.yml` runs on pull requests into `release/0.96.x`, the 0.96 maintenance line cut from v0.96.5, and

@@ -347,8 +347,8 @@ class SortedMap[K, V](Mapping[K, V]):
     :func:`with_entry` and :func:`without_entry` keep one a ``SortedMap``; :meth:`items_from` reads a range.
 
     Why: a map replaced whole on every change copies every key a change (the hub measured about 8 ms a key added to a
-    standing set of 100,000 rows, design-connection-fence-off-the-loop O8a). The log-structured map beside it
-    (:class:`_LoggedMap`, a stack of dict chunks merged while no larger, each at most 4,096 keys) copied a bounded number a
+    standing set of 100,000 rows, design-connection-fence-off-the-loop O8a). The log-structured map once beside it
+    (``_LoggedMap``, a stack of dict chunks merged while no larger, each at most 4,096 keys) copied a bounded number a
     change, but its chunks of 4,096 never merged again: over 100,000 keys, 200,000 random sets and unsets left it 50
     chunks and 271,990 stored slots for 125,224 live keys, both growing for as long as it changed (2026-12-03).
     """
