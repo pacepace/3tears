@@ -156,6 +156,7 @@ __all__ = [
     "EpochChangeReader",
     "EpochLogExtent",
     "EpochLogNewest",
+    "LIST_NOT_STARTED",
     "LOG_RESTORING",
     "OWED_WAIT",
     "UNCONFIRMED_WAIT",
@@ -207,6 +208,13 @@ _OWED_KINDS: Final[frozenset[str]] = frozenset({OWED_CLEARED, OWED_KEYS})
 #: reader's (:class:`LogRestoring`): a wait, never final. When the keeper's restore is whole its label lands, and the same
 #: read then carries the reader onto the new log (``delta_list.delta_file_ranges_at``) or says why it cannot
 LOG_RESTORING: Final = "log_restoring"
+
+#: the reason a range read by list position (``delta_list.delta_file_ranges_at``, ``delta_list.delta_list_position``)
+#: answers when the table's writer keeps a durable list of it but has not begun the list of the reader's log
+#: incarnation yet (its first round under that log not run: a full's cut made before it): a wait, never final. The
+#: writer begins it at its next round, and the same read then gives the range. Told apart from ``no_list`` (the table no
+#: writer has ever listed: final) by the table's list directory, by name (``delta_list``, "No list yet")
+LIST_NOT_STARTED: Final = "list_not_started"
 
 #: the reason :func:`delta_range_keys` waits at a record naming a file its table's owner owes
 #: (:attr:`DeltaFileRecord.owed`) and has not written yet: a wait, never final. The owner writes it marked confirmed,
@@ -1259,10 +1267,12 @@ class DeltaRangeKeys:
     :ivar outcome: ``known``: every key the range moved is in its files' rows and prefixes, so a change sized to them
         is the whole change; ``unknown``: some are not (the reader starts again from a full of the table); ``wait``: a
         record names its file unconfirmed and nothing has confirmed or superseded it yet, so no reader may pass it; or
-        the reader's log is still being restored (:data:`LOG_RESTORING`). A wait's ``why`` is always one of
+        the reader's log is still being restored (:data:`LOG_RESTORING`); or the writer has not begun the table's list
+        of the reader's log yet (:data:`LIST_NOT_STARTED`). A wait's ``why`` is always one of :data:`LIST_NOT_STARTED`,
         :data:`LOG_RESTORING`, :data:`OWED_WAIT` and :data:`UNCONFIRMED_WAIT`, never a bare literal
     :ivar why: what decided it (``aged_out``, ``incomplete``, ``reset``, ``no_file``, ``file_unread``,
-        ``recreated_partial``, ``unnamed_reach``, ``unconfirmed``, ``owed``, ``log_restoring``); None when known.
+        ``recreated_partial``, ``unnamed_reach``, ``unconfirmed``, ``owed``, ``log_restoring``,
+        ``list_not_started``); None when known.
         ``recreated`` is no longer
         answered (plan T8): a recreated file names its commit's keys
     :ivar token: the epoch whose record decided it; None when known, or when the range itself did
@@ -1283,6 +1293,8 @@ def delta_range_keys(span: DeltaFileRange, reads: Mapping[str, DeltaKeyRows]) ->
     - the range is ``incomplete`` because the reader's log is still being restored under a new incarnation
       (:data:`LOG_RESTORING`): wait, why ``log_restoring``; the read carries the reader over once the restore's label
       lands;
+    - the range is ``incomplete`` because the table's writer has not begun its list of the reader's log yet
+      (:data:`LIST_NOT_STARTED`): wait, why ``list_not_started``; the writer's next round begins it;
     - the range is otherwise not ``complete`` (``aged_out``, ``incomplete``): unknown, a record may be missing;
     - a record superseded within the range (a load's intent, :attr:`DeltaFileRecord.superseded`) is skipped: the later
       record naming its file carries it; quiet-time cleanup's (:attr:`DeltaFileRecord.cleanup`) is skipped: it moves
@@ -1331,6 +1343,10 @@ def delta_range_keys(span: DeltaFileRange, reads: Mapping[str, DeltaKeyRows]) ->
             # the reader's log is being put back under a new incarnation: once labelled, the same range read carries
             # the reader onto it (delta_list), so this is a wait, never unknown
             return DeltaRangeKeys(outcome="wait", why=LOG_RESTORING, token=span.first_missing)
+        if span.reason == LIST_NOT_STARTED:
+            # the writer lists the table and has not begun this log's list: its next round does, and the same range
+            # read then gives the range (delta_list), so this is a wait, never unknown
+            return DeltaRangeKeys(outcome="wait", why=LIST_NOT_STARTED, token=span.first_missing)
         return DeltaRangeKeys(outcome="unknown", why=span.outcome)
     for record in span.records:
         if record.superseded or record.cleanup:

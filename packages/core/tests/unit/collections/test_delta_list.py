@@ -50,6 +50,7 @@ from threetears.core.collections.delta_list import (  # noqa: E402
     thin_delta_list_job,
 )
 from threetears.core.collections.epoch_change import (  # noqa: E402
+    LIST_NOT_STARTED,
     LOG_RESTORING,
     OWED_WAIT,
     ChangedRow,
@@ -560,6 +561,71 @@ async def test_adopting_a_position_says_the_blocks_it_opened_one_and_a_halving_w
     assert (none.reason, none.blocks_read) == ("no_list", 1)
 
 
+class _TailNotYet(_Log):
+    """the log's tail past the list, its record at ``missing`` not in the log yet (``record_missing``, the walk's
+    passing reason) until ``landed``."""
+
+    def __init__(self, missing: int) -> None:
+        super().__init__()
+        self.missing = missing
+        self.landed = False
+
+    async def changes_after(self, table_name: str, after: str, upto: str) -> EpochWalk:
+        self.walks += 1
+        low, high = int(after.rpartition(":")[2]), int(upto.rpartition(":")[2])
+        if not self.landed and low < self.missing <= high:
+            return EpochWalk(changes=(), complete=False, first_missing=f"{_INC}:{self.missing}")
+        found = tuple(
+            record for seq, record in sorted(self.records.items()) if low < seq <= high and record.table == table_name
+        )
+        return EpochWalk(changes=found, complete=True)
+
+
+async def test_a_range_stopped_by_a_wait_carries_what_it_listed_so_each_block_is_opened_once(
+    tmp_path: Path, workers: ProcessWorkers
+) -> None:
+    """Flips if a range cut short by a passing reason drops the entries it listed before the stop: the caller then
+    reads the same blocks again to take the keys before the stop, so a wait opens the list's blocks twice. Night size: a
+    list of 1,000,000 records, a reader 4 records behind its newest, its copy one record further, that record not in
+    the log yet. The wait's answer holds the 4 records, complete, and where the reader stands after them; the pass after
+    the record lands reads on from there and reads that record alone. Blocks opened across the wait and the following
+    pass are the blocks each read's range spans, never a block read twice for one range. Only the blocks a read by
+    position can reach are on disk (1,000,000 records' list is 7,813 blocks): any other open is an absent block,
+    counted. Counted, never timed."""
+    newest, behind = 1_000_000, 4
+    first_block = (newest - _BLOCK) // _BLOCK
+    entries = [
+        (k, f"{_INC}:{2 * k}", f"{_T}/v{k}.arrow", False, False, False, False, False, False, 10**15, None, None)
+        for k in range(first_block * _BLOCK, newest + 1)
+    ]
+    _write(tmp_path, entries)
+    log = _TailNotYet(missing=2 * newest + 2)
+    log.seq = 2 * newest + 2
+    log.records[2 * newest + 2] = EpochChange(
+        table=_T, token=f"{_INC}:{2 * newest + 2}", rows=[ChangedRow(ids=["TX", "1"])], delta_file=f"{_T}/vlast.arrow"
+    )
+    start = DeltaListPosition(f"{_INC}:{2 * (newest - behind)}", newest - behind)
+    upto = f"{_INC}:{2 * newest + 2}"
+    spans = {(k + 1) // _BLOCK for k in range(start.position, newest)}  # the blocks holding the listed part
+
+    waiting = await _at(log, tmp_path, workers, start, upto)
+    assert (waiting.span.outcome, waiting.span.reason, waiting.reached) == ("incomplete", "record_missing", None)
+    held = waiting.held
+    assert held is not None, "the wait carries the records it listed before the stop"
+    assert held.span.outcome == "complete" and held.span.upto == f"{_INC}:{2 * newest + 1}"
+    assert [r.position for r in held.span.records] == list(range(newest - behind + 1, newest + 1))
+    assert held.reached == DeltaListPosition(f"{_INC}:{2 * newest + 1}", newest)
+    assert waiting.blocks_read == len(spans), "the listed part's blocks, once, not again to take its keys"
+
+    log.landed = True
+    following = await _at(log, tmp_path, workers, held.reached, upto)
+    assert following.span.outcome == "complete" and following.held is None
+    assert [(r.position, r.token) for r in following.span.records] == [(newest + 1, upto)], "rows read = rows changed"
+    assert following.reached == DeltaListPosition(upto, newest + 1)
+    assert following.blocks_read == 1, "the one block holding the reader's next place"
+    assert waiting.blocks_read + following.blocks_read == len(spans) + 1
+
+
 # --- adopting a position ---------------------------------------------------------------------------------------------
 
 
@@ -593,6 +659,40 @@ async def test_a_token_only_position_is_adopted_from_the_list_by_name_or_counted
     late = tmp_path / "late"
     _write(late, [delta_list_entry(1, log.records[11])], starts_after=tokens[4])
     assert (await delta_list_position(log, late, _T, tokens[1], workers=workers)).reason == "before_list"
+
+
+async def test_a_list_its_writer_has_not_begun_is_a_wait_and_a_table_no_writer_lists_is_no_list(
+    tmp_path: Path, workers: ProcessWorkers
+) -> None:
+    """Flips if a token-only cut of a table whose writer keeps lists, under an incarnation whose list the writer has not
+    begun yet (its first round not run), is answered ``no_list`` (final: the keys unknown, a reload cause) rather than
+    its own wait (``list_not_started``, which ``delta_range_keys`` answers ``wait``); or a table no writer has ever
+    listed (no list of any incarnation, its delta files alone on the volume) is answered anything but ``no_list``; or
+    the same read does not give the range once the writer begins the list. Told apart by name: the table's list
+    directory, which the writer makes at its first block and never removes."""
+    log = _Log()
+    tokens = [log.commit(_T, f"{_T}/v1-a{n}.arrow") for n in range(1, 5)]
+    cut = DeltaListPosition(tokens[0], 1)
+
+    (tmp_path / _T).mkdir()  # the table's delta files are on the volume; no writer has ever listed it
+    never = await _at(log, tmp_path, workers, cut, tokens[3])
+    assert (never.span.outcome, never.span.reason) == ("incomplete", "no_list")
+    assert delta_range_keys(never.span, {}).outcome == "unknown"
+    assert (await delta_list_position(log, tmp_path, _T, tokens[0], workers=workers)).reason == "no_list"
+
+    append_delta_list_job(str(tmp_path), _T, "before", "before:0", ())  # the writer lists it: a former log's list
+    waiting = await _at(log, tmp_path, workers, cut, tokens[3])
+    assert (waiting.span.outcome, waiting.span.reason, waiting.reached) == ("incomplete", LIST_NOT_STARTED, None)
+    keys = delta_range_keys(waiting.span, {})
+    assert (keys.outcome, keys.why) == ("wait", LIST_NOT_STARTED)
+    adopt = await delta_list_position(log, tmp_path, _T, tokens[0], workers=workers)
+    assert (adopt.position, adopt.reason, adopt.blocks_read) == (None, LIST_NOT_STARTED, 1)
+
+    _write(tmp_path, [])  # the writer's first round under this log: the list starts at the log's front
+    begun = await _at(log, tmp_path, workers, cut, tokens[3])
+    assert begun.span.outcome == "complete" and [r.token for r in begun.span.records] == tokens[1:]
+    adopted = await delta_list_position(log, tmp_path, _T, tokens[0], workers=workers)
+    assert adopted.position == DeltaListPosition(tokens[0], 1)
 
 
 # --- the writer ------------------------------------------------------------------------------------------------------
