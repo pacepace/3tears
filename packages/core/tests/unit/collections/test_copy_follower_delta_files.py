@@ -302,9 +302,11 @@ class _Log:
         delta_file: str | None = None,
         unconfirmed_delta_file: str | None = None,
         unconfirmed_writer: str | None = None,
+        unconfirmed_outcome: Mapping[str, Any] | None = None,
     ) -> str:
         """the writer's own advance (a load, a key-prefix delete), recorded as its broker would: its reach and its file,
-        a failed load request's named unconfirmed, a load's intent beside its loading writer's beat key."""
+        a failed load request's named unconfirmed (beside its outcome when the hub names it), a load's intent beside
+        its loading writer's beat key."""
         token = await self.advance(table_name)
         self.records[token] = EpochChange(
             table=table_name,
@@ -316,6 +318,7 @@ class _Log:
             delta_file=delta_file if unconfirmed_delta_file is None else unconfirmed_delta_file,
             delta_file_unconfirmed=unconfirmed_delta_file is not None,
             unconfirmed_writer=unconfirmed_writer,
+            unconfirmed_outcome=dict(unconfirmed_outcome) if unconfirmed_outcome is not None else None,
         )
         return token
 
@@ -2269,3 +2272,81 @@ async def test_a_writer_given_no_beats_never_confirms_an_intent_the_hub_has_not_
     await asyncio.wait_for(_until(lambda: answers.count("pending") >= 2), timeout=5)
     assert writer_l3.statements == 0 and not read_delta_file_keys(_volume / file).confirmed
     follower.stop()
+
+
+# --- a stopped load known to have landed nothing (sweep rows H2 and F1, 2026-12-03) -----------------------------------
+
+#: the hub's outcome of a load that stopped in its first file's first transaction: nothing committed, nothing in doubt
+_NOTHING_LANDED = {
+    "rows_committed": 0,
+    "whole_files": 0,
+    "stopped_file": 0,
+    "stopped_file_rows": 0,
+    "rows_in_doubt": 0,
+    "not_started_from": 1,
+}
+
+
+@pytest.mark.parametrize("file_kept", [True, False], ids=["file_on_volume", "file_swept"])
+async def test_a_stopped_load_that_landed_nothing_is_confirmed_empty_with_no_l3_read(
+    _volume: Path, monkeypatch: pytest.MonkeyPatch, file_kept: bool
+) -> None:
+    """Flips if the writer confirms a stopped load whose record says nothing landed (0 committed, no COMMIT in doubt) by
+    reading the request's keys from L3 (cobalt prod 2026-12-03: every key of the request read back for 0 rows), if a
+    swept file sends the table to a recovery by key, or if the copy applies the request's own rows (L3 never took them).
+    The writer writes the file again empty and confirmed, reading nothing from L3, and tells its fold; the copy is
+    current, having read nothing from L3."""
+    monkeypatch.setattr(copy_follower, "FILE_POLL_SECONDS", 0.01, raising=False)
+    answers, folds = list[str](), _Confirmed()
+    world, writer_l3, _ = _intent_world(None, answers, folds)
+    l3, log, lock, backend, follower = world
+    await _warmed(world)
+    held = _copy(backend)
+    file = _load_file(_volume, "stopped", [_row("VA", 100, 1, "new", _LATER), _row("VA", 101, 2, "new", _LATER)])
+    if not file_kept:
+        (_volume / file).unlink()
+    stopped = await log.advance_with_change(
+        _TABLE, None, prefixes=[{"state": "VA"}], unconfirmed_delta_file=file, unconfirmed_outcome=_NOTHING_LANDED
+    )
+    lock.commit("state:VA")
+
+    await follower.catch_up()
+    await asyncio.wait_for(_until(lambda: not follower.status().waiting_for_file), timeout=5)
+    assert await follower.catch_up()
+
+    assert writer_l3.statements == 0, "the writer read nothing from L3: nothing of the request landed"
+    assert l3.statements == 0, "a copy never reads a failed load request's rows from L3"
+    assert _copy(backend) == held and await _same_now(backend, l3), "nothing of the request's file applied"
+    assert read_delta_file_keys(_volume / file).confirmed
+    assert read_delta_file(_volume / file).changes == []
+    assert answers[-1] == "recreated" and folds.told == [(_TABLE, file, stopped)]
+
+
+async def test_a_stopped_load_with_a_commit_in_doubt_is_still_confirmed_from_l3(
+    _volume: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Flips if an outcome naming rows in doubt (a COMMIT sent and failed, its rows in L3 or not) is confirmed without
+    reading L3: a row that landed would be missed by every copy."""
+    monkeypatch.setattr(copy_follower, "FILE_POLL_SECONDS", 0.01, raising=False)
+    answers, folds = list[str](), _Confirmed()
+    world, writer_l3, _ = _intent_world(None, answers, folds)
+    l3, log, lock, backend, follower = world
+    await _warmed(world)
+    sent = [_row("VA", 100, 1, "new", _LATER), _row("VA", 101, 2, "new", _LATER)]
+    file = _load_file(_volume, "doubt", sent)
+    l3.insert(sent)  # the COMMIT in doubt did land
+    await log.advance_with_change(
+        _TABLE,
+        None,
+        prefixes=[{"state": "VA"}],
+        unconfirmed_delta_file=file,
+        unconfirmed_outcome={**_NOTHING_LANDED, "rows_in_doubt": 2},
+    )
+    lock.commit("state:VA")
+
+    await follower.catch_up()
+    await asyncio.wait_for(_until(lambda: not follower.status().waiting_for_file), timeout=5)
+    assert await follower.catch_up()
+
+    assert writer_l3.statements == 1, "the writer read the request's keys from L3 by key, once"
+    assert await _same_now(backend, l3), "the copy holds the rows that landed"
