@@ -478,6 +478,34 @@ class TestEveryWriterMarksOrder:
             await lane.close()
             await backend.close()
 
+    async def test_a_let_go_marks_the_part_it_rewrites(self, store: SharedArrowStore) -> None:
+        """``_let_go_job``: a hook's let-go rewrites the part holding the rows let go, its other rows kept in their
+        order, in a publish of its own after the change's; the rewritten part says it is in key order and is."""
+        gone = (("VA", "00001", 3), ("VA", "00002", 4))
+        backend = SharedCopyBackend(
+            store,
+            {"votes": SCHEMA},
+            {"votes": BY_STATE},
+            hooks=copy_hooks.LetsGo("votes", _KEY, gone),
+            preload=(copy_hooks.__name__,),
+        )
+        try:
+            rows = pa.concat_tables([_state_rows("VA", 500), _state_rows("NC", 50)])
+            applied = await backend.apply([ChangePage(ROWS, "votes", _shuffled(rows))])
+            assert applied.let_go is not None and applied.let_go.version is not None
+            assert applied.let_go.parts == {"votes": {"VA": True}}
+            assert applied.let_go.rows == {"votes": 2}
+            current = store.current
+            assert current is not None and current.name == applied.let_go.version
+            assert _marks(store, "votes") == {"NC": True, "VA": True} == _ordered(store, "votes", _KEY)
+            read = keyed_version_rows(
+                store.root, current.name, BY_STATE, _keys(_key("VA", 103), _key("VA", 104), _key("VA", 204))
+            )
+            assert read.rows["votes"].to_pylist() == [104]
+            assert read.absent.num_rows == 2
+        finally:
+            await backend.close()
+
     async def test_a_tier_merge_marks_its_part_when_its_tiers_ascend(self, store: SharedArrowStore) -> None:
         """``_merge_job`` (a policy's merge) and its boundary judgement: tiers by run, the key's run before its
         candidate, merged in run order, are in key order."""
