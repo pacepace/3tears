@@ -23,6 +23,8 @@ from __future__ import annotations
 
 import asyncio
 import dataclasses
+import errno
+import os
 import threading
 import time
 from collections.abc import Callable, Iterator, Sequence
@@ -3333,6 +3335,53 @@ async def test_a_staged_file_gone_before_the_apply_forgets_only_its_table(_volum
     assert _OTHER in pending  # its change is read again
     assert _PLAIN not in pending  # its stage is kept
     assert set(_stage_names(_PLAIN)) <= set(copy.staged_stages())
+
+
+async def test_a_staged_file_the_volume_cannot_look_up_keeps_every_stage_and_fails_the_pass(
+    _volume: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Flips if a copy whose apply met a missing file takes a staged file for gone when the volume fails its lookup
+    (EIO: an outage, not an answer), forgetting that table's stage to read its change again: only a lookup answering
+    "no such file" is gone. Here the apply answers its file missing while the volume answers EIO for it, still there:
+    the pass fails (the copy's doubling wait follows, run), every stage is kept, nothing is read again, and once the
+    volume heals the next pass applies the stages it kept."""
+    world = _World(_volume, shared=True)
+    await world.started()
+    world.write(_PLAIN, [("VA", 0, 91)])
+    world.write(_OTHER, [("VA", 1, 92)])
+    copy = world.backend
+    real = copy.apply_staged
+    calls = {"n": 0}
+    (file,) = [change.delta_file for (table, _), change in world.log.records.items() if table == _OTHER]
+    assert file is not None
+    unreachable = str(_volume / file)
+
+    async def missing(changes: Sequence[StagedChange], *, mark: int | None = None) -> int:
+        calls["n"] += 1
+        if calls["n"] == 1:
+            # the apply worker met tallies' file missing (the volume flickered): the file is still there
+            raise FileNotFoundError(errno.ENOENT, "No such file or directory", unreachable)
+        return int(await real(changes, mark=mark))
+
+    real_stat = os.stat
+
+    def stat(path: Any, *args: Any, **kwargs: Any) -> os.stat_result:
+        if os.fspath(path) == unreachable:
+            raise OSError(errno.EIO, "Input/output error", unreachable)
+        return real_stat(path, *args, **kwargs)
+
+    copy.apply_staged = missing
+    with monkeypatch.context() as patched:
+        patched.setattr(os, "stat", stat)
+        with pytest.raises(OSError) as raised:
+            await world.follower.catch_up()
+    assert raised.value.errno == errno.EIO, f"the pass did not fail on the volume's error: {raised.value!r}"
+    assert world.follower.status().pending == {}, "a stage was forgotten and its change put back to be read again"
+    assert set(_stage_names(_OTHER)) | set(_stage_names(_PLAIN)) <= set(copy.staged_stages())
+    statements = dict(world.l3.statements)
+    assert await world.follower.catch_up()
+    assert world.same()
+    assert world.l3.statements == statements, "the healed pass read a change again"
 
 
 # --- 0.96.6's rolling upgrade: a copy of 0.96.6 beside a 0.96.5 writer ------------------------------------------------

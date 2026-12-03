@@ -191,6 +191,7 @@ from threetears.core.collections.copy_full_wait import RECOVERED_WHYS, FullWait,
 from threetears.core.collections.generation import split_generation_token
 from threetears.core.collections.registry import UNCONFIRMED_FILE_WAIT, CacheInvalidationMessage, WantedFile
 from threetears.core.collections.retry_waits import RETRY_WAITS
+from threetears.core.collections.volume_lookup import file_on_volume, files_on_volume
 from threetears.core.collections.scope_epochs import ScopeEpochs
 from threetears.core.collections.whole_reloads import (
     LOST_LOG,
@@ -5312,12 +5313,17 @@ class CopyFollower:
         :ptype exc: FileNotFoundError
         :return: nothing
         :rtype: None
+        :raises OSError: when the volume fails a part's lookup with anything but "not there": nothing is replanned
         """
         fulls = self._fulls
         assert fulls is not None  # noqa: S101 -- as _back_fill
         plan = self._backfill[name]
         files = pc.unique(plan.column("file")).to_pylist()  # one a part (a state), never a run
-        gone = [file for file in files if not await asyncio.to_thread((fulls.root / file).is_file)]
+        # gone only by the volume's answer (volume_lookup): a volume error raises, the plan is kept whole, and the pass
+        # fails into its doubling wait (run). Why: Path.is_file answers False on any OSError, so during a volume outage
+        # a part still on the volume was planned again from the current full
+        present = set(await asyncio.to_thread(files_on_volume, fulls.root, files))
+        gone = [file for file in files if file not in present]
         manifest = await asyncio.to_thread(current_full_manifest, fulls.root)
         entry = None if manifest is None else manifest.tables.get(name)
         kept = [plan.filter(pc.invert(pc.is_in(plan.column("file"), value_set=pa.array(gone, pa.string()))))]
@@ -7149,6 +7155,7 @@ class CopyFollower:
 
         :return: the tables
         :rtype: set[str]
+        :raises OSError: when the volume fails a file's lookup with anything but "not there": no stage is forgotten
         """
         root = delta_files_root()
         if root is None:
@@ -7156,7 +7163,10 @@ class CopyFollower:
         gone: set[str] = set()
         for name, files in self._staged_files.items():
             for file in sorted(files):
-                if not await asyncio.to_thread((root / file).is_file):
+                # gone only by the volume's answer (volume_lookup): a volume error raises, every stage is kept, and
+                # the pass fails into its doubling wait. Why: Path.is_file answers False on any OSError, so during a
+                # volume outage a stage whose file was still there was forgotten and its change read again
+                if not await asyncio.to_thread(file_on_volume, root / file):
                     gone.add(name)
                     break
         return gone

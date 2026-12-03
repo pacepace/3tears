@@ -16,7 +16,9 @@ column, loaded whole in the first step. Nothing is committed after the full, and
 from __future__ import annotations
 
 import asyncio
+import errno
 import logging
+import os
 from collections.abc import Iterator, Sequence
 from pathlib import Path
 from types import SimpleNamespace
@@ -468,16 +470,19 @@ def _swept_lsf(volume: Path, order: tuple[str, ...] = _LSF.key) -> None:
 
 
 class _Swept(logging.Handler):
-    """the back fill's lines saying it met a part a newer full swept."""
+    """the back fill's lines saying it met a part a newer full swept: each line's table, and the parts it took for
+    gone (the replan's line names them)."""
 
     def __init__(self) -> None:
         super().__init__()
         self.tables: list[str] = []
+        self.gone: list[str] = []
 
     def emit(self, record: logging.LogRecord) -> None:
         extra = getattr(record, "extra_data", None)
         if "a newer full swept" in record.getMessage() and isinstance(extra, dict):
             self.tables.append(str(extra.get("table")))
+            self.gone.extend(str(file) for file in extra.get("gone") or ())
 
 
 #: an older writer's order of ``lsf``'s rows: its runs interleave, so no run is one range of a part
@@ -526,6 +531,92 @@ async def test_a_back_fill_whose_parts_a_newer_full_swept_plans_again_and_ends_h
             for version in seen:
                 held = _run_rows(version["lsf"])
                 assert {run: held.get(run, 0) for run in newest} == newest, "a state's newest run was served partial"
+            for before, after in zip(seen, seen[1:], strict=False):
+                for table in _TABLES:
+                    lost = _keys(before[table.name], table) - _keys(after[table.name], table)
+                    assert not lost, f"{table.name}: {len(lost)} served rows went away between steps"
+    finally:
+        logger.removeHandler(swept)
+
+
+def _swept_one_state(volume: Path) -> tuple[str, list[str]]:
+    """a newer full that wrote ``lsf``'s parts again, and the sweep of only the first state's old part: the other
+    states' old parts stay on the volume (a copy's pin holds them). Blocking: on a thread.
+
+    :return: the swept part's file, and the old parts' files left on the volume
+    """
+    manifest = current_full_manifest(volume)
+    assert manifest is not None
+    old = manifest.tables[_LSF.name]
+    parts = tuple(
+        write_full_part(volume, _LSF.name, f"state:{_STATES[state]}", _lsf_rows(state), "inc:1", key=_LSF.key)
+        for state in range(len(_STATES))
+    )
+    publish_full_manifest(
+        volume, term=1, tables={**manifest.tables, _LSF.name: FullTable(version="inc:1", parts=parts)}
+    )
+    swept = next(part for part in old.parts if part.scope == f"state:{_STATES[0]}")
+    for file in swept.own_files():
+        (volume / file).unlink()
+    left = [file for part in old.parts if part is not swept for file in part.own_files()]
+    return swept.file, left
+
+
+async def test_a_back_fill_meeting_a_volume_error_on_a_part_s_lookup_keeps_its_plan_and_replans_nothing(
+    _volume: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Flips if a back fill that met a swept part takes a part for gone when the volume fails its lookup (EIO: an
+    outage, not an answer) and plans it again from the current full: only a lookup answering "no such file" is gone.
+    Here one state's old part is swept and the volume answers EIO for the other states' old parts, still there: the
+    passes that meet it fail (the copy's doubling wait follows, run), nothing is replanned, and once the volume heals the
+    back fill replans the swept part alone and ends holding every row, none taken away."""
+    swept = _Swept()
+    logger = logging.getLogger(copy_follower.__name__)
+    logger.addHandler(swept)
+    try:
+        async with _World(_volume) as world:
+            truth = {table.name: _truth(table.name) for table in _TABLES}
+            seen = [world.held()]
+            await world.follower.catch_up()
+            seen.append(world.held())
+            assert "back filling" in world.follower.status().detail, "the back fill ended before the sweep"
+            gone, left = await asyncio.to_thread(_swept_one_state, _volume)
+            unreachable = {str(_volume / file) for file in left}
+            real_stat = os.stat
+
+            def stat(path: Any, *args: Any, **kwargs: Any) -> os.stat_result:
+                # the copy's own lookups meet the outage; a part read in a worker process does not
+                if os.fspath(path) in unreachable:
+                    raise OSError(errno.EIO, "Input/output error", os.fspath(path))
+                return real_stat(path, *args, **kwargs)
+
+            failed: list[OSError] = []
+            with monkeypatch.context() as patched:
+                patched.setattr(os, "stat", stat)
+                for _ in range(200):
+                    try:
+                        caught = await world.follower.catch_up()
+                    except OSError as error:
+                        failed.append(error)
+                        break
+                    seen.append(world.held())
+                    if world.caught_up(caught):
+                        break
+                assert not set(swept.gone) - {gone}, (
+                    f"a part the volume could not look up was taken for gone and planned again: {swept.gone}"
+                )
+                assert failed and failed[0].errno == errno.EIO, "the outage's lookup did not fail the pass"
+            assert world.follower.status().failures == 1
+            for _ in range(200):
+                caught = await world.follower.catch_up()
+                seen.append(world.held())
+                if world.caught_up(caught):
+                    break
+            assert set(swept.gone) == {gone}, f"the healed back fill replanned other than the swept part: {swept.gone}"
+            for table in _TABLES:
+                assert _keys(seen[-1][table.name], table) == _keys(truth[table.name], table), (
+                    f"{table.name}: the back fill ended short of the full"
+                )
             for before, after in zip(seen, seen[1:], strict=False):
                 for table in _TABLES:
                     lost = _keys(before[table.name], table) - _keys(after[table.name], table)
