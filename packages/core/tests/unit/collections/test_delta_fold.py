@@ -208,8 +208,10 @@ class _Writer:
         written: Sequence[str] | None = None,
         deletes: Sequence[Sequence[Any]] = (),
         delete_scope: Any = None,
+        reset: bool = False,
     ) -> str:
-        """a commit's delta file, saved before the commit; not yet told to the fold."""
+        """a commit's delta file, saved before the commit; not yet told to the fold. ``reset``: the commit reset the
+        table first, its file the clear (the one empty prefix) and then its rows."""
         self.count += 1
         delta = TableDelta(
             name=self.schema.name,
@@ -217,6 +219,8 @@ class _Writer:
             key=tuple(self.schema.pk_columns),
             scope_column=self.schema.delta_scope,
         )
+        if reset:
+            delta.clears_table()
         key = set(self.schema.pk_columns)
         delta.rows(
             list(rows),
@@ -1576,6 +1580,71 @@ async def test_a_reset_record_met_by_a_restarted_writer_starts_the_table_fresh_n
     assert _rebuilds("reset") == fresh + 1 and _recoveries("log_lost") == recovered
     assert l3.statements == Counter({"votes": 1})
     assert _held(tmp_path, "votes") == _sorted(_votes("NC", range(4), 8))
+
+
+async def test_a_reset_naming_its_file_is_folded_from_it_never_published_empty_or_read(
+    tmp_path: Path, workers: ProcessWorkers
+) -> None:
+    """Flips if a reset whose file names the clear and its rows, told to the fold and then started fresh empty at its
+    own token (what a writer that reset the table does), loses the reset's rows (an empty full at the reset covering
+    the reset's own file), keeps a row from before it, or reads L3 (study of unknown keys, 2026-12-02, cause 2)."""
+    l3, generations = _l3(), _Generations({"votes": "inc:7", "runs": "inc:1"})
+    folds = _folds(tmp_path, workers)
+    await folds.start(l3, generations, changes=_Log(), version=5)
+    writer = _Writer(tmp_path, _runs_schema(_NewestRun), folds)
+    await writer.commit(_runs("TX", "pres", range(9, 10)))
+    await writer.commit(_runs("GA", "sen", range(5, 6)))
+    read_before = l3.statements["runs"]
+    # one run a race: the table keeps a race's newest run
+    reset_rows = _runs("NC", "gov", range(2, 3)) + _runs("NC", "sen", range(1, 2))
+    # the reset commits at inc:3, its record naming its file; the fold hears it, then the writer's own empty start
+    writer.tell(writer.save(reset_rows, reset=True))
+    folds.start_fresh("runs", why="reset", at="inc:3")
+    await folds.wait()
+    assert l3.statements["runs"] == read_before, "a table this writer reset was read from L3"
+    assert _held(tmp_path, "runs") == _sorted(reset_rows)
+    after = _runs("OH", "gov", range(1, 2))
+    await writer.commit(after)
+    assert _held(tmp_path, "runs") == _sorted(reset_rows + after)
+    assert l3.statements["runs"] == read_before
+    await folds.close()
+
+
+async def test_a_reset_naming_its_file_met_by_a_restarted_writer_is_folded_from_it_never_read_from_l3(
+    tmp_path: Path, workers: ProcessWorkers
+) -> None:
+    """Flips if a writer restarting past a reset whose record names its file (the clear and the rows after it) starts
+    the table fresh from L3 (a whole read of a table the file describes exactly), or folds the file over the old
+    rows rather than in their place."""
+    schema = _votes_schema()
+    writer = _writer(tmp_path, schema, workers)
+    log = _Log()
+    await writer.commit(_votes("TX", range(500), 1))
+    log.append("votes", "inc:1", writer.files[-1])
+    await writer.commit(_votes("TX", range(3), 2))
+    log.append("votes", "inc:2", writer.files[-1])
+    await writer.folds.close()
+    # a reset commits while no writer runs, its record naming its file
+    reset_rows = _votes("NC", range(4), 8)
+    reset = writer.save(reset_rows, reset=True)
+    log.records[("votes", "inc:3")] = EpochChange(
+        table="votes", token="inc:3", whole_table=True, reason=RESET_REASON, delta_file=reset
+    )
+    l3 = _L3({"votes": reset_rows}, {"votes": ("state", "geo_id")})
+    fresh = _rebuilds("reset")
+    writer.folds = DeltaFolds(
+        tmp_path, [FoldedTable.of(schema, scope=_SCOPE)], retention="delete", copies=NO_COPIES, workers=workers
+    )
+    await writer.folds.start(l3, _Generations({"votes": "inc:3"}), changes=log, version=6)
+    await writer.folds.wait()
+    after = _votes("OH", range(1), 9)
+    writer.version = 6
+    writer.tell(writer.save(after))
+    await writer.folds.wait()
+    await writer.folds.close()
+    assert _rebuilds("reset") == fresh
+    assert l3.statements == Counter()
+    assert _held(tmp_path, "votes") == _sorted(reset_rows + after)
 
 
 # --- a restarted writer re-learns its unfolded deltas (decision 24) ----------------------------------------------

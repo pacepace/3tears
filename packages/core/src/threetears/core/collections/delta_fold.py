@@ -712,13 +712,18 @@ def instant_key_columns(key: Sequence[str], kinds: Sequence[tuple[str, str]]) ->
     return frozenset(name for name, kind in kinds if name in key and kind == DATETIMETZ_TYPE)
 
 
-def _at_or_before(token: str, at: str) -> bool:
-    """whether a commit at ``token`` is at or before the reset at ``at``: an older incarnation's, or one of the same
-    incarnation counted no later. A token that does not parse is judged before (the reset covers it)."""
+def _before_reset(token: str, at: str) -> bool:
+    """whether a commit at ``token`` is before the reset at ``at``, so the table published empty at the reset covers
+    it: an older incarnation's, or one of the same incarnation counted earlier. A token that does not parse is judged
+    before (the reset covers it).
+
+    The reset's own commit is not covered: from 0.97 its delta file is the clear and the rows its transaction wrote
+    after it (study of unknown keys, 2026-12-02, cause 2), folded over the empty full like any commit after it. Judged
+    "at or before" (0.96), those rows were covered by an empty full and lost from it."""
     mine, reset = split_generation_token(token), split_generation_token(at)
     if mine is None or reset is None or mine[0] != reset[0]:
         return True
-    return mine[1] <= reset[1]
+    return mine[1] < reset[1]
 
 
 async def _no_pages() -> AsyncIterator[Any]:
@@ -1203,10 +1208,15 @@ class DeltaFolds:
                 # start's rounds end with (_advance_quiet), never left for a copy to wait on
                 continue
             walk = await changes.changes_after(name, f"{held[0]}:{low}", now)
-            resets = [change.token for change in walk.changes if change.whole_table and change.reason == RESET_REASON]
+            resets = [
+                change.token
+                for change in walk.changes
+                if change.whole_table and change.reason == RESET_REASON and change.delta_file is None
+            ]
             if resets:
-                # a reset's record names no delta file by design: the table starts fresh (decision 12), its rows read
-                # from L3 once, never recovered by key as a lost log
+                # a reset naming no delta file (an older writer's, or a table reset before 0.97): the table starts fresh
+                # (decision 12), its rows read from L3 once, never recovered by key as a lost log. A reset naming its
+                # file (the clear, then its rows) is re-learned below as any commit's and folded over the old parts
                 self._owe_fresh(name, "reset", detail=f"reset records {resets[:5]} since {held[0]}:{low}")
                 continue
             unnamed = [change.token for change in walk.changes if change.delta_file is None]
@@ -1267,6 +1277,10 @@ class DeltaFolds:
         migration, so its delta files and parts no longer hold it. Rebuilt from L3 under the writer's term before any
         round folds it again, its old files dropped (decision 12). Call it once the reset or the migration has
         committed; never waits.
+
+        With ``at``, this writer's own reset: published empty at it, never read from L3; and when the reset's own delta
+        file (from 0.97: the clear, then its rows) was told at ``at``, or is folded already, nothing is rebuilt or
+        published: the fold applies the reset from its file (:meth:`_reset_from_its_file`).
 
         :param table: the table
         :ptype table: str
@@ -1646,6 +1660,29 @@ class DeltaFolds:
         """
         told = {file for _, file, _ in self._queued} | {share[2] for share in self._pending}
         return tuple(sorted(OWN_DELTA_SAVES.in_flight | (told - covered)))
+
+    def _reset_from_its_file(self, table: str, at: str, current: FullManifest | None) -> bool:
+        """whether this writer's own reset of ``table`` at ``at`` is held by the reset's own delta file: told to the fold
+        at exactly the reset's generation (queued or a share not folded), or already folded (the current full's
+        version of the table at or past it). From 0.97 a reset's commit owes its file, the clear (the one empty prefix)
+        then the rows its transaction wrote (study of unknown keys, 2026-12-02, cause 2), and nothing else commits the
+        table at the reset's generation; a reset naming no file (an older writer's) has none there.
+
+        :param table: the table reset
+        :ptype table: str
+        :param at: the reset's own generation (:meth:`start_fresh`'s ``at``)
+        :ptype at: str
+        :param current: the current full, as the rebuild read it
+        :ptype current: FullManifest | None
+        :return: True when the reset is the fold's to apply from its file, nothing rebuilt or published empty
+        :rtype: bool
+        """
+        if any(name == table and token == at for name, _, token in (*self._queued, *self._taken)):
+            return True
+        if any(share[0] == table and share[3] == at for share in self._pending):
+            return True
+        held = current.tables.get(table) if current is not None else None
+        return held is not None and not _before_reset(held.version, at)
 
     def _published_one(self, table: str) -> None:
         """count a rebuild's or a recovery's publish, and name it to the :meth:`start` running.
@@ -2321,14 +2358,27 @@ class DeltaFolds:
                 # what was posted before the generation is read is judged covered by it; what comes after, not
                 self._drain()
                 at = self._empty_at.get(name) if why == "reset" else None
+                if at is not None and self._reset_from_its_file(name, at, current):
+                    # the reset's own file (its clear, then its rows) is told or already folded: it is the reset, and
+                    # the fold applies it as any commit, its clear replacing every part by name (_fold_state). An empty
+                    # full at the reset would claim the reset's generation without the rows its transaction wrote
+                    self._fresh = without_entry(self._fresh, name)
+                    self._empty_at = without_entry(self._empty_at, name)
+                    _REBUILDS.labels(table=name, why=why, outcome="from_file").inc()
+                    log.info(
+                        "a table this writer reset is folded from the reset's own delta file: nothing rebuilt",
+                        extra={"extra_data": {"table": name, "at": at}},
+                    )
+                    continue
                 if at is not None:
                     # the table holds nothing older than its reset: a file of no rows at the reset's generation, and
-                    # only the files at or before it covered (a commit after the reset stays open, folded over it)
+                    # only the files before it covered (the reset's own file, its clear and rows, and a commit after it
+                    # stay open, folded over it)
                     known[name] = frozenset(
                         file
                         for table_name, file, token in self._queued
-                        if table_name == name and _at_or_before(token, at)
-                    ) | {share[2] for share in self._pending if share[0] == name and _at_or_before(share[3], at)}
+                        if table_name == name and _before_reset(token, at)
+                    ) | {share[2] for share in self._pending if share[0] == name and _before_reset(share[3], at)}
                     asked[name] = self._asked.get(name, 0)
                     file, rows = await self._written_beside(self.tables[name], _no_pages())
                     empties.append((name, (file,), at, rows))
@@ -5028,7 +5078,18 @@ def _fold_state(
                 prefixes=tuple(_cleared_prefixes(delta)),
             )
         )
-    held = schema.empty_table() if part is None else _held_rows(root / part.file, table.columns).cast(schema)
+    # a delta clearing the whole table (a reset's file, the one empty prefix) leaves nothing of the part or of the deltas
+    # before it: the part is replaced by name, never read, and only the deltas from the clear on are folded (study of
+    # unknown keys, 2026-12-02, cause 2: the fold's work for a reset is its own rows, never the table's)
+    cleared_at = next(
+        (index for index in range(len(deltas) - 1, -1, -1) if any(not prefix for prefix in deltas[index].prefixes)),
+        None,
+    )
+    part_read = part
+    if cleared_at is not None:
+        deltas = deltas[cleared_at:]
+        part_read = None
+    held = schema.empty_table() if part_read is None else _held_rows(root / part_read.file, table.columns).cast(schema)
     version = shares[-1][3]
     if part is not None and not across:
         # refused across a reset: the part and the delta must be of one incarnation
