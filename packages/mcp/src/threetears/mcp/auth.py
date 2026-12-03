@@ -47,7 +47,7 @@ from threetears.observe import PeriodicTask, cancel_and_wait, contain, get_logge
 _GRANTS_IMPORT_ERROR: ImportError | None = None
 try:
     from threetears.core.collections.registry import CacheInvalidationMessage, CollectionRegistry
-    from threetears.core.frozen_state import logged, with_entry, without_entry
+    from threetears.core.frozen_state import hashed_map, with_entry, without_entry
     from threetears.epoch import GenerationReader, TableFollower, follow_tables
 except ImportError as _exc:  # NOSILENT: the grants extra is optional; LocalGrantAuthorizer names it
     _GRANTS_IMPORT_ERROR = _exc
@@ -535,12 +535,20 @@ class LocalGrantAuthorizer:
         # each grant by its key -> the (principal_id, permission) it gives, and how many grants
         # give each pair: two grants for two tools can give one permission, and revoking one of
         # them must not take the permission away. presence is the grant; absence is default-deny.
-        # each a read-only snapshot (decision 41), set a key at a time as a logged map (frozen_state.logged): the
-        # next snapshot shares the last one's chunks. WHY (2026-11-26): replaced whole (a dict copy a change), one
-        # walked change copied both maps -- 20,000 grants in the speed test: 1.9 ms against a bare keyed read's
-        # 0.2 ms, 12.7x (test_a_walked_change_applies_as_fast_as_a_bare_keyed_read); a logged map's set is ~3.5 us
-        self._grants: Mapping[UUID, tuple[UUID, str]] = logged()
-        self._held: Mapping[tuple[UUID, str], int] = logged()
+        # each a read-only snapshot (decision 41), set a key at a time as a hashed map (frozen_state.hashed_map, a
+        # persistent hash trie): a change makes anew its key's leaf and path and shares the rest. WHY (2026-11-26):
+        # replaced whole (a dict copy a change), one walked change copied both maps -- 20,000 grants in the speed
+        # test: 1.9 ms against a bare keyed read's 0.2 ms, 12.7x (test_a_walked_change_applies_as_fast_as_a_bare_keyed_read).
+        # WHY a hashed map (2026-12-03): the logged map before it kept every 4,096 changes as a chunk for ever, a leak
+        # for as long as grants changed; a sorted map (B-tree) bounds memory but compares the key at every level, and
+        # allows() runs up to one lookup a group and role on EVERY request. At 20,000 grants (CPU, median of 7 rounds
+        # run in turn in one process, host shared, load ~8 on 10 cores), logged -> hashed (sorted): allows() granted
+        # 0.49 -> 0.61 us (2.36), denied after 5 lookups 1.74 -> 2.28 us (12.69); a changed grant across both maps
+        # 24.9 -> 16.3 us (50.7); the whole fill, rows decoded and both maps built, 85.3 -> 38.3 ms (84.7), one turn of
+        # the serving loop (start(), and a whole-table change's task), far under the loop-stall guard's 250 ms.
+        # Guarded by test_auth's test_a_grant_check_at_20000_grants_reads_a_bounded_path (counted)
+        self._grants: Mapping[UUID, tuple[UUID, str]] = hashed_map()
+        self._held: Mapping[tuple[UUID, str], int] = hashed_map()
         # reads (a fill's, a key's) overlap, so each is numbered when it STARTS. a read lands only
         # when nothing that started later has already landed for what it read, and clears what is
         # owed only when it started after the failure that owed it: otherwise a slow read that
@@ -552,8 +560,8 @@ class LocalGrantAuthorizer:
         self._fill_failed_generation = 0
         self._fill_owed = False
         # per grant: the newest keyed read landed, and a failed one still owed
-        self._key_landed: Mapping[UUID, int] = logged()
-        self._keys_owed: Mapping[UUID, int] = logged()
+        self._key_landed: Mapping[UUID, int] = hashed_map()
+        self._keys_owed: Mapping[UUID, int] = hashed_map()
         # the keyed reads (and a whole-table change's fill) the registry's synchronous callbacks
         # started, held so stop() can end them
         self._reads: frozenset[asyncio.Task[None]] = frozenset()
@@ -902,10 +910,10 @@ class LocalGrantAuthorizer:
         counts: dict[tuple[UUID, str], int] = {}
         for held in filled.values():
             counts[held] = counts.get(held, 0) + 1
-        self._grants = logged(filled)
-        self._held = logged(counts)
-        self._key_landed = logged((key, at) for key, at in self._key_landed.items() if at > generation)
-        self._keys_owed = logged((key, at) for key, at in self._keys_owed.items() if at > generation)
+        self._grants = hashed_map(filled)
+        self._held = hashed_map(counts)
+        self._key_landed = hashed_map((key, at) for key, at in self._key_landed.items() if at > generation)
+        self._keys_owed = hashed_map((key, at) for key, at in self._keys_owed.items() if at > generation)
         self._filled_generation = generation
         if generation > self._fill_failed_generation:
             self._fill_owed = False
