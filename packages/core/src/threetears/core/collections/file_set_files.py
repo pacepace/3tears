@@ -37,6 +37,33 @@ input, the last is the newest. A rewritten old row of sequence data (a race call
 snapshot) is a row whose key the base holds, so it replaces that row where it stands. The only difference between the
 kinds is order: a sequence's rows are written in its order column's order, a newest-value table's in its key's.
 
+**A cleared prefix: every key starting with these values is gone.** A version may say, per table, that every row whose
+key starts with given values (the key's first ``k`` columns, ``k`` from one to the whole key; ``arrow_keys``'
+``checked_prefixes`` form, one prefix a row) is deleted: a change that removed a key range whose keys are no longer in
+the writer's copy, so it cannot list them as delete markers. It is written as one small stream per prefix width before
+the table's rows stream, ``{table: <name>, clears: "true"}`` in its schema metadata, its columns the key's first ``k``
+columns typed as declared, one prefix a row, sorted, each once (:data:`_CLEARS_METADATA`). The empty prefix (no
+column: every row of the table, a reset whose rows written after it follow in the same version) is a stream of no
+column and no row, ``{table, clears: "all"}`` (:data:`_CLEARS_ALL`), and is then the table's only clear. The file's
+rows stream is unchanged. **A file's clears apply before its rows**, whatever their order in the file: a reader first
+drops every held row of the table under a prefix, then applies the rows and markers as ever (``merge.ts``'
+``applyChange``). Within one version the order is clears, then deletes, then upserts: a key the version both deletes
+and writes is written (its marker is not written, :func:`_delta_rows`). Folding two
+files (a bundle, a rebuilt full) keeps that meaning: the newer file's clears remove the older's rows and markers under
+them, the newer rows go over what is left, and the fold carries both files' clears (:func:`_folded`), so a bundle
+applied over a copy that already holds part of it still lands on the same rows. A clear costs the reader one walk of
+the table it names (each held row's leading key columns looked up once per prefix width); other tables are not read.
+
+**A file with clears is listed under a marked kind, so a reader that does not know clears refuses it.** A delta,
+bundle or second-level bundle carrying any clear is ``md``, ``mb1`` or ``mb2`` (:data:`_MARKED`), not ``d``, ``b1``,
+``b2``. Why: a reader from before clears would read the clears stream as the table (or skip it) and show rows that are
+gone. The SDK's ``files.ts`` refuses a listing with a kind it does not know, the whole cut (``reportFiles`` answers
+null, and the page stays on the rows it is served), and a ``live.json`` or record naming a marked file is written as
+format :data:`_MARKED_FORMAT`, which a 3tears writer from before clears refuses to read (``_read_json``), instead of
+bundling past the marked file. A chain with no clear is written exactly as before (format 1, the same bytes), and once
+a newer full is live the chain names no marked file and is format 1 again. A marked file is otherwise a delta of its
+level: it bundles, covers and counts toward the next full as its unmarked kind does (:data:`_LEVELS`).
+
 **Built by merging, never by re-querying.** A bundle is its deltas _combined; a new full is the previous full with the
 deltas since _combined and _applied, all read off the volume and merged in memory here, in the worker process. No
 database is read.
@@ -106,11 +133,12 @@ from threetears.core.utils.atomic_write import atomic_write_sync
 from threetears.observe import get_logger
 
 try:
+    import numpy as np
     import pyarrow as pa
     import pyarrow.compute as pc
     import pyarrow.ipc as pa_ipc
 
-    from threetears.core.arrow_keys import last_rows, rows_named, rows_not_named
+    from threetears.core.arrow_keys import checked_prefixes, distinct_keys, last_rows, rows_named, rows_not_named
 
     _PYARROW = True
 except ImportError:  # NOSILENT: the arrow extra is optional; a file set refuses without it, saying so
@@ -119,6 +147,7 @@ except ImportError:  # NOSILENT: the arrow extra is optional; a file set refuses
 __all__ = [
     "DATA_TIME_KEY",
     "DELETED_COLUMN",
+    "FILE_SET_KINDS",
     "FileSetPositions",
     "LentRows",
     "MergeKind",
@@ -194,8 +223,22 @@ _GZIP_SUFFIX: Final = ".gz"
 #: budgets do not need. Size is what a browser waits on and the edge holds; the time is the worker's, off the serving
 #: path. Scale: the 49 MB full measured in serving took 1.45 s to gzip at 6, so about 1.9 s at 7, in the worker.
 _GZIP_LEVEL: Final = 7
+#: the lead a delta's, bundle's or second-level bundle's kind takes when the file carries a cleared prefix: ``md``,
+#: ``mb1``, ``mb2`` (the module's "A file with clears is listed under a marked kind")
+_MARKED: Final = "m"
+#: each delta kind's level: a single's 0, a bundle's 1, a second-level bundle's 2, marked or not
+_LEVELS: Final = {"d": 0, "md": 0, "b1": 1, "mb1": 1, "b2": 2, "mb2": 2}
+#: every kind a file set's file may be, each a directory of its cut: what a server of the files may serve, and the
+#: SDK ``files.ts``' ``FileKind``
+FILE_SET_KINDS: Final = frozenset({"full", "first", *_LEVELS})
 #: a file's kind as it may become a directory, and a version as it may become a name
-_KINDS: Final = frozenset({"full", "first", "d", "b1", "b2"})
+_KINDS: Final = FILE_SET_KINDS
+#: the schema metadata key (and its value) a stream of a table's cleared key prefixes carries beside ``table``
+_CLEARS_METADATA: Final = "clears"
+_CLEARS_VALUE: Final = "true"
+#: the value it carries on the empty prefix's stream (no column, no row): every row of the table is cleared. Its own
+#: word, not a zero-column stream of one row, so no reader counts rows of a stream with no columns
+_CLEARS_ALL: Final = "all"
 #: a time block's kind and directory: ``times/<first>-<last>.json`` (:func:`_saved_times`)
 _TIMES: Final = "times"
 _JSON_SUFFIX: Final = ".json"
@@ -222,6 +265,10 @@ _TIME_FORMAT: Final = "%Y-%m-%dT%H:%M:%S.%fZ"
 _LIVE: Final = "live.json"
 #: a record's format, in each record and ``live.json``
 _RECORD_FORMAT: Final = 1
+#: the format of a record or ``live.json`` whose live chain names a marked file (a cleared prefix): a writer from
+#: before clears refuses it, never bundling or covering past a file it cannot read. Every other is format 1, as ever
+_MARKED_FORMAT: Final = 2
+_READ_FORMATS: Final = frozenset({_RECORD_FORMAT, _MARKED_FORMAT})
 
 #: how a table's files merge (``merge.ts``' ``MergeKind``)
 MergeKind = Literal["newest", "sequence"]
@@ -340,7 +387,8 @@ def file_set_gzip_path(root: Path, set_name: str, cut: str, kind: str, start: in
     :ptype set_name: str
     :param cut: the cut
     :ptype cut: str
-    :param kind: ``full``, ``first``, ``d``, ``b1`` or ``b2``; or ``times``, a time block, whose gzip is
+    :param kind: one of :data:`FILE_SET_KINDS` (``full``, ``first``, ``d``, ``b1``, ``b2`` and the marked ``md``,
+        ``mb1``, ``mb2``); or ``times``, a time block, whose gzip is
         ``times/<from>-<to>.json.gz`` (``from`` and ``to`` its first and last version)
     :ptype kind: str
     :param start: the file's ``from`` version, a number or a record's digits
@@ -350,7 +398,7 @@ def file_set_gzip_path(root: Path, set_name: str, cut: str, kind: str, start: in
     :return: the path
     :rtype: Path
     :raises ValueError: when the set is not one to four plain segments or the cut not one (:func:`file_set_dir`), the
-        kind is not one of the six, or a version is not a non-negative whole number
+        kind is not a file's (:data:`FILE_SET_KINDS`) or ``times``, or a version is not a non-negative whole number
     """
     directory = file_set_dir(root, set_name, cut)
     if kind not in _KINDS and kind != _TIMES:
@@ -419,7 +467,8 @@ def _deleted(rows: Any) -> Any:
 
 def _delta_rows(rows: Any, deletes: Any, rule: Any) -> Any:
     """one version's changes to a table as a delta's rows: each key's last row given (unmarked), then a marker for each
-    key deleted, typed as the table's delta schema. Blocking.
+    key deleted and not written, typed as the table's delta schema. A version's deletes apply before its upserts (after
+    its clears), so a key both deleted and written is written: its marker is left out. Blocking.
 
     :param rows: the rows written, the table's declared columns
     :ptype rows: pyarrow.Table | None
@@ -429,7 +478,6 @@ def _delta_rows(rows: Any, deletes: Any, rule: Any) -> Any:
     :ptype rule: _Rule
     :return: the rows, unordered (:func:`_ordered` before writing)
     :rtype: pyarrow.Table
-    :raises ValueError: when a key is both written and deleted
     """
     schema = rule.delta_schema
     names = [field.name for field in rule.full_schema]
@@ -442,8 +490,9 @@ def _delta_rows(rows: Any, deletes: Any, rule: Any) -> Any:
     if deletes is not None and deletes.num_rows:
         keys = deletes.select(list(rule.key)).cast(pa.schema([schema.field(name) for name in rule.key]))
         keys = keys.take(pa.array(last_rows(keys, rule.key), pa.int64()))
-        if written is not None and len(rows_named(keys, written, rule.key)):
-            raise ValueError(f"table {rule.name!r}: a key is both written and deleted in one version")
+        if written is not None:
+            # deletes, then upserts: a key the version also writes ends written
+            keys = keys.take(rows_not_named(keys, written, rule.key))
         columns = [
             keys.column(field.name) if field.name in rule.key else pa.nulls(keys.num_rows, field.type)
             for field in schema
@@ -473,19 +522,115 @@ def _combined(older: Any, newer: Any, rule: Any) -> Any:
     return pa.concat_tables([kept, newer])
 
 
-def _applied(full: Any, delta: Any, rule: Any) -> Any:
-    """a full with a delta applied: the delta's rows replace or add by key, its markers remove their keys' rows
-    (``merge.ts``' ``applyDelta``). Blocking.
+class _Change:
+    """one table's part of a delta or bundle: its rows and delete markers (the delta schema), and the key prefixes it
+    clears before them, by width (the key's first ``width`` columns; :func:`_prefixes_of`). Width 0 is the empty
+    prefix, every row cleared, and is then the only one (it holds every other). Worker-local, never shared.
+    """
+
+    __slots__ = ("clears", "rows")
+
+    def __init__(self, rows: Any, clears: dict[int, Any] | None = None) -> None:
+        self.rows = rows
+        self.clears: dict[int, Any] = {} if clears is None else clears
+
+
+def _prefix_schema(rule: Any, width: int) -> Any:
+    """a stream of cleared prefixes' columns: the key's first ``width`` columns, typed as the table declares them."""
+    return pa.schema([rule.delta_schema.field(name) for name in rule.key[:width]])
+
+
+def _prefixes_of(prefixes: Any, rule: Any, width: int) -> Any:
+    """prefixes of one width as a file holds them: each once, sorted by its columns in key order, one chunk a column,
+    so equal prefixes write equal bytes. Width 0, the empty prefix, is a table of no column and no row. Blocking."""
+    if width == 0:
+        return pa.schema([]).empty_table()
+    columns = list(rule.key[:width])
+    once = distinct_keys(prefixes.select(columns), columns)
+    if once.num_rows > 1:
+        once = once.take(pc.sort_indices(once, sort_keys=[(name, "ascending") for name in columns]))
+    schema = _prefix_schema(rule, width)
+    return pa.Table.from_arrays(
+        [once.column(name).cast(schema.field(name).type).combine_chunks() for name in columns], schema=schema
+    )
+
+
+def _cleared(given: Sequence[Any], rule: Any) -> dict[int, Any]:
+    """the key prefixes a version clears from a table, by width: each table given one width's prefixes, one a row
+    (``arrow_keys.checked_prefixes``' form: the key's first ``k`` columns, in any column order, cast to the declared
+    types). A table given with no column is the empty prefix: every row of the table cleared (a reset), which holds
+    every other prefix, so it is then the only one. Blocking.
+
+    :param given: the prefixes, each a ``pyarrow.Table``
+    :ptype given: Sequence[pyarrow.Table]
+    :param rule: the table's rule (:class:`_Rule`)
+    :ptype rule: _Rule
+    :return: width -> its prefixes, as a file holds them (:func:`_prefixes_of`); no entry for a width given none
+    :rtype: dict[int, pyarrow.Table]
+    :raises KeyPrefixError: when a table's columns are no leading slice of the key, or a value does not cast
+    :raises ValueError: when a prefix holds a null (no key does)
+    """
+    by_width: dict[int, list[Any]] = {}
+    for prefixes in given:
+        if not prefixes.num_columns:
+            return {0: _prefixes_of(prefixes, rule, 0)}
+        if not prefixes.num_rows:
+            continue
+        typed = checked_prefixes(prefixes, rule.key, rule.full_schema)
+        if any(column.null_count for column in typed.columns):
+            raise ValueError(f"table {rule.name!r}: a cleared prefix holds a null, which no key does")
+        by_width.setdefault(typed.num_columns, []).append(typed)
+    return {width: _prefixes_of(pa.concat_tables(parts), rule, width) for width, parts in sorted(by_width.items())}
+
+
+def _outside(rows: Any, clears: Mapping[int, Any], rule: Any) -> Any:
+    """``rows`` without every row under one of ``clears`` (a prefix's columns all equal to the row's leading key
+    columns). One lookup of the rows' leading key columns per width (``arrow_keys.rows_named``), no row a Python
+    object; the empty prefix (width 0) leaves none. Blocking."""
+    if not clears or not rows.num_rows:
+        return rows
+    if 0 in clears:
+        return rows.slice(0, 0)
+    kept = np.ones(rows.num_rows, dtype=bool)
+    for width, prefixes in clears.items():
+        kept[rows_named(rows, prefixes, rule.key[:width])] = False
+    return rows if kept.all() else rows.filter(pa.array(kept))
+
+
+def _folded(older: _Change, newer: _Change, rule: Any) -> _Change:
+    """two files' changes to a table, older then newer, as one (a bundle's, or the steps a full is rebuilt over).
+
+    The newer one's clears came after every row and marker of the older, so they remove those under them; then its
+    rows go over what is left, newer winning by key (:func:`_combined`). The fold clears both files' prefixes before
+    its rows: applied to what the older one started from, the older's clears still had to happen; applied over a copy
+    that already holds part of the fold (the planner's bundle that starts before the held version), clearing again and
+    putting back the fold's rows lands on the same rows. An empty prefix in either holds every other, so the fold's
+    clears are then it alone. Blocking.
+    """
+    clears = dict(older.clears)
+    for width, prefixes in newer.clears.items():
+        held = clears.get(width)
+        clears[width] = prefixes if held is None else _prefixes_of(pa.concat_tables([held, prefixes]), rule, width)
+    if 0 in clears:
+        clears = {0: clears[0]}
+    return _Change(_combined(_outside(older.rows, newer.clears, rule), newer.rows, rule), clears)
+
+
+def _applied(full: Any, change: _Change, rule: Any) -> Any:
+    """a full with a delta applied: its clears remove every row under them first, then its rows replace or add by key
+    and its markers remove their keys' rows (``merge.ts``' ``applyChange``). Blocking.
 
     :param full: the full's rows (full schema)
     :ptype full: pyarrow.Table
-    :param delta: the delta's rows (delta schema)
-    :ptype delta: pyarrow.Table
+    :param change: the delta's change to the table (delta schema)
+    :ptype change: _Change
     :param rule: the table's rule
     :ptype rule: _Rule
     :return: the full's rows, unordered, full schema
     :rtype: pyarrow.Table
     """
+    delta = change.rows
+    full = _outside(full, change.clears, rule)
     base = full.cast(pa.schema(list(rule.delta_schema)[:-1], metadata=rule.delta_schema.metadata))
     base = base.append_column(rule.delta_schema.field(DELETED_COLUMN), pa.repeat(False, base.num_rows))
     merged = _combined(base, delta, rule)
@@ -520,36 +665,110 @@ def _encoded(tables: Mapping[str, Any]) -> Any:
     :return: the bytes
     :rtype: pyarrow.Buffer
     """
+    return _encoded_streams([({_TABLE_METADATA: name}, tables[name]) for name in sorted(tables)])
+
+
+def _encoded_streams(streams: Sequence[tuple[Mapping[str, str], Any]]) -> Any:
+    """plain IPC streams laid end to end, each with its schema metadata exactly ``metadata``. Blocking."""
     sink = pa.BufferOutputStream()
-    for name in sorted(tables):
-        rows = tables[name]
-        schema = rows.schema.with_metadata({_TABLE_METADATA: name})
+    for metadata, rows in streams:
+        schema = rows.schema.with_metadata(dict(metadata))
         with pa_ipc.new_stream(sink, schema, options=pa_ipc.IpcWriteOptions(compression=None)) as writer:
             writer.write_table(rows.replace_schema_metadata(schema.metadata))
     return sink.getvalue()
 
 
-def _read_file(path: Path) -> dict[str, Any]:
-    """a file's tables, by the name each stream's schema gives. Blocking.
+def _encoded_changes(changes: Mapping[str, _Change]) -> Any:
+    """a delta's or bundle's bytes: per table, in name order, a stream of its cleared prefixes for each width (narrowest
+    first, ``{table, clears: "true"}``; the empty prefix ``{table, clears: "all"}``, no column), then its rows stream
+    (``{table}``). A file with no clear is :func:`_encoded`'s bytes
+    exactly, so a chain with none is written as it always was. Blocking.
 
-    :param path: the file
-    :ptype path: Path
-    :return: table -> its rows, as written
-    :rtype: dict[str, pyarrow.Table]
-    :raises ValueError: when a stream names no table
+    :param changes: table -> its change, rows ordered (:func:`_ordered`)
+    :ptype changes: Mapping[str, _Change]
+    :return: the bytes
+    :rtype: pyarrow.Buffer
+    """
+    streams: list[tuple[Mapping[str, str], Any]] = []
+    for name in sorted(changes):
+        change = changes[name]
+        for width in sorted(change.clears):
+            word = _CLEARS_ALL if width == 0 else _CLEARS_VALUE
+            streams.append(({_TABLE_METADATA: name, _CLEARS_METADATA: word}, change.clears[width]))
+        streams.append(({_TABLE_METADATA: name}, change.rows))
+    return _encoded_streams(streams)
+
+
+def _streams_in(path: Path) -> Iterator[tuple[str, int | None, Any]]:
+    """a file's streams in order: each one's table, the width of the prefixes it clears (None for a rows stream; 0 for
+    the empty prefix), and its rows. Blocking.
+
+    :raises ValueError: when a stream names no table, or says it clears in a word this module does not write
     """
     _require_arrow()
     with pa.memory_map(str(path)) as source:
         whole = source.read_buffer()
     reader = pa.BufferReader(whole)
-    tables: dict[str, Any] = {}
     while reader.tell() < whole.size:
         rows = pa_ipc.open_stream(reader).read_all()
-        named = (rows.schema.metadata or {}).get(_TABLE_METADATA.encode())
+        metadata = rows.schema.metadata or {}
+        named = metadata.get(_TABLE_METADATA.encode())
         if named is None:
             raise ValueError(f"{path}: a stream names no table ({_TABLE_METADATA!r} in its schema)")
-        tables[named.decode()] = rows
+        word = metadata.get(_CLEARS_METADATA.encode())
+        if word is None:
+            yield named.decode(), None, rows
+        elif word == _CLEARS_VALUE.encode() and rows.num_columns:
+            yield named.decode(), rows.num_columns, rows
+        elif word == _CLEARS_ALL.encode() and not rows.num_columns:
+            yield named.decode(), 0, rows
+        else:
+            raise ValueError(f"{path}: a stream of {named.decode()!r} clears as {word!r}, which no writer writes")
+
+
+def _read_file(path: Path) -> dict[str, Any]:
+    """a full's tables, by the name each stream's schema gives. Blocking.
+
+    :param path: the file
+    :ptype path: Path
+    :return: table -> its rows, as written
+    :rtype: dict[str, pyarrow.Table]
+    :raises ValueError: when a stream names no table, or is one of cleared prefixes (which no full holds)
+    """
+    tables: dict[str, Any] = {}
+    for name, clears, rows in _streams_in(path):
+        if clears is not None:
+            raise ValueError(f"{path}: a full holds no cleared prefixes, and this one names some of {name!r}")
+        tables[name] = rows
     return tables
+
+
+def _read_changes(path: Path, rules: Mapping[str, Any]) -> dict[str, _Change]:
+    """a delta's or bundle's changes, by table: each table's rows stream, and its cleared prefixes by width (a
+    stream's width is its column count). Blocking.
+
+    :param path: the file
+    :ptype path: Path
+    :param rules: every table's rule
+    :ptype rules: Mapping[str, _Rule]
+    :return: table -> its change
+    :rtype: dict[str, _Change]
+    :raises ValueError: when a stream names no table, or one the set does not declare
+    """
+    changes: dict[str, _Change] = {}
+    for name, clears, rows in _streams_in(path):
+        rule = rules.get(name)
+        if rule is None:
+            raise ValueError(f"{path}: a table {name!r} the set does not declare")
+        change = changes.setdefault(name, _Change(rule.delta_schema.empty_table()))
+        if clears is None:
+            change.rows = rows
+            continue
+        held = change.clears.get(clears)
+        change.clears[clears] = _prefixes_of(rows if held is None else pa.concat_tables([held, rows]), rule, clears)
+        if 0 in change.clears:
+            change.clears = {0: change.clears[0]}
+    return changes
 
 
 def _fsync_directory(directory: Path) -> None:
@@ -626,9 +845,18 @@ def _read_json(path: Path) -> dict[str, Any] | None:
     except FileNotFoundError:  # NOSILENT: no such record yet; the caller says what that means
         return None
     body: dict[str, Any] = json.loads(raw)
-    if body.get("format") != _RECORD_FORMAT:
-        raise ValueError(f"{path}: a file set record of format {body.get('format')!r}, not {_RECORD_FORMAT}")
+    if body.get("format") not in _READ_FORMATS:
+        raise ValueError(
+            f"{path}: a file set record of format {body.get('format')!r}, not one of {sorted(_READ_FORMATS)}"
+        )
     return body
+
+
+def _format_of(files: Sequence[Mapping[str, Any]]) -> int:
+    """the format a record or ``live.json`` is written in: :data:`_MARKED_FORMAT` when the files it names (a record's
+    written and live, ``live.json``'s live chain) include a marked one, else :data:`_RECORD_FORMAT` (the module's "A
+    file with clears is listed under a marked kind")."""
+    return _MARKED_FORMAT if any(str(entry["kind"]).startswith(_MARKED) for entry in files) else _RECORD_FORMAT
 
 
 def _times_name(start: int, end: int) -> str:
@@ -701,7 +929,7 @@ def _publish_live(directory: Path, record: Mapping[str, Any]) -> None:
     if held is not None and int(held["live"]["version"]) >= int(record["version"]):
         return
     body = {
-        "format": _RECORD_FORMAT,
+        "format": _format_of(record["live"]["files"]),
         "version": record["version"],
         "live": record["live"],
         _TIMES: _advanced_times(directory, held, record),
@@ -737,8 +965,23 @@ def _saved(directory: Path, kind: str, start: int, end: int, tables: Mapping[str
     them, else the other writer's, read back (the same bytes, the encoding being deterministic, but read so a gzip
     never differs from its file). A writer that died between the two leaves the gzip for the next writer of the
     version, which finds no record and saves again."""
+    return _saved_data(directory, kind, start, end, _encoded(tables))
+
+
+def _saved_changes(
+    directory: Path, kind: str, start: int, end: int, changes: Mapping[str, _Change], rules: Mapping[str, Any]
+) -> dict[str, Any]:
+    """write a delta or bundle once (:func:`_saved_data`) from its changes, rows put in order: under ``kind``, or its
+    marked kind (``m`` + ``kind``) when any table's change clears a prefix (the module's "A file with clears is listed
+    under a marked kind"). Blocking."""
+    ordered = {name: _Change(_ordered(change.rows, rules[name]), change.clears) for name, change in changes.items()}
+    marked = any(change.clears for change in ordered.values())
+    return _saved_data(directory, f"{_MARKED}{kind}" if marked else kind, start, end, _encoded_changes(ordered))
+
+
+def _saved_data(directory: Path, kind: str, start: int, end: int, data: Any) -> dict[str, Any]:
+    """:func:`_saved` of a file's bytes as encoded."""
     path = directory / _file_name(kind, start, end)
-    data = _encoded(tables)
     if not _write_once(path, data):
         data = path.read_bytes()
     packed = path.parent / f"{path.name}{_GZIP_SUFFIX}"
@@ -801,7 +1044,8 @@ def _record(
     ``start``) with no data file opened to find them."""
     return _positioned(
         {
-            "format": _RECORD_FORMAT,
+            # a record naming a marked file anywhere (written or live) is one a reader from before clears refuses
+            "format": _format_of([*written, *live]),
             "version": str(version),
             "previous": None if previous is None else str(previous),
             DATA_TIME_KEY: data_time,
@@ -895,29 +1139,24 @@ def write_file_set_full_job(
     return _finish(directory, _record(version, previous, data_time, [full], [full], None, reached))
 
 
-def _delta_tables(path: Path, rules: Mapping[str, Any]) -> dict[str, Any]:
-    tables = _read_file(path)
-    for name in tables:
-        if name not in rules:
-            raise ValueError(f"{path}: a table {name!r} the set does not declare")
-    return tables
-
-
-def _combine_files(directory: Path, entries: Sequence[Mapping[str, Any]], rules: Mapping[str, Any]) -> dict[str, Any]:
-    """the deltas ``entries`` name, oldest first, _combined per table (markers kept). Blocking."""
-    merged: dict[str, Any] = {}
+def _combine_files(
+    directory: Path, entries: Sequence[Mapping[str, Any]], rules: Mapping[str, Any]
+) -> dict[str, _Change]:
+    """the deltas ``entries`` name, oldest first, folded per table (markers and clears kept, :func:`_folded`).
+    Blocking."""
+    merged: dict[str, _Change] = {}
     for entry in entries:
-        for name, rows in _delta_tables(directory / entry["name"], rules).items():
-            merged[name] = rows if name not in merged else _combined(merged[name], rows, rules[name])
+        for name, change in _read_changes(directory / entry["name"], rules).items():
+            merged[name] = change if name not in merged else _folded(merged[name], change, rules[name])
     return merged
 
 
 def _cover(entries: Sequence[Mapping[str, Any]], start: int, end: int) -> list[Mapping[str, Any]]:
     """the fewest delta files that take ``start`` to ``end``: at each version the one reaching furthest (a bundle over
-    its singles)."""
+    its singles), marked or not."""
     leaving: dict[int, Mapping[str, Any]] = {}
     for entry in entries:
-        if entry["kind"] in ("d", "b1", "b2"):
+        if entry["kind"] in _LEVELS:
             at = int(entry["from"])
             if at not in leaving or int(entry["to"]) > int(leaving[at]["to"]):
                 leaving[at] = entry
@@ -945,10 +1184,15 @@ def write_file_set_version_job(
     lent: LentRows = (),
     start: PositionPairs | None = None,
     reached: PositionPairs | None = None,
+    clears: tuple[tuple[str, tuple[str, ...]], ...] = (),
 ) -> str:
     """write one version's files: its delta; a bundle when its group fills (and a second-level one when that group
     does); a full when the deltas since the last full reach ``full_share`` of its bytes; then its record, and move the
     live chain to it. In a worker process (:meth:`~threetears.core.collections.file_sets.FileSetWriter.write_version`).
+
+    A table whose change clears key prefixes (``clears``) has them written before its rows, and the delta is listed
+    under its marked kind, ``md``; a bundle folding a marked file is marked too, and a full rebuilt over one applies
+    its clears (the module's "A cleared prefix").
 
     The source positions, when given, are listed with the files: the delta's entry carries ``start`` and
     ``reached``; a bundle's, the ``start`` of the first delta it merges (when that delta's entry has one) and this
@@ -981,10 +1225,15 @@ def write_file_set_version_job(
     :ptype handoff: tuple | None
     :param lent: rows lent from claimed results, mapped where they are (:data:`LentRows`)
     :ptype lent: LentRows
+    :param clears: each table whose change clears key prefixes, and the names its prefixes go by among the given rows
+        (each one width's prefixes, one a row: the key's first ``k`` columns; a table of no column the empty prefix,
+        every row); every such table is in ``changes``
+    :ptype clears: tuple[tuple[str, tuple[str, ...]], ...]
     :return: the version's record, JSON
     :rtype: str
     :raises LookupError: when the cut has no full yet (write one first)
-    :raises ValueError: when the version is not after the live one, or a change does not fit its table
+    :raises ValueError: when the version is not after the live one, or a change does not fit its table (a prefix
+        that is no leading slice of the key or holds a null included)
     """
     _require_arrow()
     directory = file_set_dir(Path(root), set_name, cut)
@@ -999,6 +1248,10 @@ def write_file_set_version_job(
         raise ValueError(f"file set {set_name}/{cut}: version {version} is not after the live {previous}")
     rules = _rules(plans)
     chain: list[dict[str, Any]] = list(live["live"]["files"])
+    cleared = dict(clears)
+    unchanged = sorted(set(cleared) - {name for name, _, _ in changes})
+    if unchanged:
+        raise ValueError(f"file set {set_name}/{cut}: prefixes cleared from {unchanged}, which no change names")
     with _given(handoff, lent) as given:
         delta = {}
         for name, rows_name, deletes_name in changes:
@@ -1006,28 +1259,29 @@ def write_file_set_version_job(
                 raise ValueError(f"file set {set_name}/{cut}: a change to {name!r}, which it does not declare")
             rows = None if rows_name is None else given[rows_name]
             deletes = None if deletes_name is None else given[deletes_name]
-            delta[name] = _ordered(_delta_rows(rows, deletes, rules[name]), rules[name])
-        written = [_positioned(_saved(directory, "d", previous, version, delta), start, reached)]
+            prefixes = _cleared([given[held] for held in cleared.get(name, ())], rules[name])
+            delta[name] = _Change(_delta_rows(rows, deletes, rules[name]), prefixes)
+        written = [_positioned(_saved_changes(directory, "d", previous, version, delta, rules), start, reached)]
     chain.append(written[0])
     full = chain[0]
     # a bundle for each level whose group the new file filled: singles since the last bundle, then bundles since the
-    # last second-level one
-    for level, below in ((1, "d"), (2, "b1"))[:levels]:
+    # last second-level one, marked or not (a bundle of a marked file is marked: _saved_changes)
+    for level in (1, 2)[:levels]:
         kind = f"b{level}"
-        since = max((int(entry["to"]) for entry in chain if entry["kind"] == kind), default=int(full["to"]))
-        group = [entry for entry in chain if entry["kind"] == below and int(entry["from"]) >= since]
+        since = max(
+            (int(entry["to"]) for entry in chain if _LEVELS.get(entry["kind"]) == level), default=int(full["to"])
+        )
+        group = [entry for entry in chain if _LEVELS.get(entry["kind"]) == level - 1 and int(entry["from"]) >= since]
         if len(group) < fan_out:
             break
         bundle = _combine_files(directory, group, rules)
         begins = int(group[0]["from"])
-        entry = _saved(
-            directory, kind, begins, version, {name: _ordered(rows, rules[name]) for name, rows in bundle.items()}
-        )
+        entry = _saved_changes(directory, kind, begins, version, bundle, rules)
         # a bundle starts where its first delta did and reaches where this version does
         entry = _positioned(entry, None if reached is None else _pairs_of(group[0], _START_KEY), reached)
         written.append(entry)
         chain.append(entry)
-    since_full = sum(int(entry["bytes"]) for entry in chain if entry["kind"] == "d")
+    since_full = sum(int(entry["bytes"]) for entry in chain if _LEVELS.get(entry["kind"]) == 0)
     if since_full >= full_share * int(full["bytes"]):
         base = _read_file(directory / full["name"])
         steps = _combine_files(directory, _cover(chain, int(full["to"]), version), rules)
