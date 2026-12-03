@@ -83,6 +83,7 @@ from itertools import chain
 from collections.abc import Collection, Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass, field
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, BinaryIO, Final, Literal
 
@@ -186,6 +187,21 @@ _FORMAT_METADATA: Final = b"threetears.delta.format"
 _CONFIRMED_METADATA: Final = b"threetears.delta.confirmed"
 #: the value of :data:`_CONFIRMED_METADATA`: where the rows were read from
 _CONFIRMED_FROM_L3: Final = b"l3"
+#: the file's schema metadata, on a file the writer recreated from L3 for a lost or damaged one under the same name
+#: (``delta_recreate``, decision 29): the recreate's time, ISO 8601 in UTC (``2026-12-02T03:54:00.123456+00:00``).
+#: Absent from every original (and from a failed load's file confirmed from L3, :data:`_CONFIRMED_METADATA`, whose keys
+#: are the request's own). A reader built before it ignores it (each reads the metadata by key), and the format's
+#: version stays: a copy applies a recreated file as it applies the original.
+#:
+#: Why it is marked: a recreated file is not always the original. It is made from the one epoch record the request
+#: names and L3's rows as they are at the recreate, so (``test_delta_recreate`` pins each) its delete flags are L3's then,
+#: not the commit's; a commit split over several records (``changed_row_runs``) is recreated from one record, so the
+#: other records' keys are missing; and a delete marker of a table keyed without its state (decision 27) carries a null
+#: state. Applying it is still right for a copy (newest per key, the later records applied after it). A reader that
+#: takes the changed KEYS from delta files (the reports' browser delta, ``design-frontend-full-and-delta-loads.md``) is
+#: not: it treats a marked file as "keys unknown" for that table (:func:`~threetears.core.collections.epoch_change
+#: .delta_range_keys`) and starts again from a full. A recreate happens only after a file was lost, so that is rare
+_RECREATED_METADATA: Final = b"threetears.delta.recreated"
 #: this format's version: rows and delete markers in one table, as :data:`_DELETED_COLUMN` tells them apart, each
 #: row naming the columns its write set (:data:`_WRITTEN_COLUMN`), the key prefixes it clears first
 #: (:data:`_PREFIXES_METADATA`), the IPC bytes closed by their checksum (:data:`_CHECKSUM_MARK`). Uncompressed and in
@@ -570,7 +586,7 @@ class TableDelta:
                 segments.append(("deleted", _marker_table(part, self.key, state, self.types)))
         return segments
 
-    def table(self, write_id: str, *, confirmed: bool = False) -> Any:
+    def table(self, write_id: str, *, confirmed: bool = False, recreated_at: datetime | None = None) -> Any:
         """every part as one Arrow table, rows and delete markers in key order (a key's in the order written), each row
         naming the columns its write set, with the file's metadata. Blocking: run it on a thread.
 
@@ -578,10 +594,13 @@ class TableDelta:
         :ptype write_id: str
         :param confirmed: the rows were read from L3 for a failed load request's keys (:data:`_CONFIRMED_METADATA`)
         :ptype confirmed: bool
+        :param recreated_at: when the writer recreated a lost or damaged file from L3 (:data:`_RECREATED_METADATA`);
+            None for an original
+        :ptype recreated_at: datetime | None
         :return: the file's table
         :rtype: pyarrow.Table
         :raises ImportError: without pyarrow
-        :raises ValueError: when a write names a column the table does not have
+        :raises ValueError: when a write names a column the table does not have, or ``recreated_at`` is naive
         """
         return build_file_table(
             self.name,
@@ -592,6 +611,7 @@ class TableDelta:
             self.segments(),
             write_id,
             confirmed=confirmed,
+            recreated_at=recreated_at,
         )
 
 
@@ -748,6 +768,7 @@ def build_file_table(
     write_id: str,
     *,
     confirmed: bool = False,
+    recreated_at: datetime | None = None,
 ) -> Any:
     """a delta file's table from its segments (:meth:`TableDelta.segments`): each typed as the table's columns, its
     rows marked deleted or not and each naming the columns its write set, joined, put in key order (a key's rows in the
@@ -771,14 +792,19 @@ def build_file_table(
     :ptype write_id: str
     :param confirmed: mark the file confirmed from L3 (:data:`_CONFIRMED_METADATA`)
     :ptype confirmed: bool
+    :param recreated_at: mark the file recreated from L3 at this time (:data:`_RECREATED_METADATA`); None for an
+        original
+    :ptype recreated_at: datetime | None
     :return: the file's table
     :rtype: pyarrow.Table
     :raises ImportError: without pyarrow
-    :raises ValueError: when a write names a column the table does not have, or a load's rows are not as many as its
-        files hold
+    :raises ValueError: when a write names a column the table does not have, a load's rows are not as many as its
+        files hold, or ``recreated_at`` is naive
     """
     if not _PYARROW:
         raise ImportError("a delta file needs pyarrow: install 3tears[snapshot]")
+    if recreated_at is not None and recreated_at.tzinfo is None:
+        raise ValueError(f"{name}: a recreate's time must name its zone, not {recreated_at!r}")
     order = {column: position for position, column in enumerate(types)}
     sets: dict[tuple[str, ...], int] = {}
 
@@ -829,6 +855,8 @@ def build_file_table(
     }
     if confirmed:
         metadata[_CONFIRMED_METADATA] = _CONFIRMED_FROM_L3
+    if recreated_at is not None:
+        metadata[_RECREATED_METADATA] = recreated_at.astimezone(UTC).isoformat().encode()
     if ordered:
         metadata[ORDERED_METADATA] = json.dumps(list(key)).encode()
     return joined.replace_schema_metadata(metadata)
@@ -1224,9 +1252,11 @@ class DeltaKeyRows:
         file holds them, then :data:`_DELETED_COLUMN`; zero-copy off the file's mapped pages where it is uncompressed
     :ivar prefixes: the key prefixes the write cleared before its rows, as text (:func:`_prefix_text`); every row the
         reader holds under one is gone, and the file lists none of them
-    :ivar confirmed: the writer wrote it again from L3 for a failed load request's keys (:data:`_CONFIRMED_METADATA`).
-        A file the writer recreated for a lost or damaged one (``delta_recreate``) carries no mark: nothing tells it
-        from the original (``test_delta_recreate``, the recreated file's keys)
+    :ivar confirmed: the writer wrote it again from L3 for a failed load request's keys (:data:`_CONFIRMED_METADATA`)
+    :ivar recreated: the writer recreated it from L3 for a lost or damaged file under the same name
+        (:data:`_RECREATED_METADATA`, read from the metadata alone). Its keys, delete flags and states may differ from
+        the original's (the mark's comment says how), so a reader taking the changed keys from it treats the table as
+        keys unknown (:func:`~threetears.core.collections.epoch_change.delta_range_keys`)
     """
 
     table: str
@@ -1236,6 +1266,7 @@ class DeltaKeyRows:
     rows: Any
     prefixes: tuple[dict[str, str], ...]
     confirmed: bool = False
+    recreated: bool = False
 
 
 def read_delta_key_rows(path: Path, *, state_column: str | None, table: str | None = None) -> DeltaKeyRows:
@@ -1286,6 +1317,7 @@ def read_delta_key_rows(path: Path, *, state_column: str | None, table: str | No
         rows = pa_ipc.open_file(pa.BufferReader(body), options=options).read_all().select(wanted)
         rows.validate(full=True)
         confirmed = metadata.get(_CONFIRMED_METADATA) == _CONFIRMED_FROM_L3
+        recreated = _RECREATED_METADATA in metadata
     return DeltaKeyRows(
         table=named,
         write=write,
@@ -1294,6 +1326,7 @@ def read_delta_key_rows(path: Path, *, state_column: str | None, table: str | No
         rows=rows.replace_schema_metadata(None),
         prefixes=prefixes,
         confirmed=confirmed,
+        recreated=recreated,
     )
 
 
@@ -1889,7 +1922,9 @@ def _fsync_directory(directory: Path) -> None:
         os.close(handle)
 
 
-def write_delta_file(root: Path, delta: TableDelta, write_id: str, *, confirmed: bool = False) -> str:
+def write_delta_file(
+    root: Path, delta: TableDelta, write_id: str, *, confirmed: bool = False, recreated_at: datetime | None = None
+) -> str:
     """save ``delta`` as its file under ``root``: written under a temporary name, flushed, renamed to its own name,
     the directory flushed. Blocking: where it runs is CPU (the rows typed, joined, compressed and hashed), so a serving
     process's write saves its files in a worker process (:func:`~threetears.core.collections.delta_save.save_in_worker`);
@@ -1906,12 +1941,16 @@ def write_delta_file(root: Path, delta: TableDelta, write_id: str, *, confirmed:
     :ptype write_id: str
     :param confirmed: mark it written again from L3 for a failed load request's keys (:data:`_CONFIRMED_METADATA`)
     :ptype confirmed: bool
+    :param recreated_at: mark it recreated from L3 for a lost or damaged file, at this time (:data:`_RECREATED_METADATA`)
+    :ptype recreated_at: datetime | None
     :return: the file's name under ``root`` (:func:`_delta_file_name`)
     :rtype: str
-    :raises ValueError: when the table or write id cannot name a file
+    :raises ValueError: when the table or write id cannot name a file, or ``recreated_at`` is naive
     :raises OSError: when the file cannot be written
     """
-    return write_table_file(root, delta.name, write_id, delta.table(write_id, confirmed=confirmed))
+    return write_table_file(
+        root, delta.name, write_id, delta.table(write_id, confirmed=confirmed, recreated_at=recreated_at)
+    )
 
 
 def write_table_file(root: Path, table_name: str, write_id: str, table: Any) -> str:

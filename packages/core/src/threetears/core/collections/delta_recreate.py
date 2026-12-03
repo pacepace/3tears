@@ -25,6 +25,16 @@ so it may be newer than the original; later changes apply over it, newest per ke
 directory flushed, so a reader sees the old file or the whole new one. A file that reads whole when asked is answered
 ``present`` and left alone. Requests for one file while it is being recreated wait for that one recreation.
 
+**A recreated file says it is one** (owner, 2026-12-02). Its metadata carries the recreate's time
+(:data:`~threetears.core.collections.delta_files._RECREATED_METADATA`, read as
+:attr:`~threetears.core.collections.delta_files.DeltaKeyRows.recreated`); an original never does. Why: it is made from
+the one record the request names and L3 as it is now, so its delete flags are L3's at the recreate, a commit split
+over several records keeps only the asked record's keys, and a delete of a table keyed without its state carries no
+state (``test_delta_recreate`` pins each). A copy applies it as before (newest per key); a reader taking the changed
+keys from delta files (the reports' browser delta) treats the table as keys unknown and starts again from a full
+(:func:`~threetears.core.collections.epoch_change.delta_range_keys`). A failed load's file confirmed from L3 (below)
+is not marked: its keys are the request's own, read from the file.
+
 **A commit too big to list its rows** (a keys-unknown record, decision 21) had its keys only in the file, so it cannot
 be recreated by key: the table is handed to decision 28's recovery (:class:`LostDeltaRecovery`), which reads the keys
 the leftover files name from L3 and publishes a full; the copy waits for that full (``recovering``).
@@ -80,7 +90,7 @@ import json
 from collections.abc import AsyncIterator, Mapping, Sequence
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
-from datetime import timedelta
+from datetime import UTC, datetime, timedelta
 from enum import StrEnum
 from pathlib import Path
 from types import MappingProxyType
@@ -625,7 +635,8 @@ class DeltaRecreator:
             return await self._recover(table, request, why)
         delta, keys = await self._delta_from_l3(table, record)
         write_id = Path(request.file).stem
-        written = await asyncio.to_thread(write_delta_file, root, delta, write_id)
+        # marked recreated (module docstring): its keys may not be the original's, which a keys reader must know
+        written = await asyncio.to_thread(write_delta_file, root, delta, write_id, recreated_at=datetime.now(UTC))
         if written != request.file:
             raise ValueError(f"{table.name}: the recreated file was named {written!r}, not {request.file!r}")
         log.warning(
