@@ -45,10 +45,13 @@ architecture (DS-11-01..15):
   ``cancel()`` method (verified against the v2.1.x source); the only
   cancellation primitive is :meth:`Connection.close`, which sends the
   pgwire ``TERMINATE`` message + drops the socket. on
-  :class:`asyncio.CancelledError` the driver runs ``conn.close()`` in
-  a separate thread guarded by ``asyncio.wait_for(..., 5.0)`` and
-  evicts the connection from the cache (a closed connection cannot
-  be reused). on the rare timeout/failure path the
+  :class:`asyncio.CancelledError` the driver first ends the session on
+  the warehouse (``pg_terminate_backend`` from a fresh login, by the
+  pid read at open), then runs ``conn.close()`` in a separate thread,
+  each guarded by ``asyncio.wait_for(..., 5.0)``, and evicts the
+  connection from the cache (a closed connection cannot be reused);
+  every such statement is a ``datasource.driver.statement.cancelled_on_leave``
+  count by outcome. on the rare timeout/failure path the
   ``datasource.driver.cancellation.failed`` counter is incremented,
   matching the shared observability contract.
 - **secret handling** via :meth:`RedshiftConnectionConfig.resolve_password`
@@ -756,6 +759,41 @@ def _get_cancellation_failed_counter() -> Any:
     return result
 
 
+def _get_cancelled_on_leave_counter() -> Any:
+    """fetch-or-create the ``datasource.driver.statement.cancelled_on_leave`` counter.
+
+    one count per statement its caller left while it was sent (the caller's task was cancelled: its wait expired,
+    it was stopped, its host gave up on it), with ``outcome``: ``terminated`` (``pg_terminate_backend`` ended its
+    session on the warehouse), ``terminate_failed`` (the terminate did not finish or failed: the statement may run
+    on until its ``statement_timeout``), or ``no_pid`` (its session's backend pid was never read, so nothing could
+    reach it on the warehouse). WHY: a statement left running fills the warehouse's queue for every caller after it
+    (sweep R29), so how many we leave, and how many we could not stop, is measured, not assumed.
+
+    :return: OTel Counter (or None if OTel isn't installed)
+    :rtype: Any
+    """
+    result: Any = None
+    if _OTEL_METRICS:
+        key = ("redshift", "datasource.driver.statement.cancelled_on_leave")
+
+        def _build() -> Any:
+            """
+            creates this instrument on the drivers' meter.
+
+            :return: the new OTel instrument
+            :rtype: Any
+            """
+            meter = _drivers_meter()
+            instrument = meter.create_counter(
+                name="datasource.driver.statement.cancelled_on_leave",
+                description="statements cancelled on the warehouse because their caller left, by outcome",
+            )
+            return instrument
+
+        result = _instrument_cache.get(key, _build)
+    return result
+
+
 def _get_cache_hit_counter() -> Any:
     """fetch-or-create the ``datasource.driver.cache.hit`` counter.
 
@@ -955,6 +993,21 @@ _WITHIN_CURSOR = "threetears_fetch_within"
 
 def _leave_running() -> None:
     """the cancel callback of one page of :meth:`RedshiftDriver.fetch_within`: nothing, the page finishes.
+
+    :return: nothing
+    :rtype: None
+    """
+
+
+def _left_to_the_checkout() -> None:
+    """the bridge's cancel callback for a statement run on a checkout: nothing; the checkout's cancel path acts.
+
+    WHY not close the socket here: this callback runs first, and a socket closed before the server-side terminate
+    leaves the terminate to find a session the warehouse may already be tearing down, so its failure could not be
+    told from a real one (and the cancel path's own close then failed on the closed socket, counting every cancel
+    as failed). The checkout's cancel path (:meth:`RedshiftDriver._abort_checkout`) terminates the session on the
+    warehouse first and closes the socket after, each bounded; the worker thread blocked on the statement is freed
+    by whichever ends it first.
 
     :return: nothing
     :rtype: None
@@ -1666,6 +1719,13 @@ class RedshiftDriver(Driver):
     async def _abort_checkout(self, checkout: _Checkout) -> None:
         """terminate the checkout's backend, close its socket, and poison it: a cancel that reached a running statement.
 
+        The caller left a statement that was sent (R29): the terminate goes first, while the session is still the
+        one the statement runs in, then the socket is closed; each is bounded by the cancel bound. Every such
+        statement is one count of ``datasource.driver.statement.cancelled_on_leave`` by outcome, and one the
+        warehouse may still be running (no pid, or a terminate that failed) is a WARNING naming its pid, which is
+        ``session_id`` in ``sys_query_history``, so an operator can find it. The connection is poisoned first, so it
+        never goes back to the cache with the statement on it.
+
         :param checkout: the checkout whose statement is being cancelled
         :ptype checkout: _Checkout
         :return: nothing
@@ -1674,9 +1734,21 @@ class RedshiftDriver(Driver):
         checkout.poisoned = True
         cancel_fired = _get_cancellation_fired_counter()
         cancel_failed = _get_cancellation_failed_counter()
+        left = _get_cancelled_on_leave_counter()
         pid = self._backend_pids.get(checkout.conn)
-        if pid is not None:
-            await self._terminate_backend(pid)
+        if pid is None:
+            outcome = "no_pid"
+            log.warning(
+                "a statement whose caller left could not be cancelled on the warehouse: its session's backend pid "
+                "was never read; it runs on until its statement_timeout",
+                extra={"extra_data": {"datasource_name": self._datasource_name}},
+            )
+        else:
+            outcome = "terminated" if await self._terminate_backend(pid) else "terminate_failed"
+        if left is not None:
+            left.add(
+                1, attributes={"driver_type": "redshift", "datasource_name": self._datasource_name, "outcome": outcome}
+            )
         try:
             await asyncio.wait_for(
                 asyncio.to_thread(_close_connection_sync, checkout.conn),
@@ -1809,7 +1881,7 @@ class RedshiftDriver(Driver):
         conn = await guarded_connect(self._connect_guard, lambda: asyncio.to_thread(self._login_sync))
         await asyncio.to_thread(self._terminate_on_sync, conn, pid)
 
-    async def _terminate_backend(self, pid: int) -> None:
+    async def _terminate_backend(self, pid: int) -> bool:
         """terminate the server-side backend ``pid`` best-effort via a fresh connection.
 
         the fresh connection is a login with the stored credential, so it goes
@@ -1828,10 +1900,12 @@ class RedshiftDriver(Driver):
 
         :param pid: server-side backend pid to terminate
         :ptype pid: int
-        :return: nothing
-        :rtype: None
+        :return: True when the terminate ran within the cancel bound; False when it failed, was skipped, or is
+            still going on in the background (the statement may run on until its ``statement_timeout``)
+        :rtype: bool
         """
         cancel_failed = _get_cancellation_failed_counter()
+        terminated = False
         # its own task, shielded from the timeout: the timeout ends the WAIT, not the
         # terminate. the unit keeps this credential's login slot until its LOGIN resolves
         # (not through the terminate statement) and records a refusal if there is one --
@@ -1869,7 +1943,9 @@ class RedshiftDriver(Driver):
             if cancel_failed is not None:
                 cancel_failed.add(1, attributes={"driver_type": "redshift"})
         else:
+            terminated = True
             log.info("terminated server-side backend pid=%s", pid)
+        return terminated
 
     async def _wait_for_connection(self, bound_seconds: float) -> float:
         """take one permit of the open-connection semaphore within ``bound_seconds``; how long the wait took.
@@ -2310,7 +2386,7 @@ class RedshiftDriver(Driver):
         async def _op(conn: RedshiftConnection, left: int | None) -> Any:
             return await self._bridge.to_thread_with_cancel(
                 functools.partial(self._fetch_sync, conn, translated, params, left),
-                cancel_cb=_closer(conn),
+                cancel_cb=_left_to_the_checkout,
             )
 
         result: list[dict[str, Any]] = await self._acquire_and_run(
@@ -2363,7 +2439,7 @@ class RedshiftDriver(Driver):
         async def _op(conn: RedshiftConnection, left: int | None) -> Any:
             return await self._bridge.to_thread_with_cancel(
                 functools.partial(self._fetch_sync, conn, translated, params, left, max_rows),
-                cancel_cb=_closer(conn),
+                cancel_cb=_left_to_the_checkout,
             )
 
         result: list[dict[str, Any]] = await self._acquire_and_run(
@@ -2427,7 +2503,7 @@ class RedshiftDriver(Driver):
         async def _op(conn: RedshiftConnection, left: int | None) -> None:
             cursor = await self._bridge.to_thread_with_cancel(
                 functools.partial(self._declare_within_sync, conn, translated, params, left),
-                cancel_cb=_closer(conn),
+                cancel_cb=_left_to_the_checkout,
             )
             going = True
             while going:
@@ -2489,7 +2565,7 @@ class RedshiftDriver(Driver):
         async def _op(conn: RedshiftConnection, left: int | None) -> Any:
             return await self._bridge.to_thread_with_cancel(
                 functools.partial(self._fetch_arrow_sync, conn, translated, params, left, max_rows, schema),
-                cancel_cb=_closer(conn),
+                cancel_cb=_left_to_the_checkout,
             )
 
         return await self._acquire_and_run(_op, timeout_seconds=timeout_seconds)
@@ -2541,7 +2617,7 @@ class RedshiftDriver(Driver):
         async def _op(conn: RedshiftConnection, left: int | None) -> None:
             cursor = await self._bridge.to_thread_with_cancel(
                 functools.partial(self._declare_within_sync, conn, translated, params, left),
-                cancel_cb=_closer(conn),
+                cancel_cb=_left_to_the_checkout,
             )
             going = True
             while going:
@@ -2595,7 +2671,7 @@ class RedshiftDriver(Driver):
         async def _op(conn: RedshiftConnection, left: int | None) -> Any:
             return await self._bridge.to_thread_with_cancel(
                 functools.partial(self._execute_sync, conn, translated, params, left, commit=True),
-                cancel_cb=_closer(conn),
+                cancel_cb=_left_to_the_checkout,
             )
 
         rows: int | None = await self._acquire_and_run(_op, timeout_seconds=timeout_seconds)
@@ -2674,7 +2750,7 @@ class RedshiftDriver(Driver):
         result: list[dict[str, Any]] = await self._with_cancellation(
             lambda: self._bridge.to_thread_with_cancel(
                 functools.partial(self._fetch_sync, checkout.conn, translated, params, timeout_seconds),
-                cancel_cb=_closer(checkout.conn),
+                cancel_cb=_left_to_the_checkout,
             ),
             cancel_callback=lambda: self._cancel_checkout(checkout),
         )
@@ -2719,7 +2795,7 @@ class RedshiftDriver(Driver):
                     timeout_seconds,
                     commit=False,
                 ),
-                cancel_cb=_closer(checkout.conn),
+                cancel_cb=_left_to_the_checkout,
             ),
             cancel_callback=lambda: self._cancel_checkout(checkout),
         )
@@ -2773,9 +2849,10 @@ class RedshiftDriver(Driver):
 
         cancellation between chunks is best-effort: a cancellation
         between two ``fetchmany`` chunks propagates naturally
-        through the generator. cancellation during a ``fetchmany``
-        runs ``conn.close`` from the bridge's cancel-cb path,
-        aborting the cursor on the Redshift side. the connection is
+        through the generator. cancellation during the statement or a
+        ``fetchmany`` runs the checkout's cancel path
+        (:meth:`_cancel_checkout`): the session is terminated on the
+        warehouse, then the socket closed. the connection is
         NOT returned to the cache after this generator completes --
         the cursor lifecycle is tied to the connection lifecycle and
         a half-consumed cursor leaves the connection in an
@@ -2826,7 +2903,7 @@ class RedshiftDriver(Driver):
         try:
             cursor, col_names = await self._bridge.to_thread_with_cancel(
                 _open_cursor,
-                cancel_cb=_closer(conn),
+                cancel_cb=_left_to_the_checkout,
             )
             # bind cursor into a non-Optional local so the inner
             # lambda's mypy inference doesn't trip on the | None type
@@ -2839,16 +2916,17 @@ class RedshiftDriver(Driver):
             while True:
                 chunk = await self._bridge.to_thread_with_cancel(
                     _pull_next,
-                    cancel_cb=_closer(conn),
+                    cancel_cb=_left_to_the_checkout,
                 )
                 if not chunk:
                     break
                 for row in chunk:
                     yield dict(zip(col_names, row))
         except asyncio.CancelledError:
-            # cancel-cb in to_thread_with_cancel already closed the
-            # connection; flag for cleanup.
-            checkout.poisoned = True
+            # the caller left while the statement or a chunk was in flight: the same cancel path as every other
+            # statement (terminate on the warehouse, then close, counted), which poisons the checkout. it used to
+            # close the socket only, which leaves the statement running on the warehouse (R29)
+            await self._cancel_checkout(checkout)
             raise
         except Exception:
             checkout.poisoned = True
@@ -2914,7 +2992,7 @@ class RedshiftDriver(Driver):
         async def _op(conn: RedshiftConnection, _left: int | None) -> Any:
             return await self._bridge.to_thread_with_cancel(
                 lambda: _do_sync(conn),
-                cancel_cb=_closer(conn),
+                cancel_cb=_left_to_the_checkout,
             )
 
         result: list[TableRow] = await self._acquire_and_run(_op)
@@ -2981,7 +3059,7 @@ class RedshiftDriver(Driver):
         async def _op(conn: RedshiftConnection, _left: int | None) -> Any:
             return await self._bridge.to_thread_with_cancel(
                 lambda: _do_sync(conn),
-                cancel_cb=_closer(conn),
+                cancel_cb=_left_to_the_checkout,
             )
 
         result: list[ColumnRow] = await self._acquire_and_run(_op)
@@ -3125,7 +3203,7 @@ class RedshiftDriver(Driver):
                 cursor.close()
 
         async def _op(conn: RedshiftConnection, _left: int | None) -> Any:
-            return await self._bridge.to_thread_with_cancel(lambda: _do_sync(conn), cancel_cb=_closer(conn))
+            return await self._bridge.to_thread_with_cancel(lambda: _do_sync(conn), cancel_cb=_left_to_the_checkout)
 
         try:
             result: tuple[list[tuple[Any, ...]], frozenset[str]] = await self._acquire_and_run(_op)
@@ -3199,7 +3277,9 @@ class RedshiftDriver(Driver):
             return int(row[0]) if row is not None else 0
 
         async def _op(conn: RedshiftConnection, left: int | None) -> Any:
-            return await self._bridge.to_thread_with_cancel(lambda: _do_sync(conn, left), cancel_cb=_closer(conn))
+            return await self._bridge.to_thread_with_cancel(
+                lambda: _do_sync(conn, left), cancel_cb=_left_to_the_checkout
+            )
 
         rows: int = await self._acquire_and_run(_op, timeout_seconds=timeout_seconds)
         return ExportResult(row_count=rows, **location.model_dump())
@@ -3256,7 +3336,7 @@ class RedshiftDriver(Driver):
         async def _op(conn: RedshiftConnection, _left: int | None) -> Any:
             return await self._bridge.to_thread_with_cancel(
                 lambda: _do_sync(conn),
-                cancel_cb=_closer(conn),
+                cancel_cb=_left_to_the_checkout,
             )
 
         result: dict[tuple[str, str], str] = await self._acquire_and_run(_op)
@@ -3299,7 +3379,7 @@ class RedshiftDriver(Driver):
         async def _op(conn: RedshiftConnection, _left: int | None) -> Any:
             return await self._bridge.to_thread_with_cancel(
                 lambda: _do_sync(conn),
-                cancel_cb=_closer(conn),
+                cancel_cb=_left_to_the_checkout,
             )
 
         try:
