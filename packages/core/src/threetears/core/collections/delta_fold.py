@@ -177,6 +177,7 @@ from threetears.core.collections.delta_files import (
     _WRITTEN_COLUMN,
     _WRITTEN_METADATA,
     _applied_rows,
+    _copy_only_positions,
     _key_texts,
     _text_column,
     _under_texts,
@@ -3299,12 +3300,16 @@ class DeltaFolds:
         # what only the lost files named, from their records (decision 31): keys from the notes, else whole states
         named: list[_LostReach] = []
         noted_files: list[str] = []
-        for index, epoch in enumerate(lost.values()):
+        # each noted file's lost file: placed among the leftovers by its name, so a leftover's copy-only drop after it
+        # drops its keys and one before it does not (recovery_reach_job)
+        noted_from: list[str] = []
+        for index, (lost_file, epoch) in enumerate(lost.items()):
             noted_file = f"{work}.noted{index}.arrow"
             lost_reach = await self._lost_commit_reach(table, epoch, noted_file)
             named.append(lost_reach)
             if lost_reach.why == "notes":
                 noted_files.append(noted_file)
+                noted_from.append(lost_file)
         reach_file = f"{work}.reach.arrow"
         prefixes, count = await self._workers.run(
             recovery_reach_job,
@@ -3316,6 +3321,7 @@ class DeltaFolds:
             tuple(noted_files),
             reach_file,
             reader.page_size,
+            tuple(noted_from),
         )
         held = [dict(prefix) for prefix in prefixes]
         pages_file = f"{work}.pages.arrow"
@@ -4291,6 +4297,16 @@ _TEXT: Final = "_3tears_text"
 _STATE: Final = "_3tears_state"
 _UNDER: Final = "_3tears_under"
 _NOTED: Final = "_3tears_noted"
+#: the newest place, in the files' order (:func:`_files_order`), a file or a lost file's notes wrote the key; and whether
+#: a copy-only clear of a file at or after that place drops it (:func:`recovery_reach_job`)
+_RANK: Final = "_3tears_rank"
+_DROPPED: Final = "_3tears_dropped"
+#: the reach file's metadata: the prefixes the leftover files cleared that the recovery reads, and the prefixes they
+#: dropped from the copy only, each with the newest place in the files' order a file named it
+_READ_METADATA: Final = b"threetears.recovery.read_prefixes"
+_DROPS_METADATA: Final = b"threetears.recovery.copy_only_prefixes"
+#: a noted key whose lost file is not named: written after every leftover file, so no copy-only clear drops it
+_LATEST: Final = np.iinfo(np.int64).max
 
 
 def _typed_texts(column: Any, kind: str, arrow_type: Any) -> Any:
@@ -4339,9 +4355,63 @@ def _under_prefixes(
     return pa.array(_under_texts(texts, count, prefixes, instants))
 
 
+def _files_order(names: Collection[str]) -> dict[str, int]:
+    """each delta file's place in the order its writes began: by the write version its name carries (decision 53: taken
+    under the write lease, so two writes of one table are ordered by it), then by name; a file of the older form (no
+    version) first. The only order a recovery has: the lost log held the commits' order, and a leftover file is named
+    by no record.
+
+    :param names: the files, under the root
+    :ptype names: Collection[str]
+    :return: file -> its place, from 0
+    :rtype: dict[str, int]
+    """
+    ordered = sorted(set(names), key=lambda name: (delta_file_version(name) or -1, name))
+    return {name: place for place, name in enumerate(ordered)}
+
+
+def _under_ranks(
+    texts: Mapping[str, Any], count: int, ranked: Sequence[tuple[Mapping[str, str], int]], instants: Collection[str]
+) -> Any:
+    """for each of ``count`` keys (each key column's texts), the newest place among ``ranked`` (each a prefix and the
+    place of the newest file naming it) of a prefix it lies under; -1 for none. One pass a prefix: a recovery's few.
+
+    :param texts: each key column's values as text
+    :ptype texts: Mapping[str, pyarrow.Array]
+    :param count: the keys
+    :ptype count: int
+    :param ranked: each prefix, as a delta file names it, with its place
+    :ptype ranked: Sequence[tuple[Mapping[str, str], int]]
+    :param instants: the key columns of a ``timestamptz`` column
+    :ptype instants: Collection[str]
+    :return: one place a key
+    :rtype: numpy.ndarray
+    """
+    newest = np.full(count, -1, dtype=np.int64)
+    for prefix, place in ranked:
+        under = _under_texts(texts, count, [prefix], instants)
+        newest = np.where(under, np.maximum(newest, place), newest)
+    return newest
+
+
+def _ranked_prefixes(metadata: Mapping[bytes, bytes], name: bytes) -> list[tuple[dict[str, str], int]]:
+    """the ranked prefixes the reach file's metadata holds under ``name`` (:data:`_READ_METADATA`,
+    :data:`_DROPS_METADATA`), function-local: a recovery's few.
+
+    :param metadata: the reach file's schema metadata
+    :ptype metadata: Mapping[bytes, bytes]
+    :param name: the key
+    :ptype name: bytes
+    :return: each prefix and its place
+    :rtype: list[tuple[dict[str, str], int]]
+    """
+    return [(dict(prefix), int(place)) for prefix, place in json.loads(metadata.get(name, b"[]"))]
+
+
 def _first_each(rows: Any, scope: str | None) -> Any:
-    """each key of ``rows`` once, in the order first held, by its text (:data:`_TEXT`): its first row's values, and
-    the last state a row of it carried (``scope``), as the leftover files' reach was read in file order.
+    """each key of ``rows`` once, in the order first held, by its text (:data:`_TEXT`): its first row's values, the
+    last state a row of it carried (``scope``), as the leftover files' reach was read in file order, and the newest
+    place a row of it was written (:data:`_RANK`, when ``rows`` holds it).
 
     :param rows: rows holding :data:`_TEXT` and the key columns, and ``scope`` when given
     :ptype rows: pyarrow.Table
@@ -4357,6 +4427,10 @@ def _first_each(rows: Any, scope: str | None) -> Any:
     _, at, each = np.unique(codes, return_index=True, return_inverse=True)
     order = np.argsort(at, kind="stable")
     first = rows.take(pa.array(at[order]))
+    if _RANK in rows.column_names:
+        newest = np.full(len(at), np.iinfo(np.int64).min, dtype=np.int64)
+        np.maximum.at(newest, each, rows.column(_RANK).to_numpy())
+        first = first.set_column(first.schema.get_field_index(_RANK), _RANK, pa.array(newest[order], pa.int64()))
     if scope is not None:
         # each key's last row carrying a state (a row of none carries no state; a key of none, none)
         carried = np.flatnonzero(rows.column(scope).is_valid().to_numpy(zero_copy_only=False))
@@ -4377,12 +4451,25 @@ def recovery_reach_job(
     noted_files: tuple[str, ...],
     reach_file: str,
     page: int,
+    noted_from: tuple[str, ...] = (),
 ) -> tuple[tuple[tuple[tuple[str, str], ...], ...], int]:
     """what a recovery reaches (decision 28), in a worker process, as Arrow end to end: the keys and prefixes the
     leftover ``files`` name (their key columns, and the state a table keyed without it carries, read alone; each
     file's checksum verified first) and the keys the lost files' notes name, each key once by its text, written to
     ``reach_file`` (``page`` keys a batch): its key columns as typed, :data:`_TEXT`, :data:`_STATE`, :data:`_UNDER`
-    (a cleared prefix holds it: its rows come with the prefix's read) and :data:`_NOTED`.
+    (a cleared prefix that is read holds it: its rows come with the prefix's read), :data:`_NOTED`, :data:`_RANK` and
+    :data:`_DROPPED`.
+
+    **A prefix a file drops from the copy only** (its ``threetears.delta.copy_only_prefixes``, applied after the file's
+    rows) is never read from L3: L3 keeps every row under it, so a read would put back into the fold's part the rows the
+    commit let go, as ``DeltaRecreator`` rebuilding a lost file never reads under one (the owner's ruling of
+    2026-12-03). The files are taken in the order their writes began (:func:`_files_order`); a key under a drop is
+    dropped (:data:`_DROPPED`: neither read by key nor a delete marker) unless a file after the drop's wrote it or
+    cleared a prefix over it that is read; the drop's own file's rows under it are dropped, as the clear applies after
+    them. A cleared prefix a drop at or after its file holds whole is not read (the same prefix, or a longer one under
+    it). The drops and the prefixes read go to the reach file's metadata (:data:`_DROPS_METADATA`,
+    :data:`_READ_METADATA`), each with its place, for :func:`recovery_delta_job`. Nothing more is read for them: the
+    files' own metadata, already read.
 
     :param root: the delta files' root
     :ptype root: str
@@ -4400,8 +4487,11 @@ def recovery_reach_job(
     :ptype reach_file: str
     :param page: keys a batch of the reach file: one keyed read's worth
     :ptype page: int
-    :return: the prefixes the files clear (each its ``(column, text)`` pairs, in order first named), and how many keys
-        no prefix holds (read by key)
+    :param noted_from: beside ``noted_files``, the lost file each one's keys are of, placed among ``files`` by its
+        name; empty: every noted key written after every leftover file
+    :ptype noted_from: tuple[str, ...]
+    :return: the prefixes the files clear that are read (each its ``(column, text)`` pairs, in order first named), and
+        how many keys are read by key
     :rtype: tuple
     :raises ValueError: when a file is not of the delta files' format
     """
@@ -4411,7 +4501,10 @@ def recovery_reach_job(
     kind_of = dict(kinds)
     read = [*table.key, *((delta_scope,) if delta_scope is not None else ())]
     schema = pa.schema([(column, types[column]) for column in read])
-    prefixes: list[dict[str, str]] = []
+    order = _files_order([*files, *noted_from])
+    # function-local, a recovery's few: each prefix once, in the order first named, with the newest place naming it
+    cleared: dict[str, tuple[dict[str, str], int]] = {}
+    drops: dict[str, tuple[dict[str, str], int]] = {}
     held: list[Any] = []
     for file in files:
         # its checksum verified before a key is read: a damaged file raises, never names other keys
@@ -4420,11 +4513,20 @@ def recovery_reach_job(
         metadata = rows.schema.metadata or {}
         if metadata.get(_FORMAT_METADATA) != _DELTA_FORMAT:
             raise ValueError(f"{file}: a delta file of format {metadata.get(_FORMAT_METADATA)!r}")
-        for prefix in json.loads(metadata[_PREFIXES_METADATA]):
-            if dict(prefix) not in prefixes:
-                prefixes.append(dict(prefix))
-        held.append(rows.select(read).replace_schema_metadata(None).cast(schema))
-    from_files = pa.concat_tables(held) if held else schema.empty_table()
+        named = json.loads(metadata[_PREFIXES_METADATA])
+        copy_only = set(_copy_only_positions(metadata, len(named)))
+        place = order[file]
+        for at, prefix in enumerate(named):
+            into = drops if at in copy_only else cleared
+            said = json.dumps(prefix, sort_keys=True)
+            into[said] = (dict(prefix), max(place, into[said][1]) if said in into else place)
+        held.append(
+            rows.select(read)
+            .replace_schema_metadata(None)
+            .cast(schema)
+            .append_column(_RANK, pa.array(np.full(rows.num_rows, place, dtype=np.int64)))
+        )
+    from_files = pa.concat_tables(held) if held else schema.append(pa.field(_RANK, pa.int64())).empty_table()
     # every key text in its one canonical spelling (key_text, an instant's with ``instant``): a file's ``...Z`` and a
     # note's ``...+00:00`` of one instant are one key, as the writer's records and the copy name it
     instants = table.instants
@@ -4439,29 +4541,66 @@ def recovery_reach_job(
     noted_parts = [_read_rows_file(base / file) for file in noted_files]
     noted_texts = pa.concat_tables(noted_parts) if noted_parts else None
     if noted_texts is not None and noted_texts.num_rows:
+        # each noted key written where its lost file's write began; a lost file not named, after every leftover file
+        places = np.concatenate(
+            [
+                np.full(part.num_rows, order[noted_from[index]] if index < len(noted_from) else _LATEST, np.int64)
+                for index, part in enumerate(noted_parts)
+            ]
+        )
         typed = pa.table(
             {column: _typed_texts(noted_texts.column(column), kind_of[column], types[column]) for column in table.key}
         )
         texts = _key_texts([_text_column(typed.column(column), instant=column in instants) for column in table.key])
-        noted = _first_each(typed.append_column(_TEXT, texts), None)
+        noted = _first_each(typed.append_column(_TEXT, texts).append_column(_RANK, pa.array(places)), None)
         named = pc.is_in(reach.column(_TEXT), value_set=noted.column(_TEXT))
         reach = reach.append_column(_NOTED, pc.fill_null(named, False))
+        if reach.num_rows:
+            # a key both a file and the notes name: the newer of the two places
+            at = pc.index_in(reach.column(_TEXT), value_set=noted.column(_TEXT))
+            noted_place = pc.fill_null(pc.take(noted.column(_RANK), at), -1)
+            newer = pc.max_element_wise(reach.column(_RANK), noted_place)
+            reach = reach.set_column(reach.schema.get_field_index(_RANK), _RANK, newer)
         extra = noted.filter(pc.invert(pc.is_in(noted.column(_TEXT), value_set=reach.column(_TEXT))))
         extra = extra.append_column(_STATE, pa.nulls(extra.num_rows, reach.schema.field(_STATE).type))
         extra = extra.append_column(_NOTED, pa.repeat(True, extra.num_rows))
         reach = pa.concat_tables([reach, extra.select(reach.column_names)])
     else:
         reach = reach.append_column(_NOTED, pa.repeat(False, reach.num_rows))
+    # a cleared prefix a drop at or after its file holds whole is not read: every row under it is dropped from the
+    # copy, and L3 still holds them (a key under it a later file wrote is read by key below)
+    ranked_drops = list(drops.values())
+    reads = [
+        (prefix, place)
+        for prefix, place in cleared.values()
+        if not any(
+            dropped >= place and all(prefix.get(column) == value for column, value in drop.items())
+            for drop, dropped in ranked_drops
+        )
+    ]
     key_texts = {column: _text_column(reach.column(column), instant=column in instants) for column in table.key}
-    reach = reach.append_column(_UNDER, _under_prefixes(key_texts, reach.num_rows, prefixes, instants))
+    reach = reach.append_column(_UNDER, _under_prefixes(key_texts, reach.num_rows, [p for p, _ in reads], instants))
+    # dropped: under a drop at or after both the newest place the key was written and the newest read prefix over it
+    dropped_at = _under_ranks(key_texts, reach.num_rows, ranked_drops, instants)
+    read_at = _under_ranks(key_texts, reach.num_rows, reads, instants)
+    written_at = reach.column(_RANK).to_numpy() if reach.num_rows else np.zeros(0, np.int64)
+    dropped = (dropped_at >= 0) & (dropped_at >= np.maximum(written_at, read_at))
+    reach = reach.append_column(_DROPPED, pa.array(dropped, pa.bool_()))
+    reach = reach.replace_schema_metadata(
+        {
+            _READ_METADATA: json.dumps([[prefix, place] for prefix, place in reads]).encode(),
+            _DROPS_METADATA: json.dumps([[prefix, place] for prefix, place in ranked_drops]).encode(),
+        }
+    )
     path = base / reach_file
     path.parent.mkdir(parents=True, exist_ok=True)
     with pa.OSFile(str(path), "wb") as sink, pa_ipc.new_file(sink, reach.schema) as writer:
         # one batch a page of keys: a keyed read's worth each (the reach's pieces joined first)
         for batch in reach.combine_chunks().to_batches(max_chunksize=max(page, 1)):
             writer.write_batch(batch)
-    keyed = int(pc.sum(pc.invert(reach.column(_UNDER))).as_py() or 0) if reach.num_rows else 0
-    return tuple(tuple(prefix.items()) for prefix in prefixes), keyed
+    by_key = pc.invert(pc.or_(reach.column(_UNDER), reach.column(_DROPPED)))
+    keyed = int(pc.sum(by_key).as_py() or 0) if reach.num_rows else 0
+    return tuple(tuple(prefix.items()) for prefix, _ in reads), keyed
 
 
 def _reach_columns(path: Path, read: Sequence[str], delta_scope: str | None, types: Mapping[str, Any]) -> Any:
@@ -4518,7 +4657,8 @@ def recovery_unstated_job(
     rows = _read_rows_file(base / pages_file)
     instants = instant_key_columns(key, kinds)
     found = _key_texts([_text_column(rows.column(column), instant=column in instants) for column in key])
-    gone = pc.invert(pc.is_in(reach.column(_TEXT), value_set=found))
+    # a key a copy-only clear drops is never read (recovery_reach_job): not gone, only left out of the copy
+    gone = pc.and_(pc.invert(pc.is_in(reach.column(_TEXT), value_set=found)), pc.invert(reach.column(_DROPPED)))
     unstated = pc.and_(pc.and_(reach.column(_NOTED), gone), pc.is_null(reach.column(_STATE)))
     return bool(pc.any(unstated).as_py())
 
@@ -4561,6 +4701,14 @@ def recovery_delta_job(
     then every row L3 holds under them or of their keys (every column set, so a held row takes L3's whole), then a
     delete marker for each key reached (by key) that L3 no longer holds, carrying its state.
 
+    **The leftover files' copy-only drops** (the reach file's :data:`_DROPS_METADATA`, :func:`recovery_reach_job`): a
+    row read under a cleared prefix wider than a drop is left out when the drop is at or after both the newest place a
+    file wrote its key and the newest read prefix over it, as the drop's file applied it after its rows; a row of a
+    replaced state (decision 31) is kept as read, its state's part replaced whole. Each drop is cleared again: after the
+    rows, as its file named it, when no row kept lies under it, so a later recovery reading this file still reads
+    nothing under it; before the rows when one does (a key a later file wrote again), which no clear after the rows
+    could keep.
+
     :param root: the delta files' root
     :ptype root: str
     :param plain: the table, :meth:`FoldedTable.plain`
@@ -4595,8 +4743,30 @@ def recovery_delta_job(
     read = [_read_rows_file(base / file).select(list(types)).cast(schema) for file in pages_files]
     rows = pa.concat_tables(read) if read else schema.empty_table()
     reach = _read_rows_file(base / reach_file)
-    found = _key_texts([_text_column(rows.column(column), instant=column in table.instants) for column in table.key])
-    gone = pc.and_(pc.invert(reach.column(_UNDER)), pc.invert(pc.is_in(reach.column(_TEXT), value_set=found)))
+    texts = {column: _text_column(rows.column(column), instant=column in table.instants) for column in table.key}
+    found = _key_texts([texts[column] for column in table.key])
+    drops = _ranked_prefixes(reach.schema.metadata or {}, _DROPS_METADATA)
+    dropped_at = _under_ranks(texts, rows.num_rows, drops, table.instants)
+    if bool((dropped_at >= 0).any()):
+        # a row L3 answered under a drop (a read prefix wider than it): kept only when written or read after the drop
+        reads = _ranked_prefixes(reach.schema.metadata or {}, _READ_METADATA)
+        read_at = _under_ranks(texts, rows.num_rows, reads, table.instants)
+        at = pc.index_in(found, value_set=reach.column(_TEXT))
+        written_at = pc.fill_null(pc.take(reach.column(_RANK), at), -1).to_numpy(zero_copy_only=False)
+        keep = (dropped_at < 0) | (np.maximum(written_at, read_at) > dropped_at)
+        if replaced and table.scope_column is not None:
+            row_scopes = pc.binary_join_element_wise(
+                pa.scalar(table.scope_prefix or ""), pc.cast(rows.column(table.scope_column), pa.string()), ""
+            )
+            whole = pc.fill_null(pc.is_in(row_scopes, value_set=pa.array(replaced)), False)
+            keep |= np.asarray(whole.to_numpy(zero_copy_only=False), dtype=bool)
+        rows = rows.filter(pa.array(keep))
+        texts = {column: _text_column(rows.column(column), instant=column in table.instants) for column in table.key}
+    # a key a drop holds is never read (recovery_reach_job): no marker, the drop's clear takes it out
+    gone = pc.and_(
+        pc.and_(pc.invert(reach.column(_UNDER)), pc.invert(reach.column(_DROPPED))),
+        pc.invert(pc.is_in(reach.column(_TEXT), value_set=found)),
+    )
     state = reach.column(_STATE)
     if replaced and table.scope_column is not None:
         known = state if delta_scope is not None else reach.column(table.scope_column)
@@ -4629,17 +4799,21 @@ def recovery_delta_job(
     if rows.num_rows:
         segments.append(("typed", rows, list(types)))
     segments.append(("deleted", marked))
+    before = [dict(prefix) for prefix in prefixes]
+    after: list[dict[str, str]] = []
+    for drop, _ in drops:
+        holds = bool(_under_texts(texts, rows.num_rows, [drop], table.instants).any())
+        (before if holds else after).append(drop)
     write_id = versioned_write_id(term, f"{_RECOVERY_WRITE}-{uuid.uuid7().hex}")
-    built = build_file_table(
-        table.name, types, table.key, {}, [dict(prefix) for prefix in prefixes], segments, write_id
-    )
+    built = build_file_table(table.name, types, table.key, {}, before, segments, write_id, copy_prefixes=after)
     file = write_table_file(base, table.name, write_id, built)
     return file, int(rows.num_rows), int(count)
 
 
 async def _reach_pages(path: Path, key: Sequence[str]) -> AsyncIterator[Any]:
-    """the reach's keys no cleared prefix holds, a batch of the reach file at a time, as Arrow key columns: one page
-    of keys at a time, let go once read.
+    """the reach's keys no cleared prefix that is read holds and no copy-only clear drops (:data:`_DROPPED`: never read
+    from L3, :func:`recovery_reach_job`), a batch of the reach file at a time, as Arrow key columns: one page of keys
+    at a time, let go once read.
 
     :param path: the reach file
     :ptype path: Path
@@ -4651,7 +4825,7 @@ async def _reach_pages(path: Path, key: Sequence[str]) -> AsyncIterator[Any]:
     reader = await asyncio.to_thread(_opened_ipc, path)
     for index in range(reader.num_record_batches):
         batch = await asyncio.to_thread(reader.get_batch, index)
-        keyed = batch.filter(pc.invert(batch.column(_UNDER)))
+        keyed = batch.filter(pc.invert(pc.or_(batch.column(_UNDER), batch.column(_DROPPED))))
         if keyed.num_rows:
             yield keyed.select(list(key))
 

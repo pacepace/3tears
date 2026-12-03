@@ -6,6 +6,20 @@ packages (bumped in lock-step).
 
 ## Unreleased
 
+### core: a lost log's recovery reads nothing under a leftover file's copy-only drop
+
+**Fixed:** after a lost epoch log, the writer's recovery (decision 28) read every prefix a leftover delta file named
+from L3, its copy-only drops included. L3 keeps every row under such a drop, so the recovered full put the dropped
+rows back into the fold's part (a table with a keep rule dropped them again after the merge, but the read was made).
+Now recovery treats a drop as `DeltaRecreator` does: nothing is read from L3 under it, and it is cleared again in the
+recovery's file. A key under a drop is read by key only when a later leftover file wrote it again, or cleared a prefix
+over it that is read. "Later" is the order the files' writes began: the write version the file name carries
+(decision 53), then the name. A prefix a later-or-same drop holds whole is not read. A wider prefix read from L3 keeps
+its rows under the drop out. A lost file's noted keys are placed by the lost file's name. Nothing more is read: the
+files' own metadata decides it. `recovery_reach_job` takes `noted_from=` (each noted file's lost file).
+
+**Consumers:** none.
+
 ### core, epoch: a copy-only clear applies after the commit's rows; a bulk load carries copy-only drops
 
 **Changed** (the owner's decision of 2026-12-03): one load can hold two runs of one group (a backfill, a model
