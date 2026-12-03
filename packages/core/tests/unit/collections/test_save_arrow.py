@@ -778,10 +778,16 @@ async def test_a_delete_of_a_versioned_tables_keys_appends_gone_markers_and_dele
     await _on_rail(
         hub, lambda collection, conn: collection.delete_rows([("sn_NC1", "00001"), ("sn_NC1", "00002")], conn=conn)
     )
-    [statement] = _writes(hub)
+    # to a hub with the door the markers are a copy that appends (no conflict clause, no DELETE), never the INSERT
+    assert _writes(hub) == []
     assert _touched(hub) == [["sn_NC1"]]
-    assert statement["query"].startswith("INSERT INTO versioned_results (office_key, geo_id, epoch, gone) VALUES")
-    assert "DELETE" not in statement["query"] and "ON CONFLICT" not in statement["query"]
+    [(envelope, markers, _size)] = hub.arrow_requests()
+    assert envelope["table"] == "versioned_results"
+    assert envelope["columns"] == ["office_key", "geo_id", "epoch", "gone"]
+    assert envelope[APPEND_FIELD] is True
+    assert not {ON_CONFLICT_FIELD, CONFLICT_COLUMNS_FIELD, UPDATE_COLUMNS_FIELD, DELETE_FIELD} & envelope.keys()
+    assert markers.column("geo_id").to_pylist() == ["00001", "00002"]
+    assert markers.column("gone").to_pylist() == [True, True]
 
 
 async def test_a_whole_run_of_a_versioned_table_deleted_names_its_epoch_and_scope_to_the_broker() -> None:

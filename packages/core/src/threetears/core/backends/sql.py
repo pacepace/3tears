@@ -2510,7 +2510,10 @@ class SqlL3Backend:
         (:attr:`~threetears.core.collections.schema_backed.TableSchema.gone_marker_columns`); the table's other columns
         are left out, required of a live version only (its ``CHECK``). ``max_rows`` markers a multi-row ``INSERT``
         with no conflict clause, each within the bind-parameter limit; on ``conn`` a failing statement fails the
-        caller's transaction.
+        caller's transaction. On the L3 rail, to a hub that announced its Arrow write door (``write_arrow``), the
+        markers go as a copy that appends instead (``copy_records_to_table(..., append=True)``, as :meth:`copy_many`
+        appends a versioned table's versions), ``max_rows`` a request: never the ``INSERT``, whose parameters the
+        hub's database driver binds a value at a time on its event loop.
 
         :param table: the versioned or stamped table; its schema must be registered (:meth:`register_schema`)
         :ptype table: str
@@ -2548,11 +2551,26 @@ class SqlL3Backend:
             else _gone_markers(schema, keys, scope=scope, epoch=epoch)
         )
         width = len(columns)
-        per_statement = max(1, min(max_rows, schema_sql.MAX_STATEMENT_PARAMS // width))
+        appends = (
+            getattr(conn, "write_arrow", False) is True
+            and arrow_copy_available()
+            and all(schema_sql.copy_writes(column) for column in columns)
+        )
+        per_statement = max(1, max_rows if appends else min(max_rows, schema_sql.MAX_STATEMENT_PARAMS // width))
         names = ", ".join(column.name for column in columns)
         # every marker carries the delete's one stamp, and each statement says so; their scopes are handed to the
         # transaction that commits them
         with stamped_send(conn, _stamp_of(schema, epoch), touched, table=table):
+            if appends:
+                copied = [column.name for column in columns]
+                for start in range(0, len(rows), per_statement):
+                    await conn.copy_records_to_table(
+                        table, records=rows[start : start + per_statement], columns=copied, append=True
+                    )
+                _logger.debug(
+                    "gone markers appended by copy", extra={"extra_data": {"table": table, "keys": len(rows)}}
+                )
+                return len(rows)
             for start in range(0, len(rows), per_statement):
                 batch = rows[start : start + per_statement]
                 values = ", ".join(
