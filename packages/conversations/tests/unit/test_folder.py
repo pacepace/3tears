@@ -590,6 +590,8 @@ class TestConversationFolderId:
                 "language": "english",
                 "parent_type": None,
                 "parent_id": None,
+                "yolo_by": None,
+                "yolo_since": None,
             }
             rows.append(row)
             l3[str(row["conversation_id"])] = dict(row)

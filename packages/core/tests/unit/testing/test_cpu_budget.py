@@ -7,13 +7,22 @@ a slow run cannot fail it, a slow code path still does), not this machine's spee
 
 from __future__ import annotations
 
-import time
-
+import os
+import subprocess
+import sys
 import threading
+import time
+from typing import Any
 
 import pytest
 
-from threetears.core.testing.calibrate import CpuStopwatch, best_cpu_seconds, thread_cpu_seconds
+from threetears.core.testing.calibrate import (
+    CpuStopwatch,
+    best_cpu_seconds,
+    best_tree_cpu_interleaved,
+    thread_cpu_seconds,
+    tree_cpu_seconds,
+)
 
 
 class _ScriptedOperation:
@@ -100,3 +109,80 @@ class TestCpuStopwatch:
 
         assert spent.seconds > 0
         assert spent.ms == pytest.approx(spent.seconds * 1000)
+
+
+class TestTreeCpuSeconds:
+    """the CPU of this process and every process descended from it, the reaped ones included."""
+
+    def test_only_this_process_and_its_descendants_are_counted_from_a_process_listing(self) -> None:
+        """Flips if, read from a process listing (macOS's ``ps``: no ``/proc``), a process outside this one's tree (a
+        database, a neighbour) is counted, a grandchild (a worker a fork server started) is not, or ``ps``'s ``time``
+        column (``m:ss.cc``, ``hh:mm:ss``, ``dd-hh:mm:ss``) is misread."""
+        me = os.getpid()
+        listing = "\n".join(
+            [
+                "    1     0 1-00:00:00",  # init, outside the tree
+                f"{me:>5} {1:>5}   0:02.00",
+                f"90001 {me:>5}   0:00.50",  # the fork server, its reaped workers' CPU summed in
+                "90002 90001 00:00:01",  # a live worker
+                "90003     1   0:40.00",  # another process on the host
+                "",
+            ]
+        )
+        assert tree_cpu_seconds(lambda: listing) == pytest.approx(3.5)
+
+    def test_a_child_s_cpu_is_counted_while_it_lives_and_after_it_is_reaped(self) -> None:
+        """Flips if a live child's CPU is not counted, or is lost once it exits and is reaped (the tree's reading
+        would then fall)."""
+        burn = (
+            "import sys, time\n"
+            "start = time.process_time()\n"
+            "while time.process_time() - start < 0.2: pass\n"
+            "print('burnt', flush=True)\n"
+            "sys.stdin.read()\n"
+        )
+
+        def own() -> float:
+            spent = os.times()
+            return spent.user + spent.system
+
+        began, began_own = tree_cpu_seconds(), own()
+        child = subprocess.Popen([sys.executable, "-c", burn], stdin=subprocess.PIPE, stdout=subprocess.PIPE)
+        assert child.stdin is not None and child.stdout is not None
+        try:
+            assert child.stdout.readline() == b"burnt\n"
+            # this process's own CPU taken off: only the child's is asked about
+            assert tree_cpu_seconds() - began - (own() - began_own) >= 0.15
+        finally:
+            child.stdin.close()
+            child.wait(timeout=30)
+            child.stdout.close()
+        assert tree_cpu_seconds() - began - (own() - began_own) >= 0.15
+
+
+class TestBestTreeCpuInterleaved:
+    async def test_the_sides_run_turn_about_and_each_is_its_least_run(self) -> None:
+        """Flips if one side's runs all go before the other's (a host's load would then land on one side), the sides
+        are answered swapped, or a run the host stretched is taken over the side's least."""
+        costs = {"bare": [0.30, 0.20, 0.25], "path": [0.31, 0.40, 0.29]}
+        now = [0.0]
+        order: list[str] = []
+
+        def side(name: str) -> Any:
+            async def run() -> None:
+                order.append(name)
+                now[0] += costs[name][order.count(name) - 1]
+
+            return run
+
+        bare, path = await best_tree_cpu_interleaved(side("bare"), side("path"), runs=3, clock=lambda: now[0])
+        assert order == ["bare", "path"] * 3
+        assert bare == pytest.approx(0.20)
+        assert path == pytest.approx(0.29)
+
+    async def test_no_runs_is_refused(self) -> None:
+        async def nothing() -> None:
+            return None
+
+        with pytest.raises(ValueError, match="runs must be at least 1"):
+            await best_tree_cpu_interleaved(nothing, nothing, runs=0)

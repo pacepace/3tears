@@ -12,7 +12,7 @@ so a non-SQL backend (e.g. a git working tree) can be a first-class L3:
 - :class:`DurableStore` — the **high-level structured ops**: ``fetch_one`` / ``upsert``
   / ``delete`` / ``scan``, keyed by table + column dict + pk, **no SQL string**. This
   is the level the standard CRUD lifecycle uses. A SQL backend implements it by
-  *generating* SQL; a ``GitL3Backend`` (scriob) implements it as file read / write /
+  *generating* SQL; the git store (:class:`~threetears.core.backends.git.GitDurableStore`) implements it as file read / write /
   delete + commit. **This is the seam that makes a non-SQL durable backend possible.**
 
 The two are independent: a backend MAY implement only :class:`DurableStore` (a git
@@ -27,8 +27,11 @@ import math
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from datetime import datetime
-from typing import Any, Final, Literal, Protocol, runtime_checkable
+from typing import TYPE_CHECKING, Any, Final, Literal, Protocol, runtime_checkable
 from uuid import UUID
+
+if TYPE_CHECKING:
+    from threetears.core.collections.schema_backed import TableSchema
 
 __all__ = [
     "ArrowL3Reader",
@@ -61,6 +64,8 @@ __all__ = [
     "PrefixDeletingStore",
     "RawL3Pool",
     "RowcountUnreadableError",
+    "TransactionTooLargeError",
+    "SchemaRegisteringStore",
     "TruncatingStore",
     "load_requests",
     "load_wait_seconds",
@@ -228,7 +233,7 @@ class DurableStore(Protocol):
     """Structured, **SQL-free** durable-tier operations keyed by table + columns + pk.
 
     This is the seam the collection CRUD lifecycle uses and the one a non-SQL backend
-    implements: a SQL backend generates SQL from the table/columns; a ``GitL3Backend``
+    implements: a SQL backend generates SQL from the table/columns; the git store (``GitDurableStore``)
     reads/writes/deletes the entity's file in a working tree and stages it. No method
     takes or returns a SQL string. ``pk`` is a column→value mapping (single- or
     composite-pk); a row is a column→value mapping. Conformance is asserted via
@@ -294,6 +299,27 @@ class DurableStore(Protocol):
         ...
 
 
+@runtime_checkable
+class SchemaRegisteringStore(Protocol):
+    """A durable store that takes a table's :class:`TableSchema` before the table is used.
+
+    A schema-backed collection hands its schema to such a store when it is built: ``SqlL3Backend`` generates its
+    statements from it, ``SqliteL3Backend`` also creates or checks the table in its file.
+    """
+
+    def register_schema(self, table: str, schema: TableSchema) -> None:
+        """take ``schema`` as ``table``'s.
+
+        :param table: the table's name
+        :ptype table: str
+        :param schema: its schema
+        :ptype schema: TableSchema
+        :return: nothing
+        :rtype: None
+        """
+        ...
+
+
 class RawL3Pool(Protocol):
     """a raw asyncpg-shaped pool: the surface :class:`~threetears.core.backends.sql.SqlL3Backend` wraps.
 
@@ -323,8 +349,8 @@ class RawL3Pool(Protocol):
 
 #: what a registry (:meth:`~threetears.core.collections.registry.CollectionRegistry.configure`,
 #: ``register``, ``bind_table``) and a collection's ``l3_pool`` accept as L3. A :class:`DurableStore`
-#: (a :class:`~threetears.core.backends.sql.SqlL3Backend`, or a non-SQL store such as scriob's
-#: ``GitL3Backend``) is held unchanged; a :class:`RawL3Pool` is wrapped in a ``SqlL3Backend`` (by the
+#: (a :class:`~threetears.core.backends.sql.SqlL3Backend`, or a non-SQL store such as the git store,
+#: ``GitDurableStore``) is held unchanged; a :class:`RawL3Pool` is wrapped in a ``SqlL3Backend`` (by the
 #: registry when configured, by the collection on first use when assigned directly), which gains it
 #: the structured ops. An :class:`L3Backend` that is not also a ``DurableStore`` is a raw pool too.
 type L3PoolLike = L3Backend | DurableStore | RawL3Pool
@@ -1092,6 +1118,15 @@ class RowcountUnreadableError(ValueError):
     "no rows": a fenced update that "lost", a delete that "found nothing" are decisions a caller
     makes on 0, and this is not 0. A :class:`ValueError` so a caller already treating a bad tag as
     a value error keeps doing so.
+    """
+
+
+class TransactionTooLargeError(RuntimeError):
+    """a transaction the store cannot carry as one unit; nothing in it was written.
+
+    Raised before anything is sent: the store's own bound (a git change set forwarded to its writer as one NATS
+    request, which the broker's ``max_payload`` caps) refuses the whole. A caller that batched for speed, as a
+    write-buffered flush does, writes the rows one by one instead; that is the expected answer, not a failure.
     """
 
 

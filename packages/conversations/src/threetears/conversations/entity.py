@@ -24,6 +24,8 @@ from uuid import UUID
 
 from enum import StrEnum
 
+from threetears.conversations.requests.model import Address
+from threetears.conversations.requests.yolo import YoloSwitch
 from threetears.core.entities.base import BaseEntity
 
 __all__ = [
@@ -550,6 +552,87 @@ class Conversation(BaseEntity):
         meta = dict(self.metadata) if self.metadata is not None else {}
         meta["close_reason"] = reason
         self.metadata = meta
+
+    @property
+    def yolo_by(self) -> str | None:
+        """
+        return who turned yolo on, as an address (``user:<id>``), or ``None`` while it is off.
+
+        :return: the address, or ``None``
+        :rtype: str | None
+        """
+        value: str | None = self._get_raw("yolo_by")
+        return value
+
+    @yolo_by.setter
+    def yolo_by(self, value: str | None) -> None:
+        """
+        set who turned yolo on; :meth:`turn_yolo_on` / :meth:`turn_yolo_off` keep the pair whole.
+
+        :param value: the address, or ``None``
+        :ptype value: str | None
+        """
+        BaseEntity.__setattr__(self, "yolo_by", value)
+
+    @property
+    def yolo_since(self) -> datetime | None:
+        """
+        return when yolo was turned on, or ``None`` while it is off.
+
+        :return: UTC datetime, or ``None``
+        :rtype: datetime | None
+        """
+        value: datetime | None = self._get_raw("yolo_since")
+        return value
+
+    @yolo_since.setter
+    def yolo_since(self, value: datetime | None) -> None:
+        """
+        set when yolo was turned on.
+
+        :param value: UTC datetime, or ``None``
+        :ptype value: datetime | None
+        """
+        BaseEntity.__setattr__(self, "yolo_since", value)
+
+    @property
+    def yolo(self) -> YoloSwitch:
+        """
+        return the conversation's yolo switch, as the request gates read it.
+
+        :return: on (with who and since) or off
+        :rtype: YoloSwitch
+        """
+        by = self.yolo_by
+        return YoloSwitch(by=Address.parse(by) if by else None, since=self.yolo_since if by else None)
+
+    def turn_yolo_on(self, by: Address) -> None:
+        """
+        turn yolo on, recording who did and when.
+
+        gates whose rule is ``unless_yolo`` stop asking; each call they let through
+        is still recorded and audited as auto-approved by yolo, naming ``by``.
+
+        :param by: who turned it on (``user:<id>``)
+        :ptype by: Address
+        :return: nothing
+        :rtype: None
+        """
+        now = datetime.now(UTC)
+        self.yolo_by = str(by)
+        self.yolo_since = now
+        self.date_updated = now
+
+    def turn_yolo_off(self) -> None:
+        """
+        turn yolo off: every gate asks again.
+
+        :return: nothing
+        :rtype: None
+        """
+        self.yolo_by = None
+        self.yolo_since = None
+        self.date_updated = datetime.now(UTC)
 
     def summarize_into(self, text: str) -> None:
         """

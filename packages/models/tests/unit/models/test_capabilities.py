@@ -540,6 +540,29 @@ class TestCapabilityOverride:
         assert result.cost_per_output_token == Decimal("0.000005")
         assert result.cost_per_request == Decimal("0.0001")
 
+    def test_override_applies_to_cache_cost_fields(self) -> None:
+        """the prompt-cache read and write prices can be overridden, and the
+        layered capabilities a cost function prices from carry them rather
+        than leaving cache tokens to fall back to the input rate.
+        """
+        self._registered("test-cache-cost-override")
+        register_capability_override(
+            "test-cache-cost-override",
+            CapabilityOverride(
+                cost_per_input_token=Decimal("0.000003"),
+                cost_per_output_token=Decimal("0.000015"),
+                cost_per_cache_read_token=Decimal("0.0000003"),
+                cost_per_cache_write_token=Decimal("0.00000375"),
+            ),
+        )
+        result = get_capabilities("test-cache-cost-override")
+        assert result is not None
+        assert result.cost_per_cache_read_token == Decimal("0.0000003")
+        assert result.cost_per_cache_write_token == Decimal("0.00000375")
+        listed = list_capabilities()["test-cache-cost-override"]
+        assert listed.cost_per_cache_read_token == Decimal("0.0000003")
+        assert listed.cost_per_cache_write_token == Decimal("0.00000375")
+
     def test_override_applies_to_capability_flags(self) -> None:
         """boolean capability flags can be overridden (e.g. disable streaming
         in a deployment that wraps the response).

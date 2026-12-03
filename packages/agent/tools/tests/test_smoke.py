@@ -1,4 +1,4 @@
 def test_agent_tools_import() -> None:
     from threetears.agent.tools import __version__
 
-    assert __version__ == "0.96.5"
+    assert __version__ == "0.97.0"

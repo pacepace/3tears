@@ -283,6 +283,29 @@ class CircuitBreaker:
         with self._lock:
             return self._last_activity
 
+    def seconds_until_admit(self) -> float:
+        """how long until this breaker could next admit a call, read with no side effects.
+
+        unlike :meth:`check`, never moves OPEN to HALF_OPEN, never admits a probe and
+        never touches ``last_activity``, so it can serve as an eligibility test.
+        ``0.0`` means a call would be admitted now (CLOSED, an OPEN breaker whose
+        recovery window has elapsed, or a HALF_OPEN one whose probe is lost); a positive
+        value is the wait, from an OPEN breaker's recovery window or a HALF_OPEN
+        breaker's in-flight probe.
+
+        :return: seconds until a call could be admitted, ``0.0`` when one would be now
+        :rtype: float
+        """
+        with self._lock:
+            now = self._clock()
+            if self._state == CircuitState.CLOSED:
+                return 0.0
+            if self._state == CircuitState.HALF_OPEN:
+                if not self._probe_in_flight:
+                    return 0.0
+                return max(0.0, self._probe_timeout_seconds - (now - self._probe_started_at))
+            return max(0.0, self._recovery_timeout_seconds - (now - self.last_failure_time))
+
     def check(self) -> None:
         """verifies circuit allows request to proceed.
 
@@ -638,6 +661,11 @@ class CircuitBreakerCallback(BaseCallbackHandler):
 _STATE_SEVERITY = {CircuitState.CLOSED: 0, CircuitState.HALF_OPEN: 1, CircuitState.OPEN: 2}
 
 
+#: blake2b accepts keys up to 64 bytes; under 16 is too weak to hide a credential's fingerprint
+_FINGERPRINT_KEY_MIN = 16
+_FINGERPRINT_KEY_MAX = 64
+
+
 class CircuitBreakerRegistry:
     """registry of circuit breakers, one per provider -- or per provider and credential.
 
@@ -654,10 +682,12 @@ class CircuitBreakerRegistry:
     ``credential=`` gives each credential its own breaker on that provider.
 
     the credential is never held. the registry keys it by a short keyed
-    blake2b fingerprint whose key is random per registry, so the fingerprint
-    identifies the credential only inside this registry: it is not a digest
-    anyone could recompute from the key, and it is not stable across
-    processes. it never reaches a log line, an error, or :meth:`status` --
+    blake2b fingerprint. by default the key is random per registry, so the
+    fingerprint identifies the credential only inside this registry: it is not
+    a digest anyone could recompute from the key, and it is not stable across
+    processes. a caller that passes ``fingerprint_key`` gets the same
+    fingerprint wherever that key is used, and holds the key as it holds the
+    credentials. it never reaches a log line, an error, or :meth:`status` --
     each breaker still reports and logs under the provider name alone.
 
     **credential-scoped breakers are bounded.** a process that sees many keys,
@@ -688,8 +718,14 @@ class CircuitBreakerRegistry:
     :param clock: monotonic seconds source, shared with every breaker created;
         ``None`` reads :func:`time.monotonic`
     :ptype clock: Callable[[], float] | None
-    :raises ValueError: when ``credential_idle_seconds`` is not positive or
-        ``max_credential_breakers`` is less than one
+    :param fingerprint_key: the blake2b key the credential fingerprints are made with, used
+        as given and nothing is drawn; ``None`` draws 32 random bytes on the first
+        fingerprint. pass one when several processes of a host must agree on a credential's
+        fingerprint, or in a test that needs fingerprints to be deterministic
+    :ptype fingerprint_key: bytes | None
+    :raises ValueError: when ``credential_idle_seconds`` is not positive,
+        ``max_credential_breakers`` is less than one, or ``fingerprint_key`` is not
+        16 to 64 bytes long
     """
 
     def __init__(
@@ -701,7 +737,13 @@ class CircuitBreakerRegistry:
         credential_idle_seconds: float = 3600.0,
         max_credential_breakers: int = 1024,
         clock: Callable[[], float] | None = None,
+        fingerprint_key: bytes | None = None,
     ) -> None:
+        if fingerprint_key is not None and not _FINGERPRINT_KEY_MIN <= len(fingerprint_key) <= _FINGERPRINT_KEY_MAX:
+            raise ValueError(
+                f"fingerprint_key must be {_FINGERPRINT_KEY_MIN} to {_FINGERPRINT_KEY_MAX} bytes, "
+                f"got {len(fingerprint_key)}"
+            )
         if credential_idle_seconds <= 0:
             raise ValueError(f"credential_idle_seconds must be positive, got {credential_idle_seconds}")
         if max_credential_breakers < 1:
@@ -725,8 +767,9 @@ class CircuitBreakerRegistry:
         # breakers were all dropped as idle (they were CLOSED) instead of losing it
         # a read-only snapshot replaced whole under the lock: one entry per provider, a handful
         self._providers: frozenset[str] = frozenset()
-        # drawn on the first fingerprint, never at construction: the default registry is built at import
-        self._fingerprint_key: bytes | None = None
+        # a given key is used as-is; otherwise drawn on the first fingerprint, never at
+        # construction: the default registry is built at import
+        self._fingerprint_key: bytes | None = fingerprint_key
         self._lock = threading.Lock()
 
     def _fingerprint(self, credential: str | None) -> str | None:
@@ -785,6 +828,30 @@ class CircuitBreakerRegistry:
             held.last_get = now
             held.order = self._gets
         return held.breaker
+
+    def peek(
+        self, provider_name: str, *, credential: str | None = None, model: str | None = None
+    ) -> CircuitBreaker | None:
+        """returns the breaker for a provider (and credential, and model) if one exists, never creating it.
+
+        :meth:`get` creates a breaker and marks it as just used, which keeps it from
+        idle eviction; ``peek`` does neither, so a reader that only wants to know
+        whether a key is healthy leaves no trace in the registry. (The first call
+        with a credential still draws the registry's fingerprint key, as ``get`` would.)
+
+        :param provider_name: identifier for provider
+        :ptype provider_name: str
+        :param credential: the api key or token the calls are made with, ``None`` for the provider's own
+        :ptype credential: str | None
+        :param model: the model whose rate limits the breaker counts, ``None`` for the provider's own
+        :ptype model: str | None
+        :return: the existing breaker, or ``None`` when none has been created
+        :rtype: CircuitBreaker | None
+        """
+        key = (provider_name, self._fingerprint(credential), model)
+        with self._lock:
+            held = self._breakers.get(key)
+        return held.breaker if held is not None else None
 
     def _evict_credential_breakers_locked(self, now: float) -> None:
         """drop idle, then least recently used, CLOSED credential breakers. **caller holds the lock.**

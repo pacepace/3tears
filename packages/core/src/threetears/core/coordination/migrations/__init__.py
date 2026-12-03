@@ -1,16 +1,18 @@
 """3tears core coordination migrations.
 
 :func:`register` wires this package's versioned migrations into a shared
-:class:`~threetears.core.data.migrations.runner.MigrationRunner`. The package owns the four tables
-the durable coordination primitives keep their state in: ``coordination_counters``,
-``coordination_claims``, ``coordination_revocations`` and ``coordination_redemptions``.
+:class:`~threetears.core.data.migrations.runner.MigrationRunner`. The package owns the tables the
+durable coordination primitives keep their state in: ``coordination_counters``,
+``coordination_claims``, ``coordination_revocations``, ``coordination_redemptions``, and the budget
+ledger's ``coordination_ledger_accounts`` and ``coordination_documents``.
 
 PLATFORM scope: the tables land in whatever schema the caller binds through ``search_path`` before
 calling :meth:`MigrationRunner.apply_for_platform_schema`. A consumer whose primitives run in an
 agent schema re-registers this package at AGENT scope, as scriob already does for
 ``scheduled_jobs`` and ``epoch``. A consumer that cannot run DDL at all -- an agent or tool pod,
 whose broker refuses it -- declares the same schemas in its data section instead, from
-:data:`~threetears.core.coordination.tables.COORDINATION_TABLE_SCHEMAS`.
+:data:`~threetears.core.coordination.tables.COORDINATION_TABLE_SCHEMAS` and, for the budget ledger,
+:data:`~threetears.core.coordination.ledger_tables.LEDGER_TABLE_SCHEMAS`.
 
 version history:
 
@@ -29,6 +31,10 @@ version history:
 - v007 -- ``coordination_revocations`` carries its epoch (``ROW_STAMPED``): the epoch backfilled a page of keys a
   statement, the gone flag, the stored restore bucket, its ``(epoch_bucket, epoch)`` index and declaration, so a
   restore of a lost change log reads it a bucket at a time and the change-note ring can be retired.
+- v008 -- the contract step of v006: ``collection_write_marks`` dropped, no replica older than 0.95 being left to
+  read it.
+- v009 -- create the budget ledger's ``coordination_ledger_accounts`` and ``coordination_documents``,
+  rendered from their collections' declared schemas, order columns included.
 """
 
 from __future__ import annotations
@@ -46,6 +52,8 @@ from threetears.core.coordination.migrations.v006_drop_write_mark_triggers impor
 from threetears.core.coordination.migrations.v007_revocations_carry_their_epoch import (
     revocations_carry_their_epoch,
 )
+from threetears.core.coordination.migrations.v008_drop_collection_write_marks import drop_collection_write_marks
+from threetears.core.coordination.migrations.v009_create_ledger_tables import create_ledger_tables
 from threetears.core.coordination.tables import CoordinationRevocationsCollection
 from threetears.core.data.migrations import (
     MigrationRunner,
@@ -75,6 +83,8 @@ def register(runner: MigrationRunner, *, scope: MigrationScope = MigrationScope.
     pkg.version(5)(range_expiry_indexes)
     pkg.version(6)(drop_write_mark_triggers)
     pkg.version(7)(revocations_carry_their_epoch)
+    pkg.version(8)(drop_collection_write_marks)
+    pkg.version(9)(create_ledger_tables)
     # the revocation list caches absences: it carries its change-note triggers from the run that creates it
     pkg.mark_write_generation(CoordinationRevocationsCollection.schema)
     runner.register(pkg)

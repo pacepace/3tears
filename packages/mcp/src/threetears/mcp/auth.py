@@ -35,11 +35,13 @@ from __future__ import annotations
 import asyncio
 import os
 from collections.abc import Awaitable, Callable, Coroutine, Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any, Literal, Protocol, runtime_checkable
 from uuid import UUID
 
 from threetears.observe import PeriodicTask, cancel_and_wait, contain, get_logger, spawn_background
+
+from threetears.mcp.errors import ErrorCode
 
 # LocalGrantAuthorizer's collaborators come from the ``grants`` extra. Nothing else in this module
 # needs them, and a server with its own Authorizer must import this module without them, so their
@@ -52,17 +54,23 @@ try:
 except ImportError as _exc:  # NOSILENT: the grants extra is optional; LocalGrantAuthorizer names it
     _GRANTS_IMPORT_ERROR = _exc
 
+
 __all__ = [
     "Authorizer",
     "BearerTokenIdentityProvider",
     "BearerTokenResolver",
+    "CallAuthorizer",
     "EnvVarIdentityProvider",
     "GrantCacheUnavailableError",
     "Identity",
     "IdentityProvider",
     "LocalGrantAuthorizer",
     "PrincipalType",
+    "Refusal",
+    "ResourceAuthorizer",
+    "ResourceRequest",
     "TokenSource",
+    "ToolCall",
 ]
 
 log = get_logger(__name__)
@@ -96,6 +104,11 @@ class Identity:
     :ivar is_admin: convenience flag set by the
         :class:`IdentityProvider` when the identity has admin role.
         used by the auto-grant short-circuit; never persisted
+    :ivar host: the host's own object for this caller (its user record, its session, its grants), set by the
+        host's identity provider or resolver and read by its authorizer, its ``tools_for`` and its handlers (through
+        :attr:`~threetears.mcp.context.CallContext.identity`). The package never reads it, and it takes no part in
+        equality, hashing or ``repr``: two identities for one principal compare equal whatever each carries.
+        None when the host sets none
     """
 
     principal_type: PrincipalType
@@ -103,6 +116,7 @@ class Identity:
     groups: frozenset[UUID] = frozenset()
     roles: frozenset[UUID] = frozenset()
     is_admin: bool = False
+    host: Any = field(default=None, compare=False, repr=False)
 
 
 @runtime_checkable
@@ -352,6 +366,109 @@ class Authorizer(Protocol):
 
         :return: nothing
         :rtype: None
+        """
+        ...
+
+
+@dataclass(frozen=True, slots=True)
+class ToolCall:
+    """one tool call as an authorizer that asks for it sees it, before the handler runs.
+
+    :ivar tool_name: the tool the call names
+    :ivar arguments: the call's arguments, already checked against the tool's input schema (unless the tool opts out with
+        ``enforce_input_schema=False``); read-only
+    :ivar required_permission: the permission the tool requires
+    """
+
+    tool_name: str
+    arguments: Mapping[str, Any]
+    required_permission: str
+
+
+@dataclass(frozen=True, slots=True)
+class Refusal:
+    """an authorizer's refusal of a call with a code of its own, in place of ``PERMISSION_DENIED``.
+
+    :ivar code: a code of the server's :class:`~threetears.mcp.errors.ErrorCodes`, or its name; a name the server
+        never registered answers ``PERMISSION_DENIED`` and is logged
+    :ivar message: why the call is refused, for the caller
+    :ivar argument: the argument the refusal is about, when one is
+    :ivar content: the refused call's result content, when the server's own failures have a shape of their own (an
+        envelope its clients read): answered as :func:`~threetears.mcp.server.tool_error` answers it, a mapping as
+        the text block's JSON and the ``structuredContent``, a string as the text block, the code under ``_meta``.
+        None answers the framework's refusal text, as before. A resource refusal is a JSON-RPC error, whose ``data``
+        is the error model's detail: there ``content`` is not used
+    """
+
+    code: ErrorCode | str
+    message: str
+    argument: str | None = None
+    content: Mapping[str, Any] | str | None = None
+
+
+@runtime_checkable
+class CallAuthorizer(Authorizer, Protocol):
+    """an :class:`Authorizer` that decides on the whole call: the tool, its arguments and its permission.
+
+    :class:`~threetears.mcp.server.McpServer` calls :meth:`authorize_call` in place of
+    :meth:`Authorizer.allows` for every ``tools/call`` when its authorizer's class defines it, after the arguments
+    are checked against the input schema and before the handler runs. a gate that depends on an argument (a
+    session the caller may not reach, a target in a state that refuses the call) is an authorizer, then, rather
+    than a check inside each tool. an authorizer without it is called as before.
+    """
+
+    async def authorize_call(self, identity: Identity, call: ToolCall) -> bool | Refusal:
+        """decide whether ``identity`` may make ``call``.
+
+        :param identity: the caller
+        :ptype identity: Identity
+        :param call: the call
+        :ptype call: ToolCall
+        :return: ``True`` to run it, ``False`` to refuse it with ``PERMISSION_DENIED``, or a :class:`Refusal` to
+            refuse it with a code of its own
+        :rtype: bool | Refusal
+        """
+        ...
+
+
+@dataclass(frozen=True, slots=True)
+class ResourceRequest:
+    """one request for a resource as an authorizer that asks for it sees it, before the resource is read or listed.
+
+    :ivar uri: the URI asked for; a listing asks once for each fixed resource it would list
+    :ivar variables: what the URI binds in its template (``{"name": "s1"}`` for ``app://sessions/{name}/status``),
+        read-only; empty for a fixed resource
+    :ivar required_permission: the permission the resource or template requires
+    :ivar action: ``"list"``, ``"read"``, ``"subscribe"`` (``resources/subscribe``) or ``"listen"`` (a 2026-07-28
+        ``subscriptions/listen`` stream naming it)
+    """
+
+    uri: str
+    variables: Mapping[str, Any]
+    required_permission: str
+    action: Literal["list", "read", "subscribe", "listen"]
+
+
+@runtime_checkable
+class ResourceAuthorizer(Authorizer, Protocol):
+    """an :class:`Authorizer` that decides on a resource request: its URI, the template's variables, its permission.
+
+    :class:`~threetears.mcp.server.McpServer` calls :meth:`authorize_resource` in place of :meth:`Authorizer.allows`
+    for a fixed resource it would list and for every read, subscription and listen stream naming a resource, when its
+    authorizer's class defines it; a gate on a session or a tenant a URI names belongs here as a tool call's belongs
+    in :meth:`CallAuthorizer.authorize_call`. A template's listing (it names no URI) asks ``allows``.
+    """
+
+    async def authorize_resource(self, identity: Identity, request: ResourceRequest) -> bool | Refusal:
+        """decide whether ``identity`` may make ``request``.
+
+        :param identity: the caller
+        :ptype identity: Identity
+        :param request: the request
+        :ptype request: ResourceRequest
+        :return: ``True`` to serve it, ``False`` to refuse it with ``PERMISSION_DENIED`` (a listing leaves it out), or
+            a :class:`Refusal` to refuse it with a code of its own
+        :rtype: bool | Refusal
         """
         ...
 
@@ -821,6 +938,9 @@ class LocalGrantAuthorizer:
         grants = self._grants
         counts = self._held
         before = grants.get(grant_id)
+        if before == held:
+            # read again as it was held: nothing changes, and nothing is rebuilt
+            return
         if before is not None:
             grants = without_entry(grants, grant_id)
             remaining = counts[before] - 1

@@ -423,8 +423,13 @@ _RETRYABLE: tuple[type[Exception], ...] = (
 _NEVER_RETRYABLE: tuple[type[Exception], ...] = (ssl.SSLCertVerificationError,)
 
 
-def _is_retryable(error: Exception) -> bool:
-    """whether a later pool-start attempt may not meet ``error``.
+def is_retryable_connect_error(error: Exception) -> bool:
+    """whether a later connect attempt may not meet ``error``: the rule a pool start retries by.
+
+    :func:`create_pool_with_startup_timeout` retries each failed connect by this rule. a host that
+    opens a single connection instead (a migration run's connect) passes it as ``retry_on`` to
+    :func:`threetears.observe.retry_bounded`, so its connect and its pool start classify the same
+    failure the same way, rather than restating the rule and drifting from it.
 
     a resolver failure is retried only when the resolver says so (``EAI_AGAIN``: a cluster DNS that
     is not ready yet); a name it says does not exist will not exist on the next attempt.
@@ -960,7 +965,7 @@ async def create_pool_with_startup_timeout(
                 f"{_attempts_phrase(progress.attempts)}, each connect bounded at {per_connect}s; "
                 f"the budget ran out {progress.where_the_budget_ran_out()}, last failure: {type(cause).__name__}"
             )
-        elif _is_retryable(error):
+        elif is_retryable_connect_error(error):
             message = (
                 f"failed to connect to database {identity} within {startup_timeout}s: "
                 f"{_attempts_phrase(progress.attempts)}, each connect bounded at {per_connect}s; "
@@ -1007,7 +1012,7 @@ async def create_pool_with_startup_timeout(
         async with budget:
             pool = await retry_bounded(
                 attempt,
-                retry_on=_is_retryable,
+                retry_on=is_retryable_connect_error,
                 first_delay=POOL_START_RETRY_FIRST_DELAY_SECONDS,
                 max_delay=POOL_START_RETRY_MAX_DELAY_SECONDS,
                 deadline_seconds=startup_timeout,
@@ -1061,6 +1066,7 @@ __all__ = [
     "PoolStartupTimeoutError",
     "create_pool_with_startup_timeout",
     "get_pg_pool_kwargs",
+    "is_retryable_connect_error",
     "log_pool_created",
     "redact_dsn",
     "resolve_pool_connect_timeout",

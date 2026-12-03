@@ -9,6 +9,9 @@ One table per kind of state, each keyed ``(purpose, key)``:
 - ``coordination_redemptions`` -- single-use redemptions, the durable ledger shape
   (synchronous).
 
+The budget ledger's two tables, which never expire (``coordination_ledger_accounts`` and
+``coordination_documents``), are declared in :mod:`threetears.core.coordination.ledger_tables`.
+
 **Why ``purpose`` is in the key rather than the table name.** Each primitive used to name a KV
 bucket, and one process builds many of them: identity-core holds three attempt counters and
 identity-edge seven route throttles, each formerly its own bucket. A collection is registered per
@@ -27,15 +30,17 @@ deliberate case and a wiring gap look identical from outside and only the log te
 
 **A primitive whose contract is exactly-once refuses a registry with no L2**
 (:meth:`CoordinationCollection.require_l2_fence`): the compare-and-swap IS that guarantee, and
-without L2 two replicas can both be told they were first. That is ``RedemptionLedger`` and
-``IdempotencyKeyStore`` today.
+without L2 two replicas can both be told they were first. That is ``RedemptionLedger``,
+``IdempotencyKeyStore`` and ``BudgetLedger`` today.
 
-**The three compare-and-swap tables carry the swap's order** (``l2_epoch``, ``l2_revision``;
-:func:`~threetears.core.collections.schema_backed.l2_order_columns`). Counters, claims and
-redemptions are mutated only through ``l2_cas_mutate``, whose L3 persists are fenced on that order
-so a late persist of an earlier winner cannot overwrite a later one; ``l2_cas_mutate`` refuses a
-table without them. Revocations are written through ``save_entity`` and carry none. Coordination
-migration v002 adds the columns to tables created before them.
+**The compare-and-swap tables carry the swap's order** (``l2_epoch``, ``l2_revision``;
+:func:`~threetears.core.collections.schema_backed.l2_order_columns`). Counters, claims,
+redemptions, ledger accounts and documents are mutated only through ``l2_cas_mutate``, whose L3
+persists are fenced on that order so a late persist of an earlier winner cannot overwrite a later
+one; ``l2_cas_mutate`` refuses a table without them. Revocations are written through
+``save_entity`` and carry none. Coordination migration v002 adds the columns to tables v001
+created before them; the ledger tables are created with them by v009
+(:mod:`threetears.core.coordination.ledger_tables`).
 """
 
 from __future__ import annotations
@@ -94,6 +99,7 @@ __all__ = [
     "CoordinationRedemptionsCollection",
     "CoordinationRevocationsCollection",
     "CoordinationRow",
+    "coordination_columns",
     "coordination_collection",
     "replay_anchor_metadata",
     "table_def_for",
@@ -145,7 +151,7 @@ class CoordinationRow(BaseEntity):
     primary_key_field: str = "key"
 
 
-def _common_columns() -> list[Column]:
+def coordination_columns() -> list[Column]:
     """the columns every coordination table carries.
 
     :return: purpose, key, expiry and the two timestamps
@@ -435,12 +441,13 @@ class CoordinationCollection(SchemaBackedCollection[CoordinationRow]):
         :ptype now: datetime | None
         :param batch: the most rows to delete in one statement
         :ptype batch: int
-        :return: rows deleted, or 0 when this collection has no L3
+        :return: rows deleted, or 0 when this collection has no L3 or its rows never expire
         :rtype: int
         :raises threetears.core.exceptions.DataLayerUnavailableError: on an L3 failure, and
             whatever else the backend raises
         """
-        if self.l3_pool is None:
+        if self.l3_pool is None or self.expires_at_column is None:
+            # a table whose rows never expire has nothing for this statement to find.
             return 0
         cutoff = now or datetime.now(UTC)
         table = self.table_name
@@ -556,7 +563,7 @@ class CoordinationCountersCollection(CoordinationCollection):
         tenancy=TENANT_BY_SCHEMA,
         primary_key=("purpose", "key"),
         columns=[
-            *_common_columns(),
+            *coordination_columns(),
             # the count within the live window, and when that window opened. The window is
             # anchored at its first attempt, not refreshed per write, so a steady stream of
             # attempts cannot extend it.
@@ -595,7 +602,7 @@ class CoordinationClaimsCollection(CoordinationCollection):
         tenancy=TENANT_BY_SCHEMA,
         primary_key=("purpose", "key"),
         columns=[
-            *_common_columns(),
+            *coordination_columns(),
             Column("status", STRING_TYPE),
             Column("result", BYTES_TYPE, nullable=True),
             Column("error", STRING_TYPE, nullable=True),
@@ -646,7 +653,7 @@ class CoordinationRevocationsCollection(CoordinationCollection):
         row_epoch=ROW_STAMPED,
         primary_key=("purpose", "key"),
         columns=[
-            *_common_columns(),
+            *coordination_columns(),
             # the moment the key is revoked FROM: a session that started before it is denied, one
             # that starts after it is a legitimate new session. So the check is a comparison, not
             # a membership test.
@@ -693,7 +700,7 @@ class CoordinationRedemptionsCollection(CoordinationCollection):
         tenancy=TENANT_BY_SCHEMA,
         primary_key=("purpose", "key"),
         # mutated only through l2_cas_mutate, whose L3 persists are fenced on this order.
-        columns=[*_common_columns(), *l2_order_columns()],
+        columns=[*coordination_columns(), *l2_order_columns()],
         cas_column="date_updated",
         indexes=(
             SchemaIndex(
@@ -716,7 +723,10 @@ class CoordinationRedemptionsCollection(CoordinationCollection):
     )
 
 
-#: every coordination table, in migration order.
+#: the tables coordination migration v001 creates and v002 gives the order columns, in that order.
+#: Closed: v002 alters every table here that declares the order, so a table added here would be
+#: altered by an install still running v002 before anything had created it. A later table goes in
+#: a tuple of its own, created by a migration of its own.
 COORDINATION_TABLE_SCHEMAS: Final[tuple[TableSchema, ...]] = (
     CoordinationCountersCollection.schema,
     CoordinationClaimsCollection.schema,

@@ -824,9 +824,9 @@ class GroupMemberCollection(SchemaBackedCollection[GroupMemberEntity]):
         }
     )
     # v0.8.0 hygiene enrichment: ``date_added`` server default matches
-    # the platform DDL (test fixture line 171). Platform-managed --
-    # 3tears has no migration for this table; the FK to ``groups`` and
-    # the ``member_type`` CHECK constraint live in the platform DDL.
+    # the table DDL. The FK to ``groups`` and the ``member_type`` CHECK
+    # live in the DDL too: this package's migrations (v001, v012), or the
+    # host's own where the host creates the table.
     schema = TableSchema(
         name="group_members",
         write_generation=WRITE_GENERATION,
@@ -1503,10 +1503,10 @@ class RoleAssignmentCollection(SchemaBackedCollection[RoleAssignmentEntity]):
         }
     )
     # v0.8.0 hygiene enrichment: ``date_granted`` server default
-    # matches the platform DDL (test fixture line 200). Platform-
-    # managed table -- 3tears has no migration; FKs to ``roles`` /
-    # ``groups`` / ``namespaces`` and the ``scope_type`` CHECK live
-    # in the platform DDL.
+    # matches the table DDL. FKs to ``roles`` / ``groups`` /
+    # ``namespaces`` and the ``scope_type`` CHECK live in the DDL too:
+    # this package's migrations (v001, v012), or the host's own where
+    # the host creates the table.
     # v0.8.0 shard 04.6: bare-``id`` PK renamed to ``assignment_id``
     # to standardize on ``<entity>_id`` across all entity tables. The
     # rename happens at the platform DDL side (outside 3tears); the
@@ -1976,12 +1976,12 @@ class RoleAssignmentCollection(SchemaBackedCollection[RoleAssignmentEntity]):
         **Concurrency.** The lookup and the insert are two statements, and
         the race between them is not theoretical: every hub replica runs
         this at the same moment for the same tool manifest, and on the aibots
-        hub that left grants held twice (cobalt-dev, 2026-09-30). This
-        package declares no table, so it cannot put a unique index under the
-        natural key itself; the deploying application declares one (the
-        aibots hub's v121: ``(group_id, role_id, scope_namespace_id,
-        managed_by)`` for namespace scope, ``(group_id, role_id,
-        managed_by)`` for ``all``). Given that index, this method is
+        hub that left grants held twice (cobalt-dev, 2026-09-30). A unique
+        index under the natural key closes it: ``(group_id, role_id,
+        scope_namespace_id, managed_by)`` for namespace scope, ``(group_id,
+        role_id, managed_by)`` for ``all``. This package's v001 declares
+        both; a host that creates the table itself declares its own (the
+        aibots hub's v121). Given that index, this method is
         race-safe: the INSERT is ``ON CONFLICT DO NOTHING``, so the loser's
         insert is absorbed, and the loser reads the row that won -- by the
         natural key in EITHER partition, oldest first -- and answers
@@ -2005,8 +2005,10 @@ class RoleAssignmentCollection(SchemaBackedCollection[RoleAssignmentEntity]):
 
         - ``"namespace"`` — ``scope_id`` is the namespace UUID
         - ``"all"`` — ``scope_id`` must be ``None``
-        - ``"type_customer"`` — not supported via this method (raises
-          ``ValueError``)
+        - ``"type_customer"`` and ``"subtree"`` — not supported via this
+          method (raises ``ValueError``); no unique index holds their
+          natural key, so they are written with ``create`` and
+          ``save_entity``
 
         the ``managed_by`` argument stamps provenance onto freshly-
         inserted rows. when the row already exists the existing
@@ -2037,7 +2039,7 @@ class RoleAssignmentCollection(SchemaBackedCollection[RoleAssignmentEntity]):
         """
         if scope_type not in ("namespace", "all"):
             raise ValueError(
-                f"unsupported scope_type for idempotent ensure: {scope_type}; use save_entity for type_customer scope",
+                f"unsupported scope_type for idempotent ensure: {scope_type}; use save_entity for type_customer and subtree scope",
             )
         if scope_type == "namespace" and scope_id is None:
             raise ValueError(

@@ -705,6 +705,32 @@ class TestSubscriptSetterPropagation:
         assert l3_rows["e1"]["name"] == "Bob"
 
     @pytest.mark.asyncio
+    async def test_a_field_written_on_a_worker_that_never_read_the_row_reaches_l3(
+        self, registry: CollectionRegistry, config_always: DefaultCoreConfig
+    ) -> None:
+        """Production (metallm, 2026-12-02): a room's ``date_updated`` stayed four hours behind its last turn.
+        Each turn ran on whichever of four workers held the socket, and a worker whose L1 lacked the row
+        dropped the field write without a word. The row is fetched as a read fetches it, then written."""
+        nats = _make_nats_mock()
+        l3_rows: dict[str, dict[str, Any]] = {"e1": {"id": "e1", "name": "Alice", "score": 42}}
+        coll = StubCollection(registry, config_always, nats_client=nats, l3_rows=l3_rows)
+        assert coll.get_row_sync("e1") is None, "this worker never read the row"
+
+        coll["e1", "name"] = "Bob"
+
+        await _propagated(lambda: l3_rows["e1"]["name"] == "Bob", what="the cold worker's L3 write")
+        assert l3_rows["e1"]["score"] == 42, "the rest of the row is kept"
+        assert coll["e1", "name"] == "Bob"
+
+    def test_a_field_written_to_a_row_no_tier_holds_raises_as_a_read_does(
+        self, registry: CollectionRegistry, config_always: DefaultCoreConfig
+    ) -> None:
+        coll = StubCollection(registry, config_always, nats_client=_make_nats_mock(), l3_rows={})
+
+        with pytest.raises(KeyError):
+            coll["nobody", "name"] = "Bob"
+
+    @pytest.mark.asyncio
     async def test_field_setter_deferred_l3_write(
         self, registry: CollectionRegistry, config_deferred: DefaultCoreConfig
     ) -> None:
@@ -1565,7 +1591,7 @@ class TestStorageAgnosticL3Contract:
     A collection reaches L3 only through three methods: ``fetch_from_store`` /
     ``save_to_store`` / ``delete_from_store``. It never assumes SQL. ``StubCollection``
     backs them with a plain in-memory dict; the SQL backend backs them with
-    Postgres; a ``GitL3Backend`` backs them with files in a git working tree —
+    Postgres; the git store (``GitDurableStore``) backs them with files in a git working tree —
     all three are first-class. This pins that contract: a NON-SQL L3 backend
     drives the full three-tier save → evict → pull-through → delete round-trip,
     so a git L3 implementing the same three methods slots in unchanged.
@@ -1577,7 +1603,7 @@ class TestStorageAgnosticL3Contract:
     ) -> None:
         nats = _make_nats_mock()
         # The ENTIRE durable store is a plain dict — no SQL anywhere. This is the
-        # exact shape a GitL3Backend presents (fetch/save/delete a record by pk).
+        # shape the git store's GitDurableStore presents (fetch/save/delete a record by pk).
         l3_rows: dict[str, dict[str, Any]] = {}
         coll = StubCollection(registry, config_always, nats_client=nats, l3_rows=l3_rows)
 

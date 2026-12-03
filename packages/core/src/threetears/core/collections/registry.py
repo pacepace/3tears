@@ -174,15 +174,14 @@ WHOLE_TABLE_DROPS: Final = WholeReads(
     subject="tables a process dropped whole from its caches",
     whys={
         "reset": "an operator's reset (SchemaBackedCollection.reset), here or in an epoch record naming reason='reset'",
-        # TODO(3tears 0.98.0 contract step, dated 2026-11-09): zero once no 0.94-or-older writer is left to record one
-        "whole_record": "an epoch record naming the whole table with no key prefix and no reason: an older writer's",
+        # TODO(3tears 0.98.0 contract step, dated 2026-11-09): zero once no hub older than 0.96.4 is left to record one;
+        # a 0.97.0 process still drops for it (a release reads what the release before it writes, during a roll)
+        "whole_record": "an epoch record naming the whole table with no key prefix and no reason: a migration a hub "
+        "older than 0.96.4 announced mid-roll (from 0.96.4 an announcement records a reset)",
         "local": "this process dropped it itself, for a change it made (a schema migration, a failed reset)",
     },
     expected={"reset", "local"},
 )
-
-# TODO(3tears 0.98.0 contract step, dated 2026-11-10): WHOLE_TABLE_DROPS.whys, kept one release for its importers
-WHOLE_TABLE_DROP_WHYS: Final[Mapping[str, str]] = WHOLE_TABLE_DROPS.whys
 
 
 def _tables_behind() -> Any:
@@ -199,7 +198,7 @@ def _as_l3_backend(l3_pool: L3PoolLike | None) -> L3Backend | DurableStore | Non
     :class:`~threetears.core.backends.protocol.DurableStore` ops, so the resolved
     ``l3_pool`` must expose them. A backend that already satisfies ``DurableStore``
     (the named :class:`~threetears.core.backends.sql.SqlL3Backend`, or a non-SQL
-    backend such as scriob's ``GitL3Backend``) is returned **unchanged**. A raw
+    backend such as the git store's ``GitDurableStore``) is returned **unchanged**. A raw
     transport that only speaks raw SQL (a bare asyncpg ``Pool`` or the
     ``NatsProxyL3Backend``) is wrapped in a ``SqlL3Backend`` so it gains the
     structured ops (which generate SQL). ``None`` passes through.
@@ -1901,7 +1900,7 @@ class CollectionRegistry:
         :ptype table_name: str
         :param reason: why, for the log
         :ptype reason: str
-        :param why: a :data:`WHOLE_TABLE_DROP_WHYS` key, as ``collection_whole_table_drops_total`` counts it. A reset
+        :param why: a ``WHOLE_TABLE_DROPS`` why, as ``collection_whole_table_drops_total`` counts it. A reset
             tells each derived cache that takes one (``on_table_reset``) in place of dropping it
         :ptype why: str
         :param token: a reset's generation token, when the record that told it names one: what ``on_table_reset`` is

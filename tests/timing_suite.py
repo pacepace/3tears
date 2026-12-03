@@ -21,6 +21,11 @@ such a bound passed or failed by runner. Each passes ``TimesApart.check`` as it 
 (:class:`threetears.core.testing.loop_lateness.TimesApart`), which this plugin shuts for a test not marked
 ``loop_timing``. ``best_cpu_seconds`` on a scripted clock measures no host and is unaffected.
 
+A parallel session leaves every ``loop_timing`` test out (``pytest -n 8``, xdist's workers): beside the other workers it
+is measured against their load, not its code, and fails where it holds alone (2026-12-02: a copy budget and a loop
+check, both red at ``-n 8`` and green alone). The session says how many it left out and how to run them: apart, one
+at a time, ``-m loop_timing -n 0``. A serial session runs them as before.
+
 An ``integration`` test is held to it too: the integration suite's speed tests run apart from the rest of it, in the
 pool's ``integration_timing`` suite (``.testament.toml``; ``scripts/test-integration.sh`` runs it after the suite).
 Beside the suite's other batches they failed on numbers they hold alone (2026-11-16: the visible-customer set 3.0x
@@ -51,6 +56,57 @@ REFUSED_TIMER = (
     "this test bounds its own time on this host ({what}), which a busy host stretches, so it runs apart from other "
     "work: mark it @pytest.mark.loop_timing (tests/timing_suite.py)"
 )
+
+
+#: what a parallel session says at its end: its workers left every timing test out
+LEFT_OUT = (
+    "loop_timing tests were left out of this parallel run: they time against the host, so they run apart, one at a "
+    "time: pytest -m loop_timing -n 0 (tests/timing_suite.py)"
+)
+
+
+def _parallel(config: pytest.Config) -> bool:
+    """whether this session runs its tests on xdist's workers: the controller asked for some, or this is one."""
+    if hasattr(config, "workerinput"):
+        return True
+    return config.getoption("numprocesses", default=None) not in (None, 0, "0")
+
+
+@pytest.hookimpl(trylast=True)
+def pytest_collection_modifyitems(config: pytest.Config, items: list[pytest.Item]) -> None:
+    """leave every ``loop_timing`` test out of a parallel session, as deselected; a serial session keeps them.
+
+    xdist's workers collect, so this runs on each of them, and each leaves out the same tests.
+
+    :param config: the session's config
+    :ptype config: pytest.Config
+    :param items: the collected tests, changed in place
+    :ptype items: list[pytest.Item]
+    :return: nothing
+    :rtype: None
+    """
+    if not _parallel(config):
+        return
+    timed = [item for item in items if _times_apart(item)]
+    if timed:
+        items[:] = [item for item in items if not _times_apart(item)]
+        config.hook.pytest_deselected(items=timed)
+
+
+def pytest_terminal_summary(terminalreporter: Any, exitstatus: int, config: pytest.Config) -> None:
+    """end a parallel run's report saying the timing tests were left out and how to run them.
+
+    :param terminalreporter: pytest's terminal reporter
+    :ptype terminalreporter: Any
+    :param exitstatus: the session's exit status
+    :ptype exitstatus: int
+    :param config: the session's config
+    :ptype config: pytest.Config
+    :return: nothing
+    :rtype: None
+    """
+    if _parallel(config) and not hasattr(config, "workerinput"):
+        terminalreporter.write_line(LEFT_OUT)
 
 
 def _refused(self: HostTicker) -> HostTicker:

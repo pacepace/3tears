@@ -72,13 +72,16 @@ from threetears.observe import BuildOnce
 __all__ = [
     "MEASURE_ATTEMPTS",
     "CouldNotMeasure",
+    "Gap",
     "HostTicker",
     "Tick",
     "TimesApart",
     "added_lateness",
+    "cpu_gaps_while",
     "hold_the_loop",
     "host_lateness",
     "latest",
+    "longest_hold",
     "quietly",
     "ticks_while",
     "trusted",
@@ -135,13 +138,17 @@ async def main():
     ticks = array.array("d")
     stop = asyncio.Event()
     asyncio.get_running_loop().add_reader(sys.stdin.fileno(), stop.set)
-    sys.stdout.write("ticking\\n")
-    sys.stdout.flush()
+    announced = False
     while not stop.is_set():
         asked = time.perf_counter()
         await asyncio.sleep(0.001)
         ticks.append(asked)
         ticks.append(time.perf_counter())
+        if not announced:
+            # Said only once a tick is recorded: every moment after the caller hears it has a host tick under it.
+            sys.stdout.write("ticking\\n")
+            sys.stdout.flush()
+            announced = True
     sys.stdout.buffer.write(ticks.tobytes())
     sys.stdout.flush()
 
@@ -150,9 +157,10 @@ asyncio.run(main())
 
 
 class TimesApart:
-    """the gate a measurement whose verdict rests on the host passes as it starts: :func:`turn_holds`, and
-    :func:`~threetears.core.testing.calibrate.best_seconds` and
-    :func:`~threetears.core.testing.calibrate.best_cpu_seconds` on a real clock.
+    """the gate a measurement whose verdict rests on the host passes as it starts: :func:`turn_holds`,
+    :func:`cpu_gaps_while`, and :func:`~threetears.core.testing.calibrate.best_seconds`,
+    :func:`~threetears.core.testing.calibrate.best_cpu_seconds` and
+    :func:`~threetears.core.testing.calibrate.best_tree_cpu_interleaved` on a real clock.
 
     Open by default, so a suite that does not run its timing tests apart times as it always has. A suite that does
     (3tears' ``tests/timing_suite.py``, which also refuses a :class:`HostTicker`) sets :attr:`refusal` for every test
@@ -708,6 +716,79 @@ def _could_not_measure(seen: list[str], attempts: int) -> CouldNotMeasure:
     :rtype: CouldNotMeasure
     """
     return CouldNotMeasure(f"could not measure: {'; '.join(seen)} (each of {attempts} attempts untrusted)")
+
+
+#: what each tick of :func:`cpu_gaps_while`'s ticker asks to sleep: short, so the CPU other threads may rightly spend
+#: while the loop sleeps (counted in the gap with the rest) stays a small part of any bound on a hold
+_GAP_TICK_SECONDS: Final[float] = 0.0005
+
+
+#: one gap between two ticks of a ticker on the loop: the wall seconds it lasted, and the CPU seconds every thread of
+#: the process spent over it
+Gap = tuple[float, float]
+
+
+async def cpu_gaps_while(work: Callable[[], Awaitable[Any]], *, every: float = _GAP_TICK_SECONDS) -> list[Gap]:
+    """every gap between two ticks of a ticker on the running loop while ``work()`` ran, with the CPU the whole
+    process spent over it.
+
+    For a bound on how long work beside the loop (a worker thread, a step back on the loop) holds it, that a host's
+    load cannot move. A ticker's wall lateness (:func:`ticks_while`) counts every delay the OS puts on the loop's
+    thread, and on a loaded host the worst is not the code's: a worker preempted while it holds the interpreter lock
+    keeps the loop waiting for a whole timeslice of another process (6.7-7.1 ms against a 5 ms bound on the pool's
+    laptops and GitHub's runners, issue #1374, with the host's own idle loop on time on another core). The loop is held
+    by this process only while a thread of it runs: its own turn, or another thread holding the lock it waits for. Both
+    spend CPU for as long as they hold it, and a preempted thread spends none, so the process's CPU over a gap
+    (``time.process_time``: every thread's) is the hold the code made, whatever else the host ran.
+
+    It counts more than the hold, never less: the CPU other threads spend while the loop rightly sleeps its ``every``
+    (a worker's share between two of its turns, a native pool's work with the lock let go) is in the gap too. It counts
+    a hold the loop spends waiting without a CPU (a blocking sleep or read on the loop, a lock another thread holds
+    while it waits) as nothing: it bounds CPU work, which is what moving work off the loop moves.
+
+    A bound on the CPU of a turn is a bound on the host as well (an oversubscribed host's cores and caches stretch the
+    same work 1.4-3x, :class:`TimesApart`), so it passes :class:`TimesApart` as it starts.
+
+    :param work: what to run on the loop (awaited once)
+    :ptype work: Callable[[], Awaitable[Any]]
+    :param every: what each tick asks to sleep
+    :ptype every: float
+    :return: the gaps, in order: ``(wall seconds, CPU seconds)``
+    :rtype: list[Gap]
+    """
+    TimesApart.check("cpu_gaps_while()")
+    gaps: list[Gap] = []
+    stop = asyncio.Event()
+
+    async def ticker() -> None:
+        wall, cpu = time.perf_counter(), time.process_time()
+        while not stop.is_set():
+            await asyncio.sleep(every)
+            woke, spent = time.perf_counter(), time.process_time()
+            gaps.append((woke - wall, spent - cpu))
+            wall, cpu = woke, spent
+
+    ticking = asyncio.create_task(ticker())
+    await asyncio.sleep(0.02)
+    gaps.clear()
+    try:
+        await work()
+    finally:
+        stop.set()
+        await ticking
+    return gaps
+
+
+def longest_hold(gaps: list[Gap]) -> Gap:
+    """the gap the process spent the most CPU over (``(0, 0)`` for none): the longest the code held the loop, and the
+    wall time that gap lasted on this host.
+
+    :param gaps: a ticker's gaps (:func:`cpu_gaps_while`)
+    :ptype gaps: list[Gap]
+    :return: ``(wall seconds, CPU seconds)`` of that gap
+    :rtype: Gap
+    """
+    return max(gaps, key=lambda gap: gap[1], default=(0.0, 0.0))
 
 
 @contextmanager

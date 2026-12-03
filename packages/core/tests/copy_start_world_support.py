@@ -6,7 +6,9 @@ records and the writer's settled scopes. The scale and why it is that size: ``te
 from __future__ import annotations
 
 import asyncio
+import time
 from collections.abc import Sequence
+from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
 
@@ -21,6 +23,7 @@ import numpy as np  # noqa: E402
 from threetears.core.cache.duckdb_binds import run_bound  # noqa: E402
 from threetears.core.collections.copy_follower import FollowedTable  # noqa: E402
 from threetears.core.collections.copy_parts import PartRule  # noqa: E402
+from threetears.core.collections.delta_files import read_volume_file  # noqa: E402
 from threetears.core.collections.epoch_change import EpochChange, EpochWalk, walk_by_count  # noqa: E402
 from threetears.core.collections.schema_backed import (  # noqa: E402
     BIGINT_TYPE,
@@ -82,10 +85,32 @@ GEOS = 2_876
 RESULTS_DELTA_OFFICES = OFFICES // 2
 FIRST_RUN = 17_937_446_339_260
 
-#: start to current at most, on the reference host (Pace, 2026-12-01: "2m is good")
+#: start to current at most, on the reference host (Pace, 2026-12-01: "2m is good"); printed and recorded beside the
+#: start's own seconds, the number to read on a pod's hardware. The tests bound a start by :func:`bare_start` instead.
 START_SECONDS = 120.0
 FULL_VERSION = "inc:1"
 BORN = 1_700_000_000_000_000
+
+
+def bare_start(volume: Path, tables: Sequence[FollowedTable]) -> float:
+    """seconds the bare work of a start takes on this host now: every file the night left on the volume read off it
+    (each table's full parts and its delta files), and each table's rows put in its key's order. Blocking.
+
+    A start does at least this, and more (it applies each delta by key, publishes a version, maps it in its query
+    workers). A slow host stretches both alike, so a start's time over this one is the code's, not the host's: the
+    bound a budget test holds a start to on any host. A fixed 2 minutes scaled by a single-threaded CPU probe judged
+    the host instead (a start is many threads, files and memory): on one dev host the start failed alone at 202 s and
+    256 s against 153 s, and passed at 192 s when the probe read the host busier."""
+    began = time.monotonic()
+    for table in tables:
+        names = list(rail_arrow_types(table.columns))
+        files = sorted((volume / ".fulls" / "parts" / table.name).glob("*.arrow")) + sorted(
+            (volume / table.name).glob("*.arrow")
+        )
+        assert files, f"no files of {table.name} on the volume"
+        rows = pa.concat_tables([read_volume_file(path).select(names) for path in files])
+        rows.take(pc.sort_indices(rows, sort_keys=[(column, "ascending") for column in table.key]))
+    return time.monotonic() - began
 
 
 def state_name(at: int) -> str:

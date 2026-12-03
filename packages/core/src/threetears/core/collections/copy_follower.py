@@ -271,14 +271,14 @@ _WHOLE_READS: Final = WholeReads(
         "cold_start": "a first start with no checkpoint: every table is read once",
         "reset": "an operator's reset of the table (SchemaBackedCollection.reset): that table's cold start",
         "schema_change": "a table dropped or recreated (CopyFollower.schema_changed): only that table is read again",
-        # TODO(3tears 0.98.0 contract step, dated 2026-11-09): remove once no 0.94-or-older writer is left to record one
-        "legacy_whole_record": "an epoch record naming the whole table, from a writer older than 0.95.0 mid-roll",
+        # TODO(3tears 0.98.0 contract step, dated 2026-11-09): remove once no hub older than 0.96.4 is left to record one
+        "legacy_whole_record": "an epoch record naming the whole table, from a writer older than 0.95.0 or a hub older "
+        "than 0.96.4 announcing a migration, mid-roll",
     },
     expected={"cold_start", "reset"},
 )
 
-# TODO(3tears 0.98.0 contract step, dated 2026-11-10): the two names below are _WHOLE_READS.whys and .gated, kept one
-# release for their importers (reports' replay and prove scripts)
+#: every why a follower reads a table whole for, with what it means (``copy_follower_whole_reads_total``'s labels)
 WHOLE_READ_WHYS: Final[Mapping[str, str]] = _WHOLE_READS.whys
 
 #: the whys a replay or a soak requires to stay at zero: every whole read but a true cold start and an operator's reset
@@ -2668,12 +2668,21 @@ class CopyFollower:
     def _on_dropped(self, table: str) -> Callable[[], None]:
         def dropped() -> None:
             # every writer of 0.95.0 records keys or a partition, and from 0.96.4 a migration's announcement records a
-            # reset: a whole-table record is an older writer's, or a migration a hub older than 0.96.4 announced, mid-roll
+            # reset: a whole-table record is an older writer's, or a migration a hub older than 0.96.4 announced, mid-roll.
+            # A 0.97.0 copy still reads it so (the rolling_upgrade read, until 0.98.0): a release reads what the release
+            # before it writes. This process's own whole drop (a migration here, a failed reset) is counted the same until
+            # then, as 0.96.x counts it; from 0.98.0 every drop heard here is a schema change
             log.warning(
                 "an epoch record names a whole table: a writer older than 3tears 0.95.0 recorded neither keys nor a "
                 "partition, or a hub older than 0.96.4 announced a migration; this one table is read again whole, and "
                 "counted",
-                extra={"extra_data": {"table": table, "why": "legacy_whole_record", "writer": "3tears < 0.95.0"}},
+                extra={
+                    "extra_data": {
+                        "table": table,
+                        "why": "legacy_whole_record",
+                        "writer": "3tears < 0.95.0, or a hub < 0.96.4",
+                    }
+                },
             )
             self._post(_WholeHeard(table=table, why="legacy_whole_record"))
 
@@ -6821,7 +6830,7 @@ class CopyFollower:
                         kind="rolling_upgrade",
                         reason="a writer older than 0.95.0 recorded the whole table mid-roll: that table is read again",
                         until="0.98.0",
-                        ruling="Pace 2026-11-12: rolling_upgrade until 0.98.0 (moved from 0.96.0 to 0.97.0 by Pace 2026-11-30: 0.96.0 was an emergency minor for public API; to 0.98.0 by Pace 2026-12-02: a hub on 3tears older than 0.96.4 still records a migration this way mid-roll) (the older writers' whole record is read for one release)",
+                        ruling="Pace 2026-11-12: rolling_upgrade until 0.98.0 (moved from 0.96.0 to 0.97.0 by Pace 2026-11-30: 0.96.0 was an emergency minor for public API; to 0.98.0 by Pace 2026-12-02: a hub on 3tears older than 0.96.4 still records a migration this way mid-roll; kept in 0.97.0, derived 2026-12-03 from the 2026-11-12 rolling_upgrade ruling: a 0.97.0 copy reads what a 0.96.3 hub announces) (the older writers' whole record is read for one release)",
                         proof="packages/core/tests/unit/collections/test_copy_follower.py::test_stage_whole_is_reached_only_at_a_cold_start_a_reset_a_schema_change_or_a_legacy_whole_record",
                         speed="packages/core/tests/integration/test_copy_follower_whole_reads_live.py::test_stage_whole_speed_at_real_size",
                     )
@@ -8069,7 +8078,7 @@ class CopyFollower:
             kind="rolling_upgrade",
             reason="a writer older than 0.95.0 recorded the whole table mid-roll: that table is read again",
             until="0.98.0",
-            ruling="Pace 2026-11-12: rolling_upgrade until 0.98.0 (moved from 0.96.0 to 0.97.0 by Pace 2026-11-30: 0.96.0 was an emergency minor for public API; to 0.98.0 by Pace 2026-12-02: a hub on 3tears older than 0.96.4 still records a migration this way mid-roll) (the older writers' whole record is read for one release)",
+            ruling="Pace 2026-11-12: rolling_upgrade until 0.98.0 (moved from 0.96.0 to 0.97.0 by Pace 2026-11-30: 0.96.0 was an emergency minor for public API; to 0.98.0 by Pace 2026-12-02: a hub on 3tears older than 0.96.4 still records a migration this way mid-roll; kept in 0.97.0, derived 2026-12-03 from the 2026-11-12 rolling_upgrade ruling: a 0.97.0 copy reads what a 0.96.3 hub announces) (the older writers' whole record is read for one release)",
             proof="packages/core/tests/unit/collections/test_copy_follower.py::test_stage_whole_is_reached_only_at_a_cold_start_a_reset_a_schema_change_or_a_legacy_whole_record",
             speed="packages/core/tests/integration/test_copy_follower_whole_reads_live.py::test_stage_whole_speed_at_real_size",
         )

@@ -98,6 +98,7 @@ class _L2Kind(enum.StrEnum):
     POD_OBJECTS = "objects"
     POD_POINTERS = "pointers"
     TOOLS_RESULTS = "tools-results"
+    TOOL_EVENTS = "tool-events"
     TOOL_CATALOG = "tool_catalog"
     AGENT_ROUTER_CATALOG = "agent_router_catalog"
     AGENT_CONFIG = "agent_config"
@@ -142,6 +143,9 @@ policy_declare(
         ),
         _L2Kind.POD_POINTERS: Declared(Policy.KEEP, "a tool pod's pointers to the objects it serves"),
         _L2Kind.TOOLS_RESULTS: Declared(Policy.KEEP, _IN_FLIGHT),
+        _L2Kind.TOOL_EVENTS: Declared(
+            Policy.KEEP, "a tool pod's events for a consumer that may be away: dropping one loses a delivery"
+        ),
         _L2Kind.TOOL_CATALOG: Declared(Policy.KEEP, _REGISTRY),
         _L2Kind.AGENT_ROUTER_CATALOG: Declared(Policy.KEEP, _REGISTRY),
         _L2Kind.AGENT_CONFIG: Declared(Policy.KEEP, "each agent's turn settings: the router reads them on every turn"),
