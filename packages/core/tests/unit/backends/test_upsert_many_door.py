@@ -22,7 +22,7 @@ import pyarrow as pa
 import pyarrow.ipc as pa_ipc
 import pytest
 from prometheus_client import REGISTRY
-from threetears.core.backends import arrow_copy, nats_proxy, schema_sql
+from threetears.core.backends import schema_sql
 from threetears.core.backends.arrow_copy import (
     APPEND_FIELD,
     CONFLICT_COLUMNS_FIELD,
@@ -30,6 +30,7 @@ from threetears.core.backends.arrow_copy import (
     ON_CONFLICT_FIELD,
     UPDATE_COLUMNS_FIELD,
     WRITE_ARROW_FIELD,
+    copy_rows_arrow,
     split_copy_request,
 )
 from threetears.core.backends.broker_generation import STAMP_S_MIN_FIELD, STAMPS_EPOCH_FIELD
@@ -339,10 +340,11 @@ async def test_the_rows_become_arrow_off_the_loop_and_the_loop_converts_no_value
 
         return call
 
-    monkeypatch.setattr(nats_proxy, "copy_rows_arrow", watched("arrow", nats_proxy.copy_rows_arrow))
-    monkeypatch.setattr(arrow_copy, "transport_param", watched("value", arrow_copy.transport_param))
+    backends = "threetears.core.backends"
+    monkeypatch.setattr(f"{backends}.nats_proxy.copy_rows_arrow", watched("arrow", copy_rows_arrow))
+    monkeypatch.setattr(f"{backends}.arrow_copy.transport_param", watched("value", schema_sql.transport_param))
+    monkeypatch.setattr(f"{backends}.nats_proxy.transport_param", watched("value", schema_sql.transport_param))
     monkeypatch.setattr(schema_sql, "build_insert_params", watched("params", schema_sql.build_insert_params))
-    monkeypatch.setattr(nats_proxy, "transport_param", watched("value", nats_proxy.transport_param))
     hub = _Hub()
     await _upserted(hub, "wide", _wide_rows(300))
     loop = threading.get_ident()
