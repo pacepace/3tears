@@ -64,7 +64,8 @@ handed tables (``tables=``, mapped as ``context.tables``), and may write a resul
 :class:`MappedSegment`. A worker keeps the version it read last mapped between jobs and lets it go after any job that
 finds a newer one current. A worker whose private memory (its anonymous pages: the mapped files are shared and not its
 own) passes the pool's bound while a job runs hands what it freed back in place after the job; one still past the
-bound then has its pool replaced, so what it allocated goes back to the system. A
+bound then has its pool replaced, so what it allocated goes back to the system: the fresh workers start on a thread
+while the old ones keep taking jobs, so no job waits for a start while a usable worker is left. A
 reader's job (``reader=True``) is given the next free worker ahead of every background job waiting, first come first
 served within each.
 

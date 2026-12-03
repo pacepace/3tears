@@ -8,7 +8,7 @@ packages (bumped in lock-step).
 
 ### What a consumer must do at 0.96.6: nothing beyond taking it
 
-Six names a consumer calls changed inside; none changed its signature, so a 0.96.5 caller runs as it is:
+Seven names a consumer calls changed inside; none changed its signature, so a 0.96.5 caller runs as it is:
 
 - `CopyFollower` (reports' `pod/followed_copy.py`): same constructor and methods. It sends one ask, never waited on,
   for a stopped load whose record says nothing landed (a 0.96.5 writer mid-roll answers it as any ask); a failed
@@ -19,6 +19,10 @@ Six names a consumer calls changed inside; none changed its signature, so a 0.96
   failed in part is tried again for its failed tables only, after a doubling wait; its run deleted record names each
   prefix's delete epoch.
 - `apply_job` (no caller outside 3tears yet): one INFO line timing a change's derived pages after its settle hooks.
+- `SharedArrowPool` (the hub's `broker/offload.py`, reports' `pod/compute_workers.py`): same constructor and `run`. A
+  replaced worker's successor starts on the side and no job waits for it while a usable worker is left (below);
+  `replaced` counts a pool as its replacement begins; `run` after `close()` raises `RuntimeError` instead of starting
+  fresh workers that nothing would shut.
 - `SchemaBackedCollection.save_rows` and `delete_rows` (reports' `storage.py`): same signatures. To a hub that announces
   `write_arrow` (every hub since 2026-11-15), a bulk upsert and a versioned table's gone markers go through the hub's
   Arrow write door instead of a multi-row `INSERT` (below). Nothing to change; a replay that refuses slow paths sees
@@ -425,6 +429,22 @@ worker now collects Python's cycles, releases Arrow's unused pages and trims gli
 pool replaces it only if that is still past the bound, and otherwise keeps it with its mapped version and counts it
 (`kept_in_place`). The job's peak is still read as `last_private` and logged at WARNING as it crosses. Without `/proc`
 the measure is the process's peak, so nothing changes there. Hosts need do nothing.
+
+### core: a shared Arrow worker's replacement starts on the side; a dead worker's starts as its death is heard
+
+**Fixed:** a `SharedArrowPool` worker still past `private_bytes` after its in-place release left its pool stale, and the
+next job threw the pool away and waited for a fresh one's processes: 13-147 ms a job right after a replacement on an
+M4 laptop against 6-8 ms steady, more on a loaded host (2026-12-03). The replacement now starts on a thread as the job
+that tripped the bound returns; the old workers keep taking jobs, unjudged (no release after each job: it cost 71 ms
+median a job), until every new worker has started and answered a job; then the new generation takes over and the old
+one finishes its jobs and exits. A job right after a replacement: 1.6-1.8 ms median (12 ms before, same laptop). A
+worker that dies breaks its whole executor (`BrokenProcessPool`), so there is nothing to serve on: its replacement
+now starts as the death is heard (each worker holds a lifeline pipe the pool watches), not at the next job, which waits
+only for what is left of the start. One replacement at a time; `close()` waits for one in flight and shuts both
+generations. The worst memory with two generations is what it was: the old workers as they are plus the new ones idle,
+at most `workers` jobs across both. New diagnostics `replacing` and `waited_for_start`; metrics
+`threetears_shared_arrow_worker_starts_begun`, `_ready`, `_failed`, `threetears_shared_arrow_worker_start_seconds` and
+`threetears_shared_arrow_jobs_waited_for_start` (0 for a worker past its bound), each by `pool`. Hosts need do nothing.
 
 ### core: a bulk upsert and a versioned table's gone markers go through the hub's Arrow write door
 
