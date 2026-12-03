@@ -104,7 +104,8 @@ class DriverConnectError(Exception):
 
 
 class DriverPoolBusyError(Exception):
-    """the pool a driver borrows from its host had no connection to spare within the bound.
+    """the pool a driver reads through (one it borrows from its host, or its own) had no connection to spare within
+    the bound.
 
     Nothing ran. Not a statement timeout (the warehouse never saw the statement) and not a login
     failure: the host is busy, and the same query may succeed a moment later.

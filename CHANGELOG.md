@@ -37,6 +37,9 @@ no change: `LoadFilesBusyError` is one.
 Every pool `create_pool_with_startup_timeout` starts (the hub's L3 and process pools, the gateway's, a datasource's own)
 now bounds a wait for a connection at 30 s (below). Two things follow for a consumer:
 
+- A datasource driver whose own pool is used up raises `DriverPoolBusyError` (caused by the pool's named error), as a
+  borrowed pool's does, so a host answers "busy, send it again" where a bare timeout reads as a statement that passed
+  its deadline. A timeout the pool did not name as a used-up wait (a connect's own bound) is still raised as itself.
 - A wait that used to hang now raises `PoolAcquireTimeoutError`, a `TimeoutError`. A caller that answers a timed-out
   `acquire` with "pool busy" (the hub's broker doors) answers it the same; any other caller sees a `TimeoutError` where
   it used to wait without end. A pool that must wait without limit passes `acquire_timeout=None`, with its reason.
