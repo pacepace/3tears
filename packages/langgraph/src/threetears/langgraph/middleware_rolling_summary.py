@@ -8,8 +8,13 @@ other shape, and their persisted cursors disagreed, so this is that shape, once:
   checkpointer keeps every message; only what the model sees is trimmed.
 - **Token budget.** When the messages since the last fold exceed ``token_budget``, the newest suffix
   that fits is kept and the rest is folded into the rolling summary (the prior summary included).
-- **At most one fold per turn.** It folds only on a turn's first model call -- when the window ends
+- **Folds only at a turn's start.** It folds only on a turn's first model call -- when the window ends
   with the user's ``HumanMessage``; a tool loop's later calls only trim.
+- **Every summary call fits.** A backlog bigger than ``fold_budget`` (one that built up while summary
+  calls kept failing, say) is folded in consecutive chunks, each one call within the budget, and each
+  stored as it lands: a failure part way keeps the chunks already folded, and the next turn carries
+  on from there. One message bigger than the budget is clipped in the transcript the summarizer
+  reads (only there: the history keeps it whole).
 - **Never an orphaned tool result.** The kept tail never opens on a ``ToolMessage`` whose requesting
   ``AIMessage`` was folded away (providers reject that).
 - **A durable cursor.** The summary and a cursor -- the id of the last folded message, with a count
@@ -56,6 +61,12 @@ DEFAULT_ROLLING_SUMMARY_PREFIX = "Summary of the conversation so far:\n\n"
 
 #: Heads the prior summary when it is folded into the next one.
 _PRIOR_SUMMARY_PREFIX = "Prior rolling summary:\n"
+
+#: ``fold_budget``'s default, as a multiple of ``token_budget``: what one summary call may carry.
+_FOLD_BUDGET_FACTOR = 4
+
+#: Marks where a message too big for one summary call was cut, in the transcript the summarizer reads.
+_CLIPPED = "\n[... clipped: too long to summarize whole ...]"
 
 
 @dataclass(frozen=True)
@@ -146,6 +157,60 @@ def _partition(
     return list(messages[:cutoff]), list(messages[cutoff:])
 
 
+def _chunks(
+    messages: list[BaseMessage], *, budget: int, count_tokens: Callable[[Sequence[BaseMessage]], int]
+) -> list[list[BaseMessage]]:
+    """Split ``messages``, in order, into consecutive runs that each fit ``budget`` tokens.
+
+    Every run holds at least one message; a message over the budget alone is its own run (the caller
+    clips it). A tool result stays in its call's run, so no run after the first opens on one. Counting is incremental per message, so a long backlog costs one pass.
+
+    :param messages: the messages to fold, oldest first
+    :ptype messages: list[BaseMessage]
+    :param budget: the token budget for one run
+    :ptype budget: int
+    :param count_tokens: token counter over a message list
+    :ptype count_tokens: Callable[[Sequence[BaseMessage]], int]
+    :return: the runs, oldest first
+    :rtype: list[list[BaseMessage]]
+    """
+    runs: list[list[BaseMessage]] = []
+    run: list[BaseMessage] = []
+    used = 0
+    for message in messages:
+        size = count_tokens([message])
+        # never a chunk that opens on a tool result: were a later chunk's summary to fail, the window
+        # the model reads would open on one, orphaned from its call
+        if run and used + size > budget and not isinstance(message, ToolMessage):
+            runs.append(run)
+            run, used = [], 0
+        run.append(message)
+        used += size
+    if run:
+        runs.append(run)
+    return runs
+
+
+def _clipped(message: BaseMessage, *, budget: int, count_tokens: Callable[[Sequence[BaseMessage]], int]) -> BaseMessage:
+    """``message`` cut to about ``budget`` tokens of text, for the summarizer's transcript only.
+
+    :param message: one message
+    :ptype message: BaseMessage
+    :param budget: the token budget it must fit
+    :ptype budget: int
+    :param count_tokens: token counter over a message list
+    :ptype count_tokens: Callable[[Sequence[BaseMessage]], int]
+    :return: the message itself when it fits; otherwise a copy holding the head of its text
+    :rtype: BaseMessage
+    """
+    size = count_tokens([message])
+    if size <= budget:
+        return message
+    text = message.content if isinstance(message.content, str) else message.text
+    keep = max(0, len(text) * budget // size - len(_CLIPPED))
+    return message.model_copy(update={"content": text[:keep] + _CLIPPED})
+
+
 class RollingSummaryMiddleware(AgentMiddleware):
     """Keep the model's context within a token budget by folding older messages into a rolling summary.
 
@@ -161,6 +226,10 @@ class RollingSummaryMiddleware(AgentMiddleware):
     :ptype store_for: Callable[[ModelRequest], SummaryStore | None] | None
     :param token_budget: tokens the kept (unsummarized) messages may use; must be positive
     :ptype token_budget: int
+    :param fold_budget: tokens of messages one summary call may carry (default: four times
+        ``token_budget``); a bigger backlog is folded in chunks. Keep it well inside the summary
+        model's context window; must be positive
+    :ptype fold_budget: int | None
     :param count_tokens: token counter over a message list (default: an approximation)
     :ptype count_tokens: Callable[[Sequence[BaseMessage]], int]
     :param prompt: summarization prompt (default: ``summarize``'s)
@@ -181,6 +250,7 @@ class RollingSummaryMiddleware(AgentMiddleware):
         store: SummaryStore | None = None,
         store_for: Callable[[ModelRequest], SummaryStore | None] | None = None,
         token_budget: int,
+        fold_budget: int | None = None,
         count_tokens: Callable[[Sequence[BaseMessage]], int] = count_tokens_approximately,
         prompt: str | None = None,
         summary_prefix: str = DEFAULT_ROLLING_SUMMARY_PREFIX,
@@ -189,12 +259,15 @@ class RollingSummaryMiddleware(AgentMiddleware):
         super().__init__()
         if token_budget <= 0:
             raise ValueError(f"token_budget must be positive, got {token_budget}")
+        if fold_budget is not None and fold_budget <= 0:
+            raise ValueError(f"fold_budget must be positive, got {fold_budget}")
         if (store is None) == (store_for is None):
             raise ValueError("give exactly one of store (per-turn) and store_for (per-call)")
         self._model = model
         self._store = store
         self._store_for = store_for
         self._budget = token_budget
+        self._fold_budget = fold_budget if fold_budget is not None else token_budget * _FOLD_BUDGET_FACTOR
         self._count_tokens = count_tokens
         self._prompt = prompt
         self._prefix = summary_prefix
@@ -226,23 +299,11 @@ class RollingSummaryMiddleware(AgentMiddleware):
             if turn_start
             else ([], list(window[start:]))
         )
-        text = await self._summarize(state, to_fold) if to_fold else None
-        if text is None:
-            # Nothing to fold -- or the summary call failed. The prior summary stands and nothing is
-            # stored, so the cursor never moves past messages no summary covers.
-            recent = list(window[start:]) if to_fold else recent
-        else:
-            folded = SummaryState(text=text, through_id=to_fold[-1].id, through_count=start + len(to_fold))
-            if await store.save(folded, expected=state):
-                state = folded
-                log.info(
-                    "conversation summarized",
-                    extra={"extra_data": {"messages_folded": len(to_fold), "token_budget": self._budget}},
-                )
-                await self._notify(len(to_fold), text)
-            else:
-                # Another writer folded this conversation first. One fold per turn: use theirs.
-                state = await store.load()
+        if to_fold:
+            state, folded_all = await self._fold(store, state, to_fold, start)
+            if not folded_all:
+                # A summary call failed, or another writer folded first: the model reads from wherever
+                # the stored summary now reaches, so no message is lost to it.
                 recent = list(window[_cursor(window, state) :])
         result: ModelResponse
         if state is None:
@@ -253,7 +314,49 @@ class RollingSummaryMiddleware(AgentMiddleware):
             result = await handler(request.override(messages=cast("list[Any]", assembled)))
         return result
 
-    async def _summarize(self, state: SummaryState | None, to_fold: list[BaseMessage]) -> str | None:
+    async def _fold(
+        self, store: SummaryStore, state: SummaryState | None, to_fold: list[BaseMessage], start: int
+    ) -> tuple[SummaryState | None, bool]:
+        """Fold ``to_fold`` into the stored summary, a chunk per summary call, storing each as it lands.
+
+        :param store: this conversation's summary store
+        :ptype store: SummaryStore
+        :param state: the stored state the fold starts from
+        :ptype state: SummaryState | None
+        :param to_fold: the messages to fold, oldest first
+        :ptype to_fold: list[BaseMessage]
+        :param start: the index in the window of ``to_fold``'s first message
+        :ptype start: int
+        :return: the state the model should read, and whether every message was folded
+        :rtype: tuple[SummaryState | None, bool]
+        """
+        runs = _chunks(to_fold, budget=self._fold_budget, count_tokens=self._count_tokens)
+        through = start
+        for i, run in enumerate(runs):
+            text = await self._summarize(state, run, remaining=sum(len(r) for r in runs[i:]))
+            if text is None:
+                return state, False
+            through += len(run)
+            folded = SummaryState(text=text, through_id=run[-1].id, through_count=through)
+            if not await store.save(folded, expected=state):
+                # Another writer folded this conversation first: use theirs, fold no further this turn.
+                return await store.load(), False
+            state = folded
+            log.info(
+                "conversation summarized",
+                extra={
+                    "extra_data": {
+                        "messages_folded": len(run),
+                        "chunk": i + 1,
+                        "chunks": len(runs),
+                        "token_budget": self._budget,
+                    }
+                },
+            )
+            await self._notify(len(run), text)
+        return state, True
+
+    async def _summarize(self, state: SummaryState | None, to_fold: list[BaseMessage], *, remaining: int) -> str | None:
         """Write the next rolling summary (the prior one plus the messages being folded), or ``None``.
 
         ``None`` when the summary call failed (:class:`SummarizationFailedError` -- raised, timed out,
@@ -263,12 +366,14 @@ class RollingSummaryMiddleware(AgentMiddleware):
 
         :param state: the stored state (its text is the prior summary)
         :ptype state: SummaryState | None
-        :param to_fold: the messages being folded
+        :param to_fold: the messages being folded: one chunk, within ``fold_budget``
         :ptype to_fold: list[BaseMessage]
+        :param remaining: messages still unfolded, this chunk's included (for the log)
+        :ptype remaining: int
         :return: the new summary, or ``None``
         :rtype: str | None
         """
-        older: list[BaseMessage] = list(to_fold)
+        older = [_clipped(m, budget=self._fold_budget, count_tokens=self._count_tokens) for m in to_fold]
         if state is not None:
             older.insert(0, SystemMessage(content=f"{_PRIOR_SUMMARY_PREFIX}{state.text}"))
         text: str | None = None
@@ -282,7 +387,7 @@ class RollingSummaryMiddleware(AgentMiddleware):
         except SummarizationFailedError:
             log.info(
                 "rolling summary not written; the prior summary stands and the next turn retries",
-                extra={"extra_data": {"messages_unfolded": len(to_fold)}},
+                extra={"extra_data": {"messages_unfolded": remaining}},
             )
         return text
 

@@ -6,6 +6,22 @@ packages (bumped in lock-step).
 
 ## Unreleased
 
+### langgraph, models: a summary backlog no longer locks a conversation out, nor its key
+
+**Fixed:** `RollingSummaryMiddleware` sent every unfolded message to the summarizer in one call. A backlog that built
+up while summary calls failed (a quota running out, say) grew past the model's context window, so the summary call
+could never succeed again, and the model call after it, sent the whole unfolded window, failed the same way. A
+backlog is now folded in chunks of at most `fold_budget` tokens (new; default four times `token_budget`), each stored
+as it lands, so a failure part way keeps what was folded and the next turn carries on. One message bigger than
+`fold_budget` is clipped in the summarizer's transcript (the history keeps it whole), and no chunk opens on a tool
+result. The circuit breaker counted those oversized calls as provider failures: five opened the breaker on that
+credential, every probe was the same call, and every other conversation on the key was refused while the provider
+was up. A request the provider rejects (`is_request_rejected`, new: an `invalid_request`, or HTTP 400, 404, 413, 422)
+now counts against neither breaker, and a probe it answers closes the breaker. 401, 402, 403, 429, 5xx and
+connection failures count as before.
+
+**Consumers:** nothing to change. A host whose summary model has a small context window passes `fold_budget`.
+
 ### models, core: a model key pool, and a budget ledger every process shares
 
 **Added:** `threetears.models.key_pool`: a chat model run on 1..n API keys for one provider, each inside an

@@ -357,3 +357,86 @@ async def test_a_failing_on_summarized_does_not_fail_the_turn() -> None:
     store = _FakeSummaryStore()
     sent, _ = await _run(_middleware(store, _Summarizer(), budget=40, on_summarized=on_summarized), _history(7))
     assert store.saves and "SUMMARY 1" in str(sent[0].content)
+
+
+# --- a backlog bigger than one summary call (samhla, 2026-12-03: 4563 messages left unfolded while
+# --- the quota was out were sent to the summarizer as one ~720k-token call, which could never fit)
+
+
+def _transcript(call: dict[str, Any]) -> str:
+    """The transcript one summary call was sent (its system prompt comes first)."""
+    return str(call["messages"][1].content)
+
+
+async def test_a_backlog_is_folded_in_chunks_each_within_the_fold_budget() -> None:
+    store, model = _FakeSummaryStore(), _Summarizer()
+    history = _history(41)
+    sent, _ = await _run(_middleware(store, model, budget=40, fold_budget=60), history)
+
+    assert len(model.calls) > 1, "one call per chunk"
+    for call in model.calls:
+        lines = [ln for ln in _transcript(call).split("\n\n") if not ln.startswith("System: Prior rolling")]
+        folded = sum(len(ln.split(": ", 1)[1]) for ln in lines)
+        assert folded <= 60, "each call's messages fit the fold budget"
+    assert len(store.saves) == len(model.calls), "each chunk is stored as it lands"
+    assert store.saves[-1].text == f"SUMMARY {len(model.calls)}"
+    kept = sent[1:]
+    assert kept == history[-len(kept) :] and _chars(kept) <= 40
+    assert store.saves[-1].through_count == len(history) - len(kept)
+
+
+async def test_each_chunk_carries_the_summary_before_it() -> None:
+    store, model = _FakeSummaryStore(), _Summarizer()
+    await _run(_middleware(store, model, budget=40, fold_budget=60), _history(41))
+    assert "SUMMARY 1" in _transcript(model.calls[1])
+
+
+class _FailsOnCall(_Summarizer):
+    fail_on: int = 2
+
+    async def ainvoke(self, input: Any, config: Any = None, **kwargs: Any) -> AIMessage:  # noqa: A002
+        if len(self.calls) + 1 == self.fail_on:
+            self.calls.append({"messages": list(input), "config": dict(config or {})})
+            raise ConnectionError("provider down")
+        return await super().ainvoke(input, config, **kwargs)
+
+
+async def test_a_chunk_that_fails_keeps_the_chunks_before_it_and_the_model_reads_from_there() -> None:
+    store, model = _FakeSummaryStore(), _FailsOnCall()
+    history = _history(41)
+    sent, _ = await _run(_middleware(store, model, budget=40, fold_budget=60), history)
+
+    [saved] = store.saves
+    assert saved.text == "SUMMARY 1"
+    assert "SUMMARY 1" in str(sent[0].content)
+    assert sent[1:] == history[saved.through_count :], "nothing past the stored summary is lost"
+
+    retry = _Summarizer()
+    await _run(_middleware(store, retry, budget=40, fold_budget=60), history)
+    assert "SUMMARY 1" in _transcript(retry.calls[0]), "the next turn carries on from there"
+
+
+async def test_a_message_bigger_than_the_fold_budget_is_clipped_for_the_summarizer_only() -> None:
+    store, model = _FakeSummaryStore(), _Summarizer()
+    huge = _a(1, "x" * 500)
+    history: list[AnyMessage] = [_h(0), huge, _h(2), _a(3), _h(4)]
+    _, request = await _run(_middleware(store, model, budget=30, fold_budget=100), history)
+
+    sent_text = "".join(_transcript(call) for call in model.calls)
+    assert "clipped" in sent_text and "x" * 101 not in sent_text
+    assert request.messages[1].content == "x" * 500, "the history keeps it whole"
+
+
+async def test_a_chunk_never_opens_on_a_tool_result() -> None:
+    store, model = _FakeSummaryStore(), _FailsOnCall()
+    call = AIMessage(content="", id="m1", tool_calls=[{"name": "t", "args": {}, "id": "c1"}])
+    result = ToolMessage(content="r" * 30, tool_call_id="c1", id="m2")
+    history: list[AnyMessage] = [_h(0, "q" * 25), call, result, _a(3, "a" * 25), _h(4, "z" * 25), _a(5), _h(6)]
+    sent, _ = await _run(_middleware(store, model, budget=30, fold_budget=30), history)
+
+    assert not isinstance(sent[1], ToolMessage), "the window the model reads never opens on an orphaned result"
+
+
+def test_the_fold_budget_must_be_positive() -> None:
+    with pytest.raises(ValueError, match="fold_budget"):
+        RollingSummaryMiddleware(_Summarizer(), store=_FakeSummaryStore(), token_budget=10, fold_budget=0)
