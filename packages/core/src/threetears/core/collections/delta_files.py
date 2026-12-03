@@ -193,15 +193,21 @@ _CONFIRMED_FROM_L3: Final = b"l3"
 #: are the request's own). A reader built before it ignores it (each reads the metadata by key), and the format's
 #: version stays: a copy applies a recreated file as it applies the original.
 #:
-#: Why it is marked: a recreated file is not always the original. It is made from the one epoch record the request
-#: names and L3's rows as they are at the recreate, so (``test_delta_recreate`` pins each) its delete flags are L3's then,
-#: not the commit's; a commit split over several records (``changed_row_runs``) is recreated from one record, so the
-#: other records' keys are missing; and a delete marker of a table keyed without its state (decision 27) carries a null
-#: state. Applying it is still right for a copy (newest per key, the later records applied after it). A reader that
-#: takes the changed KEYS from delta files (the reports' browser delta, ``design-frontend-full-and-delta-loads.md``) is
-#: not: it treats a marked file as "keys unknown" for that table (:func:`~threetears.core.collections.epoch_change
-#: .delta_range_keys`) and starts again from a full. A recreate happens only after a file was lost, so that is rare
+#: Information, not a verdict (plan T8, 2026-12-02). A recreated file names exactly its commit's keys and prefixes (every
+#: record of a commit split over several, ``delta_recreate``'s run), so a reader taking only the changed KEYS from delta
+#: files (the reports' browser delta, ``design-frontend-full-and-delta-loads.md``) takes them from it as from the
+#: original (:func:`~threetears.core.collections.epoch_change.delta_range_keys`). What still differs
+#: (``test_delta_recreate`` pins each): its delete flags and row values are L3's at the recreate, not the commit's, and a
+#: delete marker of a table keyed without its state (decision 27) carries a null state, which the keys read reports as
+#: state unknown (:attr:`DeltaKeyRows.state_unknown`). Applying it is right for a copy (newest per key, the later records
+#: applied after it)
 _RECREATED_METADATA: Final = b"threetears.delta.recreated"
+#: beside :data:`_RECREATED_METADATA`, on a file recreated from the records of its commit the epoch log still held when
+#: the log could not show where the commit's records start or end (its front had passed the epochs before them, or the
+#: table's newest epoch could not be read): ``b"1"``. Its keys may be fewer than the commit's, so a keys reader treats the
+#: table's keys as unknown (:attr:`DeltaKeyRows.recreated_partial`). Absent from every other file; a reader built before
+#: it ignores it
+_RECREATED_PARTIAL_METADATA: Final = b"threetears.delta.recreated_partial"
 #: this format's version: rows and delete markers in one table, as :data:`_DELETED_COLUMN` tells them apart, each
 #: row naming the columns its write set (:data:`_WRITTEN_COLUMN`), the key prefixes it clears first
 #: (:data:`_PREFIXES_METADATA`), the IPC bytes closed by their checksum (:data:`_CHECKSUM_MARK`). Uncompressed and in
@@ -586,7 +592,14 @@ class TableDelta:
                 segments.append(("deleted", _marker_table(part, self.key, state, self.types)))
         return segments
 
-    def table(self, write_id: str, *, confirmed: bool = False, recreated_at: datetime | None = None) -> Any:
+    def table(
+        self,
+        write_id: str,
+        *,
+        confirmed: bool = False,
+        recreated_at: datetime | None = None,
+        recreated_partial: bool = False,
+    ) -> Any:
         """every part as one Arrow table, rows and delete markers in key order (a key's in the order written), each row
         naming the columns its write set, with the file's metadata. Blocking: run it on a thread.
 
@@ -597,6 +610,9 @@ class TableDelta:
         :param recreated_at: when the writer recreated a lost or damaged file from L3 (:data:`_RECREATED_METADATA`);
             None for an original
         :ptype recreated_at: datetime | None
+        :param recreated_partial: beside ``recreated_at``, the recreate may lack records of its commit
+            (:data:`_RECREATED_PARTIAL_METADATA`)
+        :ptype recreated_partial: bool
         :return: the file's table
         :rtype: pyarrow.Table
         :raises ImportError: without pyarrow
@@ -612,6 +628,7 @@ class TableDelta:
             write_id,
             confirmed=confirmed,
             recreated_at=recreated_at,
+            recreated_partial=recreated_partial,
         )
 
 
@@ -769,6 +786,7 @@ def build_file_table(
     *,
     confirmed: bool = False,
     recreated_at: datetime | None = None,
+    recreated_partial: bool = False,
 ) -> Any:
     """a delta file's table from its segments (:meth:`TableDelta.segments`): each typed as the table's columns, its
     rows marked deleted or not and each naming the columns its write set, joined, put in key order (a key's rows in the
@@ -795,16 +813,20 @@ def build_file_table(
     :param recreated_at: mark the file recreated from L3 at this time (:data:`_RECREATED_METADATA`); None for an
         original
     :ptype recreated_at: datetime | None
+    :param recreated_partial: beside ``recreated_at``, mark it partial (:data:`_RECREATED_PARTIAL_METADATA`)
+    :ptype recreated_partial: bool
     :return: the file's table
     :rtype: pyarrow.Table
     :raises ImportError: without pyarrow
     :raises ValueError: when a write names a column the table does not have, a load's rows are not as many as its
-        files hold, or ``recreated_at`` is naive
+        files hold, ``recreated_at`` is naive, or ``recreated_partial`` is given without it
     """
     if not _PYARROW:
         raise ImportError("a delta file needs pyarrow: install 3tears[snapshot]")
     if recreated_at is not None and recreated_at.tzinfo is None:
         raise ValueError(f"{name}: a recreate's time must name its zone, not {recreated_at!r}")
+    if recreated_partial and recreated_at is None:
+        raise ValueError(f"{name}: only a recreated file is marked partial")
     order = {column: position for position, column in enumerate(types)}
     sets: dict[tuple[str, ...], int] = {}
 
@@ -857,6 +879,8 @@ def build_file_table(
         metadata[_CONFIRMED_METADATA] = _CONFIRMED_FROM_L3
     if recreated_at is not None:
         metadata[_RECREATED_METADATA] = recreated_at.astimezone(UTC).isoformat().encode()
+    if recreated_partial:
+        metadata[_RECREATED_PARTIAL_METADATA] = b"1"
     if ordered:
         metadata[ORDERED_METADATA] = json.dumps(list(key)).encode()
     return joined.replace_schema_metadata(metadata)
@@ -1254,9 +1278,16 @@ class DeltaKeyRows:
         reader holds under one is gone, and the file lists none of them
     :ivar confirmed: the writer wrote it again from L3 for a failed load request's keys (:data:`_CONFIRMED_METADATA`)
     :ivar recreated: the writer recreated it from L3 for a lost or damaged file under the same name
-        (:data:`_RECREATED_METADATA`, read from the metadata alone). Its keys, delete flags and states may differ from
-        the original's (the mark's comment says how), so a reader taking the changed keys from it treats the table as
-        keys unknown (:func:`~threetears.core.collections.epoch_change.delta_range_keys`)
+        (:data:`_RECREATED_METADATA`, read from the metadata alone). Information, not a verdict: its keys are its
+        commit's, its delete flags and states L3's at the recreate (the mark's comment says how)
+    :ivar recreated_partial: the recreate may lack records of its commit (:data:`_RECREATED_PARTIAL_METADATA`): a reader
+        taking the changed keys from it treats the table as keys unknown
+        (:func:`~threetears.core.collections.epoch_change.delta_range_keys`)
+    :ivar state_unknown: beside :attr:`rows`, one boolean a row: True for a delete marker whose state the file does not
+        hold (a null :attr:`state_column` that is not a key column: a recreated delete of a table keyed without its
+        state, decision 27, or a file older than it). A reader filing deletes by state cannot place such a key and must
+        treat it as of every state, never as of none. All False for a key column, whose state every row holds; None
+        when the caller asked for no state column
     """
 
     table: str
@@ -1267,6 +1298,8 @@ class DeltaKeyRows:
     prefixes: tuple[dict[str, str], ...]
     confirmed: bool = False
     recreated: bool = False
+    recreated_partial: bool = False
+    state_unknown: Any = None
 
 
 def read_delta_key_rows(path: Path, *, state_column: str | None, table: str | None = None) -> DeltaKeyRows:
@@ -1318,6 +1351,16 @@ def read_delta_key_rows(path: Path, *, state_column: str | None, table: str | No
         rows.validate(full=True)
         confirmed = metadata.get(_CONFIRMED_METADATA) == _CONFIRMED_FROM_L3
         recreated = _RECREATED_METADATA in metadata
+        partial = _RECREATED_PARTIAL_METADATA in metadata
+        # a delete marker whose state the file does not hold: typed, never a null a reader could take for a state
+        state_unknown = (
+            None
+            if state_column is None
+            else pc.and_(
+                pc.fill_null(rows.column(_DELETED_COLUMN), False),
+                pc.is_null(rows.column(state_column)),
+            ).combine_chunks()
+        )
     return DeltaKeyRows(
         table=named,
         write=write,
@@ -1327,6 +1370,8 @@ def read_delta_key_rows(path: Path, *, state_column: str | None, table: str | No
         prefixes=prefixes,
         confirmed=confirmed,
         recreated=recreated,
+        recreated_partial=partial,
+        state_unknown=state_unknown,
     )
 
 
@@ -1923,7 +1968,13 @@ def _fsync_directory(directory: Path) -> None:
 
 
 def write_delta_file(
-    root: Path, delta: TableDelta, write_id: str, *, confirmed: bool = False, recreated_at: datetime | None = None
+    root: Path,
+    delta: TableDelta,
+    write_id: str,
+    *,
+    confirmed: bool = False,
+    recreated_at: datetime | None = None,
+    recreated_partial: bool = False,
 ) -> str:
     """save ``delta`` as its file under ``root``: written under a temporary name, flushed, renamed to its own name,
     the directory flushed. Blocking: where it runs is CPU (the rows typed, joined, compressed and hashed), so a serving
@@ -1943,14 +1994,17 @@ def write_delta_file(
     :ptype confirmed: bool
     :param recreated_at: mark it recreated from L3 for a lost or damaged file, at this time (:data:`_RECREATED_METADATA`)
     :ptype recreated_at: datetime | None
+    :param recreated_partial: beside ``recreated_at``, mark it partial: it may lack records of its commit
+        (:data:`_RECREATED_PARTIAL_METADATA`)
+    :ptype recreated_partial: bool
     :return: the file's name under ``root`` (:func:`_delta_file_name`)
     :rtype: str
-    :raises ValueError: when the table or write id cannot name a file, or ``recreated_at`` is naive
+    :raises ValueError: when the table or write id cannot name a file, ``recreated_at`` is naive, or
+        ``recreated_partial`` is given without it
     :raises OSError: when the file cannot be written
     """
-    return write_table_file(
-        root, delta.name, write_id, delta.table(write_id, confirmed=confirmed, recreated_at=recreated_at)
-    )
+    table = delta.table(write_id, confirmed=confirmed, recreated_at=recreated_at, recreated_partial=recreated_partial)
+    return write_table_file(root, delta.name, write_id, table)
 
 
 def write_table_file(root: Path, table_name: str, write_id: str, table: Any) -> str:

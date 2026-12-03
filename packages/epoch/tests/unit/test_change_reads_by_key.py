@@ -102,3 +102,29 @@ async def test_change_on_a_pods_grant_answers_the_tables_record_and_refuses_anot
         await source.change(_TABLE, other)
     incarnation = mine.rpartition(":")[0]
     assert await source.change(_TABLE, f"{incarnation}:99") is None, "past the log's head: the follower is behind"
+
+
+async def test_a_split_commit_among_other_tables_records_is_rebuilt_whole_by_the_tables_key(tmp_path: Path) -> None:
+    """Flips if the writer finds a commit's other records by counting sequences (another table's records lie between
+    them on the shared log, and a read of one as this table's is refused) rather than walking the table's own records by
+    key, or if the rebuild holds only the asked record's keys: asked for the middle record of a commit split over three,
+    with another table's records between each, the file names all three records' keys and none of the neighbouring
+    commits'."""
+    bus, source = await _pod_source()
+    before = f"{_TABLE}/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.arrow"
+    after = f"{_TABLE}/bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb.arrow"
+    await source.advance_with_change(_TABLE, [ChangedRow(ids=["k0"])], delta_file=before)
+    epochs = []
+    for key in ("k1", "k2", "k3"):
+        await source.advance_with_change(_OTHER, [ChangedRow(ids=[f"t-{key}"])])
+        epochs.append(await source.advance_with_change(_TABLE, [ChangedRow(ids=[key])], delta_file=_FILE))
+    await source.advance_with_change(_OTHER, [ChangedRow(ids=["t9"])])
+    await source.advance_with_change(_TABLE, [ChangedRow(ids=["k9"])], delta_file=after)
+    _grant_the_tables_keys(bus)
+    table = FollowedTable(name=_TABLE, key=("id",), columns=_COLUMNS, delta_files=True)
+    recreator = DeltaRecreator([table], _GoneL3(), source, root=tmp_path)
+
+    assert await recreator.recreate(_TABLE, _FILE, epochs[1]) == "recreated"
+
+    recreated = read_delta_file(tmp_path / _FILE, table=_TABLE)
+    assert [change.row["id"] for change in recreated.changes] == ["k1", "k2", "k3"]
