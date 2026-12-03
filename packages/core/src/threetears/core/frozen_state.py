@@ -18,9 +18,10 @@ threetears.core.collections (shared_arrow importing that package is a cycle; sec
 from __future__ import annotations
 
 from bisect import bisect_left, bisect_right
-from collections.abc import Callable, ItemsView, Iterable, Iterator, Mapping, Sequence, ValuesView
+from collections.abc import ItemsView, Iterable, Iterator, Mapping, Sequence, ValuesView
 from dataclasses import dataclass
-from itertools import chain
+from itertools import chain, repeat
+from operator import and_, eq, itemgetter, lshift, or_, xor
 from types import MappingProxyType
 from typing import Any, Final
 
@@ -29,7 +30,9 @@ __all__ = [
     "SortedMap",
     "frozen",
     "logged",
+    "SORTED_MAP_STEP",
     "sorted_map",
+    "sorted_map_steps",
     "with_chunk",
     "with_entries",
     "with_entry",
@@ -578,33 +581,224 @@ class SortedMap[K, V](Mapping[K, V]):
         return made
 
 
-def _as_is(key: Any) -> Any:  # noqa: ANN401 -- any key the map holds
-    """a key as its own sort key."""
-    return key
-
-
-def sorted_map[K, V](
-    entries: Mapping[K, V] | Iterable[tuple[K, V]] = (), *, order: Callable[[K], Any] | None = None
-) -> SortedMap[K, V]:
+def sorted_map[K, V](entries: Mapping[K, V] | Iterable[tuple[K, V]] = ()) -> SortedMap[K, V]:
     """a :class:`SortedMap` of ``entries`` (a key given twice keeps its last value, as a dict does), built in one pass
     over them once sorted: every node made once, not one change a key (100,000 entries one change at a time took
-    663 ms CPU against 204 ms built so, 2026-12-03).
+    663 ms CPU against 204 ms built so, 2026-12-03). In one call: a build that must let an event loop run between
+    bounded steps is :func:`sorted_map_steps`.
 
     :param entries: a mapping, or its (key, value) pairs
     :ptype entries: Mapping | Iterable[tuple]
-    :param order: what to sort the keys by, when it is cheaper to compare than the keys and orders them exactly as
-        they compare (a UUID's ``int``: 100,000 keys of two UUIDs sorted in 394 ms by the UUIDs' own comparison, a
-        Python call each, and in 122 ms by their ints); None sorts the keys themselves
-    :ptype order: Callable[[K], Any] | None
     :return: the snapshot
     :rtype: SortedMap
     """
     whole = dict(entries)
-    keys = sorted(whole, key=order if order is not None else _as_is)
+    keys: list[Any] = list(whole)
+    keys.sort()
     level = _packed(keys, list(map(whole.__getitem__, keys)), leaf=True)
     while len(level) > 1:
         level = _packed([node.keys[0] for node in level], level, leaf=False)
     return SortedMap(level[0] if keys else _EMPTY_LEAF, len(whole))
+
+
+#: the entries one step of :func:`sorted_map_steps` sorts, places or frees at most (a merge step twice that): the
+#: busiest step of a standing set's cold read of 100,000 two-UUID keys took 2-9 ms CPU on a host at load 19-25
+#: (2026-12-03), under a serving loop's 50 ms watchdog
+SORTED_MAP_STEP: Final = 4096
+
+
+def _merged_steps(first: list[Any], second: list[Any], step: int) -> Iterator[list[Any] | None]:
+    """two sorted runs as one, at most ``2 x step`` entries a step: the next ``step`` of one run and the other's
+    entries up to the last of them (found by bisection, never more than ``step``), sorted together in C (two runs: one
+    merge). None after each step; the merged run last."""
+    made: list[Any] = []
+    at_first = at_second = 0
+    while at_first < len(first) and at_second < len(second):
+        to_first = min(at_first + step, len(first))
+        to_second = bisect_right(second, first[to_first - 1], at_second)
+        if to_second - at_second > step:
+            to_second = at_second + step
+            to_first = bisect_right(first, second[to_second - 1], at_first)
+        part = first[at_first:to_first] + second[at_second:to_second]
+        part.sort()
+        made += part
+        at_first, at_second = to_first, to_second
+        yield None
+    made += first[at_first:]
+    made += second[at_second:]
+    yield made
+
+
+#: the low bits of an ``int`` sort key, shifted up, that carry its entry's place (:func:`_placed`): room for 2**40
+_PLACE_BITS: Final = 40
+
+#: an ``int`` sort key's place, masked out of it
+_PLACE_MASK: Final = (1 << _PLACE_BITS) - 1
+
+
+def _placed(order: Sequence[Any], start: int, stop: int, *, packed: bool) -> list[Any]:
+    """``order[start:stop]``, each sort key with its place in ``order``: ``packed`` (int sort keys) as one ``int``
+    (the place in its low :data:`_PLACE_BITS` bits, compared in C), else as a (sort key, place) pair. Either sorts by
+    the sort key, then the place."""
+    run = order[start:stop]
+    made: list[Any]
+    if packed:
+        made = list(map(or_, map(lshift, run, repeat(_PLACE_BITS)), range(start, stop)))
+    else:
+        made = list(zip(run, range(start, stop), strict=True))
+    return made
+
+
+def _order_of(placed: Any) -> Any:  # noqa: ANN401 -- an int or a (sort key, place) pair
+    """the sort key a placed entry carries (:func:`_placed`)."""
+    return placed >> _PLACE_BITS if isinstance(placed, int) else placed[0]
+
+
+def _merged_runs_steps(runs: list[list[Any]], step: int) -> Iterator[list[Any] | None]:
+    """sorted runs as one, merged two at a time (:func:`_merged_steps`). None after each step; the sorted list last."""
+    while len(runs) > 1:
+        merged: list[list[Any]] = []
+        for at in range(0, len(runs) - 1, 2):
+            for made in _merged_steps(runs[at], runs[at + 1], step):
+                if made is not None:
+                    merged.append(made)
+                else:
+                    yield None
+        runs = [*merged, *runs[len(merged) * 2 :]]
+    yield runs[0] if runs else []
+
+
+def _repeats_steps(placed: list[Any], step: int, *, packed: bool) -> Iterator[bool | None]:
+    """whether sorted placed entries repeat a sort key (a key given twice), each step comparing ``step`` neighbours in
+    C: two placed ints share their sort key when they differ only in the place's bits. None after each step; the
+    answer last."""
+    repeats = False
+    first_of = itemgetter(0)
+    for start in range(0, len(placed) - 1, step):
+        stop = min(start + step, len(placed) - 1)
+        if packed:
+            repeats = repeats or min(map(xor, placed[start:stop], placed[start + 1 : stop + 1])) <= _PLACE_MASK
+        else:
+            pairs = (map(first_of, placed[start:stop]), map(first_of, placed[start + 1 : stop + 1]))
+            repeats = repeats or any(map(eq, *pairs))
+        yield None
+    yield repeats
+
+
+def _last_of_each_steps(placed: list[Any], step: int) -> Iterator[list[Any] | None]:
+    """sorted placed entries with only the last (the highest place) of each sort key kept, as a dict keeps a key's
+    last value. None after each step; the kept entries last."""
+    kept: list[Any] = []
+    for start in range(0, len(placed), step):
+        stop = min(start + step, len(placed))
+        kept += [
+            entry
+            for at, entry in enumerate(placed[start:stop], start)
+            if at + 1 == len(placed) or _order_of(entry) != _order_of(placed[at + 1])
+        ]
+        yield None
+    yield kept
+
+
+def _picked(items: Sequence[Any], places: Sequence[int]) -> tuple[Any, ...]:
+    """``items`` at ``places``, gathered in C."""
+    picked = itemgetter(*places)(items)
+    return picked if len(places) > 1 else (picked,)
+
+
+def _level_steps(children: list[_Node], step: int) -> Iterator[list[_Node] | None]:
+    """the inner nodes over ``children`` (each over at most :data:`_NODE_MAX` of them, sized evenly as :func:`_packed`
+    sizes them), ``step`` children a step. None after each step; the nodes last."""
+    count = max(-(-len(children) // _NODE_MAX), 1)
+    level: list[_Node] = []
+    for part in range(count):
+        under = children[len(children) * part // count : len(children) * (part + 1) // count]
+        level.append(_Node(tuple(node.keys[0] for node in under), tuple(under), False))
+        if (part + 1) % max(step // _NODE_MAX, 1) == 0:
+            yield None
+    yield level
+
+
+def sorted_map_steps[K, V](
+    keys: list[K], values: list[V], order: list[Any], *, step: int = SORTED_MAP_STEP
+) -> Iterator[SortedMap[K, V] | None]:
+    """a :class:`SortedMap` of each of ``keys`` onto the value at its place in ``values``, built a bounded step at a
+    time so a caller on an event loop lets the loop run between steps (``await asyncio.sleep(0)`` at each None): no
+    step sorts, merges, places or frees more than about ``2 x step`` entries, however many there are. A key given
+    twice keeps its last value, as a dict does. :func:`sorted_map` builds the same map in one call.
+
+    ``order`` holds each key's sort key, at its place: one that orders exactly as the keys do and is cheap to compare,
+    all ints or all tuples (two UUIDs as one ``int``, compared in C where a UUID's own comparison is a Python call).
+    The sort keys are sorted carrying their places (:func:`_placed`): sorted runs of ``step``, merged two at a time,
+    each merge step the next ``step`` of one run and the other's up to its last (:func:`_merged_steps`); each leaf
+    then gathers its keys and values by place, in C. The three lists are the build's: emptied at its end, a step at a
+    time, so nothing they alone hold is freed in one stretch.
+
+    Why: one call (:func:`sorted_map`, its entries read into a dict, sorted and packed) held a serving loop for the
+    whole build: a standing set's cold read of 100,000 two-UUID keys, 336 ms CPU in one turn (2026-12-03; the numbers
+    against the dict it replaced are at :class:`~threetears.epoch.StandingRows`'s cold read).
+
+    :param keys: the keys
+    :ptype keys: list[K]
+    :param values: each key's value, at the key's place
+    :ptype values: list[V]
+    :param order: each key's sort key, at the key's place
+    :ptype order: list[Any]
+    :param step: the entries a step
+    :ptype step: int
+    :return: None after each step; the map last
+    :rtype: Iterator[SortedMap | None]
+    """
+    packed = bool(order) and isinstance(order[0], int)
+    runs: list[list[Any]] = []
+    for start in range(0, len(order), step):
+        run = _placed(order, start, min(start + step, len(order)), packed=packed)
+        run.sort()
+        runs.append(run)
+        yield None
+    placed: list[Any] = []
+    for made in _merged_runs_steps(runs, step):
+        if made is not None:
+            placed = made
+        else:
+            yield None
+    repeated = False
+    for found in _repeats_steps(placed, step, packed=packed):
+        if found is not None:
+            repeated = found
+        else:
+            yield None
+    if repeated:
+        for kept in _last_of_each_steps(placed, step):
+            if kept is not None:
+                placed = kept
+            else:
+                yield None
+    size = len(placed)
+    count = -(-size // _NODE_MAX)
+    leaves: list[_Node] = []
+    # the leaves from the last on, each one's placed entries let go as it is made (a list's tail deleted costs the tail)
+    for part in reversed(range(count)):
+        start = size * part // count
+        tail = placed[start:]
+        places = list(map(and_, tail, repeat(_PLACE_MASK)) if packed else map(itemgetter(1), tail))
+        del placed[start:]
+        leaves.append(_Node(_picked(keys, places), _picked(values, places), True))
+        if len(leaves) % max(step // _NODE_MAX, 1) == 0:
+            yield None
+    leaves.reverse()
+    for whole in (order, keys, values):
+        while whole:
+            del whole[-step:]
+            yield None
+    level = leaves
+    while len(level) > 1:
+        for made_level in _level_steps(level, step):
+            if made_level is not None:
+                level = made_level
+            else:
+                yield None
+    yield SortedMap(level[0] if size else _EMPTY_LEAF, size)
 
 
 def logged[K, V](entries: Mapping[K, V] | Iterable[tuple[K, V]] = ()) -> _LoggedMap[K, V]:
