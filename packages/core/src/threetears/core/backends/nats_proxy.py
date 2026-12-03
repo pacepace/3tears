@@ -106,6 +106,7 @@ from threetears.core.exceptions import (
     DataVersionNotReadyError,
     DataVersionSupersededError,
     LoadCountMismatchError,
+    LoadFilesBusyError,
 )
 from threetears.core.namespaces import PLURAL_PREFIX_AGENT, build_namespace_name
 from threetears.core.security.delegated_token import L3_DOOR
@@ -238,16 +239,13 @@ _COPY_ENVELOPE_ALLOWANCE_BYTES = 64 * 1024
 CONSTRAINT_VIOLATION_ERROR_CODE = "CONSTRAINT_VIOLATION"
 
 #: the hub's answer to an ``l3.load_files`` request that queued on its broker replica past its pod's whole wait: nothing
-#: ran (no file fetched, no row committed, no record written), and the same request may be sent again as it is. The pod
-#: waits, doubling from :data:`LOAD_BUSY_FIRST_WAIT_SECONDS`, and sends it again unchanged, its waits together within the
-#: request's own wait; past that it raises as any refusal, its answer saying nothing landed (hub sweep row H4,
-#: 2026-12-03). A hub before it never answers it
+#: ran (no file fetched, no row committed, no record written), and the same request may be sent again as it is. The
+#: pod raises it, :class:`~threetears.core.exceptions.LoadFilesBusyError`, its answer saying nothing landed, and never
+#: sends it again itself: the hub dates a request's whole-load deadline from that request's own arrival and answers
+#: busy only once less than half a second of it is left, so the answer comes at the end of the pod's wait, with no time
+#: left in it for a second send, and a send past the wait could commit rows after the pod stopped waiting. The caller
+#: sends it again after a wait of its own. A hub before it never answers it
 _LOAD_FILES_BUSY_ERROR_CODE: Final = "LOAD_FILES_BUSY"
-
-#: the first wait before a load answered :data:`_LOAD_FILES_BUSY_ERROR_CODE` is sent again; each next doubles, to
-#: :data:`LOAD_BUSY_MAX_WAIT_SECONDS`
-LOAD_BUSY_FIRST_WAIT_SECONDS: float = 1.0
-LOAD_BUSY_MAX_WAIT_SECONDS: Final = 30.0
 
 #: what a load answered busy left in the table: nothing (no file begun, nothing committed, nothing in doubt)
 _BUSY_OUTCOME: Final = LoadOutcome(
@@ -1600,8 +1598,10 @@ class NatsProxyL3Backend:
             lane's name or comes without ``write_version``
         :raises asyncpg.UniqueViolationError: when a row names a key the table already holds
         :raises DataLayerUnavailableError: if the broker refuses or does not answer (a hub before lanes, for a lane's
-            load); :class:`~threetears.core.exceptions.LoadCountMismatchError` (one) if it answers a count other than
-            the files', carrying each file's declared and committed rows
+            load); :class:`~threetears.core.exceptions.LoadFilesBusyError` (one) if it answers ``LOAD_FILES_BUSY``: the
+            request queued past its wait and nothing ran, so the caller may send it again after a wait of its own;
+            :class:`~threetears.core.exceptions.LoadCountMismatchError` (one) if it answers a count other than the
+            files', carrying each file's declared and committed rows
         """
         if lane is not None:
             lane_record(lane)
@@ -1651,7 +1651,7 @@ class NatsProxyL3Backend:
         }
         _logger.info("l3.load_files sent; waiting for the broker's reply", extra={"extra_data": detail})
         try:
-            response = await self._load_request(subject, payload, wait, detail)
+            response = await self.nats_request(subject, payload, timeout_s=wait)
         except DataLayerUnavailableError:
             _logger.error(
                 "l3.load_files got no reply within its wait: the broker may have lost it (a restart) or may "
@@ -1674,6 +1674,16 @@ class NatsProxyL3Backend:
             answer = LoadAnswer(rows=0, files=answer.files, outcome=_BUSY_OUTCOME)
         note_load_answer(answer.rows, files=answer.files, outcome=answer.outcome)
         if not response.get("success", False):
+            if response.get("error_code") == _LOAD_FILES_BUSY_ERROR_CODE:
+                _logger.warning(
+                    "l3.load_files answered busy: it queued on its broker past its wait and nothing ran; raised for the "
+                    "caller to send again",
+                    extra={"extra_data": detail},
+                )
+                raise LoadFilesBusyError(
+                    f"L3 load_files of {table!r} answered LOAD_FILES_BUSY: nothing ran (no file fetched, no row "
+                    f"committed); the same request may be sent again: {response.get('error_message', '')}"
+                )
             self.raise_for_failed_reply(response, "L3 load_files")
         record_reply_generations(response, ends_write=True)
         result = _load_result(response)
@@ -1687,41 +1697,6 @@ class NatsProxyL3Backend:
                 rows=result.row_count,
             )
         return result
-
-    async def _load_request(
-        self, subject: str, payload: dict[str, Any], wait: float, detail: Mapping[str, Any]
-    ) -> dict[str, Any]:
-        """send one ``l3.load_files`` request and return the broker's reply; a reply of
-        :data:`_LOAD_FILES_BUSY_ERROR_CODE` (nothing ran) is waited out, doubling, and the same request sent again
-        unchanged while the waits together stay within the request's own wait. Never a new export, never anything
-        unconfirmed: nothing ran.
-
-        :param subject: the load's subject
-        :ptype subject: str
-        :param payload: the request, sent as it is each time
-        :ptype payload: dict[str, Any]
-        :param wait: the request's own wait, in seconds: each send's, and the bound on the busy waits together
-        :ptype wait: float
-        :param detail: the load, for the log
-        :ptype detail: Mapping[str, Any]
-        :return: the last reply
-        :rtype: dict[str, Any]
-        :raises DataLayerUnavailableError: when the broker does not answer
-        """
-        waited = 0.0
-        pause = LOAD_BUSY_FIRST_WAIT_SECONDS
-        while True:
-            response = await self.nats_request(subject, payload, timeout_s=wait)
-            busy = not response.get("success", False) and response.get("error_code") == _LOAD_FILES_BUSY_ERROR_CODE
-            if not busy or waited + pause > wait:
-                return response
-            _logger.warning(
-                "l3.load_files answered busy: nothing ran; the same request is sent again after a wait",
-                extra={"extra_data": {**detail, "pause_s": pause, "waited_s": waited}},
-            )
-            await asyncio.sleep(pause)
-            waited += pause
-            pause = min(pause * 2, LOAD_BUSY_MAX_WAIT_SECONDS)
 
     def _load_files_payload(
         self,

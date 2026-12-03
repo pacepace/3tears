@@ -59,7 +59,7 @@ from threetears.core.collections.schema_backed import (
     Column,
     TableSchema,
 )
-from threetears.core.exceptions import DataLayerUnavailableError, LoadCountMismatchError
+from threetears.core.exceptions import DataLayerUnavailableError, LoadCountMismatchError, LoadFilesBusyError
 from threetears.core.testing.l1_tables import TEST_L1_TABLE
 
 SCHEMA = TableSchema(
@@ -355,40 +355,54 @@ _BUSY: dict[str, Any] = {
 }
 
 
+class _ClockedBroker(_Broker):
+    """a bus whose broker answers each request near the end of the wait the proxy gave it, as the hub answers
+    LOAD_FILES_BUSY (only once less than half a second of the request's whole wait is left), on a clock of its own that
+    every send and every pause the proxy takes move on."""
+
+    def __init__(self, *replies: dict[str, Any]) -> None:
+        super().__init__(*replies)
+        self.now = 0.0
+
+    async def request_raw(self, *, subject: Subject, payload: bytes, timeout: timedelta | None = None) -> bytes:
+        assert timeout is not None
+        self.now += timeout.total_seconds() - 0.3
+        return await super().request_raw(subject=subject, payload=payload, timeout=timeout)
+
+
 @pytest.fixture
-def _pauses(monkeypatch: pytest.MonkeyPatch) -> list[float]:
-    """each wait the proxy takes before sending a busy load again, taken at once."""
-    taken: list[float] = []
+def _clocked(monkeypatch: pytest.MonkeyPatch) -> _ClockedBroker:
+    """a clocked broker answering busy to every request; a pause the proxy takes moves its clock on, taken at once."""
+    broker = _ClockedBroker(*([_BUSY] * 200))
 
     async def pause(seconds: float) -> None:
-        taken.append(seconds)
+        broker.now += seconds
 
     monkeypatch.setattr(asyncio, "sleep", pause)
-    return taken
+    return broker
 
 
-async def test_a_load_answered_busy_is_sent_again_unchanged_after_a_doubling_wait(_pauses: list[float]) -> None:
-    """Flips if a load the hub answered LOAD_FILES_BUSY (nothing ran; the same request may be sent again) reaches the
-    caller as a failure, is changed before it is sent again, or is sent again with no wait."""
-    broker = _Broker(_BUSY, _BUSY, _ok())
-    result = await _load(broker.proxy())
-    assert result.row_count == 120_000
-    assert len(broker.requests) == 3 and broker.requests[0] == broker.requests[1] == broker.requests[2]
-    assert _pauses == [1.0, 2.0]
-
-
-async def test_a_load_busy_past_its_own_wait_raises_its_answer_saying_nothing_landed(_pauses: list[float]) -> None:
-    """Flips if a load answered busy is sent again without bound (its waits pass the request's own wait), or if its
-    failure is read as rows that may have landed (every replica would read the load's prefixes back from L3)."""
-    broker = _Broker(*([_BUSY] * 20))
+async def test_a_load_answered_busy_is_sent_once_and_raised_as_nothing_ran(_clocked: _ClockedBroker) -> None:
+    """Flips if a load the hub answered LOAD_FILES_BUSY (nothing ran) is sent again by the client, or reaches the
+    caller as anything but the busy error saying nothing landed: the caller sends it again after a wait of its own, and
+    a failure read as rows that may have landed would send every replica to L3 for the load's prefixes."""
     answers: list[LoadAnswer] = []
-    with collecting_load_answers(answers), pytest.raises(DataLayerUnavailableError, match="LOAD_FILES_BUSY"):
-        await _load(broker.proxy())
-    # 242 s of waits at most: 1, 2, 4, 8, 16, then 30 each (241 s in all), then the last answer raised
-    assert _pauses == [1.0, 2.0, 4.0, 8.0, 16.0] + [30.0] * 7 and sum(_pauses) <= 242
-    assert len(broker.requests) == 13
+    with collecting_load_answers(answers), pytest.raises(LoadFilesBusyError, match="nothing ran"):
+        await _load(_clocked.proxy())
+    assert len(_clocked.requests) == 1
     [answer] = answers
     assert answer.nothing_landed
+    assert issubclass(LoadFilesBusyError, DataLayerUnavailableError), "every caller catching a refused load catches it"
+
+
+async def test_a_load_answered_busy_ends_within_its_own_one_wait(_clocked: _ClockedBroker) -> None:
+    """Flips if a load answered busy near the end of each wait is held past the request's own wait: the hub answers
+    busy only in the last half second of it, so each send again costs a whole wait, and a client bounding only its
+    pauses held one load for many times its wait (13 sends of a 242 s wait, close to an hour)."""
+    wait = load_wait_seconds(_FILES, rows_per_transaction=50_000, timeout_ms=60_000)
+    with pytest.raises(DataLayerUnavailableError, match="LOAD_FILES_BUSY"):
+        await _load(_clocked.proxy())
+    assert _clocked.now <= wait
 
 
 async def test_the_generation_a_load_s_reply_names_is_handed_to_the_advance_after_it() -> None:
