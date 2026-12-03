@@ -54,7 +54,10 @@ there next pass: each block is opened once, never again to take the keys before 
 measured in the worker, beside :attr:`DeltaListRange.blocks_read`: a consumer accounts for its list reads without
 running them itself. The pool's own metrics count each job once, as for any job (``ProcessWorkers.run_costed``); the
 costs here are the same measures, handed on, never a second count. A job that raises carries its cost on the error
-(``process_workers.job_cost``). A part already read (:attr:`DeltaListRange.held`) carries none: its jobs are counted
+(``process_workers.job_cost``); a call that raises, whatever raised it, carries every job's cost it ran, the finished
+ones' and the raising one's, in the order its answer would have listed them (``process_workers.job_costs``): the
+order run for :func:`delta_list_position`, the tables' order for :func:`delta_file_ranges_at`, which lets every
+table's read end before it raises the first error in that order. A part already read (:attr:`DeltaListRange.held`) carries none: its jobs are counted
 once, on the answer that read them, as its blocks are.
 
 **Crash between a commit and its entry.** The writer saves a commit's delta file, commits, then the record is
@@ -129,12 +132,11 @@ from threetears.core.collections.epoch_change import (
     LogRestoring,
 )
 from threetears.core.collections.generation import split_generation_token
+from threetears.core.process_workers import JobCost, ProcessWorkers, job_cost, job_costs, with_job_costs
 from threetears.core.utils.atomic_write import atomic_write_sync
 
 if TYPE_CHECKING:
     from collections.abc import Callable
-
-    from threetears.core.process_workers import JobCost, ProcessWorkers
 
 __all__ = [
     "DeltaListAt",
@@ -696,8 +698,15 @@ def _search_job(root: str, table: str, incarnation: str, seq: int, low: int, hig
 async def _costed(workers: ProcessWorkers, costs: list[JobCost], job: Callable[..., Any], *args: Any) -> Any:
     """``job(*args)`` on ``workers``, its cost added to ``costs`` (the call's own list, function-local to it): the
     answer as :meth:`~threetears.core.process_workers.ProcessWorkers.run` gives it. A job that raises carries its cost
-    on the error (``process_workers.job_cost``)."""
-    answer, cost = await workers.run_costed(job, *args)
+    on the error (``process_workers.job_cost``), and it is added to ``costs`` too, so the call's error can carry every
+    job's (``process_workers.job_costs``)."""
+    try:
+        answer, cost = await workers.run_costed(job, *args)
+    except Exception as error:
+        raised = job_cost(error)
+        if raised is not None:
+            costs.append(raised)
+        raise
     costs.append(cost)
     return answer
 
@@ -727,12 +736,24 @@ async def delta_list_position(
     :rtype: DeltaListAt
     :raises GenerationUnavailableError: when the log cannot be read
     :raises DeltaListMismatchError: when the list's blocks are not in order
+    Each error carries every worker job's cost the search ran, in the order run (``process_workers.job_costs``).
     """
+    costs: list[JobCost] = []
+    try:
+        return await _position_at(reader, root, table, token, workers, costs)
+    except Exception as error:
+        with_job_costs(error, costs)
+        raise
+
+
+async def _position_at(
+    reader: EpochChangeReader, root: Path, table: str, token: str, workers: ProcessWorkers, costs: list[JobCost]
+) -> DeltaListAt:
+    """:func:`delta_list_position`, each worker job's cost added to ``costs`` as it ends (:func:`_costed`)."""
     parsed = split_generation_token(token)
     if parsed is None:
         raise ValueError(f"not a generation token: {token!r}")
     incarnation, seq = parsed
-    costs: list[JobCost] = []
     head = await _costed(workers, costs, delta_list_head_job, str(root), table, incarnation)
     # the head job opens one block: the newest, or the floor's, tried and found absent
     opened = 1
@@ -1033,6 +1054,26 @@ def _before(changes: Sequence[EpochChange], missing: str | None) -> tuple[EpochC
 async def _range_at(
     reader: EpochChangeReader, root: Path, table: str, after: DeltaListPosition, upto: str, workers: ProcessWorkers
 ) -> DeltaListRange:
+    """one table's range (:func:`delta_file_ranges_at`); an error raised by its worker job, or after it (the log's
+    walk), carries the job's cost (``process_workers.job_costs``)."""
+    ran: list[JobCost] = []
+    try:
+        return await _range_read(reader, root, table, after, upto, workers, ran)
+    except Exception as error:
+        with_job_costs(error, ran)
+        raise
+
+
+async def _range_read(
+    reader: EpochChangeReader,
+    root: Path,
+    table: str,
+    after: DeltaListPosition,
+    upto: str,
+    workers: ProcessWorkers,
+    ran: list[JobCost],
+) -> DeltaListRange:
+    """:func:`_range_at`, its worker job's cost added to ``ran`` as the job ends (:func:`_costed`)."""
     low, high = split_generation_token(after.token), split_generation_token(upto)
     if low is None or high is None:
         return _incomplete(table, after, upto, "incarnation", 0)
@@ -1045,9 +1086,9 @@ async def _range_at(
     if low[1] >= high[1]:
         span = DeltaFileRange(table=table, after=after.token, upto=upto, outcome="complete")
         return DeltaListRange(span=span, reached=after, blocks_read=0)
-    read, cost = await workers.run_costed(_read_list_job, str(root), table, low[0], after.token, after.position, upto)
+    read = await _costed(workers, ran, _read_list_job, str(root), table, low[0], after.token, after.position, upto)
     status, entries, opened, ended, gap_after = read
-    costs = (cost,)
+    costs = tuple(ran)
     if bridged and status in ("no_list", LIST_NOT_STARTED):
         # the writer has not started the restored log's list yet: what it has not reached comes from the log, by key,
         # from the restored log's start, exactly as for any list not reached yet
@@ -1110,12 +1151,29 @@ async def delta_file_ranges_at(
     :rtype: tuple[DeltaListRange, ...]
     :raises GenerationUnavailableError: when the log cannot be read
     :raises DeltaListMismatchError: when the list disagrees with a consumer's position
+    Every table's read ends before an error is raised: the first in the tables' order, carrying every worker job's
+    cost the call ran, the tables' order (``process_workers.job_costs``).
     """
-    return tuple(
-        await asyncio.gather(
-            *(_range_at(reader, root, table, after, upto, workers) for table, (after, upto) in ranges.items())
-        )
+    answers = await asyncio.gather(
+        *(_range_at(reader, root, table, after, upto, workers) for table, (after, upto) in ranges.items()),
+        return_exceptions=True,
     )
+    read: list[DeltaListRange] = []
+    failed: BaseException | None = None
+    for answer in answers:
+        if isinstance(answer, DeltaListRange):
+            read.append(answer)
+        elif failed is None:
+            failed = answer
+    if failed is not None:
+        costs = [
+            cost
+            for answer in answers
+            for cost in (answer.costs if isinstance(answer, DeltaListRange) else job_costs(answer))
+        ]
+        with_job_costs(failed, costs)
+        raise failed
+    return tuple(read)
 
 
 def thin_delta_list_job(root: str, table: str, incarnation: str) -> tuple[int, int]:

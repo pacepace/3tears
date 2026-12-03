@@ -21,6 +21,7 @@ from __future__ import annotations
 
 import json
 import math
+import pickle
 from collections.abc import AsyncIterator, Sequence
 from pathlib import Path
 from typing import Any
@@ -81,7 +82,7 @@ from threetears.core.collections.volume_fulls import (  # noqa: E402
     publish_full_manifest,
 )
 from threetears.core.exceptions import GenerationUnavailableError  # noqa: E402
-from threetears.core.process_workers import JobCost, MemoryMeasure, ProcessWorkers, job_cost  # noqa: E402
+from threetears.core.process_workers import JobCost, MemoryMeasure, ProcessWorkers, job_cost, job_costs  # noqa: E402
 from threetears.core.testing.l1_tables import TEST_L1_TABLE  # noqa: E402
 from threetears.nats.change_log import ChangeLogState  # noqa: E402
 
@@ -701,6 +702,77 @@ async def test_each_list_read_answers_one_cost_per_worker_job_and_a_refused_read
     with pytest.raises(DeltaListMismatchError) as refused:
         await _at(log, tmp_path, workers, DeltaListPosition(tokens[3], 1), tokens[-1])
     _measured([job_cost(refused.value)])
+
+
+class _Unreadable(_Log):
+    """a log whose walk fails: the broker cannot be read."""
+
+    async def changes_after(self, table_name: str, after: str, upto: str) -> EpochWalk:
+        raise GenerationUnavailableError("the log cannot be read")
+
+
+def _crossed(error: BaseException) -> BaseException:
+    """``error`` as it reaches another process: pickled and rebuilt."""
+    rebuilt = pickle.loads(pickle.dumps(error))
+    assert type(rebuilt) is type(error) and str(rebuilt) == str(error)
+    return rebuilt
+
+
+async def test_a_list_read_that_fails_part_way_carries_every_job_s_cost_on_its_error(
+    tmp_path: Path, workers: ProcessWorkers
+) -> None:
+    """Flips if a list read that ran several worker jobs and then raised loses the jobs that had finished: its error
+    carries every job's cost it ran (``job_costs``), the raising job's last for an adoption (the order run) and in the
+    tables' order for a read over several tables, each measured in the worker; whether a job raised (``job_cost`` is
+    then that job's) or the log did after the jobs ran (``job_cost`` None: no job raised it). Flips too if the costs
+    do not cross a process with the error."""
+    log = _Log()
+    tokens = [log.commit(_T, f"{_T}/v1-a{n}.arrow") for n in range(1, 300)]
+    _write(tmp_path, _listed(log))
+
+    # an adoption by halving whose halving job finds a block out of place, after the newest block and the floor
+    torn = tmp_path / "torn"
+    _write(torn, _listed(log))
+    delta_list_block_path(torn, _T, _INC, 1).write_text(json.dumps({"format": 1, "block": 7, "entries": []}))
+    with pytest.raises(DeltaListMismatchError, match="not block 1") as halving:
+        await delta_list_position(log, torn, _T, tokens[150], workers=workers)
+    costs = job_costs(halving.value)
+    assert len(costs) == 3 and costs[-1] is job_cost(halving.value), costs
+    _measured(costs)
+    assert job_costs(_crossed(halving.value)) == costs
+
+    # an adoption past the list whose walk of the log fails after the newest block's job ran
+    unreadable = _Unreadable()
+    unreadable.records, unreadable.seq = dict(log.records), log.seq
+    past = unreadable.commit(_T, None)
+    with pytest.raises(GenerationUnavailableError) as walked:
+        await delta_list_position(unreadable, tmp_path, _T, past, workers=workers)
+    assert job_cost(walked.value) is None, "no job raised it"
+    assert len(job_costs(walked.value)) == 1
+    _measured(job_costs(walked.value))
+
+    # a read over two tables: the first refused by its job, the second read to its end; then one whose log walk fails
+    with pytest.raises(DeltaListMismatchError) as refused:
+        await delta_file_ranges_at(
+            log,
+            tmp_path,
+            {_T: (DeltaListPosition(tokens[3], 1), tokens[-1]), _OTHER: (DeltaListPosition(tokens[0], 0), tokens[-1])},
+            workers=workers,
+        )
+    costs = job_costs(refused.value)
+    assert len(costs) == 2 and costs[0] is job_cost(refused.value), costs
+    _measured(costs)
+    assert job_costs(_crossed(refused.value)) == costs
+    with pytest.raises(GenerationUnavailableError) as stopped:
+        await delta_file_ranges_at(
+            unreadable,
+            tmp_path,
+            {_T: (DeltaListPosition(tokens[0], 1), past), _OTHER: (DeltaListPosition(tokens[0], 0), past)},
+            workers=workers,
+        )
+    assert job_cost(stopped.value) is None, "no job raised it"
+    assert len(job_costs(stopped.value)) == 2
+    _measured(job_costs(stopped.value))
 
 
 # --- adopting a position ---------------------------------------------------------------------------------------------
