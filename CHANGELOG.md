@@ -206,8 +206,9 @@ A wait that runs out, at the pool's limit or a caller's own, raises `PoolAcquire
 carrying `pool_name`, `max_size`, `in_use` (connections checked out), `waited_seconds` and `limit_seconds`; logs one
 ERROR naming the pool, its size, the connections in use and the limit; and counts one
 `threetears_pg_pool_acquire_timeouts_total{pool}`. Every wait that gets a connection or runs out is one sample of
-`threetears_pg_pool_acquire_wait_seconds{pool}` (prometheus' default buckets, the highest 10 s), so a pool filling up
-shows before its waits run out. A cancelled wait raises `CancelledError` and counts nothing; a `TimeoutError` from
+`threetears_pg_pool_acquire_wait_seconds{pool}`, bucketed 1 ms, 5 ms, 25 ms, 100 ms, 0.5 s, 1, 2.5, 5, 10, 15, 20,
+25, 30 and 35 s: the whole range up to the 30 s limit and one past it, so a pool filling up shows before its waits run
+out (prometheus' default buckets stop at 10 s). A cancelled wait raises `CancelledError` and counts nothing; a `TimeoutError` from
 inside a wait under the pool's own limit (a connect's own bound) stays itself.
 
 A datasource driver answers it as it answered asyncpg's bare `TimeoutError`: a borrowed pool's (5 s,
@@ -217,6 +218,14 @@ itself, after 30 s where it used to wait without end.
 **Added:** `tests/enforcement/test_pools_are_built_by_the_helper.py` refuses, in every package's `src`, a call to
 `asyncpg.create_pool`, a construction of `asyncpg.Pool`, a `BoundedAcquirePool` built outside the helper, and a
 subclass of `asyncpg.Pool` outside `pg_pool_acquire.py`. The helper was the only site.
+
+### observe: `histogram()` takes the buckets it names
+
+**Added:** `threetears.observe.metrics.histogram(..., buckets=)`, the bucket upper bounds for a value whose range
+prometheus' default (5 ms to 10 s) does not resolve. Without it a histogram gets prometheus' default buckets exactly as
+before, so no existing metric changes. Every request for one name passes the same buckets: a second request with
+other buckets, or with none after some, raises prometheus' `ValueError` (`Duplicated timeseries`), as a second
+request with another kind or other label names already did; one name never carries two shapes.
 
 ### core: a load the hub answers busy is raised as nothing ran; a count mismatch names each file
 

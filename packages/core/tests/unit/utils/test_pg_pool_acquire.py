@@ -287,6 +287,28 @@ class TestAWaitThatEndsOtherwise:
         assert _timeouts("acq_connect_timeout") == 0
 
 
+class TestTheWaitHistogram:
+    async def test_it_resolves_waits_up_to_the_limit_and_past_it(self, pools: PoolMaker) -> None:
+        """Flips if the wait histogram loses its bucket at the default limit (prometheus' default buckets stop at 10 s,
+        so a wait between 10 s and the limit was only ``+Inf``), resolves nothing between 10 s and the limit, or has
+        none above it for a caller's own longer limit. Tied to the constant: a changed limit fails here."""
+        pool = await pools("acq_buckets")
+        await pool.release(await pool.acquire())
+        bounds = sorted(
+            float(sample.labels["le"])
+            for family in REGISTRY.collect()
+            for sample in family.samples
+            if sample.name == "threetears_pg_pool_acquire_wait_seconds_bucket"
+            and sample.labels["pool"] == "acq_buckets"
+        )
+
+        assert DEFAULT_POOL_ACQUIRE_TIMEOUT_SECONDS in bounds
+        between = [bound for bound in bounds if 10.0 < bound < DEFAULT_POOL_ACQUIRE_TIMEOUT_SECONDS]
+        assert len(between) >= 2
+        assert any(DEFAULT_POOL_ACQUIRE_TIMEOUT_SECONDS < bound < float("inf") for bound in bounds)
+        assert bounds[0] <= 0.001
+
+
 class TestThePoolTheHelperBuilds:
     async def test_it_starts_as_asyncpgs_create_pool_would(self, pools: PoolMaker) -> None:
         """Flips if the helper's pool loses asyncpg's own ``create_pool`` defaults (sizes, recycling) or the
