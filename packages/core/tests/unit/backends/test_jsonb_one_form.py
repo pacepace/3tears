@@ -58,7 +58,7 @@ _DOCS = TableSchema(
 
 #: the platform types whose rail form and stored form differ, or could: bytes, a datetime on a whole second (isoformat
 #: drops the fraction), one in another zone (json_datetime says it in UTC), a UUID, a Decimal
-_TYPED = [
+_TYPED: list[Any] = [
     b"hi\x00",
     datetime(2026, 12, 3, 4, 5, 6, tzinfo=UTC),
     datetime(2026, 12, 3, 4, 5, 6, 789000, tzinfo=timezone(timedelta(hours=-5))),
