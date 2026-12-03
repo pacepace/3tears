@@ -2025,8 +2025,9 @@ async def test_a_pods_kept_file_of_a_load_that_landed_nothing_is_swept_once_its_
     """Flips if a pod keeps for ever the delta file of a load request that stopped with nothing landed (a file begun, 0
     committed, none in doubt: sweep row R2's leak). Kept for the hub's record that names it unconfirmed, it was never
     confirmed (no copy asks for a record saying nothing landed), never folded, so never deleted. Once that record says
-    nothing landed, heard before or after the reply, the file is an orphan and the sweep leaves nothing of the load on
-    the volume. A record that says no outcome (a hub whose 3tears records none) keeps it, for the writer's confirm."""
+    nothing landed, heard before or after the reply, the file is the fold's to delete once every copy is past that
+    record (0.96.6: never the bare orphan sweep, which took it from under a copy older than 0.96.6 still waiting to read
+    it). A record that says no outcome (a hub whose 3tears records none) keeps it, for the writer's confirm."""
     registry = CollectionRegistry()
     registry.set_generation_source(_PodSource())
     results = _Results(registry, DefaultCoreConfig(), None)
@@ -2046,12 +2047,16 @@ async def test_a_pods_kept_file_of_a_load_that_landed_nothing_is_swept_once_its_
         assert name not in delta_files.OWN_DELTA_SAVES.orphans, "kept for its record until it is heard"
         await registry.apply_epoch_change(_stopped_record(name, None if record == "no_outcome" else _STOPPED_OUTCOME))
     orphan = record != "no_outcome"
-    assert (name in delta_files.OWN_DELTA_SAVES.orphans) is orphan
+    # 0.96.6: the fold's to delete once every copy is past the record (a copy older than 0.96.6 may still read it),
+    # never the bare orphan sweep's (test_delta_fold's ..._deleted_only_once_every_copy_is_past_its_record)
+    assert name not in delta_files.OWN_DELTA_SAVES.orphans
+    assert ((name, "inc:2") in delta_files.OWN_DELTA_SAVES.landed_nothing) is orphan
     swept = delta_files.sweep_orphan_delta_files(
         _volume, orphans=delta_files.OWN_DELTA_SAVES.orphans, named=(), retention="delete"
     )
     delta_files.OWN_DELTA_SAVES.swept(swept)
-    assert (_volume / name).exists() is not orphan, "nothing of the load is left on the volume"
+    assert (_volume / name).exists(), "the bare orphan sweep never takes it"
+    assert ((name, "inc:2") in delta_files.OWN_DELTA_SAVES.take_landed_nothing([_TABLE])) is orphan
     # another process's record of the same shape touches no file this process does not hold
     assert not delta_files.OWN_DELTA_SAVES.record_landed_nothing(f"{_TABLE}/another.arrow")
     if not orphan:  # this process's state left as it was found
@@ -2381,8 +2386,10 @@ async def test_a_stopped_load_that_landed_nothing_is_confirmed_empty_with_no_l3_
     swept file sends the table to a recovery by key, or if the copy applies the request's own rows (L3 never took them).
     The copy applies nothing, waits for nothing and asks nothing (sweep row H2: every copy held the load's states and
     asked the writer every few seconds); asked anyway (a copy built before the rule), the writer writes the file again
-    empty and confirmed, reading nothing from L3, and hands it to its orphan sweep, never to its fold (sweep row R2's
-    leak: told to the fold it raced the sweep, and folded it shares no state, so nothing ever deleted it)."""
+    empty and confirmed, reading nothing from L3, and hands it to its fold's deletes at the
+    record's epoch, never to its folding (sweep row R2's leak: told to the fold it raced the sweep, and folded it shares
+    no state, so nothing ever deleted it) and never to the bare orphan sweep (a copy built before the rule, asking
+    too, reads it after the answer)."""
     monkeypatch.setattr(copy_follower, "FILE_POLL_SECONDS", 0.01, raising=False)
     answers, folds = list[str](), _Confirmed()
     world, writer_l3, recreator = _intent_world(None, answers, folds)
@@ -2413,10 +2420,9 @@ async def test_a_stopped_load_that_landed_nothing_is_confirmed_empty_with_no_l3_
     assert read_delta_file_keys(_volume / file).confirmed
     assert read_delta_file(_volume / file).changes == []
     assert answers[-1] == "recreated" and folds.told == [], "the fold is never told: the file holds nothing"
-    assert file in delta_files.OWN_DELTA_SAVES.orphans, "the writer's own empty file is the sweep's"
-    swept = delta_files.sweep_orphan_delta_files(_volume, orphans=[file], named=(), retention="delete")
-    delta_files.OWN_DELTA_SAVES.swept(swept)
-    assert not (_volume / file).exists(), "nothing of the load is left where the fold deletes"
+    # 0.96.6: the fold's to delete once every copy is past the record, never the bare orphan sweep's
+    assert file not in delta_files.OWN_DELTA_SAVES.orphans
+    assert (file, stopped) in delta_files.OWN_DELTA_SAVES.take_landed_nothing([_TABLE])
 
 
 async def test_a_stopped_load_that_landed_nothing_ends_the_wait_for_its_intent_with_no_ask(

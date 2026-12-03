@@ -1326,8 +1326,8 @@ class DeltaFolds:
                 # sweep rows H2, F1 and F4, 2026-12-03) changed no row: never folded (its file holds rows L3 never
                 # took) and never waited for, so no full lists it open, no state is held back for it and no recovery
                 # reads it. Confirmed empty already (the writer's answer to an ask), it is folded below as any
-                # confirmed file, holding nothing; confirmed after this, it is handed to the orphan sweep, never to
-                # the fold (delta_recreate's "A stopped load known to have landed nothing")
+                # confirmed file, holding nothing; confirmed after this, it is never folded, only doomed at its
+                # record's epoch (_doom_landed_nothing; delta_recreate's "A stopped load known to have landed nothing")
                 # or whose record saying so this process heard already, past the generation the walk read (a writer
                 # restarted while the load still ran; its registry heard the hub's record of the stop meanwhile)
                 heard = OWN_DELTA_SAVES.records_landed_nothing
@@ -1751,7 +1751,7 @@ class DeltaFolds:
 
         Why (2026-12-03): a writer restarted while a hub load still ran read the load's intent record as the file's
         newest at its walk and left the file waiting to be confirmed. The load then stopped with nothing landed, and
-        since no copy asks for such a record the writer's confirm never came: every full listed the file open for ever,
+        since no copy asked for such a record the writer's confirm never came: every full listed the file open for ever,
         held the table's states back, and the log's retention then passed them, which ends in a recovery. Only a record
         newer than the one the walk held it at counts, of the same incarnation: a later attempt naming the same file
         is never let go by an older stop.
@@ -1770,6 +1770,38 @@ class DeltaFolds:
             "a writer let go of failed load requests' files it held waiting to be confirmed: a newer record says "
             "nothing of each landed",
             extra={"extra_data": {"files": [file for _, file, _ in gone[:20]], "count": len(gone)}},
+        )
+
+    def _doom_landed_nothing(self) -> None:
+        """take each file of a load that landed nothing this process kept for its record or wrote empty as the
+        writer's confirm (:meth:`~threetears.core.collections.delta_files._OwnDeltaSaves.take_landed_nothing`), of the
+        tables this fold folds, and doom it at its record's epoch (:meth:`_doom`): deleted, when the fold deletes, only
+        by decision 54's rule as it stands (both fulls cover it by its name, nothing in use names it, it is not in
+        flight, and every copy's beat, read right before, is past the epoch). Kept (``"keep"``), nothing is deleted.
+        The owner's, at the end of each round.
+
+        Why not the orphan sweep (0.96.6 rolling upgrade): the sweep deletes with no regard for copies. A copy older
+        than 0.96.6 ignores the record's outcome, waits for the file and asks the writer, which writes it empty and
+        answers ``recreated``; a round that swept the file before that copy read it left the copy seeing it missing,
+        never asking again (it was answered), and holding the load's states until it restarted. The epoch is the
+        record's, so every copy waiting on the file holds it until it has read it.
+
+        :return: nothing
+        :rtype: None
+        """
+        taken = OWN_DELTA_SAVES.take_landed_nothing(self.tables)
+        if not taken:
+            return
+        self._doom(tuple(sorted({file for file, _ in taken})), {file: epoch for file, epoch in taken})
+        log.info(
+            "files of loads that landed nothing are deleted only once every copy is past their records",
+            extra={
+                "extra_data": {
+                    "files": [file for file, _ in taken[:20]],
+                    "count": len(taken),
+                    "retention": self.retention,
+                }
+            },
         )
 
     def _run_rounds(self) -> None:
@@ -2019,6 +2051,8 @@ class DeltaFolds:
             self._quiet_due = True
             # each folded file's epoch, as told: what every copy must be past before it goes (decision 54)
             self._doom((), {file: token for _, file, token in taken} | {share[2]: share[3] for share in pending})
+            # after the round's answer replaced the doomed files (_took), so none taken here is lost with it
+            self._doom_landed_nothing()
             await self._delete_covered()
 
     async def _quiet_passes(self, changes: EpochLogNewest) -> None:

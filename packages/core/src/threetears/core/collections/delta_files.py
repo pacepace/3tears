@@ -2152,6 +2152,11 @@ class _OwnDeltaSaves:
     Called on the event loop only (each save and each commit's end), so no lock. Bounded: a name leaves when its
     commit lands, or once the sweep has removed it; an orphan the sweep never reaches (a process that folds nothing)
     is let go past :data:`_OWN_ORPHANS_HELD`, its file left as any file of a crash is.
+
+    A file of a load that landed nothing, kept for its record or written empty as the writer's confirm, is never an
+    orphan: it is held for the fold (:meth:`take_landed_nothing`), which deletes it by decision 54's rule, once every
+    copy is past its record's epoch. Bounded the same way: taken by the fold at its next drain, the oldest past
+    :data:`_OWN_ORPHANS_HELD` let go (its file left on the volume).
     """
 
     def __init__(self) -> None:
@@ -2168,6 +2173,10 @@ class _OwnDeltaSaves:
         #: landed, oldest first, the newest :data:`_OWN_ORPHANS_HELD` kept: what this process's fold lets go of
         #: (:attr:`records_landed_nothing`), whoever saved the file
         self._records_landed_nothing: tuple[tuple[str, str], ...] = ()
+        #: each (file, epoch) of a load that landed nothing whose file this process kept for its record or wrote empty
+        #: as the writer's confirm, oldest first, the newest :data:`_OWN_ORPHANS_HELD` kept: never the orphan sweep's,
+        #: its fold's to delete once every copy is past the epoch (:meth:`take_landed_nothing`, decision 54)
+        self._landed_nothing: tuple[tuple[str, str], ...] = ()
 
     def saving(self, tables: Collection[str], write_id: str) -> list[str]:
         """note the files a write is about to save, one a table: in flight until its commit settles.
@@ -2192,11 +2201,13 @@ class _OwnDeltaSaves:
         delta files (:data:`DeltaRetention` ``"keep"``) sweeps only the temporary file, so such a record finds its file.
 
         A failed load request's file kept for its broker's record (``landed`` True) whose broker answered that nothing
-        of it landed (``nothing_landed``: none committed, no COMMIT in doubt) is kept only until that record says the
-        same (:meth:`record_landed_nothing`), then is an orphan; at once when the record was heard first. Why (sweep
-        row R2's leak, 2026-12-03): kept for a record that may name it, such a file was never confirmed (no copy asks
-        for a record saying nothing landed), never folded, so never deleted. A record that does not say it (a hub
-        whose 3tears records no outcome) leaves the file kept, for the writer's confirm from it.
+        of it landed (``nothing_landed``: none committed, no COMMIT in doubt) is kept until that record says the same
+        (:meth:`record_landed_nothing`), then is its fold's to delete once every copy is past the record's epoch; so
+        too once settled when the record was heard first. Never an orphan: a copy older than 0.96.6 still waits for
+        that file and reads it once the writer answers. Why (sweep row R2's leak, 2026-12-03): kept for a record that
+        may name it, such a file was never confirmed (a copy asks for such a record once, never waiting), never
+        folded, so never deleted. A record that does not say it (a hub whose 3tears records no outcome) leaves the
+        file kept, for the writer's confirm from it.
 
         :param names: the files
         :ptype names: Collection[str]
@@ -2222,40 +2233,96 @@ class _OwnDeltaSaves:
                     "stays on the volume",
                     extra={"extra_data": {"file": name, "held": _OWN_ORPHANS_HELD}},
                 )
-            names = [name for name in names if name in heard]
-        elif landed:
+            # heard first: the fold's already (record_landed_nothing), never the orphan sweep's
             return
-        self.orphaned(names)
+        if landed:
+            return
+        # a file whose record said nothing landed while it was in flight is the fold's (record_landed_nothing): a copy
+        # older than 0.96.6 may still wait for it, so the bare orphan sweep never takes it
+        self.orphaned([name for name in names if name not in heard])
 
     def record_landed_nothing(self, name: str, *, epoch: str | None = None) -> bool:
         """a record naming ``name`` unconfirmed says nothing of its load landed (none committed, no COMMIT in doubt):
-        a file this process kept for that record (:meth:`settled`'s ``nothing_landed``) is an orphan now, for its
-        fold's sweep; one still in flight is, once settled so. No record can need its rows: a copy applies nothing for
-        such a record, and the writer's confirm of it writes the file empty, reading nothing of it. Any other file
-        (another process's, or one this process does not hold) is left alone. Called on the event loop.
+        a file this process kept for that record (:meth:`settled`'s ``nothing_landed``), or one still in flight, is
+        its fold's now, to delete once every copy's position is past ``epoch`` (:meth:`take_landed_nothing`; decision
+        54's rule, as for any covered file). Never the orphan sweep's: that deletes with no regard for copies, and a
+        copy older than 0.96.6 still waits for this file, asks the writer, and reads it once answered; a file swept
+        between the answer and its read left that copy holding the load's states until it restarted. No newer record
+        needs its rows: a copy of 0.96.6 applies nothing for such a record, and the writer's confirm of it writes the
+        file empty, reading nothing of it. Any other file (another process's, or one this process does not hold) is
+        left alone. Called on the event loop.
 
         With ``epoch`` (the record's), the record is kept for this process's fold too
         (:attr:`records_landed_nothing`), whoever saved the file: a writer restarted while the load still ran left the
-        file waiting to be confirmed (its walk read the load's intent record as the newest), and no copy asks for a
-        record saying nothing landed, so nothing else would ever let it go.
+        file waiting to be confirmed (its walk read the load's intent record as the newest), and a copy only sends one
+        ask for such a record, which may reach another writer, so nothing else would ever let it go. With none, a file
+        held is let go and stays on the volume: no epoch says when every copy is past it (decision 54: when in doubt,
+        keep).
 
         :param name: the file, under the root
         :ptype name: str
-        :param epoch: the record's epoch; None keeps no record for the fold
+        :param epoch: the record's epoch; None keeps no record for the fold and hands it no file
         :ptype epoch: str | None
-        :return: whether it is an orphan now
+        :return: whether this process held the file for the record (kept, or in flight)
         :rtype: bool
         """
         if epoch is not None and (name, epoch) not in self._records_landed_nothing:
             heard = (*self._records_landed_nothing, (name, epoch))
             self._records_landed_nothing = heard[max(0, len(heard) - _OWN_ORPHANS_HELD) :]
+        held = name in self._awaiting_record or name in self._in_flight
+        if not held:
+            return False
         if name in self._awaiting_record:
-            self._awaiting_record = tuple(held for held in self._awaiting_record if held != name)
-            self.orphaned([name])
-            return True
-        if name in self._in_flight:
+            self._awaiting_record = tuple(kept for kept in self._awaiting_record if kept != name)
+        else:
             self._heard_nothing = self._heard_nothing | {name}
-        return False
+        if epoch is not None:
+            self.wrote_landed_nothing(name, epoch=epoch)
+        return True
+
+    def wrote_landed_nothing(self, name: str, *, epoch: str) -> None:
+        """``name`` is a file of a load whose record at ``epoch`` says nothing of it landed, held or written here (the
+        pod's kept file, :meth:`record_landed_nothing`; the writer's empty confirm, ``delta_recreate``): its fold's to
+        delete once every copy is past ``epoch`` (:meth:`take_landed_nothing`), never the orphan sweep's. The oldest
+        past :data:`_OWN_ORPHANS_HELD` let go, said: its file stays on the volume, as an orphan no sweep reached does.
+        Called on the event loop.
+
+        :param name: the file, under the root
+        :ptype name: str
+        :param epoch: the record's epoch
+        :ptype epoch: str
+        :return: nothing
+        :rtype: None
+        """
+        if (name, epoch) in self._landed_nothing:
+            return
+        held = (*self._landed_nothing, (name, epoch))
+        dropped = held[: max(0, len(held) - _OWN_ORPHANS_HELD)]
+        self._landed_nothing = held[len(dropped) :]
+        for file, at in dropped:
+            log.warning(
+                "a delta file of a load that landed nothing no fold took is let go; its file stays on the volume",
+                extra={"extra_data": {"file": file, "epoch": at, "held": _OWN_ORPHANS_HELD}},
+            )
+
+    def take_landed_nothing(self, tables: Collection[str]) -> tuple[tuple[str, str], ...]:
+        """hand a fold each (file, epoch) of :meth:`wrote_landed_nothing` of ``tables``, oldest first, and forget them
+        here: the fold dooms each (decision 54), deleting it only once the current and the previous full both cover it
+        by its name and every copy's beat, read right before the delete, is past the epoch. A fold that keeps its files
+        (``"keep"``) takes them too, and deletes nothing.
+
+        :param tables: the tables the fold folds
+        :ptype tables: Collection[str]
+        :return: each file and its record's epoch
+        :rtype: tuple[tuple[str, str], ...]
+        """
+        if not self._landed_nothing:
+            return ()
+        names = frozenset(tables)
+        taken = tuple(item for item in self._landed_nothing if item[0].split("/", 1)[0] in names)
+        if taken:
+            self._landed_nothing = tuple(item for item in self._landed_nothing if item not in taken)
+        return taken
 
     def orphaned(self, names: Collection[str]) -> None:
         """note ``names`` orphans, for the sweep (files no record needs: a commit that did not land, or a file the
@@ -2294,6 +2361,16 @@ class _OwnDeltaSaves:
         :rtype: tuple[tuple[str, str], ...]
         """
         return self._records_landed_nothing
+
+    @property
+    def landed_nothing(self) -> tuple[tuple[str, str], ...]:
+        """each (file, epoch) of a load that landed nothing held for a fold (:meth:`wrote_landed_nothing`), oldest
+        first.
+
+        :return: the files and their records' epochs
+        :rtype: tuple[tuple[str, str], ...]
+        """
+        return self._landed_nothing
 
     @property
     def orphans(self) -> tuple[str, ...]:

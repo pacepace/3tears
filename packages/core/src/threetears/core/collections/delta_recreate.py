@@ -43,16 +43,17 @@ is answered ``present``; one lost or unreadable (its keys were only in it) goes 
 file; sweep rows H2 and F1, 2026-12-03). When the record says no row committed and no COMMIT was in doubt, there is
 nothing to read: the writer writes the file again under its name empty, marked confirmed, reading nothing from L3 and
 not even the file (one lost or unreadable is no recovery either), and answers ``recreated``; the copies then apply it,
-which changes nothing. Only a copy built before the rule asks (a copy now applies such a record as no change). The
-fold is not told: the file holds nothing to fold (of a table with a scope it shares no state, so no round ever covered
-or deleted it), and the writer's fold never waits for such a file (``DeltaFolds``). The file is handed to this
-process's orphan sweep instead (``OWN_DELTA_SAVES.orphaned``), so nothing of the load stays on the volume where the
-fold deletes; a copy that finds it swept before it read it asks again and is answered the same way. Why (sweep row
-R2's leak, 2026-12-03): told to the fold, the file raced the sweep of the request's own file, and a round that took a
-swept file would fail every retry. Before it every stopped load's file, 0 rows committed included, was confirmed by
-reading every key of the request from L3 by key (cobalt prod 2026-12-03). Any other outcome (rows committed, a COMMIT
-in doubt) or none (a hub or record before the field) is confirmed from L3 as above: the file is sorted by key across
-the request's files, so which of its rows are the stopped file's is not known from it.
+which changes nothing. Only a copy built before the rule asks (a copy now applies such a record as no change). The fold
+is not told: the file holds nothing to fold, and the writer's fold never waits for
+such a file (``DeltaFolds``). The file is handed to the fold's deletes instead
+(``OWN_DELTA_SAVES.wrote_landed_nothing``): deleted, where the fold deletes, only once every copy's position is past
+the record's epoch (decision 54), never by the orphan sweep, which took it with no regard for a copy built before the
+rule still waiting to read it. Why (sweep row R2's leak, 2026-12-03): told to the fold, the file raced the sweep of
+the request's own file, and a round that took a swept file would fail every retry. Before it every stopped load's
+file, 0 rows committed included, was confirmed by reading every key of the request from L3 by key (cobalt prod
+2026-12-03). Any other outcome (rows committed, a COMMIT in doubt) or none (a hub or record before the field) is
+confirmed from L3 as above: the file is sorted by key across the request's files, so which of its rows are the stopped
+file's is not known from it.
 
 **A load's intent record** (``EpochChange.unconfirmed_writer``, Pace's ruling of 2026-11-23). The hub names a load's
 file unconfirmed BEFORE its first commit, beside its own writer beat's key, so a crash after a commit leaves a record
@@ -767,8 +768,9 @@ class DeltaRecreator:
 
     async def _confirm_empty(self, table: FollowedTable, request: _Request, root: Path) -> _Outcome:
         """confirm a stopped load's file whose record says nothing of it landed (module docstring): written again under
-        its name empty, marked confirmed, reading nothing from L3; handed to the orphan sweep, never to the fold. A file
-        already confirmed is answered ``present`` and left alone.
+        its name empty, marked confirmed, reading nothing from L3; handed to the fold's deletes at the record's epoch
+        (decision 54), never to its folding and never to the orphan sweep. A file already confirmed is answered
+        ``present`` and left alone (one read of its keys).
 
         :param table: the table
         :ptype table: FollowedTable
@@ -804,8 +806,10 @@ class DeltaRecreator:
                 }
             },
         )
-        # holds nothing: never the fold's (module docstring); the sweep deletes it where the fold deletes
-        OWN_DELTA_SAVES.orphaned([request.file])
+        # holds nothing: never folded (module docstring). Deleted only once every copy is past the record's epoch, never
+        # by the orphan sweep: a copy older than 0.96.6 asked for it and reads it after this answer, and one that found
+        # it swept first never asked again and held the load's states until it restarted
+        OWN_DELTA_SAVES.wrote_landed_nothing(request.file, epoch=request.epoch)
         return _Outcome.RECREATED
 
     async def _recover(self, table: FollowedTable, request: _Request, why: str) -> _Outcome:

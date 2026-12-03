@@ -70,6 +70,7 @@ from threetears.core.collections.schema_backed import (  # noqa: E402
 from threetears.core.cache.duckdb import StagedChange  # noqa: E402
 from threetears.core.collections import shared_copy  # noqa: E402
 from threetears.core.collections.copy_follower import FollowedTable  # noqa: E402
+from threetears.core.collections.delta_recreate import DeltaRecreator  # noqa: E402
 from threetears.core.collections.volume_fulls import (  # noqa: E402
     FullAbsent,
     FullManifest,
@@ -1818,6 +1819,63 @@ async def test_a_restarted_writer_never_holds_open_a_stopped_load_that_landed_no
         writer.folds.confirmed("votes", file=loaded, epoch="inc:2")
         await writer.commit(_votes("GA", range(2, 3), 4))
         assert loaded not in published().open
+    await writer.folds.close()
+
+
+@pytest.mark.parametrize("retention", ["delete", "keep"])
+@pytest.mark.parametrize("held_by", ["pod_kept", "writer_confirmed_empty"])
+async def test_a_file_of_a_load_that_landed_nothing_is_deleted_only_once_every_copy_is_past_its_record(
+    tmp_path: Path, workers: ProcessWorkers, held_by: str, retention: DeltaRetention
+) -> None:
+    """Flips if a stopped load's file whose record says nothing landed (the pod's file kept for that record, or the
+    writer's empty confirm of it) is deleted while a copy is not yet past the record's epoch. 0.96.6 beside 0.96.5: an
+    old copy ignores the outcome, waits for the file and asks; answered ``recreated`` after the empty confirm, it reads
+    the file next, and a fold round's orphan sweep in between left it missing, never asked again (it was answered), and
+    holding the load's states until it restarted. Flips too if, deleting, the file is never deleted once every copy is
+    past the record (decision 54's rule as it stands), or if a fold that keeps its files (decision 51) deletes it."""
+    schema = _votes_schema()
+    copies = SetCopies({"old": {"votes": "inc:1"}})  # a 0.96.5 copy, still waiting on the record's file
+    _first_full(tmp_path, "votes")
+    writer = _Writer(
+        tmp_path,
+        schema,
+        DeltaFolds(
+            tmp_path, [FoldedTable.of(schema, scope=_SCOPE)], retention=retention, workers=workers, copies=copies
+        ),
+    )
+    writer.write_open = False
+    await _one_write_each(writer, 1)
+    writer.version += 1
+    loaded = writer.save(_votes("TX", range(1000, 1008), 2))  # the stopped load's file: no commit of it landed
+    stop = f"inc:{len(writer.files)}"
+    if held_by == "pod_kept":
+        # kept for the hub's record, which this process's registry then hears saying nothing landed
+        OWN_DELTA_SAVES.settled([loaded], landed=True, nothing_landed=True)
+        assert OWN_DELTA_SAVES.record_landed_nothing(loaded, epoch=stop)
+    else:
+        log = _Log()
+        log.records[("votes", stop)] = EpochChange(
+            table="votes",
+            token=stop,
+            whole_table=True,
+            prefixes=[{"state": "TX"}],
+            delta_file=loaded,
+            delta_file_unconfirmed=True,
+            unconfirmed_outcome=dict(_NOTHING_LANDED),
+        )
+        followed = FollowedTable(
+            name="votes", key=tuple(schema.pk_columns), columns=tuple(schema.columns), delta_files=True
+        )
+        recreator = DeltaRecreator([followed], _L3({"votes": []}, {"votes": ("state", "geo_id")}), log, root=tmp_path)
+        assert await recreator.recreate("votes", loaded, stop) == "recreated", "the old copy's ask"
+
+    # fold rounds while the old copy is still behind the record: both fulls come to cover the file by its name
+    await _one_write_each(writer, 3)
+    assert (tmp_path / loaded).exists(), "a copy not past the record still finds the file it was answered for"
+    copies.set({"old": {"votes": "inc:99"}})
+    await _one_write_each(writer, 1)
+    assert (tmp_path / loaded).exists() is (retention == "keep"), "deleted once every copy is past it, when deleting"
+    assert (loaded, stop) not in OWN_DELTA_SAVES.landed_nothing, "taken by the fold"
     await writer.folds.close()
 
 
