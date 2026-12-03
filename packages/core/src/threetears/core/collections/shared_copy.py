@@ -132,12 +132,16 @@ from threetears.core.arrow_keys import (
     CANONICAL_CASTS,
     KEY_ORDER_MARK,
     MergedOrder,
+    SplicedOrder,
     canonical_texts,
     key_codes,
     last_rows,
     merged_order,
+    key_places,
     rows_named,
+    rows_not_named,
     rows_taken,
+    spliced_order,
     states_key_order,
     stored_instants,
 )
@@ -1282,9 +1286,14 @@ def _map(path: Path, schema: pa.Schema | None = None) -> pa.Table:
     rows."""
     with pa.memory_map(str(path), "r") as source:
         rows = ipc.open_file(source).read_all()
-    if schema is not None and not rows.schema.equals(schema, check_metadata=True):
-        rows = rows.replace_schema_metadata(schema.metadata)
-    return rows
+    return rows if schema is None else _under(rows, schema)
+
+
+def _under(rows: pa.Table, schema: pa.Schema) -> pa.Table:
+    """a mapped part under ``schema``'s metadata in place of its file's own (its column tokens, its order mark)."""
+    if rows.schema.equals(schema, check_metadata=True):
+        return rows
+    return rows.replace_schema_metadata(schema.metadata)
 
 
 # -- the change, settled -------------------------------------------------------------------------------------------
@@ -2037,7 +2046,8 @@ def _judged(rows: pa.Table, key: Sequence[str] | None) -> int:
 def _sort_cost(rows: pa.Table, key: Sequence[str]) -> int:
     """the key values a comparison sort of rows by their key compares, about: each row's key columns ``log2`` of the
     rows times (:attr:`Applied.ordered`)."""
-    return rows.num_rows * max(rows.num_rows - 1, 0).bit_length() * len(key)
+    count: int = rows.num_rows
+    return count * max(count - 1, 0).bit_length() * len(key)
 
 
 def _keys_once(ordered: pa.Table, key: Sequence[str]) -> bool:
@@ -2249,6 +2259,138 @@ def _part_rows(
     return rows
 
 
+def _by_part(keys: pa.Table, parts: pa.Array) -> Mapping[str, pa.Table]:
+    """keys by the part holding them (``parts``, each key's; a null for a key no part holds left out): one sort of the
+    parts' codes (:func:`_sliced`), the change's size."""
+    named = pc.is_valid(parts)
+    if not pc.all(named).as_py():
+        keys, parts = keys.filter(named), parts.filter(named)
+    return _sliced(keys, parts) if keys.num_rows else EMPTY
+
+
+def _key_sorted_rows(rows: pa.Table, key: Sequence[str]) -> pa.Table:
+    """rows of the change in key order: one sort of the change's own rows, never a part's."""
+    if rows.num_rows < 2:
+        return rows
+    return rows.take(pc.sort_indices(rows, sort_keys=[(column, "ascending") for column in key]))
+
+
+def _no_null_key(rows: pa.Table | None, key: Sequence[str]) -> bool:
+    """whether no row's key holds a null (read from each column's null count, no value read)."""
+    return rows is None or not any(rows.column(column).null_count for column in key)
+
+
+@dataclass(frozen=True, slots=True)
+class _Spliced:
+    """a held part rewritten by key (:func:`_spliced_part`).
+
+    :ivar rows: the part's rows as the change leaves them, in key order; None for a part it leaves as it is
+    :ivar gone: the held rows of the change's deleted keys; None for none
+    :ivar same: the columns equal to the held part's, position by position (their tokens kept, none compared)
+    :ivar compared: the key values compared proving the rows in key order (:attr:`Applied.ordered`)
+    """
+
+    rows: pa.Table | None
+    gone: pa.Table | None
+    same: frozenset[str]
+    compared: int
+
+
+def _spliced_part(
+    own: pa.Table,
+    held: pa.Table,
+    written: pa.Table | None,
+    named: pa.Table | None,
+    deleted: pa.Table | None,
+    key: Sequence[str],
+    result: _Result,
+) -> _Spliced | None:
+    """a held part in key order with a change applied by key: its rows of the keys the change names found by search
+    (``arrow_keys.key_places``, the keys held in this part alone), the rows it writes spliced in at their places
+    (``arrow_keys.spliced_order``), so the part is in key order by construction and each written row is compared with
+    its neighbours alone. A change replacing held rows one for one keeps each column it leaves as the held column
+    itself, and says so (``same``: its token kept, never compared).
+
+    **Why** (2026-12-02, 1,000,000 rows over 51 parts): the rewrite hashed each part it touched for the change's keys
+    (``rows_named``, 98,032 rows read for 5 keys), sorted any part a new key landed in, passed over each part written
+    twice to prove its order (1,980,422 key values for 5 keys at a located copy, 36,299,847 for 100,000 new keys), and
+    compared every column of a part rewritten in place with the held part's to keep its tokens (117,624 values). The
+    rows are still gathered into the part's one record batch: a part is a file, written whole, its bytes the part's.
+
+    :param own: the held part as mapped, its schema its file's (its order mark)
+    :ptype own: pa.Table
+    :param held: the same part under the table's schema, joined with the change's rows
+    :ptype held: pa.Table
+    :param written: the rows the change writes to the part; None for none
+    :ptype written: pa.Table | None
+    :param named: the keys the change names that this part holds, by the part's name (:func:`_key_parts`); None
+    :ptype named: pa.Table | None
+    :param deleted: the keys the change deletes that this part holds; None for none
+    :ptype deleted: pa.Table | None
+    :param key: the table's key
+    :ptype key: Sequence[str]
+    :param result: the job's result: the values the searches compared, counted (:attr:`Applied.matched`,
+        :attr:`Applied.stamped`)
+    :ptype result: _Result
+    :return: the part rewritten; None for a part not saying it is in key order, or a change naming a null key, which
+        the caller rewrites as before (:func:`_part_rows`), that part alone
+    :rtype: _Spliced | None
+    """
+    if not states_key_order(own.schema, key) or not all(_no_null_key(t, key) for t in (written, named, deleted)):
+        return None
+    # the named keys the change does not write into this part (deleted, or for a located table moved to another
+    # scope's part) are searched here; a key it writes here is found by the splice itself, searched once. One hash of
+    # the change's own keys tells them apart
+    leaving = named.select(list(key)) if named is not None and named.num_rows else None
+    if leaving is not None and written is not None and written.num_rows:
+        leaving = leaving.take(rows_not_named(leaving, written, key))
+    gone = None
+    found_rows: list[np.ndarray] = []
+    if deleted is not None and deleted.num_rows:
+        found = key_places(own, _key_sorted_rows(deleted.select(list(key)), key), key)
+        result.matched += found.compared
+        found_rows.append(found.places[found.held])
+        if found.held.any():
+            gone = held.take(pa.array(found.places[found.held]))
+        if leaving is not None and leaving.num_rows:
+            leaving = leaving.take(rows_not_named(leaving, deleted, key))
+    if leaving is not None and leaving.num_rows:
+        found = key_places(own, _key_sorted_rows(leaving, key), key)
+        result.matched += found.compared
+        found_rows.append(found.places[found.held])
+    dropped = np.concatenate(found_rows) if found_rows else np.empty(0, dtype=np.int64)
+    if written is None or not written.num_rows:
+        if not len(dropped):
+            return _Spliced(None, gone, frozenset(), 0)
+        # rows let go alone: the rows kept keep their order
+        return _Spliced(_without(held, dropped), gone, frozenset(), 0)
+    ordered = _key_sorted_rows(written, key)
+    spliced: SplicedOrder = spliced_order(own, ordered, dropped, key)
+    count = ordered.num_rows
+    if len(spliced.dropped) == count and bool((spliced.replaced >= 0).all()):
+        # each written row in the place of the held row of its key: a column the change leaves as held is the held
+        # column itself (never copied, its token kept), proven by the changed rows' own values
+        at = held.take(pa.array(spliced.replaced))
+        result.stamped += count * held.num_columns
+        index = None
+        columns: list[pa.ChunkedArray | pa.Array] = []
+        same: set[str] = set()
+        for i, values in enumerate(held.columns):
+            name = held.schema.names[i]
+            if at.column(i).equals(ordered.column(name)):
+                columns.append(values)
+                same.add(name)
+                continue
+            if index is None:
+                index = np.arange(held.num_rows, dtype=np.int64)
+                index[spliced.replaced] = held.num_rows + np.arange(count, dtype=np.int64)
+            columns.append(pa.concat_arrays([*values.chunks, *ordered.column(name).chunks]).take(pa.array(index)))
+        rows = pa.Table.from_arrays(columns, schema=held.schema)
+        return _Spliced(rows, gone, frozenset(same), spliced.compared)
+    joined = pa.concat_tables([held, ordered.select(held.schema.names).cast(held.schema)])
+    return _Spliced(joined.take(pa.array(spliced.order)), gone, frozenset(), spliced.compared)
+
+
 # -- the apply, in the worker --------------------------------------------------------------------------------------
 
 
@@ -2293,7 +2435,15 @@ class _Result:
     #: the values compared keeping the parts' column tokens (:attr:`Applied.stamped`)
     stamped: int = 0
 
-    def write(self, table: str, part: str, rows: pa.Table) -> pa.Table:
+    def write(
+        self,
+        table: str,
+        part: str,
+        rows: pa.Table,
+        *,
+        ordered: int | None = None,
+        same: Collection[str] | None = None,
+    ) -> pa.Table:
         """write one part's rows into the result, stamped against the version's same part.
 
         :param table: the table
@@ -2302,6 +2452,13 @@ class _Result:
         :ptype part: str
         :param rows: the part's rows
         :ptype rows: pa.Table
+        :param ordered: for rows in key order by construction, each key once (a held part spliced by key,
+            ``arrow_keys.spliced_order``), the key values compared proving it: marked so, never judged by a pass over
+            them; None judges them
+        :ptype ordered: int | None
+        :param same: the columns proven equal to the version's same part, position by position, by the change's own
+            rows (``shared_arrow.stamped``'s ``same``: their tokens kept, no column compared); None compares each
+        :ptype same: Collection[str] | None
         :return: the rows as written, mapped back from the result (the store's pages, never this process's memory)
             where the step can map them, else ``rows``
         :rtype: pa.Table
@@ -2312,9 +2469,19 @@ class _Result:
         held = self.base.get(file_name(table, part))
         rule = self.rules.get(table)
         key = rule.key if rule is not None else _LOCATED_KEY if table.startswith(_LOCATED_PREFIX) else None
-        marked = _order_marked(rows.combine_chunks(), key)
-        self.ordered += _judged(rows, key)
-        unmarked = bool(key) and not states_key_order(marked.schema, key)
+        if ordered is not None and key:
+            # in key order by construction: the splice placed each changed row by key and compared it with its
+            # neighbours (``ordered`` values), so no pass over the part's rows judges it again. Before (2026-12-02),
+            # every part written was judged by a pass over its key columns (``_order_marked``) and a part rewritten
+            # by appending was judged again and sorted (``_ascending``)
+            metadata = {name: value for name, value in (rows.schema.metadata or {}).items() if name != KEY_ORDER_MARK}
+            metadata[KEY_ORDER_MARK] = json.dumps(list(key)).encode()
+            marked = rows.combine_chunks().replace_schema_metadata(metadata)
+            self.ordered += ordered
+        else:
+            marked = _order_marked(rows.combine_chunks(), key)
+            self.ordered += _judged(rows, key)
+        unmarked = key is not None and bool(key) and not states_key_order(marked.schema, key)
         if unmarked:
             self.ordered += _judged(rows, key)
         if key and unmarked and not in_key_order(marked, key, strict=False):
@@ -2331,10 +2498,10 @@ class _Result:
             self.ordered += _judged(rows, key)
             self.reordered += 1
             self.reordered_rows += rows.num_rows
-        if held is not None and _map(held.path).num_rows == marked.num_rows:
+        if same is None and held is not None and _map(held.path).num_rows == marked.num_rows:
             # stamped compares each column with the held part's, position by position, when the row counts agree
             self.stamped += marked.num_rows * marked.num_columns
-        wrote = self.step({name: stamped(marked, None if held is None else held.path)})
+        wrote = self.step({name: stamped(marked, None if held is None else held.path, same)})
         self.written_bytes += wrote
         self.sizes[(table, part)] = wrote
         self.parts.append((table, part, name))
@@ -2535,20 +2702,45 @@ def _apply_table(
         if fresh.num_rows:
             recut.append(fresh)
     targets = set(by_part)
+    #: the change's named keys and its deleted keys by the part holding them (a held part's name), each part's
+    #: searched in that part alone
+    named_by_part: Mapping[str, pa.Table] = EMPTY
+    deleted_by_part: Mapping[str, pa.Table] = EMPTY
     if named is not None:
         named_parts = _key_parts(rule, named, held, named_names, index)
         moved = {was: now for now, was in renamed.items()}
         targets |= {moved.get(part, part) for part in set(pc.unique(named_parts.drop_null()).to_pylist()) & set(held)}
+        named_by_part = _by_part(named, named_parts)
+        if change.deleted.num_rows:
+            deleted_names = None if by_value is None else by_value.names_of(rule, change.deleted)
+            deleted_by_part = _by_part(change.deleted, _key_parts(rule, change.deleted, held, deleted_names, index))
     #: the packs this change emptied or cut again
     repacked: list[str] = []
     for part in sorted(targets):
         source = renamed.get(part, part)
-        held_rows = _map(held[source], schema) if source in held else None
+        own = _map(held[source]) if source in held else None
+        held_rows = None if own is None else _under(own, schema)
         if source != part:
             result.drop(table, source)
-        if held_rows is not None and (found := _deleted_of(held_rows, change.deleted, key, result)) is not None:
-            gone.append(found)
-        rows = _part_rows(schema, held_rows, by_part.get(part), key, named, result)
+        proven: dict[str, Any] = {}
+        spliced = (
+            None
+            if own is None or held_rows is None
+            else _spliced_part(
+                own, held_rows, by_part.get(part), named_by_part.get(source), deleted_by_part.get(source), key, result
+            )
+        )
+        if spliced is None:
+            # a part the change makes new, or a held part not saying it is in key order (repaired as it is written,
+            # :meth:`_Result.write`) or naming a null key: its rows as before, hashed and sorted, that part alone
+            if held_rows is not None and (found := _deleted_of(held_rows, change.deleted, key, result)) is not None:
+                gone.append(found)
+            rows = _part_rows(schema, held_rows, by_part.get(part), key, named, result)
+        else:
+            if spliced.gone is not None:
+                gone.append(spliced.gone)
+            rows = spliced.rows
+            proven = {"ordered": spliced.compared, "same": spliced.same}
         if rows is None:
             continue
         if not rows.num_rows:
@@ -2568,8 +2760,9 @@ def _apply_table(
             repacked.append(part)
             recut.append(cut_index)
             continue
-        # as written: in key order, whatever order a held part that did not say so left it in (:meth:`_Result.write`)
-        after[part] = result.write(table, part, rows)
+        # as written: in key order, whatever order a held part that did not say so left it in (:meth:`_Result.write`);
+        # a part spliced by key is in key order by construction, proven by the change's own rows (``proven``)
+        after[part] = result.write(table, part, rows, **proven)
     if repacked or recut:
         kept = index.filter(pc.invert(pc.is_in(index[_INDEX_PACK], value_set=pa.array(repacked, pa.string()))))
         _write_index(result, packed, pa.concat_tables([kept, *recut]))
@@ -3272,13 +3465,16 @@ class _Located:
         if likely is not None and count:
             at = pc.index_in(likely, value_set=pa.array(self.names, pa.string()))
             hinted = np.asarray(pc.fill_null(at, -1).to_numpy(zero_copy_only=False), dtype=np.int64)
+        # the values a likely part did not hold (new, or moved from another scope) and those with none are searched
+        # together, one batch over every part (``located_values`` searches a large batch in value order): searched a
+        # likely part's misses at a time, 100,000 new values over 51 parts were 51 batches each over 50 parts
+        # (2026-12-02: 81,465,830 values compared, 1.23 s, where hashing the whole locator had taken 0.27 s)
+        rest: list[np.ndarray] = [np.flatnonzero(hinted < 0)]
         for index in np.unique(hinted[hinted >= 0]).tolist():
-            missed = search(np.flatnonzero(hinted == index), [index])
-            if len(missed):
-                search(missed, [at for at in everywhere if at != index])
-        rest = np.flatnonzero(hinted < 0)
-        if len(rest):
-            search(rest, everywhere)
+            rest.append(search(np.flatnonzero(hinted == index), [index]))
+        missed = np.concatenate(rest)
+        if len(missed):
+            search(np.sort(missed), everywhere)
         joined = pa.concat_arrays(pieces) if pieces else pa.array([], pa.string())
         names: pa.Array = joined.take(pa.array(name_at, pa.int64(), mask=name_at < 0))
         return LocatedValues(names, parts, rows, compared)
@@ -3429,22 +3625,30 @@ def _write_moved(
     left = was.filter(moving).drop_null()
     affected = frozenset(pc.unique(arriving[_INDEX_PACK]).to_pylist()) | frozenset(pc.unique(left).to_pylist())
     name = f"{_LOCATED_PREFIX}{table}"
+    # the arriving values by the part they land in, each part's in value order: one sort of the change's own values
+    in_order = arriving.sort_by(_INDEX_SCOPE)
+    landing = _sliced(in_order, in_order[_INDEX_PACK].combine_chunks())
     for part in sorted(affected):
-        pieces: list[pa.Table] = []
-        if part in located.names:
-            index = located.names.index(part)
-            held = located.parts[index].replace_schema_metadata(None)
-            leaving = was_row[moved & (was_part == index)]
-            pieces.append(_without(held, leaving) if len(leaving) else held)
-        pieces.append(arriving.filter(pc.equal(arriving[_INDEX_PACK], part)))
-        # in value order, as ``_write_locator`` writes a part: a keyed read searches it by value (``_LOCATED_KEY``)
-        joined = pa.concat_tables(pieces)
-        kept = joined.sort_by(_INDEX_SCOPE)
-        result.ordered += _sort_cost(joined, _LOCATED_KEY)
-        if kept.num_rows:
-            result.write(name, part, kept.combine_chunks())
-        else:
+        coming = landing.get(part, _INDEX.empty_table())
+        if part not in located.names:
+            # a part the change makes new: its arriving values, already in value order (judged as written, theirs)
+            if coming.num_rows:
+                result.write(name, part, coming.combine_chunks())
+            continue
+        index = located.names.index(part)
+        own = located.parts[index]
+        held = own.replace_schema_metadata(None)
+        leaving = was_row[moved & (was_part == index)]
+        # in value order, as ``_write_locator`` writes a part (a keyed read searches it by value, ``_LOCATED_KEY``):
+        # the arriving values spliced in by value among the held ones kept, in order by construction, each compared
+        # with its neighbours alone. Before (2026-12-02) the part was its kept values and the arriving ones sorted
+        # together, then passed over to prove it: a part's values, sorted, for a value or two moved
+        spliced = spliced_order(own, coming, leaving, _LOCATED_KEY)
+        if not len(spliced.order):
             result.drop(name, part)
+            continue
+        kept = pa.concat_tables([held, coming.cast(held.schema)]).take(pa.array(spliced.order))
+        result.write(name, part, kept, ordered=spliced.compared)
 
 
 def _held_named(

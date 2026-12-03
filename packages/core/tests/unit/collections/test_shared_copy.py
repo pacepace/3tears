@@ -747,24 +747,33 @@ def _scope_names(items: np.ndarray, per: int) -> list[str]:
     return [f"P{index:02d}" for index in (np.asarray(items) // per).tolist()]
 
 
+@pytest.fixture(scope="module", params=[200_000, 1_000_000], ids=["200k", "1m"])
+def counted_items(request: pytest.FixtureRequest) -> pa.Table:
+    """``count`` items over 51 scopes, built in a sync fixture, never on a test's event loop.
+
+    **Why** (2026-12-02): built in the test, the 1,000,000 rows' scope names (a Python string a row, then Arrow) held
+    the loop 0.27 s of CPU on a laptop, past the loop-stall guard's 0.25 s (``threetears.core.testing.loop_stall``)
+    whenever the host's factor did not cover it: a failure that came and went with the machine's load."""
+    count = int(request.param)
+    everything = np.arange(count)
+    return _items(everything, _scope_names(everything, -(-count // _SCOPES)))
+
+
 class TestAChangeFindsItsLocatorValuesByKey:
     """A change to a table keyed without its scope column finds its keys' parts in the locator by key, never by a
     hash of every locator value (2026-12-02: 12,000,007 locator values pushed through whole-locator lookups for a
     5-key change at 1,000,000 rows), and rewrites the locator parts of the values that moved alone."""
 
-    @pytest.mark.parametrize("count", [200_000, 1_000_000], ids=["200k", "1m"])
     async def test_five_keys_compare_a_few_values_a_locator_part_at_any_size(
-        self, store: SharedArrowStore, count: int
+        self, store: SharedArrowStore, counted_items: pa.Table
     ) -> None:
         """Flips if the apply hashes the whole locator again (``Applied.located`` would count every held value), or
         rewrites a locator part no value moved in or out of."""
         backend = await _backend(store, ("items", _ITEMS, _BY_ITEM))
+        count = counted_items.num_rows
         per = -(-count // _SCOPES)
         try:
-            everything = np.arange(count)
-            await backend.apply(
-                [ChangePage(ROWS, "items", _items(everything, _scope_names(everything, per)))], whole={"items"}
-            )
+            await backend.apply([ChangePage(ROWS, "items", counted_items)], whole={"items"})
             current = store.current
             assert current is not None
             located = held_parts(store.root, current.name, f"{_LOCATED}items")
@@ -915,6 +924,13 @@ def _unordered(rows: pa.Table, seed: int) -> pa.Table:
     return rows.replace_schema_metadata(None).take(pa.array(order)).combine_chunks()
 
 
+@pytest.fixture(scope="module")
+def million_located() -> pa.Table:
+    """1,000,000 items over 51 scopes, built in a sync fixture (:func:`counted_items`' why)."""
+    everything = np.arange(1_000_000)
+    return _items(everything, _scope_names(everything, -(-1_000_000 // _SCOPES)))
+
+
 class TestAPartWithoutItsOrderIsRepairedAlone:
     """A version may hold a part that does not say it is in key order (written before every writer ordered its
     parts: 2026-12-02, a version whose locator parts lacked the mark failed every apply to its table). The apply
@@ -922,7 +938,7 @@ class TestAPartWithoutItsOrderIsRepairedAlone:
     key. Counted, never timed: ``Applied.reordered`` and the values the repair read, ``Applied.reordered_rows``."""
 
     async def test_an_apply_over_one_unordered_locator_part_repairs_that_part_alone_at_a_million_rows(
-        self, store: SharedArrowStore
+        self, store: SharedArrowStore, million_located: pa.Table
     ) -> None:
         """Flips if the apply refuses the version (``PartNotInKeyOrderError``, its search of the locator), hashes or
         sorts the whole locator, or reads another part to repair it."""
@@ -931,10 +947,7 @@ class TestAPartWithoutItsOrderIsRepairedAlone:
         per = -(-count // _SCOPES)
         located_name = f"{_LOCATED}items"
         try:
-            everything = np.arange(count)
-            await backend.apply(
-                [ChangePage(ROWS, "items", _items(everything, _scope_names(everything, per)))], whole={"items"}
-            )
+            await backend.apply([ChangePage(ROWS, "items", million_located)], whole={"items"})
             current = store.current
             assert current is not None
             located = held_parts(store.root, current.name, located_name)
@@ -989,5 +1002,148 @@ class TestAPartWithoutItsOrderIsRepairedAlone:
             assert arrow_keys.states_key_order(written.schema, _KEY)
             assert written.replace_schema_metadata(None).equals(_sorted(written, _KEY))
             assert 123_456 in written["votes"].to_pylist()
+        finally:
+            await backend.close()
+
+
+_ORDINARY = PartRule("items", ("scope", "item"), scope_column="scope")
+_MILLION = 1_000_000
+_PER = -(-_MILLION // _SCOPES)
+#: the change of 100,000 brand-new keys, each among the held keys of its scope
+_NEW = 100_000
+_NAMES = pa.array([f"P{index:02d}" for index in range(_SCOPES)], pa.string())
+
+
+def _held_items(places: np.ndarray, *, new: bool = False, scopes: pa.Array | None = None) -> pa.Table:
+    """items at ``places``: the held item at place ``i`` is ``2 * i``, in scope ``i // _PER``; a new one is ``2 * i +
+    1``, beside it (so new keys fall among the held ones, never all after them). Scope names as a take of the 51
+    names: no Python string a row."""
+    places = np.asarray(places, dtype=np.int64)
+    items = 2 * places + (1 if new else 0)
+    return pa.table(
+        {
+            "scope": _NAMES.take(pa.array(places // _PER)) if scopes is None else scopes,
+            "item": pa.array(items, pa.int64()),
+            "n": pa.array(items + 1, pa.int64()),
+        },
+        schema=_ITEMS,
+    )
+
+
+@pytest.fixture(scope="module")
+def million_items() -> pa.Table:
+    """1,000,000 items over 51 scopes, built once (a sync fixture: never on a test's event loop)."""
+    return _held_items(np.arange(_MILLION))
+
+
+@pytest.fixture(scope="module")
+def new_items() -> pa.Table:
+    """100,000 items the copy does not hold, each beside a held item of its scope, drawn at random."""
+    places = np.sort(np.random.default_rng(5).choice(_MILLION, _NEW, replace=False))
+    return _held_items(places, new=True)
+
+
+def _five(rule: PartRule) -> pa.Table:
+    """three held items written again where they are, one new, and one more: for a located table a held item moved to
+    another scope, for one keyed with its scope another new item (its key holds its scope, so it cannot move)."""
+    other = (
+        _held_items(np.array([12]), scopes=pa.array(["P30"]))
+        if rule.locator is not None
+        else _held_items(np.array([30 * _PER + 7]), new=True)
+    )
+    return pa.concat_tables(
+        [
+            _held_items(np.array([7, _MILLION // 2, _MILLION - 1])),
+            _held_items(np.array([10 * _PER + 5]), new=True),
+            other,
+        ]
+    )
+
+
+def _log(rows: int) -> int:
+    return math.ceil(math.log2(rows + 1))
+
+
+class TestAChangeCostsItsOwnRowsAtAMillion:
+    """Every stage of an apply does work sized to the change, never to the part or the table (Pace, 2026-12-02): a
+    change of ``c`` rows into parts of ``n`` rows (1,000,000 rows over 51 parts, ~19,608 a part) orders the parts it
+    writes, finds its keys' held rows and keeps the column tokens by comparing about ``c * log2(n)`` key values, never
+    ``n``. Counted, never timed (:attr:`Applied.ordered`, :attr:`Applied.matched`, :attr:`Applied.stamped`,
+    :attr:`Applied.located`). Measured before (2026-12-02, located / keyed with its scope): 5 keys ordered 1,980,422 /
+    1,451,030 values (a pass over each part written, and a sort of each part a new key landed in), matched 98,032 (a
+    hash of each part rewritten) and stamped 117,624 / 176,448 (each column compared whole); 100,000 new keys among
+    the held ones compared 76,568,764 locator values and ordered 36,299,847 / 37,399,796.
+
+    The rewritten parts' bytes are still the parts' own: a part is one file of one record batch, written whole."""
+
+    @pytest.mark.parametrize("rule", [_BY_ITEM, _ORDINARY], ids=["located", "with-its-scope"])
+    async def test_five_keys_compare_a_few_values_at_every_stage(
+        self, store: SharedArrowStore, million_items: pa.Table, rule: PartRule
+    ) -> None:
+        """Flips if a part written is proven in key order by a pass over its rows or sorted, a part's held rows of
+        the change's keys are found by hashing the part, or a column's token is kept by comparing it whole."""
+        backend = await _backend(store, ("items", _ITEMS, rule))
+        try:
+            await backend.apply([ChangePage(ROWS, "items", million_items)], whole={"items"})
+            change = _five(rule)
+            applied = await backend.apply([ChangePage(ROWS, "items", change)])
+            width = len(rule.key)
+            # each changed row is written into at most one table part and one locator part (key ``value``), and placed
+            # there by key (at most ``ceil(log2(n + 1)) + 1`` a key column, the first held key not less than it), its
+            # order with the next proven (one) and its two neighbours compared (two)
+            ordered = 2 * change.num_rows * (_log(_PER) + 4) * width
+            assert 0 < applied.ordered <= ordered, (applied.ordered, ordered)
+            # a key written back into the part holding it is found by the splice that places it (in ``ordered``); a
+            # named key the change moves out of its part (the located table's item 12) is searched there, by key
+            matched = 2 * change.num_rows * (_log(_PER) + 2) * width
+            assert applied.matched <= matched, (applied.matched, matched)
+            assert (applied.matched > 0) == (rule.locator is not None), applied.matched
+            # a token kept or not by the changed rows' own columns: three rows rewritten in place, every column of
+            # theirs compared with the held row's
+            assert applied.stamped <= change.num_rows * len(_ITEMS), applied.stamped
+            held = _version_rows(store, "items", _ITEMS)
+            assert held.num_rows == _MILLION + (1 if rule.locator is not None else 2)
+            current = store.current
+            assert current is not None
+            for path in held_parts(store.root, current.name, "items").values():
+                written = _held(path)
+                assert arrow_keys.states_key_order(written.schema, rule.key)
+                assert written.replace_schema_metadata(None).equals(_sorted(written, rule.key))
+        finally:
+            await backend.close()
+
+    @pytest.mark.parametrize("rule", [_BY_ITEM, _ORDINARY], ids=["located", "with-its-scope"])
+    async def test_a_hundred_thousand_new_keys_compare_less_than_the_whole_copy_holds(
+        self, store: SharedArrowStore, million_items: pa.Table, new_items: pa.Table, rule: PartRule
+    ) -> None:
+        """Flips if the new keys are searched a value at a time in every locator part (81,465,830 values, where the
+        hash of the whole locator before c37f787d1 pushed 12 a held value: 12,000,007), or a part a new key lands in
+        is sorted whole or passed over to prove its order."""
+        backend = await _backend(store, ("items", _ITEMS, rule))
+        try:
+            await backend.apply([ChangePage(ROWS, "items", million_items)], whole={"items"})
+            applied = await backend.apply([ChangePage(ROWS, "items", new_items)])
+            width = len(rule.key)
+            # as many values as the whole locator's hash pushed, at most
+            assert applied.located <= 12 * _MILLION, applied.located
+            # each new row placed by key in its table part and, for a located table, its locator part: the shorter
+            # side's keys searched in the longer, ``ceil(log2(rows + 1)) + 1`` a key column at most, the batch's
+            # ascent proven and each row's two neighbours compared
+            parts = 2 if rule.locator is not None else 1
+            ordered = parts * _NEW * (_log(_PER + _NEW) + 4) * width
+            assert 0 < applied.ordered <= ordered, (applied.ordered, ordered)
+            # a new key of a located table names no held part (its locator holds no value of it), so is searched in
+            # none; one keyed with its scope is searched in its scope's part
+            matched = 2 * _NEW * (_log(_PER + _NEW) + 2) * width
+            assert applied.matched <= matched, (applied.matched, matched)
+            # every part grew: no column of one compared
+            assert applied.stamped == 0, applied.stamped
+            assert _version_rows(store, "items", _ITEMS).num_rows == _MILLION + _NEW
+            current = store.current
+            assert current is not None
+            for table, key in (("items", rule.key), (f"{_LOCATED}items", ("value",))):
+                for path in held_parts(store.root, current.name, table).values():
+                    written = _held(path)
+                    assert arrow_keys.states_key_order(written.schema, key), (table, path)
         finally:
             await backend.close()

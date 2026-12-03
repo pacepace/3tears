@@ -54,7 +54,9 @@ import pyarrow.compute as pc
 import pyarrow.ipc as ipc
 
 from threetears.core.arrow_keys import (
+    KeyPlaces,
     KeysAt,
+    key_places,
     PrefixesAt,
     checked_prefixes,
     prefix_rows,
@@ -196,12 +198,25 @@ class LocatedValues:
     compared: int
 
 
+#: open values from which a locator part is searched for them as one batch in value order (``arrow_keys.key_places``)
+#: rather than a value at a time (``arrow_keys.rows_at_keys``). A value at a time costs ``ceil(log2(n + 1)) + 1``
+#: values a part of ``n``; a batch of ``b`` costs about ``min(b, n) * (log2(max / min + 1) + 2)`` plus its ``b - 1``
+#: adjacent compares, its two searches for the part's ends and one sort of the batch, so it wins from a few keys and
+#: by far for many: 100,000 new values over 51 parts of 19,608 compared 81,465,830 a value at a time (2026-12-02),
+#: 322,313 as a batch past every held value and 2,521,337 among them (in the apply: 2.5 s -> 0.28-0.76 s). Below this the batch's extra compares could pass the per-value bound the keyed read is held to (5 keys,
+#: ``5 * 16`` a part), so a few values keep the per-value search
+_BATCH_FROM = 16
+
+
 def located_values(rule: PartRule, keys: pa.Table, located: Sequence[pa.Table]) -> LocatedValues:
     """each key's locator value found among a table's locator parts (each a scope's values, in value order and saying
     so), by binary search over each part in turn, a value no longer asked once found (a value is in one part at most):
-    at most ``keys * (ceil(log2(rows + 1)) + 1)`` values compared a locator part searched, never a hash of every value
-    the parts hold. The keyed read (:func:`keyed_rows`) and the copy's apply (``shared_copy``: a change's keys' parts,
-    the locator parts its moved values leave and land in) find a value's part by it, the one search of a locator.
+    a few values each searched alone (``arrow_keys.rows_at_keys``, at most ``keys * (ceil(log2(rows + 1)) + 1)``
+    values compared a locator part searched), from :data:`_BATCH_FROM` open values the distinct values searched as one
+    batch in value order (``arrow_keys.key_places``: about ``min(open, rows) * (log2(max / min + 1) + 2)`` a part,
+    never ``open * log2(rows)``), never a hash of every value the parts hold. The keyed read (:func:`keyed_rows`) and
+    the copy's apply (``shared_copy``: a change's keys' parts, the locator parts its moved values leave and land in)
+    find a value's part by it, the one search of a locator.
 
     :param rule: the table's rule, split and keyed without its scope column
     :ptype rule: PartRule
@@ -218,6 +233,8 @@ def located_values(rule: PartRule, keys: pa.Table, located: Sequence[pa.Table]) 
         raise ValueError(f"{rule.table}: a key without {rule.scope_column} is found through its locator")
     column = keys.column(rule.locator)
     values = pc.cast(column.combine_chunks() if isinstance(column, pa.ChunkedArray) else column, pa.string())
+    if len(values) >= _BATCH_FROM:
+        return _located_in_batch(values, located)
     asked = pa.table({_VALUE: values})
     open_ = np.arange(asked.num_rows, dtype=np.int64)
     found: list[pa.Array] = []
@@ -237,12 +254,61 @@ def located_values(rule: PartRule, keys: pa.Table, located: Sequence[pa.Table]) 
             in_part[open_[got]] = index
             in_row[open_[got]] = hit.at[got]
         open_ = open_[~got]
-    at = np.full(asked.num_rows, -1, dtype=np.int64)
+    return _located_answer(found, where, in_part, in_row, compared)
+
+
+def _located_answer(
+    found: Sequence[pa.Array], where: Sequence[np.ndarray], in_part: np.ndarray, in_row: np.ndarray, compared: int
+) -> LocatedValues:
+    """the values found, each found value's part name put at its asked row (null for a value no part holds)."""
+    count = len(in_part)
+    at = np.full(count, -1, dtype=np.int64)
     if where:
         at[np.concatenate(where)] = np.arange(sum(len(each) for each in where), dtype=np.int64)
-    joined = pa.concat_arrays(found) if found else pa.array([], pa.string())
+    joined = pa.concat_arrays(list(found)) if found else pa.array([], pa.string())
     names: pa.Array = joined.take(pa.array(at, pa.int64(), mask=at < 0))
     return LocatedValues(names, in_part, in_row, compared)
+
+
+def _located_in_batch(values: pa.Array, located: Sequence[pa.Table]) -> LocatedValues:
+    """many values found among the locator parts as one batch: the distinct values (a null never found) sorted once,
+    each part searched for those not yet found (``arrow_keys.key_places``, still in value order), and every asked value
+    answered by its distinct value's place."""
+    distinct = pc.unique(values.drop_null())
+    ordered = distinct.take(pc.sort_indices(distinct))
+    count = len(ordered)
+    asked = pa.table({_VALUE: ordered})
+    open_ = np.arange(count, dtype=np.int64)
+    found: list[pa.Array] = []
+    where: list[np.ndarray] = []
+    in_part = np.full(count, -1, dtype=np.int64)
+    in_row = np.full(count, -1, dtype=np.int64)
+    compared = 0
+    for index, part in enumerate(located):
+        if not len(open_):
+            break
+        # the batch proven ascending by its first search; each part's open values are a run of it, still ascending
+        placed: KeyPlaces = key_places(part, asked.take(pa.array(open_, pa.int64())), [_VALUE], proven=index > 0)
+        compared += placed.compared
+        got = placed.held
+        if got.any():
+            found.append(rows_taken(part, placed.places[got], [_PART]).column(0).combine_chunks())
+            where.append(open_[got])
+            in_part[open_[got]] = index
+            in_row[open_[got]] = placed.places[got]
+        open_ = open_[~got]
+    once = _located_answer(found, where, in_part, in_row, compared)
+    # each asked value at its distinct value's answer: one hash of the change's own values
+    at = pc.index_in(values, value_set=ordered)
+    rows = np.asarray(pc.fill_null(at, -1).to_numpy(zero_copy_only=False), dtype=np.int64)
+    valid = rows >= 0
+    taken = np.where(valid, rows, 0)
+    return LocatedValues(
+        once.names.take(at),
+        np.where(valid, once.parts[taken], -1),
+        np.where(valid, once.rows[taken], -1),
+        compared,
+    )
 
 
 def _first_value(rows: pa.Table, column: str) -> pa.Scalar:
