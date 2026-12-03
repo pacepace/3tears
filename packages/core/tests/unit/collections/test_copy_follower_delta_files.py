@@ -2368,6 +2368,32 @@ async def test_a_stopped_load_that_landed_nothing_ends_the_wait_for_its_intent_w
     assert _copy(backend) == held and await _same_now(backend, l3), "nothing of the request's file applied"
 
 
+@pytest.mark.parametrize(
+    ("scopes", "told"),
+    [([EVERY_STATE_NAMED], ()), ([EVERY_STATE_NAMED, "state:VA"], ("state:VA",)), (["state:VA"], None), (None, None)],
+    ids=["complete_none", "complete_va", "not_complete", "unnamed"],
+)
+async def test_a_lost_file_of_a_commit_marked_complete_naming_no_state_tells_the_copy_no_state_to_reload(
+    _volume: Path, monkeypatch: pytest.MonkeyPatch, scopes: list[str] | None, told: tuple[str, ...] | None
+) -> None:
+    """Flips if a copy told of a lost file whose record marks its states complete and names none (a commit that wrote
+    no row: sweep row C4) is told None, which it reloads as the whole table, instead of no state; or if a record not
+    known complete stops being told None."""
+    monkeypatch.setattr(copy_follower, "FILE_POLL_SECONDS", 0.01, raising=False)
+    registry, wanted = _told_wanted()
+    world = _world(notes=_Notes(), registry=registry)
+    _l3, log, lock, _backend, follower = world
+    await _warmed(world)
+    lost = f"{_TABLE}/lost-scopes.arrow"
+    log.too_large(lost, scopes=scopes)
+    lock.commit("state:VA")
+
+    await follower.catch_up()
+
+    assert [(file.file, file.scopes) for file in wanted] == [(lost, told)]
+    follower.stop()
+
+
 @pytest.mark.parametrize("landed", ["nothing", "in_doubt", "no_outcome"])
 async def test_a_process_with_no_copy_drops_nothing_for_a_stopped_load_that_landed_nothing(
     monkeypatch: pytest.MonkeyPatch, landed: str

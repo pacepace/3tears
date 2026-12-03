@@ -556,15 +556,18 @@ def complete_scopes(scopes: Sequence[str] | None) -> tuple[str, ...] | None:
     state scope) or there are none. Why: a reader reloading only these states must have every state the commit wrote,
     or it keeps the old rows of one it missed (module docstring).
 
+    The mark alone (a commit whose delta files hold no row and no delete marker, so it wrote no state, and touched none)
+    is empty: known complete, nothing to reload. None is only "not known", which a reader reads as the whole table
+    (sweep row C4, 2026-12-03: such a record widened a copy's reload to the table).
+
     :param scopes: the record's scopes (:attr:`EpochChange.scopes`)
     :ptype scopes: Sequence[str] | None
-    :return: the states, the mark left out, or None
+    :return: the states, the mark left out (empty when it names none); or None when not known complete
     :rtype: tuple[str, ...] | None
     """
     if not scopes or EVERY_STATE_NAMED not in scopes:
         return None
-    named = tuple(scope for scope in scopes if scope != EVERY_STATE_NAMED)
-    return named or None
+    return tuple(scope for scope in scopes if scope != EVERY_STATE_NAMED)
 
 
 def names_file_after(changes: Iterable[EpochChange], file: str, epoch: str) -> bool:

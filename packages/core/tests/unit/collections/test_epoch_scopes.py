@@ -363,6 +363,16 @@ async def test_a_commit_names_every_state_its_files_rows_are_of_marked_complete_
     assert complete_scopes(named[False][0][0]) is None, "a touched subset is never read as every state"
 
 
+def test_a_record_marked_complete_naming_no_state_reloads_nothing_and_only_unknown_scopes_are_none() -> None:
+    """Flips if a record marked complete that names no state (a commit whose files held no row: sweep row C4) reads as
+    unknown (None, which a copy reloads as the whole table) instead of empty, or if scopes not known complete stop
+    reading as None."""
+    assert complete_scopes([EVERY_STATE_NAMED]) == (), "known complete, no state written: nothing to reload"
+    assert complete_scopes([EVERY_STATE_NAMED, "state:VA"]) == ("state:VA",)
+    assert complete_scopes(None) is None and complete_scopes([]) is None, "no scopes named: not known"
+    assert complete_scopes(["state:VA"]) is None, "not marked complete: not known"
+
+
 def test_a_deltas_states_are_read_off_its_rows_and_unknown_when_any_cannot_be_told() -> None:
     """Flips if a delta's states (what a record names complete) miss a row's or a delete marker's state, or are
     answered when one cannot be told: a row with no state, a load's rows, prefixes cleared, no state scope declared."""

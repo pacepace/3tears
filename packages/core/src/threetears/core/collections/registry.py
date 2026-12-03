@@ -510,9 +510,11 @@ class WantedFile:
     :ivar scopes: for a commit too big to list, the scopes (states, ``state:CA``) its record names it wrote, when the
         record marks them complete (:func:`~threetears.core.collections.epoch_change.complete_scopes`, read off its
         delta file's rows), sorted and each once: a copy whose file the current full covers loads only these states'
-        parts of it (decision 54 (c)). ``None`` when the record names none or does not mark them complete (too many
-        scopes, an older writer, a table declaring no state scope) or names its rows or prefixes instead (a keyed
-        record's keys are heard at the epoch; a load's or a clear's prefixes are told beside this)
+        parts of it (decision 54 (c)). Empty when the record marks them complete and names none (a commit that wrote
+        no row): nothing to reload. ``None`` only when not known: the record names none or does not mark them complete
+        (too many scopes, an older writer, a table declaring no state scope), which a copy reads as the whole table, or
+        names its rows or prefixes instead (a keyed record's keys are heard at the epoch; a load's or a clear's
+        prefixes are told beside this)
     :ivar prefixes: for a load's or a clear's record, the key prefixes it names (each read-only): what the file
         reaches, so a copy holds only the states they name while it waits, never every state (0.96.1: a load's intent
         record held all 1,261 scopes of the reports site through back-to-back LSF loads, cobalt prod 2026-12-01).
@@ -1684,8 +1686,9 @@ class CollectionRegistry:
             keys_unknown=keys_unknown,
             # the states a commit too big to list wrote, only when its record says they are every one
             # (complete_scopes): what a copy loads from the full covering the file, never the whole table (decision 54
-            # (c)); a record not marked complete may name a strict subset, so it names none here and the copy reloads
-            # the table whole. A tuple, so every copy told it holds it as is
+            # (c)); a record not marked complete may name a strict subset, so it names none here (None) and the copy
+            # reloads the table whole; one marked complete naming no state is empty: nothing to reload (sweep row C4).
+            # A tuple, so every copy told it holds it as is
             scopes=complete_scopes(change.scopes),
             # a load's or a clear's reach, so a copy holds only the states it names (read-only, as told)
             prefixes=tuple(frozen(prefix) for prefix in change.prefixes or ()),

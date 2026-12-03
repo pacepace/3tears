@@ -3404,7 +3404,10 @@ def _table_scopes(table: FoldedTable, record: EpochChange) -> tuple[str, ...] | 
     if table.scope is None:
         return ()
     complete = complete_scopes(record.scopes)
-    if complete is None:
+    if not complete:
+        # the mark naming no state (complete_scopes: empty) is recovered as every state, as before it read as unknown:
+        # a lost file's recovery here also reads other commits' keys in the notes bracket, and an empty fallback
+        # refuses a key gone of no known state instead of reading every state (_recover's unstated)
         return None
     return tuple(scope for scope in complete if scope.startswith(table.scope[1]))
 
