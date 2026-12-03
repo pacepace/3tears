@@ -64,7 +64,6 @@ async def _module_pool(db_container: str) -> AsyncIterator[asyncpg.Pool]:
         pool = await access_pool(db_container, schema)
         try:
             async with pool.acquire() as conn:
-                await conn.execute("ALTER TABLE group_members DROP CONSTRAINT group_members_member_type_check")
                 await conn.execute(_LISTED_DDL)
             yield pool
         finally:

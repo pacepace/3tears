@@ -66,6 +66,7 @@ from threetears.core.cache.duckdb import STAGE_PREFIX, StagedChange
 from threetears.core.collections.copy_follower import is_reload_stage
 from threetears.core.collections.copy_lane import ApplyLane
 from threetears.core.collections.copy_reload import Reload, ReloadLane
+from threetears.core.collections.delta_files import CheckedFile
 from threetears.core.declared import whole_read_block
 from threetears.core.collections.shared_copy import (
     KEYS,
@@ -240,7 +241,19 @@ class SharedCopyStages:
             self._added(_named(stage), table, [ChangePage(ROWS, table, rows)] if rows.num_rows else [])
         return int(rows.num_rows)
 
-    def stage_part_file(self, stage: str, table: str, path: Path, *, rows: int, nbytes: int) -> int:
+    def stage_part_file(
+        self,
+        stage: str,
+        table: str,
+        path: Path,
+        *,
+        rows: int,
+        nbytes: int,
+        starts: Any = None,
+        lengths: Any = None,
+        checked: CheckedFile | None = None,
+        part: str | None = None,
+    ) -> int:
         """add one of a full's part files to ``stage`` (as ``VolumeFulls.stage`` asks a backend that can): a page naming the
         file (``shared_copy.part_files_page``), never its rows. The apply worker maps the file and loads it as it is, a part
         at a time; the serving process reads none of it.
@@ -259,13 +272,56 @@ class SharedCopyStages:
         :ptype rows: int
         :param nbytes: its bytes on the volume
         :ptype nbytes: int
+        :param starts: the first row of each range of it to take, ascending (a start's runs, ``volume_fulls``); None
+            takes the whole file
+        :ptype starts: pyarrow.Array | None
+        :param lengths: each range's rows (with ``starts``)
+        :ptype lengths: pyarrow.Array | None
+        :param checked: the file as the start's plan verified it: the apply worker skips its hash while the file is
+            still that one (``delta_files.checked_volume_body``); None verifies it
+        :ptype checked: CheckedFile | None
+        :param part: the copy's part the file is written as (``volume_fulls.STORE_LAYOUT``): the apply worker takes its
+            bytes as that part when its rule holds the table so; None converts it
+        :ptype part: str | None
         :return: the rows staged
         :rtype: int
         :raises ValueError: for an unknown table, a stage of another table or a name not a stage's
         """
         self._known(table)
+        page = part_files_page(
+            table, str(path.absolute()), rows, nbytes, starts=starts, lengths=lengths, checked=checked, part=part
+        )
         with self._lock:
-            self._added(_named(stage), table, [part_files_page(table, str(path.absolute()), rows, nbytes)])
+            self._added(_named(stage), table, [page])
+        return int(rows) if lengths is None else int(pa.array(lengths, pa.int64()).to_numpy().sum())
+
+    def stage_delta_file(
+        self, stage: str, table: str, path: Path, *, rows: int, nbytes: int, checked: CheckedFile | None = None
+    ) -> int:
+        """add a delta file applied as it is (``copy_key_work.as_is_of``: its rows whole, each key once) to ``stage``:
+        a page naming the file (``shared_copy.part_files_page``), after the stage's pages, its rows upserted. The apply
+        worker reads it (its hash skipped while it is the file ``checked`` names); the serving process reads none of it.
+
+        :param stage: the stage, named with ``STAGE_PREFIX``
+        :ptype stage: str
+        :param table: the table
+        :ptype table: str
+        :param path: the file on the delta-files volume
+        :ptype path: Path
+        :param rows: its rows (it holds no delete marker)
+        :ptype rows: int
+        :param nbytes: its bytes on the volume
+        :ptype nbytes: int
+        :param checked: the file as the as-is job verified it; None verifies it
+        :ptype checked: CheckedFile | None
+        :return: the rows staged
+        :rtype: int
+        :raises ValueError: for an unknown table, a stage of another table or a name not a stage's
+        """
+        self._known(table)
+        page = part_files_page(table, str(path.absolute()), rows, nbytes, checked=checked)
+        with self._lock:
+            self._added(_named(stage), table, [page])
         return int(rows)
 
     def stage_keys(
@@ -542,6 +598,16 @@ class SharedCopyStages:
                         ruling="Pace 2026-11-26: recovery reloads stay, but are never silent; the shared copy's apply marks the reloaded table whole under the same kind",
                         proof="packages/core/tests/unit/collections/test_copy_stages.py::test_the_apply_marks_a_table_whole_only_for_a_whole_change_never_on_a_keyed_pass",
                         speed="packages/core/tests/unit/collections/test_copy_follower_reset_from_volume.py::test_a_reload_from_the_volume_keeps_its_budget",
+                    ):
+                        whole.add(change.table)
+                elif change.whole_kind == "rolling_upgrade":
+                    with whole_read_block(
+                        kind="rolling_upgrade",
+                        reason="an older writer's whole record read mid-roll replaces the shared copy's table, so it is marked whole",
+                        until="0.98.0",
+                        ruling="Pace 2026-11-12: rolling_upgrade until 0.98.0 (moved from 0.96.0 to 0.97.0 by Pace 2026-11-30: 0.96.0 was an emergency minor for public API; to 0.98.0 by Pace 2026-12-02: a hub on 3tears older than 0.96.4 still records a migration this way mid-roll; kept in 0.97.0, derived 2026-12-03 from the 2026-11-12 rolling_upgrade ruling: a 0.97.0 copy reads what a 0.96.3 hub announces); coordinator 2026-11-26: the shared copy's apply marks it whole under the same kind",
+                        proof="packages/core/tests/unit/collections/test_copy_stages.py::test_the_apply_marks_a_table_whole_only_for_a_whole_change_never_on_a_keyed_pass",
+                        speed="packages/core/tests/integration/test_copy_follower_whole_reads_live.py::test_stage_whole_speed_at_real_size",
                     ):
                         whole.add(change.table)
                 else:

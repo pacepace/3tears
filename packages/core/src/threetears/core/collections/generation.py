@@ -43,7 +43,7 @@ from threetears.core.backends.broker_generation import (
     note_advanced_generation,
     taken_statement_stamp,
 )
-from threetears.core.collections.epoch_change import advance_recording, records_changes
+from threetears.core.collections.epoch_change import RESET_REASON, advance_recording, records_changes
 from threetears.core.collections.undeclared_tables import report_undeclared_table
 from threetears.core.frozen_state import frozen, logged, with_entry, without_entry
 from threetears.observe import FrozenWeakSet
@@ -193,6 +193,13 @@ async def announce_unheard_writes(
     so every row of the table, and everything derived from it, is the change. Call it after the writes
     have committed, never before: a follower that applied it first would re-read the old rows.
 
+    The record is a reset (:data:`~threetears.core.collections.epoch_change.RESET_REASON`), the whole-table form every
+    follower of 0.95.0 on reads as that table's cold start: a copy reads it again from L3 once (one that loads the
+    table from the volume waits for its writer's full, which the writer rebuilds from L3), and a registry drops it.
+    WHY (Pace, 2026-12-02): the whole-table record naming no reach was the form of writers older than 0.95.0, whose
+    read path (``legacy_whole_record``) is to be deleted; this was its last writer. No reset marker is written: a
+    marker says the table was emptied (``run_markers.record_table_reset``), and a migration's table keeps its rows.
+
     Every table is attempted even when one fails, and the failures are raised together after,
     because a table left unadvanced keeps every follower's stale rows with nothing to correct them.
 
@@ -219,9 +226,14 @@ async def announce_unheard_writes(
     failed: dict[str, str] = {}
     for table in sorted(set(tables)):
         try:
-            # a write nobody listed the rows of: its reach is the table
+            # a write nobody listed the rows of: its reach is the table, recorded as a reset (docstring)
             token = await advance_for_write(
-                source, table, None, schema=schema, tenancy=None if tenancies is None else tenancies.get(table)
+                source,
+                table,
+                None,
+                schema=schema,
+                tenancy=None if tenancies is None else tenancies.get(table),
+                reason=RESET_REASON,
             )
         except GenerationUnavailableError as exc:
             failed[table] = str(exc)

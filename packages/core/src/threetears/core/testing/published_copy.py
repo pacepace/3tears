@@ -33,12 +33,12 @@ import pyarrow.ipc as ipc
 
 from threetears.core.cache.duckdb import DuckDBBackend, StagedChange
 from threetears.core.collections.copy_follower import FollowedTable
-from threetears.core.collections.copy_parts import PartRule, part_rules, parts_of_keys
+from threetears.core.collections.copy_parts import PartDeclaration, PartRule, part_rules, parts_of_keys
 from threetears.core.collections.copy_queries import CopyQueries
 from threetears.core.collections.copy_stages import SharedCopyStages
 from threetears.core.collections.delta_files import ORDERED_METADATA, in_key_order
 from threetears.core.collections.schema_backed import rail_arrow_types
-from threetears.core.collections.shared_copy import MARK_TABLE, ApplyHooks, SharedCopyBackend, held_parts
+from threetears.core.collections.shared_copy import MARK_TABLE, ApplyHooks, ColumnHooks, SharedCopyBackend, held_parts
 from threetears.core.shared_arrow import MappedSegment, Parts, SharedArrowStore, version_files
 from threetears.core.sql_fragments import quote_identifier
 from threetears.interfaces.keyed.rows import DeclaredKey
@@ -324,6 +324,13 @@ class SharedCopy:
     :ptype preload: Sequence[str]
     :param max_bytes: the bytes the store may hold (a test at election-night size needs more than the default)
     :ptype max_bytes: int
+    :param schemas: each followed table's columns as the copy holds them; None for the rail's types of its columns
+    :ptype schemas: Mapping[str, pa.Schema] | None
+    :param declared: the tables' part declaration (``copy_parts.PartDeclaration``): the copy sizes its rules by it,
+        as a pod's does; None holds ``rules`` as given
+    :ptype declared: PartDeclaration | None
+    :param columns: the copy's computed columns (``shared_copy.ColumnHooks``); None for none
+    :ptype columns: ColumnHooks | None
     """
 
     def __init__(
@@ -336,18 +343,26 @@ class SharedCopy:
         hooks: ApplyHooks | None = None,
         preload: Sequence[str] = (),
         max_bytes: int = _STORE_BYTES,
+        schemas: Mapping[str, pa.Schema] | None = None,
+        declared: PartDeclaration | None = None,
+        columns: ColumnHooks | None = None,
     ) -> None:
         self._root = Path(tempfile.mkdtemp(prefix="shared-copy-"))
         #: the store the copy publishes in
         self.store = SharedArrowStore(self._root / "shm", max_bytes=max_bytes)
-        schemas = {table.name: pa.schema(list(rail_arrow_types(table.columns).items())) for table in tables}
+        held_schemas = {table.name: pa.schema(list(rail_arrow_types(table.columns).items())) for table in tables}
+        schemas = {**held_schemas, **(schemas or {})}
         held = dict(part_rules(tables) if rules is None else rules)
         for name, (schema, rule) in (derived or {}).items():
             schemas[name] = schema
             held[name] = rule
         self.store.publish("c-0", {table: Parts(schema=schema, parts={}) for table, schema in schemas.items()})
         #: the follower's backend
-        self.copy = SharedCopyStages(SharedCopyBackend(self.store, schemas, held, hooks=hooks, preload=preload))
+        self.copy = SharedCopyStages(
+            SharedCopyBackend(
+                self.store, schemas, held, hooks=hooks, preload=preload, declared=declared, columns=columns
+            )
+        )
         #: the follower's query pool over the store
         self.queries = CopyQueries(self.store, workers=workers)
         _OPEN.append(self)

@@ -4426,6 +4426,20 @@ class BaseCollection(ABC, Generic[EntityT]):
         # No L1 — return the data directly from pull-through
         return data
 
+    def _row_to_write(self, entity_id: Any) -> dict[str, Any]:
+        """The whole row a field write starts from: this worker's, else pulled through L2/L3 as a read is.
+
+        A field is written as its whole row (:meth:`_async_propagate_write`), so the row must be had first.
+        Reading it the way :meth:`_resolve_row` does keeps one rule for both subscripts: a row this worker
+        never read is fetched, and a row no tier holds raises, never a write that vanishes.
+
+        :raises KeyError: when no tier holds the row
+        """
+        row = self.get_row_sync(entity_id)
+        if row is not None:
+            return row
+        return dict(self._resolve_row(entity_id))
+
     def __getitem__(self, key: Any) -> Any:
         """Subscript read with transparent three-tier pull-through.
 
@@ -4504,13 +4518,16 @@ class BaseCollection(ABC, Generic[EntityT]):
             )
         if isinstance(key, tuple):
             entity_id, field = key
-            current = self.get_row_sync(entity_id)
-            if current is not None and self._defers_l3_writes:
+            # the row this worker holds, or the one the store holds: a field written on a worker that
+            # never read the row was once dropped there with no word, since only a cached row was written
+            current = self._row_to_write(entity_id)
+            if self._defers_l3_writes:
                 self._refuse_store_decided_assignment({**current, field: value})
-            self.set_field_sync(entity_id, field, value)
-            row = self.get_row_sync(entity_id)
-            if row is not None:
-                self._propagate_write(entity_id, row)
+            if self.set_field_sync(entity_id, field, value):
+                current = self.get_row_sync(entity_id) or {**current, field: value}
+            else:
+                current = {**current, field: value}
+            self._propagate_write(entity_id, current)
         else:
             entity_id = key
             if not isinstance(value, dict):

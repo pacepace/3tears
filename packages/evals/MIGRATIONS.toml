@@ -59,10 +59,28 @@
 
 [[release]]
 version = "0.97.0"
-since = "v0.96.3"
+since = "v0.96.5"
 summary = """
 The conversation request system, the turn line, written tool calls and the 0.97.0 contract step only. No public name
 of 3tears-evals moved or was removed, and no judge wording changed.
+"""
+notes = []
+
+[[release]]
+version = "0.96.5"
+since = "v0.96.4"
+summary = """
+A core copy-start fix only (a part's inode and device are carried unsigned). No public name of 3tears-evals moved or
+was removed, and no judge wording changed.
+"""
+notes = []
+
+[[release]]
+version = "0.96.4"
+since = "v0.96.3"
+summary = """
+Core copy-follower, full-sweep and keyed-read fixes only. No public name of 3tears-evals moved or was removed, and no
+judge wording changed.
 """
 notes = []
 

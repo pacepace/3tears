@@ -160,6 +160,8 @@ from collections import Counter
 from collections.abc import AsyncGenerator, AsyncIterator, Collection, Mapping, Sequence
 from contextlib import aclosing
 from dataclasses import dataclass, replace
+from functools import partial
+from importlib import import_module
 from pathlib import Path
 from types import MappingProxyType
 from typing import Annotated, Any, Final, Literal, Protocol
@@ -200,6 +202,9 @@ from threetears.core.collections.delta_files import (
 from threetears.core.collections.complete_copy import DEFAULT_PAGE_SIZE
 from threetears.core.collections.delta_copy_beats import CopyPositionsReader
 from threetears.core.collections.copy_follower import typed_text
+from threetears.core.collections.copy_parts import PartRule
+from threetears.core.collections.shared_copy import AppliedTables, ColumnHooks
+from threetears.core.ddl.row_epoch import GONE_COLUMN
 from threetears.core.collections.delta_keep import DeltaKeepRule
 from threetears.core.collections.delta_list import (
     append_delta_list_job,
@@ -218,7 +223,7 @@ from threetears.core.collections.epoch_change import (
     complete_scopes,
     quiet_pass_interval,
 )
-from threetears.core.frozen_state import with_entry, without_entry
+from threetears.core.frozen_state import EMPTY, frozen, with_entry, without_entry
 from threetears.core.collections.noted_keys import NotedKeysPage, NotedKeysReader, noted_key_pages
 from threetears.core.collections.generation import GenerationSource, split_generation_token, vouched_generation
 from threetears.core.collections.schema_backed import DATETIMETZ_TYPE, TableSchema, rail_arrow_types, sql_cast
@@ -312,6 +317,11 @@ _DELETED = counter(
 
 #: covered delta files kept at a delete's look, by table and why: ``behind`` (a copy lags it: that file kept),
 #: ``starting``, ``unreadable``, ``read_failed``, ``missing_table``, ``other_incarnation`` (every file kept that round)
+_FULL_DELETES_KEPT = counter(
+    "delta_fold_full_deletes_kept_total",
+    description="rounds that deleted no file of the fulls because the copies' beats (their pins on fulls being read) "
+    "could not be read: when in doubt, keep; the next round reads again",
+)
 _DELETES_KEPT = counter(
     "delta_fold_deltas_kept_total",
     description="covered delta files the fold kept at a delete's look (retention delete), by table and why: behind "
@@ -663,8 +673,47 @@ class FoldedTable:
     keep: type[DeltaKeepRule] | None = None
     kinds: tuple[tuple[str, str], ...] = ()
     delta_scope: str | None = None
+    #: a per-run table's runs as its copy follows them (``FollowedTable.runs``: run column, time column, then any newest
+    #: by): each state's part is also written cut into files by run range, as the copy's store holds its tiers, each
+    #: flagged when it holds a group's newest run (``volume_fulls.write_full_part``); None for none
+    runs: tuple[str, ...] | None = None
+    #: the table's columns as the consumer's copy holds them (its ``SharedCopyBackend`` schema for the table): each
+    #: state's part is then also written in exactly this schema, as the store's own part files (``volume_fulls.
+    #: PIECES_LAYOUT``): its columns selected in its order and cast (NUMERIC text to decimal, say) whole columns at a
+    #: time, the L3 bookkeeping columns it does not hold left out, a computed column computed (:attr:`computed`). A
+    #: cast that does not fit fails that write. None: the part is written in the fold's own columns, as before
+    store: pa.Schema | None = None
+    #: the copy's own computed columns, by name: ``"package.module:ATTRIBUTE"``, a module-level
+    #: ``shared_copy.ColumnHooks`` object, the very one the copy is handed (``SharedCopyBackend(columns=...)``). Run by
+    #: the writer's fold worker over each state's whole rows (``AppliedTables.whole``) so a part carries them as the
+    #: copy would compute them. By name, never the object: the fold's worker is handed plain data alone
+    #: (``process_workers.require_plain``; an object would pickle as its whole graph), and imports the module and takes
+    #: the attribute itself, as a class crosses as its name (the keep rule's). Only for columns a state's rows decide
+    #: alone (row-local, or within the state): the copy computes the same columns over every state at once at a whole
+    #: load, so a column across states would differ. None: none
+    computed: str | None = None
 
     def __post_init__(self) -> None:
+        if self.computed is not None:
+            column_hooks(self.computed)  # refused here, at the declaration, never first in the fold's worker
+        if self.store is not None and (self.scope is None or self.scope[0] not in self.key):
+            raise ValueError(f"{self.name}: a store schema is written a state's part at a time: a scope in the key")
+        if self.store is not None:
+            absent = [column for column in self.key if column not in self.store.names]
+            if absent:
+                raise ValueError(f"{self.name}: its store schema must hold every key column; {absent} it does not")
+        if self.computed is not None and self.store is None:
+            raise ValueError(f"{self.name}: computed columns are written into a store schema; none is given")
+        if self.runs is not None and (
+            len(self.runs) < 2
+            or self.runs[0] not in self.key
+            or self.scope is None
+            or any(column not in self.columns for column in self.runs[1:])
+        ):
+            raise ValueError(
+                f"{self.name}: runs is a scoped table's run column (a key column), its time column, then any newest by"
+                f" (its columns all); not {self.runs!r}"
+            )
         missing = [column for column in self.key if column not in self.columns]
         if missing:
             raise ValueError(f"{self.name}: key columns {missing} are not among its columns")
@@ -677,7 +726,15 @@ class FoldedTable:
             )
 
     @classmethod
-    def of(cls, schema: TableSchema, *, scope: tuple[str, str] | None = None) -> FoldedTable:
+    def of(
+        cls,
+        schema: TableSchema,
+        *,
+        scope: tuple[str, str] | None = None,
+        runs: tuple[str, ...] | None = None,
+        store: pa.Schema | None = None,
+        computed: str | None = None,
+    ) -> FoldedTable:
         """a table as its schema declares it: its key, its columns as its delta files type them, its keep rule.
 
         :param schema: the table's schema; it must opt in to delta files
@@ -685,6 +742,13 @@ class FoldedTable:
         :param scope: the scope each row belongs to, ``(column, prefix)``, as its copy follows it
             (:attr:`~threetears.core.collections.copy_follower.FollowedTable.scope`); None folds the table whole
         :ptype scope: tuple[str, str] | None
+        :param runs: a per-run table's runs, as its copy follows them (``FollowedTable.runs``); None for none
+        :ptype runs: tuple[str, ...] | None
+        :param store: the table's columns as its copy holds them (:attr:`store`); None writes the fold's columns
+        :ptype store: pyarrow.Schema | None
+        :param computed: the copy's computed columns by name, ``"package.module:ATTRIBUTE"`` (:attr:`computed`); None
+            for none
+        :ptype computed: str | None
         :return: the table
         :rtype: FoldedTable
         :raises ValueError: when the table does not opt in to delta files
@@ -699,6 +763,9 @@ class FoldedTable:
             keep=schema.delta_keep,
             kinds=tuple((column.name, column.column_type) for column in schema.columns),
             delta_scope=schema.delta_scope,
+            runs=runs,
+            store=store,
+            computed=computed,
         )
 
     @property
@@ -713,11 +780,41 @@ class FoldedTable:
     def plain(self) -> tuple[Any, ...]:
         """the table as a worker process is handed it: plain data, and its keep rule's class by name.
 
-        :return: ``(name, key, columns, scope column, scope prefix, keep, instant keys)``
+        :return: ``(name, key, columns, scope column, scope prefix, keep, instant keys, runs, store, computed)``; the
+            newer items last, so an older caller's seven (or eight) still read (:meth:`Folding.of`)
         :rtype: tuple
         """
         column, prefix = self.scope if self.scope is not None else (None, None)
-        return (self.name, self.key, self.columns, column, prefix, self.keep, tuple(sorted(self.instant_keys)))
+        return (
+            self.name,
+            self.key,
+            self.columns,
+            column,
+            prefix,
+            self.keep,
+            tuple(sorted(self.instant_keys)),
+            self.runs,
+            # the schema as Arrow IPC bytes, as a delta save hands its worker a schema (delta_save)
+            None if self.store is None else bytes(self.store.serialize().to_pybytes()),
+            self.computed,
+        )
+
+    def as_stored(self, rows: Any) -> Any:
+        """one state's rows (its columns, in key order) as the writer writes them for the copy's store: its store
+        schema's columns, cast, computed columns computed (what the fold's worker writes as the state's pieces).
+        Blocking, CPU: a test's, or a worker's.
+
+        :param rows: the state's rows
+        :ptype rows: pyarrow.Table
+        :return: the rows in :attr:`store`
+        :rtype: pyarrow.Table
+        :raises ValueError: with no store schema; as the fold's write raises (a row marked gone, a value that does
+            not cast, a column neither held nor computed)
+        """
+        folding = Folding.of(self.plain())
+        if folding.store is None:
+            raise ValueError(f"{self.name}: no store schema to write its rows as")
+        return _as_stored(folding, rows)
 
 
 def instant_key_columns(key: Sequence[str], kinds: Sequence[tuple[str, str]]) -> frozenset[str]:
@@ -1974,6 +2071,9 @@ class DeltaFolds:
                     self._folded_below(),
                     tuple((name, tuple(sorted(self._outside_round(name)))) for name in sorted(self.tables)),
                     tuple((name, tuple(sorted(states))) for name, states in sorted(forced.items())),
+                    # read before the round publishes: a copy that pins after this read judges its manifest itself
+                    # (CopyFollower._taken_full), so no round sweeps a part a pinned read still needs
+                    await self._pinned_fulls(),
                 )
             except BaseException as error:  # prawduct:allow prawduct/broad-except -- a fold never fails a write: logged, counted, retried at the next commit
                 self._queued = (*taken, *self._queued)
@@ -2106,6 +2206,7 @@ class DeltaFolds:
                 tuple((name, newest.get(name, 0)) for name in judged),
                 busy,
                 tuple(name for name in judged if name not in self._refolded and not self._outside_round(name)),
+                await self._pinned_fulls(),
             )
         except asyncio.CancelledError:
             raise
@@ -2558,6 +2659,7 @@ class DeltaFolds:
                 tuple((name, tuple(sorted(known[name]))) for name, _, _, _ in staged),
                 self._kept_files(covered=frozenset().union(*known.values())),
                 self.retention,
+                await self._pinned_fulls(),
             )
         except BaseException as error:  # prawduct:allow prawduct/broad-except -- a rebuild never fails a write: logged, counted, retried before the next round
             self._rebuilding = None
@@ -2975,6 +3077,7 @@ class DeltaFolds:
                 self.retention,
                 below,
                 self._open_files(name, covered=known | {file}),
+                await self._pinned_fulls(),
             )
         except BaseException:
             await asyncio.to_thread(_unlink_all, self.root, [file])
@@ -3306,6 +3409,22 @@ class DeltaFolds:
         epochs = {file: epoch for file, epoch in self._doomed_epochs.items() if file in held}
         epochs.update({file: tokens[file] for file in held if file not in epochs and file in tokens})
         self._doomed_epochs = MappingProxyType(epochs)
+
+    async def _pinned_fulls(self) -> tuple[str, ...] | None:
+        """the full manifests live copies read now, from their beats (``CopyPositions.pinned_fulls``), handed to the
+        next round so it deletes no file one names; None when the beats could not be read (the round deletes no file of
+        the fulls); empty with no beats to read (a fold given none, as before 0.96.4). One read of the beats a round
+        (a listing and a get a copy, of the memory ``leases`` bucket), never L3 and never a read a change.
+
+        :return: the manifests, or None
+        :rtype: tuple[str, ...] | None
+        """
+        if self._copies is None:
+            return ()
+        pinned = (await self._copies.positions()).pinned_fulls()
+        if pinned is None:
+            _FULL_DELETES_KEPT.inc()
+        return pinned
 
     async def _delete_covered(self) -> None:
         """delete each covered delta file no copy can still need (decision 54; its first rule: when in doubt, keep).
@@ -3891,6 +4010,7 @@ def rebuild_round(
     told: tuple[tuple[str, tuple[str, ...]], ...],
     kept: tuple[str, ...],
     retention: DeltaRetention,
+    pinned: tuple[str, ...] | None = (),
 ) -> tuple[Any, ...]:
     """a rebuild, in a worker process: each table's rows read from L3 split into its parts by state, the keep rule
     applied, the parts written and the manifest published at the writer's term; then the fulls' old files dropped, and
@@ -3924,6 +4044,9 @@ def rebuild_round(
         unversioned name is never dropped here: no name says its commit ended, and no clock is compared (the volume's
         is not the writer's)
     :ptype retention: DeltaRetention
+    :param pinned: the full manifests live copies read now (``CopyPositions.pinned_fulls``), read by the owner before
+        this round: every file one names is kept; None (the beats could not be read) deletes no file of the fulls
+    :ptype pinned: tuple[str, ...] | None
     :return: ``(outcome, manifest, rebuilt, deleted, full_bytes, covered)``: ``"rebuilt"`` or ``"stale"``, the
         manifest published (or the current one), each table as ``(table, generation, rows)``, the fulls' files
         deleted, each rebuilt table's ``(table, bytes of its parts)`` (none when stale), and, deleting, the old delta
@@ -3931,7 +4054,7 @@ def rebuild_round(
     :rtype: tuple
     """
     base = Path(root)
-    config = {plain[0]: _Folding.of(plain) for plain in tables}
+    config = {plain[0]: Folding.of(plain) for plain in tables}
     rebuilt = tuple((name, token, rows) for name, _, token, rows in staged)
     open_of = dict(opens)
     told_of = {name: frozenset(files) for name, files in told}
@@ -3950,7 +4073,7 @@ def rebuild_round(
             # its streams' files as one table, mapped, never copied
             rows = pa.concat_tables([_read_rows_file(base / file) for file in files])
             parts = _parts_of_rows(base, config[name], rows, token)
-            written.extend(part.file for part in parts)
+            written.extend(file for part in parts for file in part.own_files())
             tables_now[name] = FullTable(version=token, parts=parts).covered_as(
                 folded_below=below, open_files=open_of.get(name, ())
             )
@@ -3984,7 +4107,7 @@ def rebuild_round(
     deleted = 0
     # the fulls' own files only: the old delta files are handed back, deleted by the owner once every copy is past them
     # (decision 54)
-    for file in deletable_full_files(base):
+    for file in deletable_full_files(base, pinned=pinned):
         try:
             (base / file).unlink(missing_ok=True)
         except OSError as error:  # NOSILENT: logged; the file is listed again by the next round
@@ -4159,7 +4282,7 @@ def recovery_reach_job(
     :raises ValueError: when a file is not of the delta files' format
     """
     base = Path(root)
-    table = _Folding.of(plain)
+    table = Folding.of(plain)
     types = _kinds_types(kinds)
     kind_of = dict(kinds)
     read = [*table.key, *((delta_scope,) if delta_scope is not None else ())]
@@ -4342,7 +4465,7 @@ def recovery_delta_job(
         delete marker could be filed under no state's part
     """
     base = Path(root)
-    table = _Folding.of(plain)
+    table = Folding.of(plain)
     types = _kinds_types(kinds)
     schema = pa.schema(list(types.items()))
     read = [_read_rows_file(base / file).select(list(types)).cast(schema) for file in pages_files]
@@ -4449,6 +4572,7 @@ def recovery_round(
     retention: DeltaRetention,
     below: int | None,
     open_files: tuple[str, ...],
+    pinned: tuple[str, ...] | None = (),
 ) -> tuple[Any, ...]:
     """a recovery's fold, in a worker process (decision 28): the recovery delta folded into every state it reaches
     (its rows' and markers' states, and those its cleared prefixes reach), every other part kept as it is; every part
@@ -4486,6 +4610,9 @@ def recovery_round(
     :param open_files: the table's files the recovery does not hold (told after its generation was read, waiting to
         be confirmed, saved for a commit not yet ended)
     :ptype open_files: tuple[str, ...]
+    :param pinned: the full manifests live copies read now (``CopyPositions.pinned_fulls``), read by the owner before
+        this round: every file one names is kept; None (the beats could not be read) deletes no file of the fulls
+    :ptype pinned: tuple[str, ...] | None
     :return: ``(outcome, manifest, states, deleted, full_bytes, covered)``: ``"recovered"``, ``"stale"`` or
         ``"no_full"``; the manifest published (or the current one); the states folded; the fulls' files deleted; the
         table's ``(table, bytes of its parts)`` once recovered; and, deleting, the delta files it covers, for the owner
@@ -4493,7 +4620,7 @@ def recovery_round(
     :rtype: tuple
     """
     base = Path(root)
-    table = _Folding.of(plain)
+    table = Folding.of(plain)
     current = current_full_manifest(base)
     if current is None or table.name not in current.tables:
         return ("no_full", current.name if current is not None else "", 0, 0, (), ())
@@ -4514,12 +4641,13 @@ def recovery_round(
         held = None if scope in replaced else next((part for part in entry.parts if part.scope == scope), None)
         new_part, how = _fold_state(base, table, scope, held, shares, across=True)
         if how == "written":
-            written.append(new_part.file)
+            written.extend(new_part.own_files())
         parts.append(new_part)
     # the parts the recovery does not reach hold no change since their version: current to the recovery's, their
     # rows and so their fingerprint as they were (decision 32: a copy still compares them)
     parts.extend(
-        FullPart(scope=part.scope, file=part.file, version=token, rows=part.rows, fingerprint=part.fingerprint)
+        # its file and so its layout as they were: a copy still takes a part written as its store holds it as is
+        replace(part, version=token)
         for part in entry.parts
         if part.scope not in by_scope and part.scope not in replaced
     )
@@ -4537,7 +4665,7 @@ def recovery_round(
     # the fulls' own files only: kept (decision 51) no delta file goes; deleting, the leftovers it covers and its own
     # delta are handed back, deleted by the owner once every copy is past them (decision 54)
     covered = tuple(sorted({*doomable, file})) if retention == "delete" else ()
-    for doomed in deletable_full_files(base):
+    for doomed in deletable_full_files(base, pinned=pinned):
         try:
             (base / doomed).unlink(missing_ok=True)
         except OSError as error:  # NOSILENT: logged; a later round lists it again
@@ -4627,6 +4755,7 @@ def quiet_round(
     newest: tuple[tuple[str, int], ...],
     busy: tuple[str, ...],
     askable: tuple[str, ...] = (),
+    pinned: tuple[str, ...] | None = (),
 ) -> tuple[Any, ...]:
     """the writer's quiet pass over the current full, in a worker process (:meth:`DeltaFolds._advance_quiet`): each
     judged table the log vouches unchanged since its oldest version, and not open, moved to the log's head; one
@@ -4651,6 +4780,9 @@ def quiet_round(
         one has a stale state the pass publishes nothing and answers ``"refold"``: the pass after that fold's round
         moves every table at once, one manifest for the burst
     :ptype askable: tuple[str, ...]
+    :param pinned: the full manifests live copies read now (``CopyPositions.pinned_fulls``), read by the owner before
+        this round: every file one names is kept; None (the beats could not be read) deletes no file of the fulls
+    :ptype pinned: tuple[str, ...] | None
     :return: ``(outcome, manifest, moved, aged, stale)``: ``"advanced"``, ``"quiet"``, ``"refold"``, ``"stale"`` or
         ``"no_full"``;
         the manifest published (or the current one); the tables moved; the tables whose full the log aged past; each
@@ -4693,7 +4825,7 @@ def quiet_round(
     except StaleTermError:
         later = current_full_manifest(base)
         return ("stale", later.name if later is not None else "", (), tuple(aged), ())
-    for doomed in deletable_full_files(base):
+    for doomed in deletable_full_files(base, pinned=pinned):
         if not doomed.startswith(f"{_FULLS_MANIFESTS}/"):
             continue  # a part stays until a fold, rebuild or recovery publishes past it
         try:
@@ -4706,14 +4838,14 @@ def quiet_round(
     return ("advanced", published.name, tuple(moved), tuple(aged), ())
 
 
-def _parts_of_rows(root: Path, table: _Folding, rows: Any, token: str) -> tuple[FullPart, ...]:
+def _parts_of_rows(root: Path, table: Folding, rows: Any, token: str) -> tuple[FullPart, ...]:
     """a table's parts from its rows read whole: one a state (one for a table with no scope), each kept by the
     table's keep rule; a state the rule keeps no row of has no part.
 
     :param root: the delta files' root
     :ptype root: Path
     :param table: the table
-    :ptype table: _Folding
+    :ptype table: Folding
     :param rows: every row L3 held
     :ptype rows: pyarrow.Table
     :param token: the generation the rows are current to
@@ -4739,9 +4871,101 @@ def _parts_of_rows(root: Path, table: _Folding, rows: Any, token: str) -> tuple[
         if kept.num_rows:
             # in key order, each key once, uncompressed: a copy loads it as it is (volume_fulls, 0.96.2)
             parts.append(
-                write_full_part(root, table.name, scope, kept.select(list(table.columns)), token, key=table.key)
+                write_full_part(
+                    root,
+                    table.name,
+                    scope,
+                    kept.select(list(table.columns)),
+                    token,
+                    key=table.key,
+                    scope_column=table.scope_column,
+                    runs=table.runs,
+                    stored=table.stored,
+                )
             )
     return tuple(parts)
+
+
+def column_hooks(name: str) -> ColumnHooks:
+    """the module-level column hooks ``"package.module:ATTRIBUTE"`` names (:attr:`FoldedTable.computed`): its module
+    imported (once a process: Python's own module table), the attribute taken.
+
+    :param name: the name
+    :ptype name: str
+    :return: the hooks
+    :rtype: ColumnHooks
+    :raises ValueError: when the name is not ``module:attribute``, or names no column hooks
+    """
+    module, _, attribute = name.partition(":")
+    if not module or not attribute:
+        raise ValueError(f"column hooks are named 'package.module:ATTRIBUTE', not {name!r}")
+    try:
+        hooks = getattr(import_module(module), attribute)
+    except (ImportError, AttributeError) as exc:
+        raise ValueError(f"column hooks {name!r} name nothing importable: {exc}") from exc
+    if not (hasattr(hooks, "computed") and callable(getattr(hooks, "compute", None))):
+        raise ValueError(f"{name!r} names no column hooks (shared_copy.ColumnHooks: computed and compute)")
+    found: ColumnHooks = hooks
+    return found
+
+
+def _as_stored(table: Folding, rows: Any) -> Any:
+    """one state's rows (the fold's columns, in key order) as the consumer's copy holds them (:attr:`FoldedTable.store`):
+    each store column taken from the rows and cast to its type, a whole column at a time (Arrow kernels), a computed one
+    computed by the copy's own hook over the state's rows whole (:attr:`FoldedTable.computed`). In the fold's worker.
+
+    **No row marked gone** reaches it, and none can: a full's rows are the fold's of the delta files and of the L3
+    rebuild alone. A delta file's delete is a delete marker (``delta_files._DELETED_COLUMN``) the fold applies as a
+    delete, never a row; every write of a stamped table's row stamps it live (``SchemaBackedCollection``'s stamped
+    write sets ``gone`` false); the rebuild reads live rows only (``keyset_arrow_pages(table=...)``,
+    ``keyset._live_conditions``). A row that says otherwise is refused here, never dropped: its absence from the store
+    would hide a fold that kept a deleted row.
+
+    :raises ValueError: for a row marked gone, a store column neither the rows hold nor the hook computes, a value its
+        store type cannot hold (an overflow: the write fails, never converts by another way), or a hook giving back
+        other rows
+    """
+    store = table.store
+    assert store is not None  # noqa: S101 -- asked only of a table of a store schema
+    if GONE_COLUMN in rows.column_names and pc.any(pc.fill_null(rows.column(GONE_COLUMN), False)).as_py():
+        raise ValueError(f"{table.name}: a full's part holds a row marked {GONE_COLUMN}: a deleted row the fold kept")
+    hooks = None if table.computed is None else column_hooks(table.computed)
+    computed = frozenset(hooks.computed.get(table.name, ())) if hooks is not None else frozenset()
+    columns: list[Any] = []
+    for field in store:
+        if field.name in rows.column_names:
+            try:
+                columns.append(pc.cast(rows.column(field.name), field.type))
+            except (pa.ArrowInvalid, pa.ArrowNotImplementedError) as exc:
+                raise ValueError(
+                    f"{table.name}: column {field.name!r} does not cast to the store's {field.type}: {exc}"
+                ) from exc
+        elif field.name in computed:
+            columns.append(pa.nulls(rows.num_rows, field.type))  # null until computed, as a copy's rows page is
+        else:
+            raise ValueError(f"{table.name}: the store's column {field.name!r} is neither held nor computed")
+    held = pa.Table.from_arrays(columns, schema=store)
+    if not computed:
+        return held
+    assert hooks is not None  # noqa: S101 -- computed names columns only with hooks
+    key = list(table.key)
+    scope_column = table.scope_column
+    assert scope_column is not None  # noqa: S101 -- a store schema's table is scoped (FoldedTable)
+    view = AppliedTables(
+        root="",
+        version=None,
+        rows=frozen([(table.name, held)]),
+        deleted=frozen([(table.name, held.select(key).slice(0, 0))]),
+        parts=EMPTY,
+        whole=frozenset([table.name]),
+        touched=None,
+        rules=frozen([(table.name, PartRule(table.name, tuple(key), scope_column=scope_column))]),
+        schemas=frozen([(table.name, store)]),
+    )
+    made = hooks.compute(table.name, view)
+    if made.held is not None and made.held.num_rows:
+        raise ValueError(f"{table.name}: computed columns over a whole state gave back held rows: there are none")
+    return made.rows.select(store.names).cast(store)
 
 
 def fold_round(
@@ -4758,6 +4982,7 @@ def fold_round(
     below: int | None,
     outside: tuple[tuple[str, tuple[str, ...]], ...],
     forced: tuple[tuple[str, tuple[str, ...]], ...] = (),
+    pinned: tuple[str, ...] | None = (),
 ) -> tuple[Any, ...]:
     """one round of folds, in a worker process: note the commits' files, fold each state due, publish, delete the
     fulls' old files, and the covered delta files when ``retention`` is ``"delete"``.
@@ -4798,6 +5023,9 @@ def fold_round(
     :ptype outside: tuple
     :param forced: each table's states a copy asked to be folded now (:meth:`DeltaFolds.fold_states`), as scopes
     :ptype forced: tuple
+    :param pinned: the full manifests live copies read now (``CopyPositions.pinned_fulls``), read by the owner before
+        this round: every file one names is kept; None (the beats could not be read) deletes no file of the fulls
+    :ptype pinned: tuple[str, ...] | None
     :return: ``(pending, reused, doomed, outcome, folded, deleted, swept, manifest, pid, renewed, full_bytes)``: the
         state for the next round, the round's outcome (:data:`_ROUNDS`), each state folded as ``(table, scope, how,
         rows)``, the files deleted, the orphans swept (by name), the manifest published (or the current one), this
@@ -4807,7 +5035,7 @@ def fold_round(
     :rtype: tuple
     """
     base = Path(root)
-    config = {plain[0]: _Folding.of(plain) for plain in tables}
+    config = {plain[0]: Folding.of(plain) for plain in tables}
     current = current_full_manifest(base)
     shares = list(pending)
     # each committed table's full's bytes, from the part sizes its shares are measured against: the volume gauge's
@@ -4925,7 +5153,7 @@ def fold_round(
     kept_reused = set(reused) | set(named_parts) if deletes else set()
     # only the fulls' own old manifests and parts go here: a delta file never (kept, decision 51; deleting, the owner
     # deletes each covered one once every copy is past it, reading the copies' beats right before, decision 54)
-    listed = deletable_full_files(base)
+    listed = deletable_full_files(base, pinned=pinned)
     deleted: set[str] = set()
     for file in listed:
         try:
@@ -5070,8 +5298,9 @@ def _folded_in(current: FullManifest, share: _Share) -> bool:
 
 
 @dataclass(frozen=True, slots=True)
-class _Folding:
-    """a folded table as a round reads it from :meth:`FoldedTable.plain`."""
+class Folding:
+    """a folded table as a round reads it from :meth:`FoldedTable.plain`: the worker's half of that plain form, read by
+    :meth:`of`, which an older writer's shorter tuple must still pass through (rolling upgrades)."""
 
     name: str
     key: tuple[str, ...]
@@ -5080,18 +5309,32 @@ class _Folding:
     scope_prefix: str | None
     keep: type[DeltaKeepRule] | None
     instants: frozenset[str]
+    runs: tuple[str, ...] | None = None
+    store: pa.Schema | None = None
+    computed: str | None = None
 
     @classmethod
-    def of(cls, plain: tuple[Any, ...]) -> _Folding:
+    def of(cls, plain: tuple[Any, ...]) -> Folding:
         """the folding from :meth:`FoldedTable.plain`'s tuple.
 
         :param plain: the tuple
         :ptype plain: tuple
         :return: the folding
-        :rtype: _Folding
+        :rtype: Folding
         """
-        name, key, columns, column, prefix, keep, instants = plain
-        return cls(name, tuple(key), tuple(columns), column, prefix, keep, frozenset(instants))
+        # seven from an older caller (no runs), eight (no store): read as a table not cut by run, in its own columns
+        name, key, columns, column, prefix, keep, instants, *rest = plain
+        runs = tuple(rest[0]) if rest and rest[0] is not None else None
+        held = rest[1] if len(rest) > 1 else None
+        store = None if held is None else pa_ipc.read_schema(pa.py_buffer(held))
+        computed = rest[2] if len(rest) > 2 else None
+        return cls(name, tuple(key), tuple(columns), column, prefix, keep, frozenset(instants), runs, store, computed)
+
+    @property
+    def stored(self) -> Any:
+        """the function a part's rows are written as the store holds them by (``write_full_part``'s ``stored``);
+        None for a table of no store schema."""
+        return None if self.store is None else partial(_as_stored, self)
 
     def scope_of(self, value: Any) -> str:
         """a row's state from its scope column's value (a delete marker's included: the key's, or the state the
@@ -5126,7 +5369,7 @@ def _read_rows_file(path: Path) -> Any:
 
 
 def _shares(
-    root: Path, table: _Folding, file: str, token: str, sizes: Mapping[str | None, int] | None = None
+    root: Path, table: Folding, file: str, token: str, sizes: Mapping[str | None, int] | None = None
 ) -> list[_Share]:
     """a delta file's bytes shared among the states its rows belong to, by rows, and every state a prefix it clears
     reaches (decision 23): the prefix's state when it names the scope column, else every state the full holds.
@@ -5138,7 +5381,7 @@ def _shares(
     :param root: the delta files' root
     :ptype root: Path
     :param table: the file's table
-    :ptype table: _Folding
+    :ptype table: Folding
     :param file: the file, under the root
     :ptype file: str
     :param token: the generation its commit wrote
@@ -5208,7 +5451,7 @@ def _held_rows(path: Path, columns: Sequence[str]) -> Any:
 
 def _fold_state(
     root: Path,
-    table: _Folding,
+    table: Folding,
     scope: str | None,
     part: FullPart | None,
     shares: Sequence[_Share],
@@ -5221,7 +5464,7 @@ def _fold_state(
     :param root: the delta files' root
     :ptype root: Path
     :param table: the table
-    :ptype table: _Folding
+    :ptype table: Folding
     :param scope: the state; None for a table folded whole
     :ptype scope: str | None
     :param part: the state's part in the current full; None when it has none
@@ -5282,7 +5525,9 @@ def _fold_state(
     )
     if table.keep is not None:
         folded = table.keep.keep(folded)
-    if last_only_state and last is not None and _same_rows(table, schema, folded, last):
+    # never with a store schema: the delta is in fold columns, and a part named as it would carry no pieces, so the
+    # copy would convert it rather than take it as is
+    if table.store is None and last_only_state and last is not None and _same_rows(table, schema, folded, last):
         last_file = shares[-1][2]
         # the delta named as the part is fingerprinted as a written part is (decision 32): by its rows, here
         fingerprint = rows_fingerprint(folded.select(list(table.columns)))
@@ -5290,16 +5535,27 @@ def _fold_state(
             scope=scope, file=last_file, version=version, rows=last.num_rows, fingerprint=fingerprint
         ), "reused"
     # the fold leaves the rows it kept, then the keys it merged: written in key order (volume_fulls, 0.96.2)
-    part = write_full_part(root, table.name, scope, folded.select(list(table.columns)), version, key=table.key)
+    # written as a copy's store holds the state's part (volume_fulls.STORE_LAYOUT): a copy takes its bytes as is
+    part = write_full_part(
+        root,
+        table.name,
+        scope,
+        folded.select(list(table.columns)),
+        version,
+        key=table.key,
+        scope_column=table.scope_column,
+        runs=table.runs,
+        stored=table.stored,
+    )
     return part, "written"
 
 
-def _of_state(table: _Folding, scope: str, rows: Any) -> Any:
-    """the rows of one state: those whose scope column's value names it (:meth:`_Folding.scope_of`), judged once a
+def _of_state(table: Folding, scope: str, rows: Any) -> Any:
+    """the rows of one state: those whose scope column's value names it (:meth:`Folding.scope_of`), judged once a
     distinct value (a delta's few states), the rows filtered in Arrow.
 
     :param table: the table, which has a scope column
-    :ptype table: _Folding
+    :ptype table: Folding
     :param scope: the state
     :ptype scope: str
     :param rows: a delta's rows
@@ -5314,12 +5570,12 @@ def _of_state(table: _Folding, scope: str, rows: Any) -> Any:
     return rows.filter(pc.is_in(values, value_set=pa.array(named, distinct.type)))
 
 
-def _same_rows(table: _Folding, schema: Any, folded: Any, rows: Any) -> bool:
+def _same_rows(table: Folding, schema: Any, folded: Any, rows: Any) -> bool:
     """whether the folded rows are exactly ``rows`` (a delta's rows written), one a key: compared in Arrow, each side in
     its keys' order.
 
     :param table: the table
-    :ptype table: _Folding
+    :ptype table: Folding
     :param schema: the part's schema
     :ptype schema: pyarrow.Schema
     :param folded: the rows a part would hold

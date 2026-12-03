@@ -64,6 +64,7 @@ from typing import Final, Protocol
 import pyarrow as pa
 import pyarrow.compute as pc
 
+from threetears.core.arrow_keys import greatest_rows
 from threetears.core.frozen_state import EMPTY, frozen
 
 __all__ = [
@@ -77,6 +78,7 @@ __all__ = [
     "TIER_TARGET",
     "WHOLE_PART",
     "is_pack",
+    "newest_runs",
     "pack_name",
     "Locator",
     "PartDeclaration",
@@ -91,6 +93,44 @@ __all__ = [
     "tier_of",
     "tier_part",
 ]
+
+
+def newest_runs(rows: pa.Table, key: Sequence[str], run: str, at: pa.Array, newest_by: Sequence[str] = ()) -> pa.Array:
+    """the runs of a per-run table's rows that hold some group's newest row: a group is a key without its run column
+    and with ``newest_by``'s columns (each value of them keeps its own newest run), its newest the rows of its latest
+    ``at``, ties all newest. The runs flagged hold every group's newest row: what a reader of each group's newest sees
+    in full, so a start serves them first and back fills the rest (``volume_fulls.VolumeFulls.stage``).
+
+    **Why ``newest_by``.** A reader may take the newest run per more than the key: the reports' long LSF tables keep each
+    race's newest run of each model (their ``newest_by``, office and model). Two models' runs share a race's keys, so
+    by the key alone only the later model's run is newest and the other's would arrive in the back fill, its race served
+    partial meanwhile.
+
+    :param rows: the rows; they hold the key's, the run's and ``newest_by``'s columns
+    :ptype rows: pyarrow.Table
+    :param key: the table's key columns
+    :ptype key: Sequence[str]
+    :param run: its run column (a key column)
+    :ptype run: str
+    :param at: each row's run time, as numbers (seconds); null is never newest unless all are
+    :ptype at: pyarrow.Array
+    :param newest_by: columns besides the key each value of which keeps its own newest run
+    :ptype newest_by: Sequence[str]
+    :return: the distinct runs, in no order
+    :rtype: pyarrow.Array
+    """
+    group = [column for column in key if column != run]
+    group += [column for column in newest_by if column not in group and column != run]
+    runs = rows.column(run).combine_chunks()
+    if group:
+        # each group's rows of its greatest ``at`` by key codes (Arrow's hash kernels), never an Acero ``group_by``
+        # and ``join``: a plan run can answer a null table that segfaults on first use (threetears.core.arrow_keys)
+        holding = runs.take(pa.array(greatest_rows(rows, group, at)))
+    else:
+        holding = runs.filter(pc.equal(at, pc.max(at)))
+    distinct: pa.Array = pc.unique(holding)
+    return distinct
+
 
 #: the one part a table with no scope column is held as
 WHOLE_PART: Final = "all"

@@ -41,11 +41,13 @@ from threetears.core.collections.delta_recreate import DeltaRecreator  # noqa: E
 from threetears.core.testing.keyed_statements import bound_values
 from threetears.core.collections import delta_files, delta_fold  # noqa: E402
 from threetears.core.testing.delta_copies import NO_COPIES, SetCopies  # noqa: E402
-from threetears.core.collections.delta_copy_beats import CopyBeats  # noqa: E402
+from threetears.core.collections.delta_copy_beats import CopyBeat, CopyBeats  # noqa: E402
 from threetears.core.coordination.lease import KVLease  # noqa: E402
 from threetears.nats.errors import KvError  # noqa: E402
 from threetears.core.testing.kv import FakeNatsClient  # noqa: E402
 from threetears.core.collections.delta_fold import DeltaFolds, FoldedTable  # noqa: E402
+from packages.core.tests.unit.collections import copy_computed  # noqa: E402
+from packages.core.tests.unit.collections.copy_computed import LABEL, VOTES_STORE  # noqa: E402
 from threetears.core.collections.delta_keep import DeltaKeepRule  # noqa: E402
 from threetears.core.collections.epoch_change import (  # noqa: E402
     EVERY_STATE,
@@ -75,6 +77,7 @@ from threetears.core.collections.volume_fulls import (  # noqa: E402
     FullManifest,
     FullPart,
     FullTable,
+    STORE_LAYOUT,
     current_full_manifest,
     full_table_floor,
     VolumeFulls,
@@ -631,6 +634,20 @@ async def test_a_left_out_column_keeps_its_value_across_a_fold(tmp_path: Path, w
     part = _part(tmp_path, "votes", "state:TX")
     assert part is not None and part.version == "inc:2"
     assert [(row["votes"], row["note"]) for row in _part_rows(tmp_path, part)] == [(99, "kept"), (98, "kept")]
+    await writer.folds.close()
+
+
+async def test_a_folded_part_is_written_as_a_copys_store_holds_the_state(
+    tmp_path: Path, workers: ProcessWorkers
+) -> None:
+    """Flips if the fold writes a state's part without naming the copy's part it is (``volume_fulls.STORE_LAYOUT``):
+    every copy then converts it at every start instead of taking its bytes as the part (Pace, 2026-12-02)."""
+    writer = _writer(tmp_path, _votes_schema(), workers)
+    await writer.commit(_votes("TX", range(1, 4), 10))
+    await writer.commit(_votes("TX", range(3, 6), 20))  # two deltas folded: a part file of the fold's own
+    part = _part(tmp_path, "votes", "state:TX")
+    assert part is not None and part.file.startswith(".fulls/parts/"), part
+    assert (part.layout, part.part) == (STORE_LAYOUT, "TX")
     await writer.folds.close()
 
 
@@ -3504,3 +3521,155 @@ class TestOwedFiles:
         (by_key,) = reader.statements
         assert sorted(_bound_keys(by_key)) == [("TX", "3"), ("TX", "4"), ("TX", "5")], "exactly its keys, by key"
         await folds.close()
+
+
+# --- the copy's columns, written in the fold's worker (FoldedTable.store, FoldedTable.computed) -----------------------
+
+
+def _stored_votes() -> FoldedTable:
+    """the votes as a copy holds them: votes a decimal, a computed label, the hooks named for the worker."""
+    return FoldedTable.of(
+        _votes_schema(), scope=_SCOPE, store=VOTES_STORE, computed=f"{copy_computed.__name__}:VOTES_COLUMNS"
+    )
+
+
+def _stored_folds(root: Path, workers: ProcessWorkers) -> DeltaFolds:
+    return DeltaFolds(root, [_stored_votes()], retention="delete", copies=NO_COPIES, workers=workers)
+
+
+def _assert_stored(root: Path, states: set[str], logged: str) -> None:
+    """each state's part of the current full carries one piece in the copy's columns, its label computed; ``logged``
+    (the fold's log) said when not."""
+    manifest = current_full_manifest(root)
+    assert manifest is not None and "votes" in manifest.tables, f"no full of votes was published: {logged}"
+    parts = manifest.tables["votes"].parts
+    assert {part.scope for part in parts} == {f"state:{state}" for state in states}, f"no part published: {logged}"
+    for part in parts:
+        assert part.layout == "pieces-1" and len(part.pieces) == 1, part
+        piece = read_volume_file(root / part.pieces[0].file)
+        assert piece.schema.equals(VOTES_STORE)
+        expected = pc.binary_join_element_wise(piece["state"], pc.cast(piece["geo_id"], pa.string()), "-")
+        assert piece[LABEL].equals(expected)
+
+
+async def test_a_fold_round_writes_the_copys_columns_in_its_worker(
+    tmp_path: Path, workers: ProcessWorkers, caplog: pytest.LogCaptureFixture
+) -> None:
+    """Flips if a fold round of a table with a store schema and named hooks hands its worker anything but plain data
+    (a Schema, a hooks object: ``require_plain`` refuses it and every round fails, so no full is ever published), or
+    the worker does not write the copy's columns."""
+    _first_full(tmp_path, "votes")
+    folds = _stored_folds(tmp_path, workers)
+    writer = _Writer(tmp_path, _votes_schema(), folds)
+    await writer.commit(_votes("TX", range(5), 3) + _votes("GA", range(2), 4))
+    await folds.close()
+    _assert_stored(tmp_path, {"TX", "GA"}, caplog.text)
+
+
+async def test_a_one_state_fold_round_writes_the_copys_columns_not_the_delta(
+    tmp_path: Path, workers: ProcessWorkers, caplog: pytest.LogCaptureFixture
+) -> None:
+    """Flips if a round whose delta holds one state's rows only, all of them the part's, names the delta file as the
+    part (reused) for a table with a store schema: the delta is in fold columns, without the copy's pieces."""
+    _first_full(tmp_path, "votes")
+    folds = _stored_folds(tmp_path, workers)
+    writer = _Writer(tmp_path, _votes_schema(), folds)
+    await writer.commit(_votes("TX", range(5), 3))
+    await folds.close()
+    _assert_stored(tmp_path, {"TX"}, caplog.text)
+
+
+async def test_a_rebuild_round_writes_the_copys_columns_in_its_worker(
+    tmp_path: Path, workers: ProcessWorkers, caplog: pytest.LogCaptureFixture
+) -> None:
+    """Flips if the writer's rebuild of a table with a store schema and named hooks (no full on the volume) fails its
+    worker's plain-data check, or publishes parts without the copy's columns."""
+    l3 = _L3({"votes": _VOTES_ROWS}, {"votes": ("state", "geo_id")})
+    folds = _stored_folds(tmp_path, workers)
+    started = await folds.start(l3, _Generations({"votes": "inc:7"}), changes=_Log(), version=5)
+    assert started == ("votes",), caplog.text
+    await folds.close()
+    _assert_stored(tmp_path, {"TX", "GA"}, caplog.text)
+
+
+async def test_a_recovery_round_writes_the_copys_columns_in_its_worker(
+    tmp_path: Path, workers: ProcessWorkers, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """Flips if a recovery (a lost log: the leftover files' keys read from L3) of a table with a store schema and named
+    hooks fails its worker's plain-data check, or publishes parts without the copy's columns."""
+    _no_whole_read(monkeypatch)
+    writer = _writer(tmp_path, _votes_schema(), workers)
+    held: dict[tuple[str, int], dict[str, Any]] = {}
+    chunk = _votes("TX", range(40), 1) + _votes("GA", range(30), 1)
+    await writer.commit(chunk)
+    held.update({(row["state"], row["geo_id"]): row for row in chunk})
+    writer.save(_votes("TX", range(10, 15), 7))  # left on the volume, never told
+    held.update({(row["state"], row["geo_id"]): row for row in _votes("TX", range(10, 15), 7)})
+    await writer.folds.close()
+    folds = _stored_folds(tmp_path, workers)
+    token = f"inc:{len(writer.files)}"
+    reader = _KeyedL3(list(held.values()))
+    started = await folds.start(reader, _Generations({"votes": token}), changes=_Log(), version=6)
+    assert started == ("votes",), caplog.text
+    await folds.close()
+    _assert_stored(tmp_path, {"TX", "GA"}, caplog.text)
+
+
+class _Pins(SetCopies):
+    """copies' beats naming the full manifests they read now (``CopyBeat.fulls``): a copy's reload or start mid-read."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.pinned: tuple[str, ...] = ()
+
+    async def positions(self) -> Any:
+        self.reads += 1
+        from_set = await super().positions()
+        if from_set.refused is not None:
+            return from_set
+        return dataclasses.replace(
+            from_set, beats=(*from_set.beats, CopyBeat(copy="reloading", fulls=self.pinned)) if self.pinned else ()
+        )
+
+
+async def test_a_fold_keeps_every_file_of_a_full_a_copy_reads_however_many_publish_and_drops_them_once_it_is_done(
+    tmp_path: Path, workers: ProcessWorkers
+) -> None:
+    """Flips if the fold's sweep deletes a part of a manifest a live copy's beat says it is reading (``CopyBeat.fulls``):
+    current and previous alone let a part go two publishes after it was replaced, and during the 2026-12-02 back fill
+    (cobalt prod, 79 manifests in 7 minutes) three reloads of lsf_feed_why failed on a part swept under them. Flips too
+    if the pinned files stay once the pin drops (the next round deletes them), or if a round whose read of the beats
+    fails deletes any file of the fulls (when in doubt, keep)."""
+    pins = _Pins()
+    _first_full(tmp_path, "votes")
+    writer = _Writer(
+        tmp_path,
+        _votes_schema(),
+        DeltaFolds(
+            tmp_path, [FoldedTable.of(_votes_schema(), scope=_SCOPE)], retention="keep", workers=workers, copies=pins
+        ),
+    )
+    await writer.commit(_votes("GA", range(2000), 1))
+    await writer.commit(_votes("TX", range(3), 1) + _votes("GA", range(3), 2))
+    read = current_full_manifest(tmp_path)
+    tx1 = _part(tmp_path, "votes", "state:TX")
+    assert read is not None and tx1 is not None
+    pins.pinned = (read.name,)
+    for votes in (3, 4, 5, 6):
+        await writer.commit(_votes("TX", range(3), votes))
+    now = current_full_manifest(tmp_path)
+    assert now is not None and now.name != read.name and now.previous != read.name, "the fold published past it"
+    assert (tmp_path / tx1.file).exists(), "a part of a manifest a copy reads was swept under it"
+    assert (tmp_path / ".fulls" / "manifests" / read.name).exists()
+    assert pins.reads >= 4, "the fold read the copies' pins once a round"
+
+    pins.refuse("read_failed")
+    await writer.commit(_votes("TX", range(3), 7))
+    assert (tmp_path / tx1.file).exists(), "a round whose read of the beats failed deleted a file of the fulls"
+
+    pins.set({})
+    pins.pinned = ()
+    await writer.commit(_votes("TX", range(3), 8))
+    assert not (tmp_path / tx1.file).exists(), "the pin dropped and the next round left its part on the volume"
+    assert not (tmp_path / ".fulls" / "manifests" / read.name).exists()
+    await writer.folds.close()

@@ -27,6 +27,7 @@ from threetears.core.collections.delta_files import (
     joined_key_texts,
     key_text_table,
     read_delta_table,
+    read_delta_table_checked,
 )
 from threetears.core.collections.generation import split_generation_token
 from threetears.core.utils.cpu_quota import bound_native_threads
@@ -43,6 +44,8 @@ except ImportError:  # NOSILENT: the snapshot extra is optional; a copy follower
     pa = None
 
 __all__ = [
+    "as_is_answer",
+    "as_is_job",
     "HEARD_INLINE_TEXT_KEYS",
     "heard_scope_counts",
     "heard_split",
@@ -1101,6 +1104,7 @@ def _merged_of(
     named: Sequence[tuple[str, str]],
     whys: Sequence[tuple[str, str]],
     root: str | None,
+    excluded: Any = None,
 ) -> tuple[tuple[str, str, str, str] | None, Any, Any, Any, tuple[tuple[str, int, tuple[str, ...]], ...], int]:
     """a pass's rows of one table that opts in to delta files: the rows the copy holds, each epoch's file read off the
     volume in turn (the one before let go first) and applied to the keys heard at it
@@ -1138,6 +1142,8 @@ def _merged_of(
     files_of = dict(named)
     why_of = dict(whys)
     from_l3 = np.zeros(count, dtype=bool)
+    # the keys a whole-rows file holds, applied as it is (as_is_of): never merged, and no row of theirs answered
+    skipped = np.zeros(count, dtype=bool) if excluded is None else np.asarray(excluded, dtype=bool)
     # function-local: by why, the keys read from L3 and the files named
     fallbacks: dict[str, tuple[int, frozenset[str]]] = {}
 
@@ -1164,7 +1170,7 @@ def _merged_of(
         name = files_of[epoch]
         done = applied.setdefault(name, np.zeros(count, dtype=bool))
         mine = positions[int(bounds[at]) : int(bounds[at + 1])]
-        mine = mine[~from_l3[mine] & ~done[mine]]
+        mine = mine[~from_l3[mine] & ~done[mine] & ~skipped[mine]]
         if not len(mine):
             continue
         if file is None or file[0] != name:
@@ -1186,11 +1192,119 @@ def _merged_of(
         done[mine] = True
     file = None
     merged, at_of = rows.rows()
-    keep = ~from_l3[at_of]
+    keep = ~from_l3[at_of] & ~skipped[at_of]
     if not keep.all():
         merged, at_of = merged.filter(pa.array(keep)), at_of[keep]
     fell_back = tuple((why, keys_read, tuple(sorted(files))) for why, (keys_read, files) in sorted(fallbacks.items()))
     return None, merged, np.asarray(at_of, dtype=np.int64), from_l3, fell_back, rows.applied
+
+
+def as_is_of(
+    table: str,
+    key: Sequence[str],
+    instants: Collection[str],
+    columns: Collection[str],
+    keys: Any,
+    plan: tuple[Sequence[str], Any, Any, Any],
+    named: Sequence[tuple[str, str]],
+    root: str | None,
+) -> tuple[Any, tuple[tuple[str, tuple[int, int, int, int, int, bytes] | None, int], ...]]:
+    """the epochs' files a pass applies as they are, and the keys they hold: a file whose rows are whole
+    (``DeltaTable.whole_rows``: in key order each key once, no delete marker, every row's write set every column) and
+    every one of whose keys this pass takes with its epoch the key's last. Each such key's row after the change is the
+    file's row, whatever the copy held: so it is staged by the file's name (``shared_copy.part_files_page``, the apply
+    worker reads it), never by a held row read and a merge. Every other key (one a file edits, one a later epoch
+    changes again, one a prefix the file clears reaches) goes through the merge (:func:`_merged_of`) as before.
+
+    **Why** (decision of 2026-12-01, built for the catch-up 2026-12-02): "a finished table (a full, or a single-state
+    delta file) loads straight into shared memory one state at a time, as is. Only real edit streams use the merge
+    path." Measured at election-night size (``test_copy_start_newest_first_budget``, 2026-12-02, after the back fill
+    was hashed once a part): the catch-up of 2,295 delta files took 75.7 s over 51 passes, 31.9 s of it the copy's held
+    rows read for the merge and 14.1 s the merge itself, though an LSF load's file holds new runs only and a results
+    load's file every column of the rows it replaces.
+
+    :param table: the table
+    :ptype table: str
+    :param key: its key columns
+    :ptype key: Sequence[str]
+    :param instants: its timestamp key columns
+    :ptype instants: Collection[str]
+    :param columns: the copy's columns of it
+    :ptype columns: Collection[str]
+    :param keys: the pass's keys, key columns as text
+    :ptype keys: pyarrow.Table
+    :param plan: the epoch plan (:func:`epoch_plan_of`)
+    :ptype plan: tuple
+    :param named: each epoch naming a file, and the file
+    :ptype named: Sequence[tuple[str, str]]
+    :param root: the delta files' directory; None for none
+    :ptype root: str | None
+    :return: per key, whether a file applied as it is holds it; each such file (its name, as it was verified, its
+        rows), in epoch order
+    :rtype: tuple[numpy.ndarray, tuple[tuple[str, tuple | None, int], ...]]
+    """
+    order, positions, bounds, no_epoch = plan
+    count = keys.num_rows
+    flags = np.zeros(count, dtype=bool)
+    if root is None or not count:
+        return flags, ()
+    files_of = dict(named)
+    # function-local and read-only: how many epochs name each file (a commit of several records names one file: its
+    # changes are applied once, by the merge)
+    naming = Counter(name for _, name in named)
+    # each key's last epoch in the pass (its index in order); a key no epoch orders never
+    last = np.full(count, -1, dtype=np.int64)
+    for at in range(len(order)):
+        last[positions[int(bounds[at]) : int(bounds[at + 1])]] = at
+    last[np.asarray(no_epoch, dtype=bool)] = -1
+    index = HeldDeltaRows(key, keys, {}, instants=instants)
+    found: list[tuple[str, tuple[int, int, int, int, int, bytes] | None, int]] = []
+    for at, epoch in enumerate(order):
+        name = files_of.get(epoch)
+        if name is None or naming[name] != 1:
+            continue
+        try:
+            delta, checked = read_delta_table_checked(Path(root) / name, table=table)
+        except FileNotFoundError, DeltaFileUnreadableError:
+            # NOSILENT: the merge reads it again and answers the wait it is (decision 29), counted and logged there
+            continue
+        if not delta.whole_rows(columns):
+            continue
+        mine = index.positions_of(delta.rows.select(list(key)))
+        if (mine < 0).any() or not (last[mine] == at).all():
+            # a key it holds that this pass does not take at it, or that a later epoch changes again: merged
+            continue
+        flags[mine] = True
+        found.append((name, None if checked is None else checked.as_plain(), int(delta.rows.num_rows)))
+    return flags, tuple(found)
+
+
+def as_is_job(
+    table: str,
+    key: tuple[str, ...],
+    instants: frozenset[str],
+    columns: tuple[str, ...],
+    keys: bytes,
+    plan: tuple[tuple[str, ...], bytes, bytes, bytes],
+    named: tuple[tuple[str, str], ...],
+    root: str | None,
+) -> tuple[bytes, tuple[tuple[str, tuple[int, int, int, int, int, bytes] | None, int], ...]]:
+    """:func:`as_is_of`: the worker's job (the files read and checked here, off the volume).
+
+    :return: the keys' flags, bool bytes; the files applied as they are
+    :rtype: tuple[bytes, tuple[tuple[str, tuple | None, int], ...]]
+    """
+    _one_cpu()
+    flags, found = as_is_of(table, key, instants, columns, from_ipc(keys), epoch_plan_answer(plan), named, root)
+    return _flags(flags), found
+
+
+def as_is_answer(
+    answer: tuple[bytes, tuple[tuple[str, tuple[int, int, int, int, int, bytes] | None, int], ...]],
+) -> tuple[Any, tuple[tuple[str, tuple[int, int, int, int, int, bytes] | None, int], ...]]:
+    """:func:`as_is_job`'s answer read back: the keys' flags as numpy, and the files."""
+    flags, found = answer
+    return _unflags(flags), found
 
 
 def merged_job(
@@ -1203,8 +1317,10 @@ def merged_job(
     named: tuple[tuple[str, str], ...],
     whys: tuple[tuple[str, str], ...],
     root: str | None,
+    excluded: bytes = b"",
 ) -> tuple[tuple[str, str, str, str] | None, bytes, bytes, bytes, tuple[tuple[str, int, tuple[str, ...]], ...], int]:
-    """:func:`_merged_of`: the worker's job. The files are read here, off the volume, as the merge needs them.
+    """:func:`_merged_of`: the worker's job. The files are read here, off the volume, as the merge needs them; the keys
+    ``excluded`` flags (:func:`as_is_job`'s) are neither merged nor answered.
 
     :param table: the table
     :ptype table: str
@@ -1231,7 +1347,16 @@ def merged_job(
     """
     _one_cpu()
     wait, rows, at, from_l3, fell_back, applied = _merged_of(
-        table, key, instants, from_ipc(keys), from_ipc(held), epoch_plan_answer(plan), named, whys, root
+        table,
+        key,
+        instants,
+        from_ipc(keys),
+        from_ipc(held),
+        epoch_plan_answer(plan),
+        named,
+        whys,
+        root,
+        _unflags(excluded),
     )
     if wait is not None:
         return wait, b"", b"", b"", (), 0
@@ -1737,8 +1862,8 @@ def heard_scope_counts(columns: Sequence[tuple[str, Any]]) -> tuple[tuple[str, i
 
 
 def heard_split(
-    prefix: str, column: str, batches: Sequence[Any], deferred: Collection[str]
-) -> tuple[tuple[Any, ...], tuple[Any, ...]]:
+    prefix: str, column: str, batches: Sequence[Any], deferred: Collection[str], cut: str | None = None, room: int = 0
+) -> tuple[tuple[Any, ...], tuple[Any, ...], int]:
     """a table's batches heard split by scope: those of no ``deferred`` scope, and those of one, each batch kept as it
     is (a reference, nothing copied) when its keys are all of one side, and cut in two only when they are not. Arrow
     throughout, so a thread runs it with the interpreter lock mostly released.
@@ -1749,6 +1874,11 @@ def heard_split(
     left (1.0 s at the last pass, 4.2 s at the first) and was 111 s of the 130 s start. Split here, a pass takes only its
     own states' keys.
 
+    ``cut`` is a scope larger than the pass's room alone, taken in slices: its first ``room`` keys heard (in the order
+    heard, oldest first) are taken, the rest held back like a deferred scope's. Why (start on 0.96.3, 2026-12-02): taken
+    whole, one state's 740k keys were one pass against a bound of 250,000, and the copy worker reached 1.19-1.76 GB
+    against its 1 GiB limit. The owner's rule: segments by size, not by state.
+
     :param prefix: the scope's prefix (``state:``)
     :ptype prefix: str
     :param column: the key column naming the scope
@@ -1757,16 +1887,33 @@ def heard_split(
     :ptype batches: Sequence[pyarrow.Table]
     :param deferred: the scopes held back
     :ptype deferred: Collection[str]
-    :return: the batches to take, and those held back, each in the order heard
-    :rtype: tuple[tuple[pyarrow.Table, ...], tuple[pyarrow.Table, ...]]
+    :param cut: the scope taken in a slice; None for none
+    :ptype cut: str | None
+    :param room: how many of ``cut``'s keys heard to take
+    :ptype room: int
+    :return: the batches to take, those held back, each in the order heard, and how many of ``cut``'s keys were taken
+    :rtype: tuple[tuple[pyarrow.Table, ...], tuple[pyarrow.Table, ...], int]
     """
     held_back = pa.array(sorted(deferred), pa.string())
+    sliced = pa.array([cut] if cut is not None else [], pa.string())
+    left = room
+    took = 0
     take: list[Any] = []  # function-local: references to the batches
     keep: list[Any] = []  # function-local: references to the batches
     for batch in batches:
         if not batch.num_rows:
             continue
-        mask = pc.is_in(_scope_texts(prefix, batch.column(column)), value_set=held_back)
+        scopes = _scope_texts(prefix, batch.column(column))
+        mask = pc.is_in(scopes, value_set=held_back)
+        if cut is not None:
+            of_cut = pc.is_in(scopes, value_set=sliced)
+            # the cut scope's keys past the room left are held back: a running count of its keys in this batch
+            counted = pc.cumulative_sum(pc.cast(of_cut, pa.int64()))
+            past = pc.and_(of_cut, pc.greater(counted, left))
+            here = int(pc.sum(of_cut).as_py() or 0)
+            took += min(here, left)
+            left = max(left - here, 0)
+            mask = pc.or_(mask, past)
         kept = int(pc.sum(mask).as_py() or 0)
         if kept == 0:
             take.append(batch)
@@ -1775,7 +1922,7 @@ def heard_split(
         else:
             take.append(batch.filter(pc.invert(mask)))
             keep.append(batch.filter(mask))
-    return tuple(take), tuple(keep)
+    return tuple(take), tuple(keep), took
 
 
 def heard_scopes_job(prefix: str, column: bytes) -> tuple[str, ...]:

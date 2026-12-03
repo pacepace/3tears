@@ -5,6 +5,14 @@
      reverses an earlier one is a new entry naming the one it replaces. Plain prose; nothing
      parses this file. -->
 
+**2026-12-03** (derived, not newly given). Whether 0.97.0 keeps a copy's read of the old whole-table record
+(`legacy_whole_record`), which #1395 left open when it kept develop's contract step. Derived from the owner's
+rolling-upgrade ruling of 2026-11-12 (`rolling_upgrade`: a release reads what the release before it writes, during a
+roll): a hub older than 0.96.4 still announces a migration as the whole-table record naming no reach, so a 0.97.0 copy
+must read it as 0.96.x does. The read stays until 0.98.0: the copy follower's re-read and its rolling_upgrade
+declarations (`until="0.98.0"`) in `copy_follower.py`, `copy_checkpoint.py`, `copy_stages.py` and `cache/duckdb.py`, and
+the registry's `whole_record` drop. Lands on `merge/main-0.96.5-into-develop`.
+
 **2026-12-02.** On the flaky timing and speed tests (#1374), asked whether to keep waiving them case by case: "No fix
 them i am tired of this bleeding. We have to stop the flaky timing tests. So fix the ones causing you issues". So no
 more waivers for these: each test keeps the property it proves and measures it in a way a host's load cannot move. On
