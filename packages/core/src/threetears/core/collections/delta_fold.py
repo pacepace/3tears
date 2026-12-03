@@ -197,7 +197,7 @@ from threetears.core.collections.delta_files import (
 )
 from threetears.core.collections.complete_copy import DEFAULT_PAGE_SIZE
 from threetears.core.collections.delta_copy_beats import CopyPositionsReader
-from threetears.core.collections.copy_follower import typed_text
+from threetears.core.collections.copy_follower import RETRY_WAITS, typed_text
 from threetears.core.collections.copy_parts import PartRule
 from threetears.core.collections.shared_copy import AppliedTables, ColumnHooks
 from threetears.core.ddl.row_epoch import GONE_COLUMN
@@ -255,7 +255,7 @@ log = get_logger(__name__)
 _ROUNDS = counter(
     "delta_fold_rounds_total",
     description="writer fold rounds over tables that opt in to delta files, by outcome; failed rounds keep their files "
-    "for the round the next commit starts",
+    "and are tried again after a doubling wait, or at the next commit",
     label_names=("outcome",),
 )
 
@@ -368,15 +368,8 @@ _QUIET_MOVED = counter(
     label_names=("table",),
 )
 
-#: tables whose queued files were handed to a recovery by key after straight failed rounds (:data:`_FAILED_ROUNDS_CAP`)
-_QUEUE_CAPPED = counter(
-    "delta_fold_queue_capped_total",
-    description="tables whose fold queue was handed to a recovery by key after straight failed rounds, so the queue "
-    "never grows without bound; by table",
-    label_names=("table",),
-)
-
-#: the commits queued for the next round, every table: grows only while rounds fail, until the cap hands them over
+#: the commits queued for the next round, every table: grows only while rounds fail (one entry a commit, a name and a
+#: token, never a row), and falls once a round retried folds them
 _QUEUED = gauge(
     "delta_fold_queued_files",
     description="commits' delta files queued for the writer's next fold round, every table together",
@@ -426,12 +419,16 @@ _FreshWhy = Literal["reset", "schema_change"]
 #: why a table is recovered (decision 28): a record of its epoch log missing, or its log replaced (a new incarnation)
 #: why a table is recovered by key: its log lost (a record missing, or the log replaced), or a commit too big to list
 #: its rows lost its delta file (decision 29: its keys were only in the file)
-_RecoveryWhy = Literal["log_lost", "new_incarnation", "file_lost", "rounds_failed"]
+_RecoveryWhy = Literal["log_lost", "new_incarnation", "file_lost"]
 
-#: straight failed rounds past which the tables whose files they kept queued are recovered by key instead (decision
-#: 28's recovery reads every file the full does not name, so the queue's entries of them are let go): what bounds the
-#: queue when every round fails (a volume refusing writes), never a timer
-_FAILED_ROUNDS_CAP: Final = 3
+#: the wait before a failed fold round is tried again, the same round from the volume with its files kept: doubled
+#: each failure in a row from the first, up to the second (seconds). The copy follower's own pass retry
+#: (:data:`~threetears.core.collections.copy_follower.RETRY_WAITS`, 1 s to 60 s): a fault that clears is folded within
+#: a second, and one that lasts costs a volume-only round a minute, no L3 read. A commit told meanwhile tries at once.
+#: WHY (sweep F11, 2026-12-03): three failed rounds used to hand every queued table to a recovery by key (decision 28),
+#: an L3 read of every change since the full, for a fault of the volume or the worker that the same round answers once
+#: it clears. Only a file the volume no longer has is handed to a recovery (:meth:`DeltaFolds._hand_gone_to_recovery`)
+_ROUND_RETRY_WAITS: Final = RETRY_WAITS
 
 #: the write id a recovery delta's file is named by, after its term and before its unique part:
 #: ``<table>/v<term>-recovery-<hex>.arrow`` (decision 53)
@@ -896,8 +893,10 @@ class DeltaFolds:
         #: (decision 54). A read-only snapshot replaced whole, of the doomed files alone
         self._doomed_epochs: Mapping[str, str] = MappingProxyType({})
         self._round: asyncio.Task[None] | None = None
-        #: fold rounds failed in a row: past :data:`_FAILED_ROUNDS_CAP` their tables are recovered by key
+        #: fold rounds failed in a row: each is tried again after a wait doubling with it (:data:`_ROUND_RETRY_WAITS`)
         self._failed_rounds = 0
+        #: the wait that tries a failed round again (:meth:`_retry_after`); None while no round failed last
+        self._retry_task: asyncio.Task[None] | None = None
         #: the term the running round folds at: a start of a newer term never waits on it (:meth:`start`)
         self._round_term: int | None = None
         self._unfolded_warned: frozenset[str] = frozenset()
@@ -1774,11 +1773,13 @@ class DeltaFolds:
         :return: nothing
         :rtype: None
         """
-        # the quiet passes first: none posts a round once the fold is ending
+        # the quiet passes and a failed round's retry first: none starts a round once the fold is ending
         quiet, self._quiet_task = self._quiet_task, None
-        if quiet is not None:
-            quiet.cancel()
-            await asyncio.wait({quiet})
+        retry, self._retry_task = self._retry_task, None
+        for task in (quiet, retry):
+            if task is not None:
+                task.cancel()
+                await asyncio.wait({task})
         cut = False
         if within is None:
             await self.wait()
@@ -1856,7 +1857,8 @@ class DeltaFolds:
 
     async def _owned_rounds(self) -> None:
         """run rounds while commits are queued, each after the commands posted are applied, the walk of the log a start
-        owes, and any rebuild or recovery owed; a failed round keeps its files and waits for the next commit. Between
+        owes, and any rebuild or recovery owed; a failed round keeps its files and is tried again, the same round, after
+        a doubling wait (:data:`_ROUND_RETRY_WAITS`) or at the next commit, whichever is first. Between
         its last look at the inbox and its return nothing awaits, so a command posted is never left for no one.
 
         :return: nothing
@@ -1930,25 +1932,32 @@ class DeltaFolds:
                 _ROUNDS.labels(outcome="failed").inc()
                 _ROUND_SECONDS.labels(outcome="failed").observe(time.monotonic() - began)
                 self._failed_rounds += 1
+                first, longest = _ROUND_RETRY_WAITS
+                wait = min(longest, first * 2 ** min(self._failed_rounds - 1, 32))
                 log.error(
-                    "a delta fold round failed; its files are kept for the round the next commit starts",
+                    "a delta fold round failed; its files are kept and the same round is tried again after a wait, or "
+                    "at the next commit",
                     extra={
                         "extra_data": {
                             "files": len(taken),
                             "failed_in_a_row": self._failed_rounds,
+                            "retry_seconds": wait,
                             "error": repr(error),
                         }
                     },
                     exc_info=error,
                 )
-                if self._failed_rounds >= _FAILED_ROUNDS_CAP:
-                    self._hand_queue_to_recovery()
+                gone = await self._hand_gone_to_recovery(taken, pending)
+                self._retry(wait)
                 self._drain()
                 self._measure()
-                if self._relearning:
-                    continue  # a start posted meanwhile walks its log and folds now, as it always did
+                if self._relearning or gone:
+                    # a start posted meanwhile walks its log and folds now, as it always did; a table whose file is
+                    # gone is recovered now, and the round of the rest tried at once
+                    continue
                 return
             self._failed_rounds = 0
+            self._retry(None)
             _ROUND_SECONDS.labels(outcome=answer[3]).observe(time.monotonic() - began)
             self._took(answer)
             self._quiet_due = True
@@ -2153,28 +2162,71 @@ class DeltaFolds:
             return False
         return True
 
-    def _hand_queue_to_recovery(self) -> None:
-        """after :data:`_FAILED_ROUNDS_CAP` straight failed rounds, hand each queued table to a recovery by key
-        (decision 28) and let its queued entries go: the recovery reads every delta file of the table the full does not
-        name, so each queued file's change is in it, and the queue no longer grows with every failed round. Counted
-        and logged. A fold not started (no L3 reader to recover with) keeps its queue: only a writer's start makes one.
+    async def _hand_gone_to_recovery(
+        self, taken: Sequence[tuple[str, str, str]], pending: Sequence[_Share]
+    ) -> tuple[str, ...]:
+        """after a failed round, the one fault the same round can never get past: a file it folds that the volume no
+        longer has. Each such file is handed to a recovery by key as a lost file (:meth:`recover_table`'s, decisions
+        28 and 29: its change read from L3 by its record's keys or states, never from the file), and its queue entries
+        and shares let go, so the round of every other file is tried again without it. Any other failure keeps every
+        file for the same round (:data:`_ROUND_RETRY_WAITS`). One existence check a file of the round, in a thread,
+        each opened by its name, never a listing.
 
+        :param taken: the commits the failed round took, put back in the queue
+        :ptype taken: Sequence[tuple[str, str, str]]
+        :param pending: the shares the failed round carried, still held
+        :ptype pending: Sequence[_Share]
+        :return: the files gone, each handed to a recovery
+        :rtype: tuple[str, ...]
+        """
+        epochs = {(table, file): token for table, file, token in taken} | {
+            (share[0], share[2]): share[3] for share in pending
+        }
+        files = sorted({file for _, file in epochs})
+        present = set(await asyncio.to_thread(_present, self.root, files))
+        gone = tuple(file for file in files if file not in present)
+        if not gone:
+            return ()
+        for (table, file), token in sorted(epochs.items()):
+            if file in present or table not in self.tables or table in self._fresh:
+                continue  # a table owed a rebuild reads L3 whole: it holds the gone file's change
+            self._apply_lost(_LostFile(table=table, epoch=token, file=file))
+        lost = frozenset(gone)
+        self._queued = tuple(item for item in self._queued if item[1] not in lost)
+        self._pending = tuple(share for share in self._pending if share[2] not in lost)
+        log.warning(
+            "a failed delta fold round's files are gone from the volume: each is recovered by key as a lost file, and "
+            "the round of the rest is tried again without it",
+            extra={"extra_data": {"files": list(gone[:20]), "count": len(gone)}},
+        )
+        return gone
+
+    def _retry(self, wait: float | None) -> None:
+        """try a failed round again after ``wait`` seconds (:meth:`_retry_after`), or, with None, drop the wait owed:
+        a round folded. A wait owed before is replaced.
+
+        :param wait: the seconds, or None
+        :ptype wait: float | None
         :return: nothing
         :rtype: None
         """
-        if self._reader is None:
-            return
-        tables = sorted({table for table, _, _ in self._queued})
-        for table in tables:
-            _QUEUE_CAPPED.labels(table=table).inc()
-            if table not in self._recover and table not in self._fresh:
-                self._owe_recovery(
-                    table,
-                    "rounds_failed",
-                    detail=f"{self._failed_rounds} fold rounds failed in a row: its queued files are recovered by key",
-                )
-        self._queued = tuple(item for item in self._queued if item[0] not in tables)
-        self._failed_rounds = 0
+        owed, self._retry_task = self._retry_task, None
+        if owed is not None:
+            owed.cancel()
+        if wait is not None:
+            self._retry_task = asyncio.get_running_loop().create_task(self._retry_after(wait), name="delta folds retry")
+
+    async def _retry_after(self, wait: float) -> None:
+        """start the rounds after ``wait`` seconds: the files a failed round kept queued are folded by the same round,
+        from the volume. A round running then (a commit's) carries them already.
+
+        :param wait: the seconds
+        :ptype wait: float
+        :return: nothing
+        :rtype: None
+        """
+        await asyncio.sleep(wait)
+        self._run_rounds()
 
     def _took(self, answer: tuple[Any, ...]) -> None:
         """keep what a round answered, and count and log it.

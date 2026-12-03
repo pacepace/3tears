@@ -2692,14 +2692,32 @@ async def test_a_newer_term_s_start_never_waits_on_this_process_s_round_of_an_ol
     await folds.close()
 
 
-async def test_straight_failed_rounds_hand_their_queue_to_a_recovery_by_key(
+def _any_recovery() -> float:
+    """every recovery of votes published, whatever its why."""
+    return sum(_recoveries(why) for why in ("log_lost", "new_incarnation", "file_lost"))
+
+
+def _failed_rounds() -> float:
+    return REGISTRY.get_sample_value("delta_fold_rounds_total", {"outcome": "failed"}) or 0.0
+
+
+async def _until(done: Any, what: str, *, within: float = 10.0) -> None:
+    """wait, a short sleep at a time, until ``done()``; fail the test past ``within`` seconds."""
+    ends = time.monotonic() + within
+    while not done():
+        assert time.monotonic() < ends, f"not within {within} s: {what}"
+        await asyncio.sleep(0.02)
+
+
+async def test_straight_failed_rounds_keep_their_queue_and_fold_it_once_the_volume_takes_parts_never_a_recovery(
     tmp_path: Path, workers: ProcessWorkers, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """Flips if the fold's queue keeps every file of rounds that all fail (it grows with every commit while the volume
-    refuses parts), or loses their changes: past three straight failures the queued table is owed a recovery by key,
-    its queue let go (the gauge back to zero), and once the volume takes parts again the recovered full is what L3
-    holds, counted as a publish."""
+    """Flips if straight failed fold rounds hand their queued tables to a recovery by key (an L3 read of every change
+    since the full, sweep F11) or lose their changes: the queue keeps every commit's file (the gauge 1, 2, 3), no
+    recovery runs, and once the volume takes parts again the same volume-only round folds them all into the full L3
+    holds, no publish of a rebuild or recovery."""
     _no_whole_read(monkeypatch)
+    monkeypatch.setattr(delta_fold, "_ROUND_RETRY_WAITS", (30.0, 60.0))  # no retry inside the test: commits retry
     schema = _votes_schema()
     _first_full(tmp_path, "votes")
     # two states a commit: no delta can be named as a part, so each round must write one
@@ -2723,25 +2741,119 @@ async def test_straight_failed_rounds_hand_their_queue_to_a_recovery_by_key(
     blocked = tmp_path / ".fulls" / "parts" / "votes"
     blocked.parent.mkdir(parents=True, exist_ok=True)
     blocked.write_bytes(b"not a directory")  # no part can be written: every round fails
-    capped = REGISTRY.get_sample_value("delta_fold_queue_capped_total", {"table": "votes"}) or 0.0
-    before = _recoveries("rounds_failed")
+    before = _any_recovery()
+    failed = _failed_rounds()
+    files = []
     for count, chunk in enumerate(rows[:3], start=1):
         file = writer.save(chunk)
+        files.append(file)
         generations.tokens["votes"] = f"inc:{count}"
         writer.tell(file)
         await folds.wait()
-        assert REGISTRY.get_sample_value("delta_fold_queued_files") == (count if count < 3 else 0)
-    assert not folds.unfolded, "past three straight failures the queue is let go"
-    assert REGISTRY.get_sample_value("delta_fold_queue_capped_total", {"table": "votes"}) == capped + 1
+        assert REGISTRY.get_sample_value("delta_fold_queued_files") == count
+    assert _failed_rounds() == failed + 3
+    assert folds.unfolded == set(files), "three straight failures keep every queued file"
     blocked.unlink()
     published = folds.published
     file = writer.save(rows[3])
     generations.tokens["votes"] = "inc:4"
     writer.tell(file)
     await folds.wait()
-    assert _recoveries("rounds_failed") == before + 1
-    assert folds.published == published + 1
-    assert _held(tmp_path, "votes") == l3.held(), "the recovered full holds every queued change"
+    assert _any_recovery() == before, "a failed round is never swapped for a recovery by key"
+    assert folds.published == published, "no rebuild or recovery published"
+    assert not folds.unfolded
+    assert _held(tmp_path, "votes") == l3.held(), "the volume round folded every queued change"
+    await folds.close()
+
+
+async def test_a_failed_round_is_tried_again_after_a_doubling_wait_with_no_commit_told(
+    tmp_path: Path, workers: ProcessWorkers, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Flips if a failed fold round waits for the next commit to be tried again (a writer whose loads stop leaves its
+    files unfolded for ever), or is tried without a wait (a volume refusing parts spins the worker): with no commit
+    told, the same round fails again and again, each counted, its files kept; once the volume takes parts it folds
+    them, no recovery by key."""
+    _no_whole_read(monkeypatch)
+    monkeypatch.setattr(delta_fold, "_ROUND_RETRY_WAITS", (0.05, 0.2))
+    schema = _votes_schema()
+    _first_full(tmp_path, "votes")
+    rows = [
+        _votes("TX", range(3), 1) + _votes("GA", range(3), 1),
+        _votes("GA", range(3), 2) + _votes("NC", range(2), 2),
+    ]
+    held: dict[tuple[str, int], dict[str, Any]] = {}
+    for chunk in rows:
+        held.update({(row["state"], row["geo_id"]): row for row in chunk})
+    l3 = _KeyedL3(list(held.values()))
+    generations = _Generations({"votes": "inc:0"})
+    folds = DeltaFolds(
+        tmp_path, [FoldedTable.of(schema, scope=_SCOPE)], retention="delete", copies=NO_COPIES, workers=workers
+    )
+    assert await folds.start(l3, generations, changes=_Log(), version=6) == ()
+    writer = _Writer(tmp_path, schema, folds)
+    writer.version = 6
+    blocked = tmp_path / ".fulls" / "parts" / "votes"
+    blocked.parent.mkdir(parents=True, exist_ok=True)
+    blocked.write_bytes(b"not a directory")
+    before = _any_recovery()
+    failed = _failed_rounds()
+    files = []
+    for count, chunk in enumerate(rows, start=1):
+        file = writer.save(chunk)
+        files.append(file)
+        generations.tokens["votes"] = f"inc:{count}"
+        writer.tell(file)
+    began = time.monotonic()
+    await _until(lambda: _failed_rounds() >= failed + 4, "the failed round tried again with no commit told")
+    # four rounds: the first, then waits of 0.05, 0.1 and 0.2 s at least, never back to back
+    assert time.monotonic() - began >= 0.3
+    assert folds.unfolded == set(files), "every retried round keeps its files"
+    assert _any_recovery() == before
+    blocked.unlink()
+    await _until(lambda: not folds.unfolded, "the retried round folded once the volume takes parts")
+    await folds.wait()
+    assert _any_recovery() == before, "a failed round is never swapped for a recovery by key"
+    assert _held(tmp_path, "votes") == l3.held()
+    await folds.close()
+
+
+async def test_a_failed_round_s_file_gone_from_the_volume_is_recovered_by_key_and_the_rest_folded(
+    tmp_path: Path, workers: ProcessWorkers, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Flips if a round that fails because a file it folds is gone from the volume is retried for ever (the volume
+    can never answer it, and every table's fold stops behind it), or loses that file's change: the gone file is
+    handed to a recovery by key as a lost file, its record's state read from L3 by state, after one failed round."""
+    _no_whole_read(monkeypatch)
+    monkeypatch.setattr(delta_fold, "_ROUND_RETRY_WAITS", (30.0, 60.0))
+    schema = _votes_schema()
+    _first_full(tmp_path, "votes")
+    tx, ga = _votes("TX", range(3), 1), _votes("GA", range(3), 1)
+    l3 = _KeyedL3([*tx, *ga])
+    generations = _Generations({"votes": "inc:0"})
+    log = _Log()
+    folds = DeltaFolds(
+        tmp_path, [FoldedTable.of(schema, scope=_SCOPE)], retention="delete", copies=NO_COPIES, workers=workers
+    )
+    assert await folds.start(l3, generations, changes=log, version=6) == ()
+    writer = _Writer(tmp_path, schema, folds)
+    writer.version = 6
+    kept = writer.save(ga)
+    gone = writer.save(tx)
+    log.append("votes", "inc:1", kept)
+    log.records[("votes", "inc:2")] = EpochChange(
+        table="votes", token="inc:2", keys_unknown=True, delta_file=gone, scopes=[EVERY_STATE_NAMED, "state:TX"]
+    )
+    (tmp_path / gone).unlink()  # its commit landed; its file is gone from the volume
+    generations.tokens["votes"] = "inc:2"
+    failed = _failed_rounds()
+    before = _recoveries("file_lost")
+    writer.tell(kept)
+    writer.tell(gone)
+    await folds.wait()
+    assert _failed_rounds() == failed + 1, "one failed round, never retried for ever"
+    assert _recoveries("file_lost") == before + 1
+    assert not folds.unfolded
+    assert _held(tmp_path, "votes") == l3.held(), "the gone file's change read from L3, the rest kept"
     await folds.close()
 
 
