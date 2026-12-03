@@ -9,6 +9,7 @@ hashed about 36 times in one start.
 
 from __future__ import annotations
 
+import dataclasses
 import hashlib
 import os
 from pathlib import Path
@@ -224,3 +225,26 @@ async def test_a_starts_plan_carries_each_parts_identity_to_every_step(
     assert len(hashed) == len(parts), (
         f"{steps} steps over {len(parts)} parts hashed {len(hashed) - len(parts)} more times than once a part"
     )
+
+
+async def test_a_starts_plan_carries_a_part_whose_inode_is_above_the_signed_range(tmp_path: Path) -> None:
+    """Flips if a start's plan or a step's page types a part's inode or device as a signed number: a volume that
+    numbers its files above 2**63 (EFS does) then fails every start's plan with ``OverflowError``, and no replica
+    opens its copy (prod, 2026-12-03). The part's identity reaches its step whole."""
+    part = write_full_part(tmp_path, _TABLE.name, "state:AK", _rows("AK", "1"), "inc:1", key=_KEY)
+    fulls = VolumeFulls(tmp_path, [_TABLE], poll_seconds=0.05)
+    high = 2**64 - 3
+
+    async def part_runs(table: FollowedTable, part: FullPart, path: Path) -> tuple[Any, Any]:
+        assert table.runs is not None
+        plain, found = part_runs_job(str(path), part.rows, tuple(table.key), *table.runs)
+        assert plain is not None and found is not None
+        checked = dataclasses.replace(delta_files.CheckedFile.from_plain(plain), inode=high, device=high - 1)
+        return checked, pa.ipc.open_stream(found).read_all()
+
+    plan = await fulls.part_plan(_TABLE, part, part_runs)
+    assert plan is not None
+    stages: Any = _Stages()
+    await fulls.stage_segment(stages, _TABLE.name, plan.sort_by(START_PLAN_ORDER))
+    identities = {(staged[4].inode, staged[4].device) for staged in stages.staged}
+    assert identities == {(high, high - 1)}
