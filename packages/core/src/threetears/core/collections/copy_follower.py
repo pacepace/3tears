@@ -3218,7 +3218,11 @@ class CopyFollower:
                 # key holds it (_reload_states); else the whole table. Why (sweep C7, 2026-12-03): every refused prefix
                 # reloaded the whole table from the full, though a load's prefix is every row its change wrote
                 self._wait_for_reload(
-                    table, "partition_refused", None, keep=True, scopes=_prefix_states(self._tables[table], (partition,))
+                    table,
+                    "partition_refused",
+                    None,
+                    keep=True,
+                    scopes=_prefix_states(self._tables[table], (partition,)),
                 )
             return
         if self._states[table].full_after is not None:
@@ -6793,8 +6797,12 @@ class CopyFollower:
             # the states the apply wrote: a keyed stage's, by the states its keys' rows are of; a whole read's or a
             # partition's, or a key of no known state, every state of the table
             newest = versions.get(name)
-            whole = name in self._staged_whole or name in partitioned or newest is None
-            if whole or (None in newest and self._tables[name].scope is not None):
+            if (
+                newest is None
+                or name in self._staged_whole
+                or name in partitioned
+                or (None in newest and self._tables[name].scope is not None)
+            ):
                 self._drift_rows_written(name, None)
             else:
                 self._drift_rows_written(name, frozenset(newest))

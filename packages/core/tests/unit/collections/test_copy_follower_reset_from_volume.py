@@ -552,7 +552,8 @@ async def test_a_loads_covered_file_reloads_only_the_states_its_prefixes_name_fr
     await world.started()
     read.clear()
     world.l3.put(_RESET, [("VA", 0, 600), ("VA", 8, 608)])
-    token = world.log._next(_RESET)
+    world.log.count[_RESET] += 1
+    token = f"{world.log.incarnation[_RESET]}:{world.log.count[_RESET]}"
     world.log.records[(_RESET, token)] = EpochChange(
         table=_RESET, token=token, whole_table=True, prefixes=[{"state": "VA"}], delta_file=f"{_RESET}/gone-load.arrow"
     )

@@ -392,7 +392,7 @@ async def test_a_state_no_change_wrote_since_it_was_found_equal_is_not_read_agai
     world = _World(_volume, workers, key)
     await world.started()
     reads: list[str | None] = []
-    real = world.follower._state_read
+    real = world.follower._state_read  # noqa: SLF001 -- counts the check's reads of the copy, one a state
 
     def counted(table: Any, part: Any, keys: Any) -> Any:
         reads.append(part.scope)
