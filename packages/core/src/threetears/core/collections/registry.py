@@ -483,6 +483,11 @@ class DerivedCacheRegistration:
         ``superseded`` would, so the changes the later record brings are never held behind a file it applies itself
         (0.96.4, cobalt prod 2026-12-02: lsf_feed_why's wait for an intent's file counted its own later record's keys,
         and the back fill's next two loads', past the held cap, and reloaded 46 states whole). ``None`` is told nothing
+    :ivar on_file_landed_nothing: called with the file and the epoch when a record names its file unconfirmed and says
+        nothing of its load landed (:meth:`CollectionRegistry._apply_unconfirmed_prefixes`), after ``on_file_read``: a
+        copy applies nothing for it and sends the writer one ask it never waits on (0.96.6's rolling upgrade, the
+        migrate step: a 0.96.5 writer that restarted while the load ran holds the file waiting to be confirmed until a
+        copy asks). ``None`` is told nothing
     """
 
     on_row: Callable[[CacheInvalidationMessage], None]
@@ -495,6 +500,7 @@ class DerivedCacheRegistration:
     on_file_wanted: Callable[[WantedFile], None] | None = None
     on_keys: Callable[[Any, str | None], None] | None = None
     on_file_read: Callable[[str, str], None] | None = None
+    on_file_landed_nothing: Callable[[str, str], None] | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -1417,14 +1423,17 @@ class CollectionRegistry:
 
         A record whose outcome says nothing of the load landed (:attr:`~threetears.core.collections.epoch_change.
         EpochChange.load_outcome`: none committed, no COMMIT in doubt; sweep rows H2 and F1, 2026-12-03) changed no row:
-        nothing is applied, nothing dropped, nothing waited for and the writer is not asked; the volume is not read.
-        A copy still waiting for the same file under the load's intent record is told it is read here
-        (``on_file_read``), so that wait ends too, with no ask. Why: every copy held the load's states and asked the
-        writer every few seconds until it confirmed the file, for a load that wrote nothing (cobalt prod 2026-12-03).
-        The process that saved the file and kept it for this record (``OWN_DELTA_SAVES``) hands it to its fold's
-        orphan sweep here: no record needs its rows, and nothing else would ever delete it (sweep row R2's leak).
+        nothing is applied, nothing dropped and nothing waited for; the volume is not read. A copy still waiting for
+        the same file under the load's intent record is told it is read here (``on_file_read``), so that wait ends
+        too. Why: every copy held the load's states and asked the writer every few seconds until it confirmed the
+        file, for a load that wrote nothing (cobalt prod 2026-12-03). Each copy is then told the record
+        (``on_file_landed_nothing``) and sends the writer one ask it never waits on, for a 0.96.5 writer holding the
+        file waiting to be confirmed (0.96.6's rolling upgrade, the migrate step). The process that saved the file and
+        kept it for this record (``OWN_DELTA_SAVES``) hands it to its fold's deletes here, at the record's epoch: no
+        record of 0.96.6 needs its rows, nothing else would ever delete it (sweep row R2's leak), and a copy older than
+        0.96.6 still waiting for it keeps it until it is past the epoch (decision 54), never the bare orphan sweep.
         The record is kept for this process's fold too (``OWN_DELTA_SAVES.records_landed_nothing``): a writer restarted
-        while the load still ran left the file waiting to be confirmed, which no ask would ever end (``DeltaFolds``).
+        while the load still ran left the file waiting to be confirmed, which an ask may never reach (``DeltaFolds``).
         An outcome absent, not read whole, naming rows committed or a COMMIT in doubt: as above.
 
         :param change: a whole-table record of key prefixes naming its file unconfirmed
@@ -1439,9 +1448,9 @@ class CollectionRegistry:
         outcome = change.load_outcome
         if outcome is not None and outcome.nothing_landed:
             self._tell_file_read(change)
-            # the process that saved the file kept it for this record alone: an orphan now, for its fold's sweep;
-            # and a writer restarted while the load ran lets go of the file its walk left waiting to be confirmed
-            orphaned = OWN_DELTA_SAVES.record_landed_nothing(change.delta_file, epoch=change.token)
+            # the process that saved the file kept it for this record alone: its fold's to delete once every copy is
+            # past this epoch; and a writer restarted while the load ran lets go of the file its walk left waiting
+            held = OWN_DELTA_SAVES.record_landed_nothing(change.delta_file, epoch=change.token)
             _unconfirmed_files_landed_nothing().labels(table=change.table).inc()
             log.warning(
                 "a failed load request's epoch says nothing of it landed: nothing is applied and nothing waits for "
@@ -1451,10 +1460,15 @@ class CollectionRegistry:
                         "table": change.table,
                         "epoch": change.token,
                         "file": change.delta_file,
-                        "orphaned": orphaned,
+                        "held": held,
                     }
                 },
             )
+            # MIGRATE STEP (0.96.6 rolling upgrade; remove once no 0.96.5 writer can run): each copy sends the writer
+            # one ask for the file, never waited on
+            for registration in self._derived_caches.get(change.table, ()):
+                if registration.on_file_landed_nothing is not None:
+                    registration.on_file_landed_nothing(change.delta_file, change.token)
             return True
         reach = await self._file_reach(change)
         if not isinstance(reach, str) and reach.confirmed:
@@ -2147,6 +2161,7 @@ class CollectionRegistry:
         on_file_wanted: Callable[[WantedFile], None] | None = None,
         on_keys: Callable[[Any, str | None], None] | None = None,
         on_file_read: Callable[[str, str], None] | None = None,
+        on_file_landed_nothing: Callable[[str, str], None] | None = None,
     ) -> Callable[[], None]:
         """tell a cache derived from ``table_name`` about each row that changes, and when to drop it all.
 
@@ -2201,6 +2216,9 @@ class CollectionRegistry:
         :param on_file_read: told the file and the epoch when an epoch is applied from its delta file, before anything
             of it (:class:`DerivedCacheRegistration`); ``None`` is told nothing
         :ptype on_file_read: Callable[[str, str], None] | None
+        :param on_file_landed_nothing: told the file and the epoch of a record saying nothing of its load landed, after
+            ``on_file_read`` (:class:`DerivedCacheRegistration`); ``None`` is told nothing
+        :ptype on_file_landed_nothing: Callable[[str, str], None] | None
         :return: a call that removes the registration
         :rtype: Callable[[], None]
         """
@@ -2215,6 +2233,7 @@ class CollectionRegistry:
             on_file_wanted=on_file_wanted,
             on_keys=on_keys,
             on_file_read=on_file_read,
+            on_file_landed_nothing=on_file_landed_nothing,
         )
         self._derived_caches = with_entry(
             self._derived_caches, table_name, (*self._derived_caches.get(table_name, ()), registration)

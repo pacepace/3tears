@@ -65,6 +65,7 @@ from threetears.core.collections.copy_follower import CopyFollower, FollowedTabl
 from threetears.core.testing.published_copy import PublishedCopy  # noqa: E402
 from threetears.core.collections.delta_files import TableDelta, read_delta_file_keys, write_delta_file  # noqa: E402
 from threetears.core.collections.delta_recreate import DeltaRecreator  # noqa: E402
+import threetears.core.collections.delta_recreate as delta_recreate  # noqa: E402
 from threetears.core.collections.epoch_change import (  # noqa: E402
     EVERY_STATE_NAMED,
     ChangedRow,
@@ -2384,9 +2385,9 @@ async def test_a_stopped_load_that_landed_nothing_is_confirmed_empty_with_no_l3_
     """Flips if the writer confirms a stopped load whose record says nothing landed (0 committed, no COMMIT in doubt) by
     reading the request's keys from L3 (cobalt prod 2026-12-03: every key of the request read back for 0 rows), if a
     swept file sends the table to a recovery by key, or if the copy applies the request's own rows (L3 never took them).
-    The copy applies nothing, waits for nothing and asks nothing (sweep row H2: every copy held the load's states and
-    asked the writer every few seconds); asked anyway (a copy built before the rule), the writer writes the file again
-    empty and confirmed, reading nothing from L3, and hands it to its fold's deletes at the
+    The copy applies nothing and waits for nothing (sweep row H2: every copy held the load's states and asked the
+    writer every few seconds), sending one ask it never waits on (0.96.6's migrate step for a 0.96.5 writer); the
+    writer writes the file again empty and confirmed, reading nothing from L3, and hands it to its fold's deletes at the
     record's epoch, never to its folding (sweep row R2's leak: told to the fold it raced the sweep, and folded it shares
     no state, so nothing ever deleted it) and never to the bare orphan sweep (a copy built before the rule, asking
     too, reads it after the answer)."""
@@ -2408,7 +2409,8 @@ async def test_a_stopped_load_that_landed_nothing_is_confirmed_empty_with_no_l3_
     assert await follower.catch_up(), "current at once: nothing of the request landed"
     assert not follower.status().waiting_for_file, "nothing waited for"
     await asyncio.sleep(0.05)  # a few of the copy's poll intervals
-    assert answers == [], "the writer is never asked"
+    # 0.96.6: one ask, never waited on (the migrate step for a 0.96.5 writer), answered by the empty confirm
+    assert answers == ["recreated"], "one ask, never sent again"
     assert _waited() == waited
 
     assert writer_l3.statements == 0, "the writer read nothing from L3: nothing of the request landed"
@@ -2419,19 +2421,89 @@ async def test_a_stopped_load_that_landed_nothing_is_confirmed_empty_with_no_l3_
     assert writer_l3.statements == 0
     assert read_delta_file_keys(_volume / file).confirmed
     assert read_delta_file(_volume / file).changes == []
-    assert answers[-1] == "recreated" and folds.told == [], "the fold is never told: the file holds nothing"
+    # 0.96.6: confirmed empty by the copy's one ask already, so the later ask finds it so
+    assert answers[-1] == "present" and folds.told == [], "the fold is never told: the file holds nothing"
     # 0.96.6: the fold's to delete once every copy is past the record, never the bare orphan sweep's
     assert file not in delta_files.OWN_DELTA_SAVES.orphans
     assert (file, stopped) in delta_files.OWN_DELTA_SAVES.take_landed_nothing([_TABLE])
+
+
+class _CountedLog:
+    """the epoch log as the writer reads it: each read of a record or a walk counted."""
+
+    def __init__(self, log: _Log) -> None:
+        self.log = log
+        self.reads = 0
+
+    async def change(self, table_name: str, token: str) -> EpochChange | None:
+        self.reads += 1
+        return await self.log.change(table_name, token)
+
+    async def changes_after(self, table_name: str, after: str, upto: str) -> EpochWalk:
+        self.reads += 1
+        return await self.log.changes_after(table_name, after, upto)
+
+
+async def test_every_copys_one_ask_for_a_load_that_landed_nothing_costs_the_writer_no_l3_and_no_log_read(
+    _volume: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Flips if each copy's one ask for a stopped load whose record says nothing landed (0.96.6: every copy sends one,
+    the migrate step for a 0.96.5 writer) costs the writer a read of L3 or of the epoch log, or writes the file more
+    than once. The writer's own registry heard the record, so it answers from that: the first ask writes the file empty
+    and confirmed, every later one reads only its keys and is answered ``present``."""
+    monkeypatch.setattr(copy_follower, "FILE_POLL_SECONDS", 0.01, raising=False)
+    writes: list[str] = []
+    real_write = delta_files.write_delta_file
+
+    def counted_write(root: Path, delta: TableDelta, write_id: str, **kwargs: Any) -> str:
+        writes.append(write_id)
+        return real_write(root, delta, write_id, **kwargs)
+
+    monkeypatch.setattr(delta_recreate, "write_delta_file", counted_write)
+    recreator: list[DeltaRecreator] = []
+    answers: list[str] = []
+
+    async def recreate(table: str, file: str, epoch: str) -> str:
+        answer = await recreator[0].recreate(table, file, epoch)
+        answers.append(answer)
+        return answer
+
+    world = _world(recreate=recreate)
+    l3, log, lock, _backend, follower = world
+    writer_l3, counted = _writer_l3(l3), _CountedLog(log)
+    followed = FollowedTable(name=_TABLE, key=_KEY, columns=_COLUMNS, scope=("state", "state:"), delta_files=True)
+    recreator.append(DeltaRecreator([followed], writer_l3, counted, page_size=50))
+    await _warmed(world)
+    file = _load_file(_volume, "every_copy", [_row("VA", 100, 1, "new", _LATER)])
+    stopped = await log.advance_with_change(
+        _TABLE, None, prefixes=[{"state": "VA"}], unconfirmed_delta_file=file, unconfirmed_outcome=_NOTHING_LANDED
+    )
+    lock.commit("state:VA")
+
+    assert await follower.catch_up()
+    await asyncio.wait_for(_until(lambda: bool(answers)), timeout=5)
+    # every other copy's one ask, some meeting, some after
+    await asyncio.gather(*(recreate(_TABLE, file, stopped) for _ in range(5)))
+    for _ in range(3):
+        await recreate(_TABLE, file, stopped)
+
+    assert answers == ["recreated"] + ["present"] * 8
+    assert counted.reads == 0, "answered from the record the writer's registry heard, never the log read again"
+    assert writer_l3.statements == 0 and l3.statements == 0
+    assert writes == [Path(file).stem], "written empty once"
+    assert read_delta_file(_volume / file).changes == []
+    delta_files.OWN_DELTA_SAVES.take_landed_nothing([_TABLE])
+    follower.stop()
 
 
 async def test_a_stopped_load_that_landed_nothing_ends_the_wait_for_its_intent_with_no_ask(
     _volume: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """Flips if a copy already waiting for a load's intent record (the hub alive, loading) keeps waiting, or asks the
-    writer to confirm the file, once the hub's own record says the load stopped with nothing landed (sweep row H2,
-    cobalt prod 2026-12-03): the record ends the intent's wait as a later record naming the file does, and changes no
-    row; the copy applies none of the request's rows and reads nothing from L3."""
+    writer to confirm the file from L3, once the hub's own record says the load stopped with nothing landed (sweep row
+    H2, cobalt prod 2026-12-03): the record ends the intent's wait as a later record naming the file does, and changes
+    no row; the copy applies none of the request's rows and reads nothing from L3. Its one ask for the stop (0.96.6's
+    migrate step) is never waited on, and the writer confirms the file empty with no L3 read."""
     monkeypatch.setattr(copy_follower, "FILE_POLL_SECONDS", 0.01, raising=False)
     beats, answers, folds = _Beats(_HUB), list[str](), _Confirmed()
     world, writer_l3, _ = _intent_world(beats, answers, folds)
@@ -2455,8 +2527,11 @@ async def test_a_stopped_load_that_landed_nothing_ends_the_wait_for_its_intent_w
     assert await follower.catch_up()
 
     assert _waited() == waited, "the stopped record is never waited for"
-    assert "recreated" not in answers and not read_delta_file_keys(_volume / file).confirmed, "never confirmed"
+    # 0.96.6: the stop's one ask, never waited on, is answered by the empty confirm: nothing read, nothing folded
+    await asyncio.wait_for(_until(lambda: "recreated" in answers), timeout=5)
+    assert answers.count("recreated") == 1 and read_delta_file(_volume / file).changes == [], "confirmed empty"
     assert folds.told == [] and writer_l3.statements == 0 and l3.statements == 0
+    delta_files.OWN_DELTA_SAVES.take_landed_nothing([_TABLE])
     assert _copy(backend) == held and await _same_now(backend, l3), "nothing of the request's file applied"
 
 

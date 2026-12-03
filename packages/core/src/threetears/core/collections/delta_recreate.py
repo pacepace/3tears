@@ -42,9 +42,10 @@ is answered ``present``; one lost or unreadable (its keys were only in it) goes 
 **A stopped load known to have landed nothing** (``EpochChange.load_outcome``, the hub's outcome beside the unconfirmed
 file; sweep rows H2 and F1, 2026-12-03). When the record says no row committed and no COMMIT was in doubt, there is
 nothing to read: the writer writes the file again under its name empty, marked confirmed, reading nothing from L3 and
-not even the file (one lost or unreadable is no recovery either), and answers ``recreated``; the copies then apply it,
-which changes nothing. Only a copy built before the rule asks (a copy now applies such a record as no change). The fold
-is not told: the file holds nothing to fold, and the writer's fold never waits for
+not even the file (one lost or unreadable is no recovery either), and answers ``recreated``; a copy built before the
+rule then applies it, which changes nothing. A copy of 0.96.6 applies such a record as no change and sends one ask it
+never waits on (``CopyFollower``: the rolling upgrade's migrate step, so a 0.96.5 writer holding the file waiting to
+be confirmed hears of it). The fold is not told: the file holds nothing to fold, and the writer's fold never waits for
 such a file (``DeltaFolds``). The file is handed to the fold's deletes instead
 (``OWN_DELTA_SAVES.wrote_landed_nothing``): deleted, where the fold deletes, only once every copy's position is past
 the record's epoch (decision 54), never by the orphan sweep, which took it with no regard for a copy built before the
@@ -54,6 +55,11 @@ file, 0 rows committed included, was confirmed by reading every key of the reque
 2026-12-03). Any other outcome (rows committed, a COMMIT in doubt) or none (a hub or record before the field) is
 confirmed from L3 as above: the file is sorted by key across the request's files, so which of its rows are the stopped
 file's is not known from it.
+
+Many copies ask for the same such file (one ask each): asks that meet share one flight, and a writer whose registry
+heard the record (``OWN_DELTA_SAVES.records_landed_nothing``) answers from that without reading the epoch log. Each
+ask then costs one read of the file's footer and keys (empty once written), on a thread; the first writes the empty
+file once. Never L3.
 
 **A load's intent record** (``EpochChange.unconfirmed_writer``, Pace's ruling of 2026-11-23). The hub names a load's
 file unconfirmed BEFORE its first commit, beside its own writer beat's key, so a crash after a commit leaves a record
@@ -602,6 +608,13 @@ class DeltaRecreator:
         root = self._root if self._root is not None else delta_files_root()
         if root is None:
             raise _RefusedError("no delta files' directory is mounted on the writer")
+        if (
+            request.file.split("/", 1)[0] == table.name
+            and (request.file, request.epoch) in OWN_DELTA_SAVES.records_landed_nothing
+        ):
+            # this process's registry heard this very record say nothing of the load landed (module docstring): many
+            # copies ask for it once each, answered from that, never the epoch log read again for each
+            return await self._confirm_empty(table, request, root)
         record = await self._changes.change(table.name, request.epoch)
         if record is None:
             # no record names the epoch's file, or its keys: a copy waiting on it is never read around (decision 29),

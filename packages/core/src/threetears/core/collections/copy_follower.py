@@ -2665,6 +2665,9 @@ class CopyFollower:
         #: the task looking for each such table's files and asking the writer for them (it reads the volume and asks,
         #: then hands the owner what it found)
         self._file_tasks: Mapping[str, asyncio.Task[None]] = frozen()
+        #: the one ask in flight for each file of a load whose record says nothing landed (:meth:`_ask_landed_nothing`),
+        #: by file: never waited on, each let go as it ends
+        self._landed_nothing_asks: Mapping[str, asyncio.Task[None]] = frozen()
         self._drift_seconds = _drift_check_seconds(drift_check_seconds)
         #: the copy's one worker process: its drift checks' fingerprints and a pass's key work (copy_key_work)
         self._workers = drift_workers if drift_workers is not None else _COPY_WORKERS
@@ -2836,6 +2839,71 @@ class CopyFollower:
             self._post(_FileReadHeard(table=table, file=file, epoch=epoch))
 
         return read
+
+    def _on_file_landed_nothing(self, table: str) -> Callable[[str, str], None]:
+        def landed_nothing(file: str, epoch: str) -> None:
+            self._ask_landed_nothing(table, file, epoch)
+
+        return landed_nothing
+
+    def _ask_landed_nothing(self, table: str, file: str, epoch: str) -> None:
+        """send the writer one ask for ``file``, a file whose record at ``epoch`` says nothing of its load landed, and
+        never wait on it. The copy applied the record as no change already (the registry's
+        ``_apply_unconfirmed_prefixes``): it holds nothing for it, waits for nothing, stages nothing, and the answer,
+        a failure or no answer at all changes nothing here. Never asked again: no retry, no poll. An ask for the same
+        file still in flight is not sent twice.
+
+        MIGRATE STEP of 0.96.6's rolling upgrade; remove once no 0.96.5 writer can run. Why: a 0.96.5 writer that
+        restarted (or took the lease) while the load ran left the file waiting to be confirmed at its start's walk,
+        and only a copy's ask ends that (its confirm from L3 by key tells its fold). It then listed the file open in
+        every full, never quiet-folded the table, and never marked the states it reaches current, so a copy past its
+        held cap asking for those states never got its full. A 0.96.6 writer answers from what it heard, writing the
+        file empty with no L3 read (``delta_recreate``'s ``_confirm_empty``). The ask rides the copy's one ask path
+        (``recreate``, the ``delta-files`` forward family), counted by its answer on
+        ``copy_follower_delta_file_recreate_requests_total``.
+
+        :param table: the table
+        :ptype table: str
+        :param file: the file, as the record names it
+        :ptype file: str
+        :param epoch: the record's epoch
+        :ptype epoch: str
+        :return: nothing
+        :rtype: None
+        """
+        asks = self._recreate
+        if asks is None or self._status.phase is FollowerPhase.STOPPED:
+            return
+        held = self._landed_nothing_asks.get(file)
+        if held is not None and not held.done():
+            return
+
+        async def ask() -> None:
+            try:
+                answer = await asks(table, file, epoch)
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:  # noqa: BLE001 - one ask, never sent again: the copy holds nothing for it
+                contain(
+                    exc,
+                    log=log,
+                    what="a copy follower's one ask for a file of a load that landed nothing failed; it is not sent "
+                    "again and the copy holds nothing for it",
+                )
+                answer = "failed"
+            _RECREATE_ASKS.labels(table=table, outcome=answer).inc()
+            log.info(
+                "a copy follower asked the writer once for a file of a load that landed nothing; it waits for nothing",
+                extra={"extra_data": {"table": table, "file": file, "epoch": epoch, "answer": answer}},
+            )
+
+        def ended(task: asyncio.Task[None]) -> None:
+            if self._landed_nothing_asks.get(file) is task:
+                self._landed_nothing_asks = without_entry(self._landed_nothing_asks, file)
+
+        task = asyncio.get_running_loop().create_task(ask(), name=f"copy follower one ask for {file}")
+        task.add_done_callback(ended)
+        self._landed_nothing_asks = with_entry(self._landed_nothing_asks, file, task)
 
     def _on_caught_up(self) -> None:
         self._poked.set()
@@ -4983,6 +5051,7 @@ class CopyFollower:
                 on_file_wanted=self._on_file_wanted(name) if self._tables[name].delta_files else None,
                 on_keys=self._on_keys(name),
                 on_file_read=self._on_file_read(name) if self._tables[name].delta_files else None,
+                on_file_landed_nothing=(self._on_file_landed_nothing(name) if self._tables[name].delta_files else None),
             )
             self._removers = (*self._removers, remover)
         if self._stamp_table is not None:
@@ -9033,6 +9102,9 @@ class CopyFollower:
         for task in self._file_tasks.values():
             task.cancel()
         self._file_tasks = frozen()
+        for task in self._landed_nothing_asks.values():
+            task.cancel()
+        self._landed_nothing_asks = frozen()
         self._status.phase = FollowerPhase.STOPPED
 
     # --- reading ---------------------------------------------------------------------------------

@@ -3316,3 +3316,99 @@ async def test_a_staged_file_gone_before_the_apply_forgets_only_its_table(_volum
     assert _OTHER in pending  # its change is read again
     assert _PLAIN not in pending  # its stage is kept
     assert set(_stage_names(_PLAIN)) <= set(copy.staged_stages())
+
+
+# --- 0.96.6's rolling upgrade: a copy of 0.96.6 beside a 0.96.5 writer ------------------------------------------------
+
+#: the outcome a hub records for a load stopped in its first file's first transaction: nothing of it landed
+_LANDED_NOTHING: dict[str, int | None] = {
+    "rows_committed": 0,
+    "whole_files": 0,
+    "stopped_file": 0,
+    "stopped_file_rows": 0,
+    "rows_in_doubt": 0,
+    "not_started_from": 1,
+}
+
+
+class _OldWriter:
+    """a 0.96.5 writer that restarted (or took the lease) while a hub load ran: its start's walk read the load's intent
+    record as the file's newest and left the file waiting to be confirmed (``DeltaFolds._unconfirmed``), which only a
+    copy's ask ends (its confirm from L3 by key tells its fold, ``DeltaFolds.confirmed``); 0.96.5 knows nothing of a
+    record's outcome. While :attr:`unconfirmed` holds the file, every full lists it open and the states it reaches are
+    never marked current. Every ask kept. ``answer``: ``"recreated"`` confirms it; ``"lost"`` never answers (the ask
+    lost on its way); ``"failed"`` raises, as a request the writer refused."""
+
+    def __init__(self, answer: str) -> None:
+        self.answer = answer
+        self.unconfirmed: frozenset[str] = frozenset()
+        self.asks: list[tuple[str, str, str]] = []
+
+    async def __call__(self, table: str, file: str, epoch: str) -> str:
+        self.asks.append((table, file, epoch))
+        if self.answer == "lost":
+            await asyncio.Event().wait()
+        if self.answer == "failed":
+            raise RuntimeError("the writer refused the request")
+        self.unconfirmed = self.unconfirmed - {file}
+        return "recreated"
+
+
+def _stopped_landing_nothing(world: _World, state: str, rows: list[tuple[str, int, int]]) -> tuple[str, str]:
+    """a hub load of ``state`` that stopped with nothing landed: its file saved (every row it sent), then the hub's
+    record of the stop naming the file unconfirmed beside an outcome saying nothing landed; L3 unchanged. The load's
+    intent record came before the copy's position (the writer's walk read it; the copy never waited on it). The file
+    and the stop's epoch."""
+    world.writes += 1
+    delta = TableDelta(name=_RESET, types=_TYPES, key=_KEY)
+    delta.clears([{"state": state}])
+    delta.rows([dict(zip(_NAMES, row, strict=True)) for row in rows], list(_NAMES))
+    file = write_delta_file(world.volume, delta, f"w{world.writes}")
+    world.log.count[_RESET] += 1
+    token = f"{world.log.incarnation[_RESET]}:{world.log.count[_RESET]}"
+    world.log.records[(_RESET, token)] = EpochChange(
+        table=_RESET,
+        token=token,
+        whole_table=True,
+        prefixes=[{"state": state}],
+        delta_file=file,
+        delta_file_unconfirmed=True,
+        unconfirmed_outcome=dict(_LANDED_NOTHING),
+    )
+    world.lock.commit(f"state:{state}")
+    return file, token
+
+
+@pytest.mark.parametrize("answer", ["recreated", "lost", "failed"])
+@pytest.mark.parametrize("shared", [False, True], ids=["duckdb", "worker_backend"])
+async def test_a_copy_sends_an_old_writer_one_ask_for_a_load_that_landed_nothing_and_waits_on_nothing(
+    _volume: Path, shared: bool, answer: str
+) -> None:
+    """Flips if a copy of 0.96.6 never asks the writer for a stopped load whose record says nothing landed (a 0.96.5
+    writer restarted mid-load then holds the file waiting to be confirmed for ever: every full lists it open, the table
+    is never quiet-folded, and a copy past its held cap asking for its states never gets their full), asks more than
+    once, or holds, stages or waits for anything of it. The copy applies the record as no change at once and sends one
+    ask through its one ask path; the answer, a failure, or no answer at all changes nothing in the copy."""
+    writer = _OldWriter(answer)
+    world = _World(_volume, recreate=writer, shared=shared)
+    await world.started()
+    held = world.copy(_RESET)
+    file, stopped = _stopped_landing_nothing(world, "VA", [("VA", 300, 3), ("VA", 301, 4)])
+    writer.unconfirmed = frozenset({file})  # its start's walk, at the intent record
+
+    assert await world.follower.catch_up(), "current at once: nothing of the load landed"
+    for _ in range(500):
+        if writer.asks:
+            break
+        await asyncio.sleep(0.01)
+    for _ in range(10):  # a few of the copy's file polls: no second ask, no retry
+        await asyncio.sleep(0.01)
+    assert await world.follower.catch_up()
+
+    assert writer.asks == [(_RESET, file, stopped)], "one ask, at the stop's epoch"
+    assert writer.unconfirmed == (frozenset() if answer == "recreated" else frozenset({file}))
+    status = world.follower.status()
+    assert not status.waiting_for_file and _RESET not in status.waiting_for_full, "nothing waited for"
+    assert world.copy(_RESET) == held and world.same(), "nothing of the load applied"
+    assert world.l3.statements[_RESET] == 0
+    world.follower.stop()
