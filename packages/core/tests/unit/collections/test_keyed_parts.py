@@ -1,0 +1,594 @@
+"""A true keyed read over a copy's parts in key order (``arrow_keys.rows_at_keys``, ``keyed_parts.keyed_rows``,
+``shared_copy.keyed_version_rows`` and ``keyed_rows_job``), and every writer of a copy's parts saying truthfully
+whether its rows are in key order (``arrow_keys.KEY_ORDER_MARK``).
+
+Why (the reports browser's delta, 2026-12-02): a data change moves a handful of keys, and their rows must be read
+from a night-size copy at the keys' cost. ``CopyQueries.lookup`` hashes every row of the table (5 keys at 1M rows
+read 1M), the apply by key every row of the key's part (~19,600 of one state's). The contracts pinned here are
+counted, never timed: the parts mapped are the asked keys' alone, the key values compared are bounded by the keys'
+``log2`` of the part's rows, the rows taken are the rows found, an unasked column is never read, and a part that does
+not say it is in key order is refused, never sorted.
+"""
+
+from __future__ import annotations
+
+import json
+import math
+from collections.abc import Sequence
+from pathlib import Path
+
+import numpy as np
+import pyarrow as pa
+import pyarrow.compute as pc
+import pyarrow.ipc as ipc
+import pytest
+
+from packages.core.tests.unit.collections import copy_hooks
+from threetears.core.arrow_keys import KEY_ORDER_MARK, PartNotInKeyOrderError, rows_at_keys, rows_found
+from threetears.core.collections.copy_lane import ApplyLane
+from threetears.core.collections.copy_parts import (
+    Locator,
+    PartRule,
+    pack_name,
+    tier_part,
+)
+from threetears.core.collections.copy_reload import ReloadLane
+from threetears.core.collections.delta_files import ORDERED_METADATA
+from threetears.core.collections.keyed_parts import keyed_rows
+from threetears.core.cache.duckdb import StagedChange
+from threetears.core.collections.copy_follower import FollowedTable
+from threetears.core.collections.schema_backed import BIGINT_TYPE, STRING_TYPE, Column
+from threetears.core.collections.shared_copy import (
+    KEYED_READ_TABLES,
+    ROWS,
+    ByCount,
+    ChangePage,
+    MergePolicy,
+    ReloadScope,
+    SharedCopyBackend,
+    held_parts,
+    keyed_rows_job,
+    keyed_version_rows,
+)
+from threetears.core.collections.volume_fulls import (
+    FullTable,
+    VolumeFulls,
+    publish_full_manifest,
+    write_full_part,
+)
+from threetears.core.shared_arrow import SharedArrowPool, SharedArrowStore
+from threetears.core.testing.published_copy import SharedCopy
+
+_KEY = ("state", "county", "precinct")
+SCHEMA = pa.schema(
+    [
+        pa.field("state", pa.string()),
+        pa.field("county", pa.string()),
+        pa.field("precinct", pa.int64()),
+        pa.field("votes", pa.int64()),
+        pa.field("note", pa.string()),
+    ]
+)
+BY_STATE = PartRule("votes", _KEY, scope_column="state")
+_STATES = tuple(f"S{n:02d}" for n in range(51))
+#: the night's size: 1,000,000 rows over 51 state parts
+_ROWS = 1_000_000
+
+
+def _marked(rows: pa.Table, key: Sequence[str] = _KEY) -> pa.Table:
+    """rows in key order, saying so as a copy's writer does."""
+    ordered = rows.sort_by([(column, "ascending") for column in key]).combine_chunks()
+    return ordered.replace_schema_metadata({KEY_ORDER_MARK: json.dumps(list(key)).encode()})
+
+
+def _written(path: Path, rows: pa.Table) -> Path:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with pa.OSFile(str(path), "wb") as sink, ipc.new_file(sink, rows.schema) as writer:
+        writer.write_table(rows)
+    return path
+
+
+def _state_rows(state: str, count: int, start: int = 0) -> pa.Table:
+    at = np.arange(start, start + count, dtype=np.int64)
+    return pa.table(
+        {
+            "state": pa.array(np.full(count, state), pa.string()),
+            "county": pc.utf8_lpad(pc.cast(pa.array(at // 100), pa.string()), 5, "0"),
+            "precinct": pa.array(at % 100, pa.int64()),
+            "votes": pa.array(at, pa.int64()),
+            "note": pc.cast(pa.array(at), pa.string()),
+        },
+        schema=SCHEMA,
+    )
+
+
+def _key(state: str, at: int) -> dict[str, object]:
+    return {"state": state, "county": f"{at // 100:05d}", "precinct": at % 100}
+
+
+def _keys(*named: dict[str, object]) -> pa.Table:
+    return pa.Table.from_pylist(list(named), schema=pa.schema([SCHEMA.field(column) for column in _KEY]))
+
+
+def _bound(asked: dict[str, int], rows: dict[str, int], columns: int) -> int:
+    """the exact bound ``rows_at_keys`` holds to: a part's asked keys, each at most ``ceil(log2(rows + 1))`` probes
+    and one more to see it is the row's, each probe comparing every key column."""
+    return sum(count * (math.ceil(math.log2(rows[part] + 1)) + 1) * columns for part, count in asked.items())
+
+
+@pytest.fixture(scope="module")
+def night(tmp_path_factory: pytest.TempPathFactory) -> dict[str, Path]:
+    """the night's copy as part files: 51 state parts in key order, 1,000,000 rows, each part saying so."""
+    root = tmp_path_factory.mktemp("night")
+    per_state = _ROWS // len(_STATES)
+    parts: dict[str, Path] = {}
+    for at, state in enumerate(_STATES):
+        count = per_state + (1 if at < _ROWS % len(_STATES) else 0)
+        parts[state] = _written(root / f"{state}.arrow", _marked(_state_rows(state, count)))
+    return parts
+
+
+class TestAKeyedReadCostsItsKeys:
+    def test_five_keys_map_their_parts_alone_compare_log_rows_and_take_five(self, night: dict[str, Path]) -> None:
+        """Flips if the read maps a part no asked key is in, hashes or scans a part (1M or ~19,600 rows compared), or
+        takes more rows than it finds: 5 keys over three states of a 1,000,000-row, 51-part copy."""
+        assert sum(ipc.open_file(pa.memory_map(str(path))).read_all().num_rows for path in night.values()) == _ROWS
+        keys = _keys(_key("S03", 7), _key("S03", 15_000), _key("S20", 0), _key("S50", 19_000), _key("S20", 12_345))
+        read = keyed_rows(night, BY_STATE, keys, SCHEMA)
+        part_rows = {state: ipc.open_file(pa.memory_map(str(night[state]))).read_all().num_rows for state in night}
+        asked = {"S03": 2, "S20": 2, "S50": 1}
+        assert read.counts.parts_mapped == len(asked) == 3
+        exact = _bound(asked, part_rows, len(_KEY))
+        assert read.counts.compared <= exact
+        # the brief's bound: 5 keys x 2 x ceil(log2(part rows)) x key columns
+        assert exact <= 5 * 2 * math.ceil(math.log2(max(part_rows.values()))) * len(_KEY)
+        assert read.counts.taken == read.rows.num_rows == 5
+        assert read.absent.num_rows == 0
+        assert sorted(read.rows["votes"].to_pylist()) == [0, 7, 12_345, 15_000, 19_000]
+
+    def test_absent_keys_are_reported_and_a_key_no_part_holds_maps_nothing(self, night: dict[str, Path]) -> None:
+        """Flips if a key a part does not hold is answered, an absent key goes unreported, or a key whose state the
+        copy holds no part of maps a part."""
+        keys = _keys(
+            _key("S01", 5), _key("S01", 99_999), _key("ZZ", 5), {"state": "S02", "county": None, "precinct": 1}
+        )
+        read = keyed_rows(night, BY_STATE, keys, SCHEMA)
+        assert read.counts.parts_mapped == 1
+        assert read.rows["votes"].to_pylist() == [5]
+        assert read.absent.to_pylist() == [
+            _key("S01", 99_999),
+            _key("ZZ", 5),
+            {"state": "S02", "county": None, "precinct": 1},
+        ]
+
+    def test_a_parts_first_and_last_rows_and_keys_past_either_end(self, night: dict[str, Path]) -> None:
+        last = ipc.open_file(pa.memory_map(str(night["S07"]))).read_all().num_rows - 1
+        keys = _keys(_key("S07", 0), _key("S07", last), _key("S07", last + 1))
+        read = keyed_rows(night, BY_STATE, keys, SCHEMA)
+        assert read.rows["votes"].to_pylist() == [0, last]
+        assert read.absent.to_pylist() == [_key("S07", last + 1)]
+        # a key before the part's first row
+        before = _keys({"state": "S07", "county": "", "precinct": 0})
+        assert keyed_rows(night, BY_STATE, before, SCHEMA).absent.num_rows == 1
+
+    def test_a_key_asked_twice_finds_its_row_once(self, night: dict[str, Path]) -> None:
+        read = keyed_rows(night, BY_STATE, _keys(_key("S09", 42), _key("S09", 42), _key("S09", 43)), SCHEMA)
+        assert read.rows["votes"].to_pylist() == [42, 43]
+        assert read.counts.taken == 2 and read.absent.num_rows == 0
+
+    def test_the_answer_equals_the_hash_lookup(self, night: dict[str, Path]) -> None:
+        """the same rows ``arrow_keys.rows_found`` finds over the part, the hash lookup it replaces."""
+        rng = np.random.default_rng(7)
+        picked = sorted({int(at) for at in rng.integers(0, 25_000, 40)})
+        keys = _keys(*(_key("S11", at) for at in picked))
+        part = ipc.open_file(pa.memory_map(str(night["S11"]))).read_all()
+        assert keyed_rows(night, BY_STATE, keys, SCHEMA).rows.equals(rows_found(part, keys, _KEY).select(SCHEMA.names))
+
+
+class TestOnlyTheAskedColumnsAreRead:
+    def test_a_poisoned_column_not_asked_for_is_never_read(self, tmp_path: Path) -> None:
+        """Flips if the read takes a column it was not asked for: ``note``'s offsets run backwards every other value,
+        so a take of it reads outside its values; projected away, the read answers the asked columns alone."""
+        rows = _marked(_state_rows("VA", 1_000))
+        note = rows.column("note").chunk(0)
+        # every other value of negative length: the file's data is whole (its last offset its data's end), each
+        # value's bounds are not
+        size = int(note.buffers()[2].size)
+        offsets = np.where(np.arange(len(note) + 1) % 2 == 0, 0, size).astype(np.int32)
+        offsets[-1] = size
+        poisoned = pa.Array.from_buffers(
+            pa.string(), len(note), [None, pa.py_buffer(offsets.tobytes()), note.buffers()[2]]
+        )
+        with pytest.raises(pa.ArrowInvalid):
+            poisoned.validate(full=True)
+        held = rows.set_column(rows.schema.get_field_index("note"), "note", poisoned)
+        path = _written(tmp_path / "VA.arrow", held.replace_schema_metadata(rows.schema.metadata))
+        read = keyed_rows({"VA": path}, BY_STATE, _keys(_key("VA", 3), _key("VA", 999)), SCHEMA, columns=["votes"])
+        assert read.rows.column_names == ["votes"]
+        assert read.rows["votes"].to_pylist() == [3, 999]
+
+
+class TestTheOrderIsTheWritersWord:
+    def test_a_part_that_does_not_say_it_is_in_key_order_is_refused(self, tmp_path: Path) -> None:
+        rows = _marked(_state_rows("VA", 100))
+        unmarked = _written(tmp_path / "plain.arrow", rows.replace_schema_metadata(None))
+        with pytest.raises(PartNotInKeyOrderError):
+            keyed_rows({"VA": unmarked}, BY_STATE, _keys(_key("VA", 3)), SCHEMA)
+        # a mark for another key says nothing of this one's order
+        other = _written(tmp_path / "other.arrow", rows.replace_schema_metadata({KEY_ORDER_MARK: b'["state"]'}))
+        with pytest.raises(PartNotInKeyOrderError):
+            keyed_rows({"VA": other}, BY_STATE, _keys(_key("VA", 3)), SCHEMA)
+
+    def test_the_mark_is_the_volumes_mark(self) -> None:
+        """the one mark for a full's part, a delta file and a copy's part (held twice: ``arrow_keys`` sits below the
+        collections package)."""
+        assert KEY_ORDER_MARK == ORDERED_METADATA
+
+
+class TestKeyTypesAndShapes:
+    @pytest.mark.parametrize(
+        "values",
+        [
+            pa.array(np.arange(0, 2_000, 2), pa.int64()),
+            pa.array(np.arange(0, 2_000, 2) * 1_000_000, pa.timestamp("us", tz="UTC")),
+            pc.utf8_lpad(pc.cast(pa.array(np.arange(0, 2_000, 2)), pa.string()), 6, "0"),
+            pc.dictionary_encode(pc.utf8_lpad(pc.cast(pa.array(np.arange(0, 2_000, 2)), pa.string()), 6, "0")),
+        ],
+        ids=["int", "timestamp", "text", "dictionary"],
+    )
+    def test_each_key_column_type_is_searched(self, values: pa.Array) -> None:
+        held = pa.table({"k": values, "v": pa.array(np.arange(len(values)))})
+        held = held.replace_schema_metadata({KEY_ORDER_MARK: b'["k"]'})
+        plain = values.dictionary_decode() if pa.types.is_dictionary(values.type) else values
+        asked = pa.table({"k": pa.concat_arrays([plain.slice(0, 1), plain.slice(999, 1), plain.slice(400, 1)])})
+        found = rows_at_keys(held, asked, ["k"])
+        assert found.at.tolist() == [0, 999, 400]
+        assert found.compared <= 3 * (math.ceil(math.log2(len(values) + 1)) + 1)
+
+    def test_a_part_of_several_chunks_is_searched_across_them(self) -> None:
+        """a merged part is a chunk a part merged: the search reads across chunks, never concatenating them."""
+        rows = _marked(_state_rows("VA", 3_000))
+        chunked = pa.Table.from_batches(rows.to_batches(max_chunksize=700)).replace_schema_metadata(
+            rows.schema.metadata
+        )
+        assert chunked.column("county").num_chunks == 5
+        found = rows_at_keys(chunked, _keys(_key("VA", 2_999), _key("VA", 0), _key("VA", 1_400)), _KEY)
+        assert found.at.tolist() == [2_999, 0, 1_400]
+
+    def test_a_tiered_table_reads_the_tier_holding_each_keys_run(self, tmp_path: Path) -> None:
+        """Flips if a per-run table's key maps every tier of its state, not the one whose runs hold its run."""
+        key = ("state", "run_id", "candidate_id")
+        schema = pa.schema(
+            [pa.field("state", pa.string()), pa.field("run_id", pa.int64()), pa.field("candidate_id", pa.int64())]
+        )
+        rule = PartRule("runs", key, scope_column="state", run_column="run_id")
+        parts: dict[str, Path] = {}
+        for first, last in ((1, 10), (11, 20), (21, 21)):
+            runs = np.repeat(np.arange(first, last + 1), 50)
+            rows = pa.table(
+                {
+                    "state": pa.array(np.full(len(runs), "VA"), pa.string()),
+                    "run_id": pa.array(runs, pa.int64()),
+                    "candidate_id": pa.array(np.tile(np.arange(50), last - first + 1), pa.int64()),
+                },
+                schema=schema,
+            )
+            name = tier_part("VA", 0 if first == last else 1, first, last)
+            parts[name] = _written(tmp_path / f"{name}.arrow", _marked(rows, key))
+        asked = pa.Table.from_pylist(
+            [
+                {"state": "VA", "run_id": 15, "candidate_id": 3},
+                {"state": "VA", "run_id": 21, "candidate_id": 49},
+                {"state": "VA", "run_id": 99, "candidate_id": 1},
+            ],
+            schema=schema,
+        )
+        read = keyed_rows(parts, rule, asked, schema)
+        assert read.counts.parts_mapped == 2
+        assert read.rows.to_pylist() == [
+            {"state": "VA", "run_id": 15, "candidate_id": 3},
+            {"state": "VA", "run_id": 21, "candidate_id": 49},
+        ]
+        assert read.absent.to_pylist() == [{"state": "VA", "run_id": 99, "candidate_id": 1}]
+
+    def test_a_table_keyed_without_its_scope_reads_through_its_locator(self, tmp_path: Path) -> None:
+        key = ("office_key", "candidate_id")
+        schema = pa.schema(
+            [pa.field("state", pa.string()), pa.field("office_key", pa.string()), pa.field("candidate_id", pa.int64())]
+        )
+        rule = PartRule("results", key, scope_column="state", locator="office_key")
+        parts: dict[str, Path] = {}
+        locator = Locator()
+        for state, offices in (("VA", ["a", "b"]), ("NC", ["c"])):
+            rows = pa.table(
+                {
+                    "state": pa.array([state] * 20 * len(offices), pa.string()),
+                    "office_key": pa.array([office for office in offices for _ in range(20)], pa.string()),
+                    "candidate_id": pa.array(list(range(20)) * len(offices), pa.int64()),
+                },
+                schema=schema,
+            )
+            parts[state] = _written(tmp_path / f"{state}.arrow", _marked(rows, key))
+            locator = locator.extended(rule, rows)
+        asked = pa.table({"office_key": ["c", "a", "z"], "candidate_id": pa.array([4, 19, 0], pa.int64())})
+        read = keyed_rows(parts, rule, asked, schema, locator=locator)
+        assert read.counts.parts_mapped == 2
+        assert sorted(read.rows["office_key"].to_pylist()) == ["a", "c"]
+        assert read.absent.to_pylist() == [{"office_key": "z", "candidate_id": 0}]
+
+    def test_a_packed_scope_reads_its_pack(self, tmp_path: Path) -> None:
+        pack = pack_name("AK")
+        rows = pa.concat_tables([_state_rows("AK", 30), _state_rows("DE", 30)])
+        parts = {pack: _written(tmp_path / "pack.arrow", _marked(rows))}
+        packs = pa.table({"value": ["AK", "DE"], "part": [pack, pack]})
+        read = keyed_rows(parts, BY_STATE, _keys(_key("DE", 29), _key("AK", 0)), SCHEMA, packs=packs)
+        assert read.counts.parts_mapped == 1
+        assert sorted(read.rows["state"].to_pylist()) == ["AK", "DE"]
+
+
+# -- every writer of a copy's parts says truthfully whether its rows are in key order ---------------------------------
+
+_RUN_KEY = ("state", "run_id", "candidate_id")
+RUN_SCHEMA = pa.schema(
+    [
+        pa.field("state", pa.string()),
+        pa.field("run_id", pa.int64()),
+        pa.field("candidate_id", pa.int64()),
+        pa.field("votes", pa.int64()),
+    ]
+)
+BY_RUN = PartRule("runs", _RUN_KEY, scope_column="state", run_column="run_id")
+
+
+def _run_rows(state: str, run: int, count: int) -> pa.Table:
+    return pa.table(
+        {
+            "state": pa.array([state] * count, pa.string()),
+            "run_id": pa.array(np.full(count, run), pa.int64()),
+            "candidate_id": pa.array(np.arange(count)[::-1].copy(), pa.int64()),
+            "votes": pa.array(np.full(count, run), pa.int64()),
+        },
+        schema=RUN_SCHEMA,
+    )
+
+
+def _marks(store: SharedArrowStore, table: str) -> dict[str, bool]:
+    """each part of the current version's table and whether its file says it is in key order."""
+    current = store.current
+    assert current is not None
+    found: dict[str, bool] = {}
+    for part, path in held_parts(store.root, current.name, table).items():
+        said = (ipc.open_file(pa.memory_map(str(path))).schema.metadata or {}).get(KEY_ORDER_MARK)
+        found[part] = said is not None
+    return found
+
+
+def _ordered(store: SharedArrowStore, table: str, key: Sequence[str]) -> dict[str, bool]:
+    """each part's rows, judged in key order by reading them (what the mark must match)."""
+    current = store.current
+    assert current is not None
+    judged: dict[str, bool] = {}
+    for part, path in held_parts(store.root, current.name, table).items():
+        rows = ipc.open_file(pa.memory_map(str(path))).read_all()
+        judged[part] = rows.equals(rows.sort_by([(column, "ascending") for column in key])) and (
+            rows.num_rows == len(set(zip(*(rows[column].to_pylist() for column in key), strict=True)))
+        )
+    return judged
+
+
+@pytest.fixture
+def store(tmp_path: Path) -> SharedArrowStore:
+    return SharedArrowStore(tmp_path / "shm", max_bytes=4 << 30)
+
+
+def _votes_backend(store: SharedArrowStore, pack_below: int = 0) -> SharedCopyBackend:
+    return SharedCopyBackend(store, {"votes": SCHEMA}, {"votes": BY_STATE}, pack_below=pack_below)
+
+
+def _runs_backend(
+    store: SharedArrowStore, rule: PartRule = BY_RUN, merges: MergePolicy | None = None
+) -> SharedCopyBackend:
+    return SharedCopyBackend(
+        store,
+        {"runs": RUN_SCHEMA},
+        {"runs": rule},
+        merges=copy_hooks.MergesNone() if merges is None else merges,
+        preload=(copy_hooks.__name__,),
+    )
+
+
+def _shuffled(rows: pa.Table) -> pa.Table:
+    return rows.take(pa.array(np.random.default_rng(3).permutation(rows.num_rows)))
+
+
+class TestEveryWriterMarksOrder:
+    async def test_a_changes_apply_marks_the_parts_it_writes(self, store: SharedArrowStore) -> None:
+        """``_Result.write``: the apply of a change (a part's held rows and the change's, put in key order)."""
+        backend = _votes_backend(store)
+        try:
+            await backend.apply([ChangePage(ROWS, "votes", _shuffled(_state_rows("VA", 500)))])
+            await backend.apply([ChangePage(ROWS, "votes", _shuffled(_state_rows("VA", 50, start=1_000)))])
+            assert _marks(store, "votes") == {"VA": True} == _ordered(store, "votes", _KEY)
+        finally:
+            await backend.close()
+
+    async def test_a_whole_change_marks_every_part(self, store: SharedArrowStore) -> None:
+        backend = _votes_backend(store)
+        try:
+            rows = _shuffled(pa.concat_tables([_state_rows(state, 200) for state in ("VA", "NC", "GA")]))
+            await backend.apply([ChangePage(ROWS, "votes", rows)], whole={"votes"})
+            assert _marks(store, "votes") == dict.fromkeys(("GA", "NC", "VA"), True)
+        finally:
+            await backend.close()
+
+    async def test_a_full_loaded_as_it_is_marks_its_parts(self, tmp_path: Path) -> None:
+        """``_loaded_as_is``: a start from the volume's full, its parts mapped and sliced into the copy's parts, each
+        judged as it is written (never the volume's word carried over)."""
+        followed = FollowedTable(
+            name="tallies",
+            key=("state", "geo_id"),
+            columns=(
+                Column(name="state", column_type=STRING_TYPE),
+                Column(name="geo_id", column_type=BIGINT_TYPE),
+                Column(name="votes", column_type=BIGINT_TYPE),
+            ),
+            scope=("state", "state:"),
+            delta_files=True,
+        )
+        root = tmp_path / "volume"
+        parts = []
+        for state in ("NC", "VA"):
+            geo = np.random.default_rng(5).permutation(300)
+            rows = pa.table(
+                {"state": [state] * 300, "geo_id": pa.array(geo, pa.int64()), "votes": pa.array(geo, pa.int64())}
+            )
+            parts.append(write_full_part(root, "tallies", f"state:{state}", rows, "inc:9", key=("state", "geo_id")))
+        manifest = publish_full_manifest(
+            root, term=1, tables={"tallies": FullTable(version="inc:9", parts=tuple(parts))}
+        )
+        shared = await SharedCopy([followed]).started()
+        try:
+
+            async def apply_each(change: StagedChange) -> None:
+                await shared.copy.apply_staged([change])
+
+            await VolumeFulls(root, [followed]).stage(shared.copy, manifest=manifest, apply_each=apply_each)
+            marks = _marks(shared.store, "tallies")
+            assert marks == {"NC": True, "VA": True} == _ordered(shared.store, "tallies", ("state", "geo_id"))
+        finally:
+            await shared.close()
+
+    async def test_a_reload_marks_the_parts_it_stages(self, store: SharedArrowStore) -> None:
+        """the reload's staging (``apply_job`` over no version) and its publish."""
+        backend = _votes_backend(store)
+        lane = ApplyLane(backend)
+        reloads = ReloadLane(backend, lane, preload=(copy_hooks.__name__,))
+        try:
+            await lane.apply(
+                [ChangePage(ROWS, "votes", _state_rows("VA", 100)), ChangePage(ROWS, "votes", _state_rows("NC", 100))]
+            )
+            reload = await reloads.reload(
+                [ChangePage(ROWS, "votes", _shuffled(_state_rows("VA", 80, start=7)))],
+                scopes={"votes": ReloadScope("state", frozenset({"VA"}))},
+            )
+            await reload.done
+            assert _marks(store, "votes") == {"NC": True, "VA": True}
+        finally:
+            await reloads.close()
+            await lane.close()
+            await backend.close()
+
+    async def test_a_tier_merge_marks_its_part_when_its_tiers_ascend(self, store: SharedArrowStore) -> None:
+        """``_merge_job`` (a policy's merge) and its boundary judgement: tiers by run, the key's run before its
+        candidate, merged in run order, are in key order."""
+        backend = _runs_backend(store, merges=ByCount())
+        try:
+            for run in range(1, 13):
+                await backend.apply([ChangePage(ROWS, "runs", _run_rows("VA", run, 40))])
+            merged = await backend.merge()
+            assert merged is not None
+            marks = _marks(store, "runs")
+            assert marks[merged.into] is True
+            assert marks == _ordered(store, "runs", _RUN_KEY)
+        finally:
+            await backend.close()
+
+    async def test_a_tier_merge_whose_tiers_do_not_ascend_says_nothing(self, store: SharedArrowStore) -> None:
+        """the same merge of a table keyed with its run after its candidate: each tier in key order, the merge of
+        them in run order is not, and its part says nothing (the keyed read then refuses it)."""
+        key = ("state", "candidate_id", "run_id")
+        rule = PartRule("runs", key, scope_column="state", run_column="run_id")
+        backend = _runs_backend(store, rule, merges=ByCount())
+        try:
+            for run in range(1, 13):
+                await backend.apply([ChangePage(ROWS, "runs", _run_rows("VA", run, 40))])
+            merged = await backend.merge()
+            assert merged is not None
+            marks = _marks(store, "runs")
+            assert marks[merged.into] is False
+            assert marks == _ordered(store, "runs", key)
+        finally:
+            await backend.close()
+
+    async def test_the_tier_bounds_merge_marks_its_parts(self, store: SharedArrowStore) -> None:
+        """``_bound_job``: a state's tiers past the bound merged on the copy's clock (its policy merging none)."""
+        backend = _runs_backend(store)
+        try:
+            for run in range(1, 30):
+                await backend.apply([ChangePage(ROWS, "runs", _run_rows("VA", run, 10))])
+            merged = await backend.merge()
+            assert merged is not None
+            marks = _marks(store, "runs")
+            assert all(marks.values()) and marks == _ordered(store, "runs", _RUN_KEY)
+        finally:
+            await backend.close()
+
+    async def test_a_recut_marks_its_parts(self, store: SharedArrowStore) -> None:
+        """``_recut``: a table held a part a state, its rule tiered after, cut afresh in tiers by a merge."""
+        backend = _runs_backend(store, PartRule("runs", _RUN_KEY, scope_column="state"))
+        try:
+            rows = pa.concat_tables([_run_rows(state, run, 30) for state in ("VA", "NC") for run in (1, 2, 3)])
+            await backend.apply([ChangePage(ROWS, "runs", _shuffled(rows))])
+            backend.use_rules({"runs": BY_RUN})
+            merged = await backend.merge()
+            assert merged is not None
+            marks = _marks(store, "runs")
+            assert len(marks) > 2 and all(marks.values())
+        finally:
+            await backend.close()
+
+    async def test_a_packing_marks_its_packs(self, store: SharedArrowStore) -> None:
+        """``_pack_job`` and the apply's own packs: small scopes packed together, put in key order as one."""
+        backend = _votes_backend(store, pack_below=1 << 20)
+        try:
+            for state in ("WY", "AK", "DE", "VT"):
+                await backend.apply([ChangePage(ROWS, "votes", _shuffled(_state_rows(state, 20)))])
+            while await backend.merge() is not None:
+                pass
+            marks = _marks(store, "votes")
+            assert any(part.startswith("k.") for part in marks)
+            assert all(marks.values()) and marks == _ordered(store, "votes", _KEY)
+        finally:
+            await backend.close()
+
+
+class TestTheReadOverAVersion:
+    async def test_a_versions_keyed_read_in_a_worker_answers_as_shared_arrow(self, store: SharedArrowStore) -> None:
+        """``keyed_rows_job`` in a pool's worker over a published version: the keys handed, the rows and the absent
+        keys in the result, mapped here; the parts mapped the asked keys' alone."""
+        backend = _votes_backend(store)
+        pool = SharedArrowPool(store, workers=1, private_bytes=1 << 30, name="keyed-read-test")
+        try:
+            await backend.apply(
+                [ChangePage(ROWS, "votes", pa.concat_tables([_state_rows(state, 400) for state in _STATES[:8]]))],
+                whole={"votes"},
+            )
+            current = store.current
+            assert current is not None
+            keys = _keys(_key("S02", 17), _key("S05", 399), _key("S05", 400))
+            direct = keyed_version_rows(store.root, current.name, BY_STATE, keys, columns=["state", "votes"])
+            with store.lease(current.name):
+                done = await pool.run(
+                    keyed_rows_job,
+                    str(store.root),
+                    current.name,
+                    BY_STATE,
+                    ("state", "votes"),
+                    read=False,
+                    tables={KEYED_READ_TABLES[0]: keys},
+                    result_bytes=1 << 20,
+                )
+            assert done.segment is not None
+            try:
+                rows = done.segment.tables[KEYED_READ_TABLES[1]]
+                absent = done.segment.tables[KEYED_READ_TABLES[2]]
+                assert rows.equals(direct.rows)
+                assert rows.to_pylist() == [{"state": "S02", "votes": 17}, {"state": "S05", "votes": 399}]
+                assert absent.to_pylist() == [_key("S05", 400)]
+                assert done.value == direct.counts
+                assert done.value.parts_mapped == 2 and done.value.taken == 2
+            finally:
+                done.segment.close()
+        finally:
+            await pool.close()
+            await backend.close()

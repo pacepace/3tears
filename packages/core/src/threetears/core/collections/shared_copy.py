@@ -161,6 +161,7 @@ from threetears.core.collections.copy_parts import (
     tier_of,
     tier_part,
 )
+from threetears.core.collections.keyed_parts import KeyedCounts, KeyedRows, keyed_rows
 from threetears.core.collections.delta_files import ORDERED_METADATA, checked_volume_body, in_key_order, part_rows_of
 from threetears.core.declared import whole_read
 from threetears.core.frozen_state import EMPTY, frozen
@@ -184,6 +185,7 @@ from threetears.observe.metrics import counter, gauge
 
 __all__ = [
     "INDEX_PREFIXES",
+    "KEYED_READ_TABLES",
     "KEYS",
     "LEAVE",
     "MARK_TABLE",
@@ -213,6 +215,8 @@ __all__ = [
     "apply_job",
     "file_name",
     "held_parts",
+    "keyed_rows_job",
+    "keyed_version_rows",
     "part_files_page",
 ]
 
@@ -272,6 +276,10 @@ _PACKED_PREFIX: Final = "__packed__"
 
 #: the prefixes of the tables a version holds beside the copy's own (a locator, a packs index): no query sees them
 INDEX_PREFIXES: Final = (_LOCATED_PREFIX, _PACKED_PREFIX)
+
+#: the name a keyed read's asked keys are handed to its worker under (:func:`keyed_rows_job`), and the names of its
+#: answer's tables in the job's result: the rows found, then the absent keys
+KEYED_READ_TABLES: Final = ("__keyed_keys", "rows", "absent")
 
 #: the highest level a tier merge names: a tier's name holds its level, and the store takes a part name of 128
 #: characters at most (``copy_parts.tier_part``: a scope's name of 96 and 30 more for levels under 100)
@@ -990,6 +998,96 @@ def held_parts(root: Path | str, version: str, table: str) -> Mapping[str, Path]
     :rtype: Mapping[str, Path]
     """
     return _parts_of(version_files(root, version), table)
+
+
+def keyed_version_rows(
+    root: Path | str,
+    version: str,
+    rule: PartRule,
+    keys: pa.Table,
+    *,
+    columns: Sequence[str] | None = None,
+    casts: Mapping[str, str] = EMPTY,
+) -> KeyedRows:
+    """the rows of ``rule.table`` in ``version`` whose key ``keys`` names, read from the asked keys' parts alone,
+    each searched by key (``keyed_parts.keyed_rows``): the version's manifest read for its file names, the table's
+    packs index and, for a table keyed without its scope column, its locator parts mapped (a row a packed scope, a
+    row a locator value), and no other part. Blocking and CPU: in a worker (:func:`keyed_rows_job`). Hold the version
+    (a lease) while it runs.
+
+    :param root: the store's directory
+    :ptype root: Path | str
+    :param version: the version
+    :ptype version: str
+    :param rule: the table's rule
+    :ptype rule: PartRule
+    :param keys: the asked keys
+    :ptype keys: pa.Table
+    :param columns: the columns answered; None for every column
+    :ptype columns: Sequence[str] | None
+    :param casts: as ``keyed_parts.keyed_rows``
+    :ptype casts: Mapping[str, str]
+    :return: the rows, the absent keys, what the read cost
+    :rtype: KeyedRows
+    :raises LookupError: when the version holds no such table in parts
+    """
+    files = version_files(root, version)
+    table = rule.table
+    schema_file = files.get(file_name(table, ""))
+    if schema_file is None:
+        raise LookupError(f"the copy's version {version} holds no table {table!r} in parts")
+    with pa.memory_map(str(schema_file.path), "r") as source:
+        schema = ipc.open_file(source).schema.remove_metadata()
+    located = rule.locator is not None and rule.scope_column not in keys.column_names
+    return keyed_rows(
+        _parts_of(files, table),
+        rule,
+        keys,
+        schema,
+        columns=columns,
+        locator=_locator_of(files, table) if located else None,
+        packs=_index_of(files, table) if rule.split else None,
+        casts=casts,
+    )
+
+
+def keyed_rows_job(
+    context: JobContext,
+    root: str,
+    version: str,
+    rule: PartRule,
+    columns: tuple[str, ...] | None = None,
+    casts: tuple[tuple[str, str], ...] = (),
+) -> KeyedCounts:
+    """a keyed read in a worker of a ``shared_arrow.SharedArrowPool`` (:func:`keyed_version_rows`): the asked keys
+    handed as ``KEYED_READ_TABLES[0]``, the rows found and the absent keys written into the job's result as
+    ``KEYED_READ_TABLES[1]`` and ``[2]``, which the caller maps (``JobResult.segment``, zero-copy) and closes. Run it with
+    ``read=False`` (it maps the asked keys' parts alone, never the version) while the caller holds a lease on
+    ``version``, and a result slot (``result_bytes`` or ``result_pieces``).
+
+    :param context: the job's handed keys and result slot
+    :ptype context: JobContext
+    :param root: the store's directory
+    :ptype root: str
+    :param version: the version, leased by the caller
+    :ptype version: str
+    :param rule: the table's rule
+    :ptype rule: PartRule
+    :param columns: the columns answered; None for every column
+    :ptype columns: tuple[str, ...] | None
+    :param casts: each key column's SQL type, ``(column, type)`` pairs, as ``keyed_parts.keyed_rows``
+    :ptype casts: tuple[tuple[str, str], ...]
+    :return: what the read cost (the rows are in the result)
+    :rtype: KeyedCounts
+    :raises ValueError: when the job is handed no keys or given no result slot
+    """
+    keys_name, rows_name, absent_name = KEYED_READ_TABLES
+    if context.tables is None or keys_name not in context.tables.tables or context.result is None:
+        raise ValueError("a keyed read is handed its keys and writes into a result slot")
+    read = keyed_version_rows(root, version, rule, context.tables.tables[keys_name], columns=columns, casts=dict(casts))
+    with context.result.writing() as step:
+        step({rows_name: read.rows.combine_chunks(), absent_name: read.absent.combine_chunks()})
+    return read.counts
 
 
 def _parts_of(files: Mapping[str, Any], table: str) -> Mapping[str, Path]:
@@ -1759,6 +1857,76 @@ def _keys_once(ordered: pa.Table, key: Sequence[str]) -> bool:
     return same is None or not pc.any(same).as_py()
 
 
+def _order_marked(rows: pa.Table, key: Sequence[str] | None) -> pa.Table:
+    """a part's rows as written, their schema saying they are in ``key``'s order, each key once
+    (``delta_files.ORDERED_METADATA``, ``arrow_keys.KEY_ORDER_MARK``) exactly when they are; any such mark the rows
+    carried in (a full's part, a delta named as one) is dropped first, so no part says it of rows it does not hold so.
+
+    **Why** (the reports browser's delta, 2026-12-02): a few moved keys are looked up by binary search over a part
+    (``keyed_parts.keyed_rows``), which is right only over rows in key order and refuses a part that does not say so.
+    Judged here, where every part a change, a reload or a pack writes passes (:meth:`_Result.write`), by the one
+    comparison the writer and the load judge order by (``delta_files.in_key_order``), never trusted from the path
+    that made the rows: a pass over the part's key columns, a part's rows a part written, the change's cost (0.21 ms
+    a 20,000-row part of a three-column text and integer key, macOS arm64, 2026-12-02; the rewrite it rides on sorts
+    or copies the same rows).
+
+    :param rows: the part's rows, one chunk a column
+    :ptype rows: pa.Table
+    :param key: the table's key; None for a table of the copy's own (a locator, a packs index), never marked
+    :ptype key: Sequence[str] | None
+    :return: the rows, marked or not
+    :rtype: pa.Table
+    """
+    metadata = {name: value for name, value in (rows.schema.metadata or {}).items() if name != ORDERED_METADATA}
+    if key and in_key_order(rows, key):
+        metadata[ORDERED_METADATA] = json.dumps(list(key)).encode()
+    return rows.replace_schema_metadata(metadata or None)
+
+
+def _merged_marked(
+    merged: pa.RecordBatchReader, files: Mapping[str, Any], table: str, group: Sequence[str], key: Sequence[str]
+) -> pa.RecordBatchReader:
+    """a tier merge's rows as they stream (``shared_arrow.merged_rows``, the group in part-name order), saying they
+    are in key order exactly when they are: every part of the group says so, and each part's last key is less than
+    the next part's first. Read from the parts' files alone: each one's schema and its first and last rows' key
+    columns (mapped, a few pages), never its rows; the merge then streams them once, as before.
+
+    :param merged: the merge's reader
+    :ptype merged: pa.RecordBatchReader
+    :param files: the version's files
+    :ptype files: Mapping[str, Any]
+    :param table: the table
+    :ptype table: str
+    :param group: the parts merged
+    :ptype group: Sequence[str]
+    :param key: the table's key
+    :ptype key: Sequence[str]
+    :return: the reader, its schema marked or not
+    :rtype: pa.RecordBatchReader
+    """
+    ordered = bool(key)
+    ends: list[pa.Table] = []
+    for part in sorted(group):
+        held = _map(files[file_name(table, part)].path)
+        said = (held.schema.metadata or {}).get(ORDERED_METADATA)
+        if said is None or tuple(json.loads(said)) != tuple(key):
+            ordered = False
+            break
+        edges = held.select(list(key))
+        if held.num_rows == 1:
+            ends.append(edges)
+        elif held.num_rows:
+            ends.append(pa.concat_tables([edges.slice(0, 1), edges.slice(held.num_rows - 1, 1)]))
+    if ordered and len(ends) > 1:
+        # each part's first and last keys one after another: in strict order exactly when every boundary between two
+        # parts ascends, each part holding its own keys in order
+        ordered = in_key_order(pa.concat_tables(ends), key)
+    metadata = {name: value for name, value in (merged.schema.metadata or {}).items() if name != ORDERED_METADATA}
+    if ordered:
+        metadata[ORDERED_METADATA] = json.dumps(list(key)).encode()
+    return pa.RecordBatchReader.from_batches(merged.schema.with_metadata(metadata), merged)
+
+
 def _without(held: pa.Table, rows: np.ndarray) -> pa.Table:
     """a part's rows but some, in the part's order."""
     kept = np.ones(held.num_rows, dtype=bool)
@@ -1848,6 +2016,8 @@ class _Result:
     parts: list[tuple[str, str, str | None]]
     #: the version's files the job's writes are made from (``version_files``), each part stamped against its own
     base: Mapping[str, Any] = EMPTY
+    #: each copied table's rule: a part of one is marked in key order when its rows are (:func:`_order_marked`)
+    rules: Mapping[str, PartRule] = EMPTY
     written_bytes: int = 0
     #: each part written and its file's bytes, the last write's
     sizes: dict[tuple[str, str], int] = field(default_factory=dict)
@@ -1873,7 +2043,9 @@ class _Result:
         # one record batch a file: a reader maps each batch as arrays of its own, and letting a version go frees
         # every array (``_MAX_VERSION_FILES``' why); a pack's scopes, concatenated, were a batch a scope
         held = self.base.get(file_name(table, part))
-        wrote = self.step({name: stamped(rows.combine_chunks(), None if held is None else held.path)})
+        rule = self.rules.get(table)
+        marked = _order_marked(rows.combine_chunks(), None if rule is None else rule.key)
+        wrote = self.step({name: stamped(marked, None if held is None else held.path)})
         self.written_bytes += wrote
         self.sizes[(table, part)] = wrote
         self.parts.append((table, part, name))
@@ -3049,7 +3221,7 @@ def _let_go_job(context: JobContext, plan: _LetGoPlan) -> _Outcome:
         pack_target=plan.pack_target,
     )
     with context.result.writing() as step:
-        result = _Result(step, [], files)
+        result = _Result(step, [], files, tables.rules)
         lost = _let_go(tables, files, [(table, _map(Path(path))) for table, path in plan.let_go], result)
         due = _pack_due(tables, files, result)
     parts, _ = _settled_parts(files, (), result.parts)
@@ -3081,7 +3253,7 @@ def _settle_whole_job(context: JobContext, plan: ApplyPlan) -> _Outcome:
     files = version_files(plan.root, version)
     tables = replace(_tables_of(plan), whole=frozenset())
     with context.result.writing() as step:
-        result = _Result(step, [], files)
+        result = _Result(step, [], files, tables.rules)
         applied = AppliedTables(
             root=plan.root,
             version=version,
@@ -3190,7 +3362,7 @@ def apply_job(context: JobContext, plan: ApplyPlan) -> _Outcome:
     with slot.writing() as step:
         # stamped against the version itself, a reloaded table's parts too: a column the reload and the pages over it
         # leave as the version held it keeps the token its readers last saw
-        result = _Result(step, [], base)
+        result = _Result(step, [], base, tables.rules)
         view = _reloaded(tables, base, plan.reloads, result)
         files = view.files
         settled, after = _apply_pages(
@@ -3511,7 +3683,8 @@ def _recut(context: JobContext, plan: _MergePlan, files: Mapping[str, Any], merg
         written: list[tuple[str, str]] = []
         with context.result.writing() as step:
             for at, (part, part_rows) in enumerate(cut.items()):
-                step({f"m{at}": stamped(_in_key_order(part_rows, rule.key).combine_chunks(), None)})
+                ordered = _order_marked(_in_key_order(part_rows, rule.key).combine_chunks(), rule.key)
+                step({f"m{at}": stamped(ordered, None)})
                 written.append((part, f"m{at}"))
         return _MergeOutcome(table=table, written=tuple(written), dropped=tuple(sorted(set(held) - set(cut))))
     return None
@@ -3585,7 +3758,8 @@ def _bound_job(context: JobContext, plan: _MergePlan, files: Mapping[str, Any]) 
                 level = min(max(_level(part) for part in group) + 1, _TOP_LEVEL)
                 into = tier_part(ends[0][0], level, ends[0][2], ends[-1][3])
                 # stamped fresh as it streams (its rows are never held to compare), as a tier merge's
-                step({f"m{at}": stamped(merged_rows(plan.root, context.version.name, table, group)(), None)})
+                merged = merged_rows(plan.root, context.version.name, table, group)()
+                step({f"m{at}": stamped(_merged_marked(merged, files, table, group, rule.key), None)})
                 written.append((into, f"m{at}"))
         return _MergeOutcome(
             table=table, written=tuple(written), dropped=tuple(part for group in groups for part in group)
@@ -3634,7 +3808,10 @@ def _merge_job(context: JobContext, plan: _MergePlan) -> _MergeOutcome | None:
     ends = [tier for tier in (tier_of(group[0]), tier_of(group[-1])) if tier is not None]
     into = tier_part(ends[0][0], level + 1, ends[0][2], ends[-1][3])
     # stamped fresh as it streams (its rows are never held to compare), so the next change to it keeps tokens
-    context.result.write({"m": stamped(merged_rows(plan.root, version, table, group)(), None)})
+    merged = _merged_marked(
+        merged_rows(plan.root, version, table, group)(), files, table, group, frozen(plan.rules)[table].key
+    )
+    context.result.write({"m": stamped(merged, None)})
     return _MergeOutcome(table=table, written=((into, "m"),), dropped=tuple(group))
 
 
@@ -3695,7 +3872,7 @@ def _pack_job(context: JobContext, plan: _MergePlan, files: Mapping[str, Any]) -
             step(
                 {
                     f"m{at}": stamped(
-                        _in_key_order(part_rows, rule.key).combine_chunks(),
+                        _order_marked(_in_key_order(part_rows, rule.key).combine_chunks(), rule.key),
                         None if held_file is None else held_file.path,
                     )
                 }

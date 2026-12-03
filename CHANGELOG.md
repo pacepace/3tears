@@ -6,6 +6,28 @@ packages (bumped in lock-step).
 
 ## Unreleased
 
+### core: a copy's rows of a few keys read by binary search over its parts in key order
+
+**New:** `arrow_keys.rows_at_keys(held, keys, key, casts=...)` finds each asked key's row in a part in key order by
+binary search over its key columns (compound keys lexicographically; text, integer, timestamp and dictionary key
+columns), at most `asked * (ceil(log2(rows + 1)) + 1) * len(key)` key values compared (`KeysAt.compared`), and
+refuses a part that does not say it is in key order (`PartNotInKeyOrderError`, `KEY_ORDER_MARK`, the bytes of
+`delta_files.ORDERED_METADATA`). `arrow_keys.rows_taken` takes rows of the named columns alone.
+`collections.keyed_parts.keyed_rows(parts, rule, keys, schema, columns=..., locator=..., packs=...)` maps only the
+asked keys' parts (by scope, pack, locator, or a per-run table's tier by the key's run) and answers the rows, the
+absent keys and `KeyedCounts(parts_mapped, compared, taken)`; `shared_copy.keyed_version_rows` reads it over a
+published version and `shared_copy.keyed_rows_job` runs it in a pool's worker (keys handed and rows answered as
+shared Arrow under `shared_copy.KEYED_READ_TABLES`). 5 keys over a 1,000,000-row, 51-part copy map 3 parts and
+compare at most 240 key values, where `CopyQueries.lookup` hashes 1,000,000 rows.
+
+**Changed:** every part a copy writes (a change's apply, a whole change, a full loaded as it is, a reload, a let-go,
+a pack, a re-cut, a tier merge) now says in its schema metadata whether its rows are in key order, each key once,
+judged as it is written (a tier merge from its parts' marks and the keys at their boundaries); a mark a full's part
+carried in is never passed on unjudged.
+
+**Consumers:** additive. A copy's parts written before this release carry no mark, and the keyed read refuses them
+until the next change, reload or merge rewrites them; `CopyQueries.lookup` and the apply by key are unchanged.
+
 ### core: a file set's cut keeps an index over its versions' times, in immutable blocks
 
 **New:** as each version goes live, the file-set writer adds `{version, data_time}` to the cut's time index. Every

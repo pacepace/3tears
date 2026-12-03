@@ -662,6 +662,8 @@ module = [
     "threetears.core.collections.copy_parts",
     # and the copy's apply in its worker process: a change's parts rewritten in Arrow, published as shared Arrow
     "threetears.core.collections.shared_copy",
+    # and a keyed read of a copy's parts in key order, by binary search over their key columns
+    "threetears.core.collections.keyed_parts",
     # and queries over the copy in worker processes, answered in shared Arrow
     "threetears.core.collections.copy_queries",
     # and the copy follower's own reads over its copy (lookups and jobs answered in shared Arrow)
@@ -750,6 +752,9 @@ module = [
     "packages.core.tests.unit.collections.copy_hooks",
     "packages.core.tests.unit.collections.test_copy_parts",
     "packages.core.tests.unit.collections.test_shared_copy",
+    "packages.core.tests.unit.collections.test_keyed_parts",
+    "packages.core.tests.unit.collections.test_file_sets_lent",
+    "packages.core.tests.unit.shared_arrow.test_shared_arrow_version_parts",
     "packages.core.tests.unit.collections.test_copy_tier_bound",
     "packages.core.tests.unit.collections.test_copy_apply_peak",
     "packages.core.tests.unit.collections.test_copy_column_tokens",
