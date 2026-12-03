@@ -25,6 +25,13 @@ the caller's own small tables of a page's default view, which the live chain lis
 hand`: written with the interpreter lock released, mapped read-only by the worker), never pickled. The serving process
 only hands and waits; the hand-off is released whichever way the job ends.
 
+**Rows already in shared memory are lent, never copied again.** A caller whose rows are a worker's result it claimed
+(a :class:`~threetears.core.shared_arrow.MappedSegment`) gives them as :class:`SegmentRows`: the writer's worker maps
+the result's own files (:meth:`~threetears.core.shared_arrow.MappedSegment.lend`), so the rows are written once, by
+the worker that made them, and the serving process writes nothing and runs no thread for them. Handed, they were
+copied into a hand-off on a thread first: every written row twice (audit 2026-12-02, the reports pod's browser files).
+Plain tables and lent rows mix in one call; only the plain ones are handed.
+
 **What it answers.** Each call answers the version's record (:class:`FileSetVersion`): the files it wrote and the live
 chain (the newest full and every file after it, and the live version's first view), which :func:`live_files` gives in
 the SDK's ``files`` block shape. Each file has its gzip stored beside it, made in the same job; :func:`file_set_gzip_path`
@@ -47,6 +54,7 @@ from typing import Any, Final
 from threetears.core.collections.file_set_files import (
     DATA_TIME_KEY,
     DELETED_COLUMN,
+    LentRows,
     MergeKind,
     TablePlan,
     file_set_dir,
@@ -60,7 +68,7 @@ from threetears.core.collections.file_set_files import (
     write_file_set_version_job,
 )
 from threetears.core.process_workers import ProcessWorkers
-from threetears.core.shared_arrow import HandedTables, SharedArrowStore
+from threetears.core.shared_arrow import HandedTables, MappedSegment, SharedArrowStore
 
 try:
     import pyarrow as pa
@@ -69,7 +77,15 @@ try:
 except ImportError:  # NOSILENT: the arrow extra is optional; a file set refuses without it, saying so
     _PYARROW = False
 
-__all__ = ["FileSetSpec", "FileSetTable", "FileSetVersion", "FileSetWriter", "file_set_gzip_path", "live_files"]
+__all__ = [
+    "FileSetSpec",
+    "FileSetTable",
+    "FileSetVersion",
+    "FileSetWriter",
+    "SegmentRows",
+    "file_set_gzip_path",
+    "live_files",
+]
 
 #: a bundle's group, by default (the design's: at most 18 catch-up files at one level)
 _FAN_OUT: Final = 10
@@ -77,6 +93,44 @@ _FAN_OUT: Final = 10
 _FULL_SHARE: Final = 0.5
 #: the columns no declared table may carry: the delete marker is the writer's, the most-recent flag the browser's
 _RESERVED: Final = frozenset({DELETED_COLUMN, "most_recent_ind"})
+
+
+@dataclass(frozen=True, slots=True)
+class SegmentRows:
+    """a table's rows given to the writer where they already are: one table of a worker's result the caller claimed
+    (the module's "Rows already in shared memory are lent"). The writer's worker maps the result's file; nothing is
+    copied.
+
+    **Who holds the result.** The caller: it claimed the result and closes it, as ever, and keeps it open until the
+    writer's call returns (the writer checks it is open, and lends it, :meth:`~threetears.core.shared_arrow.
+    MappedSegment.lend`; it never closes it). The writer's worker holds the result's shared lock while it reads, so a
+    caller cancelled mid-write may close the result at once: its files stay until the worker lets go and the first
+    sweep after removes them; a result closed before the worker maps it fails that write, nothing written.
+
+    :ivar segment: the claimed result
+    :ivar table: the table's name in it
+    """
+
+    segment: MappedSegment
+    table: str
+
+    @property
+    def rows(self) -> Any:
+        """the rows as the caller's mapping holds them, for the writer's checks (counts, columns): no row is read.
+
+        :return: the rows
+        :rtype: pyarrow.Table
+        :raises KeyError: when the result holds no such table, or is closed (a closed result holds none)
+        """
+        held = self.segment.tables.get(self.table)
+        if held is None:
+            raise KeyError(f"shared Arrow result {self.segment.name!r} holds no table {self.table!r} (or is closed)")
+        return held
+
+
+def _arrow_of(given: Any) -> Any:
+    """a given table's rows: a ``pyarrow.Table`` as it is, lent rows as their result maps them (for checks only)."""
+    return given.rows if isinstance(given, SegmentRows) else given
 
 
 @dataclass(frozen=True, slots=True)
@@ -265,14 +319,19 @@ class FileSetWriter:
         self._handoff = handoff
 
     async def _run(self, tables: Mapping[str, Any], job: Any, *args: Any) -> FileSetVersion:
+        """``job`` in a worker over ``tables`` (the job's name -> a ``pyarrow.Table`` or :class:`SegmentRows`): the
+        plain tables handed (one hand-off, released whichever way the job ends), the lent ones crossing as their
+        results' names alone (:data:`~threetears.core.collections.file_set_files.LentRows`), never copied."""
+        plain_tables = {name: table for name, table in tables.items() if not isinstance(table, SegmentRows)}
+        lent = _lent({name: table for name, table in tables.items() if isinstance(table, SegmentRows)})
         handed: HandedTables | None = None
-        if tables:
-            handed = await asyncio.to_thread(self._handoff.hand, tables)
+        if plain_tables:
+            handed = await asyncio.to_thread(self._handoff.hand, plain_tables)
         try:
             plain = (
                 None if handed is None else (handed.root, handed.handoff_id, tuple(handed.tables), int(handed.nbytes))
             )
-            raw = await self._workers.run(job, *args, plain)
+            raw = await self._workers.run(job, *args, plain, lent)
         finally:
             if handed is not None:
                 await asyncio.to_thread(self._handoff.release, handed)
@@ -288,8 +347,9 @@ class FileSetWriter:
         :ptype spec: FileSetSpec
         :param version: the version the rows are at, after the live one
         :ptype version: int
-        :param rows: table -> every row (``pyarrow.Table`` of its declared columns)
-        :ptype rows: Mapping[str, pyarrow.Table]
+        :param rows: table -> every row (``pyarrow.Table`` of its declared columns, or :class:`SegmentRows` lent
+            from a claimed result)
+        :ptype rows: Mapping[str, pyarrow.Table | SegmentRows]
         :param data_time: the time of the version's data, aware (held as UTC)
         :ptype data_time: datetime
         :return: the version's record
@@ -329,10 +389,11 @@ class FileSetWriter:
         :ptype spec: FileSetSpec
         :param version: the version, after the live one
         :ptype version: int
-        :param rows: table -> the rows the version wrote (``pyarrow.Table`` of its declared columns)
-        :ptype rows: Mapping[str, pyarrow.Table]
-        :param deletes: table -> the keys it deleted (``pyarrow.Table`` of its key columns)
-        :ptype deletes: Mapping[str, pyarrow.Table]
+        :param rows: table -> the rows the version wrote (``pyarrow.Table`` of its declared columns, or
+            :class:`SegmentRows`)
+        :ptype rows: Mapping[str, pyarrow.Table | SegmentRows]
+        :param deletes: table -> the keys it deleted (``pyarrow.Table`` of its key columns, or :class:`SegmentRows`)
+        :ptype deletes: Mapping[str, pyarrow.Table | SegmentRows]
         :param data_time: the time of the version's data, aware (held as UTC)
         :ptype data_time: datetime
         :return: the version's record
@@ -349,10 +410,10 @@ class FileSetWriter:
             written = rows.get(name)
             deleted = deletes.get(name)
             rows_name = deletes_name = None
-            if written is not None and written.num_rows:
+            if written is not None and _arrow_of(written).num_rows:
                 rows_name = f"r{index}"
                 handed[rows_name] = written
-            if deleted is not None and deleted.num_rows:
+            if deleted is not None and _arrow_of(deleted).num_rows:
                 deletes_name = f"x{index}"
                 handed[deletes_name] = deleted
             if rows_name is not None or deletes_name is not None:
@@ -383,14 +444,14 @@ class FileSetWriter:
         :ptype spec: FileSetSpec
         :param version: the live version
         :ptype version: int
-        :param tables: table -> its rows (``pyarrow.Table``, at least one column, no ``_deleted`` or
-            ``most_recent_ind``)
-        :ptype tables: Mapping[str, pyarrow.Table]
+        :param tables: table -> its rows (``pyarrow.Table``, or :class:`SegmentRows`; at least one column, no
+            ``_deleted`` or ``most_recent_ind``)
+        :ptype tables: Mapping[str, pyarrow.Table | SegmentRows]
         :return: the version's record, the first view in it
         :rtype: FileSetVersion
         :raises LookupError: when the cut has no full yet
         :raises ValueError: when the version is not the live one, or the tables are none or not well formed
-        :raises TypeError: when a table is not a ``pyarrow.Table``
+        :raises TypeError: when a table is not a ``pyarrow.Table`` or :class:`SegmentRows`
         """
         _check_first(spec, tables)
         names = {name: f"v{index}" for index, name in enumerate(sorted(tables))}
@@ -464,10 +525,24 @@ def _check_known(spec: FileSetSpec, tables: Mapping[str, Any]) -> None:
     if unknown:
         raise ValueError(f"file set {spec.set_name}/{spec.cut} declares no table {unknown}")
     for name, table in tables.items():
-        if not isinstance(table, pa.Table):
+        if not isinstance(_arrow_of(table), pa.Table):
             raise TypeError(
-                f"file set {spec.set_name}/{spec.cut}: table {name!r} is given as Arrow rows, a pyarrow Table"
+                f"file set {spec.set_name}/{spec.cut}: table {name!r} is given as Arrow rows, a pyarrow Table or "
+                "SegmentRows"
             )
+
+
+def _lent(tables: Mapping[str, SegmentRows]) -> LentRows:
+    """lent rows as they cross: per result (in slot order), each job name and its table there, the result lent
+    (:meth:`~threetears.core.shared_arrow.MappedSegment.lend`, which refuses a closed one or a table it lacks)."""
+    by_slot: dict[str, tuple[MappedSegment, list[tuple[str, str]]]] = {}
+    for name, given in sorted(tables.items()):
+        by_slot.setdefault(given.segment.name, (given.segment, []))[1].append((name, given.table))
+    crossing = []
+    for slot_id, (segment, names) in sorted(by_slot.items()):
+        lent = segment.lend({table for _, table in names})
+        crossing.append((lent.root, slot_id, tuple(names)))
+    return tuple(crossing)
 
 
 def _check_first(spec: FileSetSpec, tables: Mapping[str, Any]) -> None:
@@ -476,6 +551,7 @@ def _check_first(spec: FileSetSpec, tables: Mapping[str, Any]) -> None:
     for name, table in tables.items():
         if not isinstance(name, str) or not name:
             raise ValueError(f"file set {spec.set_name}/{spec.cut}: a first view's table is named, got {name!r}")
+        table = _arrow_of(table)
         if not isinstance(table, pa.Table):
             raise TypeError(
                 f"file set {spec.set_name}/{spec.cut}: first view table {name!r} is given as Arrow rows, a pyarrow Table"

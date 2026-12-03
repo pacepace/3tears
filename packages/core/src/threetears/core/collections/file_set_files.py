@@ -80,17 +80,18 @@ version; its earlier versions are not in it.
 
 from __future__ import annotations
 
+import contextlib
 import gzip
 import json
 import os
 import re
 import uuid
-from collections.abc import Mapping, Sequence
+from collections.abc import Iterator, Mapping, Sequence
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, Final, Literal
 
-from threetears.core.shared_arrow import HandedTables
+from threetears.core.shared_arrow import HandedTables, SegmentTables
 from threetears.core.utils.atomic_write import atomic_write_sync
 from threetears.observe import get_logger
 
@@ -108,6 +109,7 @@ except ImportError:  # NOSILENT: the arrow extra is optional; a file set refuses
 __all__ = [
     "DATA_TIME_KEY",
     "DELETED_COLUMN",
+    "LentRows",
     "MergeKind",
     "TablePlan",
     "file_set_dir",
@@ -207,6 +209,10 @@ MergeKind = Literal["newest", "sequence"]
 #: a table as it crosses to the worker: name, key columns, merge kind, order column (None for newest), and its
 #: declared schema as IPC bytes
 TablePlan = tuple[str, tuple[str, ...], str, str | None, bytes]
+#: rows lent from claimed worker results, as they cross to the worker: per result, its store's directory, its slot,
+#: and each ``(name the job knows the rows by, the table's name in the result)``
+#: (:class:`~threetears.core.shared_arrow.SegmentTables`; :class:`~threetears.core.collections.file_sets.SegmentRows`)
+LentRows = tuple[tuple[str, str, tuple[tuple[str, str], ...]], ...]
 
 
 def _require_arrow() -> None:
@@ -676,8 +682,26 @@ def _saved(directory: Path, kind: str, start: int, end: int, tables: Mapping[str
     return _entry(kind, start, end, path.stat().st_size, packed.stat().st_size)
 
 
-def _handed(handoff: tuple[str, str, tuple[str, ...], int] | None) -> Any:
-    return None if handoff is None else HandedTables(*handoff).mapped()
+@contextlib.contextmanager
+def _given(handoff: tuple[str, str, tuple[str, ...], int] | None, lent: LentRows) -> Iterator[dict[str, Any]]:
+    """the job's rows by the names it knows them by, mapped read-only where they are: the hand-off's, and each lent
+    result's tables (:class:`~threetears.core.shared_arrow.SegmentTables`: the result's own files, under its shared
+    lock, so rows a worker already wrote are never copied again to reach this one). Every mapping is closed as the
+    block ends, whichever way. Blocking."""
+    mappings: list[Any] = []
+    try:
+        given: dict[str, Any] = {}
+        if handoff is not None:
+            mappings.append(HandedTables(*handoff).mapped())
+            given.update(mappings[-1].tables)
+        for root, slot_id, names in lent:
+            mappings.append(SegmentTables(root, slot_id, tuple(sorted({table for _, table in names}))).mapped())
+            for job_name, table in names:
+                given[job_name] = mappings[-1].tables[table]
+        yield given
+    finally:
+        for mapped in mappings:
+            mapped.close()
 
 
 def _record(
@@ -723,6 +747,7 @@ def write_file_set_full_job(
     plans: tuple[TablePlan, ...],
     tables: tuple[tuple[str, str], ...],
     handoff: tuple[str, str, tuple[str, ...], int] | None,
+    lent: LentRows = (),
 ) -> str:
     """write a full from every row of the set's cut at ``version`` (a cold start, or a reset's clear), its record, and
     move the live chain to it: the full alone. In a worker process
@@ -744,6 +769,8 @@ def write_file_set_full_job(
     :ptype tables: tuple[tuple[str, str], ...]
     :param handoff: the shared-memory hand-off's ``(root, id, tables, bytes)``
     :ptype handoff: tuple | None
+    :param lent: rows lent from claimed results, mapped where they are (:data:`LentRows`)
+    :ptype lent: LentRows
     :return: the version's record, JSON
     :rtype: str
     :raises ValueError: when a newer version is live already
@@ -758,9 +785,7 @@ def write_file_set_full_job(
     if previous is not None and version <= previous:
         raise ValueError(f"file set {set_name}/{cut}: version {version} is not after the live {previous}")
     rules = _rules(plans)
-    mapped = _handed(handoff)
-    try:
-        given = {} if mapped is None else mapped.tables
+    with _given(handoff, lent) as given:
         named = dict(tables)
         rows = {}
         for name, rule in rules.items():
@@ -769,9 +794,6 @@ def write_file_set_full_job(
             typed = typed.take(pa.array(last_rows(typed, rule.key), pa.int64())) if typed.num_rows else typed
             rows[name] = _ordered(typed, rule)
         full = _saved(directory, "full", version, version, rows)
-    finally:
-        if mapped is not None:
-            mapped.close()
     return _finish(directory, _record(version, previous, data_time, [full], [full]))
 
 
@@ -822,6 +844,7 @@ def write_file_set_version_job(
     levels: int,
     full_share: float,
     handoff: tuple[str, str, tuple[str, ...], int] | None,
+    lent: LentRows = (),
 ) -> str:
     """write one version's files: its delta; a bundle when its group fills (and a second-level one when that group
     does); a full when the deltas since the last full reach ``full_share`` of its bytes; then its record, and move the
@@ -851,6 +874,8 @@ def write_file_set_version_job(
     :ptype full_share: float
     :param handoff: the shared-memory hand-off's ``(root, id, tables, bytes)``; None when nothing changed
     :ptype handoff: tuple | None
+    :param lent: rows lent from claimed results, mapped where they are (:data:`LentRows`)
+    :ptype lent: LentRows
     :return: the version's record, JSON
     :rtype: str
     :raises LookupError: when the cut has no full yet (write one first)
@@ -869,9 +894,7 @@ def write_file_set_version_job(
         raise ValueError(f"file set {set_name}/{cut}: version {version} is not after the live {previous}")
     rules = _rules(plans)
     chain: list[dict[str, Any]] = list(live["live"]["files"])
-    mapped = _handed(handoff)
-    try:
-        given = {} if mapped is None else mapped.tables
+    with _given(handoff, lent) as given:
         delta = {}
         for name, rows_name, deletes_name in changes:
             if name not in rules:
@@ -880,9 +903,6 @@ def write_file_set_version_job(
             deletes = None if deletes_name is None else given[deletes_name]
             delta[name] = _ordered(_delta_rows(rows, deletes, rules[name]), rules[name])
         written = [_saved(directory, "d", previous, version, delta)]
-    finally:
-        if mapped is not None:
-            mapped.close()
     chain.append(written[0])
     full = chain[0]
     # a bundle for each level whose group the new file filled: singles since the last bundle, then bundles since the
@@ -926,6 +946,7 @@ def write_file_set_first_job(
     version: int,
     tables: tuple[tuple[str, str], ...],
     handoff: tuple[str, str, tuple[str, ...], int] | None,
+    lent: LentRows = (),
 ) -> str:
     """write the live version's first view (``first/<v>-<v>.arrow``, its gzip beside it) and its record
     (``firsts/<v>.json``), each once: a first view already written for the version stands and is the answer. In a
@@ -946,6 +967,8 @@ def write_file_set_first_job(
     :ptype tables: tuple[tuple[str, str], ...]
     :param handoff: the shared-memory hand-off's ``(root, id, tables, bytes)``
     :ptype handoff: tuple | None
+    :param lent: rows lent from claimed results, mapped where they are (:data:`LentRows`)
+    :ptype lent: LentRows
     :return: the version's record with the first view in it, JSON
     :rtype: str
     :raises LookupError: when the cut has no full yet
@@ -965,14 +988,9 @@ def write_file_set_first_job(
     assert record is not None  # noqa: S101 -- a version's record is written before live.json moves to it
     side = directory / _FIRSTS / f"{version}.json"
     if not side.exists():
-        mapped = _handed(handoff)
-        try:
-            given = {} if mapped is None else mapped.tables
+        with _given(handoff, lent) as given:
             rows = {name: given[handed].combine_chunks() for name, handed in tables}
             entry = _saved(directory, "first", version, version, rows)
-        finally:
-            if mapped is not None:
-                mapped.close()
         body = {"format": _RECORD_FORMAT, "version": str(version), "first": entry}
         _write_once(side, json.dumps(body, sort_keys=True).encode())
     return json.dumps(_with_first(directory, record), sort_keys=True)
