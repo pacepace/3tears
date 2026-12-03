@@ -4,14 +4,16 @@ keeps them.
 
 The contract this pins:
 
-- the prefix is in the commit's delta file as a clear, with the scope its writer named, exactly as a key-prefix delete's
-  is; no statement is sent for it, and L3 is never read for it;
+- the prefix is in the commit's delta file as a clear, with the scope its writer named, applied AFTER the commit's
+  rows (the owner's decision of 2026-12-03): a commit writing two runs of one group drops the older, its own rows under
+  it included, whether it names the prefix before or after them; no statement is sent for it, and L3 is never read
+  for it;
 - the table's epoch record names it apart from what L3 changed (``EpochChange.copy_prefixes``), whole-table by the
   prefixes the commit's own writes of the table reach, beside the commit's file: the record a direct pool's settle
   writes, and on the hub's broker the ``l3.tx.commit`` field the broker records it from (``COPY_PREFIXES_FIELD``);
 - the registry applies such a record from its file, so every copy is told the clear and then the file's keys;
-- refused: a table that does not opt in to delta files, a prefix named after the table's rows, a prefix off the key's
-  lead, a commit naming one of a table it wrote nothing of, and a record carrying one where no reader could apply it.
+- refused: a table that does not opt in to delta files, a prefix off the key's lead, a commit naming one of a table it
+  wrote nothing of, and a record carrying one where no reader could apply it.
 """
 
 from __future__ import annotations
@@ -33,7 +35,15 @@ from threetears.core.backends.broker_generation import (
 )
 from threetears.core.collections import WRITE_GENERATION, CollectionRegistry
 from threetears.core.collections.caller_transaction import CallerTransaction
-from threetears.core.collections.delta_files import DeltaFileRefusedError, read_delta_key_rows
+from threetears.core.collections.delta_files import (
+    DeltaFileRefusedError,
+    TableDelta,
+    fold_delta_tables,
+    read_delta_file_keys,
+    read_delta_key_rows,
+    read_delta_table,
+    write_delta_file,
+)
 from threetears.core.collections.epoch_change import (
     ChangedRow,
     EpochChange,
@@ -46,6 +56,7 @@ from threetears.core.collections.schema_backed import (
     Column,
     TableSchema,
     collection_for_schema,
+    rail_arrow_types,
 )
 from threetears.core.config import DefaultCoreConfig
 from threetears.core.entities.base import BaseEntity
@@ -218,9 +229,8 @@ async def test_a_copy_only_prefix_is_refused_where_no_file_or_record_could_carry
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """Flips if a prefix dropped from the copy only is taken for a table that does not opt in to delta files (no file
-    would clear it), after the table's rows in the transaction (a file's clears apply before its rows, so it would clear
-    them), off the key's lead, or in a commit that writes nothing of the table (its record would name no reach, which
-    every older reader takes as the whole table). Each refusal sends no statement."""
+    would clear it), off the key's lead, or in a commit that writes nothing of the table (its record would name no
+    reach, which every older reader takes as the whole table). Each refusal sends no statement."""
     monkeypatch.setenv("THREETEARS_DELTA_FILES_DIR", str(tmp_path))
     plain, _ = _results(opted_in=False)
     conn = _Conn()
@@ -228,11 +238,6 @@ async def test_a_copy_only_prefix_is_refused_where_no_file_or_record_could_carry
         with pytest.raises(ValueError, match="does not opt in to delta files"):
             transaction.record_copy_only_prefixes(plain, [{"office_key": "VA-S"}])
     results, source = _results()
-    conn = _Conn()
-    with pytest.raises(ValueError, match="cleared after rows"):
-        async with CallerTransaction(conn) as transaction:
-            await results.save_rows(_WRITTEN, conn=conn)
-            transaction.record_copy_only_prefixes(results, [{"office_key": "VA-S"}], scope="VA")
     conn = _Conn()
     with pytest.raises(ValueError, match="not a key prefix"):
         async with CallerTransaction(conn) as transaction:
@@ -372,3 +377,87 @@ async def test_every_copy_hears_the_clear_then_the_rows_the_same_commit_wrote(
     await follower.apply_epoch_change(record)
     assert copy.said == [("cleared", ([{"office_key": "VA-S"}], record.token)), ("keys", (1, record.token))]
     assert transaction.delta_files[_TABLE] == record.delta_file
+
+
+# --- a copy-only clear applies after the commit's rows (the owner's decision of 2026-12-03) ------------------------
+
+#: one group's two runs, written in one commit: the older run (VA-S) and the newer (VA-G)
+_TWO_RUNS = [
+    {"office_key": "VA-S", "candidate": "c1", "join_state_code": "VA", "votes": 1},
+    {"office_key": "VA-G", "candidate": "c9", "join_state_code": "VA", "votes": 3},
+]
+
+
+def _held(rows: list[dict[str, Any]]) -> Any:
+    """a part's rows, typed as the fold holds them."""
+    types = rail_arrow_types(_schema().columns)
+    return pa.Table.from_pylist(rows, schema=pa.schema(list(types.items())))
+
+
+def _keys_of(rows: Any) -> list[tuple[str, str]]:
+    return sorted(zip(rows.column("office_key").to_pylist(), rows.column("candidate").to_pylist(), strict=True))
+
+
+@pytest.mark.parametrize("named", ["before", "after"])
+async def test_a_commit_writing_two_runs_drops_the_older_after_its_rows_wherever_it_names_it(
+    named: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Flips if a commit that writes two runs of one group and drops the older from the copy only (a backfill, a model
+    rebuild: the owner's decision of 2026-12-03) leaves any row of the older run in a copy's or the fold's rows, its own
+    included, or loses a row of the newer; if naming the drop after the rows is refused; if any statement is sent for
+    it; or if the keys reader leaves out the keys under the drop (a failed load's file is confirmed from L3 by them).
+    The file is never staged as it is (its bytes hold the dropped row)."""
+    monkeypatch.setenv("THREETEARS_DELTA_FILES_DIR", str(tmp_path))
+    results, source = _results()
+    conn = _Conn()
+    async with CallerTransaction(conn) as transaction:
+        if named == "before":
+            transaction.record_copy_only_prefixes(results, [{"office_key": "VA-S"}], scope="VA")
+        await results.save_rows(_TWO_RUNS, conn=conn)
+        if named == "after":
+            transaction.record_copy_only_prefixes(results, [{"office_key": "VA-S"}], scope="VA")
+    assert conn.statements and not any(
+        word in statement.upper() for statement in conn.statements for word in ("DELETE", "SELECT")
+    ), "only the rows are sent: nothing is deleted or read for the drop"
+    file = tmp_path / transaction.delta_files[_TABLE]
+    moved = read_delta_key_rows(file, state_column="join_state_code", table=_TABLE)
+    assert _keys_of(moved.rows) == [("VA-G", "c9")], "the older run's row is no moved key: the clear takes it out"
+    assert [row["office_key"] for row in moved.prefixes.to_pylist()] == ["VA-S"]
+    keys = read_delta_file_keys(file, table=_TABLE).keys
+    assert _keys_of(keys) == [("VA-G", "c9"), ("VA-S", "c1")], "every key the file holds, for a confirm from L3"
+    applied = read_delta_table(file, table=_TABLE)
+    assert _keys_of(applied.rows) == [("VA-G", "c9")] and applied.copy_only_rows == 1
+    assert not applied.whole_rows(["office_key", "candidate", "join_state_code", "votes"])
+    # the fold's part: an older row of the dropped run, and another group's, before the commit
+    part = _held(
+        [
+            {"office_key": "VA-S", "candidate": "c0", "join_state_code": "VA", "votes": 7},
+            {"office_key": "VA-T", "candidate": "c2", "join_state_code": "VA", "votes": 2},
+        ]
+    )
+    types = dict(zip(part.schema.names, part.schema.types, strict=True))
+    folded = fold_delta_tables(("office_key", "candidate"), part, [applied], types)
+    assert _keys_of(folded) == [("VA-G", "c9"), ("VA-T", "c2")], "the older run gone, its own row too; the newer in"
+    (record,) = source.changes
+    assert record.copy_prefixes == [{"office_key": "VA-S"}]
+    assert sorted(prefix["office_key"] for prefix in record.prefixes or ()) == ["VA-G", "VA-S"], "the writes' reach"
+
+
+def test_a_clear_that_deleted_from_l3_still_applies_before_the_rows_and_a_copy_only_one_after(tmp_path: Path) -> None:
+    """Flips if the order of a file's two kinds of clear is lost: a clear that deleted from L3 (a key-prefix delete, a
+    load's replace) keeps the rows the same commit wrote after it under the prefix, as L3 does; a copy-only clear takes
+    them out, as every copy must, while L3 keeps them."""
+    types = rail_arrow_types(_schema().columns)
+    rows = [{"office_key": "VA-S", "candidate": "c1", "join_state_code": "VA", "votes": 1}]
+    deleted = TableDelta(name=_TABLE, types=types, key=("office_key", "candidate"), scope_column="join_state_code")
+    deleted.clears([{"office_key": "VA-S"}], scope="VA")
+    deleted.rows(rows, list(types))
+    dropped = TableDelta(name=_TABLE, types=types, key=("office_key", "candidate"), scope_column="join_state_code")
+    dropped.rows(rows, list(types))
+    dropped.copy_clears([{"office_key": "VA-S"}], scope="VA")
+    part = _held([{"office_key": "VA-S", "candidate": "c0", "join_state_code": "VA", "votes": 7}])
+    for delta, write, kept in ((deleted, "w-deleted", [("VA-S", "c1")]), (dropped, "w-dropped", [])):
+        read = read_delta_table(tmp_path / write_delta_file(tmp_path, delta, write), table=_TABLE)
+        assert read.prefixes.num_rows == 1, "both name the one prefix among the file's clears"
+        folded = fold_delta_tables(("office_key", "candidate"), part, [read], types)
+        assert _keys_of(folded) == kept, write

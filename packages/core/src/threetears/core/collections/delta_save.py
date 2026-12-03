@@ -203,6 +203,8 @@ def _planned(deltas: Mapping[str, TableDelta]) -> tuple[tuple[tuple[Any, ...], .
                 tuple(segments),
                 # beside the prefixes: the scope each was cleared in (text or None, a few a commit) and its column
                 (tuple(delta.prefix_scopes), delta.scope_column),
+                # the prefixes dropped from the copy only, applied after the rows, and each one's scope
+                (tuple(tuple(prefix.items()) for prefix in delta.copy_prefixes), tuple(delta.copy_prefix_scopes)),
             )
         )
     return tuple(plans), MappingProxyType(large)
@@ -371,7 +373,7 @@ def save_delta_job(
     mapped = None if handoff is None else HandedTables(*handoff).mapped()
     try:
         handed = {} if mapped is None else mapped.tables
-        for name, key, schema_bytes, defaults, prefixes, segments, (prefix_scopes, scope_column) in plans:
+        for name, key, schema_bytes, defaults, prefixes, segments, (prefix_scopes, scope_column), copied in plans:
             schema = pa_ipc.read_schema(pa.py_buffer(schema_bytes))
             types = {field.name: field.type for field in schema}
             resolved: list[tuple[Any, ...]] = []
@@ -395,6 +397,8 @@ def save_delta_job(
                 write_id,
                 prefix_scopes=prefix_scopes,
                 scope_column=scope_column,
+                copy_prefixes=[dict(prefix) for prefix in copied[0]],
+                copy_prefix_scopes=copied[1],
             )
             saved.append((name, write_table_file(base, name, write_id, table)))
     except BaseException:

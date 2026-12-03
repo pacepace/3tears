@@ -28,7 +28,9 @@ import numpy as np
 import pyarrow as pa
 import pytest
 from threetears.core.arrow_keys import PREFIX_WIDTH
-from threetears.core.collections.delta_files import TableDelta, write_delta_file
+from threetears.core.backends.broker_generation import named_copy_prefixes
+from threetears.core.backends.protocol import DurableStore, FileLoad, LoadFile, LoadResult
+from threetears.core.collections.delta_files import LoadDelta, TableDelta, write_delta_file
 from threetears.core.collections.delta_list import (
     DeltaListPosition,
     append_delta_list_job,
@@ -716,6 +718,137 @@ async def test_a_race_dropped_from_the_copy_only_beside_five_keys_reads_the_chan
         assert _said(table.prefixes) == ({"item_key": _GONE_RACE},)
         assert table.prefix_cuts is not None and table.prefix_cuts.to_pylist() == [_GONE_SCOPE]
         assert _cuts_taking(moved) == [_GONE_SCOPE], "exactly one cut's file takes the drop"
+    finally:
+        _close(moved)
+
+
+class _LoadingStore(DurableStore):
+    """L3 as a load reaches it, keeping each request it is sent and refusing every other way in: a load's drop from the
+    copy only must send nothing of its own."""
+
+    def __init__(self) -> None:
+        self.requests: list[tuple[str, int, dict[str, Any]]] = []
+
+    async def fetch_one(self, table: str, pk: Any, *, conn: Any = None) -> dict[str, Any] | None:
+        raise AssertionError("a load reads no row")
+
+    async def upsert(self, table: str, row: Any, **kwargs: Any) -> int:
+        raise AssertionError("a load upserts no row")
+
+    async def delete(self, table: str, pk: Any, *, conn: Any = None) -> None:
+        raise AssertionError("a load deletes no row")
+
+    async def scan(self, table: str, filters: Any = None) -> list[dict[str, Any]]:
+        raise AssertionError("a load scans nothing")
+
+    def acquire(self) -> Any:
+        raise AssertionError("a load naming no replace opens no transaction")
+
+    async def load_files(self, table: str, files: Sequence[LoadFile], **kwargs: Any) -> LoadResult:
+        self.requests.append((table, sum(file.rows for file in files), named_copy_prefixes()))
+        return LoadResult(
+            row_count=sum(file.rows for file in files),
+            files=tuple(FileLoad(index=index, rows_loaded=file.rows) for index, file in enumerate(files)),
+        )
+
+
+async def test_a_bulk_load_of_five_keys_and_a_drop_reads_the_change_alone_at_night_size(
+    pool: SharedArrowPool,
+    lists: ProcessWorkers,
+    race_night: tuple[_Log, Path],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Flips if a bulk load (``load_files``) of five keys that drops one race from the copy only
+    (``LoadDelta.copy_only_prefixes``, L3 keeping its rows) costs more than the change: at night size (a million rows
+    across 51 scopes), the load sends L3 its one request and nothing else (no delete, no transaction, no read), its
+    record names the drop beside its reach, its one file of 5 key rows is read from one list block, and the drop is
+    carried as the clear in its scope's one cut. Counted, not timed: the reads are the change's, whatever the table."""
+    log, root = race_night
+    monkeypatch.setenv("THREETEARS_DELTA_FILES_DIR", str(root))
+    schema = TableSchema(
+        name=_RACES,
+        primary_key=("item_key",),
+        columns=list(_RACE_COLUMNS),
+        l1_eviction=TEST_L1_TABLE,
+        delta_files=True,
+        delta_scope=_SCOPE,
+    )
+
+    class _Race(BaseEntity):
+        primary_key_field = "item_key"
+
+    source, registry = _CopyDropSource(), CollectionRegistry()
+    registry.set_generation_source(source)
+    base = collection_for_schema(schema, entity_class=_Race)
+    races = type("_Races", (base,), {"write_generation": WRITE_GENERATION})(registry, DefaultCoreConfig(), None)
+    store = _LoadingStore()
+    races.l3_pool = store
+    located = MovedSource(table=_RACES, key=("item_key",), scope_column=_SCOPE, locator="item_key", cuts=_RULE)
+    log.fold(root)
+    start = log.at(log.head())
+    rows = pa.table(
+        {
+            "item_key": pa.array(list(_WRITTEN_RACES), pa.string()),
+            _SCOPE: pa.array(["VA"] * len(_WRITTEN_RACES), pa.string()),
+            "amount": pa.array([1] * len(_WRITTEN_RACES), pa.int64()),
+        }
+    )
+    await races.load_files(
+        [LoadFile(url="https://bucket/races.parquet", rows=rows.num_rows)],
+        columns=["item_key", _SCOPE, "amount"],
+        prefixes=[{"item_key": race} for race in _WRITTEN_RACES],
+        delta=LoadDelta(rows=[rows], copy_only_prefixes=[{"item_key": _GONE_RACE}], copy_only_scope=_GONE_SCOPE),
+    )
+    reach = [{"item_key": race} for race in _WRITTEN_RACES]
+    assert store.requests == [(_RACES, 5, {_RACES: {"copy": [{"item_key": _GONE_RACE}], "reach": reach}})], (
+        "the load's one request, naming the drop; nothing else sent"
+    )
+    (record,) = source.records
+    assert record["copy_prefixes"] == [{"item_key": _GONE_RACE}] and record["prefixes"] == reach
+    log.add(_RACES, **{**record, "part": (0, 1)})
+    moved = await _moved(pool, lists, log, root, [located], {_RACES: start})
+    try:
+        table = moved.tables[_RACES]
+        assert table.verdict is KeysVerdict.KNOWN
+        assert moved.files_read == 1, "the load's one file, not the night's"
+        assert moved.key_rows_read == 5, "the five keys loaded; the drop is no key row, its scope in the file"
+        assert moved.list_blocks_read == 1
+        assert _keys(moved, _RACES, "VA") == sorted((race,) for race in _WRITTEN_RACES)
+        assert _said(table.prefixes) == ({"item_key": _GONE_RACE},)
+        assert table.prefix_cuts is not None and table.prefix_cuts.to_pylist() == [_GONE_SCOPE]
+        assert _cuts_taking(moved) == [_GONE_SCOPE], "exactly one cut's file takes the drop"
+    finally:
+        _close(moved)
+
+
+async def test_a_commit_of_two_runs_and_a_drop_of_the_older_moves_the_newer_and_clears_the_older_in_its_cut(
+    pool: SharedArrowPool, lists: ProcessWorkers, tmp_path: Path
+) -> None:
+    """Flips if a commit that wrote two runs of one group and dropped the older from the copy only (the drop applies
+    after its rows) hands a cut the older run's key as moved (its file set would write the row back from a copy that
+    no longer holds it, or as a delete of a key the clear already takes), or loses the drop or the newer run's key:
+    the cut takes the newer key and the older run's clear, in its scope's cut."""
+    root = tmp_path / "delta"
+    log = _Log()
+    start = log.add(_RACES, rows=[ChangedRow(ids=["x"])])
+    delta = _races_commit([("R-OLD", "VA"), ("R-NEW", "VA")], [])
+    delta.copy_clears([{"item_key": "R-OLD"}], scope="VA")
+    log.add(
+        _RACES,
+        whole_table=True,
+        prefixes=[{"item_key": "R-OLD"}, {"item_key": "R-NEW"}],
+        copy_prefixes=[{"item_key": "R-OLD"}],
+        delta_file=_write(root, delta, "v1-two-runs"),
+    )
+    located = MovedSource(table=_RACES, key=("item_key",), scope_column=_SCOPE, locator="item_key", cuts=_RULE)
+    moved = await _moved(pool, lists, log, root, [located], {_RACES: start})
+    try:
+        table = moved.tables[_RACES]
+        assert table.verdict is KeysVerdict.KNOWN
+        assert _keys(moved, _RACES, "VA") == [("R-NEW",)]
+        assert moved.key_rows_read == 1, "the older run's row is no moved key"
+        assert _said(table.prefixes) == ({"item_key": "R-OLD"},)
+        assert table.prefix_cuts is not None and table.prefix_cuts.to_pylist() == ["VA"]
     finally:
         _close(moved)
 

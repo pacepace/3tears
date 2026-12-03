@@ -36,13 +36,15 @@ The names saved are :attr:`delta_files`, for the commit's epoch record; once the
 
 **Rows dropped from the copy only** (:meth:`CallerTransaction.record_copy_only_prefixes`; the owner's ruling of
 2026-12-03 on the rows the copy's settle lets go). A writer names, inside its commit, key prefixes whose rows every copy
-drops while L3 keeps them: no statement is sent for them. The commit's delta file clears them exactly as it clears a
-key-prefix delete's (with the scope it names), so every copy, the fold, moved keys and the browsers' file sets apply
-them as clears; and the table's one epoch record names them apart from what L3 changed
+drops while L3 keeps them: no statement is sent for them. The commit's delta file names them among its clears (with
+the scope it names) as clears that apply AFTER its rows (``TableDelta.copy_clears``; the owner's decision of
+2026-12-03: one commit can write two runs of one group and drop the older, which it wrote itself), so every copy, the
+fold, moved keys and the browsers' file sets drop them, the commit's own rows under them too; and the table's one epoch
+record names them apart from what L3 changed
 (``EpochChange.copy_prefixes``), whole-table by the prefixes the commit's own writes of the table reach, so every copy
 hears the file's clears and the writer, rebuilding a lost file from L3, clears them and reads nothing under them. On the
 hub's broker the commit carries them (``COPY_PREFIXES_FIELD``) and the broker writes that record; on a direct pool the
-settle writes it. A commit names them only of a table it also writes, before its rows of that table.
+settle writes it. A commit names them only of a table it also writes, before or after its rows of that table.
 
 **A cleanup commit is only cleanup.** A transaction that sends quiet-time cleanup's delete (a request made inside
 ``cleanup_deleting``, :mod:`~threetears.core.collections.quiet_cleanup`) makes no other write, and one that made another
@@ -922,19 +924,21 @@ class CallerTransaction:
         """name key prefixes of ``collection``'s table whose rows every copy drops at this commit while L3 keeps them:
         no statement is sent, and nothing is deleted or read.
 
-        Written to the commit's delta file exactly as a key-prefix delete's prefixes are
-        (:meth:`~threetears.core.collections.delta_files.TableDelta.clears`, with ``scope`` beside each, as
+        Written to the commit's delta file as clears that apply after its rows
+        (:meth:`~threetears.core.collections.delta_files.TableDelta.copy_clears`, with ``scope`` beside each, as
         ``delete_prefixes(delta_scope=)`` names it), so every copy, the fold, moved keys and the browsers' file sets
-        clear them; and the table's epoch record names them apart from what L3 changed (``EpochChange.copy_prefixes``),
+        clear them, the commit's own rows under them included; and the table's epoch record names them apart from what
+        L3 changed (``EpochChange.copy_prefixes``),
         whole-table by the prefixes the commit's own writes of the table reach, so every copy hears the file's clears
         and a lost file is written again with their clear and no row under them (module docstring, "Rows dropped from
         the copy only"). Why (owner's ruling, 2026-12-03): the copy's settle let rows go that no change file named, so
         nothing downstream could know which keys moved.
 
-        **Before the table's rows, in a commit that writes the table.** A delta file's clears apply before its rows, so
-        a prefix named after rows of the table were recorded is refused (it would clear them too); and a commit naming
-        them of a table it writes nothing of is refused at its end: its record would name no reach. Rows written after
-        them under a named prefix are kept: the clear applies first.
+        **In a commit that writes the table, before or after its rows.** The clear applies after the commit's rows
+        (the owner's decision of 2026-12-03): a commit writing two runs of one group drops the older, which it wrote
+        itself, so every row of the commit under a named prefix is dropped from the copies as well, whenever it was
+        written. A commit naming them of a table it writes nothing of is refused at its end: its record would name no
+        reach.
 
         :param collection: the collection of the table
         :ptype collection: _CopyClearing
@@ -945,9 +949,9 @@ class CallerTransaction:
         :ptype scope: Any
         :return: nothing
         :rtype: None
-        :raises ValueError: when the table does not opt in to delta files, a prefix does not lead the key, rows of the
-            table were recorded first, a scope is named for a table whose file carries none, or the transaction is
-            quiet-time cleanup's (``CleanupMixedWriteError``)
+        :raises ValueError: when the table does not opt in to delta files, a prefix does not lead the key, a scope is
+            named for a table whose file carries none, or the transaction is quiet-time cleanup's
+            (``CleanupMixedWriteError``)
         """
         table = collection.table_name
         if not collection.writes_delta_files:
@@ -960,10 +964,11 @@ class CallerTransaction:
         # a commit naming them carries a change every copy applies, so it is never cleanup's (which copies skip)
         self._note_write()
         delta = self._delta_of(collection)
-        before = len(delta.prefixes)
-        # checked and written as a key-prefix delete's are: refused after the table's rows, or off the key's lead
-        delta.clears(prefixes, scope=scope)
-        added = len(delta.prefixes) - before
+        before = len(delta.copy_prefixes)
+        # checked as a key-prefix delete's are (off the key's lead, a scope the table carries none of); applied after
+        # the table's rows, so named before or after them alike
+        delta.copy_clears(prefixes, scope=scope)
+        added = len(delta.copy_prefixes) - before
         held = self._copy_only.get(table)
         named = list(held.prefixes) if held is not None else []
         for prefix in prefixes:
@@ -2114,8 +2119,9 @@ def _owed_deltas(
     clear, so they are not counted. A reset recorded without its clear is refused: its record would name a file whose
     rows a reader applies over the old table.
 
-    A table it dropped key prefixes of from the copy only (``copied``) holds them among its file's prefixes, counted
-    beside the prefixes it deleted; such a table must also be written, or its record would name no reach.
+    A table it dropped key prefixes of from the copy only (``copied``) holds them among its file's copy-only clears
+    (``TableDelta.copy_prefixes``), counted beside the prefixes it deleted; such a table must also be written, or its
+    record would name no reach.
 
     :param enrolled: the transaction's enrollments
     :ptype enrolled: Sequence[tuple[BaseCollection, Any, dict[str, Any] | None]]
@@ -2125,7 +2131,7 @@ def _owed_deltas(
     :ptype deltas: Mapping[str, TableDelta]
     :param resets: the tables it reset that opt in to delta files, each owing the clear
     :ptype resets: frozenset[str]
-    :param copied: table -> how many entries of its file's prefixes are prefixes dropped from the copy only
+    :param copied: table -> how many copy-only clears its file holds (prefixes dropped from the copy only)
         (:meth:`CallerTransaction.record_copy_only_prefixes`)
     :ptype copied: Mapping[str, int]
     :return: table -> its delta, for each table that opts in
@@ -2161,10 +2167,12 @@ def _owed_deltas(
         )
     expected = {table: reached.get(table, 0) + copied.get(table, 0) for table in (*reached, *copied)}
     for table in resets:
-        # a reset's clear holds every prefix: one dropped from the copy beside it adds no entry
+        # a reset's clear holds every prefix it deleted (checked above); one dropped from the copy beside it is a
+        # copy-only clear of its file, applied after the rows the reset's transaction wrote
         expected.pop(table, None)
     for table, count in expected.items():
-        recorded = len(deltas[table].prefixes) if table in deltas else 0
+        # the prefixes it deleted, then those it dropped from the copy only (applied after its rows), each counted
+        recorded = len(deltas[table].prefixes) + len(deltas[table].copy_prefixes) if table in deltas else 0
         if recorded != count:
             raise DeltaFileRefusedError(
                 f"{table}: the transaction deleted {count} key prefixes of a table that opts in to delta files and "

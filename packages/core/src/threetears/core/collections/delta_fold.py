@@ -176,6 +176,7 @@ from threetears.core.collections.delta_files import (
     _PREFIXES_METADATA,
     _WRITTEN_COLUMN,
     _WRITTEN_METADATA,
+    _applied_rows,
     _key_texts,
     _text_column,
     _under_texts,
@@ -5613,8 +5614,12 @@ def _fold_state(
             schema = pa.schema([delta.schema.field(name).with_nullable(True) for name in table.columns])
         mine = delta if scope is None else _of_state(table, scope, delta)
         if index == len(shares) - 1:
+            # the file's bytes as they are: named as the part only when the fold keeps exactly them, so a file whose
+            # rows a copy-only clear takes out (applied below) never is
             last_only_state = mine.num_rows == delta.num_rows
             last = mine.filter(pc.invert(pc.fill_null(mine.column(_DELETED_COLUMN), False)))
+        # as applied: a row under a copy-only clear (after the file's rows) left out, so its clears apply first exactly
+        mine, _left_out = _applied_rows(mine.replace_schema_metadata(delta.schema.metadata))
         deltas.append(
             DeltaTable(
                 table=table.name,
