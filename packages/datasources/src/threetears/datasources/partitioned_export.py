@@ -239,17 +239,9 @@ async def export_partitions(
     if partition_by not in column_names(columns):
         raise ValueError(f"the partition column {partition_by!r} must be one of the columns read")
     where_in = None if parts is None else {partition_by: list(parts)}
-
-    async def grouped(scope: Mapping[str, Sequence[str]] | None) -> dict[str | None, RelationFingerprintResult]:
-        return await client.relation_fingerprint_groups(
-            datasource_name,
-            relation=relation,
-            key=plain_columns(columns),
-            group_by=partition_by,
-            where_in=None if scope is None else {column: list(values) for column, values in scope.items()},
-        )
-
-    before = await grouped(where_in)
+    before = await client.relation_fingerprint_groups(
+        datasource_name, relation=relation, key=plain_columns(columns), group_by=partition_by, where_in=where_in
+    )
     # every export asked, at its destination: each is deleted on the way out, whatever the way (delete after load)
     exports: list[tuple[DatasourceExportResult, str]] = []
     # the proven parts' files, wherever their export put them, and the rows each part holds (function-local)
@@ -265,7 +257,10 @@ async def export_partitions(
             # a part that moved while it was exported is exported again ALONE, after a wait that doubles, up to
             # CHANGED_READ_ATTEMPTS exports in all; the parts that held still keep their files. WHY (sweep R28): one
             # moved part used to refuse the whole export, and the caller redid the whole UNLOAD
-            wanting, scope = before, where_in
+            # the parts each export is of, and the fingerprint the next must find: every part asked for first, then
+            # only those that moved
+            wanting = before
+            scope = where_in
             for attempt in range(1, CHANGED_READ_ATTEMPTS + 1):
                 at = destination if attempt == 1 else f"{destination}-again{attempt}"
                 select = export_select(relation, columns, where_in=scope)
@@ -279,7 +274,13 @@ async def export_partitions(
                     what=relation,
                 )
                 exports.append((result, at))
-                after = await grouped(scope)
+                after = await client.relation_fingerprint_groups(
+                    datasource_name,
+                    relation=relation,
+                    key=plain_columns(columns),
+                    group_by=partition_by,
+                    where_in=scope,
+                )
                 proven, moved = await _proven(
                     store,
                     result,
