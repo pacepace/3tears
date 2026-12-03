@@ -5,26 +5,20 @@
 from __future__ import annotations
 
 import json
+from collections.abc import AsyncIterator
 from pathlib import Path
 
 import pytest
 
 pa = pytest.importorskip("pyarrow")
 
+from threetears.core.collections.copy_follower import FollowedTable  # noqa: E402
 from threetears.core.collections.delta_files import (  # noqa: E402
-    _KeysOnlyRefusedError,
-    _build_keys_file_table,
+    DeltaFileUnreadableError,
     read_delta_file_keys,
     read_delta_key_rows,
     read_delta_table,
     _write_keys_file,
-)
-from threetears.core.collections.delta_list import (  # noqa: E402
-    _decoded_entry,
-    _encoded_entry,
-    _fact,
-    _records,
-    delta_list_entry,
 )
 from threetears.core.collections.epoch_change import (  # noqa: E402
     DeltaFileRange,
@@ -34,8 +28,30 @@ from threetears.core.collections.epoch_change import (  # noqa: E402
     epoch_change_body,
     read_epoch_change_body,
 )
+from threetears.core.collections.schema_backed import BIGINT_TYPE, STRING_TYPE, Column  # noqa: E402
+from threetears.core.process_workers import ProcessWorkers  # noqa: E402
+
+from packages.core.tests.unit.collections.keys_only_files import keys_only_file  # noqa: E402
+from packages.core.tests.unit.collections.listed_entries import list_alone, read_back, store_as_older  # noqa: E402
 
 _TYPES = {"race": pa.string(), "geo_id": pa.int64()}
+#: the table as its owner follows it: the key columns typed as :data:`_TYPES` types them
+_TABLE = FollowedTable(
+    name="results",
+    key=("race", "geo_id"),
+    columns=(Column(name="race", column_type=STRING_TYPE), Column(name="geo_id", column_type=BIGINT_TYPE)),
+    delta_files=True,
+)
+
+
+@pytest.fixture
+async def workers() -> AsyncIterator[ProcessWorkers]:
+    """the worker process a durable list's blocks are read in."""
+    made = ProcessWorkers(workers=1, name="test delta keys files")
+    try:
+        yield made
+    finally:
+        await made.close()
 
 
 def _keys() -> object:
@@ -79,13 +95,16 @@ def test_a_reader_of_rows_is_refused_a_keys_only_file(tmp_path: Path) -> None:
     """Flips if a keys-only file's null columns can be read as rows to apply: a copy or a fold would write a row of
     nulls a key. Refused loudly, as its own error, never waited on as an unreadable file."""
     name = _file(tmp_path)
-    with pytest.raises(_KeysOnlyRefusedError):
+    with pytest.raises(ValueError, match="a keys-only delta file names keys without their rows") as refused:
         read_delta_table(tmp_path / name, table="results")
+    # its own error: never the unreadable file's, which a reader waits on and asks for again
+    assert not isinstance(refused.value, DeltaFileUnreadableError)
 
 
-def test_a_keys_only_file_refuses_a_prefix_that_does_not_lead_the_key() -> None:
+async def test_a_keys_only_file_refuses_a_prefix_that_does_not_lead_the_key(tmp_path: Path) -> None:
+    # the owner's write of an owed file of prefixes, the one writer of a keys-only file
     with pytest.raises(ValueError, match="not a key prefix"):
-        _build_keys_file_table("results", _TYPES, _keys(), [{"geo_id": "1"}], "v1-x")
+        await keys_only_file(tmp_path, _TABLE, [], [{"geo_id": "1"}])
 
 
 def test_a_record_names_a_keys_only_file_under_its_own_field_so_an_older_reader_reads_none() -> None:
@@ -125,14 +144,26 @@ def test_a_range_through_a_keys_only_file_is_known_from_its_keys(tmp_path: Path)
     assert delta_range_keys(span, {name: read}).outcome == "known"
 
 
-def test_a_durable_list_entry_keeps_the_keys_only_mark_and_an_older_entry_reads_without_it() -> None:
+async def test_a_durable_list_entry_keeps_the_keys_only_mark_and_an_older_entry_reads_without_it(
+    tmp_path: Path, workers: ProcessWorkers
+) -> None:
     """Flips if the durable list loses a keys-only file's mark (a reader of its range would take it for a file of
     rows), or an entry written before the mark stops reading."""
     change = EpochChange(
         table="results", token="inc:4", keys_unknown=True, delta_file="results/v7-lost.arrow", delta_file_keys_only=True
     )
-    entry = delta_list_entry(3, change)
-    again = _decoded_entry(_encoded_entry(entry))
-    assert again == entry and _records([_fact(again)])[0].keys_only
-    older = {key: value for key, value in _encoded_entry(entry).items() if key != "keys_only"}
-    assert not _records([_fact(_decoded_entry(older))])[0].keys_only
+    stored = list_alone(tmp_path, change)
+    # read back whole: every fact the entry keeps, the mark among them
+    assert await read_back(tmp_path, change, workers) == DeltaFileRecord(
+        token="inc:4",
+        file="results/v7-lost.arrow",
+        confirmed=True,
+        superseded=False,
+        whole_table=False,
+        reset=False,
+        keys_unknown=True,
+        position=1,
+        keys_only=True,
+    )
+    store_as_older(tmp_path, "results", {key: value for key, value in stored.items() if key != "keys_only"})
+    assert not (await read_back(tmp_path, change, workers)).keys_only
