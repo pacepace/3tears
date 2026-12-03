@@ -7,6 +7,7 @@ written between the two is read by key, not missed until a restart.
 from __future__ import annotations
 
 import asyncio
+import random
 import tracemalloc
 from collections.abc import Mapping
 from typing import Any
@@ -86,6 +87,9 @@ class _Cold:
 
     async def __call__(self) -> list[dict[str, Any]]:
         self.calls += 1
+        return self.rows()
+
+    def rows(self) -> list[dict[str, Any]]:
         return [{"customer_id": c, "id": i, "is_deleted": r["is_deleted"]} for (c, i), r in self.db.rows.items()]
 
 
@@ -429,23 +433,23 @@ async def test_a_failing_on_change_is_contained_and_the_set_keeps_following() ->
     assert len(calls) == 2
 
 
-@pytest.mark.loop_stall_limit(
-    seconds=0.75,
-    why=(
-        "the set's cold read of 100,000 rows is one turn of the loop: each row judged and keyed, then the held map "
-        "sorted and built in one pass (about 0.34 s CPU at 100,000 two-UUID keys, 2026-12-03); this test measures the "
-        "followed changes after it, each a few KB"
-    ),
-)
 async def test_one_followed_change_to_a_large_set_costs_its_key_not_the_set() -> None:
     """Flips if one followed change to a set of 100,000 standing rows (a row added, one re-read unchanged, one let go)
     allocates as if it copied what is held: replaced whole, each change built a new map of every held key (7.9-8.7 MB
     at peak a change at this size), where a change makes anew only its key's path (10-63 KB at peak with its read;
-    both measured 2026-12-03)."""
+    both measured 2026-12-03). Under the default loop-stall guard: the cold read of 100,000 rows is built in steps
+    that each let the loop run."""
     size = 100_000
-    # the table is made off the loop: 100,000 rows' setup is the test's, not a turn of the set's
+    # the table and its cold rows are made off the loop: 100,000 rows' setup is the test's, not a turn of the set's
     db = await asyncio.to_thread(lambda: _FakeAgentsDb([_agent() for _ in range(size)]))
-    rows = _set(db, _Cold(db))
+    cold_rows = await asyncio.to_thread(_Cold(db).rows)
+
+    async def cold() -> list[dict[str, Any]]:
+        return cold_rows
+
+    rows = StandingRows(
+        db, _standing(), cold=cold, generations=EpochGenerationReader(FakeNatsClient()), name="test-agents"
+    )
     assert await rows.count() == size
     kept, leaving = (dict(db.rows[key]) for key in list(db.rows)[size // 3 : size // 3 + 2])
     joining = _agent()
@@ -465,3 +469,170 @@ async def test_one_followed_change_to_a_large_set_costs_its_key_not_the_set() ->
     assert await rows.count() == size
     assert (joining["customer_id"], joining["id"]) in await rows.keys(lambda row: True)
     assert all(each < 512 * 1024 for each in allocated), f"bytes at peak a change (add, replace, remove): {allocated}"
+
+
+def _held_from(standing: Standing, rows: list[dict[str, Any]], name: str = "test-cold") -> StandingRows:
+    """a standing set whose cold read answers ``rows``; nothing in it reads the pool."""
+
+    async def cold() -> list[dict[str, Any]]:
+        return rows
+
+    return StandingRows(None, standing, cold=cold, generations=EpochGenerationReader(FakeNatsClient()), name=name)
+
+
+class _Touches:
+    """how many times the cold build touched a row: judged it, or hashed or compared one of its key's values."""
+
+    def __init__(self) -> None:
+        self.count = 0
+
+
+class _Counted(str):
+    """a text key value that counts each hash and comparison made of it."""
+
+    touches: _Touches
+
+    def __hash__(self) -> int:
+        self.touches.count += 1
+        return str.__hash__(self)
+
+    def __eq__(self, other: object) -> bool:
+        self.touches.count += 1
+        return str.__eq__(self, other)
+
+    def __lt__(self, other: str) -> bool:
+        self.touches.count += 1
+        return str.__lt__(self, other)
+
+
+def _counted(value: str, touches: _Touches) -> _Counted:
+    made = _Counted(value)
+    made.touches = touches
+    return made
+
+
+#: the most row touches one turn of the loop may take in the cold build: a step is 4,096 rows (judged and hashed, or
+#: sorted as one run, about 4,096 x log2(4,096) x 2 comparisons of a two-part key), so a turn takes about 100,000-150,000.
+#: The whole build in one turn took about 30,000 x log2(30,000) x 2 = 900,000 at this test's size
+_TOUCHES_A_TURN = 300_000
+
+
+async def test_no_turn_of_the_cold_build_touches_more_than_a_bounded_slice_of_rows() -> None:
+    """Flips if one turn of the event loop judges, hashes or compares more than a step's worth of the cold read's rows:
+    the cold build of 30,000 rows must let the loop run between bounded steps (counted, not timed), and still hold
+    every row."""
+    touches = _Touches()
+    size = 30_000
+
+    def member(row: Mapping[str, Any]) -> bool:
+        touches.count += 1
+        return bool(row["keep"])
+
+    standing = Standing(table="t", key=("a", "b"), key_types=("text", "text"), held=("keep",), member=member)
+    cold_rows = [
+        {"a": _counted(f"c{n % 97:03d}", touches), "b": _counted(f"r{n:06d}", touches), "keep": True}
+        for n in range(size)
+    ]
+    # read in no order, as a table answers: the sort is the build's to do
+    random.Random(size).shuffle(cold_rows)
+    rows = _held_from(standing, cold_rows)
+    per_turn: list[int] = []
+
+    async def tick() -> None:
+        seen = touches.count
+        while True:
+            await asyncio.sleep(0)
+            per_turn.append(touches.count - seen)
+            seen = touches.count
+
+    ticker = asyncio.create_task(tick())
+    try:
+        assert await rows.count() == size
+    finally:
+        ticker.cancel()
+    # the last turn's touches, since the ticker last ran (all of them when the build never let it run)
+    per_turn.append(touches.count - sum(per_turn))
+    assert max(per_turn) <= _TOUCHES_A_TURN, f"touches in the busiest turn: {max(per_turn)} of {touches.count}"
+    assert len(per_turn) >= size // 4_096, f"turns the build let the loop run: {len(per_turn)}"
+
+
+def _value(kind: str, pick: Any) -> Any:  # noqa: ANN401 -- a key value of any supported type
+    """one key value of ``kind``, edges among them."""
+    if kind == "uuid":
+        made: Any = pick.choice((UUID(int=0), UUID(int=2**128 - 1), UUID(int=pick.randrange(2**16)), uuid4(), uuid4()))
+    elif kind == "text":
+        made = pick.choice(("", "a", "ab", "b", "Z", "é", "\U0001f600", "a\x00")) + str(pick.randrange(1_000))
+    elif kind == "bigint":
+        made = pick.choice((-(2**63), 2**63 - 1, 0, -1, pick.randrange(-(2**63), 2**63)))
+    else:
+        made = pick.choice((-(2**31), 2**31 - 1, 0, -1, pick.randrange(-(2**31), 2**31)))
+    return made
+
+
+def _table_and_whole(
+    standing: Standing, key_types: tuple[str, ...], size: int
+) -> tuple[list[dict[str, Any]], list[tuple[tuple[Any, ...], dict[str, Any]]]]:
+    """``size`` rows of generated keys (a tenth of them read again, later, with another value), and what one dict of
+    the standing ones holds, sorted by key."""
+    pick = random.Random(f"{key_types}-{size}")
+    cold_rows = [
+        {column: _value(kind, pick) for column, kind in zip(standing.key, key_types, strict=True)}
+        | {"keep": n % 7 != 3, "v": n}
+        for n in range(size)
+    ]
+    # a key read twice: the later row is the one held
+    cold_rows += [dict(row, v=-n) for n, row in enumerate(cold_rows[: size // 10])]
+    whole: dict[tuple[Any, ...], dict[str, Any]] = {}
+    for row in cold_rows:
+        if standing.member(row):
+            whole[standing.key_of(row)] = dict(row)
+    return cold_rows, sorted(whole.items())
+
+
+@pytest.mark.parametrize(
+    "key_types",
+    [
+        ("uuid",),
+        ("uuid", "uuid"),
+        ("text",),
+        ("bigint",),
+        ("integer",),
+        ("text", "bigint"),
+        ("uuid", "text"),
+        ("bigint", "uuid"),
+        ("integer", "integer", "uuid"),
+    ],
+)
+async def test_the_cold_build_holds_what_one_whole_dict_would_in_key_order(key_types: tuple[str, ...]) -> None:
+    """Flips if the cold build, made in steps, holds other rows or another order than one dict of the standing rows
+    (the last row read for a key kept, as a dict keeps it) sorted by key, for any key the set supports: UUIDs in their
+    own order (as their ints), text, negative integers, and keys of several columns."""
+    key = tuple(f"k{n}" for n in range(len(key_types)))
+    standing = Standing(
+        table="t", key=key, key_types=key_types, held=("keep", "v"), member=lambda row: bool(row["keep"])
+    )
+    for size in (0, 1, 64, 65, 4_097, 12_000):
+        # the table and the whole dict it is held against are made off the loop: setup, not a turn of the set's
+        cold_rows, expected = await asyncio.to_thread(_table_and_whole, standing, key_types, size)
+        rows = _held_from(standing, cold_rows)
+        assert list((await rows.held()).items()) == expected, f"{key_types} at {size} rows"
+        assert await rows.keys() == [each for each, _row in expected]
+        assert await rows.count() == len(expected)
+
+
+async def test_a_reset_heard_during_the_cold_read_reads_cold_again_at_the_next_question() -> None:
+    """Flips if a table reset heard while the cold read runs (its rows may predate the reset) is forgotten when the
+    read ends: the next question must read cold again."""
+    db = _FakeAgentsDb([_agent()])
+    calls: list[int] = []
+
+    async def cold() -> list[dict[str, Any]]:
+        calls.append(1)
+        if len(calls) == 1:
+            rows.on_table_dropped()
+        return _Cold(db).rows()
+
+    rows = StandingRows(db, _standing(), cold=cold, generations=EpochGenerationReader(FakeNatsClient()), name="t")
+    assert await rows.count() == 1
+    assert await rows.count() == 1
+    assert len(calls) == 2

@@ -779,6 +779,7 @@ module = [
     "packages.core.tests.unit.shared_arrow.test_shared_arrow_status",
     "packages.core.tests.unit.test_arrow_keys",
     "packages.core.tests.unit.test_keyed_changed",
+    "packages.core.tests.unit.test_keyed_copy_batch",
     "packages.core.tests.unit.test_keyed_helpers",
     "packages.core.tests.unit.test_keyed_binding",
     # and copy_keyed_batch's tests, whose key columns arrive as Arrow

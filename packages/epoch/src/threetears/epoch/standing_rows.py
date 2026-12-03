@@ -30,14 +30,15 @@ rebuilds from :meth:`StandingRows.held` when it moved.
 from __future__ import annotations
 
 import asyncio
-from itertools import takewhile
+from itertools import islice, takewhile
 from collections.abc import Awaitable, Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass
+from operator import itemgetter
 from typing import Any, Final
 from uuid import UUID
 
 from threetears.core.collections.registry import CollectionRegistry
-from threetears.core.frozen_state import SortedMap, sorted_map
+from threetears.core.frozen_state import SORTED_MAP_STEP, SortedMap, sorted_map, sorted_map_steps
 from threetears.core.keyed import KeyBatch, read_keyed
 from threetears.observe import contain, get_logger
 
@@ -59,22 +60,56 @@ OnChange = Callable[[tuple[Any, ...], Mapping[str, Any] | None, Mapping[str, Any
 _PARSE: Final[Mapping[str, Callable[[str], Any]]] = {"uuid": UUID, "text": str, "bigint": int, "integer": int}
 
 
-def _sort_order(key_types: Sequence[str]) -> Callable[[tuple[Any, ...]], tuple[Any, ...]] | None:
-    """what the cold read's keys are sorted by when the held map is built: a UUID column by its ``int``, the order UUIDs
-    compare in without a Python call a comparison (100,000 keys of two UUIDs sorted in 394 ms by the UUIDs, 122 ms by
-    their ints, 2026-12-03); None when no column is a UUID (text and integers compare in C already).
+#: each integer-like key type as a part of a key packed into one ``int``: its width in bits, and what is added to make
+#: its values non-negative
+_PACKED: Final[Mapping[str, tuple[int, int]]] = {"uuid": (128, 0), "bigint": (64, 2**63), "integer": (64, 2**63)}
 
-    :param key_types: each key column's SQL type, in key order
-    :ptype key_types: Sequence[str]
-    :return: the sort key, or None
-    :rtype: Callable[[tuple[Any, ...]], tuple[Any, ...]] | None
+
+def _sort_key(standing: Standing) -> Callable[[tuple[Any, ...]], Any]:
+    """what a cold-read row's key is sorted by when the held map is built: one ``int`` when every key column is a UUID
+    or an integer (each part in its own fixed width, so the ints order as the keys do), else a tuple with each UUID as
+    its ``int``. A UUID compares by a Python call, its ``int`` (and one int against another) in C: 100,000 keys of two
+    UUIDs sorted in 394 ms by the UUIDs, 122 ms by tuples of their ints, 24 ms as one int each (2026-12-03).
+
+    :param standing: the declaration
+    :ptype standing: Standing
+    :return: a key's sort key
+    :rtype: Callable[[tuple[Any, ...]], Any]
     """
-    uuids = tuple(kind == "uuid" for kind in key_types)
+    kinds = standing.key_types
+    made: Callable[[tuple[Any, ...]], Any]
+    if kinds == ("uuid",):
+        made = lambda key: key[0].int  # noqa: E731 -- the common shapes, one expression a row
+    elif kinds == ("uuid", "uuid"):
+        made = lambda key: key[0].int << 128 | key[1].int  # noqa: E731
+    elif "text" in kinds:
+        uuids = tuple(kind == "uuid" for kind in kinds)
+        made = lambda key: tuple(part.int if uuid else part for part, uuid in zip(key, uuids, strict=True))  # noqa: E731
+    else:
+        packed = tuple((kind == "uuid", *_PACKED[kind]) for kind in kinds)
 
-    def order(key: tuple[Any, ...]) -> tuple[Any, ...]:
-        return tuple(part.int if uuid else part for uuid, part in zip(uuids, key, strict=True))
+        def made(key: tuple[Any, ...]) -> int:
+            value = 0
+            for part, (uuid, width, offset) in zip(key, packed, strict=True):
+                value = value << width | ((part.int if uuid else part) + offset)
+            return value
 
-    return order if any(uuids) else None
+    return made
+
+
+def _key_getter(columns: Sequence[str]) -> Callable[[Mapping[str, Any]], tuple[Any, ...]]:
+    """a row's key, made in C (one ``itemgetter``; a one-column key wrapped in its tuple).
+
+    :param columns: the key's columns, in declared order
+    :ptype columns: Sequence[str]
+    :return: a row's key
+    :rtype: Callable[[Mapping[str, Any]], tuple[Any, ...]]
+    """
+    made: Callable[[Mapping[str, Any]], tuple[Any, ...]] = itemgetter(*columns)
+    if len(columns) == 1:
+        column = columns[0]
+        made = lambda row: (row[column],)  # noqa: E731
+    return made
 
 
 @dataclass(frozen=True)
@@ -191,14 +226,15 @@ class StandingRows:
         # anew only its key's path, so it costs log n however large the set. Replaced whole, a change copied every key:
         # CPU time a change, median of 7 (2026-12-03, frozen_state.SortedMap's why): at 10,000 rows 333 us an add,
         # 712 us a removal; at 100,000 rows 9.3 ms an add, 8.9 ms a replace, 8.9 ms a removal. Now 5-8 us each at
-        # both sizes. The cold read builds it in one pass once sorted (204 ms at 100,000 two-UUID keys, nearly all the
-        # sort, against 663 ms one set a row); keys() then reads it in order (1.8 ms) where it sorted every key on
-        # every question (146 ms). What failed a read is a handful at most
+        # both sizes. The cold read builds it in bounded steps (_load's why); keys() then reads it in order (1.8 ms)
+        # where it sorted every key on every question (146 ms). What failed a read is a handful at most
         self._held: SortedMap[tuple[Any, ...], dict[str, Any]] = sorted_map()
         self._missed: frozenset[tuple[Any, ...]] = frozenset()
         #: slices whose read failed, each as its prefix's items: read again before the next question, as a missed row is
         self._missed_slices: tuple[tuple[tuple[str, str], ...], ...] = ()
         self._cold_reads = 0
+        #: resets heard (on_table_dropped): one heard while a cold read runs leaves the set to be read cold again
+        self._resets = 0
         self._rows = RowFollower(
             {},
             self.on_table_dropped,
@@ -363,16 +399,45 @@ class StandingRows:
         :rtype: None
         """
         standing = self._standing
+        resets = self._resets
         if not self._following:
             self._since = await cold_read_generations(self._generations, (standing.table,))
         rows = await self._cold()
-        self._held = sorted_map(
-            ((standing.key_of(row), dict(row)) for row in rows if standing.member(row)),
-            order=_sort_order(standing.key_types),
-        )
+        # built a bounded step at a time, the loop let run between steps (the lock held throughout: a question asked
+        # meanwhile waits for the whole set, as before). Each row is judged, keyed (in C), copied and given one int to
+        # sort by (_sort_key), SORTED_MAP_STEP rows a step; then sorted, merged and placed (sorted_map_steps).
+        # CPU, median of 7, 2026-12-03, the three builds interleaved on a shared host at load 19-25 (the 147 ms and
+        # 336 ms are the earlier builder's, measured alone): at 100,000 two-UUID keys the dict replaced whole took
+        # 147 ms (64-122 ms here) and the B-tree sorted and built in one pass 336 ms (175-445 ms here), each ONE turn
+        # of the loop; built in steps 116-240 ms in all over about 250 turns, the busiest 2-9 ms (worst 10.5 ms). At
+        # 10,000 keys: 5-11 ms dict, 14-25 ms one pass, 11-16 ms in steps, the busiest turn about 2 ms. The steps cost
+        # 1.4-2.2x the dict in all: the dict never sorted (keys() sorted at every question instead, 146 ms); the sort
+        # and placing each row in key order (memory read out of order) are the rest. The collector's share varies with
+        # the heap (with it off: 64 ms dict, 116 ms steps)
+        member, key_of, sort_key = standing.member, _key_getter(standing.key), _sort_key(standing)
+        keys: list[tuple[Any, ...]] = []
+        values: list[dict[str, Any]] = []
+        order: list[Any] = []
+        pending = iter(rows)
+        while chunk := list(islice(pending, SORTED_MAP_STEP)):
+            for row in chunk:
+                if member(row):
+                    key = key_of(row)
+                    keys.append(key)
+                    values.append(dict(row))
+                    order.append(sort_key(key))
+            await asyncio.sleep(0)
+        held = self._held
+        for made in sorted_map_steps(keys, values, order):
+            if made is not None:
+                held = made
+            else:
+                await asyncio.sleep(0)
+        self._held = held
         self._missed = frozenset()
         self._missed_slices = ()
-        self._loaded = True
+        # a reset heard while the cold read ran: what it read may predate the reset, so the next question reads again
+        self._loaded = self._resets == resets
         self._cold_reads += 1
         log.info("standing rows read cold: set=%s table=%s rows=%d", self._name, standing.table, len(self._held))
 
@@ -537,4 +602,5 @@ class StandingRows:
         :rtype: None
         """
         self._loaded = False
+        self._resets += 1
         log.info("the %s table was reset; %s reads its standing rows cold next", self._standing.table, self._name)
