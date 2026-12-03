@@ -1174,6 +1174,7 @@ class EpochGenerationSource(_ChangeLogReading):
         s_min: int | None = None,
         cleanup_floor: int | None = None,
         unconfirmed_outcome: Mapping[str, Any] | None = None,
+        run_deleted_at: Sequence[int] | None = None,
     ) -> str:
         """append the epochs of one committed write: the rows it changed, the whole table, or keys unknown.
 
@@ -1230,6 +1231,9 @@ class EpochGenerationSource(_ChangeLogReading):
         :param unconfirmed_outcome: beside ``unconfirmed_delta_file`` on a stopped load's record, exactly what of the
             request landed (:attr:`~threetears.core.collections.epoch_change.EpochChange.unconfirmed_outcome`)
         :ptype unconfirmed_outcome: Mapping[str, Any] | None
+        :param run_deleted_at: on a whole-table change of a run deleted, each prefix's delete epoch
+            (:attr:`~threetears.core.collections.epoch_change.EpochChange.run_deleted_at`)
+        :ptype run_deleted_at: Sequence[int] | None
         :return: the generation token the advance wrote
         :rtype: str
         :raises GenerationUnavailableError: when the epoch could not be appended
@@ -1260,6 +1264,7 @@ class EpochGenerationSource(_ChangeLogReading):
                         s_min=s_min,
                         cleanup_floor=cleanup_floor,
                         unconfirmed_outcome=unconfirmed_outcome,
+                        run_deleted_at=run_deleted_at,
                     ),
                 )
             ]

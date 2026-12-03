@@ -420,3 +420,66 @@ async def test_only_a_lost_writes_window_reaches_the_whole_changes_and_a_live_wr
     assert pool.data_reads(VERSIONED), "the dead writer's window is read"
     assert pool.data_reads(RUN_MARKERS_TABLE), "the dead writer's window's whole changes are read"
     assert _lost_writes_reloads(VERSIONED) == before + 1, "the run deleted in the window is recorded whole again"
+
+
+class _RunDeletedThenRewrittenPool(_Pool):
+    """the database: the versioned table alone declared; in the dead writer's window one of its runs deleted twice
+    (two run markers, the newer the one L3 hides by), then one of its rows written again under it."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.declared = {VERSIONED: RESULTS}
+        self.run_marker("CA", "run9", int(_START * 1000) << 15)
+        self.run_marker("CA", "run9", (int(_START * 1000) << 15) + 7)
+        self.version("CA", "run9", "c1", (int(_START * 1000) << 15) + 9)
+
+
+class _DatedSource(_Source):
+    """a recording source that records a whole change's prefixes and each prefix's delete epoch."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.whole: list[tuple[int, list[dict[str, str]] | None, list[int] | None]] = []
+
+    async def advance_with_change(
+        self,
+        table_name: str,
+        rows: Sequence[ChangedRow] | None,
+        *,
+        keys_unknown: bool = False,
+        tenant: str | None = None,
+        prefixes: Sequence[Any] | None = None,
+        reason: str | None = None,
+        run_deleted_at: Sequence[int] | None = None,
+    ) -> str:
+        token = await super().advance_with_change(table_name, rows, keys_unknown=keys_unknown)
+        if rows is None and not keys_unknown:
+            self.whole.append(
+                (
+                    len(self.records) - 1,
+                    None if prefixes is None else [dict(prefix) for prefix in prefixes],
+                    None if run_deleted_at is None else list(run_deleted_at),
+                )
+            )
+        return token
+
+
+async def test_a_dead_writer_s_run_deleted_is_recorded_dated_and_before_the_rows_written_again() -> None:
+    """Flips if a run deleted in a dead writer's window is recorded without each prefix's delete epoch (a copy of a
+    table that opts in to delta files cannot tell it from an older writer's load, so it reloads the table whole: sweep
+    row F20), with an epoch other than the newest marker's (the one L3 hides rows by), or after the window's rows (a
+    copy clearing the prefix at the record's epoch would then remove a row the window wrote again under it)."""
+    nats, pool, source = FakeNatsClient(), _RunDeletedThenRewrittenPool(), _DatedSource()
+    clock = _Clock()
+    writer = _backstop(nats, "writer", _Clock(), source, pool, WriteLedger(clock=clock))
+    holder = _backstop(nats, "holder", clock, source, pool, WriteLedger(clock=clock))
+    await writer.beat()
+    clock.at += _STALE + 1
+    assert (await holder.recover_pass()).recovered == ("writer",)
+
+    assert len(source.whole) == 1, "the run deleted is recorded whole, once"
+    at, prefixes, deleted_at = source.whole[0]
+    assert prefixes is not None and len(prefixes) == 1
+    assert deleted_at == [(int(_START * 1000) << 15) + 7], "each prefix's newest delete epoch"
+    rows = [index for index, (_, named, _) in enumerate(source.records) if named]
+    assert rows and all(at < index for index in rows), "the run deleted is recorded before the rows written again"

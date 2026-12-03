@@ -578,7 +578,8 @@ async def run_marker_changes(
         where=bounds,
     )
     tenancy = table.tenancy
-    prefixes: dict[str | None, dict[tuple[tuple[str, str], ...], None]] = {}
+    # function-local: each tenant's prefixes, each onto its newest marker's epoch read (the one L3 hides by)
+    prefixes: dict[str | None, dict[tuple[tuple[str, str], ...], int]] = {}
     for row in rows:
         parts = str(row["prefix"]).split(_PREFIX_SEPARATOR)
         named = dict(zip(table.keys, parts, strict=False))
@@ -588,7 +589,9 @@ async def run_marker_changes(
             tenant = value_tenant(named[str(tenancy.column)])
         else:
             tenant = None
-        prefixes.setdefault(tenant, {})[tuple(named.items())] = None
+        held = prefixes.setdefault(tenant, {})
+        key = tuple(named.items())
+        held[key] = max(held.get(key, 0), int(row["epoch"]))
     return [
         NotedChange(
             table=table.table,
@@ -596,6 +599,7 @@ async def run_marker_changes(
             whole_table=True,
             prefixes=tuple(dict(prefix) for prefix in held),
             s_min=floor,
+            prefix_epochs=tuple(held.values()),
         )
         for tenant, held in prefixes.items()
     ]

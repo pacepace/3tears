@@ -27,7 +27,12 @@ which a follower reads again harmlessly. Few enough rows are recorded by name; m
 window as their bracket, which each follower pages from the same read (``l3.noted_keys``,
 :func:`~threetears.core.collections.change_notes.noted_keys_page`) and evicts exactly. A run deleted in the window (its
 run marker, :mod:`~threetears.core.ddl.run_markers`) is re-recorded whole by its prefixes: the ONE whole change this
-module records, and only for the window's own deletes.
+module records, and only for the window's own deletes. Its record names each prefix's delete epoch beside the prefix
+(``EpochChange.run_deleted_at``: L3 hides every row under it stamped below), so a follower holding its rows' epochs
+removes exactly those from its own copy, reading nothing, where a copy of a table that opts in to delta files used to
+refuse the record and reload the table whole (sweep row F20, 2026-12-03). The window's whole changes are recorded
+before its named or bracketed rows: a follower that clears a prefix at its record's epoch then reads the rows the
+window wrote again after it at a later epoch, never the other way round.
 
 **What a table is switched on by.** Its epoch: every table whose writes advance a generation carries ``epoch BIGINT
 NOT NULL`` (:func:`tables_switched_by_epoch`), versioned or stamped, its restore index declaring it in the catalog
@@ -280,8 +285,9 @@ async def _changes_of(
     scope's or a bucket's index range a keyset page at a time, stopped as soon as more distinct rows are held than one
     record names. Few enough rows are named, each under its own tenant with every declared invalidation column (a row
     a write moved, again with the tenant and values it left); a reset in the window (its reset marker) is recorded
-    whole as a reset, and a run deleted in it (its run marker) whole under its tenant, naming its prefixes
-    (:func:`~threetears.core.collections.epoch_reads.whole_changes`). More rows than one record names are recorded keys
+    whole as a reset, and a run deleted in it (its run marker) whole under its tenant, naming its prefixes and each
+    prefix's delete epoch (:func:`~threetears.core.collections.epoch_reads.whole_changes`). The whole changes come
+    first, the rows after them (module docstring). More rows than one record names are recorded keys
     unknown with the window as their bracket, under each tenant, which each follower pages from the table's versions
     in it (:func:`~threetears.core.collections.change_notes.noted_keys_page`), said at WARNING and counted.
 
@@ -331,8 +337,10 @@ async def _changes_of(
             whole.extend(await whole_changes(pool, relation, floor, ceiling))
         if too_many:
             break
+    # first, before the rows: a follower clearing a run's prefixes at their record's epoch then reads every row the
+    # window wrote again under them at a later one (sweep row F20)
+    advances = [_Advance(tenant=change.tenant, whole=change) for change in whole]
     if not too_many:
-        advances: list[_Advance] = []
         if named:
             advances.append(
                 _Advance(
@@ -342,7 +350,6 @@ async def _changes_of(
                     ]
                 )
             )
-        advances.extend(_Advance(tenant=change.tenant, whole=change) for change in whole)
         return advances
     _KEYS_UNKNOWN.labels(table=table, reason="too_many_rows").inc()
     log.warning(
@@ -354,7 +361,7 @@ async def _changes_of(
     # the bracket, since a follower applying the bracket's keys never acts on a run in it. A run names its prefixes,
     # so no tenant is covered whole: the bracket goes under every tenant
     unnamed = [_Advance(tenant=tenant, keys_unknown=True, noted_between=(since, until)) for tenant in tenants]
-    return [*unnamed, *(_Advance(tenant=change.tenant, whole=change) for change in whole)]
+    return [*advances, *unnamed]
 
 
 async def _announce_table_window(
@@ -422,6 +429,8 @@ async def _announce_table_window(
             noted_between=advance.noted_between,
             prefixes=list(whole.prefixes) or None if whole is not None else None,
             reason=whole.reason if whole is not None else None,
+            # a run deleted names each prefix's delete epoch (module docstring); a reset names none
+            run_deleted_at=list(whole.prefix_epochs) or None if whole is not None and whole.prefixes else None,
             repair=False,
         )
         tokens.append(token)
@@ -432,7 +441,9 @@ async def _announce_table_window(
                 "rows": None if advance.rows is None else len(advance.rows),
                 "keys_unknown": advance.keys_unknown,
                 "bracket": None if advance.noted_between is None else [t.isoformat() for t in advance.noted_between],
-                "whole": None if whole is None else {"reason": whole.reason, "prefixes": len(whole.prefixes)},
+                "whole": None
+                if whole is None
+                else {"reason": whole.reason, "prefixes": len(whole.prefixes), "dated": bool(whole.prefix_epochs)},
             }
         )
     return _TableAnnounced(table=table, tokens=tuple(tokens), records=tuple(records))

@@ -96,6 +96,19 @@ file, as before ruling C).
 writer confirms a file whose outcome says nothing landed (none committed, none in doubt) as empty, reading nothing from
 L3. Named only beside ``unconfirmed_delta_file``; a reader built before it ignores it, and an outcome absent or not read
 whole is today's reading: the file confirmed from L3 by key.
+
+**A run deleted names each prefix's delete epoch** (stored and read as ``run_deleted_at``, :attr:`EpochChange
+.run_deleted_at`; sweep row F20, 2026-12-03). A whole-table record of key prefixes naming no file is either a run
+deleted (its run markers: :mod:`~threetears.core.ddl.run_markers`) or an older writer's load, and a copy of a table
+that opts in to delta files cannot tell them apart, so it refuses it and reloads the table from the next full. The
+record of a run deleted that a dead writer's window held (:mod:`~threetears.core.collections.lost_writes`) now names,
+one per prefix and in its order, the epoch of the prefix's newest run marker it read. L3 hides every row under a
+prefix stamped below a newer marker of it (the run markers' own read rule), so a follower holding its rows' epochs
+removes exactly those rows under each prefix, from its own copy, reading nothing; rows stamped at or above it (written
+again after the delete) stay, whatever order the records come in. A field of its own, never a new ``reason``: a reader
+built before it ignores it and reads the record as today (a copy of an opted-in table refuses it and reloads; any
+other follower drops the prefixes). Named only on a whole-table record of prefixes with no file and no reason; one
+that does not read whole (not a count a prefix) is read as none, today's reading.
 """
 
 from __future__ import annotations
@@ -347,6 +360,9 @@ class EpochChange(BaseModel):
         held by it (a record after the keeper's mark whose ``s_min`` is below the restore's floor is a violation,
         ``design-append-only-l3.md`` decision 3). ``None`` for a commit that stamped no row, and from a writer built
         before the field
+    :ivar run_deleted_at: for a whole-table record of a run deleted (module docstring), each prefix's newest run
+        marker's epoch, one per :attr:`prefixes` entry in its order: every row under the prefix stamped below it is
+        gone in L3. ``None`` on every other record, from a writer built before the field, and when stored not whole
     :ivar cleanup_floor: the record is of quiet-time cleanup's own delete (:mod:`~threetears.core.collections
         .quiet_cleanup`), sent marked with the floor F it was worked out against (``CLEANUP_FLOOR_FIELD`` on the
         wire): every row it removed is stamped below F, so no follower or restore reads it, a follower applies it by
@@ -373,6 +389,7 @@ class EpochChange(BaseModel):
     unconfirmed_outcome: dict[str, Any] | None = None
     s_min: int | None = None
     cleanup_floor: int | None = None
+    run_deleted_at: list[int] | None = None
 
     @property
     def load_outcome(self) -> LoadOutcome | None:
@@ -416,6 +433,7 @@ class EpochChange(BaseModel):
         _check_unconfirmed_outcome(self.unconfirmed_outcome, self.delta_file if self.delta_file_unconfirmed else None)
         _check_s_min(self.s_min)
         _check_cleanup_floor(self.cleanup_floor)
+        _check_run_deleted_at(self.run_deleted_at, self.prefixes, self.reason, self.delta_file)
         return self
 
 
@@ -443,6 +461,57 @@ def _check_cleanup_floor(floor: int | None) -> None:
     """
     if floor is not None and not 0 < floor < 1 << 63:
         raise ValueError(f"a record's cleanup_floor is a row epoch, a positive BIGINT: got {floor}")
+
+
+def _check_run_deleted_at(
+    deleted_at: Sequence[int] | None,
+    prefixes: Sequence[Mapping[str, str]] | None,
+    reason: str | None,
+    delta_file: str | None,
+) -> None:
+    """refuse a run's delete epochs anywhere but a whole-table record of key prefixes naming no file and no reason, or
+    not one a prefix, each a positive BIGINT (module docstring).
+
+    :param deleted_at: each prefix's delete epoch, or None
+    :ptype deleted_at: Sequence[int] | None
+    :param prefixes: the record's key prefixes
+    :ptype prefixes: Sequence[Mapping[str, str]] | None
+    :param reason: the record's reason
+    :ptype reason: str | None
+    :param delta_file: the file the record names, confirmed or not
+    :ptype delta_file: str | None
+    :return: nothing
+    :rtype: None
+    :raises ValueError: when they are refused
+    """
+    if deleted_at is None:
+        return
+    if not prefixes or reason is not None or delta_file is not None:
+        raise ValueError(
+            "a run's delete epochs are named only on a record of key prefixes naming no file and no reason"
+        )
+    if len(deleted_at) != len(prefixes):
+        raise ValueError(f"a run's delete epochs are one a prefix: {len(deleted_at)} for {len(prefixes)} prefixes")
+    if any(isinstance(epoch, bool) or not 0 < epoch < 1 << 63 for epoch in deleted_at):
+        raise ValueError(f"a run's delete epoch is a row epoch, a positive BIGINT: got {list(deleted_at)}")
+
+
+def _read_run_deleted_at(stored: Any, prefixes: Sequence[Mapping[str, str]] | None) -> list[int] | None:
+    """a stored record's run delete epochs, read whole or not at all: None (today's reading) for one absent, not a
+    list of counts, or not one a prefix. Never makes the record malformed.
+
+    :param stored: the field as stored
+    :ptype stored: Any
+    :param prefixes: the record's key prefixes
+    :ptype prefixes: Sequence[Mapping[str, str]] | None
+    :return: the epochs, or None
+    :rtype: list[int] | None
+    """
+    if not isinstance(stored, list) or not prefixes or len(stored) != len(prefixes):
+        return None
+    if any(isinstance(epoch, bool) or not isinstance(epoch, int) or not 0 < epoch < 1 << 63 for epoch in stored):
+        return None
+    return list(stored)
 
 
 def _check_unconfirmed(
@@ -986,6 +1055,7 @@ async def advance_recording(
     s_min: int | None = None,
     cleanup_floor: int | None = None,
     unconfirmed_outcome: Mapping[str, Any] | None = None,
+    run_deleted_at: Sequence[int] | None = None,
 ) -> str | None:
     """advance ``table_name``'s generation through ``source``, storing the change when the source records changes.
 
@@ -1049,6 +1119,10 @@ async def advance_recording(
         request landed (:attr:`EpochChange.unconfirmed_outcome`), for a source that records it; one that does not
         records the file unconfirmed as before, which its writer confirms from L3 by key
     :ptype unconfirmed_outcome: Mapping[str, Any] | None
+    :param run_deleted_at: for a whole-table change of a run deleted, each prefix's delete epoch
+        (:attr:`EpochChange.run_deleted_at`), for a source that records it; one that does not records the prefixes as
+        before
+    :ptype run_deleted_at: Sequence[int] | None
     :return: the token the advance wrote, as :meth:`GenerationSource.advance`
     :rtype: str | None
     :raises GenerationUnavailableError: when the advance, or the record of its change, failed
@@ -1066,6 +1140,8 @@ async def advance_recording(
     _check_unconfirmed_writer(unconfirmed_writer, unconfirmed_delta_file)
     _check_unconfirmed_outcome(unconfirmed_outcome, unconfirmed_delta_file)
     outcome = dict(unconfirmed_outcome) if unconfirmed_outcome is not None else None
+    deleted_at = list(run_deleted_at) if run_deleted_at is not None else None
+    _check_run_deleted_at(deleted_at, prefixes, reason, delta_file or unconfirmed_delta_file)
     # read here, in the writer's context: a retry from the ledger runs outside it and names the same floor
     cleaning = cleanup_floor if cleanup_floor is not None else cleanup_delete_floor()
     _check_cleanup_floor(cleaning)
@@ -1087,6 +1163,7 @@ async def advance_recording(
             unconfirmed_outcome=outcome,
             s_min=s_min,
             cleanup_floor=cleaning,
+            run_deleted_at=deleted_at,
         )
     kept_rows = None if rows is None else list(rows)
 
@@ -1108,6 +1185,7 @@ async def advance_recording(
             unconfirmed_outcome=outcome,
             s_min=s_min,
             cleanup_floor=cleaning,
+            run_deleted_at=deleted_at,
         )
 
     try:
@@ -1138,6 +1216,7 @@ async def _advance_recording_once(
     unconfirmed_outcome: dict[str, Any] | None = None,
     s_min: int | None = None,
     cleanup_floor: int | None = None,
+    run_deleted_at: list[int] | None = None,
 ) -> str | None:
     """one try of :func:`advance_recording`, its change already checked.
 
@@ -1173,6 +1252,8 @@ async def _advance_recording_once(
     :ptype s_min: int | None
     :param cleanup_floor: the floor of quiet-time cleanup's delete the write was, or None
     :ptype cleanup_floor: int | None
+    :param run_deleted_at: a run deleted's delete epoch a prefix
+    :ptype run_deleted_at: list[int] | None
     :return: the token the advance wrote
     :rtype: str | None
     :raises GenerationUnavailableError: when the advance, or the record of its change, failed
@@ -1189,6 +1270,9 @@ async def _advance_recording_once(
             extra["partition"] = dict(partition)
         if prefixes and _takes(source, "prefixes"):
             extra["prefixes"] = [dict(prefix) for prefix in prefixes]
+            if run_deleted_at is not None and _takes(source, "run_deleted_at"):
+                # a source built before it records the prefixes as before: a copy of an opted-in table reloads
+                extra["run_deleted_at"] = list(run_deleted_at)
         if reason is not None and _takes(source, "reason"):
             extra["reason"] = reason
         if noted_between is not None and keys_unknown and _takes(source, "noted_between"):
@@ -1390,6 +1474,10 @@ class _EpochBody(BaseModel):
     #: record's form is unchanged, a reader built before it ignores it, and read as stored (Any): one that does not
     #: read whole is read as none, never as a malformed record
     unconfirmed_outcome: Any = None
+    #: on a whole-table record of a run deleted, each prefix's delete epoch (module docstring); last, so a keyed
+    #: record's form is unchanged, a reader built before it ignores it, and read as stored (Any): one that does not
+    #: read whole is read as none, never as a malformed record
+    run_deleted_at: Any = None
 
 
 def epoch_change_body(
@@ -1409,6 +1497,7 @@ def epoch_change_body(
     s_min: int | None = None,
     cleanup_floor: int | None = None,
     unconfirmed_outcome: Mapping[str, Any] | None = None,
+    run_deleted_at: Sequence[int] | None = None,
 ) -> bytes:
     """the stored form of a change for a log whose sequence is the epoch, so the record carries no token.
 
@@ -1452,6 +1541,9 @@ def epoch_change_body(
     :param unconfirmed_outcome: beside ``unconfirmed_delta_file`` on a stopped load's record, what of it landed
         (:attr:`EpochChange.unconfirmed_outcome`); ``None`` names none
     :ptype unconfirmed_outcome: Mapping[str, Any] | None
+    :param run_deleted_at: on a whole-table change of a run deleted, each prefix's delete epoch
+        (:attr:`EpochChange.run_deleted_at`); ``None`` names none
+    :ptype run_deleted_at: Sequence[int] | None
     :return: the stored body
     :rtype: bytes
     :raises ValueError: when ``keys_unknown`` is set with rows, a partition with either, or a delta file name that is
@@ -1473,6 +1565,7 @@ def epoch_change_body(
     _check_unconfirmed_outcome(unconfirmed_outcome, unconfirmed_delta_file)
     _check_s_min(s_min)
     _check_cleanup_floor(cleanup_floor)
+    _check_run_deleted_at(run_deleted_at, prefixes, reason, delta_file or unconfirmed_delta_file)
     body = _EpochBody(
         table=table_name,
         whole_table=rows is None and not keys_unknown,
@@ -1490,6 +1583,7 @@ def epoch_change_body(
         s_min=s_min,
         cleanup_floor=cleanup_floor,
         unconfirmed_outcome=dict(unconfirmed_outcome) if unconfirmed_outcome is not None else None,
+        run_deleted_at=list(run_deleted_at) if run_deleted_at is not None else None,
     )
     stored = body.model_dump_json(exclude_none=True).encode("utf-8")
     carries_values = rows is not None and any(row.value is not None for row in rows)
@@ -1599,6 +1693,13 @@ def read_epoch_change_body(raw: bytes, table_name: str, token: str) -> EpochChan
             ),
             s_min=body.s_min,
             cleanup_floor=body.cleanup_floor,
+            # kept only whole, one a prefix of a record naming no file and no reason: anything else is read as none
+            # (today's reading), never as a malformed record
+            run_deleted_at=(
+                _read_run_deleted_at(body.run_deleted_at, body.prefixes)
+                if body.reason is None and body.delta_file is None and body.unconfirmed_delta_file is None
+                else None
+            ),
         )
         if body.unconfirmed_delta_file is not None and body.delta_file is not None:
             raise ValueError("a record names a delta file confirmed or unconfirmed, never both")
