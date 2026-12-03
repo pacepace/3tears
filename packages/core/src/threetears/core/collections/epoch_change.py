@@ -118,6 +118,7 @@ import asyncio
 import inspect
 import json
 import re
+import uuid
 
 from collections.abc import Iterable, Mapping, Sequence
 from datetime import UTC, datetime, timedelta
@@ -177,6 +178,7 @@ __all__ = [
     "check_change_form",
     "check_delta_file",
     "check_owed",
+    "owed_delta_file_name",
     "check_whole_reach",
     "epoch_change_record",
     "read_epoch_change",
@@ -855,6 +857,21 @@ def _check_delta_file(delta_file: str | None) -> None:
     """
     if delta_file is not None and (len(delta_file) > _DELTA_FILE_MAX_CHARS or not _DELTA_FILE_NAME.match(delta_file)):
         raise ValueError(f"a record names a delta file as <table>/<write id>.arrow, got {delta_file!r}")
+
+
+def owed_delta_file_name(table: str) -> str:
+    """a fresh name for an owed delta file of ``table`` (module docstring), as a write's file is named
+    (``<table>/<write id>.arrow``): its write id ``owed-`` and a random hex, so two producers never name one file.
+
+    :param table: the table
+    :ptype table: str
+    :return: the name
+    :rtype: str
+    :raises ValueError: when the name would be refused (a table name no record carries)
+    """
+    name = f"{table}/owed-{uuid.uuid4().hex}.arrow"
+    _check_delta_file(name)
+    return name
 
 
 def check_delta_file(delta_file: str | None) -> None:

@@ -68,6 +68,24 @@ below the oldest unconfirmed owed bracket (the keeper's), which would close it.
   (`keys_only_file`). With no confirmer the table is set aside holding its data, never rebuilt, and folds once
   the owner's file is written (`DeltaFolds.keys_confirmed` for a keys file).
 
+**New:** the producers in 3tears name owed files, each gated per table on its owner's declaration
+(`owners_write_owed: Callable[[str], bool] | None`, default `None`: today's records). `owed_delta_file_name(table)`
+mints a fresh name (`<table>/owed-<hex>.arrow`).
+
+- Lost writes (`announce_window(owners_write_owed=)`, `WriteBackstop(owners_write_owed=)`): each advance names an
+  owed file: named rows and a run deleted (its prefixes) a `keys` file, a reset `cleared`, a window of too many rows a
+  `keys` file of the window's bracket (`epoch_range` of it as `s_min`/`s_max`). Whole changes are recorded first so
+  a row written after a reset in the window is kept. A dead writer's whole change naming an owed file is no longer
+  counted as a whole reload (`collection_whole_reloads_total{why="lost_writes"}`): every copy applies the file.
+- The log restore (`EpochGenerationSource(owners_write_owed=)`): a reset whose marker says reset owes `cleared`; a
+  load's or run's prefixes, and every record of rows, a `keys` file of its own (a restored record has no parts, so
+  its file holds its keys alone). The keeper worker's bodies get the two fields spliced in before their closing
+  brace, a copy of the bytes, never decoded. The plain whole table (notes naming no reach) still names nothing.
+- Not built: the incarnation bridge into the delta list's first block. `EpochLogExtent.continues` answers `None`
+  both for a log that continues nothing and for one still being restored (not labelled yet), so the list's first
+  block, written once, cannot tell whether to wait for a bridge; it needs a third answer (restoring) or a bridge
+  kept beside the block and written once the label lands.
+
 **Upgrade (expand only):** an older reader ignores both fields and reads the record as before (a reset naming no file,
 keys unknown, or its rows): it never waits on, or opens, a file not yet written. An older source is handed neither
 and records the change naming no file.
