@@ -29,7 +29,7 @@ every package's source off Acero.
 from __future__ import annotations
 
 import json
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from typing import Final
 
@@ -42,16 +42,19 @@ from threetears.core.frozen_state import EMPTY
 __all__ = [
     "CANONICAL_CASTS",
     "KEY_ORDER_MARK",
+    "KeyPlaces",
     "KeyPrefixError",
     "KeysAt",
     "MergedOrder",
     "PartNotInKeyOrderError",
     "PrefixesAt",
+    "SplicedOrder",
     "canonical_texts",
     "checked_prefixes",
     "decimal_texts",
     "distinct_keys",
     "key_codes",
+    "key_places",
     "last_rows",
     "merged_order",
     "prefix_rows",
@@ -60,6 +63,7 @@ __all__ = [
     "rows_named",
     "rows_found",
     "rows_taken",
+    "spliced_order",
     "rows_not_named",
     "states_key_order",
     "stored_instants",
@@ -1036,6 +1040,68 @@ def _key_at(columns: Sequence[_Column], rows: np.ndarray) -> list[pa.Array]:
     return [column.at(rows) for column in columns]
 
 
+def _lower_bounds(
+    held_at: Callable[[np.ndarray], list[pa.Array]], size: int, asked: Sequence[pa.Array], fan: int = 2
+) -> tuple[np.ndarray, int]:
+    """each asked key's lower bound among ``size`` held keys in key order (the first held key not less than it), the
+    asked keys in key order too, and the key values compared.
+
+    Found a level at a time: the asked keys at every ``fan ** level``-th place first, over all the held keys, then the
+    keys between them, each searched only between the places of its two neighbours placed a level before (the asked
+    keys ascend, so their places do). Measured (2026-12-02, ten interleaved runs of 40,000 rows, a two-column key):
+    searched over the whole run, 21,088,426 values compared, more than a sort's ~14.9M; searched between neighbours, a
+    few compares a key at equal sizes (``log2`` of the gap), and the asked keys times ``ceil(log2(size + 1))`` at most,
+    one compare a key column a probe, whatever ``fan``.
+
+    **The fan** is the levels' cost in steps against their cost in compares. A level is a few Arrow kernel calls a
+    probe step, ``log2`` of its gaps steps, so ``fan`` 2 takes about ``log2(asked) * log2(gap)`` steps: 13,426 steps,
+    0.57 s, for 100,000 keys placed in 51 parts of 19,608 (2026-12-02). ``fan`` 16 takes a quarter of the levels, each
+    gap 16 neighbours wide: a few compares a key more, and the steps a few dozen a search.
+
+    :param held_at: the held keys' values at row numbers ``0 .. size - 1``, a key column at a time
+    :ptype held_at: Callable[[np.ndarray], list[pa.Array]]
+    :param size: the held keys
+    :ptype size: int
+    :param asked: the asked keys' columns, in key order
+    :ptype asked: Sequence[pa.Array]
+    :param fan: how many times fewer keys each level places than the next
+    :ptype fan: int
+    :return: each asked key's lower bound, and the key values compared
+    :rtype: tuple[np.ndarray, int]
+    """
+    count = len(asked[0])
+    width = len(asked)
+    compared = 0
+    place = np.full(count, -1, dtype=np.int64)
+    stride = 1
+    while stride < count:
+        stride *= fan
+    while stride and count:
+        at = np.arange(0, count, stride, dtype=np.int64)
+        at = at[place[at] < 0]
+        if len(at):
+            # the neighbours placed a level before (every ``fan * stride``-th key) bound each; before the first and
+            # past the last placed, the held keys' own ends bound it
+            wider = stride * fan
+            left = (at // wider) * wider
+            right = left + wider
+            lo = np.maximum(place[left], 0)
+            hi = np.where(right < count, place[np.clip(right, None, count - 1)], size)
+            while True:
+                open_ = np.flatnonzero(lo < hi)
+                if not len(open_):
+                    break
+                mid = (lo[open_] + hi[open_]) // 2
+                taken = pa.array(at[open_], pa.int64())
+                less = _less(held_at(mid), [values.take(taken) for values in asked])
+                compared += len(open_) * width
+                lo[open_] = np.where(less, mid + 1, lo[open_])
+                hi[open_] = np.where(less, hi[open_], mid)
+            place[at] = lo
+        stride //= fan
+    return place, compared
+
+
 def _merged_pair(columns: Sequence[_Column], into: np.ndarray, rows: np.ndarray) -> tuple[np.ndarray, int, bool]:
     """two runs in key order (row numbers into ``columns``) as one, ``rows`` the shorter: each of its rows placed by
     binary search over ``into`` (the first row of ``into`` not less than it), every row searched together a step at a
@@ -1054,38 +1120,9 @@ def _merged_pair(columns: Sequence[_Column], into: np.ndarray, rows: np.ndarray)
     last_rows_, first_into = _key_at(columns, rows[-1:]), _key_at(columns, into[:1])
     if bool(_less(last_rows_, first_into)[0]):
         return np.concatenate([rows, into]), 4 * width, True
-    compared = 4 * width
     asked = _key_at(columns, rows)
-    # each row's place among ``into`` (its lower bound), found a level at a time: the rows at every ``2 ** level``-th
-    # place first, over all of ``into``, then the rows halfway between them, each searched only between the places of
-    # its two neighbours already found (``rows`` is in key order, so its places ascend). Measured (2026-12-02, ten
-    # interleaved runs of 40,000 rows, a two-column key): searched over the whole run, 21,088,426 values compared, more
-    # than a sort's ~14.9M; searched between neighbours, a few compares a row at equal sizes (``log2`` of the gap, which
-    # halves each level), and the shorter run's rows times ``log2`` of the longer at most
-    place = np.full(count, -1, dtype=np.int64)
-    stride = 1 << (count - 1).bit_length() if count > 1 else 1
-    while stride:
-        at = np.arange(0, count, stride, dtype=np.int64)
-        at = at[place[at] < 0]
-        if len(at):
-            # the neighbours ``stride`` away were placed a level before (every ``2 * stride``-th row); past either end
-            # of the rows, the run's own end bounds it
-            left, right = at - stride, at + stride
-            lo = np.where(left >= 0, place[np.clip(left, 0, None)], 0)
-            hi = np.where(right < count, place[np.clip(right, None, count - 1)], size)
-            while True:
-                open_ = np.flatnonzero(lo < hi)
-                if not len(open_):
-                    break
-                mid = (lo[open_] + hi[open_]) // 2
-                taken = pa.array(at[open_], pa.int64())
-                less = _less(_key_at(columns, into[mid]), [values.take(taken) for values in asked])
-                compared += len(open_) * width
-                lo[open_] = np.where(less, mid + 1, lo[open_])
-                hi[open_] = np.where(less, hi[open_], mid)
-            place[at] = lo
-        stride >>= 1
-    lo = place
+    lo, searched = _lower_bounds(lambda at: _key_at(columns, into[at]), size, asked)
+    compared = 4 * width + searched
     strict = True
     inside = np.flatnonzero(lo < size)
     if len(inside):
@@ -1169,3 +1206,260 @@ def merged_order(parts: Sequence[pa.Table], key: Sequence[str]) -> MergedOrder:
 def _run_size(run: tuple[int, int, np.ndarray]) -> tuple[int, int]:
     """a run's rows, then its age: the shortest first, the older of two alike."""
     return run[0], run[1]
+
+
+# -- a few keys placed in a part in key order, and a part rewritten by splicing them in ------------------------------
+
+#: asked keys from which :func:`key_places` first finds the run of them within the held part's first and last keys
+#: (two searches of the asked keys, ``2 * ceil(log2(asked + 1))`` compares a key column), so keys outside it are never
+#: searched in the part: a batch wholly past or before the part costs the two searches alone. Below it a batch's own
+#: search is a few dozen values and the two would add to the per-key bound :func:`rows_at_keys` holds
+_ENDS_FROM: Final = 16
+
+#: the fan :func:`key_places` searches by (:func:`_lower_bounds`): its steps a few dozen a search, where the merge's 2
+#: took ~130 for 2,000 keys in a 19,608-row part
+_FAN: Final = 16
+
+
+@dataclass(frozen=True, slots=True)
+class KeyPlaces:
+    """where asked keys, in key order, fall in a part in key order (:func:`key_places`), and what finding them cost.
+
+    :ivar places: each asked key's place, at its row number: the first held row whose key is not less than it (the
+        part's row count for a key past every held one)
+    :ivar held: whether the part holds each asked key, at its place
+    :ivar compared: the key values compared: one a key column, a probe, plus one a key column a pair of adjacent asked
+        keys proven ascending
+    """
+
+    places: np.ndarray
+    held: np.ndarray
+    compared: int
+
+
+def _asked_in_order(
+    keys: pa.Table, key: Sequence[str], schema: pa.Schema, *, proven: bool = False
+) -> tuple[list[pa.Array], int]:
+    """asked keys' columns cast to the held part's value types, proven ascending and each key once by comparing each
+    key with the next (its compares, counted; none when ``proven`` before); refused for a null (no held key holds one)
+    or keys out of order."""
+    asked: list[pa.Array] = []
+    for column in key:
+        values = _one(pc.cast(keys.column(column), _value_type(schema.field(column).type)))
+        if values.null_count:
+            raise ValueError(f"asked keys hold a null in {column!r}: a part in key order holds none, so places none")
+        asked.append(values)
+    count = keys.num_rows
+    compared = 0
+    if count > 1 and not proven:
+        ascending = _less([values.slice(0, count - 1) for values in asked], [values.slice(1) for values in asked])
+        compared = (count - 1) * len(key)
+        if not bool(ascending.all()):
+            raise ValueError("asked keys are placed in key order, each once: sort them by the key and name each once")
+    return asked, compared
+
+
+def key_places(held: pa.Table, keys: pa.Table, key: Sequence[str], *, proven: bool = False) -> KeyPlaces:
+    """each of ``keys`` (in ``key``'s order, each once) placed in ``held`` (a part in ``key``'s order, saying so): the
+    first held row not less than it, and whether it is that row's key. The search :func:`merged_order` merges two
+    runs by, so a batch costs what its size against the part's says, never the part's rows nor the batch's rows times
+    the part's ``log2`` when the batch is large.
+
+    **Why** (2026-12-02, a copy's apply of a change of ``c`` rows to a part of ``n``): the apply placed new keys by
+    appending them and sorting the part (``n log n``), then passed over the part twice to prove its order, and found
+    the change's keys by hashing the part. Placed by key, the shorter side's keys are each searched only between the
+    places of its neighbours already found: about ``min(c, n) * (log2(max / min + 1) + 2)`` key values a key column,
+    never more than ``min(c, n) * (ceil(log2(max(c, n) + 1)) + 1)``, plus the ``c - 1`` adjacent compares proving the
+    asked keys ascend; from :data:`_ENDS_FROM` keys, two searches of the asked keys for the part's first and last key
+    leave out the keys outside its range unsearched (a batch wholly past or before the part costs those two alone). 5
+    keys in a 19,608-row part compare at most 5 * 16 a key column, as :func:`rows_at_keys`. Measured (2026-12-02, a
+    copy's apply of 100,000 new locator values over 51 parts of 19,608): 322,313 values compared with the new values
+    past every held one, 2,521,337 with them among the held ones, where a search of each value in each part compared
+    81,465,830 (``fan`` 16, :func:`_lower_bounds`).
+
+    :param held: the part, its schema carrying :data:`KEY_ORDER_MARK` for ``key``
+    :ptype held: pa.Table
+    :param keys: the asked keys (``key``'s columns, casting to the part's), in key order, each once, no null
+    :ptype keys: pa.Table
+    :param key: the key's columns, in key order
+    :ptype key: Sequence[str]
+    :param proven: the asked keys were proven ascending, each once, by an earlier call over them or a run of them (a
+        batch searched in one part after another, each part's open keys a run of the batch): not compared again
+    :ptype proven: bool
+    :return: each asked key's place and whether the part holds it, and the key values compared
+    :rtype: KeyPlaces
+    :raises PartNotInKeyOrderError: when ``held`` does not say it is in ``key``'s order
+    :raises ValueError: for no key column, an asked key with a null, or asked keys not ascending each once
+    """
+    if not key:
+        raise ValueError("a key names at least one column")
+    if not states_key_order(held.schema, key):
+        raise PartNotInKeyOrderError(
+            f"a part keys are placed in by {list(key)} does not say it is in that order ({KEY_ORDER_MARK.decode()})"
+        )
+    asked, compared = _asked_in_order(keys, key, held.schema, proven=proven)
+    count, size, width = keys.num_rows, held.num_rows, len(key)
+    places = np.zeros(count, dtype=np.int64)
+    found = np.zeros(count, dtype=bool)
+    if not count or not size:
+        return KeyPlaces(places, found, compared)
+    columns = [_Column(held.column(column)) for column in key]
+
+    def held_at(rows: np.ndarray) -> list[pa.Array]:
+        return [column.at(rows) for column in columns]
+
+    first, last = 0, count
+    if count >= _ENDS_FROM:
+        # the asked keys within the part's first and last keys, found by two searches of the asked keys: those before
+        # its first are placed at 0, those past its last at its end, none searched in it. A batch wholly past or
+        # before the part costs these two searches alone; a part holding a narrow range of a wide batch (a state's
+        # locator values, prefixed by its code) is searched for that range's keys alone
+        ends = held_at(np.array([0, size - 1], dtype=np.int64))
+        bounds, searched = _lower_bounds(
+            lambda rows: [values.take(pa.array(rows, pa.int64())) for values in asked],
+            count,
+            [pa.concat_arrays([values[0:1], values[1:2]]) for values in ends],
+        )
+        compared += searched
+        first, last = int(bounds[0]), int(bounds[1])
+        if last < count:
+            # the first asked key not less than the part's last: past it unless it is that key
+            last += int(_equal([values[1:2] for values in ends], [values[last : last + 1] for values in asked])[0])
+            compared += width
+        places[last:] = size
+        if last <= first:
+            return KeyPlaces(places, found, compared)
+    within = [values[first:last] for values in asked]
+    inner, searched = _placed_among(held_at, size, within)
+    compared += searched
+    places[first:last] = inner.places
+    found[first:last] = inner.held
+    return KeyPlaces(places, found, compared + inner.compared)
+
+
+def _one(values: pa.ChunkedArray | pa.Array) -> pa.Array:
+    """a column as one array."""
+    return values.combine_chunks() if isinstance(values, pa.ChunkedArray) else values
+
+
+def _placed_among(
+    held_at: Callable[[np.ndarray], list[pa.Array]], size: int, asked: Sequence[pa.Array]
+) -> tuple[KeyPlaces, int]:
+    """asked keys (in key order, each once) placed among ``size`` held keys in key order: the shorter side's keys
+    searched in the longer (:func:`_lower_bounds` at :data:`_FAN`), then each key's equality at its place; the
+    search's compares, and the equality's in the answer's own count."""
+    count, width = len(asked[0]), len(asked)
+    found = np.zeros(count, dtype=bool)
+
+    def asked_at(rows: np.ndarray) -> list[pa.Array]:
+        taken = pa.array(rows, pa.int64())
+        return [values.take(taken) for values in asked]
+
+    if not count:
+        return KeyPlaces(np.zeros(0, dtype=np.int64), found, 0), 0
+    if count <= size:
+        places, searched = _lower_bounds(held_at, size, asked, _FAN)
+        inside = np.flatnonzero(places < size)
+        if len(inside):
+            found[inside] = _equal(held_at(places[inside]), asked_at(inside))
+        return KeyPlaces(places, found, len(inside) * width), searched
+    # more asked keys than held rows: each held row placed among the asked keys, and each asked key's place read off
+    # them (the held rows less than it: those placed before it, and the one placed at it unless it is its key)
+    every = held_at(np.arange(size, dtype=np.int64))
+    at, searched = _lower_bounds(asked_at, count, every, _FAN)
+    inside = np.flatnonzero(at < count)
+    same = np.zeros(size, dtype=bool)
+    if len(inside):
+        same[inside] = _equal(asked_at(at[inside]), [values.take(pa.array(inside, pa.int64())) for values in every])
+    found[at[same]] = True
+    places = np.searchsorted(at, np.arange(count, dtype=np.int64), side="right") - found.astype(np.int64)
+    return KeyPlaces(places, found, len(inside) * width), searched
+
+
+@dataclass(frozen=True, slots=True)
+class SplicedOrder:
+    """a part in key order with a few rows written into it and a few dropped (:func:`spliced_order`), as an order.
+
+    :ivar order: each row's row number among the held part's rows then the written rows (the written rows numbered
+        from the part's row count), in key order: the rows the rewritten part holds
+    :ivar replaced: each written row's held row of the same key, which it replaces; -1 for a key the part did not hold
+    :ivar dropped: the held rows the rewritten part leaves out, ascending: those asked dropped and those replaced
+    :ivar compared: the key values compared: placing the written rows (:attr:`KeyPlaces.compared`) and each written
+        row against its two neighbours in the rewritten part
+    """
+
+    order: np.ndarray
+    replaced: np.ndarray
+    dropped: np.ndarray
+    compared: int
+
+
+def spliced_order(held: pa.Table, written: pa.Table, dropped: np.ndarray, key: Sequence[str]) -> SplicedOrder:
+    """the order of a part in key order rewritten by a change: the held rows but ``dropped`` and those whose key a
+    written row holds, and the written rows, in key order. Each written row is placed by key (:func:`key_places`) and
+    spliced in at its place, so the part is in key order by construction, each key once: the held rows kept are in
+    their order, a written row lies after every held key less than it and before every one not less (its own,
+    replaced, dropped), and the written rows ascend. Each written row is then compared with its two neighbours in the
+    rewritten part, ``2 * written`` comparisons, so a held part whose mark lied is refused rather than marked again.
+    No held key is compared but those the search probes and the neighbours.
+
+    **Why** (2026-12-02, a 5-key change to a located copy of 1,000,000 rows in 51 parts): the rewritten part was
+    proven in key order by two passes over every row written (``in_key_order``, about 157,000 key values for 5 keys,
+    2.2M for 100,000 new keys), and a part a new key landed in was sorted whole. The gather of :attr:`order` still
+    copies the part's rows once: a part is a file, one record batch, written whole.
+
+    :param held: the part, its schema carrying :data:`KEY_ORDER_MARK` for ``key``
+    :ptype held: pa.Table
+    :param written: the rows written to it (``key``'s columns and any others), in key order, each key once
+    :ptype written: pa.Table
+    :param dropped: held row numbers to leave out (a deleted key's, a key moved to another part), any order
+    :ptype dropped: np.ndarray
+    :param key: the key's columns, in key order
+    :ptype key: Sequence[str]
+    :return: the rewritten part's order, each written row's replaced row, the rows dropped, the values compared
+    :rtype: SplicedOrder
+    :raises PartNotInKeyOrderError: when ``held`` does not say it is in key order, or a neighbour shows it is not
+    :raises ValueError: for written rows with a null key or not ascending, each key once
+    """
+    size, count, width = held.num_rows, written.num_rows, len(key)
+    found = key_places(held, written, key)
+    replaced = np.where(found.held, found.places, -1)
+    gone = np.unique(np.concatenate([np.asarray(dropped, dtype=np.int64), replaced[replaced >= 0]]))
+    total = size - len(gone) + count
+    # a written row's place among the rows kept (the held rows before its place, but those left out), then the
+    # written rows before it
+    at = found.places - np.searchsorted(gone, found.places, side="left") + np.arange(count, dtype=np.int64)
+    order = np.empty(total, dtype=np.int64)
+    ours = np.zeros(total, dtype=bool)
+    ours[at] = True
+    order[at] = size + np.arange(count, dtype=np.int64)
+    kept = np.ones(size, dtype=bool)
+    kept[gone] = False
+    order[~ours] = np.flatnonzero(kept)
+    compared = found.compared
+    if count:
+        joined = [
+            _Column(
+                pa.chunked_array(
+                    [*held.column(column).chunks, *written.column(column).cast(held.schema.field(column).type).chunks],
+                    held.schema.field(column).type,
+                )
+            )
+            for column in key
+        ]
+        mine = [column.at(order[at]) for column in joined]
+        left, right = at[at > 0], at[at < total - 1]
+        fine = bool(
+            _less([column.at(order[left - 1]) for column in joined], [v.filter(pa.array(at > 0)) for v in mine]).all()
+        )
+        fine = fine and bool(
+            _less(
+                [v.filter(pa.array(at < total - 1)) for v in mine], [column.at(order[right + 1]) for column in joined]
+            ).all()
+        )
+        compared += (len(left) + len(right)) * width
+        if not fine:
+            raise PartNotInKeyOrderError(
+                f"a part said to be in key order {list(key)} is not: a written row is out of order beside a held one"
+            )
+    return SplicedOrder(order, replaced, gone, compared)
