@@ -62,6 +62,7 @@ from threetears.core.coordination.lease import KVLease  # noqa: E402
 from threetears.core.testing.calibrate import budget_problem  # noqa: E402
 from threetears.core.testing.kv import FakeNatsClient  # noqa: E402
 import threetears.core.collections.volume_fulls as volume_fulls  # noqa: E402
+from threetears.core.collections.generation import split_generation_token  # noqa: E402
 from threetears.core.collections.epoch_change import (  # noqa: E402
     EVERY_STATE,
     EVERY_STATE_NAMED,
@@ -3426,5 +3427,234 @@ async def test_a_copy_sends_an_old_writer_one_ask_for_a_load_that_landed_nothing
     status = world.follower.status()
     assert not status.waiting_for_file and _RESET not in status.waiting_for_full, "nothing waited for"
     assert world.copy(_RESET) == held and world.same(), "nothing of the load applied"
+    assert world.l3.statements[_RESET] == 0
+    world.follower.stop()
+
+
+# --- a wait joined into another keeps every policy either had -------------------------------------------------------
+
+
+class _JoinAsks:
+    """the writer's side as a copy asks it: a file answered ``answer`` (``pending``, its loader alive, until a test
+    says otherwise), and each ask for some states of a table's full or for its recovery recorded."""
+
+    def __init__(self) -> None:
+        self.answer = "pending"
+        self.states: list[tuple[str, frozenset[str], str]] = []
+        self.fulls: list[str] = []
+
+    async def __call__(self, table: str, file: str, epoch: str) -> str:
+        return self.answer
+
+    async def full_of_states(self, table: str, states: frozenset[str], at: str) -> str:
+        self.states.append((table, states, at))
+        return "recovering"
+
+    async def full(self, table: str) -> str:
+        self.fulls.append(table)
+        return "recovering"
+
+
+async def _past_cap(world: _World) -> str:
+    """the copy started; a load's intent on VA holds VA's changes, four VA writes cross the held cap (3): the table
+    waits past its cap. The newest generation heard, its bar."""
+    await world.started()
+    _intent(world, _RESET, "VA", [("VA", 50, 5)])
+    await world.follower.catch_up()
+    for geo in range(1, 5):
+        world.write(_RESET, [("VA", geo, 900 + geo)])
+        await world.follower.catch_up()
+    assert "held_past_cap" in world.follower.status().waiting_for_full[_RESET], world.follower.status()
+    return f"inc:{world.log.count[_RESET]}"
+
+
+async def _past_whole_notes(world: _World, asks: _JoinAsks) -> str:
+    """the copy started; a load's intent on VA waits for its file (its loader alive: ``pending``); then the change
+    notes name a whole-table write the copy cannot walk past: the table waits past the whole note, the file wait
+    standing. The generation read then, its bar."""
+    await world.started()
+    world.write(_RESET, [("VA", 1, 111)])
+    assert await world.follower.catch_up()
+    _intent(world, _RESET, "VA", [("VA", 50, 5)])
+    await world.follower.catch_up()
+    assert _RESET in world.follower.status().waiting_for_file, world.follower.status()
+    world.registry.set_noted_keys_reader(_WholeNotes())
+    behind_at = _unnamed(world, _RESET, [("VA", 2, 222)])
+    await world.follower.catch_up()
+    assert "notes_whole" in world.follower.status().waiting_for_full[_RESET], world.follower.status()
+    assert asks.answer == "pending"
+    return behind_at
+
+
+async def _joined(world: _World, asks: _JoinAsks, standing: str, joining: str) -> str:
+    """the table waits for ``standing`` (``held_past_cap`` or ``notes_whole``), then ``joining`` (``file_covered``:
+    the writer answers a file the table waits for covered; ``partition_refused``: an older writer's VA load record
+    naming no file) joins its wait. The standing wait's bar."""
+    bar = await (_past_cap(world) if standing == "held_past_cap" else _past_whole_notes(world, asks))
+    if joining == "file_covered":
+        if standing == "held_past_cap":
+            # the cap ended the table's file waits: a commit too big to list whose file is gone, heard while it waits
+            _too_big(world, _RESET, [("VA", 5, 555)], [], ["state:VA", EVERY_STATE_NAMED])
+        asks.answer = "covered"
+    else:
+        world.l3.put(_RESET, [("VA", 0, 700), ("VA", 7, 707)])
+        world.log.unfiled(_RESET, [{"state": "VA"}])
+        world.lock.commit("state:VA")
+    await world.follower.catch_up()
+    for _ in range(500):
+        if joining in world.follower.status().waiting_for_full.get(_RESET, ""):
+            break
+        await asyncio.sleep(0.01)
+    assert joining in world.follower.status().waiting_for_full[_RESET], world.follower.status()
+    return bar
+
+
+async def _asked_at_every_look(asks: _JoinAsks, states: frozenset[str], bar: str) -> None:
+    """the writer is asked for the full of ``states`` again and again while the table waits, at one bar: the standing
+    wait's ``bar``, or a later one of its log the joining wait raised it to (never lowered)."""
+    asks.states.clear()
+    for _ in range(500):
+        if len(asks.states) >= 3:
+            break
+        await asyncio.sleep(0.01)
+    assert len(asks.states) >= 3, f"the joined wait stopped asking the writer for its states: {asks.states}"
+    assert len(set(asks.states)) == 1, asks.states
+    table, asked, at = asks.states[0]
+    held, raised = split_generation_token(bar), split_generation_token(at)
+    assert (table, asked) == (_RESET, states), asks.states
+    assert held is not None and raised is not None and raised[0] == held[0] and raised[1] >= held[1], (bar, at)
+
+
+_JOININGS = [
+    (standing, joining)
+    for standing in ("held_past_cap", "notes_whole")
+    for joining in ("file_covered", "partition_refused")
+]
+
+
+@pytest.mark.parametrize("shared", [False, True], ids=["duckdb", "worker_backend"])
+@pytest.mark.parametrize(("standing", "joining"), _JOININGS, ids=["-".join(pair) for pair in _JOININGS])
+async def test_a_wait_joined_by_a_covered_file_or_a_refused_partition_still_asks_for_its_states_and_reloads(
+    _volume: Path, monkeypatch: pytest.MonkeyPatch, shared: bool, standing: str, joining: str
+) -> None:
+    """Flips if a covered file's or a refused partition's wait joining a wait past the held cap or past a whole-table
+    note stops asking the writer to fold the states at the standing wait's bar (2026-12-03: the joined
+    wait took the newest why, and the ask branched on it; the full at the bar may then never come: cobalt prod
+    2026-12-01, every scope held, every report empty for over ten minutes), asks for a recovery neither needs, or
+    loses the whole note's reload of only the parts the full moved. Once the writer's full at the bar is published
+    the copy reloads from it and ends equal to L3, nothing read from L3."""
+    monkeypatch.setattr(copy_follower, "HELD_WHILE_WAITING_CAP", 3)
+    asks = _JoinAsks()
+    world = _World(_volume, recreate=asks, shared=shared)
+    read = _parts_read(monkeypatch, world)
+    bar = await _joined(world, asks, standing, joining)
+
+    await _asked_at_every_look(
+        asks, frozenset({"state:VA"}) if standing == "held_past_cap" else frozenset({EVERY_STATE}), bar
+    )
+    assert asks.fulls == [], "neither wait asks the writer to recover the table"
+
+    # a VA write after the join: a refused partition's wait takes a full past the newest generation heard when it was
+    # refused (its record names no file, and the copy cannot tell its epoch from a later one), as alone
+    world.write(_RESET, [("VA", 9, 909)])
+    await world.follower.catch_up()
+    # the writer's fold past every change: VA folded again, IL's part carried as it was
+    read.clear()
+    _recovered(world, f"inc:{world.log.count[_RESET]}", ("state:VA",))
+    await world.reloaded(_RESET)
+    assert await world.follower.catch_up()
+    assert read == ["state:VA"], "only the part the full moved is read off the volume"
+    assert world.same()
+    assert world.l3.statements[_RESET] == 0
+    world.follower.stop()
+
+
+@pytest.mark.parametrize(("standing", "joining"), _JOININGS, ids=["-".join(pair) for pair in _JOININGS])
+async def test_a_joined_wait_whose_log_is_then_lost_reloads_from_the_recovered_full(
+    _volume: Path, monkeypatch: pytest.MonkeyPatch, standing: str, joining: str
+) -> None:
+    """Flips if a joined wait (a covered file's or a refused partition's into a wait past the held cap or a
+    whole-table note) stands once the table's epoch log is lost: the writer's recovery publishes the table under the
+    new log only, never at the joined wait's bar, so it would wait until a restart. The lost log's wait replaces it,
+    asks the writer once to recover the table, and the recovered full is reloaded; the copy follows the new log, equal
+    to L3, nothing read from L3."""
+    monkeypatch.setattr(copy_follower, "HELD_WHILE_WAITING_CAP", 3)
+    asks = _JoinAsks()
+    world = _World(_volume, recreate=asks)
+    await _joined(world, asks, standing, joining)
+
+    recovered_at = world.log.lose(_RESET, "new")
+    await world.follower.catch_up()
+    for _ in range(500):
+        if asks.fulls:
+            break
+        await asyncio.sleep(0.01)
+    assert asks.fulls == [_RESET], "the lost log's wait asks the writer once to recover the table"
+    _recovered(world, recovered_at, ("state:VA", "state:IL"))
+    await world.reloaded(_RESET)
+    world.write(_RESET, [("IL", 3, 333)])
+    assert await world.follower.catch_up()
+    assert world.same()
+    assert world.l3.statements[_RESET] == 0
+    world.follower.stop()
+
+
+async def _standing(world: _World, asks: _JoinAsks, why: str) -> None:
+    """the copy started, and ``results`` waits for the writer's full for ``why``, its bar under the log read now."""
+    if why == "held_past_cap":
+        await _past_cap(world)
+        return
+    await world.started()
+    if why == "reset":
+        world.l3.reset(_RESET, [("VA", 0, 1), ("IL", 0, 2)])
+        world.log.reset(_RESET)
+        world.lock.commit("state:VA", "state:IL")
+    elif why == "schema_change":
+        world.l3.reset(_RESET, [("VA", 0, 1), ("IL", 0, 2)])
+        world.follower.schema_changed(_RESET, world.log.commit(_RESET, [("VA", 0)]))
+    elif why in ("file_lost", "file_covered"):
+        asks.answer = "covered" if why == "file_covered" else "recovering"
+        _too_big(world, _RESET, [("VA", 5, 555)], [], ["state:VA", EVERY_STATE_NAMED])
+    else:
+        world.l3.put(_RESET, [("VA", 0, 700)])
+        world.log.unfiled(_RESET, [{"state": "VA"}])
+        world.lock.commit("state:VA")
+    await world.follower.catch_up()
+    for _ in range(500):
+        if why in world.follower.status().waiting_for_full.get(_RESET, ""):
+            return
+        await asyncio.sleep(0.01)
+    raise AssertionError(f"{_RESET} does not wait for {why}: {world.follower.status()}")
+
+
+_STANDING = ["reset", "schema_change", "file_lost", "file_covered", "partition_refused", "held_past_cap"]
+
+
+@pytest.mark.parametrize("why", _STANDING)
+async def test_a_wait_standing_when_the_log_is_lost_is_replaced_by_the_wait_for_the_recovered_full(
+    _volume: Path, monkeypatch: pytest.MonkeyPatch, why: str
+) -> None:
+    """Flips if a wait for the writer's full (a reset's, a schema change's, a lost or covered file's, a refused
+    partition's, one past the held cap) stands once the table's epoch log is lost: it needs a full under the lost log,
+    and the writer's recovery publishes the table under the new log only, so it waited until a restart (only a wait
+    past a whole-table note was replaced before). The lost log's wait replaces it, asks the writer once to recover the
+    table, and the recovered full is reloaded; the copy follows the new log, equal to L3, nothing read from L3."""
+    monkeypatch.setattr(copy_follower, "HELD_WHILE_WAITING_CAP", 3)
+    asks = _JoinAsks()
+    world = _World(_volume, recreate=asks)
+    await _standing(world, asks, why)
+
+    recovered_at = world.log.lose(_RESET, "new")
+    await world.follower.catch_up()
+    for _ in range(500):
+        if asks.fulls:
+            break
+        await asyncio.sleep(0.01)
+    assert asks.fulls == [_RESET], f"the lost log's wait never replaced the {why} wait"
+    _recovered(world, recovered_at, ("state:VA", "state:IL"))
+    await world.reloaded(_RESET)
+    world.write(_RESET, [("IL", 3, 333)])
+    assert await world.follower.catch_up()
+    assert world.same()
     assert world.l3.statements[_RESET] == 0
     world.follower.stop()
