@@ -1218,7 +1218,7 @@ async def advance_for_write(
         cannot write the table's file itself (the hub resetting a table, lost-write recovery), named only for an owner
         that declared it confirms owed files. Never beside another file: a commit naming its own file names no owed one
     :ptype owed_delta_file: str | None
-    :param owed_kind: what the owed file holds, ``cleared`` or ``keys`` (``epoch_change.OWED_KINDS``)
+    :param owed_kind: what the owed file holds, ``cleared`` or ``keys``
     :ptype owed_kind: OwedKind | None
     :return: the token the advance wrote, as :func:`~threetears.core.collections.epoch_change.advance_recording`
     :rtype: str | None

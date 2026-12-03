@@ -102,7 +102,7 @@ read as :attr:`EpochChange.delta_file` with :attr:`EpochChange.delta_file_unconf
 :attr:`EpochChange.delta_file_owed` set; study of resets the hub makes itself, 2026-12-02, option (c)). Some records
 are written by a process that cannot write the table's file: it has no access to the owner's volume and does not know
 the table's typed columns (the platform's own table resets, lost-write recovery, a restore of the log after a loss).
-Such a record names the file the owner must write and, by its kind (:data:`OWED_KINDS`), what it must hold:
+Such a record names the file the owner must write and, by its kind (:data:`_OWED_KINDS`), what it must hold:
 ``cleared`` (the table was emptied and this change wrote nothing: the file is the clear alone, the one empty prefix) or
 ``keys`` (a keys-only file of the keys the record itself describes: the rows it lists, or every key stamped in its
 bracket ``[s_min, s_max]``, after the clears of the prefixes it names, the empty prefix for a reset). Every reader
@@ -142,7 +142,6 @@ __all__ = [
     "EPOCH_CHANGE_MAX_AGE",
     "OWED_CLEARED",
     "OWED_KEYS",
-    "OWED_KINDS",
     "OwedKind",
     "RESET_REASON",
     "WholeReach",
@@ -177,7 +176,6 @@ __all__ = [
     "changed_row_runs",
     "check_change_form",
     "check_delta_file",
-    "check_owed",
     "owed_delta_file_name",
     "check_whole_reach",
     "epoch_change_record",
@@ -199,7 +197,7 @@ OWED_CLEARED: Final = "cleared"
 #: the owed kind of a change the record describes by its keys, its bracket or its prefixes: a keys-only file
 OWED_KEYS: Final = "keys"
 #: every owed kind a record may name
-OWED_KINDS: Final[frozenset[str]] = frozenset({OWED_CLEARED, OWED_KEYS})
+_OWED_KINDS: Final[frozenset[str]] = frozenset({OWED_CLEARED, OWED_KEYS})
 
 
 @dataclass(frozen=True, slots=True)
@@ -466,7 +464,7 @@ class EpochChange(BaseModel):
         if self.delta_file_owed is not None:
             if not self.delta_file_unconfirmed or self.unconfirmed_writer is not None:
                 raise ValueError("an owed delta file is read as unconfirmed, and names no loading writer")
-            check_owed(
+            _check_owed(
                 self.delta_file,
                 self.delta_file_owed,
                 rows=bool(self.rows),
@@ -597,7 +595,7 @@ def _check_unconfirmed(
         raise ValueError("an unconfirmed delta file is named only on a whole-table record of a load's key prefixes")
 
 
-def check_owed(
+def _check_owed(
     owed: str | None,
     kind: str | None,
     *,
@@ -609,12 +607,11 @@ def check_owed(
 ) -> None:
     """refuse an owed file (module docstring) a record cannot describe: a name that is no delta file's, a kind not
     known, a ``cleared`` file on anything but a reset that names no rows, or a ``keys`` file on a record naming none of
-    the keys, a bracket, a prefix or a reset. Public so a producer (the hub's broker) checks what it names by the
-    record's own rule.
+    the keys, a bracket, a prefix or a reset.
 
     :param owed: the owed file's name
     :ptype owed: str | None
-    :param kind: its kind, one of :data:`OWED_KINDS`
+    :param kind: its kind, one of :data:`_OWED_KINDS`
     :ptype kind: str | None
     :param rows: the record lists rows
     :ptype rows: bool
@@ -633,8 +630,8 @@ def check_owed(
     if owed is None or kind is None:
         raise ValueError("a record names an owed delta file with its kind, both or neither")
     _check_delta_file(owed)
-    if kind not in OWED_KINDS:
-        raise ValueError(f"an owed delta file's kind is one of {sorted(OWED_KINDS)}, not {kind!r}")
+    if kind not in _OWED_KINDS:
+        raise ValueError(f"an owed delta file's kind is one of {sorted(_OWED_KINDS)}, not {kind!r}")
     if kind == OWED_CLEARED and (reason != RESET_REASON or rows or prefixes):
         raise ValueError("an owed file of kind cleared is named only on a reset that wrote nothing")
     bracket = s_min is not None and s_max is not None
@@ -656,7 +653,7 @@ def _check_owed_alone(
     s_min: int | None,
     s_max: int | None,
 ) -> None:
-    """refuse an owed file named beside another file, or one :func:`check_owed` refuses; nothing when none is named.
+    """refuse an owed file named beside another file, or one :func:`_check_owed` refuses; nothing when none is named.
 
     :param owed: the owed file's name, or None
     :ptype owed: str | None
@@ -682,7 +679,7 @@ def _check_owed_alone(
         return
     if any(other is not None for other in others):
         raise ValueError("a record names an owed delta file alone, never beside another file")
-    check_owed(owed, kind, rows=rows, reason=reason, prefixes=prefixes, s_min=s_min, s_max=s_max)
+    _check_owed(owed, kind, rows=rows, reason=reason, prefixes=prefixes, s_min=s_min, s_max=s_max)
 
 
 def _check_unconfirmed_writer(writer: str | None, unconfirmed: str | None) -> None:
@@ -1539,7 +1536,7 @@ async def advance_recording(
         docstring), with ``owed_kind``, for a source that records it; one built before it records the change naming no
         file, as before. Never beside another file
     :ptype owed_delta_file: str | None
-    :param owed_kind: what the owed file holds, one of :data:`OWED_KINDS`
+    :param owed_kind: what the owed file holds, one of :data:`_OWED_KINDS`
     :ptype owed_kind: OwedKind | None
     :return: the token the advance wrote, as :meth:`GenerationSource.advance`
     :rtype: str | None
@@ -2003,7 +2000,7 @@ def epoch_change_body(
     :param owed_delta_file: a file the table's owner owes (:attr:`EpochChange.delta_file_owed`), stored under its own
         field beside ``owed_kind``; never beside another file. ``None`` names none
     :ptype owed_delta_file: str | None
-    :param owed_kind: what the owed file holds, one of :data:`OWED_KINDS`
+    :param owed_kind: what the owed file holds, one of :data:`_OWED_KINDS`
     :ptype owed_kind: OwedKind | None
     :return: the stored body
     :rtype: bytes

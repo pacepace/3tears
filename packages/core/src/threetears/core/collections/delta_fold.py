@@ -249,12 +249,12 @@ import pyarrow.ipc as pa_ipc
 
 from threetears.core.arrow_keys import key_codes
 
-__all__ = ["DeltaFolds", "FoldedTable", "OwedConfirmer", "RebuildConcurrency"]
+__all__ = ["DeltaFolds", "FoldedTable", "RebuildConcurrency"]
 
 log = get_logger(__name__)
 
 
-class OwedConfirmer(Protocol):
+class _OwedConfirmer(Protocol):
     """what writes an owed delta file (``EpochChange.delta_file_owed``) from its record, as its table's owner:
     :meth:`~threetears.core.collections.delta_recreate.DeltaRecreator.confirm_owed`."""
 
@@ -823,7 +823,7 @@ class DeltaFolds:
         #: L3: never folded until confirmed, so every full lists it open (decision 53), and a recovery reads it
         self._unconfirmed: tuple[tuple[str, str], ...] = ()
         #: what writes the owed files its tables' records name (:meth:`confirm_owed_by`); None sets them aside
-        self._owed: OwedConfirmer | None = None
+        self._owed: _OwedConfirmer | None = None
         self._term: int | None = None
         #: each (delta file, state) share not folded yet, the deltas named as parts, the covered deltas not deleted
         self._pending: tuple[_Share, ...] = ()
@@ -1615,14 +1615,14 @@ class DeltaFolds:
         """
         self._post(_Confirmed(table=table, file=file, epoch=epoch, keys_only=True))
 
-    def confirm_owed_by(self, confirmer: OwedConfirmer) -> None:
+    def confirm_owed_by(self, confirmer: _OwedConfirmer) -> None:
         """name what writes the owed files this fold's tables' records name (``delta_recreate.DeltaRecreator``, built
         after the fold, which it tells): the fold hands it each owed record its start walk and its durable list's walk
         meet, so the owner writes them without any reader asking. Unset, owed records are set aside until confirmed
         (a copy's ask reaches the recreator).
 
         :param confirmer: what writes them
-        :ptype confirmer: OwedConfirmer
+        :ptype confirmer: _OwedConfirmer
         :return: nothing
         :rtype: None
         """

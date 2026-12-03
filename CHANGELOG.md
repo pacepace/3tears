@@ -21,8 +21,7 @@ file-less record, and every reader reloaded or rebuilt the table.
   `advance_for_write(...)`, `epoch_change_body(...)`, `EpochGenerationSource.advance_with_change(...)`, on every
   record of a change too large for one), never beside another file. Read as `EpochChange.delta_file` with
   `delta_file_unconfirmed` set and `EpochChange.delta_file_owed` the kind; a `keys` file is read keys-only
-  (`delta_file_keys_only`). Public: `OwedKind`, `OWED_CLEARED`, `OWED_KEYS`, `OWED_KINDS`, `check_owed` (a producer
-  checks what it names by the record's own rule).
+  (`delta_file_keys_only`). Public: `OwedKind`, `OWED_CLEARED`, `OWED_KEYS`, `owed_delta_file_name`.
 - `DeltaFileRecord.owed`; `delta_range_keys` answers `wait` with why `owed` until the owner's file reads confirmed,
   then known as for any file.
 - The durable list's entry carries the kind (`"owed"` on disk, only on such an entry; `DeltaListEntry.owed`). Its
@@ -60,7 +59,7 @@ below the oldest unconfirmed owed bracket (the keeper's), which would close it.
   once the file reads confirmed. `apply_epoch_change` never drops a table for an owed reset not yet written. With no
   delta volume mounted the record applies as before. Owed rows and keys-only owed records apply through the paths
   they already had (row messages; a copy asks the owner for a file it lacks).
-- The fold: `DeltaFolds.confirm_owed_by(confirmer)` (`OwedConfirmer`, a `DeltaRecreator`) has the writer write
+- The fold: `DeltaFolds.confirm_owed_by(confirmer)` (a `DeltaRecreator`) has the writer write
   each owed file its walks meet: the start walk (`_relearn`) and the durable list's walk while running
   (`_advance_list`). Both are the existing keyed `changes_after` reads of the table's records from the full's floor
   or the list's head, so finding owed records adds no log read; each owed file costs one footer open to see it is
