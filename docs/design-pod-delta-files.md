@@ -134,6 +134,12 @@ the browser.
     recovery delta, folds it into the full, publishes, and (in delete mode, decision 54) deletes the leftover files it
     covers. Copies, which lost the log too,
     wait for that manifest. A whole read stays only for a true cold start, with no full anywhere.
+    **Amended 2026-12-03 (0.96.6): a failed fold round is never a reason for this recovery.** Three fold rounds
+    failed in a row used to hand every queued table to a recovery by key, an L3 read of every change since the full,
+    for a fault of the volume or the fold's worker that the same round gets past once it clears. Now a failed round
+    keeps its files and the same round is tried again from the volume after a wait of 1 s doubling to 60 s
+    (`DeltaFolds(retry_waits=)`, the copy follower's `RETRY_WAITS` by default). Only a file the volume no longer has is
+    handed on, as a lost file, and the round of the rest is tried again without it.
 29. **A missing or corrupt delta file is recreated once by the writer; copies wait.** A copy that finds a change's file
     missing or unreadable reads nothing from L3: it marks that table waiting for the file, keeps serving the rest,
     and asks the writer (a NATS request) for that file. The writer recreates it once: that change's rows read from L3
@@ -141,6 +147,11 @@ the browser.
     keys has them only in the bad file, so the writer recovers that table with decision 28's recovery delta instead.
     Copies then apply the file and go on; a recreated file may hold newer values than the original, which later
     changes apply over, newest per key. Counted and logged. L3 is read once, by the writer, never by every pod.
+    **Amended 2026-12-03 (0.96.6): a copy waits only for a file that can hold a change for it.** A file whose
+    commit is known to have written no state (its record marked complete and naming none) is not waited for: it holds
+    nothing to apply. A load's file whose record says nothing landed is not waited for either (decision 43's
+    amendment). A load's or a clear's file that is covered or lost reloads from the full only the states its prefixes
+    name, not the whole table (decision 54's amendment).
 30. **Which pods may send and serve recreate requests is a per-pod registry setting, like `object_store`.** A tool pod
     row gains a `delta_files` opt-in (a migration, and an `aibots tool-pod` command to turn it on, run by reports'
     provisioning); the hub carries it into the pod's NATS login, and 3tears' `build_permissions` grants the
@@ -217,6 +228,22 @@ the browser.
     rewrites the file under the same name with what L3 holds, and confirms it. The pod writes no no-file record of its
     own for a request the hub owns; a hub crash with no record is found and re-read by the writer the same way. For an
     opted-in table, a partition drop from a no-file record refuses loudly instead of reading L3 in every copy.
+    **Amended 2026-12-03 (0.96.6): a load that landed nothing changes nothing, and nobody reads L3 for it.** A hub
+    that stopped a load names exactly what landed beside the unconfirmed file (`EpochChange.unconfirmed_outcome`, read
+    as `load_outcome`: rows committed, whole files, the file stopped in, rows whose COMMIT is in doubt). When it says
+    nothing landed (none committed, none in doubt), every copy's registry applies the record as no change: nothing
+    applied, dropped or waited for, the volume not read, and a wait for the same file under the load's intent record
+    ends too. Each copy sends the writer one ask for the file, never waited on and never sent again, whatever the
+    answer: the migrate step for a 0.96.5 writer that restarted while the load ran and holds the file waiting to be
+    confirmed, to be removed once no 0.96.5 writer can run (open question 4). The writer, asked, writes the file again
+    empty under its name, marked confirmed, reading nothing from L3 or from the file; its fold never folds such a file,
+    never waits for it, and lists it open in no full. The pod that saved the file keeps it while any record may name it
+    (rows committed, a COMMIT in doubt, or a file begun); such a file is deleted only in delete mode and only once every
+    copy's beat is past the record's epoch (decision 54), never by the orphan sweep, since a copy older than 0.96.6 may
+    still be waiting to read it. A record whose outcome is absent or names rows that may have landed is read as before:
+    the writer reads the request's keys from L3 by key once and confirms the file. A load the hub answers
+    `LOAD_FILES_BUSY` ran nothing and has no record: the pod raises it (`LoadFilesBusyError`) and its file is an orphan
+    for the sweep; the caller sends the load again after a wait of its own.
 44. **A bulk load writes its intent before its first commit** (Pace, 2026-11-23). The hub writes the unconfirmed
     record, naming the file and the hub instance, before it commits any rows, and the confirmed record once the load
     finishes. A hub that crashes mid-load leaves the intent behind. The writer confirms it (decision 43) only once the
@@ -365,6 +392,11 @@ taken from the notes) is no longer needed once this lands, since nothing expires
     record's states only when marked; an unmarked record of a scoped table is recovered by every state the table holds
     (the full's and L3's, counted `every_state`; 3tears `work/0950-scope-mark`). The reports pod runs keep mode, so
     neither path runs there yet.
+    **Amended 2026-12-03 (0.96.6): a load's or a clear's file reloads only the states its prefixes name.** A record
+    without the mark is no longer a whole-table reload when it is a load's or a clear's: its prefixes are every row its
+    change wrote, so a covered or lost file of it, and a refused prefix record (decision 43), reloads from the full only
+    the states its prefixes name. It reloads the whole table when a prefix does not name the table's state column or
+    the table's key does not hold it. A wait whose states are known and are none ends with nothing reloaded.
 55. **AP marks are kept per state; a load is a bounded slice; one failed page never throws a load away** (Pace,
     2026-11-25: "a load's time tracks the rows it writes, never the point in the night; one slow or failed page never
     throws away a whole load"). **Before:** one mark per table; one `_PagesFailed` cancelled every state's task and the
@@ -394,6 +426,21 @@ taken from the notes) is no longer needed once this lands, since nothing expires
     load = 142,300: **N = 140,000**. The count is rows the change statement names, at least the rows written (only rows
     that differ are written), so a load stays at or under the target. **Not built** (said, not dropped): a cold start
     committing per state after its first per-state commit; the cold start still loads every state in one commit.
+56. **A run deleted's record names each prefix's delete epoch; no copy reads it yet** (2026-12-03, 0.96.6). The
+    lost-write backstop re-records a run deleted in a dead writer's window as a whole-table record of its prefixes, and
+    now names, one per prefix and in its order, the epoch of the prefix's newest run marker it read
+    (`EpochChange.run_deleted_at`). L3 hides every row under a prefix stamped below that epoch. **Only the record half
+    ships in 0.96.6:** it costs one field on such a record and changes nothing for any copy. **What a copy does with
+    such a record today:** it names prefixes and no file, so a copy of a table that opts in to delta files cannot tell
+    it from an older writer's load; it refuses it (`copy_follower_partition_refused_total`, logged at ERROR), reads
+    nothing from L3, and reloads the states its prefixes name from the writer's next full (the whole table when a prefix
+    names no state), as before. Any other follower drops the prefixes. **What the copy half needs:** a registry callback
+    that carries the prefixes with their delete epoch to a copy (today a fileless record reaches it only as a partition,
+    `on_partition`); a row-epoch declaration on `FollowedTable` (it has none), so a copy knows which column holds a
+    row's epoch; and, in the copy, the keys under each prefix named through its own local keyed read, filtered in Arrow
+    to those whose epoch is below the prefix's delete epoch, and staged as deletes. **The log keeper's restores do not
+    pass it:** a restored change carries the prefix epochs (`NotedChange.prefix_epochs`) but the record body the epoch
+    source builds from it names none, so a restored run deleted reads as before.
 
 ## How it works
 
@@ -517,3 +564,8 @@ What this says:
      50 KiB/s per GiB stored: dev holds 335 GiB (about 17 MB/s baseline), prod 549 GiB (about 27 MB/s). The night's
      busiest hour of folds is 0.11 MB/s, so no throughput change is needed.
 3. **Local stack and replay:** a shared Docker volume stands in for EFS, so the burst replay proves the same paths.
+4. **The nothing-landed migrate step's removal (contract step).** A copy of 0.96.6 sends the writer one unawaited ask
+   for each record whose load landed nothing (decision 43's 2026-12-03 amendment), only for a 0.96.5 writer that holds
+   such a file waiting to be confirmed. Remove it once no 0.96.5 writer can run: the code is marked `MIGRATE STEP`
+   (`CollectionRegistry`'s nothing-landed apply and the copy follower's ask), and this entry is where its removal is
+   tracked.
