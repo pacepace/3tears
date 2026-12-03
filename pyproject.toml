@@ -667,6 +667,10 @@ module = [
     # and the file sets that follow a copy: the moved keys and the moved rows, filed and trimmed in Arrow
     "threetears.core.collections.moved_keys",
     "threetears.core.collections.moved_rows",
+    # and the update pass that writes a cut's next file from them (its version's rows lent as Arrow)
+    "threetears.core.collections.cut_updates",
+    # and the change-cost tests' night load and yardstick, made in Arrow
+    "threetears.core.testing.change_costs",
     # and queries over the copy in worker processes, answered in shared Arrow
     "threetears.core.collections.copy_queries",
     # and the copy follower's own reads over its copy (lookups and jobs answered in shared Arrow)
@@ -762,6 +766,7 @@ module = [
     "packages.core.tests.unit.collections.test_moved_keys",
     "packages.core.tests.unit.collections.test_moved_rows",
     "packages.core.tests.unit.collections.test_cut_claims",
+    "packages.core.tests.unit.collections.test_cut_updates",
     "packages.core.tests.unit.collections.test_file_sets_lent",
     "packages.core.tests.unit.shared_arrow.test_shared_arrow_version_parts",
     "packages.core.tests.unit.collections.test_copy_tier_bound",

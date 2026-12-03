@@ -6,9 +6,15 @@ its own link to it, so one pod's link can be cut as a dead pod's is) and one vol
 through its own real 3tears :class:`FileSetWriter` (small Arrow tables, the merges in real worker processes). Where a
 cut stands is what the writer listed in ``live.json``; nothing is held in either pod.
 
-Every test runs in virtual time (:func:`threetears.core.testing.in_virtual_time`): the lease's renewals, its expiry
+The tests run in virtual time (:func:`threetears.core.testing.in_virtual_time`): the lease's renewals, its expiry
 timer and the callbacks' waits run on the loop's clock, which jumps to the next timer whenever nothing is ready. No
-wall-clock wait, no sleep to let anything settle: work is counted.
+wall-clock wait, no sleep to let anything settle: work is counted. Except where several cuts' real files are written
+while leases are held across them (:func:`test_two_pods_advance_six_cuts_each_once_at_most_three_at_once_each`): the
+writer's jobs run in real worker processes, and while the loop waits on one nothing is ready, so a virtual clock jumps
+from timer to timer as fast as the loop turns, however long the real write takes; on a slow machine it can pass a
+lease's renewal and expiry deadlines while a holder is still writing, and the cut is lost or made twice. That test runs
+on the real clock, where a 30-second lease cannot lapse under a write of milliseconds, and each advance starts after a
+real 50 ms instead of a virtual second (the overlap the two pods share the cuts by).
 """
 
 from __future__ import annotations
@@ -164,8 +170,11 @@ class _Pod:
         *,
         gate: asyncio.Event | None = None,
         answer_other: bool = False,
+        start: float = 1.0,
     ) -> None:
         self.name = name
+        #: how long each advance waits before its work: the job's start, on whichever clock the test runs
+        self.start = start
         self.link = _Link(bucket)
         self.writer = volume.writer()
         self.gate = gate
@@ -183,7 +192,7 @@ class _Pod:
         self.in_flight += 1
         self.most_in_flight = max(self.most_in_flight, self.in_flight)
         try:
-            await asyncio.sleep(1)  # the job's start, on the virtual clock
+            await asyncio.sleep(self.start)  # the job's start
             if self.gate is not None:
                 await self.gate.wait()
             reached = self.wanted[cut]
@@ -257,11 +266,11 @@ async def test_of_two_pods_that_see_one_cut_behind_one_makes_the_file_and_the_ot
     assert volume.positions(_cut("TX")) == FileSetPositions(start={"items": "i:3"}, reached={"items": "i:7"})
 
 
-@in_virtual_time
 async def test_two_pods_advance_six_cuts_each_once_at_most_three_at_once_each(tmp_path: Path) -> None:
+    # the real clock (the module's doc says why): leases of 30 s held across real writes of milliseconds
     async with _volume(tmp_path) as volume:
         bucket = await _bucket()
-        a, b = _Pod("pod-a", bucket, volume), _Pod("pod-b", bucket, volume)
+        a, b = _Pod("pod-a", bucket, volume, start=0.05), _Pod("pod-b", bucket, volume, start=0.05)
         behind = {_cut(scope): {"items": "i:2", "geo": "g:1"} for scope in ("AZ", "GA", "MI", "NV", "PA", "WI")}
         await asyncio.gather(a.pass_over(behind), b.pass_over(behind))
         made = [cut for cut, _ in a.advanced + b.advanced]
