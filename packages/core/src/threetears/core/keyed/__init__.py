@@ -5,7 +5,8 @@ its SQL again (the no-whole-reads rule, :mod:`threetears.enforcement.no_whole_re
 as keyed by construction, judged by the key it names):
 
 - **a keyed read** by a batch of keys or key prefixes, chunked: :func:`read_keyed`, :func:`read_keyed_arrow`
-  (:class:`KeyBatch`, ``by`` pins a tenant or scope; :class:`AnyOf` is a set filter); one key's rows, its first
+  (:class:`KeyBatch`, its key columns or a :class:`Pin` of an expression an index holds; ``by`` pins a tenant or
+  scope; :class:`AnyOf` is a set filter); one key's rows, its first
   row or that row's column, bound as a hand-written ``WHERE a = $1`` binds it: :func:`read_by`, :func:`read_row`,
   :func:`read_value`;
 - **a listing's page**: a bound prefix, a closed sort, an opaque cursor, a ``LIMIT``, visibility as a keyed
