@@ -447,6 +447,46 @@ class VoteTotals:
         return DerivedPages(pages=[ChangePage(ROWS, VOTE_TOTALS, totals)], whole=frozenset({VOTE_TOTALS}))
 
 
+@dataclass(frozen=True, slots=True)
+class TotalsOf:
+    """:class:`VoteTotals` over another followed table, ``source``: its changed states' totals marked ``change`` on a
+    change, every state's marked ``whole`` at a whole settle.
+
+    :ivar source: the followed table the totals are derived from
+    """
+
+    source: str
+
+    def derive(self, applied: AppliedTables) -> Sequence[ChangePage]:
+        """the totals of the states the change wrote or deleted of ``source``.
+
+        :param applied: what the change did
+        :ptype applied: AppliedTables
+        :return: one rows page of totals, or none
+        :rtype: Sequence[ChangePage]
+        """
+        rows = applied.rows.get(self.source)
+        deleted = applied.deleted.get(self.source)
+        states = set(rows["state"].to_pylist()) if rows is not None else set()
+        states |= set(deleted["state"].to_pylist()) if deleted is not None else set()
+        if not states:
+            return []
+        votes = applied.table(self.source)
+        votes = votes.filter(pc.is_in(votes["state"], value_set=pa.array(sorted(states), pa.string())))
+        return [ChangePage(ROWS, VOTE_TOTALS, _vote_totals(votes, "change"))]
+
+    def derive_whole(self, applied: AppliedTables) -> DerivedPages:
+        """every state's totals of ``source``, replacing the table whole.
+
+        :param applied: the version read whole
+        :ptype applied: AppliedTables
+        :return: the totals
+        :rtype: DerivedPages
+        """
+        totals = _vote_totals(applied.table(self.source), "whole")
+        return DerivedPages(pages=[ChangePage(ROWS, VOTE_TOTALS, totals)], whole=frozenset({VOTE_TOTALS}))
+
+
 #: the lane's whole-settle test's derived table, per run (``PartRule.run_column``): each results state's runs
 RUNS = "runs"
 RUNS_SCHEMA = pa.schema(

@@ -36,6 +36,7 @@ from threetears.core.testing.l1_tables import L1_EVICTION_INFO, TEST_L1_TABLE
 
 pa = pytest.importorskip("pyarrow")
 duckdb = pytest.importorskip("duckdb")
+ipc = pytest.importorskip("pyarrow.ipc")
 
 from prometheus_client import REGISTRY  # noqa: E402
 from threetears.core.cache.duckdb import DuckDBBackend, StagedChange  # noqa: E402
@@ -44,6 +45,8 @@ from threetears.core.collections import CollectionRegistry  # noqa: E402
 import threetears.core.collections.copy_follower as copy_follower  # noqa: E402
 from threetears.core.collections.change_notes import NotedKeysPage  # noqa: E402
 from threetears.core.collections.copy_checkpoint import Checkpoint, CopyCheckpoints  # noqa: E402
+from threetears.core.collections.copy_parts import PartRule  # noqa: E402
+from packages.core.tests.unit.collections import copy_hooks  # noqa: E402
 from packages.core.tests.copy_workers_support import COPY_WORKERS  # noqa: E402
 from threetears.core.collections.copy_key_work import INLINE_KEYS  # noqa: E402
 from threetears.core.collections.copy_follower import (  # noqa: E402
@@ -2785,3 +2788,104 @@ async def test_a_busy_copys_pins_only_beat_is_renewed_each_interval_so_a_quiet_r
         other.cancel()
         run.cancel()
         await asyncio.gather(other, run, return_exceptions=True)
+
+
+#: ``results``' totals by state, derived by the copy's hooks (``copy_hooks.TotalsOf``) and kept in its checkpoint
+_TOTALS = FollowedTable(
+    name=copy_hooks.VOTE_TOTALS,
+    key=("state",),
+    columns=(
+        Column(name="state", column_type=STRING_TYPE),
+        Column(name="votes", column_type=BIGINT_TYPE),
+        Column(name="how", column_type=STRING_TYPE),
+    ),
+    scope=("state", "state:"),
+)
+
+
+async def _derived_replica(
+    volume: Path, l3: _L3, log: _Log, lock: _Scopes, store: _Store, pointers: _Pointers, owner: str
+) -> tuple[SharedCopy, CopyFollower, CopyCheckpoints]:
+    """a replica starting from the volume whose copy derives :data:`_TOTALS` from ``results`` and whose checkpoint
+    holds ``plain`` and the derived table (the opted-in tables' full is on the volume alone)."""
+    tables = [_followed(_RESET), _followed(_OTHER), _followed(_PLAIN)]
+    totals = (copy_hooks.VOTE_TOTALS_SCHEMA, PartRule(copy_hooks.VOTE_TOTALS, ("state",), scope_column="state"))
+    shared = await SharedCopy(
+        tables,
+        derived={copy_hooks.VOTE_TOTALS: totals},
+        hooks=copy_hooks.TotalsOf(_RESET),
+        preload=(copy_hooks.__name__,),
+    ).started()
+    checkpoints = CopyCheckpoints(
+        name="derived",
+        tables=[_followed(_PLAIN), _TOTALS],
+        backend=shared.copy,
+        store=store,
+        pointers=pointers,
+        retire=store.retire,
+        owner=owner,
+        encode_stamp=lambda stamp: {"version": stamp.version, "epochs": stamp.epochs},
+        decode_stamp=lambda data: SimpleNamespace(**data, pending=frozenset()),
+    )
+    registry = CollectionRegistry()
+    for name in (_RESET, _OTHER, _PLAIN):
+        registry.follow_generation(name)
+    follower = CopyFollower(
+        registry,
+        tables,
+        shared.copy,
+        l3,
+        settled=lock.settled,
+        generation=log.current,
+        changes=log,
+        page_size=50,
+        stamp_table="scope_epochs",
+        checkpoints=checkpoints,
+        fulls=VolumeFulls(volume, [_followed(_RESET), _followed(_OTHER)], poll_seconds=0.01),
+        drift_workers=COPY_WORKERS,
+        queries=shared.queries,
+    )
+    return shared, follower, checkpoints
+
+
+def _totals_part(store: _Store, checkpoint: Checkpoint, state: str) -> list[tuple[Any, ...]]:
+    """the derived table's rows a checkpoint holds of one state."""
+    rows: list[tuple[Any, ...]] = []
+    for name, scope, _ in checkpoint.tables[copy_hooks.VOTE_TOTALS].parts:
+        if scope == f"state:{state}":
+            part = ipc.open_stream(store.objects[name]).read_all()
+            rows.extend(zip(*(part.column(c).to_pylist() for c in ("state", "votes", "how")), strict=True))
+    return sorted(rows)
+
+
+async def test_a_start_from_the_volume_serves_every_derived_row_whatever_its_checkpoint_held(_volume: Path) -> None:
+    """a copy starting from the volume whose checkpoint holds its derived tables: its start loads them from the
+    checkpoint, then settles every state whole from the volume's full, so it serves every derived row as the full and
+    the log hold them, whatever the checkpoint held; and it is never a start wholly from the checkpoint (False), so a
+    checkpoint's derived rows are never served as they are."""
+    l3, log, lock, store, pointers = _L3(), _Log(), _Scopes(), _Store(), _Pointers()
+    rows = [("VA", i, 10 + i) for i in range(4)] + [("IL", i, 20 + i) for i in range(4)]
+    for name in (_RESET, _OTHER, _PLAIN):
+        l3.put(name, rows)
+    publish_full_manifest(_volume, term=1, tables={name: _entry(_volume, name, rows, "inc:1") for name in _OPTED})
+    first, writer, checkpoints = await _derived_replica(_volume, l3, log, lock, store, pointers, "a")
+    assert not await writer.start()
+    assert await writer.catch_up()
+    await writer.checkpointed()
+    newest = Checkpoint.decode(next(iter(pointers.entries.values()))[0])
+    assert _totals_part(store, newest, "VA") == [("VA", 46, "whole")]
+    # VA's results move; the writer derives VA again as it applies, and no checkpoint is due (one row of many)
+    delta = TableDelta(name=_RESET, types=_TYPES, key=_KEY)
+    delta.rows([dict(zip(_NAMES, ("VA", 0, 1000), strict=True))], list(_NAMES))
+    l3.put(_RESET, [("VA", 0, 1000)])
+    log.commit(_RESET, [("VA", 0)], delta_file=write_delta_file(_volume, delta, "w1"))
+    lock.commit("state:VA")
+    assert await writer.catch_up()
+    assert first.rows(copy_hooks.VOTE_TOTALS) == [("IL", 86, "whole"), ("VA", 1036, "change")]
+    # the writer folds VA's change into a new full; a second replica starts from it and the checkpoint
+    moved = [("VA", 0, 1000)] + [r for r in rows if r != ("VA", 0, 10)]
+    publish_full_manifest(_volume, term=1, tables={name: _entry(_volume, name, moved, "inc:2") for name in _OPTED})
+    second, follower, _ = await _derived_replica(_volume, l3, log, lock, store, pointers, "b")
+    assert not await follower.start()  # never wholly from the checkpoint: a start from the volume settles whole
+    assert await follower.catch_up()
+    assert second.rows(copy_hooks.VOTE_TOTALS) == [("IL", 86, "whole"), ("VA", 1036, "whole")]

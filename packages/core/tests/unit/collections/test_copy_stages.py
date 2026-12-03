@@ -954,3 +954,51 @@ async def test_a_whole_settle_is_a_step_of_the_apply_lane_its_merge_run_and_a_ch
     assert int(applied.version.removeprefix("c-")) > int(again.version.removeprefix("c-"))
     assert sorted(shared.rows(_TABLE)) == [("NC", 1, 2), ("VA", 1, 9)]
     assert stages.lane.status().settles == 2
+
+
+#: :data:`copy_hooks.VOTE_TOTALS` as an ordinary derived table, kept per state (its scope the votes' own)
+_SCOPED_TOTALS = FollowedTable(
+    name=copy_hooks.VOTE_TOTALS,
+    key=("state",),
+    columns=(
+        Column(name="state", column_type=STRING_TYPE),
+        Column(name="votes", column_type=BIGINT_TYPE),
+        Column(name="how", column_type=STRING_TYPE),
+    ),
+    scope=("state", "state:"),
+)
+
+
+async def _scoped_totals() -> SharedCopy:
+    """a copy whose hooks derive :data:`copy_hooks.VOTE_TOTALS` per state, change by change and whole."""
+    totals = (copy_hooks.VOTE_TOTALS_SCHEMA, PartRule(copy_hooks.VOTE_TOTALS, ("state",), scope_column="state"))
+    return await SharedCopy(
+        [_FOLLOWED],
+        derived={copy_hooks.VOTE_TOTALS: totals},
+        hooks=copy_hooks.VoteTotals(),
+        preload=(copy_hooks.__name__,),
+    ).started()
+
+
+async def test_a_replica_started_from_the_first_checkpoint_after_a_whole_read_holds_every_derived_row() -> None:
+    """Flips (fails today) while a start that read L3 whole writes its first checkpoint before its whole settle
+    publishes: that checkpoint holds the derived tables empty, later checkpoints rewrite only the scopes a change
+    touches, and a replica started wholly from any of them serves no derived row of a scope unchanged since.
+    Correct: every derived row the writer holds, in the first checkpoint and in every replica started from it."""
+    l3, log, lock, objects, pointers = _L3(), _Log(), _Seqlock(), _Objects(), _Pointers()
+    l3.put([("VA", i, 1) for i in range(10)] + [("IL", i, 2) for i in range(5)] + [("OH", i, 3) for i in range(4)])
+    log.commit(None)
+    shared, writer = await _replica(
+        l3, log, lock, objects, pointers, "a", shared=await _scoped_totals(), derived=[_SCOPED_TOTALS]
+    )
+    assert not await writer.start()  # no checkpoint: L3 read whole; the whole settle is due
+    assert await writer.catch_up()  # the pass applies (and asks a checkpoint), then settles whole
+    await writer.checkpointed()
+    held = shared.rows(copy_hooks.VOTE_TOTALS)
+    assert held == [("IL", 10, "whole"), ("OH", 12, "whole"), ("VA", 10, "whole")]
+    second, replica = await _replica(
+        l3, log, lock, objects, pointers, "b", shared=await _scoped_totals(), derived=[_SCOPED_TOTALS]
+    )
+    assert await replica.start()  # wholly from the checkpoint: no whole settle, nothing derived again
+    assert await replica.catch_up()
+    assert second.rows(copy_hooks.VOTE_TOTALS) == held
