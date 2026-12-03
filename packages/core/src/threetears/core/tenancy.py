@@ -61,6 +61,7 @@ __all__ = [
     "epoch_change_key",
     "no_tenant",
     "owner_reads",
+    "record_tenant",
     "rows_with_tenants",
     "schema_tenant",
     "tenant_column",
@@ -200,6 +201,38 @@ def value_tenant(value: str) -> str:
     return _token("v", value)
 
 
+def record_tenant(schema: str | None, tenancy: Tenancy, value: str | None = None) -> str | None:
+    """the change-log tenant a change of a table of ``tenancy`` kept in ``schema`` goes under, ``None`` for ``_all``:
+    THE one rule. Every writer of a record (a live commit, a lost write's recovery, a log restore) and every reader
+    (:meth:`PodTenants.keys_for`, so :func:`owner_reads`) derives a key by it, so one change is one record under the
+    key its owner's reader reads.
+
+    - a schema table (:data:`TENANT_BY_SCHEMA`): ``s-{schema}``, wherever the schema is; ``None`` when no schema is
+      named (a writer refuses that itself, ``SchemaTenantUnknownError``: never ``_all``, where none of its pods read);
+    - a column table (:func:`tenant_column`): ``v-{value}`` for a row whose tenant column holds ``value``; ``_all``
+      for a change of no one row (a reset, keys unknown) or a ``NULL`` value;
+    - every other table (:func:`no_tenant`, :data:`TENANCY_UNDECLARED`): ``_all``, in whichever schema it lives. A
+      table that declares no tenancy in a pod's own schema is read by its owner under ``_all``
+      (``PodTenants(schema=...).keys_for``), so its records go there, never under the schema's ``s-`` key.
+
+    The SQL twin of the column branch is :func:`column_tenant_sql` (a read naming each row's tenant).
+
+    :param schema: the schema the table is kept in
+    :ptype schema: str | None
+    :param tenancy: the table's declaration
+    :ptype tenancy: Tenancy
+    :param value: a column table's row's tenant column value (as text), ``None`` for a change of no one row
+    :ptype value: str | None
+    :return: the tenant token, ``None`` for ``_all``
+    :rtype: str | None
+    """
+    if tenancy.kind == "schema":
+        return None if schema is None else schema_tenant(schema)
+    if tenancy.kind == "column" and value is not None:
+        return value_tenant(value)
+    return None
+
+
 @dataclass(frozen=True, slots=True)
 class PodTenants:
     """the tenants an agent or tool pod reads in the change log: the only shape a pod's reader takes.
@@ -227,13 +260,14 @@ class PodTenants:
         :rtype: tuple[str, ...]
         :raises ValueError: for a schema table, when the pod reads no schema of its own
         """
-        if tenancy.kind == "schema":
-            if self.schema is None:
-                raise ValueError("a pod that reads no schema of its own reads no schema table's records")
-            return (schema_tenant(self.schema),)
+        if tenancy.kind == "schema" and self.schema is None:
+            raise ValueError("a pod that reads no schema of its own reads no schema table's records")
+        # the one rule (record_tenant): the key a change of the pod's own schema's table goes under, and for a column
+        # table its customer's rows' key beside _all, where a change of no one customer goes
+        own = record_tenant(self.schema, tenancy) or ALL_TENANTS
         if tenancy.kind == "column" and self.customer is not None:
-            return (value_tenant(self.customer), ALL_TENANTS)
-        return (ALL_TENANTS,)
+            return (record_tenant(self.schema, tenancy, self.customer) or ALL_TENANTS, own)
+        return (own,)
 
 
 def owner_reads(schema: str | None, tenancy: Tenancy, tenant: str | None) -> bool:
@@ -277,7 +311,7 @@ def _row_tenant(tenancy: Tenancy, columns: Mapping[str, str | None] | None) -> s
     if tenancy.kind != "column" or tenancy.column is None or not columns:
         return None
     value = columns.get(tenancy.column)
-    return None if value is None else value_tenant(str(value))
+    return record_tenant(None, tenancy, None if value is None else str(value))
 
 
 def _table_segment(table: str) -> str:

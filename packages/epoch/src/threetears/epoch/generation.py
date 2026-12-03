@@ -78,6 +78,7 @@ from threetears.core.collections.epoch_change import (
     read_logged_epoch_change,
 )
 from threetears.core.collections.generation import split_generation_token, tenancy_of_table
+from threetears.core.collections.undeclared_tables import is_undeclared_table
 from threetears.core.frozen_state import EMPTY, with_entry, without_entry
 from threetears.core.exceptions import (
     ChangeLogKeyRefusedError,
@@ -167,7 +168,9 @@ def _note_untenanted(table_name: str) -> None:
     :param table_name: the table
     :ptype table_name: str
     """
-    if tenancy_of_table(table_name).kind != "schema":
+    # a table no listed module declares (a tool pod's own, recovered by the hub) is asked of no registry: its records
+    # go on _all, the key its owner reads it by (record_tenant), so there is nothing to say, and nothing reported
+    if is_undeclared_table(table_name) or tenancy_of_table(table_name).kind != "schema":
         return
     counter(
         "threetears_epoch_change_schema_record_untenanted_total",
