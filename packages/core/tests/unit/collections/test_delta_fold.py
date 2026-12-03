@@ -1747,6 +1747,80 @@ async def test_a_restarted_writer_relearns_a_load_whose_intent_record_its_confir
     await writer.folds.close()
 
 
+#: a stopped load's outcome saying nothing of it landed: no row committed, no COMMIT in doubt (the hub's L3LoadOutcome)
+_NOTHING_LANDED = {
+    "rows_committed": 0,
+    "whole_files": 0,
+    "stopped_file": 0,
+    "stopped_file_rows": 0,
+    "rows_in_doubt": 0,
+    "not_started_from": 1,
+}
+
+
+@pytest.mark.parametrize("confirmed_first", [False, True], ids=["relearn_first", "writer_confirmed_first"])
+async def test_a_restarted_writer_never_holds_open_a_stopped_load_that_landed_nothing(
+    tmp_path: Path, workers: ProcessWorkers, confirmed_first: bool
+) -> None:
+    """Flips if a writer restarting past a stopped load whose record says nothing of it landed (0 committed, no COMMIT
+    in doubt; sweep rows H2, F1 and F4, cobalt prod 2026-12-03) leaves its file waiting to be confirmed: every full
+    then lists it open and holds the table's states back until a copy asks, though no row changed; or if it ever folds
+    the request's own rows (L3 never took them), or owes a recovery for it. Either order with the writer's own empty
+    confirm (before the restart, or after it, told as any confirmed file) ends the same."""
+    schema = _votes_schema()
+    writer = _writer(tmp_path, schema, workers)
+    writer.write_open = False  # each commit ends its write: the full claims every file below the term but those open
+    log = _Log()
+    first = await writer.commit(_votes("TX", range(5), 3))
+    log.append("votes", "inc:1", first)
+    loaded = writer.save(_votes("TX", range(1000, 1008), 2))
+    log.records[("votes", "inc:2")] = EpochChange(
+        table="votes",
+        token="inc:2",
+        whole_table=True,
+        prefixes=[{"state": "TX"}],
+        delta_file=loaded,
+        delta_file_unconfirmed=True,
+        unconfirmed_outcome=dict(_NOTHING_LANDED),
+    )
+    await writer.folds.close()
+
+    def confirm_empty() -> None:
+        """the writer's answer to an ask (DeltaRecreator._confirm_empty): the file written again empty, confirmed."""
+        delta = TableDelta(name="votes", types=rail_arrow_types(schema.columns), key=tuple(schema.pk_columns))
+        assert write_delta_file(tmp_path, delta, Path(loaded).stem, confirmed=True) == loaded
+
+    if confirmed_first:
+        confirm_empty()
+    l3 = _L3({"votes": []}, {"votes": ("state", "geo_id")})
+    recovered = _recoveries("log_lost")
+    writer.folds = DeltaFolds(
+        tmp_path, [FoldedTable.of(schema, scope=_SCOPE)], retention="delete", copies=NO_COPIES, workers=workers
+    )
+    assert await writer.folds.start(l3, _Generations({"votes": "inc:2"}), changes=log, version=6) == ()
+    assert l3.statements == Counter() and _recoveries("log_lost") == recovered, "no recovery is owed for it"
+
+    def published() -> FullTable:
+        manifest = current_full_manifest(tmp_path)
+        assert manifest is not None
+        entry = manifest.tables["votes"]
+        held = {row["geo_id"] for part in entry.parts for row in _part_rows(tmp_path, part)}
+        assert not held & set(range(1000, 1008)), "none of the request's own rows is folded"
+        return entry
+
+    # a later commit's round publishes the full: the stopped load is not listed open, so it holds nothing back
+    await writer.commit(_votes("GA", range(2), 4))
+    assert loaded not in published().open, "nothing of it landed: nothing to hold open, before any ask"
+    if not confirmed_first:
+        assert loaded not in writer.folds.unfolded, "never folded: its rows never reached L3"
+        # the writer confirms it later (an ask from a copy built before the rule): told as any confirmed file
+        confirm_empty()
+        writer.folds.confirmed("votes", file=loaded, epoch="inc:2")
+        await writer.commit(_votes("GA", range(2, 3), 4))
+        assert loaded not in published().open
+    await writer.folds.close()
+
+
 # --- a folded table keyed without its state (decision 27: the state in a row column its markers carry) ----------
 
 

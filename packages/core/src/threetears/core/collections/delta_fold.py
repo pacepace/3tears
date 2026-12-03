@@ -1308,18 +1308,34 @@ class DeltaFolds:
                 )
                 continue
             files: dict[str, str] = {}
-            newest_unconfirmed: dict[str, bool] = {}
+            newest: dict[str, EpochChange] = {}
             for change in walk.changes:
                 assert change.delta_file is not None  # noqa: S101 -- refused above
                 files[change.delta_file] = change.token  # a commit of several records: its newest
-                newest_unconfirmed[change.delta_file] = change.delta_file_unconfirmed
+                newest[change.delta_file] = change
             # a failed load request's file, named unconfirmed, is folded only once the writer has confirmed it from L3
             # (ruling C): one not confirmed yet is left out here, and told to the fold when a copy's ask confirms it.
             # Judged by the file's newest record: a load's intent record that the hub's confirmed record superseded is
             # folded at that record, as any whole load's
-            unconfirmed = [file for file, still in newest_unconfirmed.items() if still]
+            unconfirmed = [file for file, change in newest.items() if change.delta_file_unconfirmed]
             if unconfirmed:
                 waiting = await asyncio.to_thread(_not_confirmed, self.root, name, unconfirmed)
+                # a stopped load whose newest record says nothing of it landed (none committed, no COMMIT in doubt;
+                # sweep rows H2, F1 and F4, 2026-12-03) changed no row: never folded (its file holds rows L3 never
+                # took) and never waited for, so no full lists it open, no state is held back for it and no recovery
+                # reads it. Confirmed empty already (the writer's answer to an ask), it is folded below as any
+                # confirmed file, holding nothing; confirmed after this, the writer tells the fold as for any
+                landed_nothing = [file for file in waiting if _landed_nothing(newest[file])]
+                if landed_nothing:
+                    log.warning(
+                        "a restarted writer left out stopped load requests' files whose records say nothing of them "
+                        "landed: nothing of them is folded and nothing waits for them",
+                        extra={
+                            "extra_data": {"table": name, "files": landed_nothing[:20], "count": len(landed_nothing)}
+                        },
+                    )
+                    files = {file: token for file, token in files.items() if file not in landed_nothing}
+                    waiting = [file for file in waiting if file not in landed_nothing]
                 if waiting:
                     log.warning(
                         "a restarted writer left out failed load requests' files not yet confirmed from L3: each is "
@@ -3724,6 +3740,20 @@ def _unlink_all(root: Path, files: Sequence[str]) -> None:
     """
     for file in files:
         (root / file).unlink(missing_ok=True)
+
+
+def _landed_nothing(record: EpochChange) -> bool:
+    """whether a record naming its file unconfirmed says, beyond doubt, that nothing of its load landed: the hub's
+    outcome beside the file read whole (:attr:`~threetears.core.collections.epoch_change.EpochChange.load_outcome`),
+    none committed and no COMMIT in doubt. An outcome absent or not read whole is not: any row may have landed.
+
+    :param record: the file's newest record
+    :ptype record: EpochChange
+    :return: whether nothing landed
+    :rtype: bool
+    """
+    outcome = record.load_outcome
+    return outcome is not None and outcome.nothing_landed
 
 
 def _not_confirmed(root: Path, table: str, files: Sequence[str]) -> list[str]:
