@@ -1767,8 +1767,8 @@ class VolumeFulls:
         """one part's runs as a start's plan (:data:`START_PLAN_SCHEMA`), found in the copy's worker (``part_runs``).
 
         :param whole: a part whose runs are not ranges of it is planned as one range of all its rows, newest, its time
-            past every run's so it loads first (:meth:`start_plan`); False answers None for it (a back fill's replan,
-            which takes only some runs of a part)
+            past every run's so it loads first (:meth:`start_plan`, the one caller, which asks it for every part; a
+            back fill's replan plans a swept state's part through :meth:`start_plan` too); False answers None for it
         :ptype whole: bool
         :return: its plan; None when its runs are not ranges of it and not ``whole``
         :raises FileNotFoundError: when it is not on the volume

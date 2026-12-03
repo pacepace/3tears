@@ -138,8 +138,12 @@ the browser.
     failed in a row used to hand every queued table to a recovery by key, an L3 read of every change since the full,
     for a fault of the volume or the fold's worker that the same round gets past once it clears. Now a failed round
     keeps its files and the same round is tried again from the volume after a wait of 1 s doubling to 60 s
-    (`DeltaFolds(retry_waits=)`, the copy follower's `RETRY_WAITS` by default). Only a file the volume no longer has is
-    handed on, as a lost file, and the round of the rest is tried again without it.
+    (`DeltaFolds(retry_waits=)`, the copy follower's `RETRY_WAITS` by default). Only a file the volume no longer has,
+    or has unreadable (decision 29's amendment), is handed on, as a lost file, and the round of the rest is tried again
+    at once without it. The wait holds however often the fold is poked: every commit pokes it, and a failed round was
+    tried again at the next commit, so under a steady flow of commits a failing round ran commit after commit and the
+    doubling did nothing. No fold round now runs until the wait ends; what is told meanwhile joins the round tried then,
+    and a rebuild, a recovery or a start's walk still runs during it (`DeltaFolds(retry_sleep=)` sets how it is slept).
 29. **A missing or corrupt delta file is recreated once by the writer; copies wait.** A copy that finds a change's file
     missing or unreadable reads nothing from L3: it marks that table waiting for the file, keeps serving the rest,
     and asks the writer (a NATS request) for that file. The writer recreates it once: that change's rows read from L3
@@ -152,6 +156,16 @@ the browser.
     nothing to apply. A load's file whose record says nothing landed is not waited for either (decision 43's
     amendment). A load's or a clear's file that is covered or lost reloads from the full only the states its prefixes
     name, not the whole table (decision 54's amendment).
+    **Amended 2026-12-03 (0.96.6): the writer's own fold hands an unreadable file to this recovery too.** A delta file
+    on the volume whose bytes are damaged (a checksum that does not hold, no checksum trailer, Arrow refusing bytes
+    whose checksum holds) failed every fold round the same way, and one round folds every table, so one such file
+    stopped every opted-in table's fold until a copy's ask named it. The round's read now names the file, and the
+    writer hands that file alone to the recovery by key a copy's ask would start (`recover_table`'s lost file: what it
+    named read from L3 by its record's notes or states, never from the file), counted by
+    `delta_fold_unreadable_files_total{table}`; the round of the rest is tried again at once. A volume error carrying an
+    errno (EIO, ESTALE, a mount gone) is not the file's damage: the round keeps every file and takes decision 28's
+    doubling wait. Copies are unchanged: one that finds the file unreadable waits for it and asks, as above, and
+    reloads from the full the recovery publishes.
 30. **Which pods may send and serve recreate requests is a per-pod registry setting, like `object_store`.** A tool pod
     row gains a `delta_files` opt-in (a migration, and an `aibots tool-pod` command to turn it on, run by reports'
     provisioning); the hub carries it into the pod's NATS login, and 3tears' `build_permissions` grants the
@@ -244,6 +258,15 @@ the browser.
     the writer reads the request's keys from L3 by key once and confirms the file. A load the hub answers
     `LOAD_FILES_BUSY` ran nothing and has no record: the pod raises it (`LoadFilesBusyError`) and its file is an orphan
     for the sweep; the caller sends the load again after a wait of its own.
+    **Amended 2026-12-03 (0.96.6): a restarted writer deletes the nothing-landed files it skips.** A writer restarted
+    during a stopped load whose record says nothing landed leaves the file out at its start's walk (the record is the
+    file's newest), or lets it go once its registry hears that record later; neither path used to doom it, and the
+    orphan sweep is ruled out for it, so in delete mode it stayed on the volume for ever. Either way it is now doomed at
+    that record's epoch (the newest heard past the walk's, else the walk's own) and deleted exactly as such a file heard
+    in steady state: once both fulls cover it by its name and every copy's beat is past the record. Kept mode deletes
+    nothing. The confirm path is otherwise unchanged. Each of the process's capped holds of its own saves (orphans,
+    files awaiting their record, records saying a load landed nothing, files of such loads held for the fold) logs at
+    WARNING and counts (`delta_files_own_saves_let_go_total{held}`) every name it lets go past its bound.
 44. **A bulk load writes its intent before its first commit** (Pace, 2026-11-23). The hub writes the unconfirmed
     record, naming the file and the hub instance, before it commits any rows, and the confirmed record once the load
     finishes. A hub that crashes mid-load leaves the intent behind. The writer confirms it (decision 43) only once the
