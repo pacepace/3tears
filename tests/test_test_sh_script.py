@@ -77,6 +77,8 @@ def repo(tmp_path: Path) -> Path:
     shutil.copy(_SCRIPT, root / "scripts" / "test.sh")
     (root / "scripts" / "test.sh").chmod(0o755)
     shutil.copy(_REPO_ROOT / "scripts" / "integration_marks.py", root / "scripts" / "integration_marks.py")
+    # the areas an --area run cuts the release suite's files to
+    shutil.copy(_REPO_ROOT / ".testament.toml", root / ".testament.toml")
     for package in ("evals", "core"):
         (root / "packages" / package / "tests").mkdir(parents=True)
     (root / _EVALS_FILE).write_text("def test_y() -> None:\n    pass\n")
@@ -415,7 +417,8 @@ class TestTheReleaseSuiteRunsWhereTheUnitSuiteDoes:
         :rtype: str
         """
         (repo / _RELEASE_FILE).write_text(
-            "import pytest\n\n\n@pytest.mark.release_tags\ndef test_tag() -> None:\n    pass\n"
+            "import pytest\n\n\n@pytest.mark.release_tags\ndef test_tag() -> None:\n    pass\n\n\n"
+            "def test_plain() -> None:\n    pass\n"
         )
         return _RELEASE_FILE
 
@@ -543,8 +546,38 @@ class TestTheReleaseSuiteRunsWhereTheUnitSuiteDoes:
         run = _run(repo, ["-q"])
         assert run.calls == ((*_POOL, "--", "-q"), ("testament", "run", "--suite", "release", "--", "-q"))
 
-    def test_an_area_run_says_the_release_suite_did_not_run(self, repo: Path, marked: str) -> None:
-        """the release suite has no areas: the run says its tests did not run rather than leaving them out silently.
+    @pytest.mark.parametrize(
+        ("areas", "runs_release"),
+        [
+            pytest.param(["--not-area", "evals"], True, id="not-area-keeps-core"),
+            pytest.param(["--area=core"], True, id="area-of-the-file"),
+            pytest.param(["--area", "evals"], False, id="area-without-it"),
+        ],
+    )
+    def test_an_area_run_sends_the_release_suite_its_areas_marked_files(
+        self, repo: Path, marked: str, areas: list[str], runs_release: bool
+    ) -> None:
+        """the release suite has no areas, so the run cuts the marked files to the areas named and sends those.
+
+        :param repo: the miniature repo root
+        :ptype repo: Path
+        :param marked: the marked file, in the `core` area
+        :ptype marked: str
+        :param areas: the area options
+        :ptype areas: list[str]
+        :param runs_release: whether the area holds the marked file
+        :ptype runs_release: bool
+        :return: nothing
+        :rtype: None
+        """
+        run = _run(repo, areas)
+        assert run.returncode == 0, run.stderr
+        assert run.calls[0] == (*_POOL, *areas, "--")
+        release = [call for call in run.calls if call[3] == "release"]
+        assert release == ([("testament", "run", "--suite", "release", "--", marked)] if runs_release else [])
+
+    def test_a_file_named_whole_or_through_its_directory_is_not_narrowed(self, repo: Path, marked: str) -> None:
+        """a node id narrows its file only when every named path reaching the file is a node id into it.
 
         :param repo: the miniature repo root
         :ptype repo: Path
@@ -553,9 +586,68 @@ class TestTheReleaseSuiteRunsWhereTheUnitSuiteDoes:
         :return: nothing
         :rtype: None
         """
-        run = _run(repo, ["--not-area", "evals"])
-        assert [call[3] for call in run.calls] == ["default"]
-        assert "./scripts/test.sh --suite release" in run.stderr
+        for selection in (["packages/core/tests/", f"{marked}::test_tag"], [marked, f"{marked}::test_tag"]):
+            run = _run(repo, ["core", *selection])
+            assert run.calls[-1] == ("testament", "run", "--suite", "release", "--", marked), selection
+
+    @pytest.mark.parametrize(
+        ("selection", "exits", "verdict"),
+        [
+            # any suite failed: its status, whatever the others say
+            pytest.param("marked", {"default": 1, "release": 0}, 1, id="unit-failed"),
+            pytest.param(
+                "package", {"default": 0, "loop_timing": 1, "release": 0}, 1, id="timing-failed-release-passed"
+            ),
+            pytest.param("package", {"default": 0, "loop_timing": 0, "release": 1}, 1, id="release-failed"),
+            pytest.param("node", {"default": 5, "release": 1}, 1, id="unit-empty-release-failed"),
+            pytest.param("marked", {"default": 1, "release": 75}, 1, id="failure-beats-no-verdict"),
+            # otherwise, no verdict: 2
+            pytest.param("node", {"default": 5, "release": 75}, 2, id="unit-empty-release-unserved"),
+            pytest.param("package", {"default": 0, "loop_timing": 75, "release": 0}, 2, id="timing-unserved"),
+            # otherwise, a suite that collected nothing it was expected to: 5
+            pytest.param("unmarked-and-node", {"default": 5, "release": 0}, 5, id="unit-empty-with-unmarked-paths"),
+            pytest.param("marked", {"default": 0, "release": 5}, 5, id="release-empty-sent-a-whole-file"),
+            pytest.param("marked-k", {"default": 5, "release": 5}, 5, id="nothing-collected-anywhere"),
+            # otherwise 0
+            pytest.param("node", {"default": 5, "release": 0}, 0, id="only-release-tag-node-ids"),
+            pytest.param("plain-node", {"default": 0, "release": 5}, 0, id="release-sent-an-unmarked-node"),
+            pytest.param("marked-k", {"default": 0, "release": 5}, 0, id="release-narrowed-by-k"),
+            pytest.param("package", {"default": 0, "loop_timing": 5, "release": 0}, 0, id="package-without-timing"),
+            pytest.param("package", {"default": 0, "loop_timing": 0, "release": 0}, 0, id="all-passed"),
+        ],
+    )
+    def test_the_verdict_over_the_suites(
+        self, repo: Path, marked: str, selection: str, exits: dict[str, int], verdict: int
+    ) -> None:
+        """one row of docs/testing.md's "test.sh's verdict over the suites it ran" table each.
+
+        :param repo: the miniature repo root
+        :ptype repo: Path
+        :param marked: the marked file (one release-tag test, `test_tag`, and one other, `test_plain`)
+        :ptype marked: str
+        :param selection: what the run names
+        :ptype selection: str
+        :param exits: each suite's status
+        :ptype exits: dict[str, int]
+        :param verdict: the run's exit status
+        :ptype verdict: int
+        :return: nothing
+        :rtype: None
+        """
+        args = {
+            "package": ["core"],
+            "marked": ["core", marked],
+            "marked-k": ["core", marked, "-k", "nothing"],
+            "node": ["core", f"{marked}::test_tag"],
+            "plain-node": ["core", f"{marked}::test_plain"],
+            "unmarked-and-node": ["core", _EVALS_FILE, f"{marked}::test_tag"],
+        }[selection]
+        run = _run(repo, args, suite_exits=exits)
+        assert [call[3] for call in run.calls] == list(exits), run.calls
+        assert run.returncode == verdict, run.stderr
+        if 75 in exits.values() and verdict == 2:
+            assert "testament exit 75" in run.stderr
+            assert "An agent stops here and tells the person" in run.stderr.strip().splitlines()[-1]
 
     def test_no_verdict_from_the_unit_suite_runs_no_release_suite(self, repo: Path, marked: str) -> None:
         """

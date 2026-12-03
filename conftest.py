@@ -52,10 +52,29 @@ os.environ["HF_HUB_OFFLINE"] = "1"
 # user's cache directory, never the temp one, whose first lookup (``tempfile.gettempdir``) draws from ``random``. The
 # state still persists, and one directory serves every checkout and worktree on the machine, so an example one run
 # saved can replay in another's. A directory already named in the environment is kept.
-os.environ.setdefault(
-    "HYPOTHESIS_STORAGE_DIRECTORY",
-    str(Path(os.environ.get("XDG_CACHE_HOME") or Path.home() / ".cache") / "3tears" / "hypothesis"),
-)
+
+
+def _hypothesis_storage() -> Path | None:
+    """the user's cache directory for Hypothesis's state (``$XDG_CACHE_HOME``, else ``~/.cache``), or None when there
+    is none this process can write: no ``HOME`` and no account entry (``Path.home`` raises), or a read-only home.
+    With None the variable stays unset and Hypothesis keeps its default in the checkout, ignored by git, rather than a
+    session that errors at import or an in-memory database that warns on every property test."""
+    if cache := os.environ.get("XDG_CACHE_HOME"):
+        base = Path(cache)
+    else:
+        try:
+            base = Path.home() / ".cache"
+        except RuntimeError:
+            # NOSILENT: no HOME and no account entry: answered as no cache directory (the docstring's None)
+            return None
+    existing = next((path for path in (base, *base.parents) if path.exists()), None)
+    if existing is None or not os.access(existing, os.W_OK):
+        return None
+    return base / "3tears" / "hypothesis"
+
+
+if "HYPOTHESIS_STORAGE_DIRECTORY" not in os.environ and (_storage := _hypothesis_storage()) is not None:
+    os.environ["HYPOTHESIS_STORAGE_DIRECTORY"] = str(_storage)
 
 # Importing langchain_core re-enables LangChain's own deprecation warnings: its
 # ``__init__`` calls ``surface_langchain_deprecation_warnings()``, which prepends a

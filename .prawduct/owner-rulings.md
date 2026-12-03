@@ -16,7 +16,8 @@ clock/random/other access through in order to enable caching and simplicity." Sc
 import-time reads, a suite of its own for the tests that read release tags, hypothesis) and phase 1 (owners for the clock
 and randomness in production code, pinned per test). The bar is a family-wide standard for how code reaches the clock,
 randomness and other ambient sources, not per-site patches. Phases 2 and 3 (the tests' own reads; turning on the
-`Test caching` switch) wait for a measured rerun. Lands in the design artifact and build plan on `chore/test-cacheability`.
+`Test caching` switch) wait for a measured rerun. Phase 0 lands in `build-plan-test-cacheability.md` on
+`chore/test-cacheability`; phase 1, the family-wide standard, in `build-plan-ambient.md` on `feat/ambient`.
 
 **2026-12-03** (derived, not newly given). Whether 0.97.0 keeps a copy's read of the old whole-table record
 (`legacy_whole_record`), which #1395 left open when it kept develop's contract step. Derived from the owner's

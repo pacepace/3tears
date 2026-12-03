@@ -103,6 +103,35 @@ live Tavily test runs: `TAVILY_API_KEY=... ./scripts/test.sh search packages/sea
 `TESTAMENT=off` and a stated reason, `TESTAMENT_OFF_REASON="..."`, which `test.sh` prints; without
 the reason it refuses and exits 2.
 
+### test.sh's verdict over the suites it ran
+
+One pool run of `test.sh` can send a selection to up to three suites: the unit suite (`default`), a package's
+`loop_timing` suite, and the `release` suite (the `release_tags` tests, which the unit suite deselects). It records
+each suite's status and what it sent that suite, then answers once, by the first row that holds:
+
+| The suites' statuses | `test.sh` exits |
+|---|---|
+| any suite failed (1, or any status but 0, 2, 5 and 75) | that status, 1 for a test failure |
+| otherwise, any suite gave no verdict (2, or testament's 75) | 2: "testament gave no verdict", stop and tell the person |
+| otherwise, a suite collected nothing (5) that the run sent something it expected that suite to collect, or every suite collected nothing | 5: your selection collected nothing |
+| otherwise | 0 |
+
+What a suite is expected to collect, so when its 5 counts as 0:
+- **the unit suite** always, unless every path named was a release-tag path: a file that marks a `release_tags`
+  test, or a node id naming only such tests. A run naming only those leaves the unit suite nothing, by design;
+- **`loop_timing`** never: a package need not hold a wall-clock test;
+- **`release`** when the run sent it a whole marked file (a package's, a named file, a directory's, or the suite's
+  own list on a whole run) or a node id naming a release-tag test, and no `-k` or `-m` narrowed it. Otherwise its 5
+  means the narrowing left no release-tag test, and counts as 0.
+
+What the release suite is sent: each marked file the run's selection reaches, whole, unless every named path reaching
+it is a node id into it, when it gets those node ids. An `--area` or `--not-area` keeps the marked files in the areas
+it selects (`[suites.default.areas]`); the release suite has no areas of its own.
+
+One function in `scripts/test.sh` (`suite_verdict`) computes this from the recorded statuses, and
+`tests/test_test_sh_script.py` runs it a row at a time. A run with more than one suite prints each status first
+("default suite exit 5, release suite exit 75").
+
 ### When the pool is down
 
 The rule while the pool can't take runs: **CI's GitHub shards gate the unit suite, CI's
@@ -350,7 +379,7 @@ would share no results with CI. So the project ships no tags, and only `[suites.
 (`[suites.release.git] tags = ["v[0-9]*"]`). Its tests are the ones marked `release_tags`: the API-growth gate, the
 public-API ledger, the evals surface's records and judge pins, all read at a release's tree. Every other suite
 deselects the mark. `test.sh` runs the release suite after the unit suite wherever the run's selection holds a marked
-file (a package's, named files, or a whole run; not beside `--area`, since it has none), and
+file (a package's, named files, or a whole run, cut to an `--area`'s files), and
 `./scripts/test.sh --suite release` runs it alone; CI's pool run folds it into the unit verdict (below). A test that
 reads a tag of this checkout, through `public_surface.py`'s git reads or `threetears.enforcement.release`'s
 `release_tags` with this checkout's root, carries `@pytest.mark.release_tags`, and the suite's `default_selection` lists

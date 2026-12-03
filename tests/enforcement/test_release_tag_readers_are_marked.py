@@ -19,8 +19,9 @@ fails or, worse, reads "no tag" and passes. So:
   a tagged tree of this checkout, whatever its arguments);
 - a function of ``scripts/check_changelog.py`` that reaches ``version_tags``, and one of
   ``threetears.enforcement.release`` that reaches ``release_tags``. These take the repository's root, so a call
-  counts only when an argument derives from the test module's own ``__file__``: their own tests read scratch repos
-  under ``tmp_path``, which ship nothing.
+  counts only when an argument derives from ``__file__``: written inline, through a module-level name built from it,
+  or through a function's local bound from either. Their own tests read scratch repos under ``tmp_path``, which ship
+  nothing.
 
 A test module reaches a script through a name bound to it: ``load_script("<script>.py")``, an import, or a loader of
 its own whose call, body or the constants it names spell ``<script>.py``. A test reaches a reader through its own
@@ -70,26 +71,36 @@ _MARK_READER = _mark_reader()
 
 
 def _from_imports(tree: ast.Module, package: str | None) -> dict[str, tuple[str, str]]:
-    """each name a module binds with ``from x import y``: local name -> (module, name), relative imports resolved."""
+    """each name a module binds with ``from x import y``, at its top or in a function: local name -> (module, name).
+
+    A relative import resolves against ``package`` (the module's own package; for an ``__init__``, the package it
+    is), less one component for each level past the first.
+    """
     bound: dict[str, tuple[str, str]] = {}
-    for node in tree.body:
+    for node in ast.walk(tree):
         if isinstance(node, ast.ImportFrom):
             module = node.module or ""
             if node.level and package:
-                module = f"{package}.{module}" if module else package
+                parts = package.split(".")
+                base = ".".join(parts[: len(parts) - (node.level - 1)])
+                module = f"{base}.{module}" if module else base
             for alias in node.names:
                 bound[alias.asname or alias.name] = (module, alias.name)
     return bound
 
 
-def _reaching(modules: dict[str, ast.Module], seed: tuple[str, str]) -> set[tuple[str, str]]:
+def _reaching(
+    modules: dict[str, ast.Module], seed: tuple[str, str], packages: frozenset[str] = frozenset()
+) -> set[tuple[str, str]]:
     """every (module, function) of ``modules`` that calls ``seed``, directly or through another that does.
 
     A call resolves to a function of its own module, a name it imported from another, or ``self.<method>``.
+    ``packages`` names the modules that are a package's ``__init__``, whose relative imports resolve against
+    themselves.
     """
     edges: dict[tuple[str, str], set[tuple[str, str]]] = {}
     for module, tree in modules.items():
-        imported = _from_imports(tree, module.rpartition(".")[0] or None)
+        imported = _from_imports(tree, module if module in packages else module.rpartition(".")[0] or None)
         local = {node.name for node in ast.walk(tree) if isinstance(node, _FUNCTION)}
         for function in (node for node in ast.walk(tree) if isinstance(node, _FUNCTION)):
             targets = edges.setdefault((module, function.name), set())
@@ -142,7 +153,8 @@ def _release_readers() -> frozenset[str]:
         )
         for path in sorted(_RELEASE_SOURCE.glob("*.py"))
     }
-    return frozenset(name for _, name in _reaching(modules, (f"{_RELEASE_PACKAGE}.versions", "release_tags")))
+    seed = (f"{_RELEASE_PACKAGE}.versions", "release_tags")
+    return frozenset(name for _, name in _reaching(modules, seed, frozenset({_RELEASE_PACKAGE})))
 
 
 class _Readers:
@@ -178,24 +190,23 @@ def _readers() -> _Readers:
 # --- a test module's reads --------------------------------------------------------------------------------------
 
 
-def _checkout_names(tree: ast.Module) -> set[str]:
-    """the module-level names whose value derives from the module's own ``__file__``: the checkout's root and what is
-    built from it (``_REPO_ROOT``, a config naming it)."""
-    found: set[str] = set()
+def _checkout_names(statements: Iterable[ast.AST], known: frozenset[str] = frozenset({"__file__"})) -> frozenset[str]:
+    """``known`` and every name ``statements`` assign a value deriving from one of them: from ``__file__``, the
+    checkout's root and what is built from it (``_REPO_ROOT``, a config naming it, a function's local alias)."""
+    assigned = [node for node in statements if isinstance(node, (ast.Assign, ast.AnnAssign)) and node.value is not None]
+    found = set(known)
     grew = True
     while grew:
         grew = False
-        for node in tree.body:
-            if not isinstance(node, (ast.Assign, ast.AnnAssign)) or node.value is None:
-                continue
-            used = {name.id for name in ast.walk(node.value) if isinstance(name, ast.Name)}
-            if "__file__" not in used and not used & found:
+        for node in assigned:
+            assert node.value is not None
+            if not {name.id for name in ast.walk(node.value) if isinstance(name, ast.Name)} & found:
                 continue
             for target in node.targets if isinstance(node, ast.Assign) else [node.target]:
                 if isinstance(target, ast.Name) and target.id not in found:
                     found.add(target.id)
                     grew = True
-    return found
+    return frozenset(found)
 
 
 def _module_definitions(tree: ast.Module) -> dict[str, ast.FunctionDef | ast.AsyncFunctionDef]:
@@ -281,9 +292,9 @@ def _tag_reads(tree: ast.Module, readers: _Readers) -> tuple[set[str], list[int]
                     aliases[alias.asname or alias.name] = alias.name
     if not aliases and not bare:
         return set(), []
-    checkout = _checkout_names(tree)
+    checkout = _checkout_names(tree.body)
 
-    def reads(call: ast.Call) -> bool:
+    def reads(call: ast.Call, names: frozenset[str]) -> bool:
         callee = call.func
         family = None
         if isinstance(callee, ast.Name):
@@ -297,10 +308,12 @@ def _tag_reads(tree: ast.Module, readers: _Readers) -> tuple[set[str], list[int]
         if family != "rooted":
             return family == "bound"
         arguments = [*call.args, *(keyword.value for keyword in call.keywords)]
-        return any(isinstance(n, ast.Name) and n.id in checkout for argument in arguments for n in ast.walk(argument))
+        return any(isinstance(n, ast.Name) and n.id in names for argument in arguments for n in ast.walk(argument))
 
     def reads_in(node: ast.AST) -> bool:
-        return any(isinstance(sub, ast.Call) and reads(sub) for sub in ast.walk(node))
+        # inside a function, a local bound from the checkout's names names the checkout too
+        names = _checkout_names(ast.walk(node), checkout) if isinstance(node, _FUNCTION) else checkout
+        return any(isinstance(sub, ast.Call) and reads(sub, names) for sub in ast.walk(node))
 
     at_import = sorted(
         node.lineno for node in tree.body if not isinstance(node, (*_FUNCTION, ast.ClassDef)) and reads_in(node)
@@ -465,6 +478,20 @@ def test_a_changelog_scratch_repo(tmp_path: Path) -> None:
 class _Helper:
     def test_not_collected(self) -> None:
         assert release_tags(_ROOT)
+
+
+def test_with_file_inline() -> None:
+    assert release_tags(Path(__file__).resolve().parents[2])
+
+
+def test_through_a_local_alias() -> None:
+    root = _ROOT.parent
+    assert release_tags(root)
+
+
+def test_a_local_scratch_root(tmp_path: Path) -> None:
+    root = tmp_path / "repo"
+    assert not release_tags(root)
 """
 
 
@@ -473,11 +500,22 @@ def test_an_unmarked_reader_trips_the_walk() -> None:
     function of the same script do not count."""
     source = ast.parse(_UNMARKED_READER)
     tests, at_import = _tag_reads(source, _readers())
-    assert tests == {"test_through_a_fixture", "test_through_a_helper", "test_through_its_own_loader"}
+    assert tests == {
+        "test_through_a_fixture",
+        "test_through_a_helper",
+        "test_through_its_own_loader",
+        "test_with_file_inline",
+        "test_through_a_local_alias",
+    }
     assert at_import == []
     marks = _MARK_READER.marks_by_test(source)
     unmarked = sorted(test for test in tests if _MARK not in marks[test])
-    assert unmarked == ["test_through_a_fixture", "test_through_its_own_loader"]
+    assert unmarked == [
+        "test_through_a_fixture",
+        "test_through_a_local_alias",
+        "test_through_its_own_loader",
+        "test_with_file_inline",
+    ]
 
 
 def test_a_read_at_import_is_found() -> None:
