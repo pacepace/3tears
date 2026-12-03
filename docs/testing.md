@@ -106,31 +106,28 @@ the reason it refuses and exits 2.
 ### test.sh's verdict over the suites it ran
 
 One pool run of `test.sh` can send a selection to up to three suites: the unit suite (`default`), a package's
-`loop_timing` suite, and the `release` suite (the `release_tags` tests, which the unit suite deselects). It records
-each suite's status and what it sent that suite, then answers once, by the first row that holds:
+`loop_timing` suite, and the `release` suite (the `release_tags` tests, which the unit suite deselects). It is one
+pytest session split across suites, so it answers as pytest answers a session, from each suite's status, by the
+first row that holds:
 
 | The suites' statuses | `test.sh` exits |
 |---|---|
 | any suite failed (1, or any status but 0, 2, 5 and 75) | that status, 1 for a test failure |
 | otherwise, any suite gave no verdict (2, or testament's 75) | 2: "testament gave no verdict", stop and tell the person |
-| otherwise, a suite collected nothing (5) that the run sent something it expected that suite to collect, or every suite collected nothing | 5: your selection collected nothing |
+| otherwise, every suite collected nothing (5) | 5: your selection collected nothing |
 | otherwise | 0 |
 
-What a suite is expected to collect, so when its 5 counts as 0:
-- **the unit suite** always, unless every path named was a release-tag path: a file that marks a `release_tags`
-  test, or a node id naming only such tests. A run naming only those leaves the unit suite nothing, by design;
-- **`loop_timing`** never: a package need not hold a wall-clock test;
-- **`release`** when the run sent it a whole marked file (a package's, a named file, a directory's, or the suite's
-  own list on a whole run) or a node id naming a release-tag test, and no `-k` or `-m` narrowed it. Otherwise its 5
-  means the narrowing left no release-tag test, and counts as 0.
+A suite that collected nothing beside one that ran tests is no failure, as pytest's own session collecting the
+same tests would not be: naming only release-tag tests leaves the unit suite nothing, and a package with no
+wall-clock test leaves `loop_timing` nothing.
 
-What the release suite is sent: each marked file the run's selection reaches, whole, unless every named path reaching
-it is a node id into it, when it gets those node ids. An `--area` or `--not-area` keeps the marked files in the areas
-it selects (`[suites.default.areas]`); the release suite has no areas of its own.
+What the release suite is sent: every marked file a named file or directory reaches (or a package's, or on a whole
+run the suite's own list), and the node ids named into marked files, as given. An `--area` or `--not-area` keeps the
+marked files in the areas it selects (`[suites.default.areas]`); the release suite has no areas of its own.
 
-One function in `scripts/test.sh` (`suite_verdict`) computes this from the recorded statuses, and
-`tests/test_test_sh_script.py` runs it a row at a time. A run with more than one suite prints each status first
-("default suite exit 5, release suite exit 75").
+One function in `scripts/test.sh` (`suite_verdict`) computes the table, and `tests/test_test_sh_script.py` runs it a
+row at a time. A run with more than one suite prints each status first ("default suite exit 5, release suite exit
+75").
 
 ### When the pool is down
 

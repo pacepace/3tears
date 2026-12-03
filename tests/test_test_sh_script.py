@@ -485,45 +485,6 @@ class TestTheReleaseSuiteRunsWhereTheUnitSuiteDoes:
             ("testament", "run", "--suite", "release", "--", marked, "-k", "tag"),
         )
 
-    def test_a_selection_of_release_tag_tests_alone_passes(self, repo: Path, marked: str) -> None:
-        """a node id naming a marked test leaves the unit suite nothing to collect (exit 5); the release suite runs it,
-        and its pass is the run's.
-
-        :param repo: the miniature repo root
-        :ptype repo: Path
-        :param marked: the marked file
-        :ptype marked: str
-        :return: nothing
-        :rtype: None
-        """
-        run = _run(repo, ["core", f"{marked}::test_tag"], suite_exits={"default": 5, "release": 0})
-        assert [call[3] for call in run.calls] == ["default", "release"]
-        assert run.returncode == 0, run.stderr
-
-    def test_a_release_failure_after_an_empty_unit_run_fails(self, repo: Path, marked: str) -> None:
-        """
-        :param repo: the miniature repo root
-        :ptype repo: Path
-        :param marked: the marked file
-        :ptype marked: str
-        :return: nothing
-        :rtype: None
-        """
-        run = _run(repo, ["core", f"{marked}::test_tag"], suite_exits={"default": 5, "release": 1})
-        assert run.returncode == 1, run.stderr
-
-    def test_nothing_collected_by_either_suite_stays_exit_5(self, repo: Path, marked: str) -> None:
-        """
-        :param repo: the miniature repo root
-        :ptype repo: Path
-        :param marked: the marked file
-        :ptype marked: str
-        :return: nothing
-        :rtype: None
-        """
-        run = _run(repo, ["core", marked, "-k", "nothing"], suite_exits={"default": 5, "release": 5})
-        assert run.returncode == 5, run.stderr
-
     def test_named_files_with_none_marked_run_no_release_suite(self, repo: Path, marked: str) -> None:
         """
         :param repo: the miniature repo root
@@ -604,14 +565,14 @@ class TestTheReleaseSuiteRunsWhereTheUnitSuiteDoes:
             # otherwise, no verdict: 2
             pytest.param("node", {"default": 5, "release": 75}, 2, id="unit-empty-release-unserved"),
             pytest.param("package", {"default": 0, "loop_timing": 75, "release": 0}, 2, id="timing-unserved"),
-            # otherwise, a suite that collected nothing it was expected to: 5
-            pytest.param("unmarked-and-node", {"default": 5, "release": 0}, 5, id="unit-empty-with-unmarked-paths"),
-            pytest.param("marked", {"default": 0, "release": 5}, 5, id="release-empty-sent-a-whole-file"),
+            pytest.param("package", {"default": 5, "loop_timing": 5, "release": 2}, 2, id="empty-and-no-verdict"),
+            # otherwise, every suite collected nothing: 5
             pytest.param("marked-k", {"default": 5, "release": 5}, 5, id="nothing-collected-anywhere"),
-            # otherwise 0
+            pytest.param("package", {"default": 5, "loop_timing": 5, "release": 5}, 5, id="package-collected-nothing"),
+            # otherwise 0: a suite collecting nothing beside one that ran tests, as one pytest session would
             pytest.param("node", {"default": 5, "release": 0}, 0, id="only-release-tag-node-ids"),
-            pytest.param("plain-node", {"default": 0, "release": 5}, 0, id="release-sent-an-unmarked-node"),
-            pytest.param("marked-k", {"default": 0, "release": 5}, 0, id="release-narrowed-by-k"),
+            pytest.param("unmarked-and-node", {"default": 5, "release": 0}, 0, id="unit-empty-release-ran"),
+            pytest.param("marked", {"default": 0, "release": 5}, 0, id="release-empty-unit-ran"),
             pytest.param("package", {"default": 0, "loop_timing": 5, "release": 0}, 0, id="package-without-timing"),
             pytest.param("package", {"default": 0, "loop_timing": 0, "release": 0}, 0, id="all-passed"),
         ],
@@ -619,7 +580,8 @@ class TestTheReleaseSuiteRunsWhereTheUnitSuiteDoes:
     def test_the_verdict_over_the_suites(
         self, repo: Path, marked: str, selection: str, exits: dict[str, int], verdict: int
     ) -> None:
-        """one row of docs/testing.md's "test.sh's verdict over the suites it ran" table each.
+        """one row of docs/testing.md's "test.sh's verdict over the suites it ran" table each: pytest's rule over one
+        session, its suites' statuses taken together.
 
         :param repo: the miniature repo root
         :ptype repo: Path
@@ -639,7 +601,6 @@ class TestTheReleaseSuiteRunsWhereTheUnitSuiteDoes:
             "marked": ["core", marked],
             "marked-k": ["core", marked, "-k", "nothing"],
             "node": ["core", f"{marked}::test_tag"],
-            "plain-node": ["core", f"{marked}::test_plain"],
             "unmarked-and-node": ["core", _EVALS_FILE, f"{marked}::test_tag"],
         }[selection]
         run = _run(repo, args, suite_exits=exits)

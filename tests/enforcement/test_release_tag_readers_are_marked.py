@@ -19,15 +19,19 @@ fails or, worse, reads "no tag" and passes. So:
   a tagged tree of this checkout, whatever its arguments);
 - a function of ``scripts/check_changelog.py`` that reaches ``version_tags``, and one of
   ``threetears.enforcement.release`` that reaches ``release_tags``. These take the repository's root, so a call
-  counts only when an argument derives from ``__file__``: written inline, through a module-level name built from it,
-  or through a function's local bound from either. Their own tests read scratch repos under ``tmp_path``, which ship
-  nothing.
+  counts only when an argument derives from ``__file__``: written inline, or through a name a plain assignment
+  (``x = ...``, ``x: T = ...``) binds from it, at module level or in the function making the call. Their own tests
+  read scratch repos under ``tmp_path``, which ship nothing.
 
 A test module reaches a script through a name bound to it: ``load_script("<script>.py")``, an import, or a loader of
 its own whose call, body or the constants it names spell ``<script>.py``. A test reaches a reader through its own
-body, a function or method of its module it calls, or a fixture of its module it requests; a fixture from a conftest
-is not followed. The read is static, so it errs wide: a test that stubs the git call out still counts, and the mark
-costs it only its place in the unit suite.
+body, a function or method of its module it calls, or a fixture of its module it requests.
+
+**What it does not follow**, so a reader reached only that way goes unseen: a fixture from a conftest; a root bound
+other than by a plain assignment (a ``for`` target, ``with ... as``, ``:=``, a function's parameter or default); a
+module bound other than the ways above; a relative import in a walked module, which fails the walk by name instead.
+Within what it follows the read is static and errs wide: a test that stubs the git call out still counts, and the
+mark costs it only its place in the unit suite.
 """
 
 from __future__ import annotations
@@ -70,37 +74,32 @@ _MARK_READER = _mark_reader()
 # --- the readers ------------------------------------------------------------------------------------------------
 
 
-def _from_imports(tree: ast.Module, package: str | None) -> dict[str, tuple[str, str]]:
+def _from_imports(module: str, tree: ast.Module) -> dict[str, tuple[str, str]]:
     """each name a module binds with ``from x import y``, at its top or in a function: local name -> (module, name).
 
-    A relative import resolves against ``package`` (the module's own package; for an ``__init__``, the package it
-    is), less one component for each level past the first.
+    No walked module imports relatively, so the walk resolves none: one that starts to fails here by name, rather than
+    leaving its imported readers unseen.
     """
     bound: dict[str, tuple[str, str]] = {}
     for node in ast.walk(tree):
         if isinstance(node, ast.ImportFrom):
-            module = node.module or ""
-            if node.level and package:
-                parts = package.split(".")
-                base = ".".join(parts[: len(parts) - (node.level - 1)])
-                module = f"{base}.{module}" if module else base
+            assert not node.level, (
+                f"{module} imports relatively (line {node.lineno}): teach _from_imports to resolve it, or import it "
+                "absolutely as the other walked modules do"
+            )
             for alias in node.names:
-                bound[alias.asname or alias.name] = (module, alias.name)
+                bound[alias.asname or alias.name] = (node.module or "", alias.name)
     return bound
 
 
-def _reaching(
-    modules: dict[str, ast.Module], seed: tuple[str, str], packages: frozenset[str] = frozenset()
-) -> set[tuple[str, str]]:
+def _reaching(modules: dict[str, ast.Module], seed: tuple[str, str]) -> set[tuple[str, str]]:
     """every (module, function) of ``modules`` that calls ``seed``, directly or through another that does.
 
     A call resolves to a function of its own module, a name it imported from another, or ``self.<method>``.
-    ``packages`` names the modules that are a package's ``__init__``, whose relative imports resolve against
-    themselves.
     """
     edges: dict[tuple[str, str], set[tuple[str, str]]] = {}
     for module, tree in modules.items():
-        imported = _from_imports(tree, module if module in packages else module.rpartition(".")[0] or None)
+        imported = _from_imports(module, tree)
         local = {node.name for node in ast.walk(tree) if isinstance(node, _FUNCTION)}
         for function in (node for node in ast.walk(tree) if isinstance(node, _FUNCTION)):
             targets = edges.setdefault((module, function.name), set())
@@ -153,8 +152,7 @@ def _release_readers() -> frozenset[str]:
         )
         for path in sorted(_RELEASE_SOURCE.glob("*.py"))
     }
-    seed = (f"{_RELEASE_PACKAGE}.versions", "release_tags")
-    return frozenset(name for _, name in _reaching(modules, seed, frozenset({_RELEASE_PACKAGE})))
+    return frozenset(name for _, name in _reaching(modules, (f"{_RELEASE_PACKAGE}.versions", "release_tags")))
 
 
 class _Readers:

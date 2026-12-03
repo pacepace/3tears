@@ -31,7 +31,6 @@ import sys
 import warnings
 from collections.abc import Iterator
 from datetime import UTC, datetime
-from pathlib import Path
 
 import pytest
 from hypothesis import HealthCheck, is_hypothesis_test, settings
@@ -45,36 +44,6 @@ from hypothesis import HealthCheck, is_hypothesis_test, settings
 # reads this variable once, at its own import, so it is set here, before anything below can import it; it is set
 # outright rather than defaulted, since no test downloads from the Hub.
 os.environ["HF_HUB_OFFLINE"] = "1"
-
-# Hypothesis keeps its state (the examples it found, a cache of the source's constants) under ``.hypothesis/`` in the
-# working directory, the checkout, which a test run would then read and write as tool state inside the tree. It reads
-# this variable the first time a test reaches that state, so set here it moves all of it out of the checkout: to the
-# user's cache directory, never the temp one, whose first lookup (``tempfile.gettempdir``) draws from ``random``. The
-# state still persists, and one directory serves every checkout and worktree on the machine, so an example one run
-# saved can replay in another's. A directory already named in the environment is kept.
-
-
-def _hypothesis_storage() -> Path | None:
-    """the user's cache directory for Hypothesis's state (``$XDG_CACHE_HOME``, else ``~/.cache``), or None when there
-    is none this process can write: no ``HOME`` and no account entry (``Path.home`` raises), or a read-only home.
-    With None the variable stays unset and Hypothesis keeps its default in the checkout, ignored by git, rather than a
-    session that errors at import or an in-memory database that warns on every property test."""
-    if cache := os.environ.get("XDG_CACHE_HOME"):
-        base = Path(cache)
-    else:
-        try:
-            base = Path.home() / ".cache"
-        except RuntimeError:
-            # NOSILENT: no HOME and no account entry: answered as no cache directory (the docstring's None)
-            return None
-    existing = next((path for path in (base, *base.parents) if path.exists()), None)
-    if existing is None or not os.access(existing, os.W_OK):
-        return None
-    return base / "3tears" / "hypothesis"
-
-
-if "HYPOTHESIS_STORAGE_DIRECTORY" not in os.environ and (_storage := _hypothesis_storage()) is not None:
-    os.environ["HYPOTHESIS_STORAGE_DIRECTORY"] = str(_storage)
 
 # Importing langchain_core re-enables LangChain's own deprecation warnings: its
 # ``__init__`` calls ``surface_langchain_deprecation_warnings()``, which prepends a
@@ -102,8 +71,12 @@ warnings.filterwarnings(
 # both become bounds on the runner's load rather than the code: a property test failed "Input generation is slow"
 # beside other work while its property held (#1278). Neither says anything about the behaviour under test, so the
 # workspace's profile turns both off; every property and example a test states still runs.
+#
+# It also keeps no example database (``database=None``): Hypothesis would otherwise save the examples a run found under
+# ``.hypothesis/`` and replay them in later runs, so a test's result would hang on what earlier runs left behind. A
+# failing example worth keeping is pinned on its test with ``@example``, where review sees it.
 # tests/test_hypothesis_profile.py holds every Hypothesis test to it.
-settings.register_profile("workspace", deadline=None, suppress_health_check=[HealthCheck.too_slow])
+settings.register_profile("workspace", deadline=None, suppress_health_check=[HealthCheck.too_slow], database=None)
 settings.load_profile("workspace")
 
 # ``tests.contain_tripwire`` fails a test whose code under test contained a programming error
@@ -275,7 +248,8 @@ _MAX_TEST_ID_LENGTH = 1024
 #: why no Hypothesis test's result is reused (testament's ``uncacheable`` mark; measured on the pool, 2026-12-03)
 _HYPOTHESIS_UNCACHEABLE = (
     "Hypothesis reads the wall clock on every @given run (StateForActualGivenExecution's start timestamp, "
-    "unconditional in 6.168), seeds random per example and reads its storage directory; no setting turns these off"
+    "unconditional in 6.168), seeds random per example and reads its cache of the source's constants; no setting "
+    "turns these off"
 )
 
 
@@ -290,7 +264,7 @@ def pytest_collection_modifyitems(items: list[pytest.Item]) -> None:
     splitting the suite at that boundary is the conservative cut. it is also faster than spreading
     single tests, because each worker imports fewer packages. without xdist the marker is inert.
 
-    a Hypothesis test reads the clock, seeds ``random`` and reads Hypothesis's storage on every run
+    a Hypothesis test reads the clock, seeds ``random`` and reads Hypothesis's constants cache on every run
     (:data:`_HYPOTHESIS_UNCACHEABLE`), so testament could never reuse its result; the ``uncacheable`` mark says so on
     purpose, with why, rather than leaving it a cause to fix.
 
