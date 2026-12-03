@@ -396,6 +396,29 @@ _FULL_ASKS = counter(
 #: the writer's answers after which the copy does not ask again for the same file: it reads it, or waits for the full
 _ANSWERED: Final = frozenset({"recreated", "present", "recovering", "covered"})
 
+#: a copy's asks that the writer cut a swept state's part by run (decision 57), by table and the writer's answer:
+#: ``ranged``, ``ranging``, ``unranged``, ``no_writer``, ``failed``; ``present`` (or any other word a full's ask is
+#: answered with) from a writer older than the ask
+_RANGED_ASKS = counter(
+    "copy_follower_ranged_part_requests_total",
+    description="a copy follower's asks that the writer cut a swept state's part by run so its back fill reads only "
+    "the runs it lacks, by table and the writer's answer (present: a writer older than the ask)",
+    label_names=("table", "outcome"),
+)
+
+#: a swept state's part a copy's back fill loads whole, by table and why: ``not_supported`` (the writer is older than
+#: the ask: said once, never asked again), ``unranged`` (the writer cannot cut it), ``no_asks`` (no ask path wired)
+_RANGED_FALLBACKS = counter(
+    "copy_follower_ranged_part_fallbacks_total",
+    description="swept states whose part a copy follower's back fill loads whole, by table and why (not_supported: an "
+    "older writer; unranged: the writer cannot cut it; no_asks: no ask path wired); stale, never missing",
+    label_names=("table", "why"),
+)
+
+#: the answers a writer that knows the ask to cut a part by run gives it (or the copy's own, for an ask that did not
+#: cross); any other answer is a writer older than the ask (decision 57)
+_RANGED_ANSWERS: Final = frozenset({"ranged", "ranging", "unranged", "no_writer", "failed"})
+
 #: the waits whose file, though it reads, is read only once the writer answered for it: ``key_not_in_file`` (it lacks a
 #: key its record named) and ``file_unconfirmed`` (a load's file, named unconfirmed: it may hold rows L3 never took,
 #: and is applied only as the writer confirms it from L3; ``registry.UNCONFIRMED_FILE_WAIT``)
@@ -1273,6 +1296,27 @@ class _StatesRecreate(Protocol):
         :param at: the generation the copy needs those parts current to
         :ptype at: str
         :return: ``recovering`` (the fold folds them), ``present``, ``no_writer`` or ``failed`` (asked again)
+        :rtype: str
+        """
+        ...
+
+
+@runtime_checkable
+class _RangedRecreate(Protocol):
+    """asks the writer to cut one state's part by run (decision 57): the copy's side of
+    :meth:`~threetears.core.collections.delta_recreate.DeltaRecreateRequester.ranged_part`, asked by a start's back fill
+    that met a swept state whose current part is not cut by run (:meth:`CopyFollower._replan`).
+    """
+
+    async def ranged_part(self, table: str, scope: str) -> str:
+        """ask once; never raises for an answer the copy can wait out.
+
+        :param table: the table
+        :ptype table: str
+        :param scope: the state, as a scope
+        :ptype scope: str
+        :return: ``ranged``, ``ranging``, ``unranged``, ``no_writer`` or ``failed``; any other word from a writer older
+            than the ask
         :rtype: str
         """
         ...
@@ -2534,6 +2578,15 @@ class CopyFollower:
         #: the one ask in flight for each file of a load whose record says nothing landed (:meth:`_ask_landed_nothing`),
         #: by file: never waited on, each let go as it ends
         self._landed_nothing_asks: Mapping[str, asyncio.Task[None]] = frozen()
+        #: a start's back fill's missing runs of each swept state whose current part is not cut by run, by (table,
+        #: scope), each the runs' rows of the back-fill plan (Arrow), read-only and replaced whole by the owner: held
+        #: out of the plan until the writer cuts that part (decision 57). The log's catch-up waits for them as for any
+        #: run still to back fill. The one task that asks the writer and looks for the cut parts
+        #: (:meth:`_wait_for_ranged_parts`), and whether a writer answered that it does not know the ask (it is then
+        #: never asked again by this copy)
+        self._range_waits: Mapping[tuple[str, str], Any] = frozen()
+        self._range_task: asyncio.Task[None] | None = None
+        self._ranged_refused = False
         self._drift_seconds = _drift_check_seconds(drift_check_seconds)
         #: the copy's one worker process: its drift checks' fingerprints and a pass's key work (copy_key_work)
         self._workers = drift_workers if drift_workers is not None else _COPY_WORKERS
@@ -3898,6 +3951,13 @@ class CopyFollower:
             )
             others = [(name, held) for name, held in self._backfill.items() if name != table]
             self._backfill = frozen([*others, (table, rest)] if rest.num_rows else others)
+        if swapped:
+            # and nothing of it is left waiting for the writer to cut a part (decision 57)
+            self._range_waits = frozen(
+                (key, lost)
+                for key, lost in self._range_waits.items()
+                if key[0] != table or (states is not None and key[1] not in states)
+            )
         self._poked.set()
         return done
 
@@ -4152,7 +4212,12 @@ class CopyFollower:
         """
         loaded = self._loaded_entries.get(table)
         versions = self._state_versions.get(table)
-        if loaded is None or versions is None or table in self._backfill:
+        if (
+            loaded is None
+            or versions is None
+            or table in self._backfill
+            or any(waited == table for waited, _ in self._range_waits)
+        ):
             return None
         before = {part.scope: part for part in loaded.parts}
         now = {part.scope: part for part in entry.parts}
@@ -5292,6 +5357,17 @@ class CopyFollower:
         assert fulls is not None  # noqa: S101 -- a back fill is left only by a start from the volume
         async with self._lock:
             await self._drained()
+            if not self._backfill:
+                # only runs waiting for the writer to cut their parts are left: the waiting task pokes once it plans
+                # them (:meth:`_take_ranged`); a pass meanwhile does nothing, never a busy loop
+                self._poked.clear()
+                waiting = sum(int(lost.num_rows) for lost in self._range_waits.values())
+                self._say(
+                    FollowerPhase.FOLLOWING,
+                    f"back filling older runs: {waiting} runs of {len(self._range_waits)} states wait for the writer "
+                    "to cut their parts by run",
+                )
+                return False
             # the table whose next run is newest: one Python object a table, never a run
             name = max(sorted(self._backfill), key=lambda table: self._backfill[table].column("at")[0].as_py())
             plan = self._backfill[name]
@@ -5334,8 +5410,12 @@ class CopyFollower:
     async def _replan(self, name: str, exc: FileNotFoundError) -> None:
         """a back fill's plan of ``name`` with each part no longer on the volume planned again from the current full's
         part of its state: the runs still to load of it, as that part holds them (a run the writer let go since is
-        gone there too); a part whose runs are not ranges of it, whole. A state the current full holds no part of loads
-        nothing more; the log's catch-up holds what the writer does.
+        gone there too). A part cut in run-range pieces is planned by the pieces holding a missing run, from the
+        manifest alone (:meth:`_pieces_for_runs`). A part not cut by run is never loaded whole while the writer can cut
+        it: its missing runs wait for the writer to cut it (decision 57, :meth:`_hold_for_range`); with no ask path, or
+        a writer older than the ask, it is planned as a start plans it (:meth:`_whole_part_runs`: whole when its runs
+        are not ranges of it). A state the current full holds no part of loads nothing more; the log's catch-up holds
+        what the writer does.
 
         :param name: the table
         :ptype name: str
@@ -5357,43 +5437,298 @@ class CopyFollower:
         manifest = await asyncio.to_thread(current_full_manifest, fulls.root)
         entry = None if manifest is None else manifest.tables.get(name)
         kept = [plan.filter(pc.invert(pc.is_in(plan.column("file"), value_set=pa.array(gone, pa.string()))))]
+        waiting = 0
         for file in gone:
             lost = plan.filter(pc.equal(plan.column("file"), file))
             scope = lost.column("scope")[0].as_py()
             part = None if entry is None else next((held for held in entry.parts if held.scope == scope), None)
-            # planned as a start plans a part (start_plan): a part whose runs are not ranges of it (an older writer's
-            # order) as one range of all its rows (run -1, said at WARNING), its rows every run's. Why: planned by its
-            # runs alone it answered None here, and the state's runs still to load were dropped with an ERROR, missing
-            # from the copy until a restart or a reload. Its rows are the current full's, at or past those the back
-            # fill loaded, and the newest runs it holds again are rows the copy already serves: loading them over the
-            # copy takes nothing away
-            found = (
-                None
-                if part is None or entry is None
-                else await fulls.start_plan(
-                    fulls.tables[name], FullTable(version=entry.version, parts=(part,)), self._part_runs
-                )
-            )
-            if found is None:
-                log.error(
-                    "a copy's back fill met a part a newer full swept, and the current full holds no part of its state "
-                    "it can take runs from; its older runs are not back filled",
-                    extra={"extra_data": {"table": name, "scope": scope, "file": file, "runs": lost.num_rows}},
-                )
+            if part is not None and part.cut_by_run:
+                kept.append(await self._pieces_for_runs(fulls, name, part, lost))
                 continue
-            runs = pc.or_(
-                pc.is_in(found.column("run"), value_set=pc.unique(lost.column("run"))),
-                pc.equal(found.column("run"), pa.scalar(-1, pa.int64())),
-            )
-            taken = found.filter(runs)
-            kept.append(taken.set_column(8, taken.schema.field("newest"), pa.array(np.zeros(taken.num_rows, np.bool_))))
+            if part is not None and scope is not None and self._asks_ranged() is not None:
+                # WHY (decision 57): loaded whole here, 100% of the state's rows; the writer cuts it once for every copy
+                self._hold_for_range(name, scope, lost)
+                waiting += lost.num_rows
+                continue
+            if part is not None:
+                _RANGED_FALLBACKS.labels(table=name, why=self._ranged_fallback_why()).inc()
+            found = await self._whole_part_runs(fulls, name, entry, part, lost)
+            if found is not None:
+                kept.append(found)
         replanned = pa.concat_tables(kept).sort_by(START_PLAN_ORDER)
         others = [(table, held) for table, held in self._backfill.items() if table != name]
         self._backfill = frozen([*others, (name, replanned)] if replanned.num_rows else others)
         log.warning(
             "a copy's back fill met a part a newer full swept; its runs still to load are planned from the current full",
-            extra={"extra_data": {"table": name, "gone": gone, "missing": exc.filename, "runs": replanned.num_rows}},
+            extra={
+                "extra_data": {
+                    "table": name,
+                    "gone": gone,
+                    "missing": exc.filename,
+                    "runs": replanned.num_rows,
+                    "waiting_for_the_writer": waiting,
+                }
+            },
         )
+
+    def _asks_ranged(self) -> _RangedRecreate | None:
+        """the ask path that can ask the writer to cut a part by run; None when none is wired or a writer said it does
+        not know the ask (decision 57).
+
+        :return: the asks, or None
+        :rtype: _RangedRecreate | None
+        """
+        asks = self._recreate
+        return asks if isinstance(asks, _RangedRecreate) and not self._ranged_refused else None
+
+    def _ranged_fallback_why(self) -> str:
+        """why a swept state's part not cut by run is loaded whole: ``not_supported`` or ``no_asks``.
+
+        :return: the why
+        :rtype: str
+        """
+        return "not_supported" if self._ranged_refused else "no_asks"
+
+    async def _pieces_for_runs(self, fulls: VolumeFulls, name: str, part: FullPart, lost: Any) -> Any:
+        """the back fill's plan of the pieces of ``part`` (cut by run, :attr:`FullPart.cut_by_run`) whose run range
+        holds a run of ``lost``: from the manifest alone, nothing read to plan it (a stat a piece). A piece is never cut
+        (it is the copy's part as a whole), so a piece holding a missing run loads whole, its runs already served
+        loaded over the copy again, which takes nothing away (the full's rows, at or past those served).
+
+        A run ``lost`` names by a piece of an older part (its ``part`` set: the run is that piece's highest, its lowest
+        unknown) takes every piece at or below it: more rows, never fewer. Why by range: a plan of a part's pieces
+        names each by its highest run alone, and taking those whose highest run was still to load dropped a piece whose
+        highest run was not, though it held runs that were.
+
+        :param fulls: the volume's fulls
+        :ptype fulls: VolumeFulls
+        :param name: the table
+        :ptype name: str
+        :param part: the current full's part of the state
+        :ptype part: FullPart
+        :param lost: the state's runs still to load (``volume_fulls.START_PLAN_SCHEMA``)
+        :ptype lost: pyarrow.Table
+        :return: the pieces' plan, none of it newest
+        :rtype: pyarrow.Table
+        :raises FileNotFoundError: when a piece is not on the volume
+        """
+        plan = await fulls.part_plan(fulls.tables[name], part, self._part_runs)
+        assert plan is not None  # noqa: S101 -- a part cut by run always plans by its pieces
+        firsts = np.array([piece.first for piece in part.pieces], np.int64)  # one a piece, never one a run
+        lasts = np.array([piece.last for piece in part.pieces], np.int64)
+        runs = lost.column("run").to_numpy()
+        by_piece = lost.column("part").is_valid().to_numpy(zero_copy_only=False)
+        each = np.unique(runs[~by_piece])
+        if (each < 0).any():
+            hit = np.ones(len(firsts), np.bool_)  # a range of a whole part: every run
+        elif len(each):
+            at = np.searchsorted(each, firsts, side="left")
+            hit = (at < len(each)) & (each[np.minimum(at, len(each) - 1)] <= lasts)
+        else:
+            hit = np.zeros(len(firsts), np.bool_)
+        if by_piece.any():
+            hit |= firsts <= int(runs[by_piece].max())
+        taken = plan.filter(pa.array(hit))
+        return taken.set_column(8, taken.schema.field("newest"), pa.array(np.zeros(taken.num_rows, np.bool_)))
+
+    async def _whole_part_runs(
+        self, fulls: VolumeFulls, name: str, entry: FullTable | None, part: FullPart | None, lost: Any
+    ) -> Any | None:
+        """the back fill's plan of a swept state's runs still to load, from the current full's part of it planned as a
+        start plans a part (``VolumeFulls.start_plan``): a part whose runs are not ranges of it (an older writer's
+        order) as one range of all its rows (run -1, said at WARNING), its rows every run's. Why: planned by its runs
+        alone it answered None, and the state's runs still to load were dropped with an ERROR, missing from the copy
+        until a restart or a reload. Its rows are the current full's, at or past those the back fill loaded, and the
+        newest runs it holds again are rows the copy already serves: loading them over the copy takes nothing away.
+        Taken only when the writer cannot cut the part (decision 57: no ask path, or a writer older than the ask).
+
+        :param fulls: the volume's fulls
+        :ptype fulls: VolumeFulls
+        :param name: the table
+        :ptype name: str
+        :param entry: the current full's entry of the table; None when it holds none
+        :ptype entry: FullTable | None
+        :param part: the current full's part of the state; None when it holds none
+        :ptype part: FullPart | None
+        :param lost: the state's runs still to load (``volume_fulls.START_PLAN_SCHEMA``)
+        :ptype lost: pyarrow.Table
+        :return: the plan, none of it newest; None when the current full holds no part of the state (said at ERROR)
+        :rtype: pyarrow.Table | None
+        :raises FileNotFoundError: when the part is not on the volume
+        """
+        scope = lost.column("scope")[0].as_py()
+        found = (
+            None
+            if part is None or entry is None
+            else await fulls.start_plan(
+                fulls.tables[name], FullTable(version=entry.version, parts=(part,)), self._part_runs
+            )
+        )
+        if found is None:
+            log.error(
+                "a copy's back fill met a part a newer full swept, and the current full holds no part of its state "
+                "it can take runs from; its older runs are not back filled",
+                extra={"extra_data": {"table": name, "scope": scope, "runs": lost.num_rows}},
+            )
+            return None
+        runs = pc.or_(
+            pc.is_in(found.column("run"), value_set=pc.unique(lost.column("run"))),
+            pc.equal(found.column("run"), pa.scalar(-1, pa.int64())),
+        )
+        taken = found.filter(runs)
+        return taken.set_column(8, taken.schema.field("newest"), pa.array(np.zeros(taken.num_rows, np.bool_)))
+
+    def _hold_for_range(self, name: str, scope: str, lost: Any) -> None:
+        """hold a swept state's runs still to load out of the back fill until the writer cuts its part by run (decision
+        57), and start the one task that asks the writer and looks for the cut part. The owner's.
+
+        :param name: the table
+        :ptype name: str
+        :param scope: the state
+        :ptype scope: str
+        :param lost: its runs still to load (``volume_fulls.START_PLAN_SCHEMA``)
+        :ptype lost: pyarrow.Table
+        :return: nothing
+        :rtype: None
+        """
+        held = self._range_waits.get((name, scope))
+        self._range_waits = with_entry(
+            self._range_waits, (name, scope), lost if held is None else pa.concat_tables([held, lost])
+        )
+        task = self._range_task
+        if task is None or task.done():
+            self._range_task = asyncio.get_running_loop().create_task(
+                self._wait_for_ranged_parts(), name="copy follower asks the writer to cut parts by run"
+            )
+
+    async def _wait_for_ranged_parts(self) -> None:
+        """the one task for every state whose runs wait for the writer to cut its part by run (decision 57): ask the
+        writer once for each, take what is cut (:meth:`_take_ranged`), then wait, doubling from the first to the
+        longest of ``retry_waits`` (the shared ``RETRY_WAITS``), look again, and ask again for what is still not cut:
+        once per wait, never at once, never per commit or per pass. A writer older than the ask stops the asks at its
+        first answer (one ask, never again), and every waiting state is then planned as before.
+
+        Why one task, not one a state: its asks go one after another, so a writer older than the ask is asked exactly
+        once by this copy however many states wait.
+
+        :return: nothing
+        :rtype: None
+        """
+        fulls = self._fulls
+        assert fulls is not None  # noqa: S101 -- held only by a start from the volume
+        waits = 0
+        while self._range_waits and self._status.phase is not FollowerPhase.STOPPED:
+            try:
+                answers = await self._ask_for_ranges()
+                await self._take_ranged(answers)
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:  # noqa: BLE001 - one failed look keeps every wait; the next looks after its wait
+                contain(exc, log=log, what="a copy follower could not plan the runs waiting for the writer's cut parts")
+            if not self._range_waits:
+                return
+            first, longest = self._retry_waits
+            await asyncio.sleep(min(longest, max(first, fulls.poll_seconds) * 2**waits))
+            waits += 1
+            try:
+                await self._take_ranged({})
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:  # noqa: BLE001 - as above
+                contain(exc, log=log, what="a copy follower could not plan the runs waiting for the writer's cut parts")
+
+    async def _ask_for_ranges(self) -> Mapping[tuple[str, str], str]:
+        """ask the writer once for each waiting state, in order, stopping at a writer older than the ask.
+
+        :return: each state asked and the writer's answer (read-only)
+        :rtype: Mapping[tuple[str, str], str]
+        """
+        answers: dict[tuple[str, str], str] = {}  # function-local: one a waiting state
+        for table, scope in sorted(self._range_waits):
+            asks = self._asks_ranged()
+            if asks is None:
+                break
+            try:
+                answer = (await asks.ranged_part(table, scope)).partition(":")[0]
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:  # noqa: BLE001 - the ask is asked again after the wait
+                contain(exc, log=log, what="a copy follower's ask that the writer cut a part by run failed")
+                answer = "failed"
+            _RANGED_ASKS.labels(table=table, outcome=answer).inc()
+            answers[(table, scope)] = answer
+            if answer not in _RANGED_ANSWERS:
+                break  # a writer older than the ask: no other state is asked
+        return frozen(answers)
+
+    async def _take_ranged(self, answers: Mapping[tuple[str, str], str]) -> None:
+        """as the owner, plan each waiting state whose part the current full holds cut by run (its pieces holding a
+        missing run, :meth:`_pieces_for_runs`) into the back fill, and each the writer cannot cut (``unranged``) or a
+        writer older than the ask was asked for (any other answer) as a start plans it (:meth:`_whole_part_runs`, whole
+        when not ranged); the rest keep waiting. Pokes a pass when any moved.
+
+        :param answers: the writer's answers this round of asks, by state
+        :ptype answers: Mapping[tuple[str, str], str]
+        :return: nothing
+        :rtype: None
+        :raises OSError: when the volume fails the manifest's read: every wait is kept
+        """
+        fulls = self._fulls
+        assert fulls is not None  # noqa: S101 -- as _wait_for_ranged_parts
+        async with self._lock:
+            await self._drained()
+            if not self._range_waits:
+                return
+            if any(answer not in _RANGED_ANSWERS for answer in answers.values()) and not self._ranged_refused:
+                self._ranged_refused = True
+                log.warning(
+                    "the writer does not know the ask to cut a part by run (an older writer): it is not asked again by "
+                    "this copy, and each waiting state's part is planned as before, whole when not ranged by run",
+                    extra={"extra_data": {"answers": dict(answers), "waiting": len(self._range_waits)}},
+                )
+            manifest = await asyncio.to_thread(current_full_manifest, fulls.root)
+            moved: list[tuple[tuple[str, str], Any]] = []  # function-local: one a waiting state
+            for (table, scope), lost in sorted(self._range_waits.items(), key=lambda item: item[0]):
+                entry = None if manifest is None else manifest.tables.get(table)
+                part = None if entry is None else next((held for held in entry.parts if held.scope == scope), None)
+                answer = answers.get((table, scope))
+                try:
+                    if part is not None and part.cut_by_run:
+                        found = await self._pieces_for_runs(fulls, table, part, lost)
+                    elif self._ranged_refused or answer == "unranged" or part is None:
+                        why = "unranged" if answer == "unranged" else self._ranged_fallback_why()
+                        if part is not None:
+                            _RANGED_FALLBACKS.labels(table=table, why=why).inc()
+                        found = await self._whole_part_runs(fulls, table, entry, part, lost)
+                    else:
+                        continue  # not cut yet: looked again after the wait
+                except FileNotFoundError:
+                    continue  # NOSILENT: a newer full swept it meanwhile; the next look reads the newer manifest
+                moved.append(((table, scope), found))
+            if not moved:
+                return
+            plans = dict(self._backfill)  # function-local: each table's plan, merged then frozen whole
+            for (table, scope), found in moved:
+                if found is not None and found.num_rows:
+                    held = plans.get(table)
+                    plans[table] = (found if held is None else pa.concat_tables([held, found])).sort_by(
+                        START_PLAN_ORDER
+                    )
+                log.info(
+                    "a copy's back fill planned a swept state's runs waiting for the writer's cut part",
+                    extra={
+                        "extra_data": {
+                            "table": table,
+                            "scope": scope,
+                            "runs": int(self._range_waits[(table, scope)].num_rows),
+                            "rows": 0 if found is None else int(pc.sum(found.column("length")).as_py() or 0),
+                        }
+                    },
+                )
+            self._backfill = frozen(plans)
+            planned = frozenset(key for key, _ in moved)
+            self._range_waits = frozen((key, lost) for key, lost in self._range_waits.items() if key not in planned)
+        self._poked.set()
 
     @staticmethod
     async def _ask_full(asks: _FullRecreate, table: str) -> str:
@@ -5465,7 +5800,7 @@ class CopyFollower:
         try:
             # a start's older runs first, a step a pass, while the copy serves: the log's changes after the full apply
             # once every run the full holds is in the copy (_back_fill's why)
-            done = await self._back_fill() if self._backfill else await self._catch_up()
+            done = await self._back_fill() if self._backfill or self._range_waits else await self._catch_up()
             if done and self._whole_settle:
                 await self._settled_whole()
         except asyncio.CancelledError, KeyboardInterrupt:
@@ -8703,7 +9038,7 @@ class CopyFollower:
         :return: each part's outcome, by (table, state)
         :rtype: dict[tuple[str, str | None], str]
         """
-        if self._fulls is None or self._backfill:
+        if self._fulls is None or self._backfill or self._range_waits:
             # a start's back fill still loading older runs: no state of a per-run table is its part's whole yet
             return {}
         manifest = await asyncio.to_thread(current_full_manifest, self._fulls.root)
@@ -8982,6 +9317,9 @@ class CopyFollower:
         for task in self._landed_nothing_asks.values():
             task.cancel()
         self._landed_nothing_asks = frozen()
+        if self._range_task is not None:
+            self._range_task.cancel()
+            self._range_task = None
         self._status.phase = FollowerPhase.STOPPED
 
     # --- reading ---------------------------------------------------------------------------------

@@ -341,6 +341,33 @@ pages after its settle hooks (hook seconds, page seconds, pages, rows). `test_co
 times a start at a reports pod's shape, a tenth of its rows by default (`THREETEARS_PROD_SHAPE_SCALE=full` for all),
 under an 8 GiB memory guard.
 
+### core: a back fill that meets a swept state's unranged part asks the writer to cut it, then reads only the runs it lacks
+
+**Fixed:** a back fill that met a part a newer full had swept, whose state's current part is not cut by run (an older
+writer's), loaded that part whole: 100% of the state's rows, since no fold rewrites a state with no open deltas. The
+copy now holds that state's missing runs out of its back fill (the log's catch-up still waits for them: stale, never
+missing) and asks the writer, through the delta-files ask, to cut that one part by run
+(`DeltaRecreateRequester.ranged_part`, body `{"table", "want": "full", "range": <scope>}`). The writer's next fold
+round rewrites it in its worker process, its rows and version as they were, beside the old part, and publishes it
+(`DeltaFolds.range_part` answers `ranged`, `ranging` or `unranged`). The copy asks once a wait, the wait doubling over
+`RETRY_WAITS` (never per pass, poke or commit), and plans only the pieces holding a missing run, from the manifest. One
+rewrite however many copies ask. A rewrite holding fewer rows than the part, or not cut by run, is deleted and never
+published; that state is then answered `unranged` and the copy loads it whole, as before. Design: decision 57.
+
+**Fixed:** a back fill replanning from a part already cut in pieces took the pieces whose highest run was still to
+load, so a piece whose highest run was not, though it held runs that were, was dropped. Pieces are now taken by their
+run range (`FullPart.cut_by_run`, new).
+
+Counted: `copy_follower_ranged_part_requests_total{table,outcome}`,
+`copy_follower_ranged_part_fallbacks_total{table,why}` (`not_supported`, `unranged`, `no_asks`),
+`delta_part_range_requests_total{table,outcome}` (`rewrite`, `shared`, `unranged`) and
+`delta_fold_states_total{how="ranged"}`.
+
+**Rolling:** a 0.96.6 copy beside a 0.96.5 writer: the old writer reads the ask as an ask for the table's full and
+answers `present`, which a 0.96.6 writer never answers to it; the copy then never asks that writer again
+(`why="not_supported"`, once) and loads each such state's part whole, as before. A 0.96.5 copy never sends the ask; a
+0.96.6 writer answers every older ask as before. Nothing for a consumer to change.
+
 ### core: a per-scope reload staged under a rule the table no longer has is re-cut, never read again
 
 **Fixed:** a per-scope reload staged under a table's rule that changed meanwhile (the table crossed the tier floor) was

@@ -585,6 +585,16 @@ class FullPart:
     part: str | None = None
     pieces: tuple[FullPiece, ...] = ()
 
+    @property
+    def cut_by_run(self) -> bool:
+        """whether the part is cut by run in its pieces: a store's layout whose every piece is a run range (a tier), so a
+        copy plans any of its runs from the manifest alone (``VolumeFulls.part_plan``), nothing read.
+
+        :return: whether it is
+        :rtype: bool
+        """
+        return self.layout in (STORE_LAYOUT, PIECES_LAYOUT) and bool(self.pieces) and all(p.tier for p in self.pieces)
+
     def own_files(self) -> tuple[str, ...]:
         """every file the part names: its own and its pieces'.
 
@@ -1803,7 +1813,7 @@ class VolumeFulls:
         :return: its plan; None when its runs are not ranges of it and not ``whole``
         :raises FileNotFoundError: when it is not on the volume
         """
-        if part.layout in (STORE_LAYOUT, PIECES_LAYOUT) and part.pieces and all(piece.tier for piece in part.pieces):
+        if part.cut_by_run:
             return await asyncio.to_thread(self._pieces_plan, part)
         path = self.root / part.file
         size = (await asyncio.to_thread(path.stat)).st_size

@@ -490,6 +490,45 @@ taken from the notes) is no longer needed once this lands, since nothing expires
     to those whose epoch is below the prefix's delete epoch, and staged as deletes. **The log keeper's restores do not
     pass it:** a restored change carries the prefix epochs (`NotedChange.prefix_epochs`) but the record body the epoch
     source builds from it names none, so a restored run deleted reads as before.
+57. **A back fill that meets a swept state's unranged part asks the writer to cut that one part by run** (Pace,
+    2026-12-03, 0.96.6). **Before:** a copy's start back fills a per-run table's older runs from the full's parts
+    (`CopyFollower._back_fill`). When a newer full swept a part meanwhile, the replan (`_replan`) took the missing runs
+    from the current full's part of the same state; a part not cut by run (no run-range pieces, its rows not in run
+    order: an older writer's) was loaded whole, 100% of that state's rows, because a state with no open deltas is never
+    rewritten by a fold and so stays unranged. **The ask.** The copy sends one request on the existing delta-files
+    forward (decision 29's), `{"table": ..., "want": "full", "range": "<scope>"}`. The lease holder's
+    `DeltaRecreator` hands it to its fold (`DeltaFolds.range_part`), which answers at once: `ranged` (the current full's
+    part of that state is already cut in run-range pieces), `ranging` (the next fold round rewrites it), or `unranged`
+    (this writer cannot cut it: no runs declared, no scope column, or a rewrite of it was refused). **The rewrite** runs
+    inside the next fold round, in the fold's worker process, never on the event loop: the part's file read once from
+    the volume, written again through `write_full_part` with the table's key, scope column, runs and store (a new file
+    and its pieces, temp name then rename), the same version, then one manifest published (renamed over the pointer), as
+    any fold publishes. Built beside and swapped whole: the old part stays until no manifest in use names it, and a
+    rewrite whose rows are fewer than the part's, or that yields no run-range pieces, is deleted and never published
+    (that state is then `unranged` for the writer's life). **Shared:** asks for a state already set or in the running
+    round join it; an ask after it finds the part ranged (`ranged`). N copies cost one rewrite
+    (`delta_part_range_requests_total{outcome=rewrite|shared|unranged}`; the rewrite counted
+    `delta_fold_states_total{how=ranged}`). **The copy** moves the swept state's missing runs out of its back-fill plan
+    into a wait of its own (the log's catch-up still waits for every run, so stale, never missing), and one task asks for
+    every waiting state, then looks at the current manifest after a wait doubling from the first to the longest of
+    `retry_waits` (`retry_waits.RETRY_WAITS`, 1 s to 60 s): a part cut in pieces is planned by the pieces whose run
+    range holds a missing run, read by the manifest alone, nothing read to plan it. Still not ranged, it asks again:
+    once per wait, never at once, never per commit or per pass. `no_writer` and `failed` take the same doubling wait.
+    Counted `copy_follower_ranged_part_requests_total{outcome}`. **Old and new side by side (expand only).** (1) New
+    copy, new writer: as above. (2) New copy, 0.96.5 writer: the old writer reads the body as an ask for the table's
+    full (it ignores `range`) and answers `present` (its full holds the table; at most it runs one quiet pass, NATS
+    only); a new writer never answers `present` to this ask, so the copy takes it as "not supported", counts
+    `copy_follower_ranged_part_fallbacks_total{why=not_supported}` once, asks that writer nothing more for its life,
+    and loads that one state's part whole as before this decision: stale is acceptable, missing never. (3) Old copy,
+    new writer: the old copy never sends the ask; the writer answers every older ask as before. (4) Old with old:
+    unchanged. A copy with no ask path wired (no `recreate`) loads the part whole as before
+    (`why=no_asks`); a writer answer `unranged` does too (`why=unranged`). **Cost a swept unranged state:** one ask a
+    copy a wait; the writer reads that one part's rows once from the volume and writes one part file, its pieces (at most
+    about 8 a state, `volume_fulls.piece_bytes`) and one manifest, per state asked, never per copy, never per viewer; no
+    L3 read or write, no new record, bucket or stream, and a manifest means what it meant (a part's pieces existed
+    since 0.96.4). The copy then stages only the pieces holding a missing run (before: every row of the state's part).
+    A part already cut in pieces is planned by its pieces' run ranges (`first`..`last`), never by a piece's highest run
+    alone, which dropped a piece whose highest run was not one still to load.
 
 ## How it works
 

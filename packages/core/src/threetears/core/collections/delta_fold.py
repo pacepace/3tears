@@ -271,8 +271,19 @@ _ROUNDS = counter(
 _STATES = counter(
     "delta_fold_states_total",
     description="states folded into a new part of a full, by table and how (written: a new part file; reused: the "
-    "delta file named as the part, no row copied)",
+    "delta file named as the part, no row copied; ranged: a part rewritten cut by run at a copy's ask, its rows as they "
+    "were)",
     label_names=("table", "how"),
+)
+
+#: copies' asks that the writer cut one state's part by run (:meth:`DeltaFolds.range_part`, decision 57), by table and
+#: outcome: ``rewrite`` (the next round rewrites it), ``shared`` (it joined a rewrite set or running, or found the part
+#: already cut: N copies cost one rewrite), ``unranged`` (this writer cannot cut it; the copy loads it whole)
+_RANGE_ASKS = counter(
+    "delta_part_range_requests_total",
+    description="copies' asks that the writer cut one state's part of a full by run, by table and outcome (rewrite, "
+    "shared, unranged); one rewrite however many copies ask",
+    label_names=("table", "outcome"),
 )
 
 #: rebuilds of a table's full from L3, by table, why (``cold_start``: no full holds it; ``reset``; ``schema_change``)
@@ -622,7 +633,21 @@ class _FoldNow:
     states: frozenset[str]
 
 
-_Command = _Told | _Started | _Fresh | _LostFile | _Confirmed | _Recheck | _Quiet | _FoldNow
+@dataclass(frozen=True, slots=True)
+class _RangeNow:
+    """a copy's back fill met a swept state whose current part is not cut by run (:meth:`DeltaFolds.range_part`,
+    decision 57): the next round rewrites that one part cut by run, its rows and version as they are."""
+
+    table: str
+    scope: str
+
+
+#: how a round answers a part a copy asked to be cut by run (:func:`fold_round`'s ``ranging``): rewritten cut, or not
+#: cut (never published)
+_RANGED: Final = "ranged"
+_UNRANGED: Final = "unranged"
+
+_Command = _Told | _Started | _Fresh | _LostFile | _Confirmed | _Recheck | _Quiet | _FoldNow | _RangeNow
 
 
 class _Unconfirmed(NamedTuple):
@@ -1065,6 +1090,12 @@ class DeltaFolds:
         #: commit told or quiet pass interval: never asked again before then, so a fold that could not move a part (a
         #: file outside the round) never loops the round. A frozenset replaced whole by the owner
         self._refolded: frozenset[str] = frozenset()
+        #: the (table, scope) parts copies asked to be cut by run (:meth:`range_part`), for the next round; then those
+        #: the running round rewrites; then those a round could not cut (answered ``unranged`` for the writer's life, so
+        #: a copy's ask never loops a rewrite). Each a frozenset replaced whole by the owner
+        self._ranging: frozenset[tuple[str, str]] = frozenset()
+        self._ranging_taken: frozenset[tuple[str, str]] = frozenset()
+        self._unrangeable: frozenset[tuple[str, str]] = frozenset()
 
     @property
     def unfolded(self) -> frozenset[str]:
@@ -1717,6 +1748,80 @@ class DeltaFolds:
         self._post(_FoldNow(table=table, states=frozenset(states)))
         return self._term is not None or any(isinstance(command, _Told) for command in self._inbox)
 
+    async def range_part(self, table: str, scope: str) -> str:
+        """a copy's ask that one state's part be cut by run (decision 57): ``ranged`` when the current full's part of it
+        is cut in run-range pieces already (a rewrite just finished included), ``ranging`` when the next round rewrites
+        it (an ask that finds it set or in the running round joins it), ``unranged`` when this writer cannot cut it (no
+        runs or scope declared, no such part, or a round refused it). Never waits for the round, never reads L3: one
+        read of the current manifest on a thread, and only when no rewrite of it is set.
+
+        Why: a copy's back fill that met a swept state took that state's missing runs from the current full's part, and
+        a part not cut by run (an older writer's, and no fold rewrites a state with no open deltas) loaded whole. One
+        rewrite here, shared by every copy that asks, lets each read only the runs it lacks.
+
+        :param table: the table
+        :ptype table: str
+        :param scope: the state, as a scope
+        :ptype scope: str
+        :return: ``ranged``, ``ranging`` or ``unranged`` (also for a fold not started: no round of it could publish)
+        :rtype: str
+        :raises OSError: when the volume fails the manifest's read (the copy hears ``failed`` and asks after its wait)
+        """
+        held = self.tables.get(table)
+        asked = (table, scope)
+        # a fold neither started nor told a commit has no term, so no round of it could publish the cut: answered
+        # unranged (the copy loads the part whole, as before), never left asking for a rewrite no round runs
+        if (
+            held is None
+            or held.runs is None
+            or held.scope is None
+            or asked in self._unrangeable
+            or (self._term is None and not any(isinstance(command, _Told | _Started) for command in self._inbox))
+        ):
+            _RANGE_ASKS.labels(table=table, outcome="unranged").inc()
+            return "unranged"
+        if self._range_set(asked):
+            _RANGE_ASKS.labels(table=table, outcome="shared").inc()
+            return "ranging"
+        current = await asyncio.to_thread(current_full_manifest, self.root)
+        entry = None if current is None else current.tables.get(table)
+        part = None if entry is None else next((held for held in entry.parts if held.scope == scope), None)
+        if part is None:
+            _RANGE_ASKS.labels(table=table, outcome="unranged").inc()
+            return "unranged"
+        if part.cut_by_run:
+            # a rewrite another copy asked for has published, or the part was written cut: its result is shared
+            _RANGE_ASKS.labels(table=table, outcome="shared").inc()
+            return "ranged"
+        if self._range_set(asked):
+            # set by an ask that met this one across the manifest's read
+            _RANGE_ASKS.labels(table=table, outcome="shared").inc()
+            return "ranging"
+        _RANGE_ASKS.labels(table=table, outcome="rewrite").inc()
+        self._post(_RangeNow(table=table, scope=scope))
+        log.info(
+            "a copy asked the writer to cut one state's part by run: the next fold round rewrites it, its rows as they "
+            "are",
+            extra={"extra_data": {"table": table, "scope": scope, "rows": part.rows}},
+        )
+        return "ranging"
+
+    def _range_set(self, asked: tuple[str, str]) -> bool:
+        """whether a rewrite of the part is posted, set for the next round, or in the running round.
+
+        :param asked: the (table, scope)
+        :ptype asked: tuple[str, str]
+        :return: whether it is
+        :rtype: bool
+        """
+        return (
+            asked in self._ranging
+            or asked in self._ranging_taken
+            or any(
+                isinstance(command, _RangeNow) and (command.table, command.scope) == asked for command in self._inbox
+            )
+        )
+
     async def fold_open(self, *, within: float | None = None) -> bool:
         """the quiet fold (0.96.2): fold every state's open deltas now, whatever their share of their parts, and mark
         every part of each table current to the newest change of it told, then wait for that round. Called by the
@@ -1867,6 +1972,8 @@ class DeltaFolds:
                 self._forced = with_entry(
                     self._forced, command.table, self._forced.get(command.table, frozenset()) | command.states
                 )
+            elif isinstance(command, _RangeNow):
+                self._ranging = self._ranging | {(command.table, command.scope)}
             else:
                 self._apply_lost(command)
         if commands:
@@ -2115,7 +2222,7 @@ class DeltaFolds:
                 self._drain()
                 if self._relearning:
                     continue
-            if not self._queued and not (self._forced and self._term is not None):
+            if not self._queued and not ((self._forced or self._ranging) and self._term is not None):
                 if self._marked and self._reader is not None and not self._recheck_waiting:
                     continue  # a table marked fresh during that rebuild is rebuilt now, not at the next commit
                 if self._quiet_due and self._reader is not None:
@@ -2130,6 +2237,8 @@ class DeltaFolds:
                 return
             taken, self._queued = self._queued, ()
             forced, self._forced = self._forced, MappingProxyType({})
+            ranging, self._ranging = self._ranging, frozenset()
+            self._ranging_taken = ranging
             self._taken = tuple(taken)
             pending = self._pending
             term = self._term
@@ -2155,10 +2264,14 @@ class DeltaFolds:
                     # read before the round publishes: a copy that pins after this read judges its manifest itself
                     # (CopyFollower._taken_full), so no round sweeps a part a pinned read still needs
                     await self._pinned_fulls(),
+                    _by_table(ranging),
                 )
             except BaseException as error:  # prawduct:allow prawduct/broad-except -- a fold never fails a write: logged, counted, retried after its wait
                 self._queued = (*taken, *self._queued)
                 self._taken = ()
+                # a copy's ask to cut a part is kept for the round tried after the wait; the copy asks again only after
+                # its own wait, and its ask joins this one (range_part)
+                self._ranging, self._ranging_taken = self._ranging | ranging, frozenset()
                 # a copy's ask is kept with the files: the copy asks again too, and the asks join
                 for name, states in forced.items():
                     self._forced = with_entry(self._forced, name, self._forced.get(name, frozenset()) | states)
@@ -2201,6 +2314,7 @@ class DeltaFolds:
                     continue
                 return
             self._failed_rounds = 0
+            self._ranging_taken = frozenset()
             self._retry(None)
             _ROUND_SECONDS.labels(outcome=answer[3]).observe(time.monotonic() - began)
             self._took(answer)
@@ -2602,8 +2716,13 @@ class DeltaFolds:
         if outcome == "no_full":
             # no full on the volume (lost since the writer's start): rebuilt before the next round
             self._recheck = True
-        for table, _scope, how, _rows in folded:
+        for table, scope, how, _rows in folded:
+            if how == _UNRANGED:
+                # a part the round could not cut by run: answered unranged from now on, never asked of a round again
+                self._unrangeable = self._unrangeable | {(table, scope)}
+                continue
             _STATES.labels(table=table, how=how).inc()
+        folded = tuple(entry for entry in folded if entry[2] != _UNRANGED)
         if outcome == "stale":
             log.warning(
                 "a later writer's full is current: this writer's lease was taken, so its folds publish nothing",
@@ -2617,6 +2736,7 @@ class DeltaFolds:
                         "manifest": manifest,
                         "states": len(folded),
                         "reused": sum(1 for _, _, how, _ in folded if how == "reused"),
+                        "ranged": sum(1 for _, _, how, _ in folded if how == _RANGED),
                         "deleted": deleted,
                         "swept": len(swept),
                         "pending": len(pending),
@@ -5235,6 +5355,7 @@ def fold_round(
     outside: tuple[tuple[str, tuple[str, ...]], ...],
     forced: tuple[tuple[str, tuple[str, ...]], ...] = (),
     pinned: tuple[str, ...] | None = (),
+    ranging: tuple[tuple[str, tuple[str, ...]], ...] = (),
 ) -> tuple[Any, ...]:
     """one round of folds, in a worker process: note the commits' files, fold each state due, publish, delete the
     fulls' old files, and the covered delta files when ``retention`` is ``"delete"``.
@@ -5278,6 +5399,11 @@ def fold_round(
     :param pinned: the full manifests live copies read now (``CopyPositions.pinned_fulls``), read by the owner before
         this round: every file one names is kept; None (the beats could not be read) deletes no file of the fulls
     :ptype pinned: tuple[str, ...] | None
+    :param ranging: each table's states copies asked to be cut by run (:meth:`DeltaFolds.range_part`, decision 57), as
+        scopes: a state not folded this round whose part is not cut by run is rewritten cut by run, its rows and
+        version as they are (:func:`_ranged_part`); one that cannot be cut is answered back as folded ``unranged``,
+        never published
+    :ptype ranging: tuple
     :return: ``(pending, reused, doomed, outcome, folded, deleted, swept, manifest, pid, renewed, full_bytes)``: the
         state for the next round, the round's outcome (:data:`_ROUNDS`), each state folded as ``(table, scope, how,
         rows)``, the files deleted, the orphans swept (by name), the manifest published (or the current one), this
@@ -5374,6 +5500,25 @@ def fold_round(
         )
         folded.append((table, scope, how, new_part.rows))
         folded_shares.update(state_shares)
+    # each part a copy asked to be cut by run and not folded this round (a folded one is written cut already): its rows
+    # rewritten cut by run beside it, published with the round's manifest. Why here: the round is the one publisher,
+    # in the worker process, under the writer's term
+    unranged: list[tuple[str, str | None, str, int]] = []
+    done = {(table, scope) for table, scope, _, _ in folded}
+    for table, scopes in ranging:
+        if table not in config or table not in tables_now or table in fresh or table in renewed:
+            continue
+        for scope in scopes:
+            entry = tables_now[table]
+            part = next((p for p in entry.parts if p.scope == scope), None)
+            if (table, scope) in done or part is None or part.cut_by_run:
+                continue
+            cut = _ranged_part(base, config[table], part)
+            if cut is None:
+                unranged.append((table, scope, _UNRANGED, part.rows))
+                continue
+            tables_now[table] = replace(entry, parts=tuple(p if p.scope != scope else cut for p in entry.parts))
+            folded.append((table, scope, _RANGED, cut.rows))
     unfolded = [share for share in shares if share not in folded_shares]
     reach = {
         table: _outside_reach(base, config[table], files, current.tables[table])
@@ -5387,6 +5532,7 @@ def fold_round(
         return answer(
             "nothing_due",
             current.name,
+            folded=unranged,
             swept=sweep_orphan_delta_files(base, orphans=orphans, named=unnamed, retention=retention),
         )
     # each table's coverage (decision 53): every file below ``below`` folded but the shares left and the files no round
@@ -5428,7 +5574,7 @@ def fold_round(
     swept = sweep_orphan_delta_files(base, orphans=orphans, named=named, retention=retention)
     # the folded tables' new fulls: the parts it wrote and kept, sized once each here in the worker
     full_bytes.update(_full_bytes(base, published, {table for table, _, _, _ in folded}))
-    return answer("folded", published.name, folded=folded, deleted=len(deleted), swept=swept)
+    return answer("folded", published.name, folded=[*folded, *unranged], deleted=len(deleted), swept=swept)
 
 
 def _outside_reach(base: Path, table: Folding, files: Sequence[str], entry: FullTable) -> frozenset[str] | None:
@@ -5847,6 +5993,81 @@ def _fold_state(
         stored=table.stored,
     )
     return part, "written"
+
+
+def _ranged_part(root: Path, table: Folding, part: FullPart) -> FullPart | None:
+    """one state's part rewritten cut by run (decision 57): its rows read once from its file, written again through
+    :func:`~threetears.core.collections.volume_fulls.write_full_part` with the table's key, scope column, runs and store
+    (a new file and its run-range pieces, each temp name then rename), at the part's own version. Built beside the
+    part, never over it. In the round's worker process.
+
+    Never fewer rows than the part: a rewrite holding fewer, or not cut by run (its rows more than one state's), has its
+    files deleted and answers None, so nothing less than before is ever published. A part whose rows the writer refuses
+    (a key named twice, damaged bytes) answers None too: one copy's ask never fails the round that folds every table. A
+    volume error raises, as any of the round's reads does.
+
+    :param root: the delta files' root
+    :ptype root: Path
+    :param table: the table
+    :ptype table: Folding
+    :param part: the state's part, not cut by run
+    :ptype part: FullPart
+    :return: the new part; None when it cannot be cut
+    :rtype: FullPart | None
+    :raises OSError: when the volume fails the read or a write
+    """
+    if table.runs is None or table.scope_column is None or part.scope is None:
+        return None
+    try:
+        rows = _held_rows(root / part.file, table.columns)
+        new_part = write_full_part(
+            root,
+            table.name,
+            part.scope,
+            rows,
+            part.version,
+            key=table.key,
+            scope_column=table.scope_column,
+            runs=table.runs,
+            stored=table.stored,
+        )
+    except (ValueError, DeltaFileUnreadableError) as error:  # NOSILENT: contained, said; the copy loads the part whole
+        contain(
+            error,
+            log=log,
+            what="a part a copy asked to be cut by run could not be rewritten; it stays as it is",
+            extra={"table": table.name, "scope": part.scope, "file": part.file},
+        )
+        return None
+    if new_part.rows < part.rows or not new_part.cut_by_run:
+        log.warning(
+            "a part a copy asked to be cut by run was not published: its rewrite held fewer rows or was not cut by run",
+            extra={
+                "extra_data": {
+                    "table": table.name,
+                    "scope": part.scope,
+                    "rows": part.rows,
+                    "rewritten": new_part.rows,
+                    "pieces": len(new_part.pieces),
+                }
+            },
+        )
+        for file in new_part.own_files():
+            (root / file).unlink(missing_ok=True)
+        return None
+    return new_part
+
+
+def _by_table(asked: Collection[tuple[str, str]]) -> tuple[tuple[str, tuple[str, ...]], ...]:
+    """(table, scope) pairs as a round is handed them: each table's scopes, sorted.
+
+    :param asked: the pairs
+    :ptype asked: Collection[tuple[str, str]]
+    :return: ``((table, (scope, ...)), ...)``
+    :rtype: tuple
+    """
+    tables = sorted({table for table, _ in asked})
+    return tuple((table, tuple(sorted(scope for name, scope in asked if name == table))) for table in tables)
 
 
 def _of_state(table: Folding, scope: str, rows: Any) -> Any:
