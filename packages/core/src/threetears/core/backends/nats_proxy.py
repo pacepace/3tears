@@ -3162,6 +3162,7 @@ class _ProxyConnection:
             raise ArrowWriteDoorClosedError(
                 f"{table_name}: the rows' Arrow is past one copy request's budget",
                 reason="the arrow rows are past the request budget",
+                past_budget=True,
             )
         envelope = {
             **self._copy_envelope(table_name, columns, rows),

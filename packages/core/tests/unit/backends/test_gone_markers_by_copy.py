@@ -14,13 +14,15 @@ from typing import Any
 from unittest.mock import AsyncMock, MagicMock
 
 import pyarrow.ipc as pa_ipc
+import pytest
+from prometheus_client import REGISTRY
 from threetears.core.backends.arrow_copy import APPEND_FIELD, COPY_ARROW_FIELD, WRITE_ARROW_FIELD, split_copy_request
 from threetears.core.backends.broker_generation import STAMP_S_MIN_FIELD, STAMPS_EPOCH_FIELD
 from threetears.core.backends.nats_proxy import NatsProxyL3Backend
-from threetears.core.backends.sql import SqlL3Backend
+from threetears.core.backends.sql import SLOW_GONE_STATEMENT, SqlL3Backend
 from threetears.core.collections.caller_transaction import CallerTransaction
 from threetears.core.collections.schema_backed import INT_TYPE, STRING_TYPE, Column, TableSchema
-from threetears.core.ddl.row_epoch import EPOCH_COLUMN, GONE_COLUMN, row_versions, wall_clock_ms
+from threetears.core.ddl.row_epoch import EPOCH_COLUMN, GONE_COLUMN, UntouchedScopesError, row_versions, wall_clock_ms
 from threetears.core.testing.l1_tables import TEST_L1_TABLE
 from threetears.nats import Subject
 
@@ -102,3 +104,45 @@ async def test_without_the_door_gone_markers_are_the_insert_as_before() -> None:
     assert [subject for subject, _body, _rows in hub.sent if subject.endswith("tx.copy")] == []
     [insert] = [body for _subject, body, _rows in hub.sent if "INSERT INTO projections" in body.get("query", "")]
     assert insert["query"].count("(") >= 3
+
+
+def _slow() -> tuple[int, int]:
+    def sample(name: str) -> int:
+        return int(REGISTRY.get_sample_value(name, {"site": SLOW_GONE_STATEMENT}) or 0)
+
+    return sample("threetears_slow_path_total"), sample("threetears_slow_path_rows_total")
+
+
+async def test_gone_markers_by_copy_count_no_slow_path() -> None:
+    before = _slow()
+    await _marked(_Hub(door=True), [("NC", 1, "a"), ("NC", 1, "b")])
+    assert _slow() == before
+
+
+async def test_without_the_door_the_gone_markers_insert_is_counted_as_a_slow_path() -> None:
+    calls, rows = _slow()
+    await _marked(_Hub(door=False), [("NC", 1, "a"), ("NC", 1, "b")])
+    assert _slow() == (calls + 1, rows + 2)
+
+
+async def test_without_pyarrow_the_gone_markers_are_the_insert_counted(monkeypatch: pytest.MonkeyPatch) -> None:
+    # the INSERT needs no pyarrow: a process without it still marks the keys gone, counted
+    monkeypatch.setattr("threetears.core.backends.sql.arrow_copy_available", lambda: False)
+    hub = _Hub(door=True)
+    calls, rows = _slow()
+    assert await _marked(hub, [("NC", 1, "a"), ("NC", 1, "b")]) == 2
+    assert [subject for subject, _body, _rows in hub.sent if subject.endswith("tx.copy")] == []
+    [insert] = [body for _subject, body, _rows in hub.sent if "INSERT INTO projections" in body.get("query", "")]
+    assert insert["params"][:3] == ["NC", 1, "a"]
+    assert _slow() == (calls + 1, rows + 2)
+
+
+async def test_gone_markers_handed_no_transaction_are_refused_before_anything_is_sent() -> None:
+    """a contract, not a change: their scopes are touched only in a CallerTransaction, so no such write reaches the
+    INSERT, nor needs a transaction of the store's own."""
+    hub = _Hub(door=True)
+    store = SqlL3Backend(hub.proxy())
+    store.register_schema(_PROJECTIONS.name, _PROJECTIONS)
+    with pytest.raises(UntouchedScopesError):
+        await store.mark_gone("projections", [("NC", 1, "a")], epoch=_STAMP, scope=None, max_rows=10, conn=None)
+    assert hub.sent == []

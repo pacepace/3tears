@@ -33,7 +33,7 @@ from threetears.core.backends.arrow_copy import (
     copy_rows_arrow,
     split_copy_request,
 )
-from threetears.core.backends.broker_generation import STAMP_S_MIN_FIELD, STAMPS_EPOCH_FIELD
+from threetears.core.backends.broker_generation import COMMIT_S_MIN_FIELD, STAMP_S_MIN_FIELD, STAMPS_EPOCH_FIELD
 from threetears.core.backends.nats_proxy import CONSTRAINT_VIOLATION_ERROR_CODE, NatsProxyL3Backend
 from threetears.core.backends.sql import SLOW_UPSERT_STATEMENT, SqlL3Backend
 from threetears.core.collections.generation import WRITE_GENERATION
@@ -304,28 +304,107 @@ async def test_a_hub_without_the_door_gets_today_s_insert_counted() -> None:
     assert _slow(SLOW_UPSERT_STATEMENT) == before + 1
 
 
-async def test_a_write_outside_a_transaction_is_the_insert_counted() -> None:
+def _subjects(hub: _Hub) -> list[str]:
+    return [subject.rpartition(".")[2] if ".tx." in subject else "query" for subject, _body, _rows in hub.sent]
+
+
+async def _upserted_alone(hub: _Hub, table: str, rows: list[dict[str, Any]], *, max_rows: int = 1000) -> int:
+    """``upsert_many`` handed no transaction, as the L2-first saver (``save_many_to_store``) calls it."""
+    written: int = await _store(hub.proxy()).upsert_many(
+        table, rows, max_rows=max_rows, max_bytes=SchemaBackedCollection.BULK_MAX_BYTES
+    )
+    return written
+
+
+async def test_a_write_outside_a_transaction_goes_through_the_door_in_one_transaction_of_its_own() -> None:
+    # Pace 2026-12-03: a big write sent with no transaction around it goes through the bulk door too
     hub = _Hub()
     before = _slow(SLOW_UPSERT_STATEMENT)
-    store = _store(hub.proxy())
-    await store.upsert_many("kept", [{"id": "a", "n": 1}], max_rows=10, max_bytes=1 << 20)
-    assert hub.copies() == []
+    rows = [{"id": f"k{n:04d}", "n": n} for n in range(2500)]
+    assert await _upserted_alone(hub, "kept", rows) == 2500
+    assert hub.statements() == []
+    assert _subjects(hub) == ["begin", "copy", "copy", "copy", "commit"]
+    assert [table.num_rows for _body, table in hub.copies() if table is not None] == [1000, 1000, 500]
+    assert {body["tx_id"] for body, _rows in hub.copies()} == {_TX_ID}
+    assert _slow(SLOW_UPSERT_STATEMENT) == before
+
+
+async def test_a_stamped_write_outside_a_transaction_commits_naming_its_lowest_stamp() -> None:
+    # the hub marks a transaction whose requests stamp, and refuses its commit unless it names its lowest stamp
+    hub = _Hub()
+    rows = [{"run_id": f"r{i}", "state": "NC", EPOCH_COLUMN: epoch} for i, epoch in enumerate((_HIGH, _LOW, _HIGH))]
+    await _upserted_alone(hub, "runs", rows)
+    [commit] = [body for subject, body, _rows in hub.sent if subject.endswith("tx.commit")]
+    assert commit[COMMIT_S_MIN_FIELD] == _LOW
+    [(copy, _sent)] = hub.copies()
+    assert (copy[STAMPS_EPOCH_FIELD], copy[STAMP_S_MIN_FIELD]) == (True, _LOW)
+
+
+async def test_a_failed_write_outside_a_transaction_rolls_its_own_back_and_lands_nothing() -> None:
+    hub = _Hub()
+    hub.fail_copy = {
+        "success": False,
+        "error_code": CONSTRAINT_VIOLATION_ERROR_CODE,
+        "error_message": 'duplicate key value violates unique constraint "once_pkey"',
+        "sqlstate": "23505",
+        "constraint_name": "once_pkey",
+        "table_name": "once",
+    }
+    with pytest.raises(asyncpg.UniqueViolationError):
+        await _upserted_alone(hub, "once", [{"id": "a", "n": 1}])
+    assert _subjects(hub) == ["begin", "copy", "rollback"]
+
+
+async def test_a_write_outside_a_transaction_to_a_hub_without_the_door_is_the_insert_in_its_own_counted() -> None:
+    hub = _Hub(door=False)
+    before = _slow(SLOW_UPSERT_STATEMENT)
+    assert await _upserted_alone(hub, "kept", [{"id": "a", "n": 1}]) == 1
+    assert _subjects(hub) == ["begin", "execute", "commit"]
     [statement] = hub.statements()
-    assert statement["query"].startswith("INSERT INTO kept")
+    assert statement["query"].startswith("INSERT INTO kept") and statement["tx_id"] == _TX_ID
     assert _slow(SLOW_UPSERT_STATEMENT) == before + 1
 
 
-async def test_a_batch_whose_arrow_is_past_the_budget_goes_as_the_insert_counted() -> None:
+async def test_a_write_outside_a_transaction_the_door_declines_opens_none_and_is_the_insert_counted() -> None:
+    hub = _Hub()
+    before = _slow(SLOW_UPSERT_STATEMENT)
+    await _upserted_alone(hub, "docs", [{"id": "a", "doc": {"k": 1}}])
+    assert _subjects(hub) == ["query"]
+    [statement] = hub.statements()
+    assert statement["query"].startswith("INSERT INTO docs") and "tx_id" not in statement
+    assert _slow(SLOW_UPSERT_STATEMENT) == before + 1
+
+
+async def test_one_row_whose_arrow_alone_is_past_the_budget_goes_as_the_insert_counted() -> None:
     hub = _Hub()
     # a hub whose announced request cap leaves no room for any row's Arrow beside the envelope
     hub.begin["max_request_bytes"] = 1024
     before = _slow(SLOW_UPSERT_STATEMENT)
     assert await _upserted(hub, "kept", [{"id": "a", "n": 1}, {"id": "b", "n": 2}]) == 2
     assert hub.copies() == []
-    [statement] = hub.statements()
-    assert statement["query"].startswith("INSERT INTO kept")
-    assert statement["params"] == ["a", 1, "b", 2]
-    assert _slow(SLOW_UPSERT_STATEMENT) == before + 1
+    # halved until one row remains, each row then its INSERT, in the caller's order
+    statements = hub.statements()
+    assert all(statement["query"].startswith("INSERT INTO kept") for statement in statements)
+    assert [param for statement in statements for param in statement["params"]] == ["a", 1, "b", 2]
+    assert _slow(SLOW_UPSERT_STATEMENT) == before + len(statements)
+
+
+async def test_a_batch_whose_arrow_is_past_the_budget_is_halved_through_the_door() -> None:
+    rows = [{"id": f"k{n:04d}", "n": n} for n in range(399, -1, -1)]
+    records = [(row["id"], row["n"]) for row in rows]
+    whole = len(copy_rows_arrow(["id", "n"], records).ipc)
+    half = max(len(copy_rows_arrow(["id", "n"], part).ipc) for part in (records[:200], records[200:]))
+    assert half < whole
+    hub = _Hub()
+    # room for half the rows' Arrow beside the envelope's allowance, not for all of them
+    hub.begin["max_request_bytes"] = 64 * 1024 + half
+    before = _slow(SLOW_UPSERT_STATEMENT)
+    assert await _upserted(hub, "kept", rows) == 400
+    assert hub.statements() == []
+    sent = [table for _body, table in hub.copies() if table is not None]
+    assert [table.num_rows for table in sent] == [200, 200]
+    assert [key for table in sent for key in table.column("id").to_pylist()] == [row["id"] for row in rows]
+    assert _slow(SLOW_UPSERT_STATEMENT) == before
 
 
 async def test_the_rows_become_arrow_off_the_loop_and_the_loop_converts_no_value(

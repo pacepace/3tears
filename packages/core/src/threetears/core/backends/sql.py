@@ -32,7 +32,7 @@ import io
 import json
 import operator
 import os
-from collections.abc import AsyncIterator, Callable, Iterable, Iterator, Mapping, Sequence
+from collections.abc import AsyncIterator, Awaitable, Callable, Iterable, Iterator, Mapping, Sequence
 from contextlib import asynccontextmanager, contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass
@@ -55,7 +55,7 @@ from threetears.core.backends.arrow_copy import (
     planned_write_table,
     write_type,
 )
-from threetears.core.backends.broker_generation import StampedScopes, stamped_send, stamping_write
+from threetears.core.backends.broker_generation import StampedScopes, naming_commit_s_min, stamped_send, stamping_write
 from threetears.core.backends.arrow_reply import l3_fetch_arrow
 from threetears.core.backends.dialect import known_on_yugabyte
 from threetears.core.backends.read_bounds import answers_directly, bounded_call, read_bounds
@@ -987,6 +987,10 @@ def _copy_batches(
 #: ``INSERT`` rather than through the hub's Arrow write door (:meth:`SqlL3Backend.upsert_many`)
 SLOW_UPSERT_STATEMENT: Final = "sql.upsert_many_statement"
 
+#: the slow-path site of a versioned table's "gone" markers on the L3 rail sent as a multi-row ``INSERT`` rather than
+#: a copy that appends through the hub's Arrow write door (:meth:`SqlL3Backend.mark_gone`)
+SLOW_GONE_STATEMENT: Final = "sql.mark_gone_statement"
+
 
 @dataclass(frozen=True, slots=True)
 class _UpsertDoor:
@@ -1048,6 +1052,21 @@ def _upsert_door(schema: TableSchema, row: Mapping[str, Any], conn: Any) -> _Ups
         return "a write outside a transaction"
     if getattr(conn, "write_arrow", False) is not True:
         return "the hub announced no arrow write door"
+    return _upsert_form(schema, row)
+
+
+def _upsert_form(schema: TableSchema, row: Mapping[str, Any]) -> _UpsertDoor | str:
+    """:func:`_upsert_door`'s answer from the rows alone, before any hub is asked: the door's form, or why rows shaped
+    like ``row`` never go through it (no pyarrow, or :func:`_door_declines`), whatever the hub announces.
+
+    :param schema: the table's schema
+    :ptype schema: TableSchema
+    :param row: the first row
+    :ptype row: Mapping[str, Any]
+    :return: the door's form, or the reason, short, for the slow-path count
+    :rtype: _UpsertDoor | str
+    :raises KeyError: when the row lacks a required column, as the ``INSERT`` refuses it
+    """
     if not arrow_copy_available():
         return "pyarrow is not installed"
     emitted = schema_sql.insert_columns_for_data(schema, dict(row))
@@ -1063,6 +1082,22 @@ def _upsert_door(schema: TableSchema, row: Mapping[str, Any], conn: Any) -> _Ups
     return _UpsertDoor(
         MappingProxyType({"conflict_columns": tuple(schema.pk_columns), "update_columns": tuple(update)})
     )
+
+
+def _gone_declines(columns: Sequence[Column]) -> str | None:
+    """why a versioned table's "gone" markers of ``columns`` never go as a copy that appends through the hub's Arrow
+    write door, whatever the hub announces, or None when they can: no pyarrow, or a column a copy cannot write.
+
+    :param columns: the markers' columns
+    :ptype columns: Sequence[Column]
+    :return: the reason, short, for the slow-path count, or None
+    :rtype: str | None
+    """
+    if not arrow_copy_available():
+        return "pyarrow is not installed"
+    if not all(schema_sql.copy_writes(column) for column in columns):
+        return "a jsonb or vector column"
+    return None
 
 
 def _on_the_rail(transport: Any) -> bool:
@@ -1663,8 +1698,14 @@ class SqlL3Backend:
         sent), are batched by the copy's measure, and become Arrow once, on the copy build thread, never on the loop.
         Declined, and sent as the ``INSERT`` counted as a slow path (:data:`SLOW_UPSERT_STATEMENT`), where
         :meth:`arrow_write_plan` declines: a jsonb or vector column, an update moving a row between tenants, a hub
-        without the door, no pyarrow, a write outside a transaction, and a batch whose Arrow is past one request.
-        A direct pool's ``INSERT`` is no slow path: it has no hub.
+        without the door, no pyarrow, and one row whose Arrow alone is past one request (a batch past it is halved
+        until its pieces fit, :meth:`_batch_through_door`). A direct pool's ``INSERT`` is no slow path: it has no hub.
+
+        **Handed no transaction on the rail**, the write runs in one of the store's own (:meth:`_in_its_own_transaction`),
+        begun, every batch sent, committed, rolled back on a failure: the door is on ``l3.tx.copy`` alone. So a failure
+        lands none of the rows, where each ``INSERT`` sent outside a transaction was its own commit and earlier ones
+        stayed. Rows the door declines whatever the hub (a jsonb or vector column, a tenant move, no pyarrow) open
+        none, and go as before.
 
         :param table: the table; its schema must be registered (:meth:`register_schema`)
         :ptype table: str
@@ -1674,7 +1715,8 @@ class SqlL3Backend:
         :ptype max_rows: int
         :param max_bytes: the most bytes one statement's request comes to on the L3 rail
         :ptype max_bytes: int
-        :param conn: the caller's transaction handle; ``None`` uses the pool
+        :param conn: the caller's transaction handle; ``None`` uses the pool (on the rail, a transaction of the
+            store's own)
         :ptype conn: Any
         :return: rows written: through the door, the rows the hub's statements counted (inserted and updated, a held
             row ``DO NOTHING`` left alone not among them), as the ``INSERT``'s own command tag counts them; as the
@@ -1688,6 +1730,94 @@ class SqlL3Backend:
             raise ValueError(f"upsert_many needs the schema of {table!r} registered")
         if not rows:
             return 0
+        if (
+            conn is None
+            and self._opens_its_own_transaction(schema)
+            and isinstance(_upsert_form(schema, rows[0]), _UpsertDoor)
+        ):
+            # no transaction around it on the rail: one of the store's own, the door being on l3.tx.copy alone (Pace
+            # 2026-12-03: a big write outside a transaction left on the INSERT is a time bomb)
+            return await self._in_its_own_transaction(
+                lambda own: self._upsert_rows(schema, table, rows, max_rows=max_rows, max_bytes=max_bytes, conn=own)
+            )
+        written, _lowest = await self._upsert_rows(
+            schema, table, rows, max_rows=max_rows, max_bytes=max_bytes, conn=conn
+        )
+        return written
+
+    def _opens_its_own_transaction(self, schema: TableSchema) -> bool:
+        """whether a bulk write of ``schema``'s table handed no transaction runs in one this store opens: on the L3 rail
+        (its pool measures its own requests), where the hub's Arrow write door is on ``l3.tx.copy`` alone, so only
+        inside a session. Not under a request-bound connection (its transaction is the request's), nor for a versioned
+        table that touches scope epochs: its rows' scopes are touched only in a ``CallerTransaction``, and its write
+        with none is refused before anything is sent (``stamped_send``), as it always was.
+
+        :param schema: the table's schema
+        :ptype schema: TableSchema
+        :return: whether it does
+        :rtype: bool
+        """
+        declared = _versions(schema)
+        return (
+            _request_l3_conn.get() is None
+            and _on_the_rail(self._pool)
+            and (declared is None or declared.epochs is None)
+        )
+
+    async def _in_its_own_transaction(self, write: Callable[[Any], Awaitable[tuple[int, int | None]]]) -> int:
+        """run ``write`` on a transaction of this store's own and commit it, its commit naming the rows' lowest stamp
+        (``naming_commit_s_min``: the hub refuses a stamped transaction's commit that names none); rolled back when
+        ``write`` raises, cancelled included.
+
+        One transaction around every request of the write, under the backend's statement timeout (the one each
+        ``l3.query`` statement of the write ran under before): a failure lands nothing of it, where each statement sent
+        outside a transaction was its own commit. The one caller with no transaction, the L2-first saver
+        (``save_many_to_store``), relies on no part landing: it saves the window again an epoch at a time, a carry
+        being safe repeated (``l2_first._save_window_at_once``).
+
+        :param write: the write, handed the transaction's connection; answers its rows written and lowest stamp
+        :ptype write: Callable[[Any], Awaitable[tuple[int, int | None]]]
+        :return: the rows written
+        :rtype: int
+        """
+        transaction = self.transaction()
+        own = await transaction.__aenter__()
+        try:
+            written, lowest = await write(own)
+        except BaseException as error:
+            await transaction.__aexit__(type(error), error, error.__traceback__)
+            raise
+        with naming_commit_s_min(lowest):
+            await transaction.__aexit__(None, None, None)
+        return written
+
+    async def _upsert_rows(
+        self,
+        schema: TableSchema,
+        table: str,
+        rows: Sequence[Mapping[str, Any]],
+        *,
+        max_rows: int,
+        max_bytes: int,
+        conn: Any,
+    ) -> tuple[int, int | None]:
+        """:meth:`upsert_many` of at least one row on ``conn``: through the hub's door, or as the ``INSERT``.
+
+        :param schema: the table's schema
+        :ptype schema: TableSchema
+        :param table: the table
+        :ptype table: str
+        :param rows: the rows; at least one
+        :ptype rows: Sequence[Mapping[str, Any]]
+        :param max_rows: the most rows one statement writes
+        :ptype max_rows: int
+        :param max_bytes: the most bytes one statement's request comes to on the L3 rail
+        :ptype max_bytes: int
+        :param conn: the caller's transaction handle; None for the pool
+        :ptype conn: Any
+        :return: the rows written, and their lowest stamp (None for rows that stamp none)
+        :rtype: tuple[int, int | None]
+        """
         door = _upsert_door(schema, rows[0], conn)
         if isinstance(door, _UpsertDoor):
             return await self._upsert_through_door(
@@ -1714,7 +1844,7 @@ class SqlL3Backend:
         # the rows' parameters are this call's alone: freed as it returned, 33,786 rows of 179 held the loop
         # 10-15 ms (the WD2 bench, 2026-11-16), so they are freed on a thread, taking turns with the loop
         await asyncio.to_thread(emptied, [*batches, batches], asyncio.get_running_loop())
-        return written
+        return written, lowest
 
     async def _bulk_inserts(
         self, schema: TableSchema, columns: list[Column], batches: Sequence[Sequence[Sequence[Any]]], *, conn: Any
@@ -1758,11 +1888,10 @@ class SqlL3Backend:
         max_rows: int,
         max_bytes: int,
         conn: Any,
-    ) -> int:
+    ) -> tuple[int, int | None]:
         """:meth:`upsert_many` through the hub's Arrow write door: the rows' values built and batched on a thread as a
         copy's are (:func:`_copy_batches`, the caller's order kept), each batch one ``copy_records_to_table`` naming
-        ``door``'s statement. A batch the door does not take (its Arrow past one request) goes as the ``INSERT``,
-        counted; nothing of it was sent.
+        ``door``'s statement (:meth:`_batch_through_door`).
 
         :param schema: the table's schema
         :ptype schema: TableSchema
@@ -1778,8 +1907,9 @@ class SqlL3Backend:
         :ptype max_bytes: int
         :param conn: the caller's connection, its transaction open and its hub's door announced
         :ptype conn: Any
-        :return: the rows the hub's statements counted (a batch sent as the ``INSERT``: its rows)
-        :rtype: int
+        :return: the rows the hub's statements counted (a batch sent as the ``INSERT``: its rows), and the rows' lowest
+            stamp
+        :rtype: tuple[int, int | None]
         """
         loop = asyncio.get_running_loop()
         names, batches, lowest, touched = await asyncio.to_thread(
@@ -1799,29 +1929,96 @@ class SqlL3Backend:
         # rows hand their scopes to the transaction that commits them
         with stamped_send(conn, lowest, touched, table=table):
             for batch in batches:
-                try:
-                    tag = await conn.copy_records_to_table(table, records=batch, columns=names, **door.fields)
-                except ArrowWriteDoorClosedError as closed:
-                    slow_path(SLOW_UPSERT_STATEMENT, len(batch), closed.reason)
-                    columns = [schema.column(name) for name in names]
-                    statements = await asyncio.to_thread(
-                        _insert_batches_of,
-                        schema,
-                        columns,
-                        batch,
-                        max_rows=max_rows,
-                        max_bytes=max_bytes,
-                        measure=_request_measure(conn),
-                        lowest=lowest,
-                        loop=loop,
-                    )
-                    written += await self._bulk_inserts(schema, columns, statements, conn=conn)
-                    continue
-                written += parse_rowcount(tag)
+                written += await self._batch_through_door(
+                    schema, table, names, batch, door, max_rows=max_rows, max_bytes=max_bytes, lowest=lowest, conn=conn
+                )
         # the records are this call's alone, freed on a thread as the INSERT's parameters are
         await asyncio.to_thread(emptied, [*batches, batches], loop)
         _logger.debug("bulk upsert through the arrow door", extra={"extra_data": {"table": table, "rows": written}})
-        return written
+        return written, lowest
+
+    async def _batch_through_door(
+        self,
+        schema: TableSchema,
+        table: str,
+        names: list[str],
+        batch: Sequence[Sequence[Any]],
+        door: _UpsertDoor,
+        *,
+        max_rows: int,
+        max_bytes: int,
+        lowest: int | None,
+        conn: Any,
+    ) -> int:
+        """one batch of :meth:`_upsert_through_door`: one ``copy_records_to_table`` naming ``door``'s statement. A batch
+        whose Arrow is past one request (the batches are cut by the copy's measure, and Arrow lays out some rows wider:
+        small integers, nulls) is halved and each half sent in turn, the caller's order kept, until a piece fits or one
+        row remains; a piece the door does not take goes as the ``INSERT``, counted (:data:`SLOW_UPSERT_STATEMENT`),
+        nothing of it having been sent. At most one Arrow build of the batch's rows a halving, about ten for a thousand.
+
+        :param schema: the table's schema
+        :ptype schema: TableSchema
+        :param table: the table
+        :ptype table: str
+        :param names: the columns each record holds, in order
+        :ptype names: list[str]
+        :param batch: the records
+        :ptype batch: Sequence[Sequence[Any]]
+        :param door: the door's form
+        :ptype door: _UpsertDoor
+        :param max_rows: the most rows one statement writes
+        :ptype max_rows: int
+        :param max_bytes: the most bytes one statement's request comes to
+        :ptype max_bytes: int
+        :param lowest: the rows' lowest stamp, each ``INSERT`` measured inside it as it is sent
+        :ptype lowest: int | None
+        :param conn: the transaction's connection
+        :ptype conn: Any
+        :return: the rows the hub's statements counted (a piece sent as the ``INSERT``: its rows)
+        :rtype: int
+        """
+        try:
+            tag = await conn.copy_records_to_table(table, records=batch, columns=names, **door.fields)
+        except ArrowWriteDoorClosedError as closed:
+            if closed.past_budget and len(batch) > 1:
+                half = len(batch) // 2
+                first = await self._batch_through_door(
+                    schema,
+                    table,
+                    names,
+                    batch[:half],
+                    door,
+                    max_rows=max_rows,
+                    max_bytes=max_bytes,
+                    lowest=lowest,
+                    conn=conn,
+                )
+                return first + await self._batch_through_door(
+                    schema,
+                    table,
+                    names,
+                    batch[half:],
+                    door,
+                    max_rows=max_rows,
+                    max_bytes=max_bytes,
+                    lowest=lowest,
+                    conn=conn,
+                )
+            slow_path(SLOW_UPSERT_STATEMENT, len(batch), closed.reason)
+            columns = [schema.column(name) for name in names]
+            statements = await asyncio.to_thread(
+                _insert_batches_of,
+                schema,
+                columns,
+                batch,
+                max_rows=max_rows,
+                max_bytes=max_bytes,
+                measure=_request_measure(conn),
+                lowest=lowest,
+                loop=asyncio.get_running_loop(),
+            )
+            return await self._bulk_inserts(schema, columns, statements, conn=conn)
+        return parse_rowcount(tag)
 
     async def copy_many(
         self,
@@ -1896,6 +2093,35 @@ class SqlL3Backend:
         await asyncio.to_thread(emptied, [*batches, batches], asyncio.get_running_loop())
         _logger.debug("bulk copy", extra={"extra_data": {"table": table, "rows": written}})
         return written
+
+    def counts_slow_write(self, table: str, columns: Sequence[str], *, copy: bool, conn: Any) -> bool:
+        """whether rows of ``columns`` written as Python values on ``conn`` (:meth:`upsert_many`, or with ``copy``
+        :meth:`copy_many`) take a slow path that the write counts itself: the upsert's ``INSERT``
+        (:data:`SLOW_UPSERT_STATEMENT`, :func:`_upsert_door` declining), a copy's JSON rows (``nats_proxy.copy_json``:
+        a hub that reads no Arrow copy, or no pyarrow). So a caller that falls back to that write counts nothing of
+        its own: one slow path, counted once, where its cause is known.
+
+        :param table: the table; its schema must be registered (:meth:`register_schema`)
+        :ptype table: str
+        :param columns: the rows' columns
+        :ptype columns: Sequence[str]
+        :param copy: the rows go as a copy (new rows, or a versioned table's append), not an upsert
+        :ptype copy: bool
+        :param conn: the caller's connection, its transaction open
+        :ptype conn: Any
+        :return: whether it does
+        :rtype: bool
+        :raises ValueError: when no schema is registered for ``table``
+        :raises KeyError: when the rows lack a required column, as the write refuses them
+        """
+        schema = self._schemas.get(table)
+        if schema is None:
+            raise ValueError(f"a bulk write needs the schema of {table!r} registered")
+        if not _on_the_rail(conn if conn is not None else self._pool):
+            return False
+        if copy:
+            return getattr(conn, "copy_arrow", False) is not True or not arrow_copy_available()
+        return isinstance(_upsert_door(schema, dict.fromkeys(columns), conn), str)
 
     def arrow_write_plan(
         self,
@@ -2514,6 +2740,9 @@ class SqlL3Backend:
         markers go as a copy that appends instead (``copy_records_to_table(..., append=True)``, as :meth:`copy_many`
         appends a versioned table's versions), ``max_rows`` a request: never the ``INSERT``, whose parameters the
         hub's database driver binds a value at a time on its event loop.
+        The ``INSERT`` left on the rail (a hub without the door, no pyarrow, a jsonb or vector key column) is counted
+        as a slow path (:data:`SLOW_GONE_STATEMENT`); it needs no pyarrow. Handed no transaction, the markers are
+        refused before anything is sent (``stamped_send``): their scopes are touched only in a ``CallerTransaction``.
 
         :param table: the versioned or stamped table; its schema must be registered (:meth:`register_schema`)
         :ptype table: str
@@ -2551,11 +2780,14 @@ class SqlL3Backend:
             else _gone_markers(schema, keys, scope=scope, epoch=epoch)
         )
         width = len(columns)
-        appends = (
-            getattr(conn, "write_arrow", False) is True
-            and arrow_copy_available()
-            and all(schema_sql.copy_writes(column) for column in columns)
+        declined = (
+            "a write outside a transaction"
+            if conn is None
+            else "the hub announced no arrow write door"
+            if getattr(conn, "write_arrow", False) is not True
+            else _gone_declines(columns)
         )
+        appends = declined is None
         per_statement = max(1, max_rows if appends else min(max_rows, schema_sql.MAX_STATEMENT_PARAMS // width))
         names = ", ".join(column.name for column in columns)
         # every marker carries the delete's one stamp, and each statement says so; their scopes are handed to the
@@ -2571,6 +2803,10 @@ class SqlL3Backend:
                     "gone markers appended by copy", extra={"extra_data": {"table": table, "keys": len(rows)}}
                 )
                 return len(rows)
+            if declined is not None and _on_the_rail(conn if conn is not None else self._pool):
+                # the INSERT binds every marker's values as parameters, which the hub's database driver encodes a value
+                # at a time on its event loop: a slower path, counted as the bulk upsert's INSERT is
+                slow_path(SLOW_GONE_STATEMENT, len(rows), declined)
             for start in range(0, len(rows), per_statement):
                 batch = rows[start : start + per_statement]
                 values = ", ".join(

@@ -425,7 +425,10 @@ def _params_on_the_wire(request: bytes) -> int:
 
 
 async def test_a_page_of_bytes_heavy_rows_fits_the_bus_statement_by_statement() -> None:
-    proxy, sent = _recording_proxy()
+    # the statements alone: on the rail a write handed no transaction is sent in one of the store's own, its begin and
+    # commit beside them (this bus announces no Arrow write door, so the INSERT is what goes)
+    sent: list[bytes] = []
+    proxy, _requests = _recording_proxy(statements=sent)
     store = SqlL3Backend(proxy)
     store.register_schema("shapes", SHAPES)
     # 4 MiB of shape: the page must split, and a split by any size smaller than the wire's
