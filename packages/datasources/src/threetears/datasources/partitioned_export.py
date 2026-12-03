@@ -48,7 +48,7 @@ from dataclasses import dataclass
 from typing import Any, Final
 from urllib.parse import unquote
 
-from threetears.observe import get_logger
+from threetears.observe import contained, get_logger
 
 from threetears.core.backends.protocol import LoadFile
 from threetears.core.keyed import Selected
@@ -397,8 +397,7 @@ async def _delete_all(
     :raises ExportNotDeletedError: when a delete failed and nothing else is unwinding
     """
     total: int | None = 0
-    failed: BaseException | None = None
-    for result, at in exports:
+    for index, (result, at) in enumerate(exports):
         try:
             deleted = await _delete_after_load(
                 client,
@@ -410,13 +409,21 @@ async def _delete_all(
                 unwinding=unwinding,
                 refusal_detail={"warehouse_rows": result.row_count, **refusal_detail},
             )
-        except BaseException as exc:  # prawduct:allow prawduct/broad-except -- each export deleted, then raised
-            # NOSILENT: the first failure is raised once every other export was tried
-            failed = failed or exc
-            continue
+        except BaseException:  # prawduct:allow prawduct/broad-except -- every other export deleted, then this raised
+            # the rest are tried before this failure is raised; a later failure is contained (logged and counted), so
+            # the first one is what the caller sees
+            with contained("an export's delete failed after an earlier one had", log=log, extra={"relation": what}):
+                await _delete_all(
+                    client,
+                    datasource_name,
+                    exports[index + 1 :],
+                    what=what,
+                    refused=refused,
+                    unwinding=unwinding,
+                    refusal_detail=refusal_detail,
+                )
+            raise
         total = None if deleted is None or total is None else total + deleted
-    if failed is not None:
-        raise failed
     return total
 
 

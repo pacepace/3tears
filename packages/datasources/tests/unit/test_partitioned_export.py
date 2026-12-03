@@ -226,6 +226,37 @@ async def test_a_part_that_moved_during_the_export_is_exported_again_alone_and_t
 
 
 @pytest.mark.asyncio
+async def test_a_delete_that_fails_still_has_every_later_export_deleted_and_is_the_failure_raised(
+    waits: list[int],
+) -> None:
+    """Flips if one failed delete leaves a later export in the bucket, or a later failure hides the first."""
+
+    class _EveryDeleteFails(_Client):
+        async def delete_export(self, datasource_name: str, *, destination: str) -> int:
+            self.deleted.append(destination)
+            raise RuntimeError(f"the bucket refused the delete of {destination}")
+
+    client = _EveryDeleteFails(
+        [
+            {"DE": _fp(2), "TX": _fp(3)},
+            {"DE": _fp(2), "TX": _fp(4, "moved")},
+            {"TX": _fp(4, "moved")},
+        ],
+        row_count=5,
+    )
+    client.later_rows = [4]
+    objects = _export({"TX": [_rows("TX", 3)], "DE": [_rows("DE", 2)]})
+    objects.update(_export({"TX": [_rows("TX", 4)]}, prefix=f"exports/reports-warehouse/{_DESTINATION}-again2/"))
+
+    with pytest.raises(ExportNotDeletedError) as raised:
+        await _read(client, _Store(objects))
+
+    assert client.deleted == [_DESTINATION, f"{_DESTINATION}-again2"], "a later export outlived a failed delete"
+    assert str(raised.value).endswith(f"the delete of {_DESTINATION}"), "a later failure hid the first"
+    assert waits == [1]
+
+
+@pytest.mark.asyncio
 async def test_a_manifest_counting_other_than_a_parts_fingerprint_is_refused() -> None:
     groups: dict[str | None, RelationFingerprintResult] = {"DE": _fp(2), "TX": _fp(3)}
     client = _Client([groups, dict(groups)], row_count=5)

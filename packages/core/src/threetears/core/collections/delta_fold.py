@@ -5101,11 +5101,13 @@ def _outside_reach(base: Path, table: Folding, files: Sequence[str], entry: Full
     for file in files:
         try:
             shares = _shares(base, table, file, "", held)
-        except Exception as error:  # prawduct:allow prawduct/broad-except -- a file whose states cannot be read reaches every state: no part is marked past it, the rule before (logged)
-            log.warning(
-                "a delta file outside the fold's round could not be read for its states: no part of its table is "
+        except Exception as error:  # prawduct:allow prawduct/broad-except -- a file whose states cannot be read reaches every state: no part is marked past it, the rule before (contained)
+            contain(
+                error,
+                log=log,
+                what="a delta file outside the fold's round could not be read for its states: no part of its table is "
                 "marked current past it",
-                extra={"extra_data": {"table": table.name, "file": file, "error": repr(error)}},
+                extra={"table": table.name, "file": file},
             )
             return None
         for share in shares:
