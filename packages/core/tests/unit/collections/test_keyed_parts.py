@@ -12,8 +12,10 @@ not say it is in key order is refused, never sorted.
 
 from __future__ import annotations
 
+import fcntl
 import json
 import math
+import os
 from collections.abc import Sequence
 from pathlib import Path
 
@@ -22,6 +24,7 @@ import pyarrow as pa
 import pyarrow.compute as pc
 import pyarrow.ipc as ipc
 import pytest
+from sqlalchemy import BigInteger, Column as SaColumn, MetaData, String, Table
 
 from packages.core.tests.unit.collections import copy_hooks
 from threetears.core.arrow_keys import KEY_ORDER_MARK, PartNotInKeyOrderError, rows_at_keys, rows_found
@@ -35,7 +38,7 @@ from threetears.core.collections.copy_parts import (
 from threetears.core.collections.copy_reload import ReloadLane
 from threetears.core.collections.delta_files import ORDERED_METADATA
 from threetears.core.collections.keyed_parts import keyed_rows
-from threetears.core.cache.duckdb import StagedChange
+from threetears.core.cache.duckdb import STAGE_PREFIX, DuckDBBackend, StagedChange
 from threetears.core.collections.copy_follower import FollowedTable
 from threetears.core.collections.schema_backed import BIGINT_TYPE, STRING_TYPE, Column
 from threetears.core.collections.shared_copy import (
@@ -56,8 +59,9 @@ from threetears.core.collections.volume_fulls import (
     publish_full_manifest,
     write_full_part,
 )
-from threetears.core.shared_arrow import SharedArrowPool, SharedArrowStore
-from threetears.core.testing.published_copy import SharedCopy
+from threetears.core.shared_arrow import Parts, SharedArrowPool, SharedArrowStore
+from threetears.core.testing.l1_tables import L1_EVICTION_INFO, TEST_L1_TABLE
+from threetears.core.testing.published_copy import PublishedCopy, SharedCopy
 
 _KEY = ("state", "county", "precinct")
 SCHEMA = pa.schema(
@@ -620,3 +624,81 @@ class TestTheReadOverAVersion:
         finally:
             await pool.close()
             await backend.close()
+
+
+# -- a pod's copy after a restart or a roll: every part its writers', marked ------------------------------------------
+
+
+class TestAStartedPodHoldsOnlyMarkedParts:
+    async def test_a_restarted_store_names_nothing_current_and_the_copy_starts_on_marked_parts(
+        self, tmp_path: Path
+    ) -> None:
+        """A container restarted on the pod's memory volume finds the versions an earlier process left (one with an
+        unmarked part, written before the mark, still mapped by a live worker of that process): the new store names
+        none of them current, so the copy's first publish has no base and holds only the parts its own writers wrote
+        from the start's rows (a checkpoint's, the volume's full or L3's), each marked; the earlier part is never in
+        a version the keyed read is given."""
+        root = tmp_path / "shm"
+        first = SharedArrowStore(root, max_bytes=1 << 30)
+        first.publish("c-7", {"votes": Parts(schema=SCHEMA, parts={"VA": _shuffled(_state_rows("VA", 300))})})
+        held = os.open(root / "versions" / "c-7" / ".lock", os.O_RDONLY)
+        fcntl.flock(held, fcntl.LOCK_SH)
+        try:
+            assert _marks(first, "votes") == {"VA": False}
+            second = SharedArrowStore(root, max_bytes=1 << 30)
+            assert second.current is None
+            assert "c-7" in second.versions(), "the earlier process's version is kept while it is mapped"
+            backend = _votes_backend(second)
+            try:
+                rows = _shuffled(pa.concat_tables([_state_rows("VA", 300), _state_rows("NC", 40)]))
+                await backend.apply([ChangePage(ROWS, "votes", rows)], whole={"votes"})
+                current = second.current
+                assert current is not None and current.name != "c-7"
+                assert _marks(second, "votes") == {"NC": True, "VA": True} == _ordered(second, "votes", _KEY)
+                read = keyed_version_rows(second.root, current.name, BY_STATE, _keys(_key("VA", 250), _key("NC", 39)))
+                assert sorted(read.rows["votes"].to_pylist()) == [39, 250]
+            finally:
+                await backend.close()
+        finally:
+            os.close(held)
+
+    async def test_a_published_copy_given_rules_publishes_marked_parts_a_keyed_read_takes(self) -> None:
+        """``testing.published_copy.PublishedCopy`` with ``rules``: each ruled table published cut into its parts,
+        each in key order and saying so, so a consumer's test reads it by key on the real path; without a rule a
+        table is published whole, as before."""
+        metadata = MetaData()
+        Table(
+            "votes",
+            metadata,
+            SaColumn("state", String(8), primary_key=True),
+            SaColumn("county", String(8), primary_key=True),
+            SaColumn("precinct", BigInteger, primary_key=True),
+            SaColumn("votes", BigInteger),
+            SaColumn("note", String(16)),
+            info={L1_EVICTION_INFO: TEST_L1_TABLE},
+        )
+        backend = DuckDBBackend()
+        backend.initialize(metadata)
+        published = PublishedCopy(backend, ["votes"], rules={"votes": BY_STATE})
+        try:
+            rows = _shuffled(pa.concat_tables([_state_rows("VA", 300), _state_rows("NC", 40)]))
+            published.stage_rows(f"{STAGE_PREFIX}votes", "votes", rows, _KEY)
+            await published.apply_staged([StagedChange("votes", _KEY, rows=f"{STAGE_PREFIX}votes")])
+            current = published.store.current
+            assert current is not None
+            assert _marks(published.store, "votes") == {"NC": True, "VA": True}
+            assert _ordered(published.store, "votes", _KEY) == {"NC": True, "VA": True}
+            read = keyed_version_rows(
+                published.store.root, current.name, BY_STATE, _keys(_key("VA", 17), _key("NC", 40))
+            )
+            assert read.rows["votes"].to_pylist() == [17]
+            assert read.absent.to_pylist() == [_key("NC", 40)]
+            assert read.counts.parts_mapped == 2
+        finally:
+            await published.close()
+            backend.reset()
+
+    def test_a_published_copy_refuses_a_table_keyed_without_its_scope(self) -> None:
+        located = PartRule("votes", ("county", "precinct"), scope_column="state", locator="county")
+        with pytest.raises(ValueError, match="keyed without its scope column"):
+            PublishedCopy(DuckDBBackend(), rules={"votes": located})

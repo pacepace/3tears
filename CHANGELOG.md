@@ -25,8 +25,12 @@ a pack, a re-cut, a tier merge) now says in its schema metadata whether its rows
 judged as it is written (a tier merge from its parts' marks and the keys at their boundaries); a mark a full's part
 carried in is never passed on unjudged.
 
-**Consumers:** additive. A copy's parts written before this release carry no mark, and the keyed read refuses them
-until the next change, reload or merge rewrites them; `CopyQueries.lookup` and the apply by key are unchanged.
+**Consumers:** additive. No pod holds a part written before this release: a store opened on a process start names
+nothing current (an earlier process's versions are kept only while its live workers map them, never served), so the
+copy's first version is built by its own writers from the start's checkpoint, the volume's full or L3, every part
+judged and marked. `CopyQueries.lookup` and the apply by key are unchanged. `testing.published_copy.PublishedCopy`
+takes `rules=`: a ruled table is published cut into its parts, each in key order with the mark, so a test's keyed
+read runs the real path (a table without a rule is published whole, as before, and the keyed read refuses it).
 
 ### core: a file set's cut keeps an index over its versions' times, in immutable blocks
 
