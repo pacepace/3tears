@@ -19,14 +19,14 @@ import uuid
 from collections.abc import Callable
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
-from typing import Any
+from typing import Any, cast
 from unittest.mock import AsyncMock, MagicMock
 
 import pyarrow as pa
 import pyarrow.compute as pc
 import pyarrow.ipc as pa_ipc
 import pytest
-from threetears.core.backends import arrow_copy, nats_proxy, sql
+from threetears.core.backends import arrow_copy, nats_proxy
 from threetears.core.backends.arrow_copy import (
     APPEND_FIELD,
     CONFLICT_COLUMNS_FIELD,
@@ -41,7 +41,7 @@ from threetears.core.backends.arrow_copy import (
     split_copy_request,
 )
 from threetears.core.backends.nats_proxy import NatsProxyL3Backend
-from threetears.core.backends.schema_sql import encode_vector
+from threetears.core.backends.schema_sql import encode_vector, transport_param
 from threetears.core.backends.sql import SLOW_UPSERT_STATEMENT, SqlL3Backend
 from threetears.core.collections.asyncpg_init import register_jsonb_text_codec
 from threetears.core.collections.caller_transaction import CallerTransaction
@@ -60,6 +60,7 @@ from threetears.core.ddl.row_epoch import row_versions
 from threetears.core.entities.base import BaseEntity
 from threetears.core.testing.l1_tables import TEST_L1_TABLE
 from threetears.nats import Subject
+from threetears.observe import slow_path
 
 _TX_ID = str(uuid.UUID("00000000-0000-4000-8000-000000000968"))
 
@@ -232,7 +233,7 @@ async def _hub_jsonb_codec() -> Callable[[Any], str]:
     connection.set_type_codec = AsyncMock()
     await register_jsonb_text_codec(connection)
     [encoder] = {call.kwargs["encoder"] for call in connection.set_type_codec.call_args_list}
-    return encoder
+    return cast("Callable[[Any], str]", encoder)
 
 
 def _hub_bound(statement: dict[str, Any], width: int, hub_jsonb_codec: Callable[[Any], str]) -> list[list[Any]]:
@@ -359,8 +360,12 @@ async def test_a_hub_without_the_announcement_gets_today_s_insert_counted_with_i
     announced: Any, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     reasons: list[tuple[str, str]] = []
-    real = sql.slow_path
-    monkeypatch.setattr(sql, "slow_path", lambda site, rows, why: (reasons.append((site, why)), real(site, rows, why)))
+
+    def counted(site: str, rows: int, why: str) -> None:
+        reasons.append((site, why))
+        slow_path(site, rows, why)
+
+    monkeypatch.setattr("threetears.core.backends.sql.slow_path", counted)
     hub = _Hub(json_vector=announced)
     assert await _upserted(hub, "docs", _rows()) == len(_rows())
     assert hub.copies() == []
@@ -418,7 +423,7 @@ async def test_the_text_is_built_on_the_copy_build_thread_never_the_loop(monkeyp
         return call
 
     # a jsonb value's text is json.dumps of its transport_param, a value at a time, inside the Arrow build
-    monkeypatch.setattr(arrow_copy, "transport_param", watched("jsonb", arrow_copy.transport_param))
+    monkeypatch.setattr("threetears.core.backends.arrow_copy.transport_param", watched("jsonb", transport_param))
     monkeypatch.setattr(nats_proxy, "copy_rows_arrow", watched("arrow", arrow_copy.copy_rows_arrow))
     hub = _Hub()
     rows = [{"id": f"k{n}", "doc": {"n": n}, "emb": [float(n), 0.5, 1e-7] if n % 2 else None} for n in range(300)]

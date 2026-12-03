@@ -47,7 +47,7 @@ from threetears.core.backends.arrow_copy import (
 )
 from threetears.core.backends.broker_generation import COMMIT_S_MIN_FIELD
 from threetears.core.backends.nats_proxy import NatsProxyL3Backend
-from threetears.core.backends.schema_sql import build_bulk_insert_sql
+from threetears.core.backends.schema_sql import build_bulk_insert_sql, encode_jsonb, encode_vector
 from threetears.core.backends.sql import SqlL3Backend
 from threetears.core.cache.sqlite import SQLiteBackend
 from threetears.core.collections import WRITE_GENERATION, schema_backed
@@ -617,8 +617,8 @@ async def test_a_jsonb_and_vector_column_s_text_is_built_off_the_event_loop(monk
         return call
 
     # each value's text, converted a value at a time on the build thread
-    monkeypatch.setattr(arrow_copy, "encode_jsonb", recorded("jsonb", arrow_copy.encode_jsonb))
-    monkeypatch.setattr(arrow_copy, "encode_vector", recorded("vector", arrow_copy.encode_vector))
+    monkeypatch.setattr("threetears.core.backends.arrow_copy.encode_jsonb", recorded("jsonb", encode_jsonb))
+    monkeypatch.setattr("threetears.core.backends.arrow_copy.encode_vector", recorded("vector", encode_vector))
     table = pa.table({"id": ["a"], "doc": ['{"k": 1}'], "emb": pa.array([[1.0, 2.0, 3.0]], pa.list_(pa.float32()))})
     await _saved(_Hub(write_arrow=True, write_arrow_json_vector=True), table, collection=_collection(_DOCS))
     assert ran["jsonb"] and ran["vector"]
