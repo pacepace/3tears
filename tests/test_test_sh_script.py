@@ -76,6 +76,7 @@ def repo(tmp_path: Path) -> Path:
     (root / "scripts").mkdir(parents=True)
     shutil.copy(_SCRIPT, root / "scripts" / "test.sh")
     (root / "scripts" / "test.sh").chmod(0o755)
+    shutil.copy(_REPO_ROOT / "scripts" / "integration_marks.py", root / "scripts" / "integration_marks.py")
     for package in ("evals", "core"):
         (root / "packages" / package / "tests").mkdir(parents=True)
     (root / _EVALS_FILE).write_text("def test_y() -> None:\n    pass\n")
@@ -121,6 +122,11 @@ def _run(
             _RECORDER.format(calls=calls, end=_END_OF_CALL, code=testament_exit if name == "testament" else 0)
         )
         stand_in.chmod(0o755)
+    # the mark reader's interpreter (test.sh runs scripts/integration_marks.py), wherever this host keeps it
+    python = shutil.which("python3")
+    assert python is not None
+    (bin_dir / "python3").unlink(missing_ok=True)
+    (bin_dir / "python3").symlink_to(python)
     result = subprocess.run(
         ["bash", str(repo / "scripts" / "test.sh"), *args],
         cwd=repo,
@@ -385,6 +391,138 @@ class TestAPackageWithOnlyFlagsRunsTheWholePackage:
         """
         run = _run(repo, ["core", "-k", "lease", "nonexistent_test.py"])
         assert run.argv[:6] == [*_POOL, "--", "packages/core/tests/"]
+
+
+_RELEASE_FILE = "packages/core/tests/test_reads_a_tag.py"
+
+
+class TestTheReleaseSuiteRunsWhereTheUnitSuiteDoes:
+    """the tests marked ``release_tags`` run in the manifest's ``release`` suite, the one that ships tags, after the
+    unit suite, which deselects them, wherever the run's selection holds one."""
+
+    @pytest.fixture
+    def marked(self, repo: Path) -> str:
+        """a test file in the miniature repo that marks a test ``release_tags``.
+
+        :param repo: the miniature repo root
+        :ptype repo: Path
+        :return: its repo-relative path
+        :rtype: str
+        """
+        (repo / _RELEASE_FILE).write_text(
+            "import pytest\n\n\n@pytest.mark.release_tags\ndef test_tag() -> None:\n    pass\n"
+        )
+        return _RELEASE_FILE
+
+    def test_a_package_runs_its_marked_files_in_the_release_suite(self, repo: Path, marked: str) -> None:
+        """the package's marked files alone, not its whole ``tests/``, so the suite collects nothing else.
+
+        :param repo: the miniature repo root
+        :ptype repo: Path
+        :param marked: the marked file
+        :ptype marked: str
+        :return: nothing
+        :rtype: None
+        """
+        run = _run(repo, ["core", "-q"])
+        assert run.returncode == 0, run.stderr
+        assert run.calls == (
+            (*_POOL, "--", "packages/core/tests/", "-q"),
+            ("testament", "run", "--suite", "loop_timing", "--", "packages/core/tests/", "-q"),
+            ("testament", "run", "--suite", "release", "--", marked, "-q"),
+        )
+
+    def test_a_package_with_no_marked_file_runs_no_release_suite(self, repo: Path, marked: str) -> None:
+        """evals holds no marked file in the miniature repo, so its run makes no release-suite call.
+
+        :param repo: the miniature repo root
+        :ptype repo: Path
+        :param marked: a marked file in another package
+        :ptype marked: str
+        :return: nothing
+        :rtype: None
+        """
+        run = _run(repo, ["evals"])
+        assert [call[3] for call in run.calls] == ["default", "loop_timing"]
+
+    def test_named_files_holding_a_marked_one_run_there_too(self, repo: Path, marked: str) -> None:
+        """the same selection goes to the release suite, which keeps only its marked tests.
+
+        :param repo: the miniature repo root
+        :ptype repo: Path
+        :param marked: the marked file
+        :ptype marked: str
+        :return: nothing
+        :rtype: None
+        """
+        run = _run(repo, ["core", _EVALS_FILE, f"{marked}::test_tag", "-q"])
+        assert run.calls == (
+            (*_POOL, "--", _EVALS_FILE, f"{marked}::test_tag", "-q"),
+            ("testament", "run", "--suite", "release", "--", _EVALS_FILE, f"{marked}::test_tag", "-q"),
+        )
+
+    def test_named_files_with_none_marked_run_no_release_suite(self, repo: Path, marked: str) -> None:
+        """
+        :param repo: the miniature repo root
+        :ptype repo: Path
+        :param marked: a marked file not named
+        :ptype marked: str
+        :return: nothing
+        :rtype: None
+        """
+        run = _run(repo, ["evals", _EVALS_FILE])
+        assert run.calls == ((*_POOL, "--", _EVALS_FILE),)
+
+    def test_a_whole_run_runs_the_release_suite_s_own_selection(self, repo: Path) -> None:
+        """
+        :param repo: the miniature repo root
+        :ptype repo: Path
+        :return: nothing
+        :rtype: None
+        """
+        run = _run(repo, ["-q"])
+        assert run.calls == ((*_POOL, "--", "-q"), ("testament", "run", "--suite", "release", "--", "-q"))
+
+    def test_an_area_run_says_the_release_suite_did_not_run(self, repo: Path, marked: str) -> None:
+        """the release suite has no areas: the run says its tests did not run rather than leaving them out silently.
+
+        :param repo: the miniature repo root
+        :ptype repo: Path
+        :param marked: the marked file
+        :ptype marked: str
+        :return: nothing
+        :rtype: None
+        """
+        run = _run(repo, ["--not-area", "evals"])
+        assert [call[3] for call in run.calls] == ["default"]
+        assert "./scripts/test.sh --suite release" in run.stderr
+
+    def test_no_verdict_from_the_unit_suite_runs_no_release_suite(self, repo: Path, marked: str) -> None:
+        """
+        :param repo: the miniature repo root
+        :ptype repo: Path
+        :param marked: the marked file
+        :ptype marked: str
+        :return: nothing
+        :rtype: None
+        """
+        run = _run(repo, ["core", marked], testament_exit=2)
+        assert run.returncode == 2
+        assert run.calls == ((*_POOL, "--", marked),)
+
+    def test_a_release_suite_failure_fails_the_run(self, repo: Path, marked: str) -> None:
+        """
+        :param repo: the miniature repo root
+        :ptype repo: Path
+        :param marked: the marked file
+        :ptype marked: str
+        :return: nothing
+        :rtype: None
+        """
+        run = _run(repo, ["core", marked], testament_exit=1)
+        assert run.returncode == 1
+        assert [call[3] for call in run.calls] == ["default", "release"]
+        assert "release suite exit 1" in run.stderr
 
 
 class TestAnOptionsValueIsNotATestPath:
@@ -851,6 +989,21 @@ class TestTheManifest:
         assert 'SUITE="default"' in _SCRIPT.read_text()
         assert 'testament run --suite "$SUITE"' in _SCRIPT.read_text()
 
+    def test_the_release_suite_alone_ships_tags_and_runs_only_the_release_tag_tests(self) -> None:
+        """a tag set joins its suite's cache key, so no other suite ships one, and the unit suite deselects the mark.
+
+        :return: nothing
+        :rtype: None
+        """
+        manifest = tomllib.loads((_REPO_ROOT / ".testament.toml").read_text())
+        assert "git" not in manifest
+        suite = manifest["suites"]["release"]
+        assert suite["git"] == {"tags": ["v[0-9]*"]} and "default_for_paths" not in suite
+        marks = suite["command"][suite["command"].index("-m") + 1]
+        assert marks == "release_tags and not integration and not loop_timing and not docker and not secrets"
+        unit = manifest["suites"]["default"]["command"]
+        assert "not release_tags" in unit[unit.index("-m") + 1]
+
     def test_the_integration_suite_runs_on_process_services_and_fails_a_missing_one(self) -> None:
         """``--suite integration`` names a suite whose services are child processes and whose skips are failures.
 
@@ -864,7 +1017,7 @@ class TestTheManifest:
         suite = manifest["suites"]["integration"]
         assert suite["adapter"] == "pytest" and "default_for_paths" not in suite
         marks = suite["command"][suite["command"].index("-m") + 1]
-        assert marks == "integration and not loop_timing and not docker and not secrets"
+        assert marks == "integration and not loop_timing and not docker and not secrets and not release_tags"
         assert suite["env"] == {
             "UV_CACHE_DIR": manifest["env"]["UV_CACHE_DIR"],
             "THREETEARS_TEST_SERVICES": "process",

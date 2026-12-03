@@ -2,14 +2,15 @@
 # CI's unit + enforcement suite on the testament pool: ci.yml's `route` and `unit (testament pool)` jobs.
 #
 #   ./scripts/ci-unit-pool.sh route              choose the route: the pool if it answers a probe, else the GitHub shards
-#   ./scripts/ci-unit-pool.sh run                run the unit suite (`default`) on the pool; say whether it passed,
-#                                                failed, or was lost
+#   ./scripts/ci-unit-pool.sh run                run the unit suite (`default`), then the `release` suite, on the
+#                                                pool; say whether they passed, failed, or were lost
 #   ./scripts/ci-unit-pool.sh run loop_timing    the same for the loop_timing suite, each batch alone on a quiet runner
 #
 # The same tests `./scripts/ci-unit-tests.sh` runs on GitHub's runners: .testament.toml's unit suite
 # (`default`) selects packages/ and tests/ with -m "not integration and not loop_timing and not docker
-# and not secrets", and the pool spreads them over its runners, so GitHub's job only waits. The
-# loop_timing tests run apart, in the manifest's `loop_timing` suite (THE LOOP_TIMING RUN, below).
+# and not secrets and not release_tags", and the pool spreads them over its runners, so GitHub's job only
+# waits. The loop_timing tests run apart, in the manifest's `loop_timing` suite (THE LOOP_TIMING RUN,
+# below), and the release_tags tests in its `release` suite (THE RELEASE RUN, below).
 # docs/testing.md, "CI on the testament pool", lists every difference.
 #
 # THE ROUTE (`route`, writes pool=true|false and why=<text> to $GITHUB_OUTPUT). The shards run,
@@ -61,10 +62,19 @@
 # once more before it counts. `run` exits 0 for passed and unreachable (the shards decide then; an
 # annotation says so) and 1 for failed.
 #
+# THE RELEASE RUN (part of `run`, after the unit suite's verdict, passed or failed):
+#   testament run --suite release --fresh --no-cache --no-fallback --json=summary
+# The manifest's `release` suite: the tests marked `release_tags`, which read this checkout's release tags. It is the
+# one suite the manifest ships tags to (a tag set joins its suite's cache key, so the unit suite ships none and
+# deselects the mark), and `run`'s one outcome is both suites': failed when either failed, unreachable when the unit
+# suite passed and the release suite gave no verdict (the shards then run every test, these among them), passed when
+# both passed. Its envelope and report are release-envelope.json and release.xml. Not after a unit run that ended
+# `unreachable`, when the shards run both.
+#
 # THE LOOP_TIMING RUN (`run loop_timing`, the same outputs, exit codes and classification):
 #   testament run --suite loop_timing --fresh --no-cache --no-fallback --json=summary
 # The manifest's `loop_timing` suite: packages/ and tests/ with -m "loop_timing and not integration
-# and not docker and not secrets", the tests `ci-unit-tests.sh --loop-timing` runs serially on a
+# and not docker and not secrets and not release_tags", the tests `ci-unit-tests.sh --loop-timing` runs serially on a
 # GitHub runner, less `docker` and `secrets` (the default suite leaves those out too). The suite is
 # `exclusive`: each batch alone on a quiet runner that offers it, so a wall-clock bound measures the
 # code, and the loop-stall guard holds it to exactly 0.25 s (no host factor). No quiet runner within
@@ -86,8 +96,9 @@
 #   TESTAMENT_PROBE_TIMEOUT  `route`: seconds the probe may take before it counts as no answer (default 60)
 #   EVENT_NAME HEAD_REPO REPO   `route`: the event, the pull request's head repo, and this repo
 #   OUT                    `run`: where the envelope and JUnit report go (default: a new temporary directory);
-#                          the default suite's are envelope.json and unit.xml, loop_timing's
-#                          loop_timing-envelope.json and loop_timing.xml
+#                          the default suite's are envelope.json and unit.xml, the release suite's
+#                          release-envelope.json and release.xml, loop_timing's loop_timing-envelope.json and
+#                          loop_timing.xml
 #
 # THE CLIENT. testament is private and not on PyPI. The console serves its current release's wheel
 # at /api/v1/cli/wheel to any client key, the same build its runners run, and names its sha256 in
@@ -295,6 +306,55 @@ else:
 PY
 }
 
+# --- one suite's run on the pool, retried once after a retryable ending: sets outcome and why, and reports the run
+pool_run() {
+    local name="$1" envelope heading verdict code attempt retry
+    case "$name" in
+        loop_timing)
+            envelope="$OUT/loop_timing-envelope.json"
+            heading="### loop_timing (testament pool, each batch alone on a quiet runner)"
+            ;;
+        release)
+            envelope="$OUT/release-envelope.json"
+            heading="### release-tag readers (testament pool, the one suite that ships tags)"
+            ;;
+        *)
+            envelope="$OUT/envelope.json"
+            heading="### unit + enforcement (testament pool)"
+            ;;
+    esac
+    for attempt in 1 2; do
+        code=0
+        case "$name" in
+            loop_timing)
+                # no selection: the suite's own expression and default_selection (packages/, tests/)
+                testament run --suite loop_timing --fresh --no-cache --no-fallback --json=summary \
+                    --junit-xml "$OUT/loop_timing.xml" >"$envelope" || code=$?
+                ;;
+            release)
+                # no selection: the suite's own expression and default_selection (the files that mark a test)
+                testament run --suite release --fresh --no-cache --no-fallback --json=summary \
+                    --junit-xml "$OUT/release.xml" >"$envelope" || code=$?
+                ;;
+            *)
+                testament run --suite default --fresh --no-cache --no-fallback --json=summary \
+                    --junit-xml "$OUT/unit.xml" -- -m "not loop_timing" >"$envelope" || code=$?
+                ;;
+        esac
+        verdict="$(classify "$code" "$envelope")"
+        outcome="${verdict%% *}"
+        verdict="${verdict#* }"
+        retry="${verdict%% *}"
+        why="${verdict#* }"
+        if [ "$retry" = yes ] && [ "$attempt" = 1 ]; then
+            annotate warning "the pool run ended retryable (${why}); running it once more"
+            continue
+        fi
+        break
+    done
+    report "$envelope" "$heading"
+}
+
 # --- run: the suite on the pool
 run() {
     : "${TESTAMENT_KEY:?set TESTAMENT_KEY, the CI client key (docs/testing.md, CI on the testament pool)}"
@@ -304,42 +364,37 @@ run() {
     OUT="${OUT:-$(mktemp -d)}"
     mkdir -p "$OUT"
 
-    local outcome retry verdict code attempt envelope title heading
+    local title unit_outcome unit_why
     if [ "$suite" = loop_timing ]; then
-        envelope="$OUT/loop_timing-envelope.json"
         title="loop_timing (testament pool)"
-        heading="### loop_timing (testament pool, each batch alone on a quiet runner)"
     else
-        envelope="$OUT/envelope.json"
         title="unit (testament pool)"
-        heading="### unit + enforcement (testament pool)"
     fi
     if ! install_client; then
         outcome=unreachable
         why="the client could not be had: ${why}"
     else
-        for attempt in 1 2; do
-            code=0
-            if [ "$suite" = loop_timing ]; then
-                # no selection: the suite's own expression and default_selection (packages/, tests/)
-                testament run --suite loop_timing --fresh --no-cache --no-fallback --json=summary \
-                    --junit-xml "$OUT/loop_timing.xml" >"$envelope" || code=$?
-            else
-                testament run --suite default --fresh --no-cache --no-fallback --json=summary \
-                    --junit-xml "$OUT/unit.xml" -- -m "not loop_timing" >"$envelope" || code=$?
-            fi
-            verdict="$(classify "$code" "$envelope")"
-            outcome="${verdict%% *}"
-            verdict="${verdict#* }"
-            retry="${verdict%% *}"
-            why="${verdict#* }"
-            if [ "$retry" = yes ] && [ "$attempt" = 1 ]; then
-                annotate warning "the pool run ended retryable (${why}); running it once more"
-                continue
-            fi
-            break
-        done
-        report "$envelope" "$heading"
+        pool_run "$suite"
+        # the unit verdict covers the release suite too (THE RELEASE RUN, above), after a unit verdict passed or
+        # failed, so one failure does not hide the other; after `unreachable` the shards run both
+        if [ "$suite" = default ] && [ "$outcome" != unreachable ]; then
+            unit_outcome="$outcome"
+            unit_why="$why"
+            pool_run release
+            case "$unit_outcome:$outcome" in
+                passed:passed) why="$unit_why" ;;
+                passed:*) why="the release suite: ${why}" ;;
+                failed:failed) why="${unit_why}; and the release suite: ${why}" ;;
+                failed:unreachable)
+                    outcome=failed
+                    why="${unit_why}; and the release suite gave no verdict: ${why}"
+                    ;;
+                failed:*)
+                    outcome=failed
+                    why="$unit_why"
+                    ;;
+            esac
+        fi
     fi
     output outcome "$outcome"
     output why "$why"

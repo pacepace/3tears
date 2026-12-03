@@ -19,8 +19,8 @@
 # TESTAMENT=off and a TESTAMENT_OFF_REASON (scripts/test.sh). Needs testament 0.45.1 or later.
 #
 # Version 3: the suites are tables of their own ([suites.<name>]), each with its command, selection
-# and areas; the keys up to [git] are the project's, shared by every suite (one image, one setup,
-# one workspace per tree). `default` is the unit suite. scripts/test.sh and scripts/ci-unit-pool.sh
+# and areas; the keys up to [setup] are the project's, shared by every suite (one image, one setup,
+# one workspace per tree). The project ships no release tags: only the `release` suite does, below. `default` is the unit suite. scripts/test.sh and scripts/ci-unit-pool.sh
 # name it (`--suite default`), so a run of theirs stays this suite when another is added. A bare
 # `testament run` (no `--`, no `--suite`) runs every suite, the integration suite included.
 manifest_version = 3
@@ -59,15 +59,11 @@ timeout_s = 1800
 # CI's install (`uv sync --extra vision`), frozen to the lockfile
 steps = [["uv", "sync", "--frozen", "--extra", "vision", "--quiet"]]
 
-[git]
-# Release tags (and the trees they point at) go with the tree, so tests that read a release from git run on the pool.
-tags = ["v[0-9]*"]
-
 # The unit suite. `default_for_paths`: a path that more than one suite could take (each collects
 # packages/ and tests/, split by marker) runs here, as do options with no path (`-- -k foo`).
 [suites.default]
 adapter = "pytest"
-command = ["uv", "run", "--frozen", "pytest", "-m", "not integration and not loop_timing and not docker and not secrets"]
+command = ["uv", "run", "--frozen", "pytest", "-m", "not integration and not loop_timing and not docker and not secrets and not release_tags"]
 default_selection = ["packages/", "tests/"]
 default_for_paths = true
 
@@ -119,7 +115,7 @@ platform = [
 # on the pool and every client. A path's timing tests run with `testament run --suite loop_timing -- <path>`.
 [suites.loop_timing]
 adapter = "pytest"
-command = ["uv", "run", "--frozen", "pytest", "-m", "loop_timing and not integration and not docker and not secrets"]
+command = ["uv", "run", "--frozen", "pytest", "-m", "loop_timing and not integration and not docker and not secrets and not release_tags"]
 default_selection = ["packages/", "tests/"]
 exclusive = true
 
@@ -153,6 +149,40 @@ platform = [
     "tests/integration/**",
 ]
 
+# The tests that read this checkout's release tags (`release_tags`): the API-growth gate and the public-API ledger
+# (tests/enforcement), and the evals surface's records and judge pins, read at the latest release's tree. A tag set
+# joins its suite's environment key, so the project ships none: each release tag would start every suite's cache
+# over, and two machines whose tags differ would share no results. This suite alone ships them
+# (`[suites.release.git]`), and every other suite's command deselects the marker. Each tag reaches the runner as a
+# ref to its tree, with no history. `default_selection` is exactly the files that mark a test `release_tags`, so a
+# run collects nothing else; tests/enforcement/test_release_tag_readers_are_marked.py holds the list, and every
+# test that reads a tag, to the marker. scripts/test.sh runs it after the unit suite, and scripts/ci-unit-pool.sh
+# within the unit verdict.
+[suites.release]
+adapter = "pytest"
+command = ["uv", "run", "--frozen", "pytest", "-m", "release_tags and not integration and not loop_timing and not docker and not secrets"]
+default_selection = [
+    "packages/evals/tests/test_api_surface.py",
+    "packages/evals/tests/test_guide_names_are_declared.py",
+    "packages/evals/tests/test_judge_identity_pins.py",
+    "packages/evals/tests/test_regenerate_core_fixtures.py",
+    "tests/enforcement/test_api_growth_requires_a_minor_bump.py",
+    "tests/enforcement/test_public_api_has_a_caller.py",
+]
+
+[suites.release.git]
+tags = ["v[0-9]*"]
+
+# Reading this checkout's release tags and the trees they name is these tests' subject, and git reads them from the
+# checkout, not a temporary repository, so no result of theirs can be reused: declared, not a cause to fix.
+[[suites.release.uncacheable]]
+site = "packages/evals/scripts/public_surface.py:_git"
+why = "reads this checkout's release tags and their trees, the subject of the evals surface's record and pin tests"
+
+[[suites.release.uncacheable]]
+site = "packages/enforcement/src/threetears/enforcement/release/versions.py:run_git"
+why = "reads this checkout's release tags and their trees, the subject of the API-growth gate and the public-API ledger"
+
 # The integration suite: the tests marked `integration` that need only Postgres, NATS or S3, with those
 # services started inside the pool's container as child processes (threetears.core.testing.services),
 # since the container has no Docker daemon. scripts/test-integration.sh runs it: the paths (directories or
@@ -170,7 +200,7 @@ platform = [
 # (`loop_timing`) are not here: they run in `integration_timing`, below, alone on a quiet runner.
 [suites.integration]
 adapter = "pytest"
-command = ["uv", "run", "--frozen", "pytest", "-m", "integration and not loop_timing and not docker and not secrets"]
+command = ["uv", "run", "--frozen", "pytest", "-m", "integration and not loop_timing and not docker and not secrets and not release_tags"]
 default_selection = [
     "packages/agent/acl/tests/integration",
     "packages/agent/audit/tests/integration",
@@ -283,7 +313,7 @@ platform = ["packages/**"]
 # `yugabyte_only` speed tests are deselected here (tests/require_services.py): the pool's database is Postgres.
 [suites.integration_timing]
 adapter = "pytest"
-command = ["uv", "run", "--frozen", "pytest", "-m", "integration and loop_timing and not docker and not secrets"]
+command = ["uv", "run", "--frozen", "pytest", "-m", "integration and loop_timing and not docker and not secrets and not release_tags"]
 default_selection = ["packages/", "tests/"]
 exclusive = true
 env = { UV_CACHE_DIR = "/tr/cache/uv", THREETEARS_TEST_SERVICES = "process", THREETEARS_REQUIRE_SERVICES = "1" }
@@ -333,7 +363,7 @@ platform = [
 # runner within its memory. The timing suite runs each batch alone on a quiet runner, as integration_timing does.
 [suites.integration_yugabyte]
 adapter = "pytest"
-command = ["uv", "run", "--frozen", "pytest", "-m", "integration and not loop_timing and not docker and not secrets"]
+command = ["uv", "run", "--frozen", "pytest", "-m", "integration and not loop_timing and not docker and not secrets and not release_tags"]
 default_selection = ["packages/", "tests/"]
 max_batches_per_runner = 4
 env = { UV_CACHE_DIR = "/tr/cache/uv", THREETEARS_TEST_SERVICES = "process", THREETEARS_REQUIRE_SERVICES = "1", THREETEARS_TEST_ENGINE = "yugabyte" }
@@ -370,7 +400,7 @@ platform = [
 
 [suites.integration_yugabyte_timing]
 adapter = "pytest"
-command = ["uv", "run", "--frozen", "pytest", "-m", "integration and loop_timing and not docker and not secrets"]
+command = ["uv", "run", "--frozen", "pytest", "-m", "integration and loop_timing and not docker and not secrets and not release_tags"]
 default_selection = ["packages/", "tests/"]
 exclusive = true
 env = { UV_CACHE_DIR = "/tr/cache/uv", THREETEARS_TEST_SERVICES = "process", THREETEARS_REQUIRE_SERVICES = "1", THREETEARS_TEST_ENGINE = "yugabyte" }

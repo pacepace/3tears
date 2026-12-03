@@ -466,6 +466,9 @@ markers = [
     "process_only: checks the test services started as child processes (THREETEARS_TEST_SERVICES=process, the testament pool); deselected anywhere else",
     "yugabyte_only: proves what YugabyteDB alone does (a plan, a budget); deselected in a run that does not name it (THREETEARS_TEST_ENGINE=yugabyte)",
     "postgres_only: proves what PostgreSQL alone does (its major, its client tools); deselected in a run naming YugabyteDB (THREETEARS_TEST_ENGINE=yugabyte)",
+    # A tag set joins a testament suite's environment key, so only .testament.toml's `release` suite ships tags and
+    # every other suite deselects this; tests/enforcement/test_release_tag_readers_are_marked.py holds every reader to it.
+    "release_tags: reads this checkout's release tags (git tag, a tagged tree); runs in the pool's `release` suite, which alone ships them",
     # Opts a test out of the scrape suite's autouse offline-robots fixture, for the few whose
     # subject IS the real default fetcher. Without the opt-out that builder was patched
     # suite-wide and never executed, so the code binding a robots read to the configured exit

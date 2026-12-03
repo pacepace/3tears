@@ -54,7 +54,12 @@ cache key for every suite. The sources:
 - the 62 P3 sites (fakes and helpers reading the clock), which are phase 2 on the ambient owners;
 - the loop-stall guard's thread clock, a testament recorder fix.
 
-**Decisions made mid-build:** (none yet)
+**Decisions made mid-build:**
+- 01: `release_tags` is registered in `pyproject.toml`'s `markers`, beside every other marker, not in the root conftest (match the product's choice).
+- 01: CI folds the release suite into `ci-unit-pool.sh run`'s one outcome (failed if either failed; `unreachable` sends CI to the shards, which run both), so `ci.yml` and `release.yml` gain no step (simplest form that keeps both gates whole).
+- 01: `test.sh` runs the release suite after the unit suite only where the selection holds a marked file (the shared mark reader, `--release-tags`); beside `--area` it says the suite did not run, since the suite has no areas.
+- 01: the release suite declares its two git reader sites `uncacheable`: reading this checkout's tags is those tests' subject (test-determinism, "Declaring a test uncacheable on purpose").
+- 01: the guard computes the readers (functions reaching `public_surface._git`, or `release_tags` called with this checkout's root) rather than listing them; it errs wide, so a test that stubs git out still counts.
 
 **Level:** High. Each cause is named with its site, and testament's guide gives the tags syntax.
 

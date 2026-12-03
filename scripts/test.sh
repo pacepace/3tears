@@ -16,6 +16,7 @@ cd "$REPO_ROOT"
 #   ./scripts/test.sh evals packages/evals/tests/test_x.py::test_y -q   # one test
 #   ./scripts/test.sh --not-area evals    # everything but evals, on the pool (areas: .testament.toml)
 #   ./scripts/test.sh --suite integration packages/scheduled-jobs/tests/integration   # another suite, on the pool
+#   ./scripts/test.sh --suite release     # the tests that read release tags (`release_tags`), on the pool
 #
 # Test paths (`.py` files, `file.py::name` node ids or directories, under packages/ or tests/) run
 # instead of the package's whole tests/, on the pool or locally alike. A package name with only
@@ -133,8 +134,8 @@ fi
 # the manifest's unit suite, `--suite default`, so it stays that suite whatever other suites the
 # manifest declares, and an `--area` resolves against it; a `--suite` given here names another
 # instead (one suite per run, the last one given). The unit suite's command carries
-# `-m "not integration and not loop_timing and not docker and not secrets"`, so a run there skips
-# those. A `-m` given here narrows that expression (testament sends `-m "(<manifest's>) and (<yours>)"`).
+# `-m "not integration and not loop_timing and not docker and not secrets and not release_tags"`, so a
+# run there skips those (the `release_tags` ones run in the `release` suite after it, below). A `-m` given here narrows that expression (testament sends `-m "(<manifest's>) and (<yours>)"`).
 #
 # A run gated by an environment variable (RECORD, THREETEARS_LIVE_*, TAVILY_API_KEY) stays local,
 # because it would reach runners that do not have it, so its tests would skip -- and a skip reads
@@ -248,6 +249,7 @@ if command -v testament >/dev/null 2>&1 && [ -z "${CI:-}" ] && [ "${TESTAMENT:-}
     if [ -n "$PACKAGE" ] && [ ${#TEST_PATHS[@]} -eq 0 ]; then
         testament run --suite "$SUITE" ${AREA_ARGS+"${AREA_ARGS[@]}"} -- "$TEST_PATH" ${EXTRA_ARGS+"${EXTRA_ARGS[@]}"} ||
             pool_status=$?
+        unit_status=$pool_status
         if [ "$SUITE" = "default" ]; then
             # a package's loop_timing tests run in their own suite (.testament.toml), alone on a quiet runner; a pool
             # with none quiet ends it 75, not measured, which this script answers as no verdict (2), never a red
@@ -263,6 +265,46 @@ if command -v testament >/dev/null 2>&1 && [ -z "${CI:-}" ] && [ "${TESTAMENT:-}
         fi
     else
         testament run --suite "$SUITE" ${AREA_ARGS+"${AREA_ARGS[@]}"} -- ${EXTRA_ARGS+"${EXTRA_ARGS[@]}"} || pool_status=$?
+        unit_status=$pool_status
+    fi
+    # The tests that read this checkout's release tags (`release_tags`) run in their own suite, the one suite the
+    # manifest ships tags to (a tag set joins its suite's cache key); the unit suite deselects them. They run after it
+    # wherever the run's selection holds one: a package's marked files, named files when one of them is marked, or the
+    # suite's own list on a whole run. Not after a run the pool gave no verdict, and not beside an area, which the
+    # suite does not have.
+    if [ "$SUITE" = "default" ] && [ "$unit_status" -ne 2 ] && [ "$unit_status" -ne 75 ]; then
+        release_args=()
+        if [ ${#AREA_ARGS[@]} -gt 0 ]; then
+            echo "test.sh: --area and --not-area select within the unit suite; the release-tag tests, if any, ran not: ./scripts/test.sh --suite release" >&2
+        elif [ -n "$PACKAGE" ] && [ ${#TEST_PATHS[@]} -eq 0 ]; then
+            # an assignment, so a mark reader that fails stops the script (set -e) rather than skip the suite
+            marked_files="$(python3 -I scripts/integration_marks.py --release-tags "$TEST_PATH")"
+            while IFS= read -r marked; do
+                [ -n "$marked" ] && release_args+=("$marked")
+            done <<<"$marked_files"
+            [ ${#release_args[@]} -gt 0 ] && release_args=(-- "${release_args[@]}" ${EXTRA_ARGS+"${EXTRA_ARGS[@]}"})
+        elif [ ${#TEST_PATHS[@]} -gt 0 ]; then
+            named=()
+            for path in "${TEST_PATHS[@]}"; do
+                named+=("${path%%::*}")
+            done
+            marked_files="$(python3 -I scripts/integration_marks.py --release-tags "${named[@]}")"
+            if [ -n "$marked_files" ]; then
+                release_args=(-- ${EXTRA_ARGS+"${EXTRA_ARGS[@]}"})
+            fi
+        else
+            release_args=(-- ${EXTRA_ARGS+"${EXTRA_ARGS[@]}"})
+        fi
+        if [ ${#release_args[@]} -gt 0 ]; then
+            release_status=0
+            testament run --suite release "${release_args[@]}" || release_status=$?
+            # 5: a named node id or a -k left no release-tag test (pytest's "no tests collected")
+            [ "$release_status" -eq 5 ] && release_status=0
+            if [ "$release_status" -ne 0 ]; then
+                echo "test.sh: default suite exit ${pool_status}, release suite exit ${release_status}" >&2
+                [ "$pool_status" -eq 0 ] && pool_status=$release_status
+            fi
+        fi
     fi
     # testament gave no verdict on the tests when the pool, the machine or the manifest stopped it.
     # From testament 0.46 a pool that couldn't serve the run (coordinator_unreachable, no_runner,

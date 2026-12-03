@@ -27,6 +27,8 @@ from __future__ import annotations
 
 from pathlib import Path
 
+import pytest
+
 from threetears.enforcement.release import ApiGrowthConfig, api_growth_findings, untagged_checkout_findings
 
 _REPO_ROOT = Path(__file__).resolve().parents[2]
@@ -56,6 +58,7 @@ _CONFIG = ApiGrowthConfig(
 class TestApiGrowthRequiresAMinorBump:
     """A patch release may fix things. It may not add things a consumer can import."""
 
+    @pytest.mark.release_tags
     def test_the_workspace_declares_an_honest_version(self) -> None:
         """
         no growth on the latest release's minor line, and every module's surface readable.

@@ -2,7 +2,8 @@
 
 ``scripts/test-integration.sh`` runs it (``python3 -I scripts/integration_marks.py PATH...``) to learn whether a
 local path still holds an integration test once the suite's paths are left out, and (``--process-only PATH...``)
-which of the suite's modules run only where the services are child processes, and
+which of the suite's modules run only where the services are child processes; ``scripts/test.sh`` runs it
+(``--release-tags PATH...``) to learn which of a run's files hold a test only the ``release`` suite runs; and
 ``tests/enforcement/test_integration_suite_selection.py`` loads it to hold the pool's and the laptop's lists to every
 integration test in the tree. A test counts as marked when ``pytest.mark.<name>`` appears in a decorator or a
 ``pytestmark`` assignment, at module or class level: the word in a docstring or a string is no mark.
@@ -154,6 +155,10 @@ if __name__ == "__main__":
     # child processes (an unreadable one is not listed: leaving a test in the run is the safe side here)
     if sys.argv[1:2] == ["--process-only"]:
         listed = marked_files(sys.argv[2:], "process_only", keep_unreadable=False)
+    # `--release-tags PATH...`: the files marking a test `release_tags`, which only the pool's `release` suite runs
+    # (an unreadable one is listed: a release-suite run that finds nothing to collect costs a run, never a test)
+    elif sys.argv[1:2] == ["--release-tags"]:
+        listed = marked_files(sys.argv[2:], "release_tags", keep_unreadable=True)
     else:
         listed = integration_files(sys.argv[1:])
     for found_path in listed:
