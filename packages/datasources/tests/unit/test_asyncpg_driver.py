@@ -20,6 +20,7 @@ import asyncpg
 import pyarrow as pa
 import pytest
 
+from threetears.core.utils.pg_pool_acquire import PoolAcquireTimeoutError
 from threetears.datasources.reply_arrow import rows_table
 from threetears.datasources.config import (
     BorrowedPoolConnectionConfig,
@@ -123,8 +124,11 @@ def _driver_owning(
     """build a driver that will create ``pool`` as its OWN pool on first use.
 
     the owned-pool path is what a postgres / yugabyte datasource takes in
-    production: ``asyncpg.create_pool`` runs lazily on the first query.
-    patching it to hand back ``pool`` keeps that path intact.
+    production: the platform pool helper builds its pool (the class
+    ``asyncpg.create_pool`` would, bounded:
+    :class:`threetears.core.utils.pg_pool_acquire.BoundedAcquirePool`) lazily
+    on the first query. patching that class to hand back ``pool`` keeps that
+    path intact.
 
     :param pool: the mocked pool the driver's first query creates
     :ptype pool: MagicMock
@@ -136,7 +140,7 @@ def _driver_owning(
     :rtype: AsyncpgDriver
     """
     monkeypatch.setattr(
-        "threetears.datasources.drivers.asyncpg_driver.asyncpg.create_pool",
+        "threetears.core.utils.pg_pool_kwargs.BoundedAcquirePool",
         AsyncMock(return_value=pool),
     )
     return AsyncpgDriver(config)
@@ -277,7 +281,7 @@ class TestConstruction:
         """constructing a postgres driver does NOT open a pool eagerly; the first query opens one it owns."""
         pool = _build_mock_pool()
         create_pool = AsyncMock(return_value=pool)
-        monkeypatch.setattr("threetears.datasources.drivers.asyncpg_driver.asyncpg.create_pool", create_pool)
+        monkeypatch.setattr("threetears.core.utils.pg_pool_kwargs.BoundedAcquirePool", create_pool)
         driver = AsyncpgDriver(postgres_config)
         create_pool.assert_not_awaited()
         # not closed at construction: the first query creates the pool from the config.
@@ -296,7 +300,7 @@ class TestConstruction:
     ) -> None:
         """agent-internal driver borrows the passed-in pool: queries run on it, none is created, close leaves it."""
         create_pool = AsyncMock()
-        monkeypatch.setattr("threetears.datasources.drivers.asyncpg_driver.asyncpg.create_pool", create_pool)
+        monkeypatch.setattr("threetears.core.utils.pg_pool_kwargs.BoundedAcquirePool", create_pool)
         external = _build_mock_pool(fetch_records=[{"x": 1}])
         driver = AsyncpgDriver(agent_internal_config, external_pool=external)
         assert await driver.fetch("SELECT 1") == [{"x": 1}]
@@ -705,7 +709,7 @@ class TestBorrowedPool:
     ) -> None:
         """the borrowed path never creates a pool of its own, even after use."""
         create_pool = AsyncMock()
-        monkeypatch.setattr("threetears.datasources.drivers.asyncpg_driver.asyncpg.create_pool", create_pool)
+        monkeypatch.setattr("threetears.core.utils.pg_pool_kwargs.BoundedAcquirePool", create_pool)
         pool = _build_mock_pool()
         driver = AsyncpgDriver(agent_internal_config, external_pool=pool)
         await driver.fetch("SELECT 1")
@@ -778,7 +782,7 @@ class TestPoolCreation:
         fake_pool = _build_mock_pool()
         create_pool_mock = AsyncMock(return_value=fake_pool)
         monkeypatch.setattr(
-            "threetears.datasources.drivers.asyncpg_driver.asyncpg.create_pool",
+            "threetears.core.utils.pg_pool_kwargs.BoundedAcquirePool",
             create_pool_mock,
         )
 
@@ -819,7 +823,7 @@ class TestPoolCreation:
         fake_pool = _build_mock_pool()
         create_pool_mock = AsyncMock(return_value=fake_pool)
         monkeypatch.setattr(
-            "threetears.datasources.drivers.asyncpg_driver.asyncpg.create_pool",
+            "threetears.core.utils.pg_pool_kwargs.BoundedAcquirePool",
             create_pool_mock,
         )
         driver = AsyncpgDriver(cfg)
@@ -840,7 +844,7 @@ class TestPoolCreation:
         """``create_pool`` failure wraps in :class:`DriverConnectError`."""
         create_pool_mock = AsyncMock(side_effect=RuntimeError("kapow"))
         monkeypatch.setattr(
-            "threetears.datasources.drivers.asyncpg_driver.asyncpg.create_pool",
+            "threetears.core.utils.pg_pool_kwargs.BoundedAcquirePool",
             create_pool_mock,
         )
         driver = AsyncpgDriver(postgres_config)
@@ -871,7 +875,7 @@ class TestPoolCreation:
             password_ref="env://MY_PG_PW",
         )
         monkeypatch.setattr(
-            "threetears.datasources.drivers.asyncpg_driver.asyncpg.create_pool",
+            "threetears.core.utils.pg_pool_kwargs.BoundedAcquirePool",
             AsyncMock(
                 side_effect=asyncpg.exceptions.InvalidPasswordError('password authentication failed for user "u"')
             ),
@@ -902,7 +906,7 @@ class TestPoolCreation:
         )
         create_pool_mock = AsyncMock()
         monkeypatch.setattr(
-            "threetears.datasources.drivers.asyncpg_driver.asyncpg.create_pool",
+            "threetears.core.utils.pg_pool_kwargs.BoundedAcquirePool",
             create_pool_mock,
         )
         driver = AsyncpgDriver(cfg, datasource_name="reporting")
@@ -925,7 +929,7 @@ class TestPoolCreation:
         That re-wrap dropped both the type a caller stops retrying on and the server's reason.
         """
         monkeypatch.setattr(
-            "threetears.datasources.drivers.asyncpg_driver.asyncpg.create_pool",
+            "threetears.core.utils.pg_pool_kwargs.BoundedAcquirePool",
             AsyncMock(
                 side_effect=asyncpg.exceptions.InvalidPasswordError('password authentication failed for user "u"')
             ),
@@ -947,7 +951,7 @@ class TestServerSettingsSearchPath:
     which asyncpg sends in the pgwire STARTUP packet -- making it
     the connection's documented "session default", which RESET ALL /
     DISCARD ALL preserve. these tests pin the kwarg the driver hands
-    to :func:`asyncpg.create_pool`.
+    to the pool the platform helper builds (asyncpg's ``create_pool`` keywords).
     """
 
     @pytest.mark.asyncio
@@ -965,7 +969,7 @@ class TestServerSettingsSearchPath:
         fake_pool = _build_mock_pool()
         create_pool_mock = AsyncMock(return_value=fake_pool)
         monkeypatch.setattr(
-            "threetears.datasources.drivers.asyncpg_driver.asyncpg.create_pool",
+            "threetears.core.utils.pg_pool_kwargs.BoundedAcquirePool",
             create_pool_mock,
         )
         driver = AsyncpgDriver(cfg)
@@ -993,7 +997,7 @@ class TestServerSettingsSearchPath:
         fake_pool = _build_mock_pool()
         create_pool_mock = AsyncMock(return_value=fake_pool)
         monkeypatch.setattr(
-            "threetears.datasources.drivers.asyncpg_driver.asyncpg.create_pool",
+            "threetears.core.utils.pg_pool_kwargs.BoundedAcquirePool",
             create_pool_mock,
         )
         driver = AsyncpgDriver(postgres_config)
@@ -1018,7 +1022,7 @@ class TestServerSettingsSearchPath:
         fake_pool = _build_mock_pool()
         create_pool_mock = AsyncMock(return_value=fake_pool)
         monkeypatch.setattr(
-            "threetears.datasources.drivers.asyncpg_driver.asyncpg.create_pool",
+            "threetears.core.utils.pg_pool_kwargs.BoundedAcquirePool",
             create_pool_mock,
         )
         driver = AsyncpgDriver(cfg)
@@ -1042,7 +1046,7 @@ class TestServerSettingsSearchPath:
         fake_pool = _build_mock_pool()
         create_pool_mock = AsyncMock(return_value=fake_pool)
         monkeypatch.setattr(
-            "threetears.datasources.drivers.asyncpg_driver.asyncpg.create_pool",
+            "threetears.core.utils.pg_pool_kwargs.BoundedAcquirePool",
             create_pool_mock,
         )
         driver = AsyncpgDriver(cfg)
@@ -1137,7 +1141,7 @@ class TestABorrowedConnectionIsScopedToItsSchema:
         )
         fake_pool = _build_mock_pool()
         monkeypatch.setattr(
-            "threetears.datasources.drivers.asyncpg_driver.asyncpg.create_pool",
+            "threetears.core.utils.pg_pool_kwargs.BoundedAcquirePool",
             AsyncMock(return_value=fake_pool),
         )
         driver = AsyncpgDriver(cfg)
@@ -1295,3 +1299,56 @@ class TestABorrowedPoolThatHasNoConnectionToSpare:
         with pytest.raises(DriverPoolBusyError):
             async for _row in driver.fetch_iter("SELECT 1"):
                 pass  # pragma: no cover - the acquire fails before any row
+
+
+def _out_of_connections() -> PoolAcquireTimeoutError:
+    """what a platform pool's wait for a connection raises when it runs out (its own ``timeout=`` or the pool's)."""
+    return PoolAcquireTimeoutError(pool_name="hub_l3", max_size=4, in_use=4, waited_seconds=5.0, limit_seconds=5.0)
+
+
+class TestAPlatformPoolsNamedTimeout:
+    """a platform pool now names its exhausted wait (:class:`PoolAcquireTimeoutError`, a ``TimeoutError``); the
+    driver answers it exactly as it answered the bare ``TimeoutError`` asyncpg raised before."""
+
+    @pytest.mark.asyncio
+    async def test_a_borrowed_pool_that_ran_out_is_still_busy(
+        self, agent_internal_config: BorrowedPoolConnectionConfig
+    ) -> None:
+        """Flips if the named error escapes a borrowed pool's busy answer (a host would read a statement timeout or
+        an internal error where it answers ``DATASOURCE_BUSY``)."""
+        external = _build_mock_pool()
+        ran_out = _out_of_connections()
+
+        @asynccontextmanager
+        async def exhausted(**options: Any) -> Any:
+            raise ran_out
+            yield  # pragma: no cover - never reached
+
+        external.acquire = exhausted
+        driver = AsyncpgDriver(agent_internal_config, external_pool=external)
+
+        with pytest.raises(DriverPoolBusyError) as raised:
+            await driver.fetch("SELECT 1")
+        assert raised.value.__cause__ is ran_out
+
+    @pytest.mark.asyncio
+    async def test_an_owned_pool_that_ran_out_raises_the_timeout_itself(
+        self, postgres_config: PostgresConnectionConfig, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Flips if the driver's own pool's exhausted wait is turned into the borrowed pool's busy answer, or into
+        anything but the timeout the pool raised (the owned path re-raised asyncpg's TimeoutError as itself)."""
+        pool = _build_mock_pool()
+        ran_out = _out_of_connections()
+
+        @asynccontextmanager
+        async def exhausted(**options: Any) -> Any:
+            raise ran_out
+            yield  # pragma: no cover - never reached
+
+        pool.acquire = exhausted
+        driver = _driver_owning(pool, postgres_config, monkeypatch)
+
+        with pytest.raises(TimeoutError) as raised:
+            await driver.fetch("SELECT 1")
+        assert raised.value is ran_out
+        assert not isinstance(raised.value, DriverPoolBusyError)
