@@ -1584,6 +1584,12 @@ class NatsProxyL3Backend:
             # saved before this request (a table that opts in to delta files): the broker names it in the epoch record
             # it writes for the load, as for a commit's (DELTA_FILES_FIELD)
             payload[DELTA_FILES_FIELD] = named
+            copied = named_copy_prefixes()
+            if copied:
+                # the load's last request (SchemaBackedCollection.load_files): the key prefixes the load drops from the
+                # copy only, and its reach. The broker runs no statement for them, and names them on the request's
+                # record (EpochChange.copy_prefixes) only when every transaction of the request committed
+                payload[COPY_PREFIXES_FIELD] = {table: dict(entry) for table, entry in copied.items()}
         if lane is None:
             subject = Subjects.l3_load_files(namespace=self.ns).path
         else:

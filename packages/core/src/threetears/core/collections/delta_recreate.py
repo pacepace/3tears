@@ -191,6 +191,7 @@ from threetears.core.collections.delta_files import (
     _key_texts,
     _text_column,
     _under_prefix_table,
+    _under_texts,
     delta_files_root,
     joined_key_texts,
     key_text_table,
@@ -1532,8 +1533,13 @@ class DeltaRecreator:
         no longer holds a delete marker.
 
         The prefixes its commit dropped from the copy only (``copy_prefixes``) are cleared as the original file cleared
-        them, and nothing under them is read: L3 keeps every row under them, so a read would put back into every copy
-        the rows the commit let go (the owner's ruling of 2026-12-03 on the rows the copy's settle lets go).
+        them, after its rows (``TableDelta.copy_clears``), and nothing under them is read: L3 keeps every row under
+        them, so a read would put back into every copy the rows the commit let go (the owner's ruling of 2026-12-03 on
+        the rows the copy's settle lets go). A prefix of the reach that one of them holds whole (the same prefix, or a
+        longer one under it: a commit that wrote the run it drops) is not read at all; a key of the record's under one
+        is not read either. A reach prefix wider than a drop (a load naming its state, dropping one run of it) is read
+        as any reach is, and its rows under the drop are left out where the file is read, by the drop's clear after
+        the rows.
 
         :param table: the table
         :ptype table: FollowedTable
@@ -1550,11 +1556,18 @@ class DeltaRecreator:
         every = [column.name for column in table.columns]
         delta = TableDelta(name=table.name, types=types, key=tuple(table.key))
         prefixes = [dict(prefix) for prefix in prefixes]
-        if prefixes or copy_prefixes:
-            # cleared before its rows, as the original file cleared them (decision 23); the copy's own drops with them
-            delta.clears([*prefixes, *(dict(prefix) for prefix in copy_prefixes)])
+        dropped = [dict(prefix) for prefix in copy_prefixes]
+        if prefixes:
+            # cleared before its rows, as the original file cleared them (decision 23)
+            delta.clears(prefixes)
+        if dropped:
+            # the copy's own drops, after its rows, as the original file named them
+            delta.copy_clears(dropped)
         selected = ", ".join(quote_identifier(name) for name in types)
         for prefix in prefixes:
+            if any(all(prefix.get(column) == value for column, value in drop.items()) for drop in dropped):
+                # every row under it is under a drop: L3 keeps them, and no copy holds them after this commit
+                continue
             # the rows L3 holds under the prefix, a page at a time by the key: an index of the key reads it, a range
             columns = [column for column in table.key if column in prefix]
             last = columns[-1]
@@ -1578,6 +1591,13 @@ class DeltaRecreator:
             if rows
             else None
         )
+        if keys is not None and keys.num_rows and dropped:
+            # a key under a drop is never read: its rows stay out of every copy (the drop's clear after the rows)
+            under = _under_texts(
+                {column: keys.column(column) for column in table.key}, keys.num_rows, dropped, table.instant_keys
+            )
+            if under.any():
+                keys = keys.filter(pa.array(~under))
         if keys is None or not keys.num_rows:
             return delta, 0
         return delta, await self._keys_from_l3(table, delta, keys)

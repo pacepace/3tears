@@ -27,10 +27,16 @@ from threetears.nats import Subject
 from threetears.nats.errors import RequestError
 
 from threetears.core.backends.broker_generation import (
+    COPY_PREFIXES_FIELD,
+    DELTA_FILES_FIELD,
+    CopyPrefixesEntry,
     LOAD_LANE_FIELD,
     LOAD_WRITE_VERSION_FIELD,
     STAMPS_EPOCH_FIELD,
     BrokerGenerationSource,
+    naming_copy_prefixes,
+    naming_delta_files,
+    read_copy_prefixes,
 )
 from threetears.core.backends.nats_proxy import (
     CONSTRAINT_VIOLATION_ERROR_CODE,
@@ -409,6 +415,26 @@ async def test_a_sql_store_over_the_rail_names_the_lane_only_for_a_lane_s_load()
     [(laned_subject, laned), (subject, plain)] = broker.requests
     assert laned_subject == "test.l3.load_lane_files" and (laned["lane"], laned["write_version"]) == ("lsf", 11)
     assert subject == "test.l3.load_files" and "lane" not in plain and "write_version" not in plain
+
+
+async def test_a_load_s_last_request_names_its_drops_from_the_copy_only_to_the_broker_and_no_other_does() -> None:
+    """Flips if the request a load names its drops from the copy only on (its last, ``SchemaBackedCollection.
+    load_files``) does not carry them to the broker beside its delta file, in the field and shape the broker reads
+    (``COPY_PREFIXES_FIELD``, ``read_copy_prefixes``), or a request naming none carries the field: the broker records
+    the drop on the request's record only from it."""
+    broker = _Broker(_ok(), _ok())
+    proxy = broker.proxy()
+    entry = CopyPrefixesEntry(copy=[{"race": "r0"}], reach=[{"race": "r1"}])
+    with naming_delta_files({"lsf_rows": "lsf_rows/v7-last.arrow"}), naming_copy_prefixes({"lsf_rows": entry}):
+        await _load(proxy, key_prefixes=[{"race": "r1"}])
+    with naming_delta_files({"lsf_rows": "lsf_rows/v7-first.arrow"}):
+        await _load(proxy, key_prefixes=[{"race": "r1"}])
+    [(_, last), (_, first)] = broker.requests
+    assert last[DELTA_FILES_FIELD] == {"lsf_rows": "lsf_rows/v7-last.arrow"}
+    assert read_copy_prefixes(last[COPY_PREFIXES_FIELD]) == {
+        "lsf_rows": {"copy": [{"race": "r0"}], "reach": [{"race": "r1"}]}
+    }
+    assert COPY_PREFIXES_FIELD not in first
 
 
 async def test_a_sql_store_over_the_rail_names_the_load_s_key_prefixes_to_the_broker() -> None:

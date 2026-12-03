@@ -76,6 +76,7 @@ from threetears.core.collections.epoch_change import (  # noqa: E402
 )
 from threetears.core.backends.broker_generation import (  # noqa: E402
     GENERATIONS_REPLY_FIELD,
+    named_copy_prefixes,
     named_delta_files,
     note_load_answer,
     record_reply_generations,
@@ -297,9 +298,11 @@ class _Log:
         delta_file: str | None = None,
         unconfirmed_delta_file: str | None = None,
         unconfirmed_writer: str | None = None,
+        copy_prefixes: Sequence[Mapping[str, str]] | None = None,
     ) -> str:
         """the writer's own advance (a load, a key-prefix delete), recorded as its broker would: its reach and its file,
-        a failed load request's named unconfirmed, a load's intent beside its loading writer's beat key."""
+        a failed load request's named unconfirmed, a load's intent beside its loading writer's beat key, and the key
+        prefixes a load's last request dropped from the copy only."""
         token = await self.advance(table_name)
         self.records[token] = EpochChange(
             table=table_name,
@@ -311,6 +314,7 @@ class _Log:
             delta_file=delta_file if unconfirmed_delta_file is None else unconfirmed_delta_file,
             delta_file_unconfirmed=unconfirmed_delta_file is not None,
             unconfirmed_writer=unconfirmed_writer,
+            copy_prefixes=[dict(prefix) for prefix in copy_prefixes] if copy_prefixes else None,
         )
         return token
 
@@ -1895,6 +1899,206 @@ async def test_a_load_request_that_fails_hands_its_caller_no_file(_volume: Path)
             on_commit=told,
         )
     assert told.commits == []
+
+
+# --- a load that drops an older run from the copy only (the owner's decision of 2026-12-03) ----------------------------
+
+#: the older of two runs of VA's group a load holds, dropped from the copy only; L3 keeps it
+_OLDER_RUN = {"state": "VA", "geo_id": 100}
+#: the drop as the record and the broker's field name it: the key's leading columns, as text
+_OLDER_TEXT = {"state": "VA", "geo_id": "100"}
+
+
+def _since(log: _Log, count: int) -> list[EpochChange]:
+    """the records the log holds after its ``count``-th advance, oldest first."""
+    return [record for n in range(count + 1, log.count + 1) if (record := log.records.get(f"inc:{n}")) is not None]
+
+
+def _va_geos(rows: Iterable[tuple[Any, ...]]) -> list[int]:
+    return sorted(row[1] for row in rows if row[0] == "VA")
+
+
+class _OrderedStore(_Store):
+    """a direct pool's load that notes when each request starts and ends (yielding between, so requests sent side by
+    side overlap) and the copy prefixes each request named to its store (``COPY_PREFIXES_FIELD`` on the hub's broker).
+    A request whose first file's url is ``fails`` fails before any of its rows is committed."""
+
+    def __init__(self, l3: _L3, volume: Path, *, fails: str | None = None) -> None:
+        super().__init__(l3, volume)
+        self.fails = fails
+        self.events: list[tuple[str, str]] = []
+        self.named: list[dict[str, Any]] = []
+
+    async def load_files(self, table: str, files: Sequence[LoadFile], **kwargs: Any) -> LoadResult:
+        url = files[0].url
+        self.events.append(("start", url))
+        self.named.append(named_copy_prefixes())
+        await asyncio.sleep(0.01)
+        if url == self.fails:
+            raise RuntimeError("the request failed before any row committed")
+        result = await super().load_files(table, files, **kwargs)
+        self.events.append(("end", url))
+        return result
+
+
+async def test_a_load_writing_two_runs_drops_the_older_from_the_copy_and_the_fold_and_sends_no_statement_for_it(
+    _volume: Path,
+) -> None:
+    """Flips if a load holding two runs of one group (a backfill, a model rebuild) that drops the older from the copy
+    only leaves the older run's row in a copy or in the fold's part (the load's own row: the drop applies after its
+    rows), loses the newer, sends L3 anything for the drop (a delete, a transaction), or names it on no record: L3
+    keeps both runs; the load's one request's record names the drop beside the load's reach."""
+    world = _world()
+    l3, log, lock, backend, follower = world
+    await _warmed(world)
+    results, store = _writer(l3, log, _volume)
+    before = f"inc:{log.count}"
+    file, rows = _export(
+        store, "https://bucket/va.parquet", [_row("VA", 100, 1, "older", _LATER), _row("VA", 101, 2, "newer", _LATER)]
+    )
+    told = _Told()
+    await results.load_files(
+        [file],
+        columns=[name for name in _NAMES if name != "state"],
+        constants={"state": "VA"},
+        delta=LoadDelta(rows=[rows], copy_only_prefixes=[_OLDER_RUN]),
+        on_commit=told,
+    )
+    assert len(store.loads) == 1 and store.commits == [], "the load's one request: no transaction, nothing deleted"
+    assert {100, 101} <= set(_va_geos(l3.held())), "L3 keeps both runs"
+    record = list(log.records.values())[-1]
+    assert record.copy_prefixes == [_OLDER_TEXT] and record.prefixes == [{"state": "VA"}]
+    lock.commit("state:VA")
+
+    assert await follower.catch_up()
+
+    assert _va_geos(_copy(backend)) == [0, 1, 2, 3, 4, 101], "the older run dropped, its own row too"
+    assert l3.statements == 0
+    workers = ProcessWorkers(workers=1, name="test load drop folds")
+    try:
+        publish_full_manifest(_volume, term=1, tables={_TABLE: FullTable(version=before)})
+        folds = DeltaFolds(
+            _volume,
+            [FoldedTable.of(_WRITER_SCHEMA, scope=("state", "state:"))],
+            retention="keep",
+            copies=NO_COPIES,
+            workers=workers,
+        )
+        for files, generations in told.commits:
+            folds.committed(files, generations, version=2, in_flight_from=None)
+        await folds.wait()
+        await folds.close()
+    finally:
+        await workers.close()
+    manifest = current_full_manifest(_volume)
+    assert manifest is not None
+    (part,) = [part for part in manifest.tables[_TABLE].parts if part.scope == "state:VA"]
+    assert part.file != told.commits[-1][0][_TABLE], "the file holding the dropped row is never named as the part"
+    assert read_volume_file(_volume / part.file).column("geo_id").to_pylist() == [101]
+
+
+async def test_a_load_sends_its_drop_on_its_last_request_alone_once_every_other_committed(_volume: Path) -> None:
+    """Flips if a load of several requests that drops an older run from the copy only names the drop on any request
+    but its last, or sends the last before every other request committed (side by side, the last waits for the
+    rest): the drop would apply before the rows that justify it. A run loaded by an earlier request is dropped by the
+    last request's commit as well."""
+    world = _world()
+    l3, log, lock, backend, follower = world
+    await _warmed(world)
+    results, _ = _writer(l3, log, _volume)
+    store = _OrderedStore(l3, _volume)
+    results.l3_pool = store
+    older, older_rows = _export(store, "https://bucket/va-0.parquet", [_row("VA", 100, 1, "older", _LATER)])
+    newer, newer_rows = _export(store, "https://bucket/va-1.parquet", [_row("VA", 101, 2, "newer", _LATER)])
+    count = log.count
+    await results.load_files(
+        [older, newer],
+        columns=[name for name in _NAMES if name != "state"],
+        constants={"state": "VA"},
+        connections=2,
+        delta=LoadDelta(rows=[older_rows, newer_rows], copy_only_prefixes=[_OLDER_RUN]),
+    )
+    assert store.events == [("start", older.url), ("end", older.url), ("start", newer.url), ("end", newer.url)]
+    assert store.named == [{}, {_TABLE: {"copy": [_OLDER_TEXT], "reach": [{"state": "VA"}]}}]
+    records = _since(log, count)
+    assert [record.copy_prefixes for record in records] == [None, [_OLDER_TEXT]]
+    lock.commit("state:VA")
+
+    assert await follower.catch_up()
+
+    assert _va_geos(_copy(backend)) == [0, 1, 2, 3, 4, 101]
+    assert l3.statements == 0
+
+
+async def test_a_load_failing_part_way_never_applies_its_drop_and_its_rerun_carries_it_again(_volume: Path) -> None:
+    """Flips if a load that drops an older run from the copy only and fails part way names the drop on any record (it
+    would apply without the rows that justify it), or its rerun does not name it on its own last request (lost). A
+    request before the last failing stops the load before the last is sent; the last failing after some rows
+    committed is recorded naming its file unconfirmed and no drop, and its file still names every key it holds, those
+    under the drop too (the writer confirms it from L3 by them)."""
+    world = _world()
+    l3, log, _lock, _backend, _follower = world
+    await _warmed(world)
+    results, _ = _writer(l3, log, _volume)
+    columns = [name for name in _NAMES if name != "state"]
+    # a request before the last fails: the last is never sent
+    store = _OrderedStore(l3, _volume, fails="https://bucket/va-0.parquet")
+    results.l3_pool = store
+    older, older_rows = _export(store, "https://bucket/va-0.parquet", [_row("VA", 100, 1, "older", _LATER)])
+    newer, newer_rows = _export(store, "https://bucket/va-1.parquet", [_row("VA", 101, 2, "newer", _LATER)])
+    delta = LoadDelta(rows=[older_rows, newer_rows], copy_only_prefixes=[_OLDER_RUN])
+    with pytest.raises(RuntimeError, match="before any row"):
+        await results.load_files([older, newer], columns=columns, constants={"state": "VA"}, connections=2, delta=delta)
+    assert store.events == [("start", older.url)], "the last request, carrying the drop, was never sent"
+    assert all(record.copy_prefixes is None for record in log.records.values())
+    # the last (here the only) request fails after its first file's rows committed
+    failing = _FailingAfterAFileStore(l3, _volume)
+    results.l3_pool = failing
+    failing.contents.update(store.contents)
+    count = log.count
+    with pytest.raises(RuntimeError, match="second file"):
+        await results.load_files([older, newer], columns=columns, constants={"state": "VA"}, delta=delta)
+    ((sent, _),) = failing.loads
+    (record,) = _since(log, count)
+    assert (record.delta_file, record.delta_file_unconfirmed, record.copy_prefixes) == (sent, True, None)
+    keys = read_delta_file_keys(_volume / str(sent), table=_TABLE).keys
+    assert sorted(keys.column("geo_id").to_pylist()) == ["100", "101"], "every key, for the confirm from L3"
+    # run again, replacing what the failed run committed: its last request carries the drop
+    rerun = _Store(l3, _volume)
+    rerun.contents.update(store.contents)
+    results.l3_pool = rerun
+    count = log.count
+    await results.load_files(
+        [older, newer],
+        columns=columns,
+        constants={"state": "VA"},
+        delta=LoadDelta(rows=[older_rows, newer_rows], replaces=[{"state": "VA"}], copy_only_prefixes=[_OLDER_RUN]),
+    )
+    records = _since(log, count)
+    assert [record.copy_prefixes for record in records] == [None, [_OLDER_TEXT]], "the replace's, then the load's"
+    assert {100, 101} <= set(_va_geos(l3.held()))
+
+
+async def test_a_load_naming_a_drop_it_cannot_carry_is_refused_before_anything_is_sent(_volume: Path) -> None:
+    """Flips if a load naming a drop from the copy only sends anything when no request could carry it: a load of no
+    file (its record would name no rows that make the drop obsolete), a prefix off the key's lead, or a scope for a
+    table whose file carries none. The replace it names is not sent either."""
+    world = _world()
+    l3, log, _lock, _backend, _follower = world
+    await _warmed(world)
+    results, store = _writer(l3, log, _volume)
+    file, rows = _export(store, "https://bucket/va.parquet", [_row("VA", 101, 2, "newer", _LATER)])
+    count = log.count
+    for files, delta, match in (
+        ([], LoadDelta(rows=[], replaces=[{"state": "VA"}], copy_only_prefixes=[_OLDER_RUN]), "loads no file"),
+        ([file], LoadDelta(rows=[rows], copy_only_prefixes=[{"geo_id": 100}]), "not a key prefix"),
+        ([file], LoadDelta(rows=[rows], copy_only_prefixes=[_OLDER_RUN], copy_only_scope="VA"), "no delta_scope"),
+    ):
+        with pytest.raises(ValueError, match=match):
+            await results.load_files(
+                files, columns=[name for name in _NAMES if name != "state"], constants={"state": "VA"}, delta=delta
+            )
+    assert store.loads == [] and store.commits == [] and log.count == count
 
 
 # --- a failed load request's file, named unconfirmed (ruling C of 2026-11-23) ------------------------------------------

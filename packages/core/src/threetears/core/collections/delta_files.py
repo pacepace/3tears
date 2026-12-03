@@ -63,6 +63,20 @@ rows its transaction wrote after it. For a table keyed without its state, the fi
 was cleared in, when its writer's caller named one (:data:`_PREFIX_SCOPES_METADATA`, read as
 ``arrow_keys.PREFIX_SCOPE``), as a delete marker carries its state (decision 27).
 
+**A copy-only clear applies after the file's rows** (:attr:`TableDelta.copy_prefixes`, the file's
+:data:`_COPY_ONLY_METADATA`; the owner's decision of 2026-12-03). A writer names key prefixes whose rows every copy and
+the fold drop while L3 keeps them (``CallerTransaction.record_copy_only_prefixes``, ``LoadDelta.copy_only_prefixes``):
+no statement is sent, so L3 still holds every row under them, the commit's own included. One commit can hold two runs
+of one group (a backfill, a model rebuild) and drop the older, which it wrote itself, so such a clear takes out the
+file's own rows under it too: it applies AFTER the file's rows. A clear that deleted from L3 (a key-prefix delete, a
+load's replace, a reset) keeps applying before the rows. Both kinds are in :data:`_PREFIXES_METADATA`, so a reader of
+what a file cleared sees every prefix; :data:`_COPY_ONLY_METADATA` names which of them apply after the rows. Every
+reader of a file's rows answers them as applied (:func:`_applied_rows`): a row or marker under a copy-only clear is
+left out, so "every clear, then the rows" stays exact for every applier (a copy's merge, the fold, the browsers' file
+sets, a rebuilt file), and none of them orders anything itself. The keys reader (:func:`read_delta_file_keys`) names
+every key the file holds, those under a copy-only clear included: a failed load request's file is confirmed from L3 by
+those keys (its record names no drop, so the confirmed file clears none).
+
 **Saved before the commit, under a unique name, atomically.** The file is written under a temporary name in its
 table's directory, flushed to disk, then renamed to its own name, and the directory flushed: a reader that opens the
 name sees the whole file or nothing, never part of one. A crash before the commit leaves a file no committed record
@@ -206,6 +220,17 @@ _PREFIXES_METADATA: Final = b"threetears.delta.prefixes"
 #: The writer knows the scope where it clears (its caller names it, as it names a delete's, decision 27; no row is
 #: read), so the file says it and the reader reads it off the file, nothing more read
 _PREFIX_SCOPES_METADATA: Final = b"threetears.delta.prefix_scopes"
+#: the file's schema metadata, beside :data:`_PREFIXES_METADATA` on a file whose writer dropped key prefixes from the
+#: copy only (:attr:`TableDelta.copy_prefixes`): a JSON list of positions in that list, ascending, each a prefix that
+#: applies AFTER the file's rows (module docstring, "A copy-only clear applies after the file's rows"). Absent when the
+#: file names none: every prefix applies before the rows, as before.
+#:
+#: Why positions in the one list rather than a list of its own: every reader of WHAT a file cleared (the keys reader, a
+#: cut's clears, the browsers' file sets) reads the one list and sees every prefix the file clears with no change, and
+#: only a reader of its rows reads this key (:func:`_applied_rows`). The format's version stays 4: a reader built before
+#: this key applies such a prefix before the file's rows, so it keeps the file's own rows under it; every reader of rows
+#: must be at this version before a writer names one (the CHANGELOG says so)
+_COPY_ONLY_METADATA: Final = b"threetears.delta.copy_only_prefixes"
 #: the file's schema metadata: the format's version
 _FORMAT_METADATA: Final = b"threetears.delta.format"
 #: the file's schema metadata, on a file the writer wrote again from L3 for a failed load request (ruling C of
@@ -503,6 +528,11 @@ class TableDelta:
         as text (``key_text``), for a table keyed without its scope (:attr:`scope_column`); None where none was named.
         Empty while no prefix is cleared. A prefix cleared in two scopes is in :attr:`prefixes` twice, once a scope
         (:data:`_PREFIX_SCOPES_METADATA`)
+    :ivar copy_prefixes: the key prefixes the write dropped from the copy only, as text, each (prefix, scope) once:
+        applied AFTER its rows, whenever named (:meth:`copy_clears`, :data:`_COPY_ONLY_METADATA`); L3 keeps every row
+        under them
+    :ivar copy_prefix_scopes: beside :attr:`copy_prefixes`, one a prefix, the scope its writer named, as
+        :attr:`prefix_scopes` is beside :attr:`prefixes`; empty while none is named
     """
 
     name: str
@@ -515,6 +545,8 @@ class TableDelta:
     scope_column: str | None = None
     state_scope: tuple[str, str] | None = None
     prefix_scopes: tuple[str | None, ...] = ()
+    copy_prefixes: tuple[dict[str, str], ...] = ()
+    copy_prefix_scopes: tuple[str | None, ...] = ()
 
     def named_states(self) -> frozenset[str] | None:
         """every state the delta's rows and delete markers are of, as scopes (``prefix + str(value)``, the form a
@@ -531,7 +563,7 @@ class TableDelta:
         :return: the states, or None
         :rtype: frozenset[str] | None
         """
-        if self.state_scope is None or self.prefixes:
+        if self.state_scope is None or self.prefixes or self.copy_prefixes:
             return None
         column, prefix = self.state_scope
         at = self.key.index(column) if column in self.key else None
@@ -600,6 +632,40 @@ class TableDelta:
             if (named, said) not in zip(self.prefixes, scopes, strict=True):
                 self.prefixes = (*self.prefixes, named)
                 self.prefix_scopes = (*scopes, said)
+
+    def copy_clears(self, prefixes: Sequence[Mapping[str, Any]], *, scope: Any = None) -> None:
+        """add key prefixes the write dropped from the copy only: every copy and the fold take out every row they hold
+        under each AFTER the file's rows apply (the file's own rows under it included), while L3 keeps them all (module
+        docstring, "A copy-only clear applies after the file's rows"); and, for a table keyed without its scope, the
+        scope the writer names them in, as :meth:`clears` takes it.
+
+        Named before or after the write's rows alike: the clear applies after them either way. Each (prefix, scope) is
+        recorded once.
+
+        :param prefixes: each prefix, the leading key columns and their values
+        :ptype prefixes: Sequence[Mapping[str, Any]]
+        :param scope: the scope of every row under them, the value of :attr:`scope_column` in their rows; None for none
+            named
+        :ptype scope: Any
+        :return: nothing
+        :rtype: None
+        :raises ValueError: when a prefix names a column that does not lead the key, or a scope is named for a table
+            whose key names it (or that declares no scope column)
+        """
+        if scope is not None and self.scope_column is None:
+            raise ValueError(
+                f"{self.name}: a copy-only clear named the scope {scope!r}, but the table declares no delta_scope (its "
+                f"key names the scope, or it names none): no prefix of its file would carry it"
+            )
+        said = None if scope is None else key_text(scope)
+        for prefix in prefixes:
+            named = _prefix_text(prefix)
+            if not named or set(named) != set(self.key[: len(named)]):
+                raise ValueError(f"{self.name}: {dict(prefix)} is not a key prefix of {list(self.key)}")
+            scopes = self.copy_prefix_scopes or (None,) * len(self.copy_prefixes)
+            if (named, said) not in zip(self.copy_prefixes, scopes, strict=True):
+                self.copy_prefixes = (*self.copy_prefixes, named)
+                self.copy_prefix_scopes = (*scopes, said)
 
     def clears_table(self) -> None:
         """record that the write cleared the whole table first: a reset (``reset_table``'s marker, ``reset``'s
@@ -759,6 +825,8 @@ class TableDelta:
             recreated_partial=recreated_partial,
             prefix_scopes=self.prefix_scopes,
             scope_column=self.scope_column,
+            copy_prefixes=self.copy_prefixes,
+            copy_prefix_scopes=self.copy_prefix_scopes,
         )
 
 
@@ -919,6 +987,8 @@ def build_file_table(
     recreated_partial: bool = False,
     prefix_scopes: Sequence[str | None] = (),
     scope_column: str | None = None,
+    copy_prefixes: Sequence[Mapping[str, str]] = (),
+    copy_prefix_scopes: Sequence[str | None] = (),
 ) -> Any:
     """a delta file's table from its segments (:meth:`TableDelta.segments`): each typed as the table's columns, its
     rows marked deleted or not and each naming the columns its write set, joined, put in key order (a key's rows in the
@@ -953,6 +1023,13 @@ def build_file_table(
     :ptype prefix_scopes: Sequence[str | None]
     :param scope_column: the table's ``delta_scope`` column, which the scopes are values of; needed when one is named
     :ptype scope_column: str | None
+    :param copy_prefixes: the key prefixes the write dropped from the copy only, as text
+        (:attr:`TableDelta.copy_prefixes`): written after ``prefixes`` in :data:`_PREFIXES_METADATA`, their positions in
+        :data:`_COPY_ONLY_METADATA`, so they apply after the rows
+    :ptype copy_prefixes: Sequence[Mapping[str, str]]
+    :param copy_prefix_scopes: beside ``copy_prefixes``, the scope each was named in as text, or None
+        (:attr:`TableDelta.copy_prefix_scopes`); empty for none named
+    :ptype copy_prefix_scopes: Sequence[str | None]
     :return: the file's table
     :rtype: pyarrow.Table
     :raises ImportError: without pyarrow
@@ -966,6 +1043,19 @@ def build_file_table(
         raise ValueError(f"{name}: a recreate's time must name its zone, not {recreated_at!r}")
     if recreated_partial and recreated_at is None:
         raise ValueError(f"{name}: only a recreated file is marked partial")
+    if copy_prefixes:
+        # one list of every prefix the file clears, the copy-only ones last and named by position (_COPY_ONLY_METADATA)
+        before = len(prefixes)
+        prefix_scopes = [
+            *(prefix_scopes or (None,) * before),
+            *(copy_prefix_scopes or (None,) * len(copy_prefixes)),
+        ]
+        if len(copy_prefix_scopes or copy_prefixes) != len(copy_prefixes):
+            raise ValueError(
+                f"{name}: a copy-only prefix's scope is one a prefix: {len(copy_prefix_scopes)} scopes for "
+                f"{len(copy_prefixes)} prefixes"
+            )
+        prefixes = [*prefixes, *copy_prefixes]
     scoped = any(scope is not None for scope in prefix_scopes)
     if scoped and (len(prefix_scopes) != len(prefixes) or scope_column not in types or scope_column in key):
         raise ValueError(
@@ -1022,6 +1112,8 @@ def build_file_table(
     }
     if scoped:
         metadata[_PREFIX_SCOPES_METADATA] = json.dumps({"column": scope_column, "values": list(prefix_scopes)}).encode()
+    if copy_prefixes:
+        metadata[_COPY_ONLY_METADATA] = json.dumps(list(range(before, len(prefixes)))).encode()
     if confirmed:
         metadata[_CONFIRMED_METADATA] = _CONFIRMED_FROM_L3
     if recreated_at is not None:
@@ -1192,9 +1284,13 @@ class DeltaTable:
     :ivar deleted: per row, whether the write deleted the key
     :ivar written: per row, an index into ``sets``: the columns its write set in a row L3 already held
     :ivar sets: the distinct column sets the rows' writes set
-    :ivar prefixes: the key prefixes the write cleared before them, typed (:func:`file_prefixes`); None for none
+    :ivar prefixes: every key prefix the write cleared, typed (:func:`file_prefixes`), applied before :attr:`rows`;
+        None for none. A copy-only clear among them applies after the file's rows, so :attr:`rows` leaves out every
+        row and marker under one (:func:`_applied_rows`): applying the prefixes first is then exact
     :ivar confirmed: the writer wrote it again from L3 for a failed load request's keys (:data:`_CONFIRMED_METADATA`)
     :ivar ordered: its writer wrote it in the table's key order, each key once (:data:`ORDERED_METADATA`)
+    :ivar copy_only_rows: the file's rows and markers under a copy-only clear, left out of :attr:`rows`: the file's
+        bytes hold them, so it is never applied as it is (:meth:`whole_rows`) while any is
     """
 
     table: str
@@ -1207,10 +1303,12 @@ class DeltaTable:
     prefixes: Any = None
     confirmed: bool = False
     ordered: bool = False
+    copy_only_rows: int = 0
 
     def whole_rows(self, columns: Collection[str]) -> bool:
         """whether applying this file leaves each key it holds exactly its row here, whatever a copy held of it: in key
-        order each key once, no delete marker, every one of ``columns`` in the file, and every row's write set every
+        order each key once, no delete marker, no row under a copy-only clear, every one of ``columns`` in the file, and
+        every row's write set every
         one of them (a held row keeps nothing). Such a file is applied as it is, by its rows, no held row read and no merge
         (``copy_key_work.as_is_of``).
 
@@ -1219,7 +1317,8 @@ class DeltaTable:
         :return: whether it is
         :rtype: bool
         """
-        if not self.ordered or not self.rows.num_rows or bool(pc.any(self.deleted).as_py()):
+        if self.copy_only_rows or not self.ordered or not self.rows.num_rows or bool(pc.any(self.deleted).as_py()):
+            # a file whose bytes hold rows a copy-only clear takes out is never staged by its name as it is
             return False
         if not frozenset(columns) <= frozenset(self.rows.column_names):
             return False
@@ -1234,7 +1333,9 @@ class DeltaKeys:
 
     :ivar key: the table's key columns, in key order
     :ivar keys: one row a key, each key column's values as text (``key_text``), named as the key's columns
-    :ivar prefixes: the key prefixes it clears before its rows, as text
+    :ivar prefixes: every key prefix it clears, as text: before its rows, and its copy-only clears after them
+        (:data:`_COPY_ONLY_METADATA`). :attr:`keys` names every key the file holds, those under a copy-only clear too
+        (a failed load request's file is confirmed from L3 by them)
     :ivar table: the table the file holds rows of
     :ivar confirmed: the writer wrote it again from L3 for a failed load request's keys (:data:`_CONFIRMED_METADATA`):
         a record naming it unconfirmed may be applied from it
@@ -1309,7 +1410,9 @@ def _checked_metadata(path: Path, metadata: Mapping[bytes, bytes], table: str | 
 
 
 def file_prefixes(schema: Any, scope_column: str | None = None) -> Any:
-    """the key prefixes a delta file clears before its rows (:data:`_PREFIXES_METADATA`), typed: one table of the
+    """every key prefix a delta file clears (:data:`_PREFIXES_METADATA`): before its rows, and its copy-only clears
+    (:data:`_COPY_ONLY_METADATA`) after them, which a reader of its rows applies first as well since it reads the rows
+    as applied (:func:`_applied_rows`). Typed: one table of the
     declared ``arrow_keys.prefix_table_schema`` (each key column typed as the file's ``schema`` holds it, null past the
     prefix's width, then ``arrow_keys.PREFIX_WIDTH``), one row a prefix in the order the file names them; the empty
     prefix (a reset's clear) is width 0. No row when it clears none. Blocking and CPU a prefix (a few a file): the
@@ -1371,6 +1474,60 @@ def file_prefixes(schema: Any, scope_column: str | None = None) -> Any:
     return pa.Table.from_arrays(
         [*columns[: len(key)], pa.array(widths, pa.int32()), *columns[len(key) :]], schema=declared
     )
+
+
+def _copy_only_positions(metadata: Mapping[bytes, bytes], count: int) -> list[int]:
+    """the positions, among a file's ``count`` cleared prefixes, of those that apply after its rows: the copy-only
+    clears (:data:`_COPY_ONLY_METADATA`); empty for a file naming none.
+
+    :raises DeltaFileUnreadableError: when they are not ascending positions among the prefixes
+    """
+    said = metadata.get(_COPY_ONLY_METADATA)
+    if said is None:
+        return []
+    positions = json.loads(said)
+    if (
+        not isinstance(positions, list)
+        or any(not isinstance(at, int) or isinstance(at, bool) or not 0 <= at < count for at in positions)
+        or positions != sorted(set(positions))
+    ):
+        raise DeltaFileUnreadableError(f"the copy-only clears {positions!r} are not positions among {count} prefixes")
+    return positions
+
+
+def _applied_rows(rows: Any) -> tuple[Any, int]:
+    """a delta file's rows and markers as a reader applies them: each under a prefix the file clears after its rows (a
+    copy-only clear, :data:`_COPY_ONLY_METADATA`) left out, since that clear takes it out again; and how many were.
+    Every other row kept, in its order, the table's metadata kept. One pass over the file's key columns, only when the
+    file names a copy-only clear (a hash lookup a prefix width, :func:`_under_prefix_table`); a file naming none is
+    handed back as it is, nothing read.
+
+    Why here, once (the owner's decision of 2026-12-03, module docstring): a file's every clear then applies before
+    its rows for every reader, so a copy's merge, the fold, a cut's moved keys and a rebuilt file stay exact, none
+    ordering anything itself.
+
+    :param rows: the file's table (or a projection holding its key columns), its schema's metadata the file's
+    :ptype rows: pyarrow.Table
+    :return: the rows applied, and how many were left out
+    :rtype: tuple[pyarrow.Table, int]
+    :raises DeltaFileUnreadableError: when the metadata's copy-only positions are not positions among its prefixes
+    :raises KeyError: when the metadata names no key or no prefixes (raised as unreadable by :func:`_decoding`)
+    """
+    metadata = rows.schema.metadata or {}
+    if _COPY_ONLY_METADATA not in metadata or not rows.num_rows:
+        return rows, 0
+    prefixes = file_prefixes(rows.schema)
+    after = _copy_only_positions(metadata, prefixes.num_rows)
+    if not after:
+        return rows, 0
+    key = list(json.loads(metadata[_KEY_METADATA]))
+    # both sides in one spelling (_text_column of the file's own typed columns): the prefixes are typed as the file's
+    columns = {column: _text_column(rows.column(column)) for column in key}
+    under = _under_prefix_table(columns, rows.num_rows, prefixes.take(pa.array(after, pa.int64())))
+    dropped = int(np.count_nonzero(under))
+    if not dropped:
+        return rows, 0
+    return rows.filter(pa.array(~under)), dropped
 
 
 def _prefix_scopes(metadata: Mapping[bytes, bytes], count: int, scope_column: Any) -> Any:
@@ -1723,6 +1880,8 @@ def read_delta_table(path: Path, *, table: str | None = None) -> DeltaTable:
         sets = tuple(frozenset(columns) for columns in json.loads(metadata[_WRITTEN_METADATA]))
         prefixes = file_prefixes(read.schema)
         key = tuple(json.loads(metadata[_KEY_METADATA]))
+        # as applied: a row under a copy-only clear left out, so every clear applies before the rows here
+        read, left_out = _applied_rows(read)
         written = read.column(_WRITTEN_COLUMN)
         deleted = read.column(_DELETED_COLUMN)
         if read.num_rows:
@@ -1744,6 +1903,7 @@ def read_delta_table(path: Path, *, table: str | None = None) -> DeltaTable:
         prefixes=prefixes,
         confirmed=confirmed,
         ordered=ordered,
+        copy_only_rows=left_out,
     )
 
 
@@ -1828,8 +1988,10 @@ class DeltaKeyRows:
         else the table's ``delta_scope`` column (decision 27); None when the caller asked for none
     :ivar rows: one row per row and delete marker of the file, in the file's order (key order from 0.96.2, a key's in
         the order written; so a key's last row is its last word): the key columns and :attr:`state_column` typed as the
-        file holds them, then :data:`_DELETED_COLUMN`; zero-copy off the file's mapped pages where it is uncompressed
-    :ivar prefixes: the key prefixes the write cleared before its rows, typed (:func:`file_prefixes`, the declared
+        file holds them, then :data:`_DELETED_COLUMN`; zero-copy off the file's mapped pages where it is uncompressed.
+        A row under a copy-only clear (:data:`_COPY_ONLY_METADATA`, which applies after the file's rows) is left out:
+        the clear takes it out
+    :ivar prefixes: every key prefix the write cleared, typed (:func:`file_prefixes`, the declared
         ``arrow_keys.prefix_table_schema``): one row a prefix in the file's order, each key column typed as
         :attr:`rows` holds it (null past the prefix's width), then ``arrow_keys.PREFIX_WIDTH`` (``int32``: how many
         leading key columns it names; 0 the empty prefix, every row of the table); no row when it clears none. For a
@@ -1927,6 +2089,8 @@ def read_delta_key_rows(path: Path, *, state_column: str | None, table: str | No
         options = pa_ipc.IpcReadOptions(included_fields=sorted(schema.get_field_index(column) for column in wanted))
         rows = pa_ipc.open_file(pa.BufferReader(body), options=options).read_all().select(wanted)
         rows.validate(full=True)
+        # as applied: a row under a copy-only clear left out, so the clears, then these rows, are exact
+        rows, _left_out = _applied_rows(rows.replace_schema_metadata(metadata))
         if stateless:
             assert state_column is not None  # noqa: S101 -- stateless says so
             # placed where an ordinary file holds it (before the delete flag), every value null: no state is known
@@ -2701,14 +2865,31 @@ class LoadDelta:
         a parquet file pyarrow reads (the export file itself, fetched); the load's constants are added to each
     :ivar replaces: the key prefixes the load replaces, each the leading key columns and their values: every row L3
         holds under them is deleted first, in a transaction of its own whose delta file names them (decision 23)
+    :ivar copy_only_prefixes: key prefixes whose rows every copy and the fold drop while L3 keeps them (the owner's
+        decision of 2026-12-03: the runs the load's rows make obsolete), each the leading key columns and their values.
+        No statement is sent for them. They ride the load's LAST request: its delta file names them as clears applied
+        after its rows (the load's own rows under them dropped too: a load holding two runs of one group drops the
+        older), and its record names them (``EpochChange.copy_prefixes``) beside the load's reach, only once every
+        request before it and its own transactions committed (``SchemaBackedCollection.load_files``)
+    :ivar copy_only_scope: for a table keyed without its scope (``TableSchema.delta_scope``), the scope of every row
+        under :attr:`copy_only_prefixes`, as ``CallerTransaction.record_copy_only_prefixes(scope=)`` takes it; None for
+        none named
     """
 
     rows: Sequence[Any]
     replaces: Sequence[Mapping[str, Any]] = ()
+    copy_only_prefixes: Sequence[Mapping[str, Any]] = ()
+    copy_only_scope: Any = None
 
     @classmethod
     def from_read(
-        cls, rows: Any, file_rows: Sequence[int | None], *, replaces: Sequence[Mapping[str, Any]] = ()
+        cls,
+        rows: Any,
+        file_rows: Sequence[int | None],
+        *,
+        replaces: Sequence[Mapping[str, Any]] = (),
+        copy_only_prefixes: Sequence[Mapping[str, Any]] = (),
+        copy_only_scope: Any = None,
     ) -> LoadDelta:
         """the delta of a load whose files the caller read as one table: ``rows`` cut into one table a file by the
         rows each file's manifest counts, in the files' order (the order the load hands them over in).
@@ -2724,6 +2905,10 @@ class LoadDelta:
         :ptype file_rows: Sequence[int | None]
         :param replaces: the key prefixes the load replaces (:attr:`replaces`)
         :ptype replaces: Sequence[Mapping[str, Any]]
+        :param copy_only_prefixes: the key prefixes the load drops from the copy only (:attr:`copy_only_prefixes`)
+        :ptype copy_only_prefixes: Sequence[Mapping[str, Any]]
+        :param copy_only_scope: their scope (:attr:`copy_only_scope`)
+        :ptype copy_only_scope: Any
         :return: the delta, one table a file
         :rtype: LoadDelta
         :raises ValueError: when a file's count is unknown or negative, or the counts do not add up to the rows read:
@@ -2740,7 +2925,7 @@ class LoadDelta:
             at += count
         if at != rows.num_rows:
             raise ValueError(f"a load's files count {at} rows, where {rows.num_rows} were read")
-        return cls(rows=cut, replaces=replaces)
+        return cls(rows=cut, replaces=replaces, copy_only_prefixes=copy_only_prefixes, copy_only_scope=copy_only_scope)
 
 
 def _load_delta_rows(given: Sequence[Any], counts: Sequence[int], constants: Mapping[str, Any]) -> Any:

@@ -916,6 +916,36 @@ async def test_a_prefix_naming_the_cuts_scope_is_written_with_the_rows_under_it_
         assert _files(volume, cut, "md") == [] and _files(volume, cut, "d") == []
 
 
+async def test_a_commit_of_two_runs_dropping_the_older_from_the_copy_only_writes_the_newer_and_the_drop(
+    pool: SharedArrowPool, lists: ProcessWorkers, volume: _Volume, copy: _Copy, night_parts: dict[str, pa.Table]
+) -> None:
+    """Flips if a commit that wrote two runs of one group into VA and dropped the older from the copy only (the drop
+    applies after the commit's rows: the owner's decision of 2026-12-03) gives VA's cut anything but the newer run's
+    row and the older run's clear, or the version applied by 3tears' own merge is not exactly VA's rows in the copy
+    that dropped it: the night's VA rows and the newer run's."""
+    va = night_parts["VA"]
+    older, newer_geo = 1_000_000_000 + _VA, 1_000_000_000 + _VA + len(_SCOPES)
+    added = va.slice(0, 1).set_column(1, "geo_id", pa.array([newer_geo], pa.int64()))
+    newer_va = _marked(pa.concat_tables([va, added]), _RULES[_RESULTS].key)
+    newer = copy.publish(
+        {_RESULTS: Parts(_order_said(_RESULTS_SCHEMA, _RULES[_RESULTS].key), {**night_parts, "VA": newer_va})},
+        base=copy.version,
+    )
+    spec = _spec("VA", full_share=1e-9)
+    writer = volume.writer()
+    await _full_of(writer, spec, {_RESULTS: va}, volume.start)
+    two_runs = _results_delta([("VA", older), ("VA", newer_geo)])
+    two_runs.copy_clears([{_SCOPE: "VA", "geo_id": older}])
+    volume.commit(_RESULTS, two_runs)
+    done = await _pass(pool, lists, volume, copy, newer, spec)
+    record = _written(done)
+    assert done.write is not None
+    assert done.write.costs.prefixes_written == 1 and done.write.costs.rows_written == 1, "the drop and the newer row"
+    applied = _applied(volume, spec, record)[_RESULTS]
+    assert _same_rows(applied, _as_files(spec, _RESULTS, newer_va), _RULES[_RESULTS].key)
+    assert older not in applied["geo_id"].to_pylist()
+
+
 async def test_a_prefix_naming_no_scope_reaches_every_scope_cut_and_the_unscoped_and_applies_exactly(
     pool: SharedArrowPool, lists: ProcessWorkers, volume: _Volume, copy: _Copy, night_parts: dict[str, pa.Table]
 ) -> None:

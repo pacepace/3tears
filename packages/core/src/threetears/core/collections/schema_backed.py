@@ -127,10 +127,12 @@ from threetears.core.tenancy import TENANCY_UNDECLARED, Tenancy
 from threetears.core.collections.generation import WRITE_GENERATION_UNDECLARED, WriteGenerationDeclaration
 from threetears.core.collections.caller_transaction import CallerTransaction, save_delta_files
 from threetears.core.backends.broker_generation import (
+    CopyPrefixesEntry,
     collecting_advanced_generations,
     collecting_load_answers,
     committed_generations_record,
     named_delta_files,
+    naming_copy_prefixes,
     naming_delta_files,
     naming_unconfirmed_delta_files,
     reply_generations_since,
@@ -4446,6 +4448,21 @@ class SchemaBackedCollection(BaseCollection[EntityT], Generic[EntityT]):
         request that fails stops the others (cancelled, then awaited, so none is left running), and the drop and the
         advance happen once, before the failure reaches the caller.
 
+        **Rows dropped from the copy only** (``delta.copy_only_prefixes``; the owner's decision of 2026-12-03): the key
+        prefixes the load's rows make obsolete (an older run of a group the load writes again), which every copy and the
+        fold drop while L3 keeps them. No statement is sent for them. They ride the load's LAST request and nothing
+        else: its delta file names them as clears applied after its rows (so a load holding two runs of one group drops
+        the older, which it wrote itself), and its record names them (``EpochChange.copy_prefixes``) beside the load's
+        reach; on the hub's broker that request carries them (``COPY_PREFIXES_FIELD``). The last request is sent only
+        once every other request committed (over several connections, the others side by side first, then it alone),
+        so the drops never apply before every row of the load is in. A load that fails part way never applies them:
+        a request before the last that fails stops the load before the last is sent, and the last failing part way is
+        recorded naming its file unconfirmed, which names no copy prefix (its file is confirmed from L3 by its keys,
+        clearing none). Running the load again (its ``replaces`` deleting what the failed run committed) carries them
+        again on its own last request, so they are never lost. Checked before anything is sent: a load of no file
+        naming them is refused (its record would name no rows that make them obsolete), as is a prefix off the key's
+        lead or a scope for a table that carries none.
+
         **A reload is analysed** (``reload=True``, said only by a caller refilling a table it emptied with
         :meth:`reset`, or a new one): after its last request, a load of :data:`ANALYZE_AFTER_ROWS` rows or more has
         its store refresh the table's planner statistics (:class:`~threetears.core.backends.protocol.AnalyzingStore`),
@@ -4545,6 +4562,8 @@ class SchemaBackedCollection(BaseCollection[EntityT], Generic[EntityT]):
                 f"{type(self).__name__}.load_files: {self.table_name} defers its L3 writes, and a buffered row "
                 f"would land among the loaded ones"
             )
+        # the prefixes the load drops from the copy only, as text, each once: checked before anything is sent
+        dropped = self._load_drops(delta, files)
         if delta is not None and delta.replaces:
             await self._delete_replaced(store, delta.replaces, on_commit, write_version=write_version, lane=lane)
         if not files:
@@ -4560,6 +4579,8 @@ class SchemaBackedCollection(BaseCollection[EntityT], Generic[EntityT]):
             # writer's last_epoch (ScopeEpochs.begin), so the load's rows sort above that writer's
             constants = {**(constants or {}), EPOCH_COLUMN: next_epoch()}
         reach = WholeReach(prefixes=tuple(self._load_reach(constants or {}, prefixes)))
+        # the reach of the load's last request: its record names the drops beside it (EpochChange.copy_prefixes)
+        carried = WholeReach(prefixes=reach.prefixes, copy_prefixes=dropped) if dropped else reach
         per_transaction = self.LOAD_ROWS_PER_TRANSACTION if rows_per_transaction is None else rows_per_transaction
         bound = self.LOAD_TIMEOUT_MS if timeout_ms is None else timeout_ms
         # refused here, before anything is sent: only a single file too long for one reply
@@ -4575,11 +4596,24 @@ class SchemaBackedCollection(BaseCollection[EntityT], Generic[EntityT]):
         # each file's rows the caller gave, by the file: a request's delta file holds its files' rows alone
         given = {id(file): rows for file, rows in zip(files, delta.rows, strict=True)} if delta is not None else {}
 
-        async def one(request: Sequence[LoadFile]) -> int:
+        async def one(request: Sequence[LoadFile], *, carries: bool = False) -> int:
             async with slots:
                 named: dict[str, str] = {}
                 if delta is not None:
-                    named = await self._save_load_delta(request, given, constants or {}, write_version)
+                    named = await self._save_load_delta(
+                        request, given, constants or {}, write_version, drops=delta if carries else None
+                    )
+                # the load's last request names its drops to the broker (COPY_PREFIXES_FIELD); every other names none
+                naming = (
+                    {
+                        self.table_name: CopyPrefixesEntry(
+                            copy=[dict(prefix) for prefix in dropped],
+                            reach=[dict(prefix) for prefix in reach.prefixes],
+                        )
+                    }
+                    if carries
+                    else {}
+                )
                 # the generations the request's commit wrote, learned as a CallerTransaction learns its own: from the
                 # broker's reply on a pod, from this process's advance on a direct pool
                 before = committed_generations_record()
@@ -4592,6 +4626,7 @@ class SchemaBackedCollection(BaseCollection[EntityT], Generic[EntityT]):
                 try:
                     with (
                         naming_delta_files(named),
+                        naming_copy_prefixes(naming),
                         collecting_advanced_generations(advanced),
                         collecting_load_answers(answers),
                     ):
@@ -4608,7 +4643,9 @@ class SchemaBackedCollection(BaseCollection[EntityT], Generic[EntityT]):
                             )
                         except (Exception, asyncio.CancelledError) as exc:
                             if named:
-                                # kept (named by an unconfirmed record), or an orphan for the sweep
+                                # kept (named by an unconfirmed record), or an orphan for the sweep. Settled by the
+                                # load's own reach: a request that failed names no drop (EpochChange refuses one beside
+                                # an unconfirmed file), so its drops never apply without its rows
                                 landed = await self._after_failed_request(named, reach, answers, exc)
                             raise
                         if delta is not None:
@@ -4616,7 +4653,7 @@ class SchemaBackedCollection(BaseCollection[EntityT], Generic[EntityT]):
                             # would hand a copy rows L3 does not hold yet, or never will once that request fails
                             await self._drop_and_advance(
                                 "loaded from files",
-                                reach=reach,
+                                reach=carried if carries else reach,
                                 committed_before=before,
                                 rows=result.row_count,
                                 requests=1,
@@ -4633,11 +4670,16 @@ class SchemaBackedCollection(BaseCollection[EntityT], Generic[EntityT]):
             return result.row_count
 
         try:
+            # the drops ride the last request alone, sent once every other one committed
+            last = len(requests) - 1 if dropped else -1
             if connections == 1:
-                for request in requests:
-                    written += await one(request)
+                for at, request in enumerate(requests):
+                    written += await one(request, carries=at == last)
             else:
-                written = sum(await _all_or_first_failure([one(request) for request in requests]))
+                others = requests[:last] if dropped else requests
+                written = sum(await _all_or_first_failure([one(request) for request in others]))
+                if dropped:
+                    written += await one(requests[last], carries=True)
         except (Exception, asyncio.CancelledError) as exc:
             # the load commits as it goes: the requests and transactions before a failure stay
             # committed, and a reply lost or timed out may follow a load the broker finished. A table that opts in to
@@ -4829,12 +4871,44 @@ class SchemaBackedCollection(BaseCollection[EntityT], Generic[EntityT]):
         if on_commit is not None and transaction.delta_files:
             _hand_commit(on_commit, transaction.delta_files, transaction.committed_generations)
 
+    def _load_drops(self, delta: LoadDelta | None, files: Sequence[LoadFile]) -> tuple[dict[str, str], ...]:
+        """the key prefixes a load drops from the copy only (``LoadDelta.copy_only_prefixes``), as text, each once, as
+        its last request's record names them; checked before anything is sent, as its file takes them.
+
+        :param delta: the load's delta
+        :ptype delta: LoadDelta | None
+        :param files: the load's files
+        :ptype files: Sequence[LoadFile]
+        :return: the prefixes; empty for none
+        :rtype: tuple[dict[str, str], ...]
+        :raises ValueError: when the load loads no file (no request's record would carry them, nor name rows that make
+            them obsolete), a prefix does not lead the key, or a scope is named for a table whose file carries none
+        """
+        if delta is None or not delta.copy_only_prefixes:
+            return ()
+        if not files:
+            raise ValueError(
+                f"{type(self).__name__}.load_files: {self.table_name}: the load drops key prefixes from the copy only "
+                f"and loads no file; name them on the load whose rows make them obsolete, whose last request carries "
+                f"them"
+            )
+        # refused here as the last request's file would refuse them: off the key's lead, a scope the table lacks
+        self.table_delta().copy_clears(delta.copy_only_prefixes, scope=delta.copy_only_scope)
+        named: list[dict[str, str]] = []
+        for prefix in delta.copy_only_prefixes:
+            text = self.key_prefix_of(prefix)
+            if text not in named:
+                named.append(text)
+        return tuple(named)
+
     async def _save_load_delta(
         self,
         request: Sequence[LoadFile],
         given: Mapping[int, Any],
         constants: Mapping[str, Any],
         write_version: int | None,
+        *,
+        drops: LoadDelta | None = None,
     ) -> dict[str, str]:
         """save one request's delta file before the request is sent: its files' rows the caller gave, with the load's
         constants, written as a copy writes them (inserted, never merged onto a row held).
@@ -4847,6 +4921,9 @@ class SchemaBackedCollection(BaseCollection[EntityT], Generic[EntityT]):
         :ptype constants: Mapping[str, Any]
         :param write_version: the load's write version, naming the file (:meth:`load_files`)
         :ptype write_version: int | None
+        :param drops: on the load's last request, its delta: the file names its copy-only prefixes
+            (``LoadDelta.copy_only_prefixes``) as clears applied after the rows; None on every other request
+        :ptype drops: LoadDelta | None
         :return: the table -> its file's name
         :rtype: dict[str, str]
         :raises ValueError: when a file's rows given are not as many as it holds
@@ -4855,6 +4932,9 @@ class SchemaBackedCollection(BaseCollection[EntityT], Generic[EntityT]):
         table_delta = self.table_delta()
         # joined, typed, checked against the files' counts and saved in the worker process the save runs in
         table_delta.load([given[id(file)] for file in request], [file.rows for file in request], constants)
+        if drops is not None:
+            # applied after the request's rows, its own under them too: no statement, L3 keeps them
+            table_delta.copy_clears(drops.copy_only_prefixes, scope=drops.copy_only_scope)
         return await save_delta_files({self.table_name: table_delta}, version=write_version)
 
     def _key_columns(self) -> tuple[str, ...]:

@@ -227,6 +227,14 @@ def named_delta_files() -> dict[str, str]:
 #: (``EpochChange.copy_prefixes``), and the commit's delta file of the table, as for any commit. Keyed writes of the
 #: table in the same session are admitted beside them: nothing was deleted. A table named here is never recorded by
 #: its rows. The hub imports this name, and reads the field with :func:`read_copy_prefixes`.
+#:
+#: **Also on ``l3.load_files``** (and its lane subject), beside :data:`DELTA_FILES_FIELD`, on the LAST request of a load
+#: alone (``SchemaBackedCollection.load_files`` with ``LoadDelta.copy_only_prefixes``), the same shape: ``reach`` is the
+#: load's ``key_prefixes``. The broker runs no statement for the ``copy`` prefixes and records the request as ever (one
+#: whole-table record, ``prefixes`` its ``key_prefixes``, the request's delta file) with ``copy_prefixes`` exactly
+#: ``copy``, ONLY when every transaction of the request committed: a request that failed part way is recorded naming
+#: its file unconfirmed and no copy prefix (``EpochChange`` refuses both together), so a drop never applies without
+#: the rows that justify it, and the load's rerun carries it again on its own last request
 COPY_PREFIXES_FIELD: Final = "copy_prefixes"
 
 

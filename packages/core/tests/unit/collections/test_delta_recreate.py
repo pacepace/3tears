@@ -29,7 +29,7 @@ from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from types import SimpleNamespace
-from typing import Any
+from typing import Any, Final
 
 import pytest
 from sqlalchemy import BigInteger, Column as SaColumn, DateTime, MetaData, String, Table
@@ -820,6 +820,76 @@ async def test_a_lost_file_of_a_drop_from_the_copy_only_is_rebuilt_clearing_it_a
     assert sorted(prefix["state"] for prefix in recreated.prefixes) == ["IL", "VA"], "the drop cleared again"
     assert {change.row["state"] for change in recreated.changes} == {"IL"}, "no VA row brought back"
     assert _held_states(world) == ["IL"], "the copy keeps no VA row"
+    assert world.copy_l3.statements == 0
+    assert await world.recreator.recreate(_RESULTS, name, epoch) == "present"
+
+
+#: one group's two runs in one commit (a backfill, a model rebuild): IL's older run at geo 100, its newer at geo 101
+_OLDER: Final = {"state": "IL", "geo_id": "100"}
+_NEWER: Final = {"state": "IL", "geo_id": "101"}
+
+
+def _two_runs(world: _World, volume: Path) -> tuple[str, str]:
+    """the loader's shape of the owner's decision of 2026-12-03: one commit writes two runs of one group and drops the
+    older from the copy only, its own row of it included (the clear after the rows); L3 keeps both. Its record is
+    whole-table by its writes' reach in the drop's shape, the drop named apart."""
+    rows = [_row("IL", 100, 1, "older"), _row("IL", 101, 2, "newer")]
+    world.db.insert(_RESULTS, rows)
+    delta = TableDelta(name=_RESULTS, types=_TYPES, key=_KEY)
+    delta.rows(rows, list(_NAMES))
+    delta.copy_clears([_OLDER])
+    name = write_delta_file(volume, delta, "two-runs")
+    epoch = world.log.copy_dropped(_RESULTS, [_OLDER, _NEWER], [_OLDER], name)
+    world.lock.commit("state:IL")
+    return name, epoch
+
+
+def _il_geos(world: _World) -> list[int]:
+    return sorted(row[1] for row in _copy(world.backend, _RESULTS) if row[0] == "IL")
+
+
+async def test_a_copy_keeps_only_the_newer_of_two_runs_one_commit_wrote_and_dropped_the_older_of(_volume: Path) -> None:
+    """Flips if a copy following a commit that wrote two runs of one group and dropped the older from the copy only
+    keeps the older run's row (the commit's own: the drop applies after the commit's rows), loses the newer, or reads
+    L3 for either, though L3 keeps both."""
+    world = _world()
+    await _warmed(world)
+    _two_runs(world, _volume)
+    assert await world.follower.catch_up()
+    assert _il_geos(world) == [0, 1, 2, 3, 4, 101], "the older run dropped, the newer and the rest of IL kept"
+    assert world.copy_l3.statements == 0
+    assert {row[1] for row in world.db.held(_RESULTS) if row[0] == "IL"} >= {100, 101}, "L3 keeps both runs"
+
+
+async def test_a_lost_file_of_two_runs_and_a_drop_is_rebuilt_reading_nothing_under_the_drop_with_the_same_rows(
+    _volume: Path,
+) -> None:
+    """Flips if the writer, rebuilding from L3 the lost file of a commit that wrote two runs and dropped the older from
+    the copy only, reads L3 under the drop (its reach names the older run: a read would bring it back into every copy),
+    leaves the drop out, or ends the copy with other rows than the original file gives it: the newer run alone."""
+    world = _world()
+    await _warmed(world)
+    name, epoch = _two_runs(world, _volume)
+    (_volume / name).unlink()
+    writer_l3 = _RecordingL3(world.db)
+    recreator = DeltaRecreator(_tables(), writer_l3, world.log, recovery=world.recovery, page_size=50)
+    async with serving_recreates(world.bus, _KEY_OF, recreator):
+        await world.follower.catch_up()
+        await asyncio.wait_for(_until(lambda: not world.follower.status().waiting_for_file), timeout=5)
+        assert await world.follower.catch_up()
+    assert writer_l3.sent, "the newer run's reach was read"
+    sent = [
+        value
+        for _, params in writer_l3.sent
+        for param in params
+        for value in (param if isinstance(param, (list, tuple)) else (param,))
+    ]
+    assert "101" in map(str, sent), "the newer run read by its own prefix"
+    assert "100" not in map(str, sent), "nothing read under the drop"
+    recreated = read_delta_file(_volume / name, table=_RESULTS)
+    assert {change.row["geo_id"] for change in recreated.changes} == {101}, "the older run is no row of it"
+    assert _OLDER in [dict(prefix) for prefix in recreated.prefixes], "the drop cleared again"
+    assert _il_geos(world) == [0, 1, 2, 3, 4, 101], "the same rows as the original file gives"
     assert world.copy_l3.statements == 0
     assert await world.recreator.recreate(_RESULTS, name, epoch) == "present"
 

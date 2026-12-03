@@ -6,6 +6,57 @@ packages (bumped in lock-step).
 
 ## Unreleased
 
+### core, epoch: a copy-only clear applies after the commit's rows; a bulk load carries copy-only drops
+
+**Changed** (the owner's decision of 2026-12-03): one load can hold two runs of one group (a backfill, a model
+rebuild), so a commit must be able to drop an older unit it wrote itself. A key prefix dropped from the copy only now
+applies AFTER the commit's rows, everywhere a file is applied: a copy's merge, the fold, a cut's moved keys and file
+set, and a file rebuilt from L3. A clear that deleted from L3 (a key-prefix delete, a load's replace, a reset) still
+applies before the rows.
+
+- The delta file says which clears apply after its rows: they stay in `threetears.delta.prefixes` (every reader of what
+  a file cleared sees them as before), and a new metadata key, `threetears.delta.copy_only_prefixes`, lists their
+  positions in it. The format stays 4. The browser-facing file-set format and the shared vectors
+  `file_set_clears_vectors` are unchanged.
+- Every reader of a file's rows answers them as applied: a row or delete marker under a copy-only clear is left out
+  (`read_delta_table`, `read_delta_key_rows`, the fold's own read), so "every clear, then the rows" stays exact and no
+  applier orders anything itself. `DeltaTable.copy_only_rows` counts the rows left out; such a file is never staged
+  by its name as it is (`DeltaTable.whole_rows` is false), and the fold never names it as a part. `read_delta_file_keys`
+  still names every key the file holds: a failed load request's file is confirmed from L3 by them.
+- `TableDelta.copy_clears(prefixes, *, scope=None)` records them (`TableDelta.copy_prefixes`,
+  `TableDelta.copy_prefix_scopes`); `build_file_table` takes `copy_prefixes=` and `copy_prefix_scopes=`.
+- `CallerTransaction.record_copy_only_prefixes` may now be called before or after the table's rows: the refusal of a
+  prefix named after the rows is lifted. Kept: a table not opted in to delta files, a prefix off the key's lead, a scope
+  for a table whose file carries none, a cleanup transaction, and a commit that writes nothing of the table.
+- `DeltaRecreator` rebuilding a lost file clears the drops after its rows and reads nothing under them: a reach prefix
+  under a drop is not read, nor a record's key under one. A reach prefix wider than a drop (a load naming its state)
+  is read as before, and its rows under the drop are left out where the file is read.
+
+**New:** a bulk load carries copy-only drops: `LoadDelta(rows, replaces=(), copy_only_prefixes=(),
+copy_only_scope=None)` and `LoadDelta.from_read(..., copy_only_prefixes=, copy_only_scope=)`, passed to
+`SchemaBackedCollection.load_files(..., delta=)`. No statement is sent for them. They ride the load's LAST request
+alone: its delta file names them as clears after its rows, and its record names them (`EpochChange.copy_prefixes`)
+beside the load's reach. The last request is sent only once every other request committed (over several
+connections, the others side by side first, then it alone). A load that fails part way never applies them: a request
+before the last failing stops the load before the last is sent, and the last failing part way is recorded naming its
+file unconfirmed, which names no copy prefix. Running the load again carries them again on its own last request.
+Refused before anything is sent: a load of no file naming them, a prefix off the key's lead, a scope for a table that
+carries none. On a pod the last `l3.load_files` request (and its lane subject) carries `COPY_PREFIXES_FIELD`
+(`"copy_prefixes"`) beside `DELTA_FILES_FIELD`, the same `CopyPrefixesEntry` shape (`copy`, `reach`: `reach` is the
+load's `key_prefixes`). Measured at night size (1,000,000 rows across 51 scopes, a load of 5 keys plus one race
+dropped): 1 load request and no other L3 call, 1 file and 5 key rows read, 1 list block read, 1 cut takes the drop.
+
+**Consumers (reports):** the loader names the runs a load makes obsolete with `LoadDelta(copy_only_prefixes=...,
+copy_only_scope=...)` on the load that writes the newer rows, or with `record_copy_only_prefixes` before or after its
+rows in a transaction. **Consumers (the hub):** the broker reads `COPY_PREFIXES_FIELD` off an `l3.load_files` request
+(`read_copy_prefixes`) and, only when every transaction of the request committed, names the entry's `copy` as the
+request's record's `copy_prefixes` beside its `key_prefixes` and its delta file; a request that failed part way is
+recorded unconfirmed, naming none. It runs no statement for them.
+
+**Upgrade:** every reader of delta files' rows (pods, the reports' browser-delta maker) must run this 3tears before a
+writer names a copy-only drop: an older reader applies such a clear before the file's rows, so it keeps the commit's
+own rows under it. A file naming none reads exactly as before.
+
 ### core: the first checkpoint after a start that read L3 whole holds the derived tables
 
 **Fixed:** after a start not wholly from a checkpoint (no checkpoint, a table left out of it, or a start from the
