@@ -91,6 +91,15 @@ older than 0.96.1 reads it as an ask for the table's full and answers ``present`
 folds a state only once its changes reach half its part, so the full such a copy waited for never came (cobalt prod,
 2026-12-01: lsf_county_projections past the cap at 539,090 held changes, the reports site held from 03:54 on).
 
+**One state's part cut by run** (0.96.6, ``docs/design-pod-delta-files.md`` decision 57). A copy whose start's back fill
+met a swept state whose current part is not cut by run asks for that part to be cut, through the same request,
+``{"table": ..., "want": "full", "range": "<scope>"}`` (:meth:`DeltaRecreateRequester.ranged_part`). The writer's fold
+answers (:meth:`~threetears.core.collections.delta_fold.DeltaFolds.range_part`): ``ranged`` (cut already), ``ranging``
+(its next round rewrites the part, one rewrite however many copies ask) or ``unranged`` (it cannot be cut; the copy
+loads it whole). Never L3. **Why the body rides ``want: full``:** a writer older than 0.96.6 ignores ``range`` and
+answers as for the table's full, ``present``, which a 0.96.6 writer never answers to this ask: the copy reads it as
+"not supported", asks that writer nothing more, and loads that one state's part whole, as before.
+
 Counted (``delta_file_recreations_total`` by outcome, ``delta_file_recreate_keys_read_total``,
 ``delta_full_requests_total``) and logged at WARNING.
 """
@@ -188,6 +197,12 @@ class _Outcome(StrEnum):
     #: the file is gone and the current full covers it by its name (decisions 53 and 54: a fold that deletes took it
     #: once every copy known was past it): never written again from L3; the copy takes that change from the full
     COVERED = "covered"
+    #: a state's part a copy asked to be cut by run (decision 57) is cut in run-range pieces in the current full
+    RANGED = "ranged"
+    #: the writer's next fold round rewrites that part cut by run: the copy looks again after a wait
+    RANGING = "ranging"
+    #: the writer cannot cut that part by run: the copy loads it whole
+    UNRANGED = "unranged"
 
 
 #: recreations by the writer, by table and outcome (``recreated``, ``present``, ``recovering``, ``refused``, ``failed``)
@@ -249,6 +264,8 @@ class _Request:
     full: bool = False
     states: tuple[str, ...] = ()
     at: str = ""
+    #: with ``full``, the one state whose part the copy asks to be cut by run (decision 57); empty for any other ask
+    ranged: str = ""
 
     def encode(self) -> bytes:
         """the request's body: JSON.
@@ -256,6 +273,9 @@ class _Request:
         :return: the bytes
         :rtype: bytes
         """
+        if self.full and self.ranged:
+            # under want: full, so a writer older than 0.96.6 answers it as an ask for the table's full (present)
+            return json.dumps({"table": self.table, "want": _WANT_FULL, "range": self.ranged}).encode()
         if self.full and self.states:
             body = {"table": self.table, "want": _WANT_FULL, "states": list(self.states), "at": self.at}
             return json.dumps(body).encode()
@@ -288,7 +308,12 @@ class _Request:
                 or not isinstance(at, str)
             ):
                 raise ValueError(f"a request for a full's states names them, and the generation, as text: got {body!r}")
-            return cls(table=table, file="", epoch="", full=True, states=tuple(sorted(set(states))), at=at)
+            ranged = body.get("range", "")
+            if not isinstance(ranged, str):
+                raise ValueError(f"a request to cut a part by run names its state as text: got {body!r}")
+            return cls(
+                table=table, file="", epoch="", full=True, states=tuple(sorted(set(states))), at=at, ranged=ranged
+            )
         fields = [body.get(name) if isinstance(body, dict) else None for name in ("table", "file", "epoch")]
         if not all(isinstance(value, str) and value for value in fields):
             raise ValueError(f"a recreate request names a table, a file and an epoch, as text: got {body!r}")
@@ -401,6 +426,25 @@ class _StatesFolds(Protocol):
 
 
 @runtime_checkable
+class _RangedFolds(Protocol):
+    """the writer's fold, asked to cut one state's part by run (decision 57):
+    :meth:`~threetears.core.collections.delta_fold.DeltaFolds.range_part` is the fold's own.
+    """
+
+    async def range_part(self, table: str, scope: str) -> str:
+        """``ranged``, ``ranging`` or ``unranged``; never waits for the rewrite.
+
+        :param table: the table
+        :ptype table: str
+        :param scope: the state, as a scope
+        :ptype scope: str
+        :return: the answer
+        :rtype: str
+        """
+        ...
+
+
+@runtime_checkable
 class _WriterLiveness(Protocol):
     """whether a loading writer is gone, by its beat's key: :class:`~threetears.core.collections.lost_writes
     .WriterBeats` is the one the platform keeps.
@@ -489,6 +533,8 @@ class DeltaRecreator:
         :raises Exception: what the recreation raised (framed back likewise)
         """
         request = _Request.decode(payload)
+        if request.full and request.ranged:
+            return (await self.ranged_part(request.table, request.ranged)).encode()
         if request.full and request.states:
             return (await self.full_of_states(request.table, frozenset(request.states), at=request.at)).encode()
         if request.full:
@@ -551,6 +597,25 @@ class DeltaRecreator:
             extra={"extra_data": {"table": table, "states": len(states), "at": at}},
         )
         return _Outcome.RECOVERING.value
+
+    async def ranged_part(self, table: str, scope: str) -> str:
+        """a copy's ask that one state's part be cut by run (module docstring, "One state's part cut by run"): the fold
+        answers; a writer given no fold that can cut answers ``unranged`` (the copy loads the part whole). Never
+        ``present``: a copy reads that answer as a writer older than this ask.
+
+        :param table: the table
+        :ptype table: str
+        :param scope: the state, as a scope
+        :ptype scope: str
+        :return: ``ranged``, ``ranging`` or ``unranged``
+        :rtype: str
+        :raises OSError: when the volume fails the fold's read of the current manifest (framed back: the copy asks again
+            after its wait)
+        """
+        folds = self._folds if isinstance(self._folds, _RangedFolds) else self._recovery
+        if table not in self._tables or not isinstance(folds, _RangedFolds):
+            return _Outcome.UNRANGED.value
+        return _Outcome(await folds.range_part(table, scope)).value
 
     async def recreate(self, table: str, file: str, epoch: str) -> str:
         """recreate one epoch's file once: a request for it while it is being recreated waits for that recreation.
@@ -1101,6 +1166,19 @@ class DeltaRecreateRequester:
         return await self._asked(
             _Request(table=table, file="", epoch="", full=True, states=tuple(sorted(states)), at=at)
         )
+
+    async def ranged_part(self, table: str, scope: str) -> str:
+        """ask once that the writer cut one state's part by run (module docstring, "One state's part cut by run").
+
+        :param table: the table
+        :ptype table: str
+        :param scope: the state, as a scope
+        :ptype scope: str
+        :return: ``ranged``, ``ranging``, ``unranged``, ``no_writer`` or ``failed``; ``present`` (or any other word a
+            full's ask is answered with) from a writer older than this ask
+        :rtype: str
+        """
+        return await self._asked(_Request(table=table, file="", epoch="", full=True, ranged=scope))
 
     async def _asked(self, request: _Request) -> str:
         """send one request and read the writer's answer.
