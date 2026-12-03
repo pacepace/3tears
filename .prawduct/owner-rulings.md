@@ -5,6 +5,15 @@
      reverses an earlier one is a new entry naming the one it replaces. Plain prose; nothing
      parses this file. -->
 
+**2026-12-03.** On the five items left after phase 0 and phase 1 were built: "Yes to all". (1) Open the phase-0 PR
+(`chore/test-cacheability`) now. (2) Confirmed: every package that reads through `threetears.ambient` declares
+`3tears-ambient` in its dependency floor, and `ambient.real_now()` is the standard's one exception route, for an instant
+an outside party compares with its own clock (`build-plan-ambient.md`, `architecture.md` § Direction). (3) The 14
+Hypothesis `@given` tests stay declared uncacheable rather than converted to fixed draws (`build-plan-test-cacheability.md`).
+(4) iam's timing-equalisation hash keeps its fixed salt (`packages/iam/src/threetears/iam/passwords.py`). (5) Acknowledged:
+the maintainer registers `3tears-ambient`'s PyPI trusted publisher before the release that first ships it
+(`docs/releasing.md`).
+
 **2026-12-03.** On where the ambient-source owners live: "Yes to ambient". A new zero-dependency family package,
 `3tears-ambient` (`threetears.ambient`), owns the wall clock, ids, non-secret randomness and host facts. It is released
 in lockstep like every family member; the maintainer registers the new name on PyPI. Lands in the build plan on
