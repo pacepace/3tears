@@ -41,6 +41,7 @@ from typing import Any, Literal, Protocol, runtime_checkable
 from uuid import UUID
 
 from threetears.observe import PeriodicTask, cancel_and_wait, contain, get_logger, spawn_background
+from threetears.observe.metrics import gauge
 
 # LocalGrantAuthorizer's collaborators come from the ``grants`` extra. Nothing else in this module
 # needs them, and a server with its own Authorizer must import this module without them, so their
@@ -388,6 +389,33 @@ messages and generation walk name (:meth:`McpToolGrantCollection.read_grant`).
 #: the table the grant cache is derived from
 _GRANTS_TABLE = "mcp_tool_grants"
 
+#: how long one read the grant cache makes (a grant's keyed read, a fill) may run before it fails and is owed, retried by
+#: the retry pass as any failed read is. WHY (2026-12-03): a read holds its number in flight until it ends, and every
+#: read mark landed after it is kept while it does, so a read that never ended would grow the marks for as long as the
+#: process ran. The loaders bound only part of a read: the hub's grant reads go through its L3 pool, whose
+#: ``command_timeout`` (30 s) bounds each statement once a connection is held, but asyncpg's ``Pool.fetch`` waits for
+#: that connection with no bound; the L3 broker proxy's default is 5 s (``THREETEARS_NATS_PROXY_TIMEOUT_MS``); a loader
+#: of the caller's own may have none. Twice the hub pool's statement bound, so a read its pool would still finish is
+#: never cut; a whole fill of 20,000 grants took 38 ms (the why-comment at the authorizer's maps)
+_READ_TIMEOUT_SECONDS = 60.0
+
+#: the reads the grant cache has in flight, and the read marks it holds to order them (each a keyed read landed since
+#: the oldest read in flight started; none once nothing is in flight). Changed where the authorizer's maps change, by
+#: the difference, so each authorizer in a process adds its own. WHY (2026-12-03): the marks were once kept until the
+#: next fill, one a grant ever changed; a read that never ended would hold them again -- marks rising while reads in
+#: flight stay put is that, seen
+_READS_IN_FLIGHT = gauge(
+    "threetears_mcp_grant_reads_in_flight",
+    description="the MCP grant cache's reads in flight: keyed reads of changed grants and fills",
+)
+_READ_MARKS_HELD = gauge(
+    "threetears_mcp_grant_read_marks_held",
+    description=(
+        "the read marks the MCP grant cache holds to order its reads in flight: one a keyed read landed since the "
+        "oldest read in flight started, none once nothing is in flight"
+    ),
+)
+
 
 def _require_grants_extra() -> None:
     """refuse to build the grant store's authorizer where its extra is not installed.
@@ -476,6 +504,8 @@ class LocalGrantAuthorizer:
     :ptype admin_principal_ids: set[UUID] | None
     :param retry_interval_seconds: how often an owed read (a failed fill or keyed read) is retried
     :ptype retry_interval_seconds: float
+    :param read_timeout_seconds: how long one read (a keyed read, a fill) may run before it fails and is owed
+    :ptype read_timeout_seconds: float
     """
 
     def __init__(
@@ -487,6 +517,7 @@ class LocalGrantAuthorizer:
         generation_reader: GenerationReader | None = None,
         admin_principal_ids: set[UUID] | None = None,
         retry_interval_seconds: float = 5.0,
+        read_timeout_seconds: float = _READ_TIMEOUT_SECONDS,
     ) -> None:
         """capture deps; no I/O until :meth:`start`.
 
@@ -506,11 +537,13 @@ class LocalGrantAuthorizer:
         :ptype admin_principal_ids: set[UUID] | None
         :param retry_interval_seconds: how often an owed read is retried (only with a registry)
         :ptype retry_interval_seconds: float
+        :param read_timeout_seconds: how long one read may run before it fails and is owed
+        :ptype read_timeout_seconds: float
         :return: nothing
         :rtype: None
         :raises ValueError: when exactly one of registry / generation_reader is provided (must be both
-            or neither), when a registry comes without a grant reader, or when an interval is not
-            positive
+            or neither), when a registry comes without a grant reader, or when an interval or the read
+            timeout is not positive and finite
         :raises ImportError: when the ``grants`` extra is not installed
         """
         _require_grants_extra()
@@ -527,12 +560,16 @@ class LocalGrantAuthorizer:
             # refused HERE, not when the loop is built: by then start() has already registered and
             # filled, and a failure there would leave a registration behind with no loop.
             raise ValueError(f"retry_interval_seconds must be positive, got {retry_interval_seconds}")
+        if not (0 < read_timeout_seconds < float("inf")):
+            # a read with no bound would hold every read mark landed after it for as long as it hung
+            raise ValueError(f"read_timeout_seconds must be positive and finite, got {read_timeout_seconds}")
         self._grant_loader = grant_loader
         self._grant_reader = grant_reader
         self._registry = registry
         self._generation_reader = generation_reader
         self._admin_principal_ids = admin_principal_ids or set()
         self._retry_interval_seconds = retry_interval_seconds
+        self._read_timeout_seconds = read_timeout_seconds
         # each grant by its key -> the (principal_id, permission) it gives, and how many grants
         # give each pair: two grants for two tools can give one permission, and revoking one of
         # them must not take the permission away. presence is the grant; absence is default-deny.
@@ -575,8 +612,11 @@ class LocalGrantAuthorizer:
         self._in_flight: SortedMap[int, bool] = sorted_map()
         self._landed_at: SortedMap[int, UUID] = sorted_map()
         # the keyed reads (and a whole-table change's fill) the registry's synchronous callbacks
-        # started, held so stop() can end them
-        self._reads: frozenset[asyncio.Task[None]] = frozenset()
+        # started, held so stop() can end them: a hashed map (frozen_state), so one held or let go makes anew its leaf
+        # and the path to it. WHY (2026-12-03): a frozenset copied whole on every read started and ended, O(n) each and
+        # O(n^2) over a burst of n changes (test_auth_read_marks's
+        # test_a_burst_of_reads_started_makes_a_bounded_share_of_their_set_anew_each)
+        self._reads: HashedMap[asyncio.Task[None], bool] = hashed_map()
         self._unregister: Callable[[], None] | None = None
         self._follower: TableFollower | None = None
         self._started = False
@@ -694,7 +734,7 @@ class LocalGrantAuthorizer:
         task, self._retry_task = self._retry_task, None
         if task is not None:
             await task.stop()
-        reads, self._reads = self._reads, frozenset()
+        reads, self._reads = self._reads, hashed_map()
         for read in reads:
             await cancel_and_wait(read)
 
@@ -755,7 +795,7 @@ class LocalGrantAuthorizer:
         :rtype: None
         """
         task = spawn_background(read, name=name, logger=log)
-        self._reads = self._reads | {task}
+        self._reads = self._reads.set(task, True)
         task.add_done_callback(self._forget_read)
 
     def _forget_read(self, task: asyncio.Task[None]) -> None:
@@ -766,7 +806,7 @@ class LocalGrantAuthorizer:
         :return: nothing
         :rtype: None
         """
-        self._reads = self._reads - {task}
+        self._reads = self._reads.unset(task)
 
     async def _retry_owed(self) -> None:
         """one retry pass: the fill when it is owed, then every grant whose keyed read is owed, by key.
@@ -851,18 +891,6 @@ class LocalGrantAuthorizer:
         self._grants = grants
         self._held = counts
 
-    @property
-    def read_marks_held(self) -> int:
-        """how many marks of landed keyed reads this authorizer holds to order the reads still in flight.
-
-        none once nothing is in flight; while reads are, at most one a keyed read landed since the oldest of them
-        started -- never one a grant ever changed.
-
-        :return: the count
-        :rtype: int
-        """
-        return len(self._landed_at)
-
     def _begin_read(self) -> int:
         """number a read as it starts, and hold the number while it is in flight.
 
@@ -872,11 +900,12 @@ class LocalGrantAuthorizer:
         self._reads_started += 1
         generation = self._reads_started
         self._in_flight = self._in_flight.set(generation, True)
+        _READS_IN_FLIGHT.inc()
         return generation
 
     def _end_read(self, generation: int) -> None:
-        """a read ended (landed, dropped, failed or cancelled): drop every landed mark no read in flight started
-        before, a key at a time.
+        """a read ended (landed, dropped, failed, timed out or cancelled): drop every landed mark no read in flight
+        started before, a key at a time.
 
         :param generation: the read's number
         :ptype generation: int
@@ -884,15 +913,18 @@ class LocalGrantAuthorizer:
         :rtype: None
         """
         self._in_flight = self._in_flight.unset(generation)
+        _READS_IN_FLIGHT.dec()
         oldest = next(iter(self._in_flight), self._reads_started + 1)
         landed_at = self._landed_at
         key_landed = self._key_landed
-        for at, grant_id in tuple(takewhile(lambda entry: entry[0] < oldest, landed_at.items())):
+        dropped = tuple(takewhile(lambda entry: entry[0] < oldest, landed_at.items()))
+        for at, grant_id in dropped:
             landed_at = landed_at.unset(at)
             if key_landed.get(grant_id) == at:
                 key_landed = key_landed.unset(grant_id)
         self._landed_at = landed_at
         self._key_landed = key_landed
+        _READ_MARKS_HELD.dec(len(dropped))
 
     async def _apply_grant(self, grant_id: UUID) -> None:
         """read one grant by key and put it in the cache: inserted, updated, or removed when gone.
@@ -927,7 +959,9 @@ class LocalGrantAuthorizer:
         assert self._grant_reader is not None  # required with the registry that calls this
         landed = False
         try:
-            row = await self._grant_reader(grant_id)
+            # bounded: a read that hangs ends here, owed, and lets go of the marks landed after it
+            async with asyncio.timeout(self._read_timeout_seconds):
+                row = await self._grant_reader(grant_id)
             held = None if row is None else _held_by(row)[1]
             landed = True
         finally:
@@ -940,6 +974,7 @@ class LocalGrantAuthorizer:
         if generation > max(self._key_landed.get(grant_id, 0), self._filled_generation):
             self._key_landed = self._key_landed.set(grant_id, generation)
             self._landed_at = self._landed_at.set(generation, grant_id)
+            _READ_MARKS_HELD.inc()  # reads are numbered uniquely: a mark set at its number is a new one
             self._put(grant_id, held)
             if generation > self._keys_owed.get(grant_id, 0):
                 self._keys_owed = self._keys_owed.unset(grant_id)
@@ -971,7 +1006,9 @@ class LocalGrantAuthorizer:
         """
         landed = False
         try:
-            rows = await self._grant_loader()
+            # bounded as a keyed read is (_apply_grant_numbered)
+            async with asyncio.timeout(self._read_timeout_seconds):
+                rows = await self._grant_loader()
             filled = dict(_held_by(row) for row in rows)
             landed = True
         finally:
