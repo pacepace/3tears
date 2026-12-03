@@ -16,8 +16,10 @@ statement,
 from __future__ import annotations
 
 import asyncio
+import gc
 import logging
 import threading
+import weakref
 from typing import Any
 from unittest.mock import MagicMock, patch
 
@@ -34,6 +36,7 @@ from .helpers.driver_shims import (
     REDSHIFT_TEST_PASSWORD_ENV,
     REDSHIFT_TEST_PASSWORD_REF,
 )
+from .helpers.executor_shims import keep_executor_work
 
 #: the login the driver calls, patched with the fake warehouse
 _CONNECT = "threetears.datasources.drivers.redshift_driver.redshift_connector.connect"
@@ -230,6 +233,31 @@ async def test_a_left_export_is_terminated_on_the_warehouse_before_its_socket_cl
             assert warehouse.first_event("sql", 103, "SELECT 2")
         finally:
             await driver.close()
+
+
+@pytest.mark.asyncio
+async def test_a_terminated_statement_kept_by_its_executor_does_not_keep_the_driver(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """the leave path's login and terminate, held by their executors after they ran, do not keep the driver alive."""
+    kept = keep_executor_work(monkeypatch)
+    warehouse = _Warehouse()
+    with patch(_CONNECT, side_effect=warehouse.connect):
+        driver = _driver()
+        task = asyncio.ensure_future(driver.fetch(_HOLD, timeout_seconds=30))
+        assert await asyncio.to_thread(warehouse.holding.wait, 5)
+        task.cancel()
+        # waited on, not awaited: the CancelledError, with the driver's frames in its traceback, stays on the task
+        # instead of being raised into this test's own coroutine, which asyncio holds until its next step
+        await asyncio.wait([task], timeout=8)
+        assert task.cancelled()
+        del task
+    assert warehouse.first_event("sql", 102, "pg_terminate_backend(101)") >= 0
+    assert kept, "the leave ran no work on an executor"
+    gone = weakref.ref(driver)
+    del driver
+    gc.collect()
+    assert gone() is None
 
 
 @pytest.mark.asyncio

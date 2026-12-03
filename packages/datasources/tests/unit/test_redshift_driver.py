@@ -17,6 +17,7 @@ import gc
 import logging
 import socket
 import threading
+import weakref
 from typing import Any
 from unittest.mock import MagicMock, patch
 
@@ -373,6 +374,38 @@ class TestConstruction:
         del driver
         gc.collect()
         conn.close.assert_called_once()
+
+    @pytest.mark.asyncio
+    async def test_failed_statement_kept_by_its_executor_does_not_keep_the_driver(
+        self,
+        redshift_config: RedshiftConnectionConfig,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """a failed statement's error, still held by its executor, does not keep the driver alive."""
+        kept = keep_executor_work(monkeypatch)
+        conn = _build_mock_connection(fetchall_rows=[], description=[])
+
+        def _execute(sql: str, *args: Any) -> None:
+            if sql == "SELECT 1":
+                raise ProgrammingError("boom")
+
+        conn.recorded_cursor.execute.side_effect = _execute
+        with patch(
+            "threetears.datasources.drivers.redshift_driver.redshift_connector.connect",
+            return_value=conn,
+        ):
+            driver = RedshiftDriver(redshift_config)
+            failed = False
+            try:
+                await driver.fetch("SELECT 1")
+            except ProgrammingError:
+                failed = True
+        assert failed
+        assert kept, "the fetch ran no work on an executor"
+        gone = weakref.ref(driver)
+        del driver
+        gc.collect()
+        assert gone() is None
 
     @pytest.mark.asyncio
     async def test_finalize_drains_cache_added_after_init(

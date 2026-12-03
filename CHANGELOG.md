@@ -63,8 +63,10 @@ warehouse's owner lists it as a query group.
 **Fixed:** a thread pool worker keeps its work item a moment after it sets the result, and the item held the driver's
 bound method, so a driver dropped right after a statement could outlive one `gc.collect()` and its finalize
 (`close`) ran late. The sync bridge (`drivers/sync_bridge.py`) now hands the worker a wrapper that lets go of the call
-when it returns. Redshift, Snowflake and BigQuery share the bridge. Not covered: a statement that failed, and the
-terminate of a statement whose caller left, can still hold the driver until the worker moves on.
+when it returns. Redshift, Snowflake and BigQuery share the bridge. A statement that failed lets go the same way: its
+error goes to the caller in the wrapper, never onto the worker's future, whose traceback would hold the driver. A
+statement whose caller left lets go of its result or error the moment it ends, and the Redshift terminate it then runs
+(its login and `pg_terminate_backend`) goes through the same wrapper (`sync_bridge.to_thread`).
 
 ### datasources: a part that changed while it was read or exported is read again alone, after a doubling wait
 

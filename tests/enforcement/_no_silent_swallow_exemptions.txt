@@ -23,3 +23,5 @@ packages/datasources/src/threetears/datasources/export_read.py:_to_its_end#0:Can
 packages/datasources/src/threetears/datasources/export_read.py:_asked_export#0:CancelledError
 # rationale: holds a repeated cancellation while the cancelled ask's own wait unwinds (it holds no warehouse work); the function raises the first cancellation once the delete has run
 packages/datasources/src/threetears/datasources/export_read.py:_asked_export#1:CancelledError
+# rationale: runs a driver's sync work on an executor thread and hands whatever it raised, whole, to the awaiting caller, which raises it from _Outcome.take; the error is kept off the worker's future only because its traceback there would keep the driver alive after the caller let go, and a caller that already left on a cancel has its CancelledError, as it would with a plain executor future
+packages/datasources/src/threetears/datasources/drivers/sync_bridge.py:_RunOnce.__call__#0:Exception

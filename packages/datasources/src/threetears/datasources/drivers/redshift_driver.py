@@ -178,7 +178,7 @@ from threetears.datasources.config import RedshiftConnectionConfig
 from threetears.datasources.drivers._redshift_connector_internals import connection_socket
 from threetears.datasources.bounded_rows import DEFAULT_PAGE_ROWS, BoundedRows, RowBudget, start_budget
 from threetears.datasources.reply_arrow import ArrowBudget, BoundedArrow, rows_table, start_arrow_budget
-from threetears.datasources.drivers.sync_bridge import AsyncSyncBridge
+from threetears.datasources.drivers.sync_bridge import AsyncSyncBridge, to_thread
 from threetears.datasources.drivers.statement_rows import LAST_QUERY_INSERTED_SQL
 from threetears.datasources.drivers.statement_rows import writes_rows
 from threetears.datasources.drivers.sql_fragments import (
@@ -1972,8 +1972,8 @@ class RedshiftDriver(Driver):
         :raises Exception: any ``redshift_connector`` failure of the terminate
             statement itself propagates; the connection is closed first
         """
-        conn = await guarded_connect(self._connect_guard, lambda: asyncio.to_thread(self._login_sync))
-        await asyncio.to_thread(self._terminate_on_sync, conn, pid)
+        conn = await guarded_connect(self._connect_guard, lambda: to_thread(self._login_sync))
+        await to_thread(functools.partial(self._terminate_on_sync, conn, pid))
 
     async def _terminate_backend(self, pid: int) -> bool:
         """terminate the server-side backend ``pid`` best-effort via a fresh connection.
