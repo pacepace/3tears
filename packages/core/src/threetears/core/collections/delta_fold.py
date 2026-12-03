@@ -155,7 +155,6 @@ from __future__ import annotations
 import asyncio
 import json
 import os
-import stat
 import time
 import uuid
 from collections import Counter
@@ -202,6 +201,7 @@ from threetears.core.collections.complete_copy import DEFAULT_PAGE_SIZE
 from threetears.core.collections.delta_copy_beats import CopyPositionsReader
 from threetears.core.collections.copy_follower import typed_text
 from threetears.core.collections.retry_waits import RETRY_WAITS
+from threetears.core.collections.volume_lookup import files_on_volume
 from threetears.core.collections.copy_parts import PartRule
 from threetears.core.collections.shared_copy import AppliedTables, ColumnHooks
 from threetears.core.ddl.row_epoch import GONE_COLUMN
@@ -1443,7 +1443,7 @@ class DeltaFolds:
                         if (name, file) not in held_waiting
                     ),
                 )
-            present = await asyncio.to_thread(_present, self.root, list(files))
+            present = await asyncio.to_thread(files_on_volume, self.root, list(files))
             # a file gone was covered by a published full and deleted by a fold that deletes (nothing else deletes a
             # committed delta)
             learned = [(name, file, files[file]) for file in present if file not in told]
@@ -2372,7 +2372,8 @@ class DeltaFolds:
         only fail again. Any other failure keeps every file for the
         same round (:data:`_ROUND_RETRY_WAITS`): an ``OSError`` carrying an errno is the volume's answer (EIO, ESTALE,
         a mount gone), which may pass, as may a part the round could not write. One existence check a file of the
-        round, in a thread, each looked up by its name, never a listing; a volume error there (:func:`_present`) hands
+        round, in a thread, each looked up by its name, never a listing; a volume error there
+        (:func:`~threetears.core.collections.volume_lookup.files_on_volume`) hands
         nothing on and the round takes its wait.
 
         :param taken: the commits the failed round took, put back in the queue
@@ -2389,7 +2390,7 @@ class DeltaFolds:
         }
         files = sorted({file for _, file in epochs})
         try:
-            present = set(await asyncio.to_thread(_present, self.root, files))
+            present = set(await asyncio.to_thread(files_on_volume, self.root, files))
         except OSError as error:
             # the volume's error, not its answer: no file is known gone or known damaged, so none is handed on and the
             # round keeps every file for its wait (an L3 read by key for a file still there costs every row it named)
@@ -4038,35 +4039,6 @@ def _current_and_previous(root: Path) -> tuple[FullManifest | None, FullManifest
         return current, None
     path = root / ".fulls" / "manifests" / current.previous
     return current, FullManifest.decode(path.read_bytes()) if path.is_file() else None
-
-
-def _present(root: Path, files: Sequence[str]) -> list[str]:
-    """each of ``files`` that is on the volume, in order; blocking. Each is looked up by its name (one stat), never
-    listed.
-
-    Gone is only the volume's answer that no file is there: ``FileNotFoundError`` (ENOENT), or ``NotADirectoryError``
-    (ENOTDIR: a directory of the name is a file, so no file can be under it). Any other error of the stat is the
-    volume's (EIO, ESTALE, a mount gone), raised. Why not ``Path.is_file``: since Python 3.13 it is ``os.path.isfile``,
-    which answers False on any ``OSError``, so during a volume outage every file of a failed round read as gone and was
-    handed to a recovery by key, an L3 read for a file still on the volume.
-
-    :param root: the delta files' root
-    :ptype root: Path
-    :param files: the files, relative to it
-    :ptype files: Sequence[str]
-    :return: those present
-    :rtype: list[str]
-    :raises OSError: when the volume fails a lookup with anything but "not there"
-    """
-    present: list[str] = []  # function-local: a file name each, never a row
-    for file in files:
-        try:
-            mode = os.stat(root / file).st_mode
-        except FileNotFoundError, NotADirectoryError:
-            continue  # NOSILENT: "not there" is the answer asked for; the caller counts and logs what is gone
-        if stat.S_ISREG(mode):
-            present.append(file)
-    return present
 
 
 def _cleared(directory: Path, *, keep: frozenset[str] = frozenset()) -> None:
