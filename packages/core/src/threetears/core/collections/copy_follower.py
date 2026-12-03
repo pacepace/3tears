@@ -3433,7 +3433,8 @@ class CopyFollower:
         L3, by the change notes or whole (decision 28 of the delta-files design: the writer recovers the table with
         one recovery delta folded into its full, and publishes it). The copy waits for a full holding the table under
         the incarnation of the log it reads now and past its mark, then reloads the table alone from it
-        (:meth:`_reload_from_volume`) and walks the log from the full's version. Unlike a reset, nothing the copy heard
+        (:meth:`_reload_from_volume`): only the parts it does not already hold as they are, those the recovery folded
+        again (:meth:`_recovered_parts_moved`), and walks the log from the full's version. Unlike a reset, nothing the copy heard
         is of a table that was replaced: what it heard and had not applied is held, and put back over the full, less
         what the full already holds. The copy keeps serving the table as it held it, and keeps following every other
         table.
@@ -3737,7 +3738,26 @@ class CopyFollower:
             if short is not None:
                 self._say_short_of_full(table, short)
                 return False
+            # a lost log's recovered full: only the parts the copy does not already hold as they are are loaded (sweep
+            # C6); None: every part
+            entry = manifest.tables[table] if after.why == "lost epoch log" and manifest is not None else None
+            moved = self._recovered_parts_moved(table, entry) if entry is not None and states is None else None
+            if moved is not None:
+                states = moved
             await self._forget_tables([])  # the stage the reset forgot, among any others
+        if entry is not None and moved is not None and not moved:
+            # every part of the recovered full is one the copy holds as it is: nothing is read off the volume
+            assert manifest is not None  # noqa: S101 -- entry is the manifest's
+            async with self._lock:
+                _, done = await self._swap_in_full(
+                    table,
+                    StagedFull(manifest=manifest.name, versions={}, marks={}, changes=[], rows=0),
+                    after,
+                    entry=entry,
+                    states=moved,
+                )
+            self._poked.set()
+            return done
         one = VolumeFulls(fulls.root, [fulls.tables[table]], poll_seconds=fulls.poll_seconds)
         # outside the lock: the parts read off the volume and staged, and the backend's heavy work done
         try:
@@ -3766,7 +3786,7 @@ class CopyFollower:
                         return waiting is None
                     after = replace(after, scopes=None)
                     self._set_full_after(table, after)
-                states = None
+                states = moved = None
                 found = await one.stage(
                     self._backend, manifest=manifest, stage_name=_reload_stage, whole_kind="recovery"
                 )
@@ -3786,7 +3806,11 @@ class CopyFollower:
             if isinstance(self._backend, PreparesStaged):
                 await self._backend.prepare_staged(found.changes)
             async with self._lock:
-                if states is None:
+                if entry is not None:
+                    # a lost log's recovery: the table's mark and every state's version are the full's, as a whole
+                    # reload's, whether every part was loaded or only those the copy did not hold
+                    swapped, done = await self._swap_in_full(table, found, after, entry=entry, states=moved)
+                elif states is None:
                     swapped, done = await self._swap_in_full(table, found, after)
                 else:
                     swapped, done = await self._swap_in_states(table, found, after, states)
@@ -4022,7 +4046,64 @@ class CopyFollower:
                 },
             )
 
-    async def _swap_in_full(self, table: str, found: StagedFull, after: _FullAfter) -> tuple[bool, bool]:
+    def _recovered_parts_moved(self, table: str, entry: FullTable) -> frozenset[str] | None:
+        """the states of ``table`` a lost log's recovered full (decision 28) holds otherwise than the copy does: those
+        its reload loads; empty when every part is one the copy holds as it is; None to reload the whole table.
+
+        A part the recovery does not reach keeps its file and fingerprint, its version carried to the recovery's
+        (``delta_fold.recovery_round``), and every fold rewrites the part of each state it folds: a part whose file and
+        fingerprint are those of the part the copy loaded the table from (:attr:`_loaded_entries`) is a state no
+        change has reached since, so the copy holds it as the full does. Any doubt reloads it: a state of no such part
+        on either side, a state the copy applied a change of since (its version not the loaded part's, or unknown),
+        a key of no known state, a table still back filling its start, or one not loaded whole from a full since a
+        read from L3 (no versions). A table whose full is not split by state (a part of no state) reloads whole if its
+        one part moved. The copy ends as a whole reload would leave it, the parts it already held read off no volume.
+
+        Why (sweep C6, 2026-12-03): a copy whose epoch log was lost (``replaced``, ``record_missing``, ``record_lost``,
+        ``aged_out``) reloaded the whole table from the recovered full, though the recovery folds only the states its
+        leftover delta files reach.
+
+        :param table: the table
+        :ptype table: str
+        :param entry: the recovered full's entry of the table
+        :ptype entry: FullTable
+        :return: the states to load, as scopes; or None for the whole table
+        :rtype: frozenset[str] | None
+        """
+        loaded = self._loaded_entries.get(table)
+        versions = self._state_versions.get(table)
+        if loaded is None or versions is None or table in self._backfill:
+            return None
+        before = {part.scope: part for part in loaded.parts}
+        now = {part.scope: part for part in entry.parts}
+        if versions.get(None) != loaded.version:
+            return None  # a change of a key of no known state applied since the load
+        moved: set[str | None] = set()
+        for scope in before.keys() | now.keys() | (versions.keys() - {None}):
+            was, part = before.get(scope), now.get(scope)
+            if (
+                was is None
+                or part is None
+                or part.file != was.file
+                or part.fingerprint != was.fingerprint
+                or versions.get(scope) != was.version
+            ):
+                moved.add(scope)
+        if not moved:
+            return frozenset()
+        if self._tables[table].scope is None or None in before or None in now:
+            return None
+        return frozenset(scope for scope in moved if scope is not None)
+
+    async def _swap_in_full(
+        self,
+        table: str,
+        found: StagedFull,
+        after: _FullAfter,
+        *,
+        entry: FullTable | None = None,
+        states: frozenset[str] | None = None,
+    ) -> tuple[bool, bool]:
         """as the owner (under the pass lock), make the full staged for ``table`` current, unless a reset heard since
         it was looked for replaced the bar it was judged against (:meth:`_reload_from_volume`).
 
@@ -4032,6 +4113,13 @@ class CopyFollower:
         :ptype found: StagedFull
         :param after: the wait the full was judged against
         :ptype after: _FullAfter
+        :param entry: a lost log's recovered full's entry of the table (:meth:`_recovered_parts_moved`): the table's
+            mark and every state's version are taken from it, though ``found`` staged only ``states`` (none: nothing
+            staged, nothing applied); every other part is one the copy holds as it is. None: ``found`` is the whole
+            table's
+        :ptype entry: FullTable | None
+        :param states: with ``entry``, the states staged; None for every one
+        :ptype states: frozenset[str] | None
         :return: whether the full was applied, and whether the table no longer waits for a full
         :rtype: tuple[bool, bool]
         """
@@ -4039,7 +4127,7 @@ class CopyFollower:
         await self._drained()
         if self._states[table].full_after is not after:
             return self._stale_full(table, found)
-        floor = found.marks[table]
+        floor = found.marks[table] if entry is None else full_table_floor(table, entry)
         # what was heard of the table while it waited, the changes heard while the full staged among them: the owner's
         # alone while the lock is held (nothing drains but the owner), so the snapshot is still the table's head below
         snapshot = self._states[table].heard
@@ -4048,18 +4136,31 @@ class CopyFollower:
         await self._drained()
         if self._states[table].full_after is not after:
             return self._stale_full(table, found)
-        self._mark += 1
-        mark = self._mark
-        rows = await self._backend.apply_staged(found.changes, mark=mark)
+        # nothing staged (a lost log's recovered full whose every part the copy holds): nothing applied, the copy
+        # labelled again at the change it holds
+        if found.changes or self._applied_mark is None:
+            self._mark += 1
+            mark = self._mark
+            rows = await self._backend.apply_staged(found.changes, mark=mark)
+        else:
+            rows, mark = 0, self._applied_mark
         # the reload's own bookkeeping, before anything that arrived during the apply is judged
         self._applied_mark = mark
         self._registry.generation_marks.adopt_generation(table, floor)
         self._current_marks = with_entry(self._current_marks, table, floor)
-        self._state_versions = with_entry(self._state_versions, table, frozen(found.versions[table]))
-        self._drift_rows_written(table, None)
-        if table in found.entries:
-            # the table whole from this full: what it covers by name is in the copy
-            self._loaded_entries = with_entry(self._loaded_entries, table, found.entries[table])
+        if entry is None:
+            self._state_versions = with_entry(self._state_versions, table, frozen(found.versions[table]))
+            self._drift_rows_written(table, None)
+            if table in found.entries:
+                # the table whole from this full: what it covers by name is in the copy
+                self._loaded_entries = with_entry(self._loaded_entries, table, found.entries[table])
+        else:
+            # every state as the full holds it: the parts staged loaded, every other one the copy held as it is
+            versions: dict[str | None, str] = {None: entry.version}
+            versions.update((part.scope, part.version) for part in entry.parts)
+            self._state_versions = with_entry(self._state_versions, table, frozen(versions))
+            self._drift_rows_written(table, None if states is None else frozenset(states))
+            self._loaded_entries = with_entry(self._loaded_entries, table, entry)
         label = self._status.stamp
         self._stamp(mark, label, self._current_marks)
         # one record: what was heard while it waited, past the full, with what was heard since the snapshot after it,
@@ -4087,6 +4188,7 @@ class CopyFollower:
                     "rows": found.rows,
                     "mark": floor,
                     "heard_while_waiting": kept.num_rows,
+                    "states_loaded": None if entry is None or states is None else len(states),
                 }
             },
         )

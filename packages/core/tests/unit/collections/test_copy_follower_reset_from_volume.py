@@ -22,6 +22,7 @@ so "the copy equals L3" and "no statement reached L3" are both checked. The cont
 from __future__ import annotations
 
 import asyncio
+import dataclasses
 import threading
 import time
 from collections.abc import Callable, Iterator, Sequence
@@ -984,6 +985,94 @@ async def test_a_copy_whose_log_was_replaced_reads_no_l3_and_reloads_the_table_f
     assert world.l3.statements[_RESET] == 0
     assert world.l3.statements[_OTHER] == 0
     assert world.registry.generation_marks.recorded(_RESET) == f"new:{world.log.count[_RESET]}"
+
+
+def _recovered(world: _World, at: str, folded: tuple[str, ...]) -> None:
+    """the writer's recovery of ``results`` (decision 28) published at ``at``: each state in ``folded`` (those its
+    leftover delta files reach) written again as L3 holds it, every other part kept as it is, its file and fingerprint,
+    carried to ``at`` (``delta_fold.recovery_round``); ``tallies`` as the current full holds it."""
+    current = current_full_manifest(world.volume)
+    assert current is not None
+    held = current.tables[_RESET]
+    parts = tuple(
+        write_full_part(
+            world.volume,
+            _RESET,
+            part.scope,
+            _part_rows([r for r in world.l3.held(_RESET) if f"state:{r[0]}" == part.scope]),
+            at,
+        )
+        if part.scope in folded
+        else dataclasses.replace(part, version=at)
+        for part in held.parts
+    )
+    publish_full_manifest(
+        world.volume,
+        term=current.term + 1,
+        tables={_RESET: FullTable(version=at, parts=parts), _OTHER: current.tables[_OTHER]},
+    )
+
+
+@pytest.mark.parametrize("shared", [False, True], ids=["duckdb", "worker_backend"])
+async def test_a_copy_whose_log_was_lost_reloads_only_the_states_the_recovered_full_folded_again(
+    _volume: Path, monkeypatch: pytest.MonkeyPatch, shared: bool
+) -> None:
+    """Flips if a copy whose opted-in table's epoch log was lost (replaced under a new incarnation) reloads every
+    state of the table from the writer's recovered full (sweep C6, 2026-12-03): the recovery folded again only VA,
+    which its leftover delta files reach, and kept IL's part as it was (its file and fingerprint, its version carried
+    to the recovery's), so only VA's part is read off the volume. The copy still ends as the whole reload left it: equal
+    to L3, its mark the recovered full's under the new log, every later commit applied from its file, nothing read from
+    L3."""
+    world = _World(_volume, shared=shared)
+    read = _parts_read(monkeypatch, world)
+    await world.started()
+    read.clear()
+    world.write(_RESET, [("VA", 1, 111)])
+    assert await world.follower.catch_up()
+    # the log is lost while a VA commit lands: L3 changed, no record of it anywhere
+    world.l3.put(_RESET, [("VA", 2, 222)])
+    world.lock.commit("state:VA")
+    recovered_at = world.log.lose(_RESET, "new")
+    await world.follower.catch_up()
+    assert _RESET in world.follower.status().waiting_for_full
+    _recovered(world, recovered_at, ("state:VA",))
+
+    await world.reloaded(_RESET)
+    assert read == ["state:VA"], "only the state the recovery folded again is read off the volume"
+    world.write(_RESET, [("IL", 3, 333), ("VA", 3, 334)])
+    assert await world.follower.catch_up()
+    assert world.same()
+    assert world.l3.statements[_RESET] == 0
+    assert world.registry.generation_marks.recorded(_RESET) == f"new:{world.log.count[_RESET]}"
+    world.follower.stop()
+
+
+async def test_a_copy_whose_log_was_lost_with_no_change_since_reads_no_part_and_follows_the_new_log(
+    _volume: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Flips if a copy whose opted-in table's epoch log was lost, with no commit of it since the copy last applied one,
+    reads any part off the volume (sweep C6): the recovery reached no state, so every part of its full is the one the
+    copy holds. The copy takes the recovered full's mark under the new log with nothing applied, and follows the new
+    log from there, ending equal to L3."""
+    world = _World(_volume)
+    read = _parts_read(monkeypatch, world)
+    await world.started()
+    read.clear()
+    held = world.copy(_RESET)
+    recovered_at = world.log.lose(_RESET, "new")
+    await world.follower.catch_up()
+    assert _RESET in world.follower.status().waiting_for_full
+    _recovered(world, recovered_at, ())
+
+    await world.reloaded(_RESET)
+    assert read == [], "a part the copy holds as it is was read off the volume"
+    assert world.copy(_RESET) == held
+    assert world.registry.generation_marks.recorded(_RESET) == recovered_at
+    world.write(_RESET, [("IL", 3, 333)])
+    assert await world.follower.catch_up()
+    assert world.same()
+    assert world.l3.statements[_RESET] == 0
+    world.follower.stop()
 
 
 class _FullAsks:
