@@ -6974,6 +6974,12 @@ class CopyFollower:
                 raise _FileWaitError(table.name, _no_record(table.name, epoch), epoch, "record_missing")
             if record.delta_file is None:
                 whys[epoch] = "no_file_named"
+            elif record.delta_file_keys_only:
+                # a keys-only file (lost-write recovery's, a log restore's) names keys without their rows: each key's
+                # current row is read from L3 by key in the pages staging reads (_rows_of_page: found is upserted,
+                # absent deleted), never the file's null columns merged. A key named that did not change reads back as
+                # the row the copy holds. Never the file read here: the worker's row reader refuses it
+                whys[epoch] = "keys_only_file"
             else:
                 named[epoch] = record.delta_file
         # the copy's rows of every key (a local read, IO): a key read from L3 instead is held and left out at the end
@@ -7127,7 +7133,12 @@ class CopyFollower:
                     "files": sorted(fell["files"])[:_FILES_NAMED],
                 }
             }
-            log.info("copy follower read keys from L3 by key: an older writer's epochs name no delta file", extra=extra)
+            if why == "keys_only_file":
+                log.info("copy follower read keys from L3 by key: their epochs name a keys-only file", extra=extra)
+            else:
+                log.info(
+                    "copy follower read keys from L3 by key: an older writer's epochs name no delta file", extra=extra
+                )
 
     async def _stage_partitions(self, partitions: dict[str, list[Mapping[str, str]]], held: frozenset[str]) -> None:
         """stage each partition's change beside the copy as keyed changes: the partition is replaced. The copy's own

@@ -6,6 +6,54 @@ packages (bumped in lock-step).
 
 ## Unreleased
 
+### core, epoch: a keys-only change file, so a change known only by its keys names a file
+
+**New:** a keys-only delta file: the keys a change moved, and the prefixes it cleared, without their rows ("these keys
+changed; read them"). The existing format with one mark (`threetears.delta.keys_only`), not a second format: the key
+columns typed as the table's, each key once in key order, the two marker columns (every row written, setting no
+column). Public: `delta_files.is_keys_only(metadata)`, `refuse_keys_only(path, metadata)`. The builder
+(`_build_keys_file_table`, `_write_keys_file`) and its refusal (`_KeysOnlyRefusedError`, a `ValueError`) stay private
+until lost-write recovery and the log restore call them. Why: study of unknown keys (2026-12-02), causes 5 and 6. Lost-write recovery and a log
+restore know which keys a change moved, not its rows, so their records named no file and every reader following by
+key met "keys unknown" there.
+
+**New:** a record names such a file under its own field, `keys_delta_file` (`advance_recording(keys_delta_file=)`,
+`epoch_change_body(keys_delta_file=)`, `EpochGenerationSource.advance_with_change(keys_delta_file=)`), read back as
+`EpochChange.delta_file` with `EpochChange.delta_file_keys_only` set; never beside another file.
+`DeltaFileRecord.keys_only`, `DeltaKeys.keys_only`, `DeltaKeyRows.keys_only`; the durable list's entry carries the mark
+(only where true: every other entry keeps its twelve fields).
+
+Every consumer of change files:
+
+- A reader taking keys (`read_delta_file_keys`, `read_delta_key_rows`, `delta_range_keys`): the keys are known, as from
+  any file. Its delete flags are all false, which is no verdict: the reader decides upsert or delete from each key's
+  current row, so keys named that did not change (a lost write's window names every key stamped in it) are read again
+  harmlessly. A table keyed without its state: the file holds no state column, so `read_delta_key_rows` answers it
+  null and `state_unknown` true for every key (the reader files it under every state).
+- A reader taking rows: `read_delta_table` refuses the file (`_KeysOnlyRefusedError`, loud, never a wait), so no copy
+  or fold applies its null columns.
+- The copy follower: a keys-only epoch's keys are read from L3 by key, through the keyed read every file-less epoch
+  already takes (`_rows_from_l3`, `read_keyed_arrow` with the key's columns bound as Arrow arrays): found upserted,
+  absent deleted. One statement a page of 999 keys: 5 keys are 1 statement of at most 5 rows, 100,000 keys are 101
+  statements of at most 100,000 rows; never the table. Counted `copy_follower_delta_file_fallback_keys_total{why=
+  "keys_only_file"}`.
+- The fold: a restarted writer re-learning a record naming a keys-only file owes the table a recovery by key
+  (`delta_fold_recoveries_total{why="keys_only_file"}`): decision 28's path reads the keys its leftover files name and
+  their current rows from L3 by key (one keyed statement a page), a key gone from L3 a delete marker. A round meeting a
+  keys-only file refuses it (`refuse_keys_only`). A key gone from L3 of a table keyed without its state that no other
+  leftover file places is refused by the recovery as before (decision 27) and retried.
+- The registry and caches without a copy: told the file's keys as for any file (unchanged code: it reads keys only).
+
+**Upgrade (expand only):** an older reader ignores `keys_delta_file` and reads the record as before (keys unknown, or
+the whole table): it never opens the file. An older source records the change naming no file. An older reader of the
+durable list reads a keys-only entry as a file it takes keys from.
+
+**Fixed:** `tests/unit/collections/keyed_steps.py` and `test_keyed_reads_job.py` typecheck (pyarrow's
+`import-untyped`, as their siblings).
+
+**Consumers:** none required. Nothing writes a keys-only file yet in this section; lost-write recovery and the log
+restore are next.
+
 ### core: a keyed read of many tables in one worker job, its keys lent where they are, a step after the read
 
 **New:** `shared_copy.keyed_reads_job(context, root, version, reads, lent=(), step=None)`: several tables' keyed

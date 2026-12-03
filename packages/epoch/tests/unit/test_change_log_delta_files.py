@@ -11,7 +11,7 @@ import asyncio
 import json
 
 from threetears.core.backends.broker_generation import naming_commit_s_max, naming_commit_s_min
-from threetears.core.collections.epoch_change import ChangedRow, read_epoch_change_body
+from threetears.core.collections.epoch_change import ChangedRow, advance_recording, read_epoch_change_body
 from threetears.core.collections.generation import advance_for_write
 from threetears.core.ddl.row_epoch import next_epoch
 from threetears.core.testing.kv import FakeNatsClient
@@ -60,6 +60,22 @@ async def test_a_loads_intent_record_names_its_file_unconfirmed_beside_its_loadi
     record = await EpochGenerationReader(bus).change(_TABLE, written)
     assert record is not None
     assert (record.delta_file, record.delta_file_unconfirmed, record.unconfirmed_writer) == (_FILE, True, writer)
+
+
+async def test_a_keys_only_file_goes_through_advance_recording_under_its_own_field() -> None:
+    """Flips if lost-write recovery's or a log restore's keys-only file does not reach the log through
+    ``advance_recording``, is stored as ``delta_file`` (an older reader would apply its null columns), or is not read
+    back as the record's file marked keys-only."""
+    bus = FakeNatsClient()
+    source = EpochGenerationSource(bus)
+    await source.start_log()
+    written = await advance_recording(source, _TABLE, None, keys_unknown=True, keys_delta_file=_FILE, repair=False)
+    assert written is not None
+    raw = (await bus.change_log(EPOCH_CHANGES_BUCKET).at(int(written.rpartition(":")[2]))).value  # type: ignore[union-attr]
+    stored = json.loads(raw)
+    assert "delta_file" not in stored and stored["keys_delta_file"] == _FILE
+    record = await EpochGenerationReader(bus).change(_TABLE, written)
+    assert record is not None and (record.delta_file, record.delta_file_keys_only) == (_FILE, True)
 
 
 async def test_every_record_of_a_commit_carries_its_lowest_row_epoch() -> None:

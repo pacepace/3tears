@@ -754,6 +754,8 @@ module = [
     "packages.core.tests.unit.collections.test_shared_copy",
     "packages.core.tests.unit.collections.test_keyed_parts",
     "packages.core.tests.unit.collections.test_keyed_prefix_reads",
+    "packages.core.tests.unit.collections.keyed_steps",
+    "packages.core.tests.unit.collections.test_keyed_reads_job",
     "packages.core.tests.unit.collections.test_file_sets_lent",
     "packages.core.tests.unit.shared_arrow.test_shared_arrow_version_parts",
     "packages.core.tests.unit.collections.test_copy_tier_bound",

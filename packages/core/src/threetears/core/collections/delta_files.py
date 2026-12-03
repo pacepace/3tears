@@ -126,6 +126,7 @@ __all__ = [
     "entity_key_batch",
     "fold_delta_tables",
     "in_key_order",
+    "is_keys_only",
     "joined_key_texts",
     "key_text_table",
     "one_batch",
@@ -135,6 +136,7 @@ __all__ = [
     "read_delta_key_rows",
     "read_delta_table",
     "read_volume_file",
+    "refuse_keys_only",
     "text_key_batch",
     "sweep_orphan_delta_files",
     "under_prefix",
@@ -209,6 +211,20 @@ _RECREATED_METADATA: Final = b"threetears.delta.recreated"
 #: table's keys as unknown (:attr:`DeltaKeyRows.recreated_partial`). Absent from every other file; a reader built before
 #: it ignores it
 _RECREATED_PARTIAL_METADATA: Final = b"threetears.delta.recreated_partial"
+#: the file's schema metadata, on a keys-only file (:func:`_build_keys_file_table`): ``b"1"``. Such a file names the keys
+#: a change moved, and the prefixes it cleared, without their rows: "these keys changed; read them". It holds the key
+#: columns typed as the table's, the two marker columns (every row written, setting no column) and nothing else.
+#:
+#: Why (study of unknown keys, 2026-12-02, causes 5 and 6): a writer that knows only WHICH keys a change moved (lost-write
+#: recovery reads the keys stamped in a window; a log restore reads them by epoch range) wrote a record naming no file,
+#: and every reader following changes by key met "keys unknown" there. The file says the keys in the form every keys
+#: reader already reads (:func:`read_delta_file_keys`, :func:`read_delta_key_rows`); a reader taking ROWS from a file
+#: must instead read those keys' current rows by key from the durable store, upserting what it finds and deleting what
+#: it does not, so a key named that did not change is read again harmlessly. The row reader refuses such a file
+#: (:class:`_KeysOnlyRefusedError`), so no copy or fold ever applies its null columns as rows. A record names it under a
+#: field of its own (``keys_delta_file``), never ``delta_file``: an older reader ignores the field and reads the record
+#: as before (keys unknown, or the whole table), so it never opens the file either. The format's version stays
+_KEYS_ONLY_METADATA: Final = b"threetears.delta.keys_only"
 #: this format's version: rows and delete markers in one table, as :data:`_DELETED_COLUMN` tells them apart, each
 #: row naming the columns its write set (:data:`_WRITTEN_COLUMN`), the key prefixes it clears first
 #: (:data:`_PREFIXES_METADATA`), the IPC bytes closed by their checksum (:data:`_CHECKSUM_MARK`). Uncompressed and in
@@ -297,6 +313,42 @@ class DeltaFileUnreadableError(ValueError):
     so format 4 closes each file with a checksum of its bytes (:func:`_checked_ipc`), verified before Arrow decodes
     one: a flipped byte anywhere is this error.
     """
+
+
+class _KeysOnlyRefusedError(ValueError):
+    """a keys-only delta file (:data:`_KEYS_ONLY_METADATA`) was handed to a reader of a file's ROWS: its columns but the
+    key are null, so applying it would write rows of nulls. Its keys' rows are read by key from the durable store
+    instead; reaching this is a fault of the caller, raised loudly, never waited on as an unreadable file.
+    """
+
+
+def is_keys_only(metadata: Mapping[bytes, bytes] | None) -> bool:
+    """whether a volume file's schema metadata marks it a keys-only delta file (:data:`_KEYS_ONLY_METADATA`).
+
+    :param metadata: the file's schema metadata
+    :ptype metadata: Mapping[bytes, bytes] | None
+    :return: whether it is keys-only
+    :rtype: bool
+    """
+    return metadata is not None and metadata.get(_KEYS_ONLY_METADATA) == b"1"
+
+
+def refuse_keys_only(path: Path | str, metadata: Mapping[bytes, bytes] | None) -> None:
+    """refuse a keys-only file where its rows would be applied (:class:`_KeysOnlyRefusedError`).
+
+    :param path: the file, for the message
+    :ptype path: Path | str
+    :param metadata: its schema metadata
+    :ptype metadata: Mapping[bytes, bytes] | None
+    :return: nothing
+    :rtype: None
+    :raises _KeysOnlyRefusedError: when it is keys-only
+    """
+    if is_keys_only(metadata):
+        raise _KeysOnlyRefusedError(
+            f"{path}: a keys-only delta file names keys without their rows; read those keys' rows by key from the "
+            f"durable store, never apply the file's null columns"
+        )
 
 
 def _prefix_text(prefix: Mapping[str, Any]) -> dict[str, str]:
@@ -912,6 +964,102 @@ def build_file_table(
     return joined.replace_schema_metadata(metadata)
 
 
+def _build_keys_file_table(
+    name: str,
+    key_types: Mapping[str, Any],
+    keys: Any,
+    prefixes: Sequence[Mapping[str, Any]],
+    write_id: str,
+) -> Any:
+    """a keys-only delta file's table (:data:`_KEYS_ONLY_METADATA`): the keys a change moved, each once in key order,
+    their key columns typed as the table's, and the prefixes it cleared; no other column. Blocking: CPU a key, for a
+    worker process or a thread on a small set.
+
+    Why the key columns typed as the table's (not text): a reader taking the moved keys (:func:`read_delta_key_rows`)
+    reads its copy by them as it reads an ordinary file's, typed alike. The keys may be more than the change moved (a
+    lost write's window names every key stamped in it): a reader decides upsert or delete from the key's current row,
+    so a key that did not change is read again harmlessly.
+
+    :param name: the table
+    :ptype name: str
+    :param key_types: each key column, in key order, onto its Arrow type as the rail answers it
+    :ptype key_types: Mapping[str, pyarrow.DataType]
+    :param keys: the keys, a column each (text or typed; cast to ``key_types``)
+    :ptype keys: pyarrow.Table
+    :param prefixes: the key prefixes the change cleared, the leading key columns and their values; ``{}`` the table
+    :ptype prefixes: Sequence[Mapping[str, Any]]
+    :param write_id: the file's unique id
+    :ptype write_id: str
+    :return: the file's table
+    :rtype: pyarrow.Table
+    :raises ImportError: without pyarrow
+    :raises ValueError: when a prefix is not a leading slice of the key, or the keys lack a key column
+    """
+    if not _PYARROW:
+        raise ImportError("a delta file needs pyarrow: install 3tears[snapshot]")
+    key = tuple(key_types)
+    named: list[dict[str, str]] = []
+    for prefix in prefixes:
+        text = _prefix_text(prefix)
+        if set(text) != set(key[: len(text)]):
+            raise ValueError(f"{name}: {dict(prefix)} is not a key prefix of {list(key)}")
+        if text not in named:
+            named.append(text)
+    missing = [column for column in key if column not in keys.column_names]
+    if missing:
+        raise ValueError(f"{name}: the keys lack key column {missing[0]!r}")
+    typed = pa.table({column: keys.column(column).cast(kind) for column, kind in key_types.items()})
+    if typed.num_rows:
+        # each key once, in key order: the order an ordinary file's rows are in, and nothing a reader must sort
+        typed = typed.group_by(list(key), use_threads=False).aggregate([]).sort_by([(c, "ascending") for c in key])
+    count = typed.num_rows
+    typed = typed.append_column(pa.field(_DELETED_COLUMN, pa.bool_(), False), pa.array(np.zeros(count, dtype=bool)))
+    typed = typed.append_column(pa.field(_WRITTEN_COLUMN, pa.int32(), False), pa.array(np.zeros(count, dtype=np.int32)))
+    metadata = {
+        _TABLE_METADATA: name.encode(),
+        _WRITE_METADATA: write_id.encode(),
+        _KEY_METADATA: json.dumps(list(key)).encode(),
+        # one written set, empty: a keys-only row sets no column, so a row reader that ignored the mark would still
+        # keep every held column; it never gets that far (_KeysOnlyRefusedError)
+        _WRITTEN_METADATA: json.dumps([[]]).encode(),
+        _PREFIXES_METADATA: json.dumps(named).encode(),
+        _FORMAT_METADATA: _DELTA_FORMAT,
+        _KEYS_ONLY_METADATA: b"1",
+    }
+    return one_batch(typed).replace_schema_metadata(metadata)
+
+
+def _write_keys_file(
+    root: Path,
+    name: str,
+    key_types: Mapping[str, Any],
+    keys: Any,
+    prefixes: Sequence[Mapping[str, Any]],
+    write_id: str,
+) -> str:
+    """save a keys-only delta file (:func:`_build_keys_file_table`) under its name, as every delta file is saved
+    (:func:`write_table_file`: a temporary name, flushed, renamed, the directory flushed). Blocking.
+
+    :param root: the delta files' directory
+    :ptype root: Path
+    :param name: the table
+    :ptype name: str
+    :param key_types: each key column onto its Arrow type
+    :ptype key_types: Mapping[str, pyarrow.DataType]
+    :param keys: the keys
+    :ptype keys: pyarrow.Table
+    :param prefixes: the prefixes cleared
+    :ptype prefixes: Sequence[Mapping[str, Any]]
+    :param write_id: the file's unique id
+    :ptype write_id: str
+    :return: the file's name under ``root``
+    :rtype: str
+    :raises ValueError: when the table, write id, a prefix or the keys cannot make a file
+    :raises OSError: when the file cannot be written
+    """
+    return write_table_file(root, name, write_id, _build_keys_file_table(name, key_types, keys, prefixes, write_id))
+
+
 @dataclass(frozen=True, slots=True)
 class DeltaChange:
     """one row of a delta file: a row a write upserted, or a key it deleted.
@@ -970,6 +1118,8 @@ class DeltaKeys:
     :ivar table: the table the file holds rows of
     :ivar confirmed: the writer wrote it again from L3 for a failed load request's keys (:data:`_CONFIRMED_METADATA`):
         a record naming it unconfirmed may be applied from it
+    :ivar keys_only: the file names keys without their rows (:data:`_KEYS_ONLY_METADATA`): a reader of rows reads
+        these keys' current rows by key from the durable store
     """
 
     key: tuple[str, ...]
@@ -977,6 +1127,7 @@ class DeltaKeys:
     prefixes: tuple[dict[str, str], ...]
     table: str = ""
     confirmed: bool = False
+    keys_only: bool = False
 
 
 @contextmanager
@@ -1218,6 +1369,8 @@ def read_delta_table(path: Path, *, table: str | None = None) -> DeltaTable:
         read.validate(full=True)
         metadata = read.schema.metadata or {}
         named, write = _checked_metadata(path, metadata, table)
+        # a keys-only file has no rows to apply: refused loudly, never its null columns applied (_KEYS_ONLY_METADATA)
+        refuse_keys_only(path, metadata)
         sets = tuple(frozenset(columns) for columns in json.loads(metadata[_WRITTEN_METADATA]))
         prefixes = tuple(dict(prefix) for prefix in json.loads(metadata[_PREFIXES_METADATA]))
         key = tuple(json.loads(metadata[_KEY_METADATA]))
@@ -1278,7 +1431,14 @@ def read_delta_file_keys(path: Path, *, table: str | None = None) -> DeltaKeys:
         keys.validate(full=True)
         texts = key_text_table(keys, key)
         confirmed = metadata.get(_CONFIRMED_METADATA) == _CONFIRMED_FROM_L3
-    return DeltaKeys(key=key, keys=_first_written(texts, key), prefixes=prefixes, table=named, confirmed=confirmed)
+    return DeltaKeys(
+        key=key,
+        keys=_first_written(texts, key),
+        prefixes=prefixes,
+        table=named,
+        confirmed=confirmed,
+        keys_only=is_keys_only(metadata),
+    )
 
 
 @dataclass(frozen=True, slots=True)
@@ -1313,7 +1473,10 @@ class DeltaKeyRows:
         hold (a null :attr:`state_column` that is not a key column: a recreated delete of a table keyed without its
         state, decision 27, or a file older than it). A reader filing deletes by state cannot place such a key and must
         treat it as of every state, never as of none. All False for a key column, whose state every row holds; None
-        when the caller asked for no state column
+        when the caller asked for no state column. On a keys-only file of a table keyed without its state, True for
+        every row: the file names keys alone, so the reader places each in every state
+    :ivar keys_only: the file names keys without their rows (:data:`_KEYS_ONLY_METADATA`): every row reads as written
+        and none as deleted, which is no verdict; the reader decides upsert or delete from each key's current row
     """
 
     table: str
@@ -1326,6 +1489,7 @@ class DeltaKeyRows:
     recreated: bool = False
     recreated_partial: bool = False
     state_unknown: Any = None
+    keys_only: bool = False
 
 
 def read_delta_key_rows(path: Path, *, state_column: str | None, table: str | None = None) -> DeltaKeyRows:
@@ -1367,7 +1531,14 @@ def read_delta_key_rows(path: Path, *, state_column: str | None, table: str | No
         named, write = _checked_metadata(path, metadata, table)
         key = tuple(json.loads(metadata[_KEY_METADATA]))
         prefixes = tuple(dict(prefix) for prefix in json.loads(metadata[_PREFIXES_METADATA]))
-        wanted = [*key, *(() if state_column is None or state_column in key else (state_column,)), _DELETED_COLUMN]
+        keys_only = is_keys_only(metadata)
+        # a keys-only file holds the key columns alone: a state column outside the key is not in it, read as unknown
+        stateless = keys_only and state_column is not None and state_column not in key
+        wanted = [
+            *key,
+            *(() if state_column is None or state_column in key or stateless else (state_column,)),
+            _DELETED_COLUMN,
+        ]
         missing = [column for column in wanted if schema.get_field_index(column) < 0]
         if missing:
             raise KeyError(f"the file has no column {missing[0]!r}")
@@ -1375,13 +1546,20 @@ def read_delta_key_rows(path: Path, *, state_column: str | None, table: str | No
         options = pa_ipc.IpcReadOptions(included_fields=sorted(schema.get_field_index(column) for column in wanted))
         rows = pa_ipc.open_file(pa.BufferReader(body), options=options).read_all().select(wanted)
         rows.validate(full=True)
+        if stateless:
+            assert state_column is not None  # noqa: S101 -- stateless says so
+            # placed where an ordinary file holds it (before the delete flag), every value null: no state is known
+            rows = rows.add_column(len(key), state_column, pa.nulls(rows.num_rows, pa.string()))
         confirmed = metadata.get(_CONFIRMED_METADATA) == _CONFIRMED_FROM_L3
         recreated = _RECREATED_METADATA in metadata
         partial = _RECREATED_PARTIAL_METADATA in metadata
-        # a delete marker whose state the file does not hold: typed, never a null a reader could take for a state
+        # a delete marker whose state the file does not hold: typed, never a null a reader could take for a state; on a
+        # keys-only file without its state, every key (written or gone, the reader tells from its current row)
         state_unknown = (
             None
             if state_column is None
+            else pa.array(np.ones(rows.num_rows, dtype=bool))
+            if stateless
             else pc.and_(
                 pc.fill_null(rows.column(_DELETED_COLUMN), False),
                 pc.is_null(rows.column(state_column)),
@@ -1398,6 +1576,7 @@ def read_delta_key_rows(path: Path, *, state_column: str | None, table: str | No
         recreated=recreated,
         recreated_partial=partial,
         state_unknown=state_unknown,
+        keys_only=keys_only,
     )
 
 

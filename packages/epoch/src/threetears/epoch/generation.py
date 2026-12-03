@@ -1175,6 +1175,7 @@ class EpochGenerationSource(_ChangeLogReading):
         s_min: int | None = None,
         cleanup_floor: int | None = None,
         s_max: int | None = None,
+        keys_delta_file: str | None = None,
     ) -> str:
         """append the epochs of one committed write: the rows it changed, the whole table, or keys unknown.
 
@@ -1232,6 +1233,10 @@ class EpochGenerationSource(_ChangeLogReading):
             (:attr:`~threetears.core.collections.epoch_change.EpochChange.s_max`): the bracket the durable list of
             delta files keeps, so a lost file is rebuilt by an epoch range once its record has left the log
         :ptype s_max: int | None
+        :param keys_delta_file: a keys-only file naming the change's keys without their rows
+            (:attr:`~threetears.core.collections.epoch_change.EpochChange.delta_file_keys_only`): lost-write recovery's
+            or a log restore's, stored under its own field so an older reader never opens it; requires ``rows=None``
+        :ptype keys_delta_file: str | None
         :return: the generation token the advance wrote
         :rtype: str
         :raises GenerationUnavailableError: when the epoch could not be appended
@@ -1241,7 +1246,7 @@ class EpochGenerationSource(_ChangeLogReading):
         if tenant is not None and rows:
             rows = [row if row.tenant is not None else row.model_copy(update={"tenant": tenant}) for row in rows]
         # each tenant's rows under its own key; a rowless record under the write's tenant, else ``_all``
-        named_file = delta_file is not None or unconfirmed_delta_file is not None
+        named_file = delta_file is not None or unconfirmed_delta_file is not None or keys_delta_file is not None
         bodies: list[tuple[str | None, bytes]]
         if rows is None or not rows:
             bodies = [
@@ -1264,6 +1269,7 @@ class EpochGenerationSource(_ChangeLogReading):
                         cleanup_floor=cleanup_floor,
                         part=(0, 1) if named_file else None,
                         s_max=s_max,
+                        keys_delta_file=keys_delta_file,
                     ),
                 )
             ]
