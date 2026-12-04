@@ -884,6 +884,18 @@ allocated 527,445 bytes at its peak before (a frozenset copied whole), 16,309 no
 `threetears_mcp_grant_reads_in_flight` and `threetears_mcp_grant_read_marks_held`, changed where the maps change.
 Nothing for a consumer to change.
 
+### core: `bare_loop_lateness_beside(load)`, a loop-lateness baseline taken beside the test's own off-loop load
+
+**Added:** `threetears.core.testing.calibrate.bare_loop_lateness_beside(load, *, at_least=0.5, every=0.002)`. It runs
+the same ticker as `bare_loop_lateness` and answers the same statistic: the worst wake past `every`, in seconds. The
+ticker ticks while the loop does nothing but await `load()`, the work under test's own off-loop load (worker jobs,
+database reads). `bare_loop_lateness` loads the machine with GIL-free threads of its own instead. A load shorter than
+`at_least` (`LOOP_LATENESS_AT_LEAST`, the 0.5 s window callers already give `bare_loop_lateness`) runs again, back to
+back. An error the load raises propagates; a cancelled call cancels the run in flight and waits for it. It refuses to
+start in a 3tears test not marked `loop_timing`, as `best_seconds()` does. Its consumer is the hub's
+`tests/unit/hub/security/test_connection_fence_scale.py`, whose wall-clock bound (`bare + 2 ms`) takes it as `bare`,
+adopted in the same release. `bare_loop_lateness` is unchanged: it shares the ticker's code.
+
 ### ci: pull requests into `release/0.96.x` run the checks
 
 **Changed:** `ci.yml` runs on pull requests into `release/0.96.x`, the 0.96 maintenance line cut from v0.96.5, and
