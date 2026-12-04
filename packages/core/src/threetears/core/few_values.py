@@ -27,7 +27,7 @@ from threetears.interfaces.errors import PicklesWhole
 if TYPE_CHECKING:
     import pyarrow as pa
 
-__all__ = ["FEW_VALUES_CEILING", "TooManyValuesError", "few_rows", "few_values"]
+__all__ = ["few_rows", "few_values"]
 
 #: the most values or rows one call may ask for. WHY 256: the sites this door is for ask for five examples or one
 #: marker per table asked (a handful); a few hundred Python objects cost nothing in a serving process, and a cap far
