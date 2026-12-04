@@ -6,6 +6,29 @@ packages (bumped in lock-step).
 
 ## Unreleased
 
+### core: a copy's let-go count includes the rows a writer's copy-only drops removed
+
+**Changed** (the owner's ruling of 2026-12-03: "rows let go" means every row the copy let go, whichever mechanism did
+it): `SharedCopyBackend.let_go`, `Applied.let_go.rows` and the counter `shared_copy_let_go_rows_total{table}` now
+count, beside the rows the hooks let go, the held rows a writer's copy-only drops (`LoadDelta.copy_only_prefixes`,
+`CallerTransaction.record_copy_only_prefixes`, `WriterDrops`' `NamedDrops`) removed from the copy, each row once.
+
+- The copy's merge flags a key the last file reaching it left not held by a copy-only clear
+  (`DeltaTable.copy_prefixes`, `HeldDeltaRows.dropped()`), and the follower stages those keys as a drops page
+  (`shared_copy.DROPS`, `SharedCopyStages.stage_drops`) after the page's rows. The apply deletes them as a keys page
+  and counts the held rows it deleted for a key whose last page is a drops page. A key a later page writes again is
+  neither removed nor counted; a row a hook lets go after a drop removed it is counted once. An ordinary clear (one
+  that deleted from L3) counts nothing.
+- No read of its own: the flag comes from the files the merge reads anyway, the count from the rows the apply already
+  found deleted, one hash of the change's own keys. No L3 read, no SQL.
+- `Applied.let_go` is now set for a change whose drops removed rows even when the hooks let nothing go (its
+  `version` None then).
+- `cache.duckdb.DuckDBBackend` keeps no let-go count: it is staged the keys page alone, as before.
+
+**Consumers (reports):** nothing to call. A dashboard reading `shared_copy_let_go_rows_total` (the retention row) or
+a status reading `SharedCopyBackend.let_go` now sees the writer's copy-only drops beside the settle's let-go; once the
+LSF loader names its drops (step 4), the settle's let-go of those runs goes and the count keeps showing them.
+
 ### core: a table with a `NUMERIC` column folds under a keep rule as data
 
 **Fixed**: `FoldedTable` checked a keep rule as data (`keep_units`) against columns built from their type tags alone,

@@ -102,10 +102,21 @@ change once more to a fresh one; ``failed``, anything else), the copy serving it
 each, failed or not, the store's room is set (``shared_copy_store_room_bytes``: its bound less what it holds), from the
 store's own tallies (``SharedArrowStore.status``), never a directory walk, so the event loop sets it at no cost.
 
-**What the copy lets go** (moved from reports' ``CountedCopyBackend``). Every row the hooks let go, of an apply, a
-reload publish or a whole settle, is counted by table (``shared_copy_let_go_rows_total{table}``), and
+**What the copy lets go** (moved from reports' ``CountedCopyBackend``). Every row the copy let go, whichever
+mechanism did it, is counted by table (``shared_copy_let_go_rows_total{table}``), and
 :attr:`SharedCopyBackend.let_go` holds the same counts since the copy started, for a product's status: each
-``Applied.let_go`` added up on the event loop as it publishes, no row read.
+``Applied.let_go`` added up on the event loop as it publishes, no row read. Two mechanisms let rows go (the owner's
+ruling of 2026-12-03: "rows let go" means every row the copy let go):
+
+- the hooks' let-go (:class:`LetGoRows`), of an apply, a reload publish or a whole settle;
+- a writer's copy-only drops (``LoadDelta.copy_only_prefixes``, ``CallerTransaction.record_copy_only_prefixes``):
+  rows L3 keeps that every copy removes. The follower stages the keys such a drop removed as a drops page
+  (:data:`DROPS`), deleted as a keys page is; the apply counts the held rows it deleted for a key whose last page is
+  a drops page. Counted where they are removed, from the rows the apply already found deleted (``_TableApplied.
+  deleted_rows``), matched against the drops page's keys by one hash of the change's own keys: no read and no pass
+  of its own. A key a later page writes again (a rows page) or leaves (a leave page) is neither removed nor counted;
+  one a later keys page deletes is removed and not counted (L3 deleted it too). A row a drop removed is no longer in
+  the version the hooks' let-go publish reads, so a row both let go is counted once.
 """
 
 from __future__ import annotations
@@ -231,6 +242,7 @@ from threetears.observe import contain, get_logger
 from threetears.observe.metrics import counter, gauge
 
 __all__ = [
+    "DROPS",
     "INDEX_PREFIXES",
     "KEYED_PREFIX_TABLES",
     "KEYED_READ_TABLES",
@@ -297,12 +309,13 @@ _STORE_ROOM = gauge(
     description="bytes the shared copy's store has left: its bound less what it holds, set after each change",
 )
 
-#: the rows the copy's hooks let go (:class:`DerivedPages`'s ``let_go``), by table, of every apply, reload publish and
-#: whole settle that published them (``Applied.let_go``). A product's dashboard reads it (reports' retention row)
+#: the rows the copy let go, by table: its hooks' (:class:`DerivedPages`'s ``let_go``) and a writer's copy-only
+#: drops' (:data:`DROPS`), of every apply, reload publish and whole settle that published them (``Applied.let_go``). A
+#: product's dashboard reads it (reports' retention row)
 _LET_GO_ROWS = counter(
     "shared_copy_let_go_rows_total",
-    description="rows the shared copy's hooks let go (retention), by table, of each apply, reload publish and whole "
-    "settle that published them",
+    description="rows the shared copy let go, by table: its hooks' let-go (retention) and a writer's copy-only drops, "
+    "of each apply, reload publish and whole settle that published them",
     label_names=("table",),
 )
 
@@ -315,6 +328,11 @@ KEYS: Final = "keys"
 #: read (``copy_follower.CopyFollower._leave_out``); settled here, in the apply worker, so the serving process never
 #: filters the staged pages
 LEAVE: Final = "leave"
+#: a page of keys a writer's copy-only drop removed (``LoadDelta.copy_only_prefixes``; L3 keeps their rows): deleted as
+#: a keys page's (:data:`KEYS`) are, and each held row deleted for a key whose last page is one is counted as let go
+#: (:attr:`SharedCopyBackend.let_go`). Why a kind of its own: the apply alone knows which held rows a change removed,
+#: so the count is taken there, from rows it already found (the owner's ruling of 2026-12-03)
+DROPS: Final = "drops"
 
 #: between a table and its part in a version's file name, and the files' suffix: ``{table}@{part}.arrow``
 #: (``shared_arrow.version_files``' contract)
@@ -406,6 +424,10 @@ _ROW: Final = "__row"
 #: whether a key's event is a leave page's (:data:`LEAVE`): a key whose last event is one is left as held
 _LEFT: Final = "__left"
 
+#: whether a key's event is a drops page's (:data:`DROPS`): a key whose last event is one is deleted, and its held row
+#: counted as let go
+_DROPPED: Final = "__dropped"
+
 #: a scope value no key's locator names (a key the copy never held): its part is none
 _NO_SCOPE: Final = "\x00none"
 
@@ -414,9 +436,10 @@ _NO_SCOPE: Final = "\x00none"
 class ChangePage:
     """one page of a change, in the order staged.
 
-    :ivar kind: :data:`ROWS` (upsert its rows), :data:`KEYS` (delete its keys), :data:`LEAVE` (leave its keys as
-        held: the change's earlier pages of them are void) or :data:`PARTS` (a full's part files, :data:`_PART_FILES`:
-        their rows upserted, read by the apply worker itself, :func:`part_files_page`)
+    :ivar kind: :data:`ROWS` (upsert its rows), :data:`KEYS` (delete its keys), :data:`DROPS` (delete its keys, a
+        writer's copy-only drop's: each held row deleted counted as let go), :data:`LEAVE` (leave its keys as held: the
+        change's earlier pages of them are void) or :data:`PARTS` (a full's part files, :data:`_PART_FILES`: their rows
+        upserted, read by the apply worker itself, :func:`part_files_page`)
     :ivar table: the table
     :ivar rows: its rows (every column of the table) or its keys (the key's columns, as text or typed)
     :ivar places: for a page joining several of its change's pages, each run of its rows, in row order: its place and
@@ -435,8 +458,10 @@ class ChangePage:
     places: tuple[tuple[int, int], ...] = ()
 
     def __post_init__(self) -> None:
-        if self.kind not in (ROWS, KEYS, LEAVE, PARTS):
-            raise ValueError(f"a change's page is {ROWS!r}, {KEYS!r}, {LEAVE!r} or {PARTS!r}, not {self.kind!r}")
+        if self.kind not in (ROWS, KEYS, DROPS, LEAVE, PARTS):
+            raise ValueError(
+                f"a change's page is {ROWS!r}, {KEYS!r}, {DROPS!r}, {LEAVE!r} or {PARTS!r}, not {self.kind!r}"
+            )
         if self.kind == PARTS and not self.rows.schema.equals(_PART_FILES):
             raise ValueError(f"a page of part files holds {_PART_FILES.names}, not {self.rows.schema.names}")
         if self.places and sum(rows for _place, rows in self.places) != self.rows.num_rows:
@@ -830,9 +855,10 @@ class Applied:
     :ivar worker: the process the apply ran in
     :ivar files: the files the version holds
     :ivar merge_due: whether a merge is due after it: small parts to pack, or more files than the bound
-    :ivar let_go: what the hooks let go of it, published right after it (:class:`DerivedPages`'s ``let_go``); None for
-        nothing let go, or a let-go that failed (said at ERROR: the copy keeps those rows until a later settle lets
-        them go again)
+    :ivar let_go: what the copy let go with it: the held rows its drops pages removed (:data:`DROPS`, a writer's
+        copy-only drops, in this version) and what the hooks let go of it, published right after it
+        (:class:`DerivedPages`'s ``let_go``), each row once; None for nothing let go. A hooks' let-go that failed is said
+        at ERROR and counts nothing (the copy keeps those rows until a later settle lets them go again)
     """
 
     version: str
@@ -893,14 +919,36 @@ class Applied:
 class LetGone:
     """what a change's hooks let go (:class:`DerivedPages`'s ``let_go``), published as a version of its own.
 
-    :ivar version: the version published; None when nothing held matched
-    :ivar parts: each table's parts written (True) or dropped (False)
-    :ivar rows: each table's rows the copy lost
+    :ivar version: the hooks' let-go's version; None when nothing held matched it (or the hooks let nothing go)
+    :ivar parts: each table's parts its let-go wrote (True) or dropped (False)
+    :ivar rows: each table's rows the copy lost: the hooks' let-go's and, for an apply's, its drops pages' (:data:`DROPS`)
     """
 
     version: str | None
     parts: Mapping[str, Mapping[str, bool]]
     rows: Mapping[str, int]
+
+
+def _with_dropped(gone: LetGone | None, dropped: Sequence[tuple[str, int]]) -> LetGone | None:
+    """what a change let go: its hooks' let-go (``gone``) with the held rows its drops pages removed (``dropped``,
+    :data:`DROPS`) added to each table's rows. A row is in one or the other, never both: a dropped row is gone from the
+    version the hooks' let-go reads.
+
+    :param gone: the hooks' let-go; None for none
+    :ptype gone: LetGone | None
+    :param dropped: each table's rows the drops removed
+    :ptype dropped: Sequence[tuple[str, int]]
+    :return: both; None when neither let anything go
+    :rtype: LetGone | None
+    """
+    if not dropped:
+        return gone
+    held: Mapping[str, int] = EMPTY if gone is None else gone.rows
+    added = dict(dropped)  # function-local: a count a table, a handful
+    rows = frozen((table, int(held.get(table, 0)) + added.get(table, 0)) for table in sorted({*held, *added}))
+    if gone is None:
+        return LetGone(version=None, parts=EMPTY, rows=rows)
+    return replace(gone, rows=rows)
 
 
 @dataclass(frozen=True, slots=True)
@@ -1041,6 +1089,9 @@ class _Outcome:
     let_go: tuple[tuple[str, str], ...] = ()
     #: each table's rows the copy lost to a let-go applied in this job (a whole settle's)
     lost: tuple[tuple[str, int], ...] = ()
+    #: each table's held rows this change's drops pages removed (:data:`DROPS`, :func:`_dropped_rows`): counted as
+    #: let go with the change
+    dropped: tuple[tuple[str, int], ...] = ()
     #: part files of a full this job put in key order as it loaded them (an older writer's, a delta named as the part:
     #: :func:`_loaded_as_is`); none for a full the writer wrote in key order
     resorted: int = 0
@@ -1175,11 +1226,13 @@ class _Merges:
 
 @dataclass(frozen=True, slots=True)
 class _Settled:
-    """a table's change settled: its rows upserted, its keys deleted, and every key it names (both)."""
+    """a table's change settled: its rows upserted, its keys deleted, every key it names (both), and the deleted keys
+    whose last page is a drops page (:data:`DROPS`; None for none)."""
 
     rows: pa.Table
     deleted: pa.Table
     named: pa.Table
+    dropped: pa.Table | None = None
 
 
 def file_name(table: str, part: str) -> str:
@@ -1953,7 +2006,8 @@ def _settled(
     unread: Collection[str] = (),
 ) -> _Settled:
     """a table's pages, in order, as the rows they leave upserted and the keys deleted: each key's last page wins, and
-    a key whose last page is a leave page (:data:`LEAVE`) is neither: the change leaves it as held.
+    a key whose last page is a leave page (:data:`LEAVE`) is neither: the change leaves it as held. A key whose last
+    page is a drops page (:data:`DROPS`) is deleted and named among the dropped too.
 
     An instant in the key (``instants``) is kept in one spelling, of the rows and of the keys alike, so a key a change
     record names (``key_text``: ``2026-11-03T23:59:00.000000+00:00``) finds the row the rail wrote
@@ -1993,7 +2047,8 @@ def _settled(
         else:
             at = pa.nulls(page.num_rows, pa.int64())
         left = pa.array(np.full(page.num_rows, kind == LEAVE, dtype=np.bool_))
-        events.append(keys.append_column(_ROW, at).append_column(_LEFT, left))
+        dropped = pa.array(np.full(page.num_rows, kind == DROPS, dtype=np.bool_))
+        events.append(keys.append_column(_ROW, at).append_column(_LEFT, left).append_column(_DROPPED, dropped))
     if not events:
         empty = key_schema.empty_table()
         return _Settled(schema.empty_table(), empty, empty)
@@ -2007,10 +2062,13 @@ def _settled(
     final = final.filter(pc.invert(final[_LEFT])).drop_columns([_LEFT])
     upserted = pc.is_valid(final[_ROW])
     written = pa.concat_tables(rows) if rows else schema.empty_table()
+    # a drops page's key is never upserted by it: one whose last event is one is deleted, and dropped
+    dropped = final.filter(final[_DROPPED]).select(list(key))
     return _Settled(
         rows=written.take(final[_ROW].filter(upserted)),
         deleted=final.filter(pc.invert(upserted)).select(list(key)),
         named=final.select(list(key)),
+        dropped=dropped if dropped.num_rows else None,
     )
 
 
@@ -2067,10 +2125,12 @@ def _settled_by_scope(
         _settled(schema, key, scope_pages, instants, canonical, unread)
         for _, scope_pages in sorted(by_scope.items(), key=lambda item: (item[0] is None, str(item[0])))
     ]
+    drops = [one.dropped for one in each if one.dropped is not None]
     return _Settled(
         rows=pa.concat_tables([one.rows for one in each]),
         deleted=pa.concat_tables([one.deleted for one in each]),
         named=pa.concat_tables([one.named for one in each]),
+        dropped=pa.concat_tables(drops) if drops else None,
     )
 
 
@@ -3954,6 +4014,7 @@ def _joined_settled(settled: _Settled | None, pieced: _Settled) -> _Settled:
         rows=pa.concat_tables([settled.rows, pieced.rows.select(settled.rows.schema.names)], promote_options="default"),
         deleted=settled.deleted,
         named=pa.concat_tables([settled.named, pieced.named], promote_options="default"),
+        dropped=settled.dropped,
     )
 
 
@@ -5590,6 +5651,7 @@ def apply_job(context: JobContext, plan: ApplyPlan) -> _Outcome:
         settled, after = _apply_pages(
             tables, files, [*view.pages, *pages], result, view.locators, root=plan.root, version=version
         )
+        dropped = _dropped_rows(tables, settled, after)
         rows += sum(change.rows.num_rows for change in settled.values())
         derived_keys: tuple[tuple[str, bytes], ...] = ()
         kept = _HeldUnits()
@@ -5633,6 +5695,7 @@ def apply_job(context: JobContext, plan: ApplyPlan) -> _Outcome:
         staged=staged,
         pack_due=due,
         let_go=let_go,
+        dropped=dropped,
         derived_keys=derived_keys,
         held_read=kept.read,
         held_parts=kept.parts,
@@ -5647,6 +5710,34 @@ def apply_job(context: JobContext, plan: ApplyPlan) -> _Outcome:
         stamped=result.stamped,
         adopted=result.adopted,
     )
+
+
+def _dropped_rows(
+    tables: _Tables, settled: Mapping[str, _Settled], after: Mapping[str, _TableApplied]
+) -> tuple[tuple[str, int], ...]:
+    """each table's held rows the change's drops pages removed (:data:`DROPS`): of the rows the apply found deleted
+    (``_TableApplied.deleted_rows``, as the version held them), those whose key's last page is a drops page
+    (``_Settled.dropped``). One hash match of the change's own deleted rows against its own dropped keys: no part read,
+    no pass of its own, so the count costs the change's size, never the table's.
+
+    :param tables: the tables
+    :ptype tables: _Tables
+    :param settled: each table's change settled
+    :ptype settled: Mapping[str, _Settled]
+    :param after: each table's change applied
+    :ptype after: Mapping[str, _TableApplied]
+    :return: each table with a row so removed, and how many, in name order
+    :rtype: tuple[tuple[str, int], ...]
+    """
+    counted: list[tuple[str, int]] = []
+    for table, change in sorted(settled.items()):
+        done = after.get(table)
+        if change.dropped is None or done is None or not done.deleted_rows.num_rows:
+            continue
+        removed = len(rows_named(done.deleted_rows, change.dropped, tables.rules[table].key))
+        if removed:
+            counted.append((table, removed))
+    return tuple(counted)
 
 
 def _applied_tables(
@@ -6348,7 +6439,7 @@ class SharedCopyBackend:
         #: whether a whole settle is due (:meth:`defer_hooks_until_whole`): until it publishes, changes apply with no
         #: ``derive``
         self._whole_due = False
-        #: each table's rows the hooks let go since the copy started (:attr:`let_go`): replaced whole on the loop
+        #: each table's rows the copy let go since it started (:attr:`let_go`): replaced whole on the loop
         self._let_go: Mapping[str, int] = EMPTY
         self._pool = SharedArrowPool(
             store,
@@ -6375,7 +6466,8 @@ class SharedCopyBackend:
 
     @property
     def let_go(self) -> Mapping[str, int]:
-        """each table's rows the hooks let go since the copy started (``shared_copy_let_go_rows_total``), read-only.
+        """each table's rows the copy let go since it started (``shared_copy_let_go_rows_total``), read-only: its
+        hooks' let-go and the rows a writer's copy-only drops removed (:data:`DROPS`), each row once.
 
         :return: table -> rows; a table appears once any of its rows was let go
         :rtype: Mapping[str, int]
@@ -6672,6 +6764,7 @@ class SharedCopyBackend:
             # written by the landing's own publishes, before this version: the change's parts all the same
             for part in landed_parts:
                 parts.setdefault(table, {}).setdefault(part, True)
+        let_gone = _with_dropped(let_gone, outcome.dropped)
         self._count_let_go(let_gone)
         return Applied(
             version=version,
