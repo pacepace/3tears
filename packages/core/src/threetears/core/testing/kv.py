@@ -90,7 +90,7 @@ from uuid import uuid7
 
 from pydantic import BaseModel
 
-from threetears.core.frozen_state import frozen, logged, with_entry, without_entry
+from threetears.core.frozen_state import frozen, hashed_map, with_entry, without_entry
 from threetears.nats.change_log import ChangeLogEntry, ChangeLogState
 from threetears.nats.errors import (
     KvBucketNotFoundError,
@@ -230,19 +230,22 @@ class FakeKvBucket:
         self._direct = direct
         self._max_bytes = max_bytes
         # every map below is a read-only snapshot replaced whole: a fake that changed one in place could hide the very
-        # races (a reader holding it across an await) it exists to catch. The ones that grow with keys are logged
-        # (frozen_state.logged): a write copies a key about log2(n) times, never the whole map (a 33,786-row refill held the loop
-        # 15 ms a write when each copied every key)
-        self._entries: Mapping[str, _Entry] = logged()
+        # races (a reader holding it across an await) it exists to catch. The ones that grow with keys are hashed maps
+        # (frozen_state.hashed_map, a persistent hash trie): a write makes anew its key's leaf and path, never the whole
+        # map (a 33,786-row refill held the loop 15 ms a write when each copied every key), and what they store is their
+        # live keys however long a test writes. Measured (2026-12-03, CPU, median of 7, host shared, load ~13 on 10
+        # cores), a 33,786-write refill of two maps: logged map 407 ms, hashed 235, sorted (B-tree) 410; the same keys
+        # written again: 230, 134, 241. Their order is no order: keys() sorts by revision, as the real bucket lists them
+        self._entries: Mapping[str, _Entry] = hashed_map()
         # the stored size of each key's latest message (its value or its deletion marker), and their
         # total: what a bounded bucket counts against ``max_bytes``
-        self._sizes: Mapping[str, int] = logged()
+        self._sizes: Mapping[str, int] = hashed_map()
         self._stored_bytes = 0
         # the revision of each deleted key's marker: its latest message once its value is gone.
-        self._markers: Mapping[str, int] = logged()
+        self._markers: Mapping[str, int] = hashed_map()
         # the bucket-clock time the server removes a marker given a lifetime (``delete``'s
         # ``marker_ttl``), by key; a marker absent here lives as long as the bucket.
-        self._marker_expiry: Mapping[str, timedelta] = logged()
+        self._marker_expiry: Mapping[str, timedelta] = hashed_map()
         self._revision = 0
         self._date_created = datetime.now(UTC)
         # set by vanish(): the stream is gone until the next operation recreates it.
@@ -283,8 +286,8 @@ class FakeKvBucket:
             self._vanished = False
             self._date_created = datetime.now(UTC)
             self._revision = 0
-            self._markers = logged()
-            self._marker_expiry = logged()
+            self._markers = hashed_map()
+            self._marker_expiry = hashed_map()
 
     def advance_clock(self, delta: timedelta) -> None:
         """move this bucket's clock forward, lapsing any per-entry TTL it passes.
@@ -557,17 +560,19 @@ class FakeKvBucket:
         Public because the alternative is reaching into the fake's entries, which the underscore
         contract forbids across classes and which every consumer was otherwise doing.
 
-        :return: the live keys, in insertion order
+        :return: the live keys, in stream order: by the revision of each key's latest message, as the real bucket
+            lists them (a key written again moves to the end)
         :rtype: tuple[str, ...]
         """
-        return tuple(key for key in tuple(self._entries) if self._live(key) is not None)
+        live = {key: entry.revision for key in tuple(self._entries) if (entry := self._live(key)) is not None}
+        return tuple(sorted(live, key=live.__getitem__))
 
     async def list_keys(self, *, prefix: str = "") -> list[str]:
         """every live key starting with ``prefix``, as :meth:`threetears.nats.kv.NatsKvBucket.list_keys`.
 
         :param prefix: keep keys starting with this; ``""`` lists every key
         :ptype prefix: str
-        :return: the live keys, in insertion order
+        :return: the live keys, in stream order (see :meth:`keys`)
         :rtype: list[str]
         :raises ValueError: when ``prefix`` carries a wildcard or whitespace, as the real one does
         """
@@ -591,10 +596,10 @@ class FakeKvBucket:
         """
         if date_created is not None and date_created.tzinfo is None:
             raise ValueError("FakeKvBucket.wipe requires a timezone-aware date_created")
-        self._entries = logged()
-        self._markers = logged()
-        self._marker_expiry = logged()
-        self._sizes = logged()
+        self._entries = hashed_map()
+        self._markers = hashed_map()
+        self._marker_expiry = hashed_map()
+        self._sizes = hashed_map()
         self._stored_bytes = 0
         self._date_created = date_created if date_created is not None else datetime.now(UTC)
         self._vanished = False
@@ -616,10 +621,10 @@ class FakeKvBucket:
         :return: None
         :rtype: None
         """
-        self._entries = logged()
-        self._markers = logged()
-        self._marker_expiry = logged()
-        self._sizes = logged()
+        self._entries = hashed_map()
+        self._markers = hashed_map()
+        self._marker_expiry = hashed_map()
+        self._sizes = hashed_map()
         self._stored_bytes = 0
         self._vanished = True
 
@@ -1701,6 +1706,7 @@ class FakeNatsClient:
         queue: str | None = None,
         max_in_flight: int | None = None,
         deadletter_on_failure: bool = True,
+        one_of_several_answerers: bool = False,
     ) -> FakeSubscription:
         """register a typed subscriber, so a real listener can run against this fake.
 
@@ -1716,10 +1722,12 @@ class FakeNatsClient:
         :ptype max_in_flight: int | None
         :param deadletter_on_failure: ignored; a callback's error reaches the publisher
         :ptype deadletter_on_failure: bool
+        :param one_of_several_answerers: ignored; the fake sends no failure answer for any subscription
+        :ptype one_of_several_answerers: bool
         :return: the subscription's handle, given back to :meth:`unsubscribe`
         :rtype: FakeSubscription
         """
-        del queue, max_in_flight, deadletter_on_failure
+        del queue, max_in_flight, deadletter_on_failure, one_of_several_answerers
         entry: tuple[Any, Any] = (cb, message_type)
         self._subscribers = with_entry(
             self._subscribers, str(subject), (*self._subscribers.get(str(subject), ()), entry)

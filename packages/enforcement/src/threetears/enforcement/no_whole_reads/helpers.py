@@ -81,6 +81,8 @@ KEYED_HELPER_CALLS: Final[frozenset[str]] = frozenset(
     {
         "read_keyed",
         "read_keyed_arrow",
+        # read_keyed's statements, each sent as a COPY (its rows as CSV text): judged as read_keyed is
+        "copy_keyed_batch",
         "read_by",
         "read_row",
         # a point read and, beside it, a step its row decides, in one statement: judged as the point read; the step
@@ -499,12 +501,20 @@ def _named(node: ast.expr | None, argument: str) -> str:
     raise _Unseen(argument)
 
 
+def _key_batch_column(element: ast.expr) -> str:
+    """one key column a ``KeyBatch`` names literally, as the statement spells it: a column, quoted; a
+    ``Pin.expr("<expression>")`` (a read's key by an expression of the row, an expression index's) as
+    :func:`_pinned_expression` spells a pinned one, so it is judged against the index holding that expression."""
+    return _pinned_expression(element, "keys") if isinstance(element, ast.Call) else _quoted(_text(element, "keys"))
+
+
 def _key_batch_columns(node: ast.expr | None) -> list[str]:
-    """the key columns a ``KeyBatch`` names, each as the statement spells it."""
+    """the key columns a ``KeyBatch`` names, each as the statement spells it (an expression marked, as a pinned one
+    is: :data:`_EXPRESSION`)."""
     if isinstance(node, ast.Call) and _name(node) == "KeyBatch":
         columns = _argument(node, "columns", 0)
         if isinstance(columns, ast.Tuple | ast.List):
-            return [_quoted(column) for column in _texts(columns, "keys")]
+            return [_key_batch_column(element) for element in columns.elts]
         if (
             isinstance(columns, ast.Call)
             and isinstance(columns.func, ast.Name)
@@ -579,6 +589,15 @@ def _read_keyed(call: ast.Call) -> list[str]:
     pinned, _ = _conditions(_by(_argument(call, "by", None)), first=len(keys) + 1, alias="t")
     # a stamped table's live guard after them, as the helper sends it (:func:`live_guarded`)
     pinned += _guard(call)
+    if any(column.startswith(_EXPRESSION) for column in keys):
+        # a key by an expression of the row (``KeyBatch((Pin.expr(...),), ...)``): each key part ``= ANY`` its
+        # array, the expression as written (as a pinned one is, :func:`_conditions`), so it is judged against the
+        # expression index holding it as the helper's ``(<expression>) = ANY($1::text[])`` reads it
+        parts = [
+            f"{column.removeprefix(_EXPRESSION) if column.startswith(_EXPRESSION) else f't.{column}'} = ANY(${place})"
+            for place, column in enumerate(keys, 1)
+        ]
+        return [f"SELECT * FROM {table} AS t{_where([*parts, *pinned])}", *own]
     unnested = ", ".join(f"${index + 1}" for index in range(len(keys)))
     named = ", ".join(f"k{index}" for index in range(len(keys)))
     joined = " AND ".join(f"t.{column} = k.k{index}" for index, column in enumerate(keys))
@@ -798,6 +817,7 @@ _LIVE_GUARDED: Final[frozenset[str]] = frozenset(
         "read_nearest",
         "read_keyed",
         "read_keyed_arrow",
+        "copy_keyed_batch",
         "keyset_page",
         "keyset_rows",
         "copy_keyed",
@@ -806,7 +826,9 @@ _LIVE_GUARDED: Final[frozenset[str]] = frozenset(
 )
 
 #: the guarded reads that take ``with_gone=``: read as stored (no guard) when it is True
-_WITH_GONE: Final[frozenset[str]] = frozenset({"read_keyed_arrow", "keyset_page", "keyset_rows", "copy_keyed"})
+_WITH_GONE: Final[frozenset[str]] = frozenset(
+    {"read_keyed_arrow", "copy_keyed_batch", "keyset_page", "keyset_rows", "copy_keyed"}
+)
 
 
 def _guard(call: ast.Call) -> list[str]:
@@ -1259,11 +1281,12 @@ def _keyed_write(call: ast.Call) -> list[str]:
     node = _argument(call, "prefix", None)
     if node is None:
         keys_node = _argument(call, "keys", None)
-        keyed = (
-            []
-            if keys_node is None
-            else [f"{column} = ANY(${place})" for place, column in enumerate(_key_batch_columns(keys_node), 1)]
-        )
+        named = [] if keys_node is None else _key_batch_columns(keys_node)
+        if any(column.startswith(_EXPRESSION) for column in named):
+            # a write by an expression key is refused where it runs (threetears.interfaces.keyed.writes): no
+            # statement to judge
+            raise _Unseen("keys")
+        keyed = [f"{column} = ANY(${place})" for place, column in enumerate(named, 1)]
         pinned, place = _conditions(_by(_argument(call, "by", None)), first=len(keyed) + 1)
         filtered, place = _filters(call, place)
         conditions = [*keyed, *pinned, *filtered]
@@ -1484,6 +1507,7 @@ _SYNTHESIZERS: Final = {
     **dict.fromkeys(STEP_CALLS, _step),
     "read_keyed": _read_keyed,
     "read_keyed_arrow": _read_keyed,
+    "copy_keyed_batch": _read_keyed,
     "read_by": _read_by,
     "read_row": _read_by,
     "read_row_beside": _read_by,
@@ -1540,6 +1564,7 @@ _READ_RELATION: Final[Mapping[str, tuple[str, int]]] = {
         (
             "read_keyed",
             "read_keyed_arrow",
+            "copy_keyed_batch",
             "read_by",
             "read_by_joined",
             "read_link_chain",

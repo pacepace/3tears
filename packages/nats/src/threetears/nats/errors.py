@@ -33,7 +33,10 @@ __all__ = [
     "PayloadTooLargeError",
     "PublishError",
     "PublishTimeoutError",
+    "RequestBusyError",
     "RequestError",
+    "RequestFailedError",
+    "RequestFailureKind",
     "RequestTimeoutError",
     "StreamSubjectsOverlapError",
     "SubscribeError",
@@ -206,6 +209,87 @@ class RequestTimeoutError(RequestError):
     not answer, answered too slowly, or answered to a reply subject that never
     got back. retrying is often right; retrying forever is not.
     """
+
+
+class RequestFailureKind(StrEnum):
+    """what a responder whose handler failed told its caller about the work.
+
+    A wire vocabulary as well as a type: the value travels in the failure answer's header, so a member is added,
+    never renamed.
+
+    :cvar BUSY: the responder ran out of a resource it waits for; the step that needed it did not run, though
+        earlier steps of the handler may have; whether sending again is safe is the caller's to know
+    :cvar BROKE: something broke while the request was handled; part of it may have run, so only the caller
+        knows whether sending it again is safe
+    """
+
+    BUSY = "busy"
+    BROKE = "broke"
+
+
+class RequestFailedError(RequestError):
+    """raised AT ONCE when the responder answered that its handler failed, instead of waiting out the timeout.
+
+    The responder's client sends this answer for any request whose handler raised before answering (see
+    :meth:`threetears.nats.NatsClient.subscribe`). It carries what failed and how, never why: the error's text,
+    which can carry table names or pieces of a statement, stays in the responder's log, on a line that carries
+    the same :attr:`reference`. Nothing is sent again for it: the handler may have done part of its work, so
+    only the caller knows whether sending again is safe. :class:`RequestBusyError` is the kind on which the
+    responder ran out of a resource it waits for: the step that needed it did not run, which often makes sending
+    again later safe -- the caller's to judge.
+
+    :ivar subject: the subject the request was sent on
+    :ivar kind: what the responder said about the work
+    :ivar reference: the short code on the responder's log line for this failure
+    """
+
+    def __init__(self, *, subject: str, kind: RequestFailureKind, reference: str) -> None:
+        """name the failure in plain words, with the reference that finds the responder's log line.
+
+        :param subject: the subject the request was sent on
+        :ptype subject: str
+        :param kind: what the responder said about the work
+        :ptype kind: RequestFailureKind
+        :param reference: the code on the responder's log line
+        :ptype reference: str
+        :return: nothing
+        :rtype: None
+        """
+        if kind is RequestFailureKind.BUSY:
+            text = (
+                f"the responder to {subject} ran out of a resource it waits for; the step that needed it did not "
+                f"run, though earlier steps may have; whether sending again is safe is the caller's to know "
+                f"(reference {reference} in the responder's log)"
+            )
+        else:
+            text = (
+                f"the responder to {subject} failed while handling the request, and part of it may have run "
+                f"(reference {reference} in the responder's log)"
+            )
+        super().__init__(text)
+        self.subject = subject
+        self.kind = kind
+        self.reference = reference
+
+
+class RequestBusyError(RequestFailedError):
+    """raised when the responder answered busy: it ran out of a resource it waits for.
+
+    The step that needed the resource did not run; earlier steps of the same handler may have. Whether sending
+    again is safe is the caller's to know; the client never sends it again itself.
+    """
+
+    def __init__(self, *, subject: str, reference: str) -> None:
+        """a :class:`RequestFailedError` of kind :attr:`RequestFailureKind.BUSY`.
+
+        :param subject: the subject the request was sent on
+        :ptype subject: str
+        :param reference: the code on the responder's log line
+        :ptype reference: str
+        :return: nothing
+        :rtype: None
+        """
+        super().__init__(subject=subject, kind=RequestFailureKind.BUSY, reference=reference)
 
 
 class KvError(NatsClientError):

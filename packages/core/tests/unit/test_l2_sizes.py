@@ -119,6 +119,7 @@ _3TEARS_KINDS = (
     "channels-deliver",
     "audit",
     "checkpoints",
+    "parked-writes",
     "agent-coordination",
 )
 

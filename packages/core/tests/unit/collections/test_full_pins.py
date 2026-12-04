@@ -110,8 +110,10 @@ async def test_two_reads_of_one_manifest_pin_it_until_both_are_done_and_a_pins_o
     None
 ):
     """Flips if one reader's unpin drops another's pin of the same manifest (two tables reloading from one full), or if
-    a copy beating for its pins alone (a fold that keeps its delta files) puts its beat after every change (an L2 put a
-    change on every replica) or says marks a deleting fold would judge."""
+    a copy beating for its pins (a fold that keeps its delta files) puts its beat after every change (an L2 put a
+    change on every replica), or if its puts do not say the marks it held at them (a fold that keeps its files judges
+    a failed load's file that landed nothing by them: Pace's ruling, 2026-12-03); a mark moved by a change and not yet
+    put is not said."""
     nats = FakeNatsClient()
     copy = CopyBeats(KVLease(nats, pod_id="reports"), copy_id="copy-a", marks=False)
     reader = CopyBeats(KVLease(nats, pod_id="reports"))
@@ -119,7 +121,7 @@ async def test_two_reads_of_one_manifest_pin_it_until_both_are_done_and_a_pins_o
     assert await copy.beat({_TABLE: "inc:1"}, renew=False), "the first beat after the start is put"
     assert not await copy.beat({_TABLE: "inc:2"}, renew=False), "a pins-only beat was put for a change"
     [beat] = (await reader.positions()).beats
-    assert dict(beat.epochs) == {} and not beat.starting
+    assert dict(beat.epochs) == {_TABLE: "inc:1"} and not beat.starting
 
     await copy.pin_full("full-a.json")
     await copy.pin_full("full-a.json")

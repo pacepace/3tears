@@ -16,6 +16,7 @@ from __future__ import annotations
 import asyncio
 import json
 import dataclasses
+import errno
 import os
 import shutil
 from collections.abc import Iterator
@@ -383,6 +384,45 @@ async def test_deletable_excludes_the_current_and_previous_manifests_files_and_a
     assert not deletable & (second.files() | third.files())
 
 
+def _eio_at(monkeypatch: pytest.MonkeyPatch, *paths: Path) -> None:
+    """the volume answers EIO (an outage, not an answer) to a lookup of each of ``paths``; every other lookup as it is."""
+    unreachable = {os.fspath(path) for path in paths}
+    real_stat = os.stat
+
+    def stat(path: Any, *args: Any, **kwargs: Any) -> os.stat_result:
+        if os.fspath(path) in unreachable:
+            raise OSError(errno.EIO, "Input/output error", os.fspath(path))
+        return real_stat(path, *args, **kwargs)
+
+    monkeypatch.setattr(os, "stat", stat)
+
+
+def test_deletable_lists_nothing_when_the_volume_fails_the_previous_manifest_s_lookup(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Flips if the deletable list takes the previous manifest for gone when the volume fails its lookup (EIO) and
+    lists the parts it names, which a copy that took it is still reading: only "no such file" is gone. A volume error
+    lists nothing that round (when in doubt, keep)."""
+    first = _full(tmp_path, 1, VA=1)
+    second = _full(tmp_path, 1, VA=2)
+    assert second.previous == first.name
+    _eio_at(monkeypatch, tmp_path / ".fulls" / "manifests" / first.name)
+    assert deletable_full_files(tmp_path) == []
+
+
+def test_no_full_is_read_from_a_manifests_directory_the_volume_fails_to_look_up(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Flips if a volume error on the manifests directory's lookup (EIO) reads as no full published: a copy then
+    waits for a full or loads otherwise, and a writer publishes one naming no previous, past a higher term's. Only
+    "no such directory" is no full; any other error is raised."""
+    _full(tmp_path, 1, VA=1)
+    _eio_at(monkeypatch, tmp_path / ".fulls" / "manifests")
+    with pytest.raises(OSError) as raised:
+        current_full_manifest(tmp_path)
+    assert raised.value.errno == errno.EIO
+
+
 # --- waiting for the full -----------------------------------------------------------------------
 
 
@@ -436,6 +476,94 @@ async def test_no_manifest_waits_saying_so_and_never_reads_l3_then_loads_the_ful
     assert follower.status().phase is FollowerPhase.FOLLOWING
     assert _held(backend) == [("VA", i, 1) for i in range(3)]
     assert registry.generation_marks.recorded(_TABLE) == "inc:5"
+    assert l3.statements == 0
+
+
+async def test_a_start_whose_look_meets_a_volume_error_on_the_manifests_looks_again_and_loads_the_full(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Flips if a volume error (EIO: an outage, not an answer) on the manifests directory's lookup during a copy's
+    start fails the start: the error left the start, and every table it had applied was applied again by the next
+    one. It is one more failed look: the copy waits saying so, looks again at the volume's pace, and loads the full
+    once the volume answers, never reading L3."""
+    _full(tmp_path, 1, VA=3)
+    manifests = os.fspath(tmp_path / ".fulls" / "manifests")
+    real_stat = os.stat
+    failed: list[str] = []
+
+    def stat(path: Any, *args: Any, **kwargs: Any) -> os.stat_result:
+        if os.fspath(path) == manifests and not failed:
+            failed.append(manifests)
+            raise OSError(errno.EIO, "Input/output error", manifests)
+        return real_stat(path, *args, **kwargs)
+
+    monkeypatch.setattr(os, "stat", stat)
+    l3, backend, registry = _L3(), _backend(), CollectionRegistry()
+    registry.follow_generation(_TABLE)
+
+    async def generation(table: str) -> str:
+        return "inc:5"
+
+    published = PublishedCopy(backend)
+    follower = CopyFollower(
+        registry,
+        [_FOLLOWED],
+        published,
+        l3,
+        settled=lambda: asyncio.sleep(0, result=0),
+        generation=generation,
+        changes=None,
+        stamp_table="scope_epochs",
+        fulls=VolumeFulls(tmp_path, [_FOLLOWED], poll_seconds=0.01),
+        queries=published.queries,
+    )
+    assert await asyncio.wait_for(follower.start(), 5) is False
+    assert failed == [manifests], "the volume's error was met by a look"
+    assert follower.status().phase is FollowerPhase.FOLLOWING
+    assert _held(backend) == [("VA", i, 1) for i in range(3)]
+    assert l3.statements == 0
+
+
+async def test_a_start_whose_stage_of_the_full_meets_a_volume_error_looks_again_and_loads_the_full(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Flips if a volume error (EIO) raised while a copy's start stages the full (a part's read) fails the start rather
+    than counting one more failed look: the copy looks again at the volume's pace and loads the full, never reading
+    L3."""
+    _full(tmp_path, 1, VA=3)
+    real_stage = VolumeFulls.stage
+    failed: list[int] = []
+
+    async def stage(self: VolumeFulls, *args: Any, **kwargs: Any) -> Any:
+        if not failed:
+            failed.append(errno.EIO)
+            raise OSError(errno.EIO, "Input/output error", os.fspath(tmp_path / ".fulls" / "parts"))
+        return await real_stage(self, *args, **kwargs)
+
+    monkeypatch.setattr(VolumeFulls, "stage", stage)
+    l3, backend, registry = _L3(), _backend(), CollectionRegistry()
+    registry.follow_generation(_TABLE)
+
+    async def generation(table: str) -> str:
+        return "inc:5"
+
+    published = PublishedCopy(backend)
+    follower = CopyFollower(
+        registry,
+        [_FOLLOWED],
+        published,
+        l3,
+        settled=lambda: asyncio.sleep(0, result=0),
+        generation=generation,
+        changes=None,
+        stamp_table="scope_epochs",
+        fulls=VolumeFulls(tmp_path, [_FOLLOWED], poll_seconds=0.01),
+        queries=published.queries,
+    )
+    assert await asyncio.wait_for(follower.start(), 5) is False
+    assert failed == [errno.EIO], "the volume's error was met by the stage"
+    assert follower.status().phase is FollowerPhase.FOLLOWING
+    assert _held(backend) == [("VA", i, 1) for i in range(3)]
     assert l3.statements == 0
 
 

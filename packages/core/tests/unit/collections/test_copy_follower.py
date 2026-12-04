@@ -2159,6 +2159,34 @@ async def test_notes_naming_a_whole_write_leave_the_table_behind_never_read_whol
     assert l3.rows_read == 0
 
 
+async def test_notes_naming_a_whole_write_are_read_once_while_the_table_stays_behind(noted_world: Any) -> None:
+    """Flips if every pass of a copy behind on a table reads its change notes again from the same point once they named
+    a whole-table write: the copy's mark does not move while behind, so each pass read a bracket that
+    only grew, held the same whole note and got the same answer. A later pass is answered ``notes_whole`` with no notes
+    read; a table caught up reads them again from its new point."""
+    world, registry = noted_world
+    l3, log, lock, backend, follower = world
+    await _warmed(world, 20)
+    before = _copy(backend)
+    l3.put(_rows("OH", 3))
+    log.commit(None, keep=False)
+    notes = _WholeNotes([(datetime.now(UTC), ("OH", "0"))])
+    registry.set_noted_keys_reader(notes)
+    lock.version += 1
+    l3.rows_read = 0
+    assert not await follower.catch_up()
+    read = notes.pages
+    assert read > 0
+    for _ in range(3):
+        assert not await follower.catch_up()
+        assert follower.status().behind == {_TABLE: "notes_whole"}
+    assert notes.pages == read, "a later pass read the same notes again"
+    assert _copy(backend) == before and l3.rows_read == 0
+    # a new point (the copy current since) reads them again: the answer is never kept past it
+    assert await registry.resolve_behind_from_notes(_TABLE, datetime.now(UTC), "inc:9") == "notes_whole"
+    assert notes.pages > read
+
+
 # --- a table the follower's owner derives, held in its checkpoint ---------------------------------------------------
 
 _DERIVED = "totals"
@@ -2691,6 +2719,93 @@ async def test_the_running_follower_tries_a_failed_pass_again_after_a_wait_with_
     assert calls["n"] == 4
     assert _copy(backend) == l3.held()
     assert follower.status().failures == 0
+
+
+async def test_a_failed_pass_waits_its_backoff_however_often_the_follower_is_poked() -> None:
+    """Flips if a poke ends the wait before a failed pass is tried again (2026-12-03): every key heard pokes,
+    so under a steady flow of changes a failing pass was tried again at once, pass after pass, with no backoff. Here
+    the follower is poked every 10 ms for 0.5 s after the first failure, inside its 2 s wait: no second try."""
+    (l3, log, lock, backend, follower), _registry = _world(retry_waits=(2.0, 2.0))
+    await _warmed((l3, log, lock, backend, follower), 10)
+    l3.put([("VA", 6, 3)])
+    log.commit([("VA", 6)])
+    lock.version += 1
+    calls = _dies_applying(backend, 100)
+    running = asyncio.create_task(follower.run())
+    try:
+        follower.poke()
+        async with asyncio.timeout(10):
+            while not follower.status().failures:
+                await asyncio.sleep(0.01)
+        for _ in range(50):
+            follower.poke()
+            await asyncio.sleep(0.01)
+        assert calls["n"] == 1, f"the failed pass was tried {calls['n']} times inside its wait"
+    finally:
+        running.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await running
+
+
+def _l3_fails_on_read(l3: _L3, nth: int) -> None:
+    """the ``nth`` keyed read of L3 from now fails (a dropped reply); every other answers."""
+    real = l3.fetch
+    calls = {"n": 0}
+
+    async def failing(sql: str, *params: Any) -> list[dict[str, Any]]:
+        if not sql.startswith("SELECT version()"):
+            calls["n"] += 1
+            if calls["n"] == nth:
+                await asyncio.sleep(0)
+                raise ConnectionError("the L3 rail dropped the reply")
+        return await real(sql, *params)
+
+    l3.fetch = failing  # type: ignore[method-assign]
+
+
+async def test_a_pass_failing_mid_read_keeps_the_pages_it_staged_and_the_next_pass_reads_only_the_rest(
+    world: Any,
+) -> None:
+    """Flips if a pass whose L3 read fails part way drops the pages it staged: the next pass then reads every key of
+    the change again (2026-12-03: 150 rows read again where 100 were left)."""
+    l3, log, lock, backend, follower = world
+    await _warmed(world, 10)
+    changed = _rows("VA", 150, votes=4)  # three pages of 50
+    l3.put(changed)
+    log.commit([(state, geo) for state, geo, _ in changed])
+    lock.version += 1
+    _l3_fails_on_read(l3, 2)
+    l3.rows_read = 0
+    with pytest.raises(ConnectionError):
+        await follower.catch_up()
+    assert l3.rows_read == 50  # the first page, read and staged
+    assert follower.status().failures == 1
+    l3.rows_read = 0
+    assert await follower.catch_up()
+    assert l3.rows_read == 100  # the two pages not staged, never the one staged
+    assert _copy(backend) == l3.held()
+    assert backend.staged_stages() == []
+
+
+async def test_a_pass_failing_mid_read_keeps_the_stage_an_earlier_pass_left(world: Any) -> None:
+    """Flips if a failed read drops the table's earlier stage: the keys a pass the stamp moved under staged are read
+    again after the next pass fails (2026-12-03)."""
+    l3, log, lock, backend, follower = world
+    await _warmed(world, 10)
+    l3.put([("VA", 1, 5)])
+    log.commit([("VA", 1)])
+    lock.move_on_read = lock.reads + 2
+    assert not await follower.catch_up()  # the stamp moved: the stage is kept for the next pass
+    assert backend.staged_stages()
+    l3.put([("VA", 2, 6)])
+    log.commit([("VA", 2)])
+    _l3_fails_on_read(l3, 1)
+    with pytest.raises(ConnectionError):
+        await follower.catch_up()
+    l3.rows_read = 0
+    assert await follower.catch_up()
+    assert l3.rows_read == 1  # VA 2 alone: VA 1's stage from the first pass is kept
+    assert _copy(backend) == l3.held()
 
 
 # --- a pass that only relabels the copy (E1, 2026-11-15) -------------------------------------------------------------

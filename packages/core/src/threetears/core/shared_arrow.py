@@ -63,7 +63,9 @@ Each worker exits when the serving process dies. Each job may read a version, le
 handed tables (``tables=``, mapped as ``context.tables``), and may write a result, claimed back as a
 :class:`MappedSegment`. A worker keeps the version it read last mapped between jobs and lets it go after any job that
 finds a newer one current. A worker whose private memory (its anonymous pages: the mapped files are shared and not its
-own) passes the pool's bound after a job has its pool replaced, so what it allocated goes back to the system. A
+own) passes the pool's bound while a job runs hands what it freed back in place after the job; one still past the
+bound then has its pool replaced, so what it allocated goes back to the system: the fresh workers start on a thread
+while the old ones keep taking jobs, so no job waits for a start while a usable worker is left. A
 reader's job (``reader=True``) is given the next free worker ahead of every background job waiting, first come first
 served within each.
 
@@ -79,6 +81,7 @@ import ctypes
 import enum
 import fcntl
 import functools
+import gc
 import hashlib
 import json
 import multiprocessing
@@ -120,7 +123,7 @@ from threetears.core.eviction import (
 from threetears.core.loop_turns import LoopTurns
 from threetears.core.processes import exit_with_parent, name_process, start_worker_server
 from threetears.observe import BuildOnce, FrozenWeakKeys, FrozenWeakSet, contain, get_logger, remove_tree, slow_path
-from threetears.observe.metrics import counter
+from threetears.observe.metrics import counter, histogram
 
 
 # pyarrow alone carries the store, its slots and hand-offs, and the pool: a process that never opens DuckDB (the hub,
@@ -4915,6 +4918,34 @@ class _PrivatePeak:
         return max(self._seen, private_bytes())
 
 
+def _release_private() -> int:
+    """hand back to the system what this worker freed and still holds, in place: Python's cycles collected, Arrow's
+    default pool's unused pages released, and glibc's heap trimmed (``malloc_trim(0)``, where the C library has it);
+    then what it holds after (:func:`private_bytes`). Run in a worker after a job that peaked past its pool's bound,
+    before the pool judges it.
+
+    Why (2026-12-03): a worker judged only by its peak had its pool replaced after every job that
+    peaked, every back-fill step of a copy's start among them, and the fresh worker mapped the version again. A
+    worker whose freed pages go back here holds no more than a fresh one, so it is kept; one that still holds past the
+    bound after this is replaced as before. Where there is no ``/proc`` :func:`private_bytes` is the process's peak,
+    which no release lowers, so such a worker is replaced as before.
+
+    :return: the private bytes held after the release
+    :rtype: int
+    """
+    gc.collect()
+    if _ARROW_EXTRA is None:
+        pa.default_memory_pool().release_unused()
+    try:
+        trim = ctypes.CDLL(None).malloc_trim
+    except AttributeError, OSError:
+        # NOSILENT: no glibc (macOS, musl): nothing to trim, and what is held is judged as it is
+        trim = None
+    if trim is not None:
+        trim(0)
+    return private_bytes()
+
+
 def _sendable(error: BaseException) -> BaseException:
     """an error as a worker sends it back: itself when it pickles, else its text with its type named.
 
@@ -4939,7 +4970,7 @@ def _run_job(
     args: tuple[Any, ...],
     handed: HandedTables | None = None,
     private_limit: int | None = None,
-) -> tuple[Any, BaseException | None, int, int, tuple[int, int]]:
+) -> tuple[Any, BaseException | None, int, int, int, tuple[int, int]]:
     """a worker's job: ``job(context, *args)``, over the version leased for it, the tables handed to it, and with the
     slot reserved for it.
 
@@ -4959,9 +4990,10 @@ def _run_job(
         none
     :ptype private_limit: int | None
     :return: its value; what it raised (None for nothing); this worker's peak private bytes while it ran
-        (:class:`_PrivatePeak`); its process id; and
+        (:class:`_PrivatePeak`); what it holds after a peak past ``private_limit`` is released in place
+        (:func:`_release_private`), else the peak; its process id; and
         whether its version was found kept, as (hits, misses) this job added (the serving process counts them)
-    :rtype: tuple[Any, BaseException | None, int, int, tuple[int, int]]
+    :rtype: tuple[Any, BaseException | None, int, int, int, tuple[int, int]]
     """
     value: Any = None
     error: BaseException | None = None
@@ -4976,8 +5008,12 @@ def _run_job(
         contain(exc, log=log, what="a shared Arrow job failed; raised in the serving process", level="warning")
         error = _sendable(exc)
     after_hits, after_misses = _KEPT_VERSIONS.counts()
-    # the job's peak, sampled while it ran: what the pool judges the worker by (_PrivatePeak's why)
-    return value, error, watch.peak(), os.getpid(), (after_hits - hits, after_misses - misses)
+    # the job's peak, sampled while it ran (_PrivatePeak's why). One past the bound has what it freed handed back in
+    # place first, and the pool judges the worker by what it holds after that (_release_private's why); one under the
+    # bound is judged by its peak, which is under it
+    peak = watch.peak()
+    holds = _release_private() if private_limit is not None and peak > private_limit else peak
+    return value, error, peak, holds, os.getpid(), (after_hits - hits, after_misses - misses)
 
 
 def _process_exists(pid: int) -> bool:
@@ -5006,14 +5042,33 @@ def _spawned() -> int:
     return os.getpid()
 
 
+#: the most a pool's workers take to start, each through its initializer, and answer a trivial job, seconds
+#: (:meth:`SharedArrowPool._started_generation`): past it the start fails and the next need starts another. A worker
+#: forked by the preloaded fork server starts in 13-147 ms on an M4 laptop (2026-12-03), the hub's two with their
+#: imports in 2.5 s on a busy one, so a minute is a start that is broken, not slow (the hub's own start bound)
+_START_SECONDS: Final = 60.0
+
+#: this worker's end of the pipe whose close tells its pool it ended (:meth:`SharedArrowPool._watch`): kept for the
+#: worker's life, set once as it starts (:func:`_worker_start`); never set in the serving process
+_LIFELINE: BuildOnce[None, multiprocessing.connection.Connection] = BuildOnce()
+
+
 def _worker_start(
     serving: int,
     initializer: Callable[..., object] | None,
     initargs: tuple[Any, ...],
     process_name: str | None = None,
+    together: Any = None,
+    lifelines: tuple[multiprocessing.connection.Connection, ...] = (),
 ) -> None:
     """a pool worker's start: it exits when the serving process dies (its parent is the fork server, which outlives
-    a killed serving process while any worker lives), names itself, then runs the pool's own initializer.
+    a killed serving process while any worker lives), names itself, runs the pool's own initializer, then waits for
+    the rest of its generation and keeps one lifeline of its own.
+
+    Waiting at ``together`` (a barrier of the generation's workers) holds every worker in its start until all are
+    up, so no worker answers a job before the last is forked: the executor forks a process per submission while none
+    is idle, and the generation's first jobs then fork every worker. Its place at the barrier, one per worker, picks
+    the lifeline it keeps; it closes the others, so the pool hears each worker's end alone, as its pipe's end-of-file.
 
     :param serving: the serving process's pid
     :ptype serving: int
@@ -5024,6 +5079,10 @@ def _worker_start(
     :param process_name: the name the worker gives itself (:func:`~threetears.core.processes.name_process`); None
         to keep the fork server's
     :ptype process_name: str | None
+    :param together: the generation's barrier (``multiprocessing`` ``Barrier`` of its workers); None for none
+    :ptype together: Any
+    :param lifelines: the write ends of the generation's pipes, one per worker
+    :ptype lifelines: tuple[multiprocessing.connection.Connection, ...]
     :return: nothing
     :rtype: None
     """
@@ -5032,6 +5091,12 @@ def _worker_start(
         name_process(process_name)
     if initializer is not None:
         initializer(*initargs)
+    if together is not None:
+        place = together.wait(_START_SECONDS)
+        for at, lifeline in enumerate(lifelines):
+            if at != place:
+                lifeline.close()
+        _LIFELINE.get(None, lambda: lifelines[place])
 
 
 class _Turns:
@@ -5202,12 +5267,12 @@ def _abandon_submitted(submitting: asyncio.Future[Any]) -> None:
     """a submission whose caller stopped waiting: once it is done, its slot is discarded when its worker is done.
 
     :param submitting: the submission, done
-    :ptype submitting: asyncio.Future[tuple[_Run, Future[Any]]]
+    :ptype submitting: asyncio.Future[tuple[_Run, Future[Any], ProcessPoolExecutor]]
     :return: nothing
     :rtype: None
     """
     if not submitting.cancelled() and submitting.exception() is None:
-        run, future = submitting.result()
+        run, future, _ = submitting.result()
         # a discard sweeps the directory: on a thread, never the event loop this is called on
         _off_loop(run.abandon, future, what="an abandoned shared Arrow result could not be discarded")
 
@@ -5259,13 +5324,48 @@ def _close_claimed(claiming: asyncio.Future[Any]) -> None:
             _off_loop(segment.close, what="an abandoned claimed shared Arrow result could not be closed")
 
 
+#: a pool's worker generations begun, ready and failed (:meth:`SharedArrowPool._start_generation`), the first one
+#: included; ready minus begun minus failed is the start in flight (at most one a pool)
+_STARTS_BEGUN = counter(
+    "threetears_shared_arrow_worker_starts_begun",
+    description="shared Arrow worker generations begun: a pool's first, and each replacing one past its bound or dead",
+    label_names=("pool",),
+)
+_STARTS_READY = counter(
+    "threetears_shared_arrow_worker_starts_ready",
+    description="shared Arrow worker generations whose every worker answered a job, then made current",
+    label_names=("pool",),
+)
+_STARTS_FAILED = counter(
+    "threetears_shared_arrow_worker_starts_failed",
+    description="shared Arrow worker generations that did not start; the next need begins another",
+    label_names=("pool",),
+)
+#: seconds from a generation's start to its every worker having answered a job (the old generation served meanwhile)
+_START_READY_SECONDS = histogram(
+    "threetears_shared_arrow_worker_start_seconds",
+    description="seconds a shared Arrow worker generation took to start, every worker answering a job",
+    label_names=("pool",),
+)
+#: jobs that waited for a generation's start: no usable worker at all (a pool's first job, or every worker dead).
+#: A worker past its bound keeps serving while its replacement starts, so that case adds none
+_JOBS_WAITED_FOR_START = counter(
+    "threetears_shared_arrow_jobs_waited_for_start",
+    description="shared Arrow jobs that waited for workers to start because no usable worker was left",
+    label_names=("pool",),
+)
+
+
 class SharedArrowPool:
     """long-lived worker processes running jobs over a store's versions and handing results back through it.
 
     A job is a module function ``job(context: JobContext, *args)`` whose return value pickles back to the serving
     process (keep it small: tables go back through ``context.result``). A worker whose private memory passes
-    ``private_bytes`` after a job has its pool replaced: the old pool finishes what it was given and goes, the next
-    job starts a fresh one.
+    ``private_bytes`` while a job runs hands what it freed back in place after the job (:func:`_release_private`);
+    one still past the bound then has its pool replaced: a fresh generation of workers starts on a thread at once,
+    the old one keeps taking jobs until every new worker has answered one, then the new one takes over and the old
+    one finishes what it was given and goes. A pool whose worker died is unusable (the executor fails it whole), so
+    its replacement starts as the death is heard, and only jobs that arrive before it is ready wait for it.
 
     Every worker, the first and every replacement, is forked by the fork server, which the pool starts as it is made
     (:func:`~threetears.core.processes.start_worker_server`): make the pool as the pod starts, or on a thread, since
@@ -5278,7 +5378,8 @@ class SharedArrowPool:
     :ptype store: SharedArrowStore
     :param workers: the processes, side by side
     :ptype workers: int
-    :param private_bytes: a worker holding more private memory than this after a job is replaced
+    :param private_bytes: a worker holding more private memory than this after a job, once what it freed is handed
+        back in place, is replaced
     :ptype private_bytes: int
     :param name: what the pool works, for its log
     :ptype name: str
@@ -5321,9 +5422,16 @@ class SharedArrowPool:
         #: the process the workers work for: each exits once it is gone
         self._serving = os.getpid()
         self._turns = _Turns(workers)
+        #: the generation jobs are given to; None before the first is ready, and after close
         self._pool: ProcessPoolExecutor | None = None
-        self._stale = False
-        #: held while a thread picks, makes or shuts a pool: never by the event loop
+        #: the generation being started on its thread (:meth:`_start_generation`), as the future its waiters wait on
+        #: and the thread :meth:`close` joins; None when none is: never more than one
+        self._starting: Future[None] | None = None
+        self._starter: threading.Thread | None = None
+        #: the current generation once its replacement is begun, so a retried start counts it replaced once
+        self._condemned: ProcessPoolExecutor | None = None
+        self._closed = False
+        #: held while a thread picks, starts, swaps or shuts a generation: never by the event loop
         self._lock = threading.Lock()
         #: the retired pools a thread is reaping, each once (:meth:`_retire`), the reaping threads :meth:`close`
         #: waits for, the pools whose worker's death was said, each once (:meth:`_broken`), and each pool's
@@ -5331,6 +5439,9 @@ class SharedArrowPool:
         #: lock, which :meth:`_submit` takes under ``_lock``
         self._reaping: FrozenWeakSet[ProcessPoolExecutor] = FrozenWeakSet()
         self._reapers: frozenset[threading.Thread] = frozenset()
+        #: each generation's watch on its workers' lifelines (:meth:`_watch`), which :meth:`close` waits for too;
+        #: replaced whole under ``_reaping_lock``
+        self._watchers: frozenset[threading.Thread] = frozenset()
         self._dead: FrozenWeakSet[ProcessPoolExecutor] = FrozenWeakSet()
         #: one per pool, held across its waiting shutdown, so a retired pool's reaper (:meth:`_reap`) and
         #: :meth:`close` never shut one executor down at once: ``ProcessPoolExecutor.shutdown`` closes its result
@@ -5339,13 +5450,15 @@ class SharedArrowPool:
         #: job holds up no other pool's shutdown. never taken under ``_lock``. These four are held weakly and replaced
         #: whole under ``_reaping_lock``.
         self._shutdown_locks: FrozenWeakKeys[ProcessPoolExecutor, threading.Lock] = FrozenWeakKeys()
-        #: the current pool and its workers' process ids, as each worker's first task answered them
-        #: (:meth:`_worker_started`); replaced whole under ``_reaping_lock``. A worker whose process is gone is a death
-        #: the executor may not have heard yet (:meth:`_current`)
+        #: the current generation and its workers' process ids, as their start's probes answered them
+        #: (:meth:`_started_generation`); replaced whole under ``_reaping_lock``. A worker whose process is gone is a
+        #: death the executor and the watch may not have heard yet (:meth:`_worker_gone`)
         self._worker_pids: tuple[ProcessPoolExecutor | None, frozenset[int]] = (None, frozenset())
         self._reaping_lock = threading.Lock()
         self._jobs = 0
         self._replaced = 0
+        self._waited = 0
+        self._kept_in_place = 0
         #: the last job's worker's peak private memory while it ran (:class:`_PrivatePeak`): a diagnostic
         self._last_private = 0
 
@@ -5370,12 +5483,42 @@ class SharedArrowPool:
 
     @property
     def replaced(self) -> int:
-        """pools replaced: a diagnostic, also in :meth:`status`, written only by this object.
+        """pools replaced (a worker past its bound, or dead), each counted as its replacement begins, once however
+        often that start is tried: a diagnostic, written only by this object.
 
         :return: the count
         :rtype: int
         """
         return self._replaced
+
+    @property
+    def replacing(self) -> bool:
+        """whether a generation of workers is being started now (at most one is): a diagnostic.
+
+        :return: whether one is
+        :rtype: bool
+        """
+        return self._starting is not None
+
+    @property
+    def waited_for_start(self) -> int:
+        """jobs that waited for workers to start, having no usable worker at all (the first job, or every worker
+        dead); a worker past its bound serves on while its replacement starts, so that adds none: a diagnostic.
+
+        :return: the count
+        :rtype: int
+        """
+        return self._waited
+
+    @property
+    def kept_in_place(self) -> int:
+        """jobs whose worker peaked past its bound and was kept, what it freed handed back in place
+        (:func:`_release_private`): a diagnostic, written only by this object.
+
+        :return: the count
+        :rtype: int
+        """
+        return self._kept_in_place
 
     async def run(
         self,
@@ -5426,8 +5569,9 @@ class SharedArrowPool:
         :raises ValueError: when both ``result_bytes`` and ``result_pieces`` are named
         :raises Exception: what the job raised; ``BrokenProcessPool`` when its worker died (the pool is replaced).
             A pool whose worker died before the job was given to it (idle between jobs, or killed by another's job)
-            refuses it, or, its process gone before the executor heard of it, is found broken: it is replaced then,
-            and the job given to the fresh one
+            refuses it, or, its process gone before the executor heard of it, is found broken: the job is given to its
+            replacement, waiting for its start
+        :raises RuntimeError: when the pool is closed
         """
         if result_bytes is not None and result_pieces is not None:
             raise ValueError("a job's result is one slot (result_bytes) or pieces (result_pieces), not both")
@@ -5441,14 +5585,14 @@ class SharedArrowPool:
             if not turn.cancel():
                 self._turns.give_back()
             raise
-        # leased, reserved and submitted on a thread: a fresh pool starts its workers there, and a lease waits on a
-        # sweep. A caller that stops waiting meanwhile leaves the thread to finish; what it took is let go then, and
-        # the turn given back when the job is done (:meth:`_submit`)
+        # leased, reserved and submitted on a thread: a lease waits on a sweep, and a job with no usable worker at all
+        # waits there for a start. A caller that stops waiting meanwhile leaves the thread to finish; what it took is
+        # let go then, and the turn given back when the job is done (:meth:`_submit`)
         submitting = asyncio.ensure_future(
             asyncio.to_thread(self._submit, read, result_bytes, job, args, tables, tables_bytes, pieces)
         )
         try:
-            run, future = await asyncio.shield(submitting)
+            run, future, pool = await asyncio.shield(submitting)
         except asyncio.CancelledError:
             submitting.add_done_callback(_abandon_submitted)
             raise
@@ -5460,19 +5604,47 @@ class SharedArrowPool:
         try:
             # a dead worker's BrokenProcessPool is said, and its pool marked for replacing, by the future's own
             # callback (:meth:`_reap_if_broken`), before this await hears it
-            value, error, private, worker, (hits, misses) = await asyncio.wrap_future(future)
+            value, error, private, held, worker, (hits, misses) = await asyncio.wrap_future(future)
             self._jobs += 1
             self._last_private = private
             if hits:
                 HITS.labels(tier=_TIER, name=self._store.name).inc(hits)
             if misses:
                 MISSES.labels(tier=_TIER, name=self._store.name).inc(misses)
-            if private > self._private_bytes:
+            if held > self._private_bytes:
                 log.info(
                     "shared Arrow worker past its private memory; its pool is replaced",
-                    extra={"extra_data": {"pool": self._name, "worker": worker, "private_bytes": private}},
+                    extra={
+                        "extra_data": {
+                            "pool": self._name,
+                            "worker": worker,
+                            "private_bytes": private,
+                            "held_bytes": held,
+                        }
+                    },
                 )
-                self._stale = True
+                # its replacement begun on a thread before this returns (``_lock`` is never the loop's), so the caller
+                # finds it counted; the caller's cancel leaves that to finish
+                condemning = asyncio.get_running_loop().run_in_executor(None, self._condemn, pool)
+                condemning.add_done_callback(
+                    functools.partial(_said_if_failed, what="a shared Arrow worker's replacement could not begin")
+                )
+                await asyncio.shield(condemning)
+            elif private > self._private_bytes:
+                # past its bound while the job ran, under it once what it freed went back: kept, its mapped version
+                # with it (_release_private's why)
+                log.info(
+                    "shared Arrow worker past its private memory gave it back in place; it is kept",
+                    extra={
+                        "extra_data": {
+                            "pool": self._name,
+                            "worker": worker,
+                            "private_bytes": private,
+                            "held_bytes": held,
+                        }
+                    },
+                )
+                self._kept_in_place += 1
             if error is not None:
                 raise error
             segment = None
@@ -5499,10 +5671,10 @@ class SharedArrowPool:
         tables: Mapping[str, Any] | None = None,
         tables_bytes: int | None = None,
         pieces: tuple[int, int | None, int | None] | None = None,
-    ) -> tuple[_Run, Future[tuple[Any, BaseException | None, int, int, tuple[int, int]]]]:
-        """lease the version, hand the tables over, reserve the slot and submit the job to the current pool, or a
-        fresh one; on a thread, the job's turn taken (:class:`_Turns`) and given back once the job is done, or now
-        when it is never submitted.
+    ) -> tuple[_Run, Future[tuple[Any, BaseException | None, int, int, int, tuple[int, int]]], ProcessPoolExecutor]:
+        """lease the version, hand the tables over, reserve the slot and submit the job to the current generation
+        (:meth:`_given`); on a thread, the job's turn taken (:class:`_Turns`) and given back once the job is done, or
+        now when it is never submitted.
 
         :param read: as :meth:`run`
         :ptype read: bool | str
@@ -5519,9 +5691,9 @@ class SharedArrowPool:
         :param pieces: ``result_pieces``, ``result_minimum`` and ``result_grow_to`` as :meth:`run`; None for no
             result in pieces
         :ptype pieces: tuple[int, int | None, int | None] | None
-        :return: the run (its lease, hand-off and slot) and the job's future (the lease and the handed tables are released when it is
-            done)
-        :rtype: tuple[_Run, Future[tuple[Any, BaseException | None, int, int, tuple[int, int]]]]
+        :return: the run (its lease, hand-off and slot), the job's future (the lease and the handed tables are
+            released when it is done), and the generation it was given to
+        :rtype: tuple[_Run, Future[tuple[Any, BaseException | None, int, int, int, tuple[int, int]]], ProcessPoolExecutor]
         """
         try:
             lease = None if read is False else self._store.lease(None if read is True else read)
@@ -5541,24 +5713,8 @@ class SharedArrowPool:
                     job,
                     args,
                     run.handed,
-                    self._private_bytes,
                 )
-                with self._lock:
-                    try:
-                        pool = self._current()
-                        future = pool.submit(given)
-                    except BrokenProcessPool:
-                        # a worker died with none of our jobs pending on it -- idle between jobs, or killed by
-                        # another's job before its future failed -- and the executor refuses every submission from
-                        # now on. Nothing ran, so the job is given once more, to a fresh pool; a fresh pool's refusal
-                        # reaches the caller
-                        self._broken(self._pool)
-                        try:
-                            pool = self._current()
-                            future = pool.submit(given)
-                        except BrokenProcessPool:
-                            self._broken(self._pool)
-                            raise
+                pool, future = self._given(given)
             except BaseException:
                 run.release_all()
                 raise
@@ -5568,7 +5724,7 @@ class SharedArrowPool:
         future.add_done_callback(run.worker_done)
         future.add_done_callback(self._job_done)
         future.add_done_callback(functools.partial(self._reap_if_broken, pool))
-        return run, future
+        return run, future, pool
 
     def _job_done(self, _: Future[Any]) -> None:
         """a job's future's callback: its worker is free, and its turn goes to the next job waiting
@@ -5579,76 +5735,262 @@ class SharedArrowPool:
         """
         self._turns.give_back()
 
-    def _current(self) -> ProcessPoolExecutor:
-        """the pool to submit to: the current one, or a fresh one in place of none, a broken one or a stale one.
-        Called under ``_lock``.
+    def _given(self, given: Callable[..., Any]) -> tuple[ProcessPoolExecutor, Future[Any]]:
+        """submit ``given`` to the current generation; with none usable (none yet, or its worker died), wait for the
+        one starting (begun now if none is). On a thread.
 
-        Every pool replaced is retired by its reaper (:meth:`_retire`), the one shutdown it gets before :meth:`close`:
-        a broken one is already being reaped (:meth:`_broken`); a stale one finishes what it was given and goes, and
-        is first given a probe, which a pool whose worker died between jobs refuses, so that death is said too.
+        A worker past its bound leaves its generation current, and usable, until its replacement is ready
+        (:meth:`_condemn`), so a job then never waits for a start. A generation whose worker died is unusable: the
+        executor fails it whole (``_ExecutorManagerThread.terminate_broken`` marks it broken, fails every pending
+        future with ``BrokenProcessPool`` and terminates its other workers), so a job then waits for the replacement,
+        begun as the death was heard (:meth:`_watch`, :meth:`_reap`), for what is left of its start.
 
-        :return: the pool
-        :rtype: ProcessPoolExecutor
+        :param given: the job (:func:`_run_job`), bound to every argument but its ``private_limit``
+        :ptype given: Callable[..., Any]
+        :return: the generation it was given to, and its future
+        :rtype: tuple[ProcessPoolExecutor, Future[Any]]
+        :raises BrokenProcessPool: when a fresh generation refused it too
+        :raises RuntimeError: when the pool is closed
+        :raises Exception: what the start of the generation it waited for raised
         """
-        if self._pool is not None:
-            pool = self._pool
-            with self._reaping_lock:
-                broken = pool in self._reaping
-                owner, pids = self._worker_pids
-            if not broken and owner is pool and not all(map(_process_exists, pids)):
-                # a worker died between jobs and its process is gone, but the executor hears a death on a thread of
-                # its own and may not have yet: a job submitted now would be failed with the worker it never reached.
-                # Its death is said here instead, and the job goes to a fresh pool
-                self._broken(pool)
-                broken = True
-            if broken or self._stale:
-                if not broken:
+        refused = False
+        waited = False
+        while True:
+            with self._lock:
+                if self._closed:
+                    raise RuntimeError(f"the shared Arrow pool {self._name!r} is closed")
+                pool = self._pool
+                if pool is not None and not self._retired(pool) and self._worker_gone(pool):
+                    # a worker died between jobs and its process is gone, but the executor hears a death on a thread
+                    # of its own, and the watch (:meth:`_watch`) on a thread too, and neither may have yet: a job
+                    # submitted now would be failed with the worker it never reached (TestADeadWorkersPoolIsReplaced,
+                    # red on a busy runner, 2026-12-02). Its death is said here instead, and the job waits for the
+                    # replacement
+                    self._broken(pool)
+                if pool is not None and not self._retired(pool):
+                    # a worker of a generation being replaced is judged no more: it goes once its replacement is up,
+                    # what it holds with it. Judging it meant a release after every job (_release_private's full
+                    # collection): 71 ms median a job (max 186) on such a worker on an M4 laptop, against 0.6 ms on a
+                    # worker under its bound and 12 ms median for a job that waited for a fresh worker (2026-12-03)
+                    limit = None if pool is self._condemned else self._private_bytes
                     try:
-                        probe = pool.submit(_spawned)
+                        future = pool.submit(given, private_limit=limit)
                     except BrokenProcessPool:
+                        # a worker died with none of our jobs pending on it -- idle between jobs, or killed by
+                        # another's job before its future failed -- and the executor refuses every submission from
+                        # now on. Nothing ran, so the job is given once more, to the replacement; its refusal reaches
+                        # the caller
                         self._broken(pool)
+                        if refused:
+                            raise
+                        refused = True
                     else:
-                        probe.add_done_callback(functools.partial(self._reap_if_broken, pool))
-                    self._retire(pool)
-                self._pool = None
-                self._replaced += 1
-        if self._pool is None:
-            # forked by the fork server (started with the pool), never by this process; each exits with this one
-            self._pool = ProcessPoolExecutor(
-                max_workers=self._workers,
-                mp_context=self._context,
-                initializer=_worker_start,
-                initargs=(self._serving, self._initializer, self._initargs, self._process_name),
-            )
-            with self._reaping_lock:
-                self._shutdown_locks = self._shutdown_locks.with_entry(self._pool, threading.Lock())
-                self._worker_pids = (self._pool, frozenset())
-            self._stale = False
-            for _ in range(self._workers):
-                self._pool.submit(_spawned).add_done_callback(functools.partial(self._worker_started, self._pool))
-        return self._pool
+                        if waited:
+                            self._waited += 1
+                            _JOBS_WAITED_FOR_START.labels(pool=self._name).inc()
+                        return pool, future
+                starting = self._replacement()
+            waited = True
+            starting.result()
 
-    def _worker_started(self, pool: ProcessPoolExecutor, future: Future[Any]) -> None:
-        """a worker's first task's callback: its process id, kept while ``pool`` is the current one (:meth:`_current`
-        asks whether each is still there).
+    def _retired(self, pool: ProcessPoolExecutor) -> bool:
+        """whether ``pool`` is retired: broken (:meth:`_broken`), replaced, or failed at its start.
 
-        :param pool: the pool the task was given to
+        :param pool: the generation
         :ptype pool: ProcessPoolExecutor
-        :param future: the task's future, done
-        :ptype future: Future[Any]
+        :return: whether it is
+        :rtype: bool
+        """
+        with self._reaping_lock:
+            return pool in self._reaping
+
+    def _condemn(self, pool: ProcessPoolExecutor) -> None:
+        """begin replacing ``pool`` when it is still the current generation: a worker of it past its bound, or dead.
+        Nothing when it is not (an old generation finishing its jobs), when a replacement is already starting, or once
+        the pool is closed. On a thread, never the event loop (it takes ``_lock``) and never the executor's (whose
+        lock :meth:`_given` takes under ``_lock``).
+
+        :param pool: the generation
+        :ptype pool: ProcessPoolExecutor
         :return: nothing
         :rtype: None
         """
-        if future.cancelled() or future.exception() is not None:
+        with self._lock:
+            if pool is self._pool and not self._closed:
+                self._replacement()
+
+    def _replacement(self) -> Future[None]:
+        """the generation starting, begun on a thread of its own when none is (:meth:`_start_generation`): never more
+        than one at a time. Called under ``_lock``.
+
+        Why (owner's ruling 2026-12-03, 0.96.6): a worker past its bound threw its pool away and the next job started
+        a fresh one, waiting for its processes: 13-147 ms a job right after a replacement on an M4 laptop against
+        6-8 ms steady, more on a loaded host. The replacement now starts here, off every submitting path, and the old
+        generation serves until every new worker has answered a job.
+
+        :return: the start's future: its result once the generation is current, or what the start raised
+        :rtype: Future[None]
+        """
+        if self._starting is not None:
+            return self._starting
+        starting: Future[None] = Future()
+        starter = threading.Thread(
+            target=self._start_generation, args=(starting,), name=f"shared-arrow-start-{self._name}"
+        )
+        self._starting, self._starter = starting, starter
+        try:
+            starter.start()
+        except BaseException:
+            self._starting = self._starter = None
+            raise
+        if self._pool is not None and self._pool is not self._condemned:
+            self._condemned = self._pool
+            self._replaced += 1
+        return starting
+
+    def _start_generation(self, starting: Future[None]) -> None:
+        """start a generation, then make it current and retire the one it replaces (its jobs finish, then it goes):
+        the starter thread's work. A pool closed meanwhile has the new generation retired instead.
+
+        Two generations live side by side only while the new one starts and the old one finishes its jobs. They add
+        no job: at most ``workers`` jobs run across both (:class:`_Turns`), and the new workers stay idle until the
+        swap. So the most the pool holds then is the old workers as they are (past the bound: what tripped it) plus
+        the new workers idle, fresh from the preloaded fork server; the same two lived side by side before, the old
+        pool retiring while the next job started the fresh one.
+
+        :param starting: the future the start's waiters wait on
+        :ptype starting: Future[None]
+        :return: nothing
+        :rtype: None
+        """
+        began = time.monotonic()
+        _STARTS_BEGUN.labels(pool=self._name).inc()
+        try:
+            pool, readers, pids = self._started_generation()
+        except Exception as exc:  # noqa: BLE001 -- handed to the start's waiters, and the next need begins another
+            with self._lock:
+                self._starting = self._starter = None
+            _STARTS_FAILED.labels(pool=self._name).inc()
+            contain(exc, log=log, what=f"shared Arrow workers of {self._name!r} did not start", level="warning")
+            starting.set_exception(exc)
             return
-        pid = future.result()
+        seconds = time.monotonic() - began
+        watcher = threading.Thread(target=self._watch, args=(pool, readers), name=f"shared-arrow-watch-{self._name}")
+        with self._lock:
+            self._starting = self._starter = None
+            closed = self._closed
+            old = None
+            if not closed:
+                old, self._pool, self._condemned = self._pool, pool, None
+                with self._reaping_lock:
+                    self._watchers = self._watchers | {watcher}
+                    self._worker_pids = (pool, pids)
+                watcher.start()
+        if closed:
+            for reader in readers:
+                reader.close()
+            self._retire(pool)
+        else:
+            if old is not None:
+                self._retire(old)
+            _STARTS_READY.labels(pool=self._name).inc()
+            _START_READY_SECONDS.labels(pool=self._name).observe(seconds)
+            log.info(
+                "shared Arrow workers ready",
+                extra={
+                    "extra_data": {
+                        "pool": self._name,
+                        "workers": self._workers,
+                        "seconds": round(seconds, 3),
+                        "replacing": old is not None,
+                    }
+                },
+            )
+        starting.set_result(None)
+
+    def _started_generation(
+        self,
+    ) -> tuple[ProcessPoolExecutor, tuple[multiprocessing.connection.Connection, ...], frozenset[int]]:
+        """a generation of ``workers`` workers, every one started and through its initializer, the pool having
+        answered a trivial job for each; the read ends of its workers' lifelines (:func:`_worker_start`); and the
+        process ids those jobs answered (:meth:`_worker_gone`).
+
+        :return: the generation, its lifelines' read ends and its workers' process ids
+        :rtype: tuple[ProcessPoolExecutor, tuple[multiprocessing.connection.Connection, ...], frozenset[int]]
+        :raises Exception: what the start raised; ``TimeoutError`` past :data:`_START_SECONDS`
+        """
+        together = self._context.Barrier(self._workers)
+        pipes = tuple(self._context.Pipe(duplex=False) for _ in range(self._workers))
+        readers = tuple(reader for reader, _ in pipes)
+        lifelines = tuple(lifeline for _, lifeline in pipes)
+        # forked by the fork server (started with the pool), never by this process; each exits with this one
+        pool = ProcessPoolExecutor(
+            max_workers=self._workers,
+            mp_context=self._context,
+            initializer=_worker_start,
+            initargs=(self._serving, self._initializer, self._initargs, self._process_name, together, lifelines),
+        )
+        with self._reaping_lock:
+            self._shutdown_locks = self._shutdown_locks.with_entry(pool, threading.Lock())
+        try:
+            deadline = time.monotonic() + _START_SECONDS
+            # one job a worker: no worker leaves its start before the last is forked (the barrier), so none is idle
+            # while these are given, and each forks a worker
+            probes = [pool.submit(_spawned) for _ in range(self._workers)]
+            pids = frozenset(probe.result(timeout=max(0.0, deadline - time.monotonic())) for probe in probes)
+        except BaseException:
+            together.abort()
+            for reader in readers:
+                reader.close()
+            self._retire(pool)
+            raise
+        finally:
+            # the workers hold their own copies now; this process's would keep every lifeline open
+            for lifeline in lifelines:
+                lifeline.close()
+        return pool, readers, pids
+
+    def _watch(self, pool: ProcessPoolExecutor, readers: tuple[multiprocessing.connection.Connection, ...]) -> None:
+        """wait for a generation's first worker to end; when that generation is still current it died: said, and
+        its replacement begun now (:meth:`_broken`), never at the next job. An end after the generation was retired
+        or the pool closed is its shutdown. The watcher's thread's work: a blocking wait on pipes, no polling.
+
+        :param pool: the generation
+        :ptype pool: ProcessPoolExecutor
+        :param readers: its workers' lifelines' read ends
+        :ptype readers: tuple[multiprocessing.connection.Connection, ...]
+        :return: nothing
+        :rtype: None
+        """
+        try:
+            multiprocessing.connection.wait(readers)
+            with self._lock:
+                died = pool is self._pool and not self._closed
+            if died:
+                self._broken(pool)
+        except Exception as exc:  # noqa: BLE001 -- a thread has no caller to raise to; contained, so it is counted
+            contain(exc, log=log, what="a shared Arrow worker's end went unheard")
+        finally:
+            for reader in readers:
+                reader.close()
+            with self._reaping_lock:
+                self._watchers = self._watchers - {threading.current_thread()}
+
+    def _worker_gone(self, pool: ProcessPoolExecutor) -> bool:
+        """whether a worker of ``pool``, the current generation, has no process any more: a death the executor (and
+        the watch, :meth:`_watch`) may not have heard yet. A signal 0 a worker, microseconds each.
+
+        :param pool: the generation
+        :ptype pool: ProcessPoolExecutor
+        :return: whether one is gone
+        :rtype: bool
+        """
         with self._reaping_lock:
             owner, pids = self._worker_pids
-            if owner is pool:
-                self._worker_pids = (pool, pids | {pid})
+        return owner is pool and not all(map(_process_exists, pids))
 
     def _reap_if_broken(self, pool: ProcessPoolExecutor, future: Future[Any]) -> None:
-        """a job's (or a retiring pool's probe's) future's callback: when its worker died, say so, and sweep once
+        """a job's future's callback: when its worker died, say so, and sweep once
         the broken pool's processes are reaped.
 
         The executor fails the job's future as it hears the worker die, before it terminates and joins its
@@ -5673,9 +6015,11 @@ class SharedArrowPool:
         self._broken(pool)
 
     def _broken(self, pool: ProcessPoolExecutor | None) -> None:
-        """a pool one of whose workers died: said once, and retired (:meth:`_retire`); the next submission replaces
-        it (:meth:`_current`). Called by a failed future (:meth:`_reap_if_broken`) or by a submission the pool
-        refused (:meth:`_submit`, :meth:`_current`'s probe), whichever hears the death first.
+        """a pool one of whose workers died: said once, and retired (:meth:`_retire`), whose reaper begins its
+        replacement when it is still current (:meth:`_reap`), so the replacement starts as the death is heard. Called
+        by its workers' watch (:meth:`_watch`), a failed future (:meth:`_reap_if_broken`) or a submission the pool
+        refused (:meth:`_given`), whichever hears the death first. Never takes ``_lock``: a failed future's callback
+        runs on the executor's thread, under the executor's lock, which :meth:`_given` takes under ``_lock``.
 
         :param pool: the broken pool; None for none (a submission refused before a pool was made)
         :ptype pool: ProcessPoolExecutor | None
@@ -5692,7 +6036,8 @@ class SharedArrowPool:
         self._retire(pool)
 
     def _retire(self, pool: ProcessPoolExecutor) -> None:
-        """reap a pool that is done with -- broken, or stale -- on a thread of its own, once (:meth:`_reap`).
+        """reap a pool that is done with -- broken, replaced, or failed at its start -- on a thread of its own, once
+        (:meth:`_reap`).
 
         :param pool: the pool
         :ptype pool: ProcessPoolExecutor
@@ -5713,14 +6058,18 @@ class SharedArrowPool:
             raise
 
     def _reap(self, pool: ProcessPoolExecutor) -> None:
-        """wait until a retired pool's jobs are done and its processes reaped, then sweep what they left
-        (:meth:`_reap_if_broken`).
+        """begin the replacement of a retired pool that is still current (it broke: :meth:`_broken`), then wait until
+        its jobs are done and its processes reaped, and sweep what they left (:meth:`_reap_if_broken`).
 
         :param pool: the retired pool
         :ptype pool: ProcessPoolExecutor
         :return: nothing
         :rtype: None
         """
+        try:
+            self._condemn(pool)
+        except Exception as exc:  # noqa: BLE001 -- a thread has no caller to raise to; the next job begins it again
+            contain(exc, log=log, what="a dead shared Arrow worker's replacement could not begin")
         try:
             self._shut_down(pool)
             self._store.sweep()
@@ -5733,8 +6082,9 @@ class SharedArrowPool:
     async def close(self) -> None:
         """shut the workers down, waiting for them: what they map and hold goes back to the system.
 
-        Waits, too, for every pool replaced earlier and still being retired: for the jobs it was given, as for the
-        current pool's, then its sweep. A job that never ends holds close() as long.
+        Waits, too, for a generation starting (retired once it is up, never made current) and for every pool replaced
+        earlier and still being retired: for the jobs it was given, as for the current pool's, then its sweep. A job
+        that never ends holds close() as long. A job asked for after it is refused.
 
         :return: nothing
         :rtype: None
@@ -5748,17 +6098,22 @@ class SharedArrowPool:
         :rtype: None
         """
         with self._lock:
+            self._closed = True
             pool, self._pool = self._pool, None
+            starter = self._starter
+        if starter is not None:
+            starter.join()
         if pool is not None:
             self._shut_down(pool)
-        # a reaper may start while one is joined (the closed pool's worker died meanwhile): until none is left
+        # a reaper may start while one is joined (the closed pool's worker died meanwhile), and each generation's
+        # watch ends as its workers do: until none is left
         while True:
             with self._reaping_lock:
-                reapers = list(self._reapers)
-            if not reapers:
+                threads = [*self._reapers, *self._watchers]
+            if not threads:
                 break
-            for reaper in reapers:
-                reaper.join()
+            for thread in threads:
+                thread.join()
         self._store.sweep()
 
     def _shut_down(self, pool: ProcessPoolExecutor) -> None:

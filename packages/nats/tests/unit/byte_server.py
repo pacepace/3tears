@@ -5,7 +5,8 @@ loop a test is timing, and its ``readexactly`` builds the payload into one ``byt
 its own, into one reused buffer, so neither the loop nor the allocator sees the payload on the server's side: what
 a test measures there is the client's.
 
-Every ``PUB`` is read in full and digested; one with a reply subject is answered on it with
+Every ``PUB`` or ``HPUB`` is read in full and its payload digested (an ``HPUB``'s header block is read and set
+aside: a request the client sends carries one); one with a reply subject is answered on it with
 ``b"<size> <sha256 hex>"`` through the subscription that covers the reply (nats-py's request mux subscribes
 ``_INBOX.<token>.*``), so a request round-trips and proves the bytes arrived whole.
 """
@@ -35,7 +36,7 @@ class ByteServer:
     """one listening server; its ``url`` is what a nats-py client connects to.
 
     :ivar url: ``nats://`` address the server listens on
-    :ivar received: every ``PUB`` read, as ``(subject, size, sha256 hex)``, in arrival order
+    :ivar received: every ``PUB`` or ``HPUB`` read, as ``(subject, payload size, sha256 hex)``, in arrival order
     """
 
     url: str = ""
@@ -63,14 +64,17 @@ class ByteServer:
                     conn.sendall(b"PONG\r\n")
                 elif op == "SUB":
                     subscriptions[parts[1]] = int(parts[-1])
-                elif op == "PUB":
-                    size = int(parts[-1])
+                elif op in {"PUB", "HPUB"}:
+                    header_size = int(parts[-2]) if op == "HPUB" else 0
+                    if len(stream.read(header_size)) != header_size:
+                        return
+                    size = int(parts[-1]) - header_size
                     digest = _read_digest(stream, size, buffer)
                     if digest is None:
                         return
                     with self._lock:
                         self.received.append((parts[1], size, digest))
-                    if len(parts) == 4:
+                    if len(parts) == (5 if op == "HPUB" else 4):
                         _answer(conn, subscriptions, parts[2], f"{size} {digest}".encode())
 
     @property

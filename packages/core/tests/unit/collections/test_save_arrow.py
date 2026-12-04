@@ -26,6 +26,7 @@ from typing import Any
 from unittest.mock import MagicMock
 
 import pyarrow as pa
+import pyarrow.compute as pc
 import pyarrow.ipc as pa_ipc
 import pytest
 from prometheus_client import REGISTRY
@@ -47,7 +48,7 @@ from threetears.core.backends.arrow_copy import (
 )
 from threetears.core.backends.broker_generation import COMMIT_S_MIN_FIELD
 from threetears.core.backends.nats_proxy import NatsProxyL3Backend
-from threetears.core.backends.schema_sql import build_bulk_insert_sql
+from threetears.core.backends.schema_sql import build_bulk_insert_sql, encode_jsonb
 from threetears.core.backends.sql import SqlL3Backend
 from threetears.core.cache.sqlite import SQLiteBackend
 from threetears.core.collections import WRITE_GENERATION, schema_backed
@@ -60,6 +61,7 @@ from threetears.core.collections.schema_backed import (
     JSONB_TYPE,
     NUMERIC_TYPE,
     STRING_TYPE,
+    VECTOR_TYPE,
     Column,
     TableSchema,
     collection_for_schema,
@@ -77,6 +79,8 @@ from threetears.core.ddl.row_epoch import (
 )
 from threetears.core.entities.base import BaseEntity
 from threetears.core.testing.l1_tables import TEST_L1_TABLE
+
+from ..backends.vector_float4 import vector_float4_bits
 
 _TX_ID = "019d9a00-0000-7000-8000-0000000000aa"
 
@@ -97,6 +101,10 @@ SCHEMA = TableSchema(
 
 #: the columns every request sends for SCHEMA, in the order the bulk upsert binds them
 _SENT = ["office_key", "geo_id", "votes", "share", "called_at", "date_created", "date_updated"]
+
+
+#: the slow-path site of a column converted a value at a time before it is Arrow
+CONVERTED_COLUMN = "arrow_copy.converted_column"
 
 
 def _slow(site: str) -> int:
@@ -513,22 +521,134 @@ async def test_a_column_the_door_does_not_carry_is_written_as_save_rows_writes_i
     collection.l3_pool = proxy
     async with proxy.acquire() as conn, CallerTransaction(conn):
         await collection.save_arrow(table, conn=conn)
-    assert hub.arrow_requests() == []
-    [statement] = hub.statements()
-    assert statement["query"].startswith("INSERT INTO results")
+    # save_rows' write on a hub with the door: its bulk upsert of the rows as Python values, through the same door
+    # (SqlL3Backend.upsert_many), never a multi-row INSERT
+    assert hub.statements() == []
+    [(envelope, rows, _size)] = hub.arrow_requests()
+    assert envelope["columns"] == _SENT
+    assert envelope[ON_CONFLICT_FIELD] == "update"
+    assert envelope[CONFLICT_COLUMNS_FIELD] == ["office_key", "geo_id"]
+    assert envelope[UPDATE_COLUMNS_FIELD] == ["votes", "share", "called_at", "date_updated"]
+    assert rows.num_rows == 2
 
 
-async def test_a_jsonb_column_is_written_as_save_rows_writes_it() -> None:
-    schema = TableSchema(
-        name="docs",
-        primary_key="id",
-        columns=[Column("id", STRING_TYPE), Column("doc", JSONB_TYPE, nullable=True)],
-        l1_eviction=TEST_L1_TABLE,
-    )
+_DOCS = TableSchema(
+    name="docs",
+    primary_key="id",
+    columns=[
+        Column("id", STRING_TYPE),
+        Column("doc", JSONB_TYPE, nullable=True),
+        Column("emb", VECTOR_TYPE, nullable=True, vector_dim=3),
+    ],
+    l1_eviction=TEST_L1_TABLE,
+)
+
+
+async def test_a_jsonb_column_to_a_hub_without_write_arrow_json_vector_is_written_as_save_rows_writes_it() -> None:
     hub = _Hub(write_arrow=True)
-    await _saved(hub, pa.table({"id": ["a"], "doc": ['{"k": 1}']}), collection=_collection(schema))
+    await _saved(hub, pa.table({"id": ["a"], "doc": ['{"k": 1}']}), collection=_collection(_DOCS))
     assert hub.arrow_requests() == []
     assert len(hub.statements()) == 1
+
+
+async def test_a_jsonb_column_to_a_hub_without_write_arrow_json_vector_is_counted_once_with_that_reason(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Flips if save_arrow counts its own fallback beside the INSERT's, or the INSERT is counted with another reason
+    than the hub's missing write_arrow_json_vector."""
+    reasons: list[tuple[str, str]] = []
+    monkeypatch.setattr(sql, "slow_path", lambda site, rows, why: reasons.append((site, why)))
+    monkeypatch.setattr(schema_backed, "slow_path", lambda site, rows, why: reasons.append((site, why)))
+    await _saved(_Hub(write_arrow=True), pa.table({"id": ["a"], "doc": ['{"k": 1}']}), collection=_collection(_DOCS))
+    assert reasons == [(sql.SLOW_UPSERT_STATEMENT, arrow_copy.NO_JSON_VECTOR_DOOR)]
+
+
+#: vectors of awkward floats, whose text Arrow builds and pgvector's strtof reads to the float4 save_rows' text lands
+_EMB_VALUES = [[27.560086250305176, 1e-7, -0.0], None, [1e22, 5e-324, 1.0]]
+
+
+@pytest.mark.parametrize(
+    ("doc", "emb"),
+    [
+        pytest.param(
+            pa.array(['{"k":1,"z":[true,null]}', "null", '{"\u00fcn\u00ef": "\u2713", "f": 0.1}'], pa.large_string()),
+            pa.array(["[27.560086250305176, 1e-07, -0.0]", None, "[1e+22, 5e-324, 1.0]"], pa.large_string()),
+            id="text",
+        ),
+        pytest.param(
+            pa.array(['{"k": 1, "z": [true, null]}', None, '{"ünï": "✓", "f": 0.1}']),
+            pa.array(_EMB_VALUES, pa.list_(pa.float64())),
+            id="text-and-float-list",
+        ),
+        pytest.param(
+            pa.array([{"k": 1}, None, {"k": 3}], pa.struct([("k", pa.int64())])),
+            pa.array([[0.5, 0.25, 0.125], None, [1.5, 2.5, 3.5]], pa.list_(pa.float32())),
+            id="struct-and-float32-list",
+        ),
+        pytest.param(pa.nulls(3), pa.nulls(3), id="all-null"),
+    ],
+)
+async def test_jsonb_and_vector_columns_go_through_the_door_as_utf8_text_save_rows_would_send(
+    doc: Any, emb: Any
+) -> None:
+    table = pa.table({"id": ["a", "b", "c"], "doc": doc, "emb": emb})
+    arrow_hub = _Hub(write_arrow=True, write_arrow_json_vector=True)
+    await _saved(arrow_hub, table, collection=_collection(_DOCS))
+    assert arrow_hub.statements() == []
+    [(envelope, sent, _size)] = arrow_hub.arrow_requests()
+    assert sent.schema.field("doc").type == pa.string() and sent.schema.field("emb").type == pa.string()
+    assert envelope[JSON_COLUMNS_FIELD] == []
+    # save_rows of the same rows read into Python, through the same door: the very text, byte for byte; a vector given
+    # as a list of floats is Arrow's text, each number landing the float4 save_rows' text lands (test_vector_text_float4)
+    rows_hub = _Hub(write_arrow=True, write_arrow_json_vector=True)
+    collection = _collection(_DOCS)
+    proxy = rows_hub.proxy()
+    collection.l3_pool = proxy
+    async with proxy.acquire() as conn, CallerTransaction(conn):
+        await collection.save_rows(table.to_pylist(), conn=conn)
+    [(_envelope, from_rows, _size)] = rows_hub.arrow_requests()
+    for name in ("id", "doc"):
+        assert sent.column(name).to_pylist() == from_rows.column(name).to_pylist()
+    emb_texts = sent.column("emb").to_pylist()
+    assert [vector_float4_bits(t) for t in emb_texts] == [
+        vector_float4_bits(t) for t in from_rows.column("emb").to_pylist()
+    ]
+
+
+async def test_a_vector_given_as_text_or_floats_is_laid_out_by_arrow_and_a_jsonb_column_is_counted_converted() -> None:
+    before = _slow(CONVERTED_COLUMN)
+    table = pa.table({"id": ["a"], "emb": pa.array(["[1.0, 2.0, 3.0]"], pa.large_string())})
+    await _saved(_Hub(write_arrow=True, write_arrow_json_vector=True), table, collection=_collection(_DOCS))
+    assert _slow(CONVERTED_COLUMN) == before
+    # a list of float32 or float64 is turned to text by Arrow too, no longer read into Python a vector at a time
+    for floats in (pa.float32(), pa.float64()):
+        table = pa.table({"id": ["a"], "emb": pa.array([[1.0, 2.0, 1e-7]], pa.list_(floats))})
+        await _saved(_Hub(write_arrow=True, write_arrow_json_vector=True), table, collection=_collection(_DOCS))
+        assert _slow(CONVERTED_COLUMN) == before
+    table = pa.table({"id": ["a"], "doc": pa.array(['{"k": 1}'])})
+    await _saved(_Hub(write_arrow=True, write_arrow_json_vector=True), table, collection=_collection(_DOCS))
+    assert _slow(CONVERTED_COLUMN) == before + 1
+
+
+async def test_a_jsonb_and_vector_column_s_text_is_built_off_the_event_loop(monkeypatch: pytest.MonkeyPatch) -> None:
+    loop_thread = threading.get_ident()
+    ran: dict[str, set[int]] = {"jsonb": set(), "vector": set()}
+
+    def recorded(name: str, real: Any) -> Any:
+        def call(*args: Any, **kwargs: Any) -> Any:
+            ran[name].add(threading.get_ident())
+            return real(*args, **kwargs)
+
+        return call
+
+    # each jsonb value's text, converted a value at a time on the build thread; the vectors' text, joined by Arrow's
+    # binary_join on it too
+    monkeypatch.setattr("threetears.core.backends.arrow_copy.encode_jsonb", recorded("jsonb", encode_jsonb))
+    monkeypatch.setattr(pc, "binary_join", recorded("vector", pc.binary_join))
+    table = pa.table({"id": ["a"], "doc": ['{"k": 1}'], "emb": pa.array([[1.0, 2.0, 3.0]], pa.list_(pa.float32()))})
+    await _saved(_Hub(write_arrow=True, write_arrow_json_vector=True), table, collection=_collection(_DOCS))
+    assert ran["jsonb"] and ran["vector"]
+    assert loop_thread not in ran["jsonb"] | ran["vector"]
 
 
 async def test_a_table_whose_conflict_clause_raises_is_upserted_as_save_rows_writes_it() -> None:
@@ -541,7 +661,11 @@ async def test_a_table_whose_conflict_clause_raises_is_upserted_as_save_rows_wri
     )
     hub = _Hub(write_arrow=True)
     await _saved(hub, pa.table({"id": ["a"], "n": [1]}), collection=_collection(schema))
-    assert hub.arrow_requests() == []
+    # save_rows' write on a hub with the door: its bulk upsert as a plain copy (no conflict clause, as its INSERT had
+    # none), the rows as Python values, never a multi-row INSERT
+    assert hub.statements() == []
+    [(envelope, _rows, _size)] = hub.arrow_requests()
+    assert not {ON_CONFLICT_FIELD, CONFLICT_COLUMNS_FIELD, UPDATE_COLUMNS_FIELD, APPEND_FIELD} & envelope.keys()
     hub = _Hub(write_arrow=True)
     await _saved(hub, pa.table({"id": ["a"], "n": [1]}), copy=True, collection=_collection(schema))
     assert len(hub.arrow_requests()) == 1
@@ -768,10 +892,16 @@ async def test_a_delete_of_a_versioned_tables_keys_appends_gone_markers_and_dele
     await _on_rail(
         hub, lambda collection, conn: collection.delete_rows([("sn_NC1", "00001"), ("sn_NC1", "00002")], conn=conn)
     )
-    [statement] = _writes(hub)
+    # to a hub with the door the markers are a copy that appends (no conflict clause, no DELETE), never the INSERT
+    assert _writes(hub) == []
     assert _touched(hub) == [["sn_NC1"]]
-    assert statement["query"].startswith("INSERT INTO versioned_results (office_key, geo_id, epoch, gone) VALUES")
-    assert "DELETE" not in statement["query"] and "ON CONFLICT" not in statement["query"]
+    [(envelope, markers, _size)] = hub.arrow_requests()
+    assert envelope["table"] == "versioned_results"
+    assert envelope["columns"] == ["office_key", "geo_id", "epoch", "gone"]
+    assert envelope[APPEND_FIELD] is True
+    assert not {ON_CONFLICT_FIELD, CONFLICT_COLUMNS_FIELD, UPDATE_COLUMNS_FIELD, DELETE_FIELD} & envelope.keys()
+    assert markers.column("geo_id").to_pylist() == ["00001", "00002"]
+    assert markers.column("gone").to_pylist() == [True, True]
 
 
 async def test_a_whole_run_of_a_versioned_table_deleted_names_its_epoch_and_scope_to_the_broker() -> None:
@@ -996,5 +1126,17 @@ async def test_rows_written_through_save_rows_are_counted_as_a_slow_path_and_the
     before, rows = _slow(site), _slow_rows(site)
     await _saved(_Hub(write_arrow=True), _table(3))
     assert _slow(site) == before
-    await _saved(_Hub(), _table(3))
+    # a copy to a hub without the door: save_rows copies the rows as Arrow again, and only this fallback is slower
+    await _saved(_Hub(), _table(3), copy=True)
     assert (_slow(site), _slow_rows(site)) == (before + 1, rows + 3)
+
+
+async def test_a_fallback_to_the_insert_is_counted_once_where_its_cause_is_known() -> None:
+    """Flips if save_arrow's fallback counts its own slow path beside the bulk INSERT's (sql.upsert_many_statement): one
+    slow write, counted twice."""
+    site, insert = "schema_backed.save_arrow", sql.SLOW_UPSERT_STATEMENT
+    before = (_slow(site), _slow(insert), _slow_rows(insert))
+    hub = _Hub()
+    await _saved(hub, _table(3))
+    assert [statement["query"].startswith("INSERT INTO results") for statement in hub.statements()] == [True]
+    assert (_slow(site), _slow(insert), _slow_rows(insert)) == (before[0], before[1] + 1, before[2] + 3)

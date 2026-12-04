@@ -9,7 +9,9 @@ on:
     # ever stamps it and the PR blocks forever on a check that cannot run.
     # Found the first time a hotfix needed to reach main without shipping the
     # unreleased work sitting on develop.
-    branches: [develop, main]
+    # `release/0.96.x` is the 0.96 maintenance line, cut from v0.96.5: main and develop already carry
+    # 0.97.0, so a 0.96 fix has no other base a check can run against.
+    branches: [develop, main, release/0.96.x]
   # The merged develop head, not just the pre-merge PR ref. A PR check runs
   # against a throwaway merge ref whose SHA nobody keeps, so the commit that
   # actually lands on develop carries no status of its own. Stamping it here
