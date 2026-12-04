@@ -8,6 +8,18 @@ packages (bumped in lock-step).
 
 ## v0.96.6 -- 2026-12-03
 
+### core: a described statement's parameter types as one array of OIDs
+
+**Added:** `DescribedStatement.parameter_type_ids`: the type OID the database's Describe reported for each parameter,
+in order, as one `array('I')`, copied from asyncpg's own decoded list with nothing built per parameter (0.10 to 0.16 ms
+at asyncpg's 32,767-parameter ceiling, against 7.4 to 10.7 ms for `parameter_types`).
+
+**Changed:** `DescribedStatement.parameter_types` is built when read, no longer at describe time, so describing a
+statement builds no `asyncpg.types.Type`. Same value as before.
+
+**Consumers:** a caller that needs only the OIDs (the hub's `json_positions`) reads `parameter_type_ids`; nothing
+else to change.
+
 ### What a consumer must do at 0.96.6: take it, and move a test that stands in for `asyncpg.create_pool`
 
 Seven names a consumer calls changed inside; none changed its signature, so a 0.96.5 caller runs as it is:
