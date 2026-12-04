@@ -4432,6 +4432,8 @@ class SchemaBackedCollection(BaseCollection[EntityT], Generic[EntityT]):
         on_commit: Callable[[Mapping[str, str], Mapping[str, str]], None] | None = None,
         write_version: int | None = None,
         lane: str | None = None,
+        prefix_column: str | None = None,
+        prefix_values: pa.Array | pa.ChunkedArray | None = None,
     ) -> int:
         """load the table in L3 from parquet files, then drop what every cache holds of it.
 
@@ -4507,6 +4509,15 @@ class SchemaBackedCollection(BaseCollection[EntityT], Generic[EntityT]):
             None takes the one prefix the constants lead the key with. A load naming neither is refused: its epoch
             could name only the whole table
         :ptype prefixes: Sequence[Mapping[str, Any]] | None
+        :param prefix_column: with ``prefix_values``, the key prefixes as one column and its values, for a caller whose
+            data is Arrow end to end (owner ruling, 2026-12-04): one single-column prefix ``{prefix_column: value}`` a
+            value, in order, exactly as ``prefixes`` naming them (the request, the epoch and the wire are the same; the
+            values become the request's small JSON prefix list here, as the mapping form's do). Instead of
+            ``prefixes``, never beside it; None for the mapping form
+        :ptype prefix_column: str | None
+        :param prefix_values: the values of ``prefix_column``, none null; an empty array names no prefix, refused as
+            an empty ``prefixes`` is
+        :ptype prefix_values: pa.Array | pa.ChunkedArray | None
         :param reload: whether this load refills a table emptied (:meth:`reset`) or new: only such a load is analysed
         :ptype reload: bool
         :param delta: the rows the files hold, as the caller read them from the same files, and the key prefixes the
@@ -4541,12 +4552,16 @@ class SchemaBackedCollection(BaseCollection[EntityT], Generic[EntityT]):
         :raises ValueError: when the collection has no durable store, its store cannot load files,
             it defers its L3 writes (a buffered row would land among the loaded ones), a bound is
             under one, ``connections`` is under one, or one file alone needs a longer wait than the cap; when
-            ``on_commit`` is given with no ``delta`` (a load that saves no file has none to hand)
+            ``on_commit`` is given with no ``delta`` (a load that saves no file has none to hand); when
+            ``prefix_column`` and ``prefix_values`` are not given together, are given beside ``prefixes``, or a value is
+            null
         :raises GenerationUnavailableError: when the table's write generation had to advance and
             could not; the rows are loaded and this process's caches dropped
         :raises DeltaFileRefusedError: when the table opts in to delta files and no ``delta`` is given: the store
             copies the files itself, so no row passes through this process to be saved in one
         """
+        if prefix_column is not None or prefix_values is not None:
+            prefixes = self._column_prefixes(prefixes, prefix_column, prefix_values)
         if delta is None and on_commit is not None:
             raise ValueError(
                 f"{type(self).__name__}.load_files: on_commit is given with no delta; a load that saves no delta "
@@ -4959,6 +4974,49 @@ class SchemaBackedCollection(BaseCollection[EntityT], Generic[EntityT]):
     def _key_columns(self) -> tuple[str, ...]:
         key = self.schema.primary_key
         return tuple(key) if isinstance(key, tuple) else (key,)
+
+    def _column_prefixes(
+        self,
+        prefixes: Sequence[Mapping[str, Any]] | None,
+        column: str | None,
+        values: pa.Array | pa.ChunkedArray | None,
+    ) -> list[dict[str, Any]]:
+        """a load's key prefixes given as one column and an Arrow array of its values, as the mappings ``prefixes=``
+        names: one ``{column: value}`` a value, in order.
+
+        The values are read as Python here, and only here: the request carries its prefixes as a small JSON list (the
+        wire and the hub unchanged, so an old hub and a new pod keep working either way round), and a load's prefixes
+        are few (a state each, at most 51, or the races of one state). The caller's own code never turns them into
+        Python (owner ruling, 2026-12-04).
+
+        :param prefixes: the mapping form, which must not be given beside this one
+        :ptype prefixes: Sequence[Mapping[str, Any]] | None
+        :param column: the prefix's one column
+        :ptype column: str | None
+        :param values: its values, none null
+        :ptype values: pa.Array | pa.ChunkedArray | None
+        :return: the prefixes, one a value, in order (function-local)
+        :rtype: list[dict[str, Any]]
+        :raises ValueError: when only one of ``column`` and ``values`` is given, ``prefixes`` is given beside them, or a
+            value is null
+        """
+        name = f"{type(self).__name__}.load_files"
+        if prefixes is not None:
+            raise ValueError(
+                f"{name}: {self.table_name}: name the key prefixes either as mappings (prefixes=) or as one column and "
+                f"its values (prefix_column=, prefix_values=), never both"
+            )
+        if column is None or values is None:
+            raise ValueError(
+                f"{name}: {self.table_name}: prefix_column= and prefix_values= are given together, the column and its "
+                f"values; {'prefix_values' if values is None else 'prefix_column'}= is missing"
+            )
+        if values.null_count:
+            raise ValueError(
+                f"{name}: {self.table_name}: prefix_values= holds {values.null_count} null values of {column!r}; a key "
+                f"prefix names a value"
+            )
+        return [{column: value} for value in values.to_pylist()]
 
     def _load_reach(
         self, constants: Mapping[str, Any], prefixes: Sequence[Mapping[str, Any]] | None

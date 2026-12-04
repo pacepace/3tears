@@ -6,6 +6,27 @@ packages (bumped in lock-step).
 
 ## Unreleased
 
+### core: a load's key prefixes as one column and an Arrow array of its values
+
+A consumer whose data is Arrow end to end built one small mapping per prefix to name a load's reach (`[{state_column:
+state} for state in states]`), the dict-an-item its own rules flag. `load_files` now also takes the prefixes as one
+column and its values. The request, the epoch record and the wire are exactly the mapping form's: the values become the
+request's small JSON prefix list inside 3tears, so an old hub with a new pod (or the reverse) keeps working.
+
+**New** on `SchemaBackedCollection.load_files` (keyword-only, additive):
+
+- `prefix_column: str | None = None, prefix_values: pa.Array | pa.ChunkedArray | None = None`: one single-column
+  prefix `{prefix_column: value}` a value, in order, exactly as `prefixes=` naming them (a repeated value is named
+  once, as before). Given together and never beside `prefixes=`, else `ValueError`; a null value is a `ValueError`. An
+  empty array names no prefix and is refused as an empty `prefixes=[]` is (`ValueError`, "prefixes= names none").
+
+**Changed:** nothing; `prefixes: Sequence[Mapping[str, Any]] | None` is unchanged, and so are the store's
+`load_files(key_prefixes=)`, the `l3.load_files` request and the hub.
+
+**Consumers:** reports' LSF loads (`pod/refresh/lsf_pull.py`, `_load_reach` and its two callers) pass
+`prefix_column=STATE_COLUMN, prefix_values=<the states as an Arrow string array>` in place of a mapping per state, and
+`WholeWriter._load` (`pod/refresh/whole.py`) passes `prefix_column="office_key"` with its races' office keys.
+
 ### core: a few values out of Arrow as Python, through one capped door
 
 Bulk data stays Arrow end to end, and consumers forbid `.as_py()`, `.to_pylist()` and a dict per row in their own
