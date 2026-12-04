@@ -44,9 +44,16 @@ from threetears.core.collections.file_sets import (
 )
 from threetears.core.collections.moved_keys import STOPPED_FILE_UNREAD, FileAsk
 from threetears.core.coordination import KVLease
+from threetears.core.collections.cut_update_costs import CutUpdateCosts, StageCosts
 from threetears.core.process_workers import ProcessWorkers
-from threetears.core.shared_arrow import Parts, SharedArrowPool, SharedArrowStore
-from threetears.core.testing.change_costs import assert_costs_the_change, calibrated, calibrated_in, night_load
+from threetears.core.shared_arrow import JobContext, Parts, SharedArrowPool, SharedArrowStore
+from threetears.core.testing.change_costs import (
+    allocated_bound,
+    assert_costs_the_change,
+    calibrated,
+    calibrated_in,
+    night_load,
+)
 from threetears.core.testing.kv import FakeKvBucket, FakeNatsClient
 from threetears.core.testing.l3_tripwire import install, tripwires, uses
 from threetears.nats.kv import KvBucketLike
@@ -125,7 +132,8 @@ def store(tmp_path: Path) -> SharedArrowStore:
 
 @pytest.fixture
 async def pool(store: SharedArrowStore, record: str) -> AsyncIterator[SharedArrowPool]:
-    """one worker process over the copy's store, L3 rigged to fail in it from its start."""
+    """one worker process over the copy's store, L3 rigged to fail in it from its start, tracing what each job
+    allocates (``JobCost.allocated_bytes``: the change costs' memory figure)."""
     made = SharedArrowPool(
         store,
         workers=1,
@@ -133,6 +141,7 @@ async def pool(store: SharedArrowStore, record: str) -> AsyncIterator[SharedArro
         name=_POOL,
         initializer=install,
         initargs=(record,),
+        trace_allocations=True,
         preload=(
             "threetears.core.collections.moved_keys",
             "threetears.core.collections.moved_rows",
@@ -152,9 +161,9 @@ async def lists() -> AsyncIterator[ProcessWorkers]:
 
 @pytest.fixture
 async def writing(record: str) -> AsyncIterator[ProcessWorkers]:
-    """the file-set writer's one worker process, L3 rigged to fail in it too (``ProcessWorkers`` takes no
-    initializer, so the rig is the worker's first job: it holds for the process's life)."""
-    made = ProcessWorkers(workers=1, name=_WRITER)
+    """the file-set writer's one worker process, L3 rigged to fail in it too (the rig is the worker's first job: it
+    holds for the process's life), tracing what each job allocates (the change costs' memory figure)."""
+    made = ProcessWorkers(workers=1, name=_WRITER, trace_allocations=True)
     await made.run(install, record)
     yield made
     await made.close()
@@ -285,6 +294,20 @@ def _at(
 def _moved_bytes(part: pa.Table, geo: Sequence[int]) -> int:
     """the change's own bytes: its rows as the copy's part holds them (every column), the rows the keyed read takes."""
     return int(part.filter(pc.is_in(part["geo_id"], pa.array(geo, pa.int64()))).nbytes)
+
+
+def whole_part_read_job(context: JobContext) -> int:
+    """the failure the change costs' memory bound exists for: the cut's whole part, handed to the job mapped, read
+    into memory (every row of every column taken, as a keyed read that took the whole part would).
+
+    :param context: the job's context, the part handed as ``part``
+    :ptype context: JobContext
+    :return: the bytes taken
+    :rtype: int
+    """
+    assert context.tables is not None
+    part = context.tables.tables["part"]
+    return int(part.take(pa.array(np.arange(part.num_rows))).nbytes)
 
 
 def _bytes_of(record: FileSetVersion) -> int:
@@ -497,6 +520,42 @@ async def test_one_scopes_part_cleared_and_200_rows_written_back_at_night_size_c
     assert costs.bytes_handed == 0, "the keys are lent where the moved keys' job wrote them, never copied"
     assert_costs_the_change(costs, yardstick, change, va.nbytes, writer=written_yardstick)
     assert write.reached is not None and write.reached[RESULTS_TABLE] == log.at(log.head())
+
+
+async def test_a_whole_part_read_into_memory_is_far_past_a_five_row_change_s_memory_bound(
+    pool: SharedArrowPool, night_parts: dict[str, pa.Table]
+) -> None:
+    """Flips if the change costs' memory bound could pass the failure it exists for: a reading stage that reads the
+    cut's whole part (VA's, 1,046,524 bytes) into memory, where the change is 5 rows, allocates several times the
+    5-row bound, and the change costs refuse it as a stage's cost."""
+    part = night_parts["VA"]
+    change = _moved_bytes(part, _MOVED_GEO)
+    await pool.run(whole_part_read_job, read=False, tables={"part": part})
+    read = await pool.run(whole_part_read_job, read=False, tables={"part": part})
+    yardstick = await calibrated(pool)
+    allocated = read.cost.allocated_bytes
+    bound = allocated_bound(change)
+    print(f"a whole part read into memory: {read.cost}; the part: {part.nbytes}; the 5-row bound: {bound}")  # noqa: T201
+    assert read.value == part.nbytes
+    assert allocated is not None and allocated >= part.nbytes, "the copy itself is in the figure"
+    # measured 2026-12-03 (macOS): 1,208,695 bytes allocated (the part's columns taken, and the rows' numbers, 156,864
+    # bytes), against the 5-row bound of 200,896: 6.0 times it. The macOS footprint added 0 for
+    # it in this warm worker (memory it already held, reused): the reason the bound is on what a job allocates
+    assert allocated > 5 * bound, (allocated, bound)
+    whole = StageCosts.of([read.cost])
+    costs = CutUpdateCosts(
+        rows_read=0,
+        parts_read=1,
+        values_compared=0,
+        delta_files_read=0,
+        files_written=0,
+        bytes_written=0,
+        l3_requests=0,
+        moved_keys_cost=whole,
+        moved_rows_cost=whole,
+    )
+    with pytest.raises(AssertionError, match="largest_allocated_bytes"):
+        assert_costs_the_change(costs, yardstick, change, part.nbytes)
 
 
 async def test_a_pass_moving_three_tables_is_two_jobs_and_hands_no_byte(

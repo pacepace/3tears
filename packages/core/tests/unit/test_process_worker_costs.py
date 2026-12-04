@@ -16,6 +16,7 @@ from collections.abc import AsyncIterator
 import pytest
 from prometheus_client import REGISTRY
 
+from packages.core.tests.unit.shared_arrow.jobs import allocates_through_each
 from threetears.core.process_workers import JobCost, MemoryMeasure, ProcessWorkers, job_cost, job_costs
 
 #: the bytes the memory tests allocate
@@ -110,6 +111,10 @@ def _burns_or_raises(turns: int, fails: bool) -> int:
     return _burns(turns)
 
 
+#: the rows ``allocates_through_each`` makes
+_ROWS = 100_000
+
+
 @pytest.fixture
 async def one() -> AsyncIterator[ProcessWorkers]:
     """one worker, so every job of a test runs in the same reused process.
@@ -196,6 +201,48 @@ class TestMemory:
         assert big.peak_bytes is not None and small.peak_bytes is not None and small.added_bytes is not None
         assert small.peak_bytes <= big.peak_bytes - _BIG // 2, (big, small)
         assert small.added_bytes < 8 * _MIB, small
+
+
+class TestAllocated:
+    async def test_a_pool_traces_no_allocation_unless_made_to(self, one: ProcessWorkers) -> None:
+        """Flips if ``tracemalloc`` is on in a production pool's workers (it costs every Python allocation): a pool
+        made without ``trace_allocations`` reports no allocated figure, never a 0."""
+        _, cost = await one.run_costed(allocates_through_each, None, _ROWS)
+
+        assert cost.allocated_bytes is None
+
+    async def test_the_same_job_allocates_the_same_bytes_in_every_fresh_worker(self) -> None:
+        """Flips if a job's allocated figure is not the job's own to the byte: the same job, warmed once, in five
+        fresh workers reports one figure, at least the NumPy, Arrow and Python bytes it held at once (the process's
+        footprint, on macOS, moved by whole pages from run to run: ``process_workers``' docstring)."""
+        figures = []
+        for _ in range(5):
+            fresh = ProcessWorkers(workers=1, name="allocated", trace_allocations=True)
+            try:
+                await fresh.run_costed(allocates_through_each, None, _ROWS)
+                _, cost = await fresh.run_costed(allocates_through_each, None, _ROWS)
+            finally:
+                await fresh.close()
+            figures.append(cost.allocated_bytes)
+
+        assert len(set(figures)) == 1, figures
+        [allocated] = set(figures)
+        # the two int64 columns, made in NumPy and sorted in Arrow (the sort's indices and its taken columns)
+        assert allocated is not None and allocated >= 4 * 8 * _ROWS, figures
+
+    async def test_a_reused_worker_s_job_allocates_its_own_bytes_not_the_last_job_s(self) -> None:
+        """Flips if the figure is not reset as each job starts: a small job after a big one in the same worker reports
+        its own few bytes."""
+        traced = ProcessWorkers(workers=1, name="allocated", trace_allocations=True)
+        try:
+            await traced.run_costed(allocates_through_each, None, _ROWS)
+            _, big = await traced.run_costed(allocates_through_each, None, _ROWS)
+            _, small = await traced.run_costed(allocates_through_each, None, 10)
+        finally:
+            await traced.close()
+
+        assert big.allocated_bytes is not None and small.allocated_bytes is not None
+        assert small.allocated_bytes * 100 < big.allocated_bytes, (small, big)
 
 
 class TestARaisingJob:

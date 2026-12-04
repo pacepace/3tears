@@ -11,6 +11,7 @@ from pathlib import Path
 
 import pytest
 
+from packages.core.tests.unit.shared_arrow.jobs import allocates_in_arrow
 from threetears.core.process_workers import JobCost, MemoryMeasure, job_cost
 from threetears.core.shared_arrow import JobContext, SharedArrowPool, SharedArrowStore
 
@@ -110,3 +111,30 @@ async def test_a_job_that_raises_carries_its_cost_on_its_error(single: SharedArr
     assert cost is not None
     assert cost.cpu_seconds > 0
     assert cost.memory is _EXPECTED
+
+
+async def test_a_pool_made_to_trace_allocations_reports_what_each_job_allocated(tmp_path: Path) -> None:
+    """Flips if a shared Arrow pool's job does not carry the bytes it allocated where the pool traces them (Arrow's
+    pool for the job counted, a reused worker's next job its own), or carries a figure where the pool does not."""
+    traced = SharedArrowPool(
+        SharedArrowStore(tmp_path / "shm", max_bytes=16 << 20),
+        workers=1,
+        private_bytes=1 << 40,
+        name="costs-traced",
+        trace_allocations=True,
+    )
+    plain = SharedArrowPool(
+        SharedArrowStore(tmp_path / "shm-plain", max_bytes=16 << 20), workers=1, private_bytes=1 << 40, name="costs"
+    )
+    try:
+        await traced.run(allocates_in_arrow, 0, read=False)
+        big = await traced.run(allocates_in_arrow, _BIG, read=False)
+        small = await traced.run(allocates_in_arrow, 0, read=False)
+        untraced = await plain.run(allocates_in_arrow, _BIG, read=False)
+    finally:
+        await traced.close()
+        await plain.close()
+
+    assert big.cost.allocated_bytes is not None and big.cost.allocated_bytes >= _BIG, big.cost
+    assert small.cost.allocated_bytes is not None and small.cost.allocated_bytes < _MIB, small.cost
+    assert untraced.cost.allocated_bytes is None, untraced.cost

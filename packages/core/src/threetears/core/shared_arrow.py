@@ -117,7 +117,14 @@ from threetears.core.eviction import (
     policy_declare,
 )
 from threetears.core.loop_turns import LoopTurns
-from threetears.core.process_workers import JobCost, JobMeter, PlainCost, meter_job_cost, with_job_cost
+from threetears.core.process_workers import (
+    JobCost,
+    JobMeter,
+    PlainCost,
+    meter_job_cost,
+    trace_job_allocations,
+    with_job_cost,
+)
 from threetears.core.processes import exit_with_parent, name_process, start_worker_server
 from threetears.interfaces.errors import sendable_error
 from threetears.observe import BuildOnce, FrozenWeakKeys, FrozenWeakSet, contain, get_logger, remove_tree, slow_path
@@ -5211,9 +5218,11 @@ def _worker_start(
     initializer: Callable[..., object] | None,
     initargs: tuple[Any, ...],
     process_name: str | None = None,
+    trace_allocations: bool = False,
 ) -> None:
     """a pool worker's start: it exits when the serving process dies (its parent is the fork server, which outlives
-    a killed serving process while any worker lives), names itself, then runs the pool's own initializer.
+    a killed serving process while any worker lives), names itself, traces its jobs' allocations where the pool asks
+    (:func:`~threetears.core.process_workers.trace_job_allocations`), then runs the pool's own initializer.
 
     :param serving: the serving process's pid
     :ptype serving: int
@@ -5224,12 +5233,16 @@ def _worker_start(
     :param process_name: the name the worker gives itself (:func:`~threetears.core.processes.name_process`); None
         to keep the fork server's
     :ptype process_name: str | None
+    :param trace_allocations: trace what each job allocates (a test's pool)
+    :ptype trace_allocations: bool
     :return: nothing
     :rtype: None
     """
     exit_with_parent(serving=serving)
     if process_name is not None:
         name_process(process_name)
+    if trace_allocations:
+        trace_job_allocations()
     if initializer is not None:
         initializer(*initargs)
 
@@ -5493,6 +5506,10 @@ class SharedArrowPool:
         on Linux (:func:`~threetears.core.processes.name_process`, cut to 15 bytes): every worker the fork server
         forks has its command line, so this tells this pool's workers from another's; None keeps the server's
     :ptype process_name: str | None
+    :param trace_allocations: each worker traces what its jobs allocate
+        (:attr:`~threetears.core.process_workers.JobCost.allocated_bytes`), from its start: a test's pool that bounds a
+        job's memory, never production's (``tracemalloc``'s cost: :mod:`threetears.core.process_workers`)
+    :ptype trace_allocations: bool
     """
 
     def __init__(
@@ -5506,10 +5523,12 @@ class SharedArrowPool:
         initargs: tuple[Any, ...] = (),
         preload: Sequence[str] = (),
         process_name: str | None = None,
+        trace_allocations: bool = False,
     ) -> None:
         if workers < 1:
             raise ValueError("a pool needs a worker")
         self._process_name = process_name
+        self._trace_allocations = trace_allocations
         self._store = store
         self._workers = workers
         self._private_bytes = private_bytes
@@ -5820,7 +5839,13 @@ class SharedArrowPool:
                 max_workers=self._workers,
                 mp_context=self._context,
                 initializer=_worker_start,
-                initargs=(self._serving, self._initializer, self._initargs, self._process_name),
+                initargs=(
+                    self._serving,
+                    self._initializer,
+                    self._initargs,
+                    self._process_name,
+                    self._trace_allocations,
+                ),
             )
             with self._reaping_lock:
                 self._shutdown_locks = self._shutdown_locks.with_entry(self._pool, threading.Lock())

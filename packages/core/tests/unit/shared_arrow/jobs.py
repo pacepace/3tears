@@ -14,6 +14,7 @@ from collections.abc import Iterator
 from pathlib import Path
 from typing import Any
 
+import numpy as np
 import pyarrow as pa
 import pyarrow.compute as pc
 
@@ -475,3 +476,26 @@ def identities_on_signal(context: JobContext, signals: str) -> dict[str, Any]:
     (where / "started").touch()
     _wait_for(where / "go")
     return mapped_identities(context)
+
+
+def allocates_through_each(_context: JobContext | None, rows: int) -> int:
+    """allocate through each allocator a job's allocated figure counts (``JobCost.allocated_bytes``), and let it all
+    go: NumPy (``rows`` int64s, twice), Arrow (a table of them and its sort) and Python (``rows // 10`` strings). A
+    ``ProcessWorkers`` job too, given None for its context.
+
+    :return: the rows sorted, and the strings made
+    :rtype: int
+    """
+    numbers = np.arange(rows) % 7
+    table = pa.table({"a": pa.array(numbers), "b": pa.array(np.arange(rows))})
+    words = [str(index) for index in range(rows // 10)]
+    return int(table.sort_by([("a", "ascending"), ("b", "descending")]).num_rows) + len(words)
+
+
+def allocates_in_arrow(_context: JobContext, nbytes: int) -> int:
+    """allocate ``nbytes`` through Arrow's default pool, and let them go.
+
+    :return: the bytes allocated
+    :rtype: int
+    """
+    return int(pa.allocate_buffer(nbytes).size)

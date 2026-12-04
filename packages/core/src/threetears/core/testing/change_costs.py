@@ -22,6 +22,7 @@ from threetears.core.process_workers import JobCost, MemoryMeasure, ProcessWorke
 from threetears.core.shared_arrow import JobContext, SharedArrowPool
 
 __all__ = [
+    "allocated_bound",
     "assert_costs_the_change",
     "calibrated",
     "calibrated_in",
@@ -41,28 +42,43 @@ _NIGHT_SCOPE_COLUMN: Final = "scope_code"
 #: keyed read 0.002 to 0.003 s, the yardstick 0.15 to 0.26 s; Linux (a container), the jobs 0.001 and 0.002 s, the
 #: yardstick 0.13 to 0.32 s: 40 to 200 times under it. A ratio, never a number of seconds
 _CPU_SHARE: Final = 10
-#: where memory is the process's own footprint (macOS: a copy counts, a mapped file's clean pages do not), a reading
-#: stage adds at most this floor plus :data:`_CHANGE_MULTIPLE` times the change's own bytes. Memory rises by whole
-#: pages (16 KiB on macOS): the floor is 8 of them. Measured 2026-12-03 (after a warm-up, three runs): 5 rows (341
-#: bytes), the moved keys' job 0 and the keyed read 16 to 48 KiB; 200 rows and a clear (10,675 bytes), 112 KiB and 48
-#: KiB. A whole scope's part read into memory (1,046,524 bytes) added 1,114,112: the 5-row bound is 136,528
-_PAGE_FLOOR: Final = 128 << 10
+#: a reading stage of a change allocates at most this floor plus :data:`_CHANGE_MULTIPLE` times the change's own
+#: bytes at its peak (``JobCost.allocated_bytes``: Arrow's pool for the job and ``tracemalloc``'s peak, by the byte),
+#: on every platform. It counts what the job allocates, not the pages the process holds, so it has no page granularity
+#: and no CPU-cluster noise (macOS's footprint moved 0 to 377 KB for one keyed read); but it counts every transient
+#: Python object, which reuses memory the worker held and so was not in the footprint: the floor is higher than the
+#: footprint's was (128 KiB). It is the keyed read's own working set: the version's file listing parsed (140,925 bytes
+#: at its peak for the night's 52 parts a table) and its parts index (132,674), each let go before the next. Measured
+#: 2026-12-03 on macOS, after a warm-up: 5 rows (268 bytes), the moved keys' job 10,750 to 10,862 (its result's file
+#: names are ``uuid7``'s, whose integers vary in size) and the keyed read 147,606 (119 runs of 120; a longer test
+#: directory adds 5 bytes); 200 rows and a clear (10,675 bytes), 17,775 and 159,506. The 5-row bound is 200,896, 36%
+#: above the keyed read; a stage that reads the cut's whole part (1,046,524 bytes) into memory allocated 1,208,695, 6
+#: times the bound (``test_cut_updates``, ``whole_part_read_job``). What it cannot see: a read of a whole part or table
+#: through the mapped file with no copy (Linux's resident bound below catches that one); memory a native library takes
+#: from the system allocator itself (DuckDB: no stage of a files update runs it)
+_ALLOCATED_FLOOR: Final = 192 << 10
 _CHANGE_MULTIPLE: Final = 16
+#: the writer's job (``write_file_set_version_job``: the lent rows encoded, written, and gzipped) allocates at most
+#: this floor plus :data:`_CHANGE_MULTIPLE` times the change's bytes at its peak, on every platform. The floor is the
+#: job's own working memory, zlib's deflate state (about 256 KiB, from Python's allocator) the most of it. Measured
+#: 2026-12-03 on macOS after a warm-up, the writer's worker holding no whole part before: 5 rows (268 bytes) 314,097
+#: to 314,192 over 40 runs (its files' temporary names are ``uuid7``'s); 200 rows and a clear (10,675 bytes) 350,499.
+#: The 5-row bound is 397,504, 26% above it. A writer that builds the cut's whole part (1,046,524 bytes) allocates at least the part beside the same
+#: zlib state (reasoned, not run: the part's bytes alone are 2.6 times the 5-row bound and above the 200-row bound,
+#: 564,016). What it cannot see: a writer that maps the cut's full and reads it without copying; a build of less than
+#: about half the part
+_WRITE_ALLOCATED_FLOOR: Final = 384 << 10
 #: where memory is resident memory (Linux ``VmHWM``), every page of the copy's mapped part a job touches counts, and
 #: the kernel maps a part's pages in runs around each one read (fault-around), so a keyed read of 5 keys in a 1 MB part
 #: touches nearly all of it (measured 2026-12-03, a Linux container: 1,097,728 bytes for a 1,046,524-byte part). There
-#: the bound is this many of the cut's parts: a read of other parts or of the table fails it
+#: the reading stages are held to this many of the cut's parts too: a read of other parts or of the table, mapped
+#: without a copy and so not in the allocated figure, fails it
 _RESIDENT_PARTS: Final = 2
-#: the writer's job (``write_file_set_version_job``: the lent rows encoded, written, and gzipped) adds at most this
-#: floor plus :data:`_CHANGE_MULTIPLE` times the change's bytes, on either platform. The floor is the job's own working
-#: memory (the gzip stream's state and the encoders' buffers: about 256 KiB of zlib's alone). Measured 2026-12-03
-#: after a warm-up, the writer's worker holding no whole part before: macOS footprint, 5 rows (268 bytes) 0 to 229,376
-#: over a dozen runs, 200 rows and a clear (10,675 bytes) 114,688 to 344,064; Linux (a ``python:3.14-slim`` container,
-#: resident), 61,440 to 65,536 and 176,128 to 180,224. A writer that builds the cut's whole part (1,046,524 bytes)
-#: adds at least the part: shown so, a job made to concatenate the cut's full with a row added 999,424 to 1,015,832
-#: (macOS) and 2,830,336 to 3,026,944 (Linux), and the test failed. What it cannot catch: on macOS, a writer that maps
-#: the cut's full and reads it without copying; and on either, a build of less than about half the part
-_WRITE_FLOOR: Final = 512 << 10
+#: Linux: the writer's job adds at most this floor plus :data:`_CHANGE_MULTIPLE` times the change's bytes of resident
+#: memory (``VmHWM``). Measured 2026-12-03 after a warm-up, the writer's worker holding no whole part before, in a
+#: ``python:3.14-slim`` container: 5 rows (268 bytes) 61,440 to 65,536, 200 rows and a clear (10,675 bytes) 176,128 to
+#: 180,224; a job made to concatenate the cut's full with a row added 2,830,336 to 3,026,944, and the test failed
+_RESIDENT_WRITE_FLOOR: Final = 512 << 10
 
 
 def night_load(table: str) -> TableDelta:
@@ -137,41 +153,40 @@ async def calibrated_in(workers: ProcessWorkers) -> JobCost:
     return cost
 
 
-def _memory_bound(measure: MemoryMeasure, change: int, part: int) -> int:
-    """the most memory a reading stage of a change may add at its peak, by how the platform measures it.
-
-    :param measure: how the platform measures a job's memory (``JobCost.memory``)
-    :ptype measure: MemoryMeasure
-    :param change: the change's own bytes
-    :ptype change: int
-    :param part: the bytes of the cut's part of the table that moved
-    :ptype part: int
-    :return: the bytes
-    :rtype: int
-    """
-    if measure is MemoryMeasure.RESIDENT_HIGH_WATER:
-        return _RESIDENT_PARTS * part
-    return _PAGE_FLOOR + _CHANGE_MULTIPLE * change
-
-
-def _write_memory_bound(change: int) -> int:
-    """the most memory the writer's job may add at its peak writing a change, on either platform.
+def allocated_bound(change: int) -> int:
+    """the most a reading stage of a change may allocate at its peak, on every platform.
 
     :param change: the change's own bytes
     :ptype change: int
     :return: the bytes
     :rtype: int
     """
-    return _WRITE_FLOOR + _CHANGE_MULTIPLE * change
+    return _ALLOCATED_FLOOR + _CHANGE_MULTIPLE * change
+
+
+def _write_allocated_bound(change: int) -> int:
+    """the most the writer's job may allocate at its peak writing a change, on every platform.
+
+    :param change: the change's own bytes
+    :ptype change: int
+    :return: the bytes
+    :rtype: int
+    """
+    return _WRITE_ALLOCATED_FLOOR + _CHANGE_MULTIPLE * change
 
 
 def assert_costs_the_change(
     costs: CutUpdateCosts, yardstick: JobCost, change: int, part: int, *, writer: JobCost | None = None
 ) -> None:
     """a change's stages cost the change in their worker, not the night: each reading stage's and the writer's CPU
-    under a tenth of the yardstick's in the same worker (same test), and, where the platform measures memory, each
-    stage's added memory within its bound (:func:`_memory_bound`, :func:`_write_memory_bound`). Where the platform
-    measures none, the costs say so job by job and carry no figure (never a 0).
+    under a tenth of the yardstick's in the same worker (same test); each stage's allocated memory at its peak within
+    its bound (:func:`allocated_bound`, :func:`_write_allocated_bound`), on every platform; and, where memory is
+    resident memory (Linux), each stage's added memory within its bound too. macOS's footprint is reported, never
+    asserted: it moves by whole pages with the CPU cluster the job's thread ran on (``process_workers``' docstring).
+    Where the platform measures no peak, the costs say so job by job and carry no figure (never a 0).
+
+    The pools must trace allocations (made with ``trace_allocations=True``): the reading stages' and, for a pass that
+    writes, the writer's.
 
     :param costs: the update's costs
     :ptype costs: CutUpdateCosts
@@ -195,19 +210,77 @@ def assert_costs_the_change(
     else:
         assert write.jobs == 1, "one writer's job for the version, whatever files it writes"
         assert write.cpu_seconds * _CPU_SHARE < writer.cpu_seconds, (write, writer)
+    _assert_allocations(costs, yardstick, change, part, writer)
     if yardstick.memory is MemoryMeasure.NOT_MEASURED:
         # no per-job peak here: every job says so, and no figure stands in for one
         assert costs.memory_not_measured == costs.jobs and costs.largest_added_bytes is None, costs
         return
     assert costs.memory_not_measured == 0
-    bound = _memory_bound(yardstick.memory, change, part)
+    if yardstick.memory is MemoryMeasure.RESIDENT_HIGH_WATER:
+        _assert_resident(costs, yardstick, change, part, writer)
+
+
+def _assert_allocations(
+    costs: CutUpdateCosts, yardstick: JobCost, change: int, part: int, writer: JobCost | None
+) -> None:
+    """each stage's allocated bytes at its peak within its bound (:func:`assert_costs_the_change`).
+
+    :param costs: the update's costs
+    :ptype costs: CutUpdateCosts
+    :param yardstick: :func:`night_pass_job`'s cost in the reading stages' worker
+    :ptype yardstick: JobCost
+    :param change: the change's own bytes
+    :ptype change: int
+    :param part: the bytes of the cut's whole part
+    :ptype part: int
+    :param writer: :func:`night_pass_job`'s cost in the writer's worker; None for a pass that writes no file
+    :ptype writer: JobCost | None
+    :return: nothing
+    :rtype: None
+    """
+    untraced = "its pool traces no allocations: make it with trace_allocations=True"
+    assert yardstick.allocated_bytes is not None, f"the reading stages' worker: {untraced}"
+    bound = allocated_bound(change)
+    assert bound * 10 < yardstick.allocated_bytes, "the bound misses a table's load"
+    assert bound * 2 < part, "the bound cannot tell the change from a copy of its cut's whole part"
+    for stage in (costs.moved_keys_cost, costs.moved_rows_cost):
+        assert stage.largest_allocated_bytes is not None, f"a reading stage: {untraced}"
+        assert stage.largest_allocated_bytes <= bound, (stage, bound, part)
+    if writer is None:
+        return
+    assert writer.allocated_bytes is not None, f"the writer's worker: {untraced}"
+    written = _write_allocated_bound(change)
+    assert written * 10 < writer.allocated_bytes, "the bound misses a table's load"
+    assert written < part, "the bound cannot tell the change from a build of its cut's whole part"
+    write = costs.write_cost
+    assert write.largest_allocated_bytes is not None, f"the writer: {untraced}"
+    assert write.largest_allocated_bytes <= written, (write, written, part)
+
+
+def _assert_resident(costs: CutUpdateCosts, yardstick: JobCost, change: int, part: int, writer: JobCost | None) -> None:
+    """Linux: each stage's added resident memory within its bound (:func:`assert_costs_the_change`).
+
+    :param costs: the update's costs
+    :ptype costs: CutUpdateCosts
+    :param yardstick: :func:`night_pass_job`'s cost in the reading stages' worker
+    :ptype yardstick: JobCost
+    :param change: the change's own bytes
+    :ptype change: int
+    :param part: the bytes of the cut's whole part
+    :ptype part: int
+    :param writer: :func:`night_pass_job`'s cost in the writer's worker; None for a pass that writes no file
+    :ptype writer: JobCost | None
+    :return: nothing
+    :rtype: None
+    """
+    bound = _RESIDENT_PARTS * part
     assert yardstick.added_bytes is not None and bound * 10 < yardstick.added_bytes, "the bound misses a table's load"
-    if yardstick.memory is MemoryMeasure.FOOTPRINT_HIGH_WATER:
-        assert bound * 2 < part, "the bound cannot tell the change from a copy of its cut's whole part"
     for stage in (costs.moved_keys_cost, costs.moved_rows_cost):
         assert stage.largest_added_bytes is not None and stage.largest_added_bytes <= bound, (stage, bound, part)
-    if writer is not None:
-        written = _write_memory_bound(change)
-        assert writer.added_bytes is not None and written * 10 < writer.added_bytes, "the bound misses a table's load"
-        assert written < part, "the bound cannot tell the change from a build of its cut's whole part"
-        assert write.largest_added_bytes is not None and write.largest_added_bytes <= written, (write, written, part)
+    if writer is None:
+        return
+    written = _RESIDENT_WRITE_FLOOR + _CHANGE_MULTIPLE * change
+    assert writer.added_bytes is not None and written * 10 < writer.added_bytes, "the bound misses a table's load"
+    assert written < part, "the bound cannot tell the change from a build of its cut's whole part"
+    write = costs.write_cost
+    assert write.largest_added_bytes is not None and write.largest_added_bytes <= written, (write, written, part)
