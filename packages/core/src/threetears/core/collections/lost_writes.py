@@ -76,7 +76,7 @@ from __future__ import annotations
 import asyncio
 import json
 import time
-from collections.abc import Awaitable, Callable, Iterable, Mapping, Sequence
+from collections.abc import AsyncIterator, Awaitable, Callable, Iterable, Mapping, Sequence
 from contextlib import AbstractAsyncContextManager
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
@@ -98,7 +98,7 @@ from threetears.core.collections.epoch_change import (
     advance_recording,
     owed_delta_file_name,
 )
-from threetears.core.collections.epoch_reads import epoch_range, range_rows, whole_changes
+from threetears.core.collections.epoch_reads import RangeRow, epoch_range, range_rows, whole_changes
 from threetears.core.collections.noted_change import NotedChange
 from threetears.core.collections.owed_holds import hold_owed_file
 from threetears.core.collections.table_restore import RestoredTable, restored_tables
@@ -275,6 +275,7 @@ async def _changes_of(
     since: datetime,
     until: datetime,
     tenant: str | None,
+    rows_in_range: Callable[..., AsyncIterator[list[RangeRow]]] = range_rows,
 ) -> list[_Advance]:
     """what the window's writes to ``table`` changed, from the table's own rows stamped in the window: each advance
     to record.
@@ -304,6 +305,9 @@ async def _changes_of(
     :param tenant: the relation's tenant (:func:`~threetears.core.tenancy.record_tenant`): its rowless records' key,
         and its rows' unless a column table's row names its own
     :ptype tenant: str | None
+    :param rows_in_range: the read of a relation's rows stamped in an epoch range, a page at a time
+        (:func:`~threetears.core.collections.epoch_reads.range_rows`, the default)
+    :ptype rows_in_range: Callable[..., AsyncIterator[list[RangeRow]]]
     :return: each advance to record; empty when the window holds no row of the table
     :rtype: list[_Advance]
     """
@@ -317,7 +321,7 @@ async def _changes_of(
     whole: list[NotedChange] = []
     for relation in relations:
         by_column = relation.tenancy.kind == "column"
-        async for rows in range_rows(pool, relation, floor, ceiling, page=_MAX_NOTED_ROWS + 1):
+        async for rows in rows_in_range(pool, relation, floor, ceiling, page=_MAX_NOTED_ROWS + 1):
             for row in rows:
                 held = tuple(row.columns.items()) if row.columns else ()
                 named.setdefault((row.tenant if by_column else tenant, row.keys, held), row.columns)
@@ -434,6 +438,7 @@ async def _announce_table_window(
     relations: Sequence[RestoredTable],
     schema: str | None = None,
     owed: Callable[[RestoredTable], Awaitable[bool]] | None = None,
+    rows_in_range: Callable[..., AsyncIterator[list[RangeRow]]] = range_rows,
 ) -> _TableAnnounced:
     """advance ``table`` once for each change its rows stamped in the window name; nothing when there are none. Each
     relation of the name (one a schema holding it) is read and recorded on its own (module docstring, "One relation at
@@ -456,6 +461,8 @@ async def _announce_table_window(
     :param owed: whether a relation's owner writes owed files: each advance of a relation it answers yes for names one
         (module docstring), whole changes first; ``None`` names none
     :ptype owed: Callable[[RestoredTable], Awaitable[bool]] | None
+    :param rows_in_range: the read of a relation's rows stamped in the window (:func:`_changes_of`)
+    :ptype rows_in_range: Callable[..., AsyncIterator[list[RangeRow]]]
     :return: what was recorded
     :rtype: _TableAnnounced
     :raises GenerationUnavailableError: when an advance failed; the advances before it stand
@@ -473,6 +480,7 @@ async def _announce_table_window(
             owed=owed is not None and await owed(relation),
             tokens=tokens,
             records=records,
+            rows_in_range=rows_in_range,
         )
     return _TableAnnounced(table=table, tokens=tuple(tokens), records=tuple(records))
 
@@ -487,6 +495,7 @@ async def _announce_relation_window(
     owed: bool,
     tokens: list[str | None],
     records: list[Mapping[str, Any]],
+    rows_in_range: Callable[..., AsyncIterator[list[RangeRow]]] = range_rows,
 ) -> None:
     """advance one relation once for each change its rows stamped in the window name, adding each token and record.
 
@@ -507,6 +516,8 @@ async def _announce_relation_window(
     :ptype tokens: list[str | None]
     :param records: what each advance recorded, added to (function-local to the caller)
     :ptype records: list[Mapping[str, Any]]
+    :param rows_in_range: the read of the relation's rows stamped in the window (:func:`_changes_of`)
+    :ptype rows_in_range: Callable[..., AsyncIterator[list[RangeRow]]]
     :return: nothing
     :rtype: None
     :raises GenerationUnavailableError: when an advance failed; the advances before it stand
@@ -520,6 +531,7 @@ async def _announce_relation_window(
         until=until,
         # one change, one key: the key its owner's reader reads it by (record_tenant, the rule keys_for reads by)
         tenant=record_tenant(relation.schema, relation.tenancy),
+        rows_in_range=rows_in_range,
     )
     keyed = _under_owner_key(advances, relation) if owed else [(advance, False) for advance in advances]
     if owed:
@@ -592,6 +604,7 @@ async def announce_window(
     schema: str | None = None,
     tables: Mapping[str, tuple[RestoredTable, ...]] | None = None,
     owners_write_owed: Callable[[RestoredTable], Awaitable[bool]] | None = None,
+    rows_in_range: Callable[..., AsyncIterator[list[RangeRow]]] = range_rows,
 ) -> _WindowAnnounced:
     """advance every switched table the window's change notes name, each from its own notes.
 
@@ -620,6 +633,11 @@ async def announce_window(
         never the bare name; the pool is one database, so the gate is built for it. ``None``, the default, names none
         (today's records)
     :ptype owners_write_owed: Callable[[RestoredTable], Awaitable[bool]] | None
+    :param rows_in_range: the read of a relation's rows stamped in the window, called as
+        ``rows_in_range(pool, relation, floor, ceiling, page=...)`` and yielding each page's rows;
+        :func:`~threetears.core.collections.epoch_reads.range_rows`, the default, reads them from L3. A test hands in
+        its own rows here
+    :ptype rows_in_range: Callable[..., AsyncIterator[list[RangeRow]]]
     :return: what was done
     :rtype: _WindowAnnounced
     """
@@ -641,6 +659,7 @@ async def announce_window(
                 relations=relations,
                 schema=schema,
                 owed=owners_write_owed,
+                rows_in_range=rows_in_range,
             )
         # prawduct:allow prawduct/broad-except -- one table that cannot be advanced is reported and retried by the caller; the rest are announced
         except Exception as exc:
@@ -830,6 +849,9 @@ class WriteBackstop:
         name them (:func:`announce_window`): asked with the relation (schema, table, tenancy) of this database;
         ``None``, the default, names none (today's records)
     :ptype owners_write_owed: Callable[[RestoredTable], Awaitable[bool]] | None
+    :param rows_in_range: the read of a relation's rows stamped in a window (:func:`announce_window`);
+        :func:`~threetears.core.collections.epoch_reads.range_rows`, the default, reads them from L3
+    :ptype rows_in_range: Callable[..., AsyncIterator[list[RangeRow]]]
     """
 
     def __init__(
@@ -846,6 +868,7 @@ class WriteBackstop:
         stale_seconds: float = _STALE_SECONDS,
         clock: Callable[[], float] = time.time,
         owners_write_owed: Callable[[RestoredTable], Awaitable[bool]] | None = None,
+        rows_in_range: Callable[..., AsyncIterator[list[RangeRow]]] = range_rows,
     ) -> None:
         if stale_seconds <= beat_seconds:
             raise ValueError("a writer is stale only after more than one beat was missed")
@@ -862,6 +885,7 @@ class WriteBackstop:
         self._stale_seconds = stale_seconds
         self._clock = clock
         self._owed = owners_write_owed
+        self._rows_in_range = rows_in_range
         # the passes, each its own loop; a failed pass is logged and the next one runs
         self._loops = [
             # the first beat runs at once, in the loop, not in start(): the hub declares the leases bucket, and a
@@ -967,6 +991,7 @@ class WriteBackstop:
             schema=schema,
             tables=switched,
             owners_write_owed=self._owed,
+            rows_in_range=self._rows_in_range,
         )
         for table, error in done.failed.items():
             self._ledger.lost_advance(table, self._retry_table(table, switched[table], start, end, schema), error=error)
@@ -983,6 +1008,7 @@ class WriteBackstop:
                 why="repair",
                 schema=schema,
                 owners_write_owed=self._owed,
+                rows_in_range=self._rows_in_range,
             )
             if done.failed:
                 raise GenerationUnavailableError(f"a held window's tables are still not advanced: {dict(done.failed)}")
@@ -1003,6 +1029,7 @@ class WriteBackstop:
                 relations=relations,
                 schema=schema,
                 owed=self._owed,
+                rows_in_range=self._rows_in_range,
             )
 
         return again
@@ -1055,6 +1082,7 @@ class WriteBackstop:
                 why="recovery",
                 tables=switched,
                 owners_write_owed=self._owed,
+                rows_in_range=self._rows_in_range,
             )
             if done.failed:
                 # kept: the next pass announces the window again (a table advanced twice costs its followers a re-read

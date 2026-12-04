@@ -6,6 +6,26 @@ packages (bumped in lock-step).
 
 ## Unreleased
 
+### core: a lost write's window reads its rows by a reader the caller can hand in
+
+**New:** `threetears.core.collections.lost_writes` takes the read of a relation's rows stamped in a window as a
+keyword, defaulting to the read it always used:
+
+- `announce_window(pool, *, generation_source, notes_schema, since, until, why, schema=None, tables=None,
+  owners_write_owed=None, rows_in_range: Callable[..., AsyncIterator[list[RangeRow]]] = range_rows)`
+- `WriteBackstop(pool, *, generation_source, notes_schema, lease, process_id=None, ledger=None, recover=True,
+  beat_seconds=5.0, stale_seconds=30.0, clock=time.time, owners_write_owed=None,
+  rows_in_range: Callable[..., AsyncIterator[list[RangeRow]]] = range_rows)`: its recovery, its migration hook
+  (`announce_window`) and their retries all read by it.
+
+`rows_in_range` is called as `rows_in_range(pool, relation, floor, ceiling, page=...)` and yields each page's rows
+(`epoch_reads.RangeRow`), as `epoch_reads.range_rows`, the default, reads them from L3. Production behaviour is
+unchanged. A consumer's test hands its own rows in here instead of replacing a 3tears private.
+
+**Consumers (the hub):** nothing to change; its owed-gate tests hand their rows in through it
+(`build_write_backstop(rows_in_range=)`, `CascadingEpochGenerationSource(rows_in_range=)`), with no private of
+`lost_writes` touched.
+
 ### core: a copy's let-go count includes the rows a writer's copy-only drops removed
 
 **Changed** (the owner's ruling of 2026-12-03: "rows let go" means every row the copy let go, whichever mechanism did
