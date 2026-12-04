@@ -779,7 +779,6 @@ module = [
     "packages.core.tests.unit.shared_arrow.test_shared_arrow_status",
     "packages.core.tests.unit.test_arrow_keys",
     "packages.core.tests.unit.test_keyed_changed",
-    "packages.core.tests.unit.test_keyed_copy_batch",
     "packages.core.tests.unit.test_keyed_helpers",
     "packages.core.tests.unit.test_keyed_binding",
     # and copy_keyed_batch's tests, whose key columns arrive as Arrow
@@ -787,7 +786,6 @@ module = [
     "packages.core.tests.integration.test_keyed_binding_live",
     "packages.core.tests.integration.test_keyed_helpers_live",
     "packages.core.tests.unit.test_keyed_null_safe",
-    "packages.core.tests.unit.test_keyed_copy_batch",
     "packages.core.tests.integration.test_keyed_null_safe_live",
     "packages.datasources.tests.integration.test_warehouse_arrow_types_live",
     "packages.datasources.tests.unit.test_asyncpg_driver",
