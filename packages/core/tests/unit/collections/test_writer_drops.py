@@ -268,7 +268,7 @@ async def test_after_the_copy_applies_the_note_is_pruned_and_the_answer_is_the_s
     assert writer.noted == ("inc:4",), "a commit whose scope the copy's label holds back stays noted"
     assert _units(held_back) == _units(before)
     after = await _named(writer, world, second_rows, "inc:4")
-    assert writer.noted == ()
+    assert not writer.noted, "pruned once the copy holds the commit and holds no scope of it back"
     assert _units(after) == _units(before) == [("GA", 1, "r")]
     assert after.counts.noted_units == 0 and after.counts.held_rows_read == 1
 
@@ -455,7 +455,8 @@ def _version_rows(store: SharedArrowStore, table: str) -> pa.Table:
 
 
 def _held_rows(world: _World) -> int:
-    return _version_rows(world.store, HELD).num_rows
+    rows: int = _version_rows(world.store, HELD).num_rows
+    return rows
 
 
 async def test_a_copy_dropping_a_named_unit_keeps_the_answer(world: _World) -> None:
