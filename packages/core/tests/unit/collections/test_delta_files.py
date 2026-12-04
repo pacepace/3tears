@@ -319,7 +319,7 @@ async def test_without_a_hand_off_directory_a_large_part_is_saved_on_a_thread_co
         rows = pa.table(
             {"office_key": pa.array(["sn_NC1"] * count), "geo_id": pa.array([f"{i:060d}" for i in range(count)])}
         )
-        load = _collection().table_delta()
+        load: TableDelta = _collection().table_delta()
         load.load([rows], [count], {})
         return load
 
