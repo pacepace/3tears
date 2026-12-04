@@ -6,6 +6,7 @@ keys read it reused hashed the whole file and decoded and validated every key co
 
 from __future__ import annotations
 
+import hashlib
 import inspect
 import shutil
 import threading
@@ -16,6 +17,7 @@ from typing import Any
 import pytest
 
 pa = pytest.importorskip("pyarrow")
+
 
 from threetears.core.collections import delta_files, delta_recreate  # noqa: E402
 from threetears.core.collections.delta_files import (  # noqa: E402
@@ -141,9 +143,9 @@ async def _cost_of_check(monkeypatch: pytest.MonkeyPatch, root: Path, file: str)
         return key_texts(keys, key)
 
     with monkeypatch.context() as patch:
-        patch.setattr(delta_files, "hashlib", _HashlibSpy(delta_files.hashlib, hashed))
+        patch.setattr(delta_files, "hashlib", _HashlibSpy(hashlib, hashed))
         patch.setattr(delta_files, "key_text_table", texting)
-        patch.setattr(delta_files, "pa_ipc", _IpcSpy(delta_files.pa_ipc, asked))
+        patch.setattr(delta_files, "pa_ipc", _IpcSpy(pa.ipc, asked))
         answer = await owed_file_confirmed(root, _TABLE, file)
     return answer, {"bytes_hashed": hashed[0], "keys_as_text": texts[0], **{f"reader.{k}": v for k, v in asked.items()}}
 
@@ -172,7 +174,7 @@ async def test_the_read_runs_on_a_thread_never_on_the_event_loop(
     assert inspect.iscoroutinefunction(owed_file_confirmed)
     file = _written(tmp_path, 10, 1, confirmed=True)
     read_on: list[int] = []
-    reads = delta_recreate.delta_file_reads_confirmed
+    reads = delta_file_reads_confirmed
 
     def recording(path: Path, *, table: str) -> bool:
         read_on.append(threading.get_ident())

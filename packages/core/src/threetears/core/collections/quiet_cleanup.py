@@ -588,7 +588,9 @@ class QuietCleanup:
     :param run_markers: the run-marker table in the tables' schema; None when they delete no whole runs
     :ptype run_markers: str | None
     :param owed_files: the owed-file holds table (:data:`~threetears.core.collections.owed_holds.OWED_FILES_SCHEMA`)
-        in the tables' schema; None only for a schema no owed file ever names (no owner of its tables writes owed files)
+        in the tables' schema, on the pool's search path: :data:`~threetears.core.collections.owed_holds.
+        OWED_FILES_TABLE`, the only name it takes; None only for a schema no owed file ever names (no owner of its
+        tables writes owed files)
     :ptype owed_files: str | None
     :param owed_reminder: the tables' owner, handed the oldest hold of each table a pass finds held (module docstring,
         "The owner reminded"); None reminds no one. Called on the event loop, inside the pass, so it must never wait
@@ -597,7 +599,7 @@ class QuietCleanup:
         swallowed (no broad catch in a cleanup pass)
     :ptype owed_reminder: Callable[[OwedHold], None] | None
     :raises ValueError: for a table that declares no row epoch, a versioned table with a gate that names no scopes,
-        or a batch under one
+        a batch under one, or an ``owed_files`` other than the holds table's own name or None
     """
 
     def __init__(
@@ -628,6 +630,13 @@ class QuietCleanup:
             )
         if batch < 1:
             raise ValueError(f"a cleanup batch visits at least one version; got {batch}")
+        if owed_files not in (None, OWED_FILES_TABLE):
+            # the hold read names its table itself (owed_holds.oldest_owed_hold), so the statement's key is what its
+            # text says: the owner's own holds table on its search path, or none
+            raise ValueError(
+                f"quiet-time cleanup reads the owed-file holds of the tables' own schema ({OWED_FILES_TABLE!r} on the "
+                f"pool's search path), or none (None); not {owed_files!r}"
+            )
         self._pool = pool
         self._tables = tuple(schema for schema in tables if schema.versioned)
         self._stamped = tuple(schema for schema in tables if not schema.versioned)
@@ -790,7 +799,8 @@ class QuietCleanup:
         watched = (*scopes, TABLE_RESET_SCOPE) if self._run_markers is not None else tuple(scopes)
         held = floor
         if self._owed_files is not None and any(cleaned.get(scope, 0) < floor for scope in watched):
-            hold = await oldest_owed_hold(self._pool, table, holds=self._owed_files)
+            # the pool's own holds table, the one OWED_FILES_TABLE names (__init__ refuses any other)
+            hold = await oldest_owed_hold(self._pool, table)
             s_min = None if hold is None else hold.s_min
             held = floor if s_min is None else min(floor, cleanup_floor(s_min))
             _OWED_HOLD.labels(table=table).set(int(held < floor))
