@@ -57,66 +57,64 @@ _PLAIN: Final[dict[str, Any]] = {
 _SEQUENCES: Final = ("tuple[str, ...]", "Sequence[str]", "Iterable[str]", "list[str]")
 
 
-def _search_failure(name: str) -> Callable[[], BaseException]:
-    def build() -> BaseException:
-        errors = importlib.import_module("threetears.search.contracts.errors")
-        kind: Any = getattr(errors, name)
-        built: BaseException = kind("a refusal", spend=errors.Spend())
-        return built
-
-    return build
+#: a build: given the class the walk found (by its qualified name in :data:`_BUILDS`), an instance of it, built by
+#: calling that class. The class comes from the walk, never named again here, so a private one
+#: (``threetears.search.standalone._Exhausted``) is built without reading its name out of its module
+_Build = Callable[[Any], BaseException]
 
 
-def _exhausted() -> BaseException:
-    standalone = importlib.import_module("threetears.search.standalone")
+def _search_failure(kind: Any) -> BaseException:
     errors = importlib.import_module("threetears.search.contracts.errors")
-    built: BaseException = vars(standalone)["_Exhausted"](
-        errors.TimedOut("a refusal", spend=errors.Spend()), attempts=2, upstream_fault=True
-    )
+    built: BaseException = kind("a refusal", spend=errors.Spend())
     return built
 
 
-def _lock_lost() -> BaseException:
+def _exhausted(kind: Any) -> BaseException:
+    errors = importlib.import_module("threetears.search.contracts.errors")
+    built: BaseException = kind(errors.TimedOut("a refusal", spend=errors.Spend()), attempts=2, upstream_fault=True)
+    return built
+
+
+def _lock_lost(kind: Any) -> BaseException:
     lock = importlib.import_module("threetears.core.coordination.distributed_lock")
-    built: BaseException = lock.LockLost("a key", lock.LockLossReason.TAKEN)
+    built: BaseException = kind("a key", lock.LockLossReason.TAKEN)
     return built
 
 
-def _misshapen() -> BaseException:
+def _misshapen(kind: Any) -> BaseException:
     keyed_parts = importlib.import_module("threetears.core.collections.keyed_parts")
     rule = keyed_parts.PartRule(table="t", key=("state", "id"), scope_column="state")
-    built: BaseException = keyed_parts.MisshapenTableError(rule, "no locator part")
+    built: BaseException = kind(rule, "no locator part")
     return built
 
 
-def _prefix_not_leading() -> BaseException:
-    base = importlib.import_module("threetears.core.collections.base")
-    built: BaseException = base.PrefixNotLeadingError("t", {"state": "VT"})
+def _prefix_not_leading(kind: Any) -> BaseException:
+    built: BaseException = kind("t", {"state": "VT"})
     return built
 
 
-def _change_conflict() -> BaseException:
+def _change_conflict(kind: Any) -> BaseException:
     errors = importlib.import_module("threetears.core.backends.git.errors")
-    built: BaseException = errors.ChangeConflictError([errors.ConflictedRow("t", {"id": "1"}, "changed")])
+    built: BaseException = kind([errors.ConflictedRow("t", {"id": "1"}, "changed")])
     return built
 
 
-def _index_duplicates() -> BaseException:
+def _index_duplicates(kind: Any) -> BaseException:
     health = importlib.import_module("threetears.core.ddl.index_health")
     index = health.UnusableIndex("s", "t", "t_key", True, "CREATE UNIQUE INDEX t_key ON s.t (id)", None, ("id",))
-    built: BaseException = health.IndexDuplicateKeysError(index, [(("a",), 2)])
+    built: BaseException = kind(index, [(("a",), 2)])
     return built
 
 
-def _purge_incomplete() -> BaseException:
+def _purge_incomplete(kind: Any) -> BaseException:
     checkpoint = importlib.import_module("threetears.langgraph.checkpoint")
     failure = checkpoint.CheckpointCacheError("L2 delete failed")
-    built: BaseException = checkpoint.CheckpointPurgeIncompleteError("a thread's checkpoints", [failure])
+    built: BaseException = kind("a thread's checkpoints", [failure])
     return built
 
 
 #: the classes whose required parameters are not plain, each with how it is built
-_BUILDS: Final[dict[str, Callable[[], BaseException]]] = {
+_BUILDS: Final[dict[str, _Build]] = {
     "threetears.core.collections.keyed_parts.MisshapenTableError": _misshapen,
     "threetears.core.coordination.distributed_lock.LockLost": _lock_lost,
     "threetears.core.collections.base.PrefixNotLeadingError": _prefix_not_leading,
@@ -125,7 +123,7 @@ _BUILDS: Final[dict[str, Callable[[], BaseException]]] = {
     "threetears.search.standalone._Exhausted": _exhausted,
     "threetears.langgraph.checkpoint.CheckpointPurgeIncompleteError": _purge_incomplete,
     **{
-        f"threetears.search.contracts.errors.{name}": _search_failure(name)
+        f"threetears.search.contracts.errors.{name}": _search_failure
         for name in (
             "SearchFailure",
             "RateLimited",
@@ -196,7 +194,7 @@ def _built(kind: type[BaseException]) -> BaseException:
     """an instance of ``kind``, by its own ``__init__``."""
     build = _BUILDS.get(_qualified(kind))
     if build is not None:
-        return build()
+        return build(kind)
     if not inspect.isfunction(kind.__init__):
         return kind("a message")
     args: list[Any] = []
