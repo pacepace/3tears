@@ -611,8 +611,8 @@ class TestMultiPodFailover:
         assert "1a2b3c4d" in published.error and "may have run" in published.error
 
     @pytest.mark.asyncio
-    async def test_a_pod_too_busy_to_run_the_call_fails_over(self) -> None:
-        """nothing ran on a pod that answered busy, so the call goes to a sibling, as for a dead pod."""
+    async def test_a_pod_that_answered_busy_fails_over(self) -> None:
+        """a pod that answered busy ran out of a resource it waits for, so the call goes to a sibling, as for a dead pod."""
         catalog = ToolCatalog()
         entry = _make_catalog_entry(
             endpoints=[
