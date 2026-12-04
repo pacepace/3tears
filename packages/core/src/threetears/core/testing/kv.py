@@ -1706,6 +1706,7 @@ class FakeNatsClient:
         queue: str | None = None,
         max_in_flight: int | None = None,
         deadletter_on_failure: bool = True,
+        one_of_several_answerers: bool = False,
     ) -> FakeSubscription:
         """register a typed subscriber, so a real listener can run against this fake.
 
@@ -1721,10 +1722,12 @@ class FakeNatsClient:
         :ptype max_in_flight: int | None
         :param deadletter_on_failure: ignored; a callback's error reaches the publisher
         :ptype deadletter_on_failure: bool
+        :param one_of_several_answerers: ignored; the fake sends no failure answer for any subscription
+        :ptype one_of_several_answerers: bool
         :return: the subscription's handle, given back to :meth:`unsubscribe`
         :rtype: FakeSubscription
         """
-        del queue, max_in_flight, deadletter_on_failure
+        del queue, max_in_flight, deadletter_on_failure, one_of_several_answerers
         entry: tuple[Any, Any] = (cb, message_type)
         self._subscribers = with_entry(
             self._subscribers, str(subject), (*self._subscribers.get(str(subject), ()), entry)

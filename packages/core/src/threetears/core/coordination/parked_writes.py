@@ -344,7 +344,7 @@ class ParkedWrites:
         await parked.start()          # declares the bucket; refuses to start without it
         ...
         except Exception as exc:      # the extra write after the request's own commit
-            await parked.park("agent-grants", str(agent_id), b"")
+            await parked.park("agent-grants", agent_key, b"")   # the key is text: the thing to redo
         ...
         await parked.stop()
 
@@ -768,6 +768,7 @@ class ParkedWrites:
         assert isinstance(bucket, KvKeyWatching)  # checked at start
         while True:
             try:
+                # sender-posture: own-consumer -- a ring counts only with the watch consumer's own ack reply
                 async for update in bucket.watch_key(key=_DOORBELL):
                     if not update.deleted:
                         rung.set()
