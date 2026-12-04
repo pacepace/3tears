@@ -395,6 +395,20 @@ _KEYS_READ = counter(
 )
 
 
+#: the files the writer recreated marked partial (a keys reader treats the table's keys as unknown, never as the
+#: commit's), by table and why: ``unbounded`` (the log could not show where the commit's records start or end),
+#: ``past_log`` (a reader's named ask past the log, rebuilt from the durable list's bracket: always partial) or
+#: ``owed_bracket`` (an owed file of a bracket the cleanup floor may have passed). Each is also one ``recreated`` of
+#: :data:`_RECREATIONS`
+_RECREATED_PARTIAL = counter(
+    "delta_file_recreated_partial_total",
+    description="delta files the writer recreated marked partial, by table and why (unbounded: the commit's records' "
+    "ends unknown; past_log: rebuilt from the durable list's bracket; owed_bracket: an owed file whose bracket the "
+    "cleanup floor may have passed); a keys reader treats the table's keys as unknown",
+    label_names=("table", "why"),
+)
+
+
 #: copies' asks for a table's full the current one lacks, answered by the writer, by table and outcome: ``present``
 #: (the full holds it), ``recovering`` (its fold rebuilds it from L3 and publishes it), ``refused`` (a table it does not
 #: fold, or no fold wired)
@@ -964,6 +978,8 @@ class DeltaRecreator:
         )
         if written != request.file:
             raise ValueError(f"{table.name}: the recreated file was named {written!r}, not {request.file!r}")
+        if not run.bounded:
+            _RECREATED_PARTIAL.labels(table=table.name, why="unbounded").inc()
         log.warning(
             "the writer recreated a delta file from L3 by key: a reader found it missing or unreadable",
             extra={
@@ -1048,6 +1064,7 @@ class DeltaRecreator:
         )
         if written != request.file:
             raise ValueError(f"{table.name}: the recreated file was named {written!r}, not {request.file!r}")
+        _RECREATED_PARTIAL.labels(table=table.name, why="past_log").inc()
         log.warning(
             "the writer rebuilt a delta file past the epoch log from the durable list's bracket, by an epoch range of "
             "L3, marked partial",
@@ -1470,6 +1487,8 @@ class DeltaRecreator:
         )
         if written != file:
             raise ValueError(f"{table.name}: the owed file was written as {written!r}, not {file!r}")
+        if partial:
+            _RECREATED_PARTIAL.labels(table=table.name, why="owed_bracket").inc()
         log.warning(
             "the owner wrote an owed delta file from its record, by key",
             extra={

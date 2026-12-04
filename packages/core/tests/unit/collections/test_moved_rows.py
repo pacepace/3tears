@@ -21,6 +21,7 @@ import numpy as np
 import pyarrow as pa
 import pyarrow.compute as pc
 import pytest
+from prometheus_client import REGISTRY
 from threetears.core.collections.copy_parts import PartRule
 from threetears.core.collections.delta_files import TableDelta
 from threetears.core.collections.epoch_change import RESET_REASON, ChangedRow
@@ -482,7 +483,10 @@ async def test_a_table_not_in_its_rules_shape_cannot_advance_and_the_other_table
     moves.commit(RESULTS_TABLE, results_delta([("VA", 50)]))
     moves.commit(LSF_TABLE, lsf_delta([("VA", 1, "VA-G")]))
     moved = await moves.keys(pool)
+    counted = {"table": RESULTS_TABLE, "reason": "misshapen_table"}
+    refused_before = REGISTRY.get_sample_value("moved_rows_cannot_advance_total", counted) or 0.0
     rows = await _rows(pool, moved, "VA", copy, misshapen)
+    refused = (REGISTRY.get_sample_value("moved_rows_cannot_advance_total", counted) or 0.0) - refused_before
     # the whole part dropped, the scope parts back
     recut = copy.publish(
         {RESULTS_TABLE: Parts(copy_columns(RESULTS_TABLE), {**night_parts, "all": None})},
@@ -493,6 +497,7 @@ async def test_a_table_not_in_its_rules_shape_cannot_advance_and_the_other_table
         results = rows.tables[RESULTS_TABLE]
         assert results.verdict is RowsVerdict.CANNOT_ADVANCE
         assert results.why is not None and results.why.startswith("MisshapenTableError: ")
+        assert refused == 1, "the refusal was not counted once in moved_rows_cannot_advance_total"
         assert results.upserts is None and results.deletes is None, "never answered absent, never a delete"
         assert results.counts == TableCounts()
         lsf = rows.tables[LSF_TABLE]

@@ -807,15 +807,31 @@ async def test_nothing_moved_for_the_cut_writes_nothing_and_says_so(
     assert done.write.costs.delta_files_read == 1 and done.write.costs.parts_read == 0
 
 
+def _cannot_advance_count(metric: str, reason: str) -> float:
+    """``metric`` (``moved_keys_unknown_total``, ``moved_rows_cannot_advance_total``) for the results table and
+    ``reason`` in this process so far."""
+    return REGISTRY.get_sample_value(metric, {"table": RESULTS_TABLE, "reason": reason}) or 0.0
+
+
+def _passes_count(wrote: str) -> float:
+    """``file_set_cut_passes_total`` for ``wrote`` in this process so far."""
+    return REGISTRY.get_sample_value("file_set_cut_passes_total", {"wrote": wrote}) or 0.0
+
+
 async def test_a_table_whose_keys_are_unknown_writes_nothing_of_any_table_and_names_why(
     pool: SharedArrowPool, lists: ProcessWorkers, volume: _Volume, copy: NightCopy, night_parts: dict[str, pa.Table]
 ) -> None:
     """Flips if a reset table's cut is rebuilt here, read from the copy, or left out of a version that writes the
-    other tables: nothing is written, and the table that cannot advance is named and counted."""
+    other tables: nothing is written, and the table that cannot advance is named and counted (in the pass's costs,
+    and once in ``moved_keys_unknown_total`` and ``file_set_cut_passes_total``)."""
     await _full(volume.writer(), _spec("VA"), night_parts["VA"], volume.start)
     volume.log.add(RESULTS_TABLE, whole_table=True, reason=RESET_REASON)
     volume.commit(LSF_TABLE, lsf_delta([("VA", 1, "VA-G")]))
+    unknown = "moved_keys_unknown_total"
+    stuck_before, passes_before = _cannot_advance_count(unknown, "reset"), _passes_count("cannot_advance")
     done = await _unchanged(pool, lists, volume, copy)
+    assert _cannot_advance_count(unknown, "reset") - stuck_before == 1
+    assert _passes_count("cannot_advance") - passes_before == 1
     assert done.write is not None and done.write.wrote is Wrote.CANNOT_ADVANCE
     (need,) = done.write.cannot_advance
     assert (need.table, need.kind, need.why) == (RESULTS_TABLE, CannotAdvanceKind.KEYS_UNKNOWN, "reset")
@@ -840,7 +856,10 @@ async def test_a_table_the_copy_refuses_to_read_by_key_writes_nothing_and_names_
     await _full(volume.writer(), _spec("VA"), night_parts["VA"], volume.start)
     volume.commit(RESULTS_TABLE, results_delta([("VA", _MOVED_GEO[0])]))
     volume.commit(LSF_TABLE, lsf_delta([("VA", 1, "VA-G")]))
+    refused = ("moved_rows_cannot_advance_total", "part_not_in_key_order")
+    before = _cannot_advance_count(*refused)
     done = await _unchanged(pool, lists, volume, copy, unmarked)
+    assert _cannot_advance_count(*refused) - before == 1, "the copy's refusal was not counted once"
     assert done.write is not None and done.write.wrote is Wrote.CANNOT_ADVANCE
     (need,) = done.write.cannot_advance
     assert (
@@ -860,7 +879,9 @@ async def test_a_final_list_reason_writes_nothing_reads_nothing_from_the_copy_an
     await _full(volume.writer(), _spec("VA"), night_parts["VA"], volume.start)
     volume.commit(RESULTS_TABLE, results_delta([("VA", _MOVED_GEO[0])]), gap=True)
     volume.commit(LSF_TABLE, lsf_delta([("VA", 1, "VA-G")]))
+    before = _cannot_advance_count("moved_keys_unknown_total", "list_gap")
     done = await _unchanged(pool, lists, volume, copy)
+    assert _cannot_advance_count("moved_keys_unknown_total", "list_gap") - before == 1, "the gap was not counted once"
     assert done.write is not None and done.write.wrote is Wrote.CANNOT_ADVANCE
     (stuck,) = done.write.cannot_advance
     assert (stuck.table, stuck.kind, stuck.why) == (RESULTS_TABLE, CannotAdvanceKind.KEYS_UNKNOWN, "list_gap")

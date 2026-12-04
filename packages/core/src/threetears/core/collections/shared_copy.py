@@ -321,6 +321,24 @@ _LET_GO_ROWS = counter(
     label_names=("table",),
 )
 
+#: parts the copy repaired by putting them in key order alone (:func:`_reordered`: a part that did not say it was in key
+#: order, its values sorted and marked, no other part read, the table never rebuilt), by when: ``apply``, ``settle``
+#: (a whole settle) or ``merge``. Counted in the serving process from the worker's own count (``Applied.reordered``,
+#: ``Merged.reordered``), nothing read to count it
+_REORDERED = counter(
+    "shared_copy_parts_reordered_total",
+    description="parts the shared copy put in key order alone (one part's values sorted and marked, no other part "
+    "read), by when (apply, settle, merge)",
+    label_names=("when",),
+)
+
+
+def _count_reordered(when: str, parts: int) -> None:
+    """count ``parts`` repaired into key order by a change of kind ``when``. On the event loop."""
+    if parts:
+        _REORDERED.labels(when=when).inc(parts)
+
+
 #: a page of rows to upsert (:class:`ChangePage`)
 ROWS: Final = "rows"
 #: a page of keys to delete (:class:`ChangePage`)
@@ -6867,6 +6885,7 @@ class SharedCopyBackend:
                 parts.setdefault(table, {}).setdefault(part, True)
         let_gone = _with_dropped(let_gone, outcome.dropped)
         self._count_let_go(let_gone)
+        _count_reordered("apply", outcome.reordered)
         return Applied(
             version=version,
             parts=frozen((table, frozen(done_parts)) for table, done_parts in parts.items()),
@@ -7162,6 +7181,7 @@ class SharedCopyBackend:
             parts.setdefault(table, {})[part] = name is not None
         let_gone = LetGone(version=version, parts=EMPTY, rows=frozen(outcome.lost)) if outcome.lost else None
         self._count_let_go(let_gone)
+        _count_reordered("settle", outcome.reordered)
         return Applied(
             version=version,
             parts=frozen((table, frozen(done_parts)) for table, done_parts in parts.items()),
@@ -7379,6 +7399,7 @@ class SharedCopyBackend:
             self._next += 1
             self._said_over(version, files)
         written = tuple(part for part, _ in outcome.written)
+        _count_reordered("merge", outcome.reordered)
         log.info(
             "copy merge",
             extra={

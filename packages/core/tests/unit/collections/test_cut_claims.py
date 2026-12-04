@@ -30,6 +30,7 @@ from typing import Any, cast
 
 import pyarrow as pa
 import pytest
+from prometheus_client import REGISTRY
 from threetears.core.collections.delta_list import DeltaListPosition
 from threetears.core.collections.file_set_files import file_set_dir, read_live_positions
 from threetears.core.collections.file_sets import FileSetPositions, FileSetSpec, FileSetTable, FileSetWriter
@@ -72,6 +73,11 @@ _DATA_SUFFIXES = (".arrow", ".gz")
 
 def _cut(cut: str) -> CutKey:
     return CutKey(_SET, cut)
+
+
+def _claims(outcome: str) -> float:
+    """``file_set_cut_claims_total`` for ``outcome`` in this process so far."""
+    return REGISTRY.get_sample_value("file_set_cut_claims_total", {"outcome": outcome}) or 0.0
 
 
 def _spec(cut: CutKey) -> FileSetSpec:
@@ -288,6 +294,7 @@ async def test_two_pods_advance_six_cuts_each_once_at_most_three_at_once_each(tm
 async def test_a_holder_that_dies_mid_work_lists_nothing_and_the_other_pod_carries_on_from_the_listed_delta(
     tmp_path: Path,
 ) -> None:
+    lost_before = _claims("lost")
     async with _volume(tmp_path) as volume:
         # the last listed file is a delta reaching i:40
         await volume.list_at(_cut("PA"), {"items": "i:36"}, {"items": "i:40"})
@@ -305,6 +312,7 @@ async def test_a_holder_that_dies_mid_work_lists_nothing_and_the_other_pod_carri
         (lost,) = await dying  # the dead holder's own lease sets the loss on the loop's clock
         live = await b.writer.live(_SET, "PA")
     assert lost.outcome is Outcome.LOST and a.listed == [], "the lost holder's half-done work was listed"
+    assert _claims("lost") - lost_before == 1, "the lost claim was not counted once"
     assert carried.outcome is Outcome.ADVANCED
     assert b.advanced == [(_cut("PA"), Recorded(reached={"items": "i:40"}, start={"items": "i:36"}))]
     assert volume.positions(_cut("PA")) == FileSetPositions(start={"items": "i:40"}, reached={"items": "i:44"})
@@ -416,6 +424,19 @@ async def test_an_advance_whose_listing_is_not_its_answer_fails_once_and_lets_th
     assert failed.outcome is Outcome.FAILED and failed.reached == {"items": "other:1"}
     assert len(wrong.advanced) == 1, "the failed advance was retried"
     assert next_claim.outcome is Outcome.CURRENT
+
+
+@in_virtual_time
+async def test_a_failed_claim_is_counted_once_by_its_outcome(tmp_path: Path) -> None:
+    """Flips if a claim whose work failed is not counted in ``file_set_cut_claims_total{outcome="failed"}``, or is
+    counted more than once: the metric an operator sees a failing cut by."""
+    before = _claims("failed")
+    async with _volume(tmp_path) as volume:
+        await volume.list_at(_cut("AZ"), {"items": "i:1"})
+        wrong = _Pod("pod-a", await _bucket(), volume, answer_other=True)  # lists i:4, answers other:1
+        (failed,) = await wrong.pass_over({_cut("AZ"): {"items": "i:4"}})
+    assert failed.outcome is Outcome.FAILED
+    assert _claims("failed") - before == 1
 
 
 @in_virtual_time

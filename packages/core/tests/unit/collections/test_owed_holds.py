@@ -260,6 +260,28 @@ async def test_a_tables_drop_releases_every_hold_of_it_and_no_other_tables(conn:
     assert await oldest_owed_hold(pool, "oh_free") == OwedHold("oh_free", _HOLD_S_MIN, _file("oh_free", 9))
 
 
+def _holds(table: str, event: str) -> float:
+    """``threetears_owed_file_holds_total`` for ``table`` and ``event`` in this process so far."""
+    return REGISTRY.get_sample_value("threetears_owed_file_holds_total", {"table": table, "event": event}) or 0.0
+
+
+async def test_each_hold_placed_confirmed_and_released_is_counted_once_by_its_event(
+    conn: duckdb.DuckDBPyConnection,
+) -> None:
+    """Flips if a hold's placing, its confirm (or a confirm finding it gone already) or its release with its table is
+    not counted once in ``threetears_owed_file_holds_total``: the metric an operator sees holds come and go by."""
+    pool = ThreadedDuckDB(conn)
+    events = ("placed", "confirmed", "confirmed_absent", "released")
+    before = {event: _holds("oh_counted", event) for event in events}
+    await hold_owed_file(pool, _SCHEMA, "oh_counted", file=_file("oh_counted", 1), s_min=_HOLD_S_MIN, s_max=_F)
+    await hold_owed_file(pool, _SCHEMA, "oh_counted", file=_file("oh_counted", 2), s_min=_HOLD_S_MIN + 1, s_max=_F)
+    assert await confirm_owed_file(pool, _SCHEMA, "oh_counted", file=_file("oh_counted", 1), s_min=_HOLD_S_MIN)
+    assert not await confirm_owed_file(pool, _SCHEMA, "oh_counted", file=_file("oh_counted", 1), s_min=_HOLD_S_MIN)
+    assert await release_owed_files(pool, _SCHEMA, "oh_counted") == 1
+    counted = {event: _holds("oh_counted", event) - before[event] for event in events}
+    assert counted == {"placed": 2, "confirmed": 1, "confirmed_absent": 1, "released": 1}
+
+
 # -- cleanup stops at the oldest hold, per table ----------------------------------------------------------------------
 
 

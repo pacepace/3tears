@@ -49,6 +49,7 @@ from threetears.core.eviction import Declared, Policy
 from threetears.core.keyed import Sort, delete_keyed, keyset_page
 from threetears.core.sql_fragments import quote_identifier
 from threetears.core.tenancy import TENANT_BY_SCHEMA
+from threetears.observe.metrics import counter
 
 __all__ = [
     "OWED_FILES_SCHEMA",
@@ -62,6 +63,17 @@ __all__ = [
 
 #: the owed-file holds table, in the owner's own schema beside the tables whose owed files it holds
 OWED_FILES_TABLE: Final[str] = "threetears_owed_files"
+
+#: the holds' events, by table and event: ``placed`` (:func:`hold_owed_file` ran: idempotent, so a retried append's
+#: second call counts again), ``confirmed`` (:func:`confirm_owed_file` removed the hold), ``confirmed_absent`` (its
+#: hold was already gone, or never written: a retried report) and ``released`` (:func:`release_owed_files`, one a
+#: hold). Counted where each statement returns, nothing read to count it
+_HOLDS = counter(
+    "threetears_owed_file_holds_total",
+    description="owed-file cleanup holds, by table and event (placed; confirmed: the owner reported the file written "
+    "and the hold went; confirmed_absent: the hold was already gone; released: the table was dropped)",
+    label_names=("table", "event"),
+)
 
 #: one row an owed ``keys`` file of a bracket its owner has not yet confirmed written
 OWED_FILES_SCHEMA: Final = TableSchema(
@@ -115,6 +127,7 @@ async def hold_owed_file(pool: Any, schema: str, table: str, *, file: str, s_min
         file,
         s_max,
     )
+    _HOLDS.labels(table=table, event="placed").inc()
 
 
 async def confirm_owed_file(pool: Any, schema: str, table: str, *, file: str, s_min: int) -> bool:
@@ -139,6 +152,7 @@ async def confirm_owed_file(pool: Any, schema: str, table: str, *, file: str, s_
     gone = await delete_keyed(
         pool, f"{schema}.{OWED_FILES_TABLE}", by={"table_name": table, "s_min": s_min, "file": file}
     )
+    _HOLDS.labels(table=table, event="confirmed" if gone.count > 0 else "confirmed_absent").inc()
     return gone.count > 0
 
 
@@ -156,6 +170,8 @@ async def release_owed_files(pool: Any, schema: str, table: str) -> int:
     :rtype: int
     """
     gone = await delete_keyed(pool, f"{schema}.{OWED_FILES_TABLE}", by={"table_name": table})
+    if gone.count:
+        _HOLDS.labels(table=table, event="released").inc(gone.count)
     return gone.count
 
 

@@ -1141,10 +1141,13 @@ async def test_a_split_commit_whose_first_records_the_log_no_longer_holds_is_reb
     # VA 1's record is past the front
     assert list(log.split(_RESULTS, [[("VA", geo)] for geo in (1, 2, 3)], original))[-1] == f"{_RESULTS}-inc:3"
     (_volume / original).unlink()
+    partial_before = _counted("delta_file_recreated_partial_total", {"table": _RESULTS, "why": "unbounded"})
     assert await recreator.recreate(_RESULTS, original, f"{_RESULTS}-inc:3") == "recreated"
     assert [row["geo_id"] for row in _moved(_volume / original)[0]] == [2, 3]
     read = delta_files.read_delta_key_rows(_volume / original, state_column="state")
     assert read.recreated and read.recreated_partial
+    partial = _counted("delta_file_recreated_partial_total", {"table": _RESULTS, "why": "unbounded"})
+    assert partial - partial_before == 1, "the partial recreation was not counted once"
 
 
 class _CountedLog(_Log):
@@ -1357,7 +1360,10 @@ async def test_a_named_ask_past_the_log_is_rebuilt_from_the_list_s_bracket_marke
     assert writer_l3.statements == 0 and bracket.asked == [], "a file that reads whole is left as it is"
     (_volume / original).unlink()
     read_before = _counted("delta_file_recreate_keys_read_total", {"table": _RESULTS})
+    past_log = {"table": _RESULTS, "why": "past_log"}
+    partial_before = _counted("delta_file_recreated_partial_total", past_log)
     assert await recreator.recreate_named(_RESULTS, original, token) == "recreated"
+    assert _counted("delta_file_recreated_partial_total", past_log) - partial_before == 1
 
     assert sorted(_moved(_volume / original)[0], key=lambda row: row["geo_id"]) == [
         {"state": "VA", "geo_id": 1, "_3tears_deleted": False},

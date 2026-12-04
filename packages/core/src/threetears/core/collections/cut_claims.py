@@ -69,6 +69,7 @@ from threetears.core.collections.delta_list import listed_at
 from threetears.core.coordination import HeldLease, KVLease, LeaseUnavailable
 from threetears.core.frozen_state import frozen
 from threetears.observe import contain, get_logger
+from threetears.observe.metrics import counter
 
 __all__ = [
     "CUT_LEASE_RENEW_EVERY",
@@ -101,6 +102,16 @@ CUT_LEASE_RENEW_EVERY: Final = timedelta(seconds=10)
 
 #: the lease keys' leading token, so a cut's claim is never another lease's key in a shared leases bucket
 CUT_LEASE_PREFIX: Final = "file-set-cut"
+
+#: every claim of a cut, by what it came to (:class:`Outcome`): ``lost`` (the lease went mid-work, the work
+#: cancelled) and ``failed`` (the work raised, or listed other than it answered) are the failures; a later pass, a data
+#: change's, tries the cut again. Counted where :meth:`CutClaims.claim` answers, nothing read to count it
+_CLAIMS = counter(
+    "file_set_cut_claims_total",
+    description="claims of a file-set cut, by outcome (advanced, current, unchanged, held_elsewhere, lost: the lease "
+    "went mid-work; failed: the work raised or listed other than it answered); a later pass tries the cut again",
+    label_names=("outcome",),
+)
 
 #: per source table, the writer position a cut's files reach: the token (``{incarnation}:{N}``, 3tears
 #: ``epoch_change``), and after a delta its place in the table's durable delta list (``{incarnation}:{N}@{K}``,
@@ -339,6 +350,7 @@ class CutClaims:
         if held is not None:
             async with held:
                 outcome = await self._under_lease(held, cut, wanted, extra)
+        _CLAIMS.labels(outcome=outcome.outcome.value).inc()
         return outcome
 
     async def _under_lease(
