@@ -146,6 +146,7 @@ __all__ = [
     "checked_volume_body",
     "unverified_volume_body",
     "checked_volume_file",
+    "delta_file_reads_confirmed",
     "delta_file_version",
     "delta_files_root",
     "entity_key_batch",
@@ -1968,6 +1969,58 @@ def read_delta_file_keys(path: Path, *, table: str | None = None) -> DeltaKeys:
         confirmed=confirmed,
         keys_only=is_keys_only(metadata),
     )
+
+
+def delta_file_reads_confirmed(path: Path, *, table: str) -> bool:
+    """whether one delta file is marked confirmed (:data:`_CONFIRMED_METADATA`), read off its schema's metadata alone.
+    Blocking IO and no CPU sized to the file: run it on a thread
+    (:func:`~threetears.core.collections.delta_recreate.owed_file_confirmed` does).
+
+    **What is read.** The file is memory mapped (nothing is read by the map itself); its checksum trailer's mark, the
+    last bytes, is checked as every volume read checks it (:func:`_mapped_with_trailer`); then Arrow's IPC file reader
+    reads the footer at the end of the IPC bytes, which holds the schema and its metadata. No record batch is read, no
+    column is decoded or validated, and no byte of the body is hashed, so the pages touched are the file's last ones
+    whatever its key count. Why: the reports pod's cleanup pass asks this of each held table's owed file in its serving
+    process, and the full keys read (:func:`read_delta_file_keys`) hashed the whole file and decoded and validated
+    every key column first: CPU sized to the file (337,000 keys in one commit of the 2026-11-23 audit), where the
+    serving process may spend none.
+
+    **Why the checksum is not verified here, and why that is safe.** This answer only lets the owner report a file
+    written again, so the hub drops its cleanup hold; it never hands a row of the file to anyone. Every reader of the
+    rows verifies the checksum itself before it decodes a byte (:func:`_checked_ipc`, through :func:`read_delta_table`,
+    :func:`read_delta_table_checked` and :func:`read_delta_file_keys`). A copy that finds the file damaged waits for it
+    as unreadable (``copy_follower``, decision 29) and asks the writer to recreate it; the writer's
+    ``DeltaRecreator._confirm_owed`` reads it again with the checksum verified, finds it unreadable, and writes it again
+    from its record; a bracket the cleanup has since passed is written marked partial, and a keys reader then treats
+    the table's keys as unknown, never as the change's (``delta_recreate``'s module docstring, "What a bracket can still
+    say"). The fold's own check of the files it hands over (``delta_fold._not_confirmed``) still verifies the checksum.
+    And a checksum verified here would hold only for this instant: damage after it is found by the same reader checks.
+
+    Refuses exactly as the full reads do: a file not of this format, of another table, or of another write than its
+    name says (:func:`_checked_metadata`); a file with no trailer, a footer that does not decode, or metadata missing a
+    name, as unreadable (:func:`_decoding`).
+
+    :param path: the file
+    :ptype path: Path
+    :param table: the table whose file it must be
+    :ptype table: str
+    :return: whether its metadata marks it confirmed from L3
+    :rtype: bool
+    :raises FileNotFoundError: when it is not there
+    :raises DeltaFileUnreadableError: when it is there but not a delta file of this format, of ``table`` and of the
+        write its name says
+    :raises OSError: when the volume cannot read it (an errno)
+    :raises ImportError: without pyarrow
+    """
+    if not _PYARROW:
+        raise ImportError("a delta file needs pyarrow: install 3tears[snapshot]")
+    with _decoding(path):
+        whole, _digest = _mapped_with_trailer(path)
+        body = whole.slice(0, whole.size - _CHECKSUM_TRAILER)
+        # the IPC file's footer alone: Arrow reads a record batch only when one is asked for, and none is here
+        metadata = pa_ipc.open_file(pa.BufferReader(body)).schema.metadata or {}
+        _checked_metadata(path, metadata, table)
+        return bool(metadata.get(_CONFIRMED_METADATA) == _CONFIRMED_FROM_L3)
 
 
 @dataclass(frozen=True, slots=True)

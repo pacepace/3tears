@@ -151,7 +151,7 @@ once a write, with the hold's key (:class:`~threetears.core.collections.owed_hol
 the fold's own notice (``keys_confirmed``) carries no ``s_min``, and the fold never hears a copy's write. A file that
 already reads confirmed is not written and fires nothing: an owner that restarted between its write and the hub's
 answer is reminded by quiet cleanup's read of the hold (``QuietCleanup``'s ``owed_reminder``), and checks the file with
-:func:`owed_file_confirmed`.
+:func:`owed_file_confirmed` (its metadata alone, read on a thread).
 
 **What a bracket can still say, and what not.** Keys listed by the record are exact, however late the owner comes. A
 bracket read is exact only while quiet-time cleanup has removed nothing in it: cleanup removes, below its floor F (the
@@ -202,6 +202,7 @@ from threetears.core.collections.delta_files import (
     _text_column,
     _under_prefix_table,
     _under_texts,
+    delta_file_reads_confirmed,
     delta_files_root,
     joined_key_texts,
     key_text_table,
@@ -210,7 +211,7 @@ from threetears.core.collections.delta_files import (
     write_delta_file,
     write_table_file,
 )
-from threetears.core.collections.delta_fold import _not_confirmed, _typed_texts
+from threetears.core.collections.delta_fold import _typed_texts
 from threetears.core.collections.delta_list import DeltaListEntry, delta_list_entry_at
 from threetears.core.collections.epoch_change import OWED_CLEARED, RESET_REASON, EpochChange, names_file_after
 from threetears.core.collections.quiet_cleanup import ChangeLogStateReading, log_window_floor
@@ -1746,12 +1747,18 @@ def _covered_by_full(root: Path, table: str, file: str) -> bool:
     return entry is not None and entry.covers(file)
 
 
-def owed_file_confirmed(root: Path, table: str, file: str) -> bool:
+async def owed_file_confirmed(root: Path, table: str, file: str) -> bool:
     """whether the owed file ``file`` of ``table`` reads confirmed on the volume under ``root``: written by its owner
-    and marked so. False when it is missing, unreadable, or not marked confirmed. Opened by its name, never listed;
-    blocking (run it on a thread). The owner's check before it reports a held file written again (module docstring,
-    "Its hold's owner told"): the same test the fold makes of the owed files it hands over (its ``_not_confirmed``,
-    reused here for the one file).
+    and marked so. False when it is missing, unreadable, or not marked confirmed. Opened by its name, never listed. The
+    owner's check before it reports a held file written again (module docstring, "Its hold's owner told").
+
+    Its schema's metadata alone is read (:func:`~threetears.core.collections.delta_files.delta_file_reads_confirmed`:
+    the trailer's mark and the IPC footer), on a thread here: IO only, so a serving process awaits it with no thread hop
+    of its own. Why not the fold's test of the files it hands over (its ``_not_confirmed``, the full keys read): that
+    hashes the whole file and decodes and validates every key column, CPU sized to the file (337,000 keys in one commit
+    of the 2026-11-23 audit) that the reports pod's serving process would spend each cleanup pass, once a held table.
+    The checksum is left to the file's readers, which verify it before any row is used (the function's docstring says
+    who, and what they do with a damaged file).
 
     :param root: the delta files' root
     :ptype root: Path
@@ -1762,7 +1769,10 @@ def owed_file_confirmed(root: Path, table: str, file: str) -> bool:
     :return: whether it reads confirmed
     :rtype: bool
     """
-    return not _not_confirmed(root, table, (file,))
+    try:
+        return await asyncio.to_thread(delta_file_reads_confirmed, root / file, table=table)
+    except FileNotFoundError, DeltaFileUnreadableError:
+        return False  # NOSILENT: answered not confirmed: the owner does not report it, and the hold is offered again
 
 
 def _flight_ended(flight: asyncio.Task[_Outcome]) -> None:
