@@ -1,0 +1,569 @@
+"""the writer names the units a keep rule lets go, from its own copy: the loader names nothing.
+
+**Why** (the owner's decisions of 2026-12-03, "rows the settle lets go", step 3 of 4). A table declaring its keep rule
+as data (:class:`~threetears.core.collections.delta_keep.KeepNewestUnits`) has its older units dropped from every copy
+while L3 keeps them: copy-only drops, named in the same commit as the rows that make them obsolete
+(``LoadDelta.copy_only_prefixes``, ``CallerTransaction.record_copy_only_prefixes``). Which units those are is the
+rule's one decision (:func:`~threetears.core.collections.keep_units.units_let_go`) over every unit the groups a load
+writes hold. :class:`WriterDrops` gathers those units and names the drops, so the product's loader declares the rule
+and names nothing itself.
+
+**Where the units come from: the writer's own copy, its note, and the load.** Never L3: nothing here sends an L3
+statement (the owner's ruling: the per-group knowledge is not an L3 table read and written on the load path).
+
+- **The copy's held units** of exactly the groups the load writes: one keyed range read of the copy's held-units table
+  (``<table>__held_units``, keyed by the group then the unit) by the groups as key prefixes, in a worker
+  (``shared_copy.keyed_version_prefix_rows``, the read ``keyed_prefix_rows_job`` runs), the parts that can hold each
+  group searched, never read whole. Rows touched: each written group's held units (a group's units, not its rows).
+- **The note**: the units this writer wrote in earlier commits that its copy has not applied yet, kept in memory, one
+  entry a commit token (:meth:`WriterDrops.committed`), each entry Arrow (its units, its drops). An entry goes once the
+  copy holds its commit: the copy's mark of the table (``CopyFollower.current()``'s marks) at or past the token, and none
+  of the entry's scopes held back by the copy's label (a ``PartialStamp``'s ``held``). No clock and no poll: it is
+  pruned at the next call, from the position the caller hands in.
+- **The load's own units**: ``held_units_of`` over its rows, in the same worker job.
+
+A unit let go may lie in a group the load does not write, which may keep it (a unit is kept while any of its groups
+keeps it). So each unit the first decision lets go is read back from the copy's table by its key prefix (a unit is a
+leading slice of the key), its groups found, and the held units of any group not yet read are read and the decision
+made again over them: only a unit let go both times is named. Rows touched: the let-go units' rows, and their other
+groups' held units.
+
+**Takeover and restart** (the owner's rule, 2026-12-03). The note is in memory only: a writer that has just taken the
+lease, or restarted, does not know units written before it that its copy has not applied. So a scope (a state) is
+named for only once it is **ready**: its copy was at the log's head for the table (the copy's mark at or past the
+table's newest epoch, read from the change log in NATS through the writer's generation source, never L3), the scope
+not held back by the copy's label, and the copy's held units derived (no whole settle due). From then on every write of
+that scope is this writer's own and in its note, so it stays ready for this object's life. A scope not ready is
+skipped that round (:meth:`WriterDrops.ready`): the caller loads the others and tries it again the next round. Nothing
+blocks, nothing waits, no time rule, and the lease is kept. Make one :class:`WriterDrops` a lease taken.
+
+**Gauges** (metrics only; alerting is Grafana's): ``threetears_keep_units_scope_skipped`` (1 while a scope is skipped
+for its copy not being ready, 0 once ready) and ``threetears_keep_units_copy_behind`` (how far behind the log's head
+the copy's mark of the table was, in log positions, at the last check of a scope not ready yet; 0 once ready), by
+table and scope.
+
+**Imports.** pyarrow, NumPy and DuckDB are optional extras of core, so the worker's half is imported guarded, as
+``keep_units`` imports them: this module imports without them, and a call refuses, saying which is missing.
+"""
+
+from __future__ import annotations
+
+from collections.abc import Iterable, Mapping, Sequence
+from dataclasses import dataclass
+from typing import TYPE_CHECKING, Any, Final, Protocol
+
+from threetears.core.collections.delta_keep import KeepNewestUnits
+from threetears.core.collections.generation import split_generation_token
+from threetears.observe.metrics import gauge
+
+try:
+    import pyarrow as pa
+    import pyarrow.compute as pc
+
+    from threetears.core.arrow_keys import distinct_keys, rows_named, rows_not_named
+    from threetears.core.collections.keep_units import held_units_of, units_let_go
+    from threetears.core.collections.shared_copy import keyed_version_prefix_rows
+
+    _PYARROW = True
+except ImportError:  # NOSILENT: the arrow extra is optional; every call refuses without it, saying so
+    _PYARROW = False
+
+if TYPE_CHECKING:
+    from threetears.core.collections.copy_parts import PartRule
+    from threetears.core.collections.moved_keys import JobPool
+    from threetears.core.collections.moved_rows import CopyAt
+    from threetears.core.collections.schema_backed import TableSchema
+    from threetears.core.shared_arrow import JobContext
+
+__all__ = [
+    "DropCounts",
+    "LogHead",
+    "NamedDrops",
+    "ScopeNotReadyError",
+    "WriterCopy",
+    "WriterDrops",
+]
+
+#: the handed table of the load's rows, and of each pending commit's units and drops (``note<i>units``, ``note<i>drops``)
+_ROWS: Final = "rows"
+_NOTE: Final = "note"
+#: the result's tables: the load's own units (for the note) and the units let go
+_UNITS: Final = "units"
+_DROPS: Final = "drops"
+#: a result piece's bytes: a load's units and its drops are a few rows a group
+_RESULT_PIECE_BYTES: Final = 1 << 20
+
+_SKIPPED = gauge(
+    "threetears_keep_units_scope_skipped",
+    description="1 while a scope of a table keeping by a rule as data is skipped by its writer because the writer's "
+    "copy is not ready for it (not at the log's head, held back, or its held units not derived), else 0",
+    label_names=("table", "scope"),
+)
+_BEHIND = gauge(
+    "threetears_keep_units_copy_behind",
+    description="how far behind the log's head the writer's copy of a table was, in log positions, at the last check "
+    "of a scope not ready yet; 0 once ready",
+    label_names=("table", "scope"),
+)
+
+
+def _require_arrow() -> None:
+    if not _PYARROW:
+        raise ImportError("a writer names its drops in Arrow: install 3tears[arrow]")
+
+
+class LogHead(Protocol):
+    """the change log's head for a table: the writer's generation source (``GenerationSource.current``), read from the
+    epoch log in NATS."""
+
+    async def current(self, table_name: str) -> str:
+        """the table's current generation, ``incarnation:sequence``: the sequence of its newest epoch in the log.
+
+        :param table_name: the table
+        :ptype table_name: str
+        :return: the token
+        :rtype: str
+        """
+        ...
+
+
+class ScopeNotReadyError(ValueError):
+    """a load's rows hold a scope its writer's copy is not ready for (:meth:`WriterDrops.ready` did not answer it):
+    the drops of that scope cannot be named, so its rows are not loaded this round.
+
+    :ivar table: the table
+    :ivar scopes: the scopes not ready
+    """
+
+    def __init__(self, table: str, scopes: Sequence[str]) -> None:
+        self.table = table
+        self.scopes = tuple(scopes)
+        super().__init__(
+            f"{table}: the writer's copy is not ready for {list(self.scopes)}: ask WriterDrops.ready() first and load "
+            "only the scopes it answers"
+        )
+
+
+@dataclass(frozen=True, slots=True)
+class WriterCopy:
+    """the writer's copy as one call reads it: a version, leased by the caller for the call, and where it stands.
+
+    :ivar copy: the version (``CopyAt``: its store's root, the version, each table's part rule)
+    :ivar applied: the copy's mark of the table in that version (the token it has applied through); None for none
+    :ivar held: the scopes the copy's label holds at an older epoch than its mark: a ``PartialStamp``'s ``held``, a
+        settled stamp's ``pending``
+    :ivar derived: whether the version holds the held units it derives: False while the copy's whole settle is due
+        (``SharedCopyBackend.whole_settle_due``, read before the version was pinned)
+    """
+
+    copy: CopyAt
+    applied: str | None
+    held: frozenset[str] = frozenset()
+    derived: bool = True
+
+    @classmethod
+    def of(
+        cls, copy: CopyAt, table: str, stamp: Any, marks: Mapping[str, str | None], *, settle_due: bool = False
+    ) -> WriterCopy:
+        """the copy as ``CopyFollower.current()`` pins it: the version (``copy``), its stamp and each table's mark.
+
+        :param copy: the pinned version
+        :ptype copy: CopyAt
+        :param table: the table
+        :ptype table: str
+        :param stamp: the stamp the version is labelled with (a ``PartialStamp``, or the writer's settled stamp)
+        :ptype stamp: Any
+        :param marks: each table's mark of the change the version holds
+        :ptype marks: Mapping[str, str | None]
+        :param settle_due: the copy's whole settle is due (``SharedCopyBackend.whole_settle_due``, read before the pin)
+        :ptype settle_due: bool
+        :return: the copy
+        :rtype: WriterCopy
+        """
+        held = getattr(stamp, "held", None)
+        if not isinstance(held, frozenset):
+            held = frozenset(getattr(stamp, "pending", frozenset()))
+        return cls(copy=copy, applied=marks.get(table), held=held, derived=not settle_due)
+
+
+@dataclass(frozen=True, slots=True)
+class DropCounts:
+    """what naming one load's drops cost, counted (never timed).
+
+    :ivar groups: the groups the load writes
+    :ivar held_rows_read: the copy's held-units rows read, by the groups as key prefixes
+    :ivar held_parts_read: the held-units parts mapped by those reads
+    :ivar unit_rows_read: the copy's rows of the units let go, read by the units as key prefixes (their groups)
+    :ivar unit_parts_read: the table's parts mapped by that read
+    :ivar noted_units: the note's units counted beside the copy's (those of the groups decided)
+    :ivar units_named: the units named as drops
+    """
+
+    groups: int = 0
+    held_rows_read: int = 0
+    held_parts_read: int = 0
+    unit_rows_read: int = 0
+    unit_parts_read: int = 0
+    noted_units: int = 0
+    units_named: int = 0
+
+
+@dataclass(frozen=True, slots=True)
+class NamedDrops:
+    """one load's drops: what rides its commit, and what the writer notes once it lands.
+
+    :ivar copy_only_prefixes: each unit let go, its key prefix columns and values: ``LoadDelta(copy_only_prefixes=)``,
+        ``CallerTransaction.record_copy_only_prefixes(collection, prefixes)``
+    :ivar copy_only_scope: their scope for a table keyed without its scope; always None here (a scoped table's unit
+        holds its scope column)
+    :ivar drops: the same units, as Arrow (the unit's columns)
+    :ivar units: the load's own held units, as Arrow: what :meth:`WriterDrops.committed` notes
+    :ivar scopes: the scopes the load's rows hold
+    :ivar counts: what naming them cost
+    """
+
+    copy_only_prefixes: tuple[Mapping[str, Any], ...]
+    copy_only_scope: Any
+    drops: Any
+    units: Any
+    scopes: frozenset[str]
+    counts: DropCounts
+
+
+@dataclass(frozen=True, slots=True)
+class _Noted:
+    """a commit of this writer its copy has not applied: its units, its drops, its scopes."""
+
+    units: Any
+    drops: Any
+    scopes: frozenset[str]
+
+
+@dataclass(frozen=True, slots=True)
+class _Answer:
+    """what the worker's job answers beside its result tables (pickled back: small)."""
+
+    prefixes: tuple[Mapping[str, Any], ...]
+    scopes: tuple[str, ...]
+    counts: DropCounts
+
+
+def _behind(applied: str | None, head: str) -> int:
+    """how far ``applied`` is behind ``head``, in log positions: 0 at or past it; the head's whole sequence for a mark
+    of another log (or none)."""
+    at = split_generation_token(head)
+    if at is None:
+        raise ValueError(f"the log's head {head!r} is not a followable token, incarnation:sequence")
+    mark = None if applied is None else split_generation_token(applied)
+    if mark is None or mark[0] != at[0]:
+        return at[1]
+    return max(at[1] - mark[1], 0)
+
+
+class WriterDrops:
+    """names the units a table's keep rule lets go in each load, from the writer's own copy, its note of what the copy
+    has not applied, and the load's rows (the module's docstring). One a table and a lease taken; one load of the table
+    at a time.
+
+    A load: :meth:`ready` (the scopes the copy is ready for; load those alone), then :meth:`name` over the load's rows
+    (the drops, handed to the load: ``LoadDelta(copy_only_prefixes=named.copy_only_prefixes,
+    copy_only_scope=named.copy_only_scope)``), then :meth:`committed` with the commit's token of the table
+    (``load_files(on_commit=)``'s generations, ``CallerTransaction.committed_generations``) once it lands.
+
+    :param schema: the table's schema: it declares its rule (``delta_keep_units``) and its state scope
+    :ptype schema: TableSchema
+    :param pool: the pod's worker pool (``ComputeWorkers.pool``), over the copy's store
+    :ptype pool: JobPool
+    :param head: the change log's head for the table, read from NATS (the writer's generation source)
+    :ptype head: LogHead
+    :raises ValueError: for a table declaring no rule as data, or no state scope
+    """
+
+    def __init__(self, schema: TableSchema, *, pool: JobPool, head: LogHead) -> None:
+        rule = schema.delta_keep_units
+        if rule is None:
+            raise ValueError(f"{schema.name}: the writer names drops for a table declaring its keep rule as data")
+        if schema.delta_state_scope is None:
+            raise ValueError(f"{schema.name}: the writer names drops per scope: the table declares delta_state_scope")
+        self._table = schema.name
+        self._rule: KeepNewestUnits = rule
+        self._scope: tuple[str, str] = (schema.delta_state_scope[0], schema.delta_state_scope[1])
+        self._held = KeepNewestUnits.held_name(schema.name)
+        self._pool = pool
+        self._head = head
+        #: the scopes ready for this object's life (the module's "Takeover and restart")
+        self._ready: set[str] = set()
+        #: each commit of this writer its copy has not applied, by its token of the table
+        self._note: dict[str, _Noted] = {}
+        #: the log's incarnation the note and the ready scopes are of; None before the first copy seen
+        self._incarnation: str | None = None
+
+    @property
+    def table(self) -> str:
+        """the table.
+
+        :return: its name
+        :rtype: str
+        """
+        return self._table
+
+    @property
+    def noted(self) -> tuple[str, ...]:
+        """the commit tokens noted and not yet applied by the copy, oldest first.
+
+        :return: the tokens
+        :rtype: tuple[str, ...]
+        """
+        return tuple(self._ordered())
+
+    def scope_of(self, value: Any) -> str:
+        """the scope a row whose scope column holds ``value`` belongs to, as :meth:`ready` takes it (``state:GA``).
+
+        :param value: the scope column's value
+        :ptype value: Any
+        :return: the scope
+        :rtype: str
+        """
+        return f"{self._scope[1]}{value}"
+
+    def _ordered(self) -> list[str]:
+        """the noted tokens in the log's order."""
+        return sorted(self._note, key=lambda token: (split_generation_token(token) or ("", 0))[1])
+
+    def _prune(self, copy: WriterCopy) -> None:
+        """let go of each noted commit the copy holds; start again (nothing noted, nothing ready) when the copy's mark
+        is of another log than the note's (a restored log: its tokens are not comparable)."""
+        mark = None if copy.applied is None else split_generation_token(copy.applied)
+        if mark is None:
+            return
+        incarnation, applied = mark
+        if self._incarnation is None:
+            self._incarnation = incarnation
+        if incarnation != self._incarnation:
+            self._note.clear()
+            self._ready.clear()
+            self._incarnation = incarnation
+            return
+        for token in list(self._note):
+            at = split_generation_token(token)
+            if (
+                at is not None
+                and at[0] == incarnation
+                and at[1] <= applied
+                and not self._note[token].scopes & copy.held
+            ):
+                del self._note[token]
+
+    async def ready(self, copy: WriterCopy, scopes: Iterable[str]) -> frozenset[str]:
+        """the scopes of ``scopes`` the copy is ready for: those whose drops :meth:`name` can name. A scope not ready
+        is skipped this round (load nothing of it) and asked again the next. Reads the log's head (NATS) only while
+        some scope asked is not ready yet; nothing once every one is.
+
+        :param copy: the writer's copy now
+        :ptype copy: WriterCopy
+        :param scopes: the scopes the caller would load (:meth:`scope_of`)
+        :ptype scopes: Iterable[str]
+        :return: the ready ones
+        :rtype: frozenset[str]
+        :raises GenerationUnavailableError: when the log's head cannot be read
+        """
+        self._prune(copy)
+        asked = frozenset(scopes)
+        waiting = sorted(asked - self._ready)
+        if waiting:
+            head = await self._head.current(self._table)
+            behind = _behind(copy.applied, head)
+            for scope in waiting:
+                ready = behind == 0 and copy.derived and scope not in copy.held
+                _SKIPPED.labels(table=self._table, scope=scope).set(0 if ready else 1)
+                _BEHIND.labels(table=self._table, scope=scope).set(behind)
+                if ready:
+                    self._ready.add(scope)
+        return asked & frozenset(self._ready)
+
+    async def name(self, rows: Any, copy: WriterCopy) -> NamedDrops:
+        """the units the rule lets go once ``rows`` are written: read from the copy by key prefix, beside the note and
+        the rows' own units, decided in one worker job. The caller holds a lease on ``copy``'s version for the call.
+
+        :param rows: the rows the load writes of the table (every column the rule reads, as the copy holds them)
+        :ptype rows: pyarrow.Table
+        :param copy: the writer's copy now
+        :ptype copy: WriterCopy
+        :return: the drops, for the load's commit, and the load's units, for :meth:`committed`
+        :rtype: NamedDrops
+        :raises ScopeNotReadyError: when the rows hold a scope :meth:`ready` has not answered
+        :raises LookupError: when the copy's version holds no held-units table of the table
+        """
+        _require_arrow()
+        if not rows.num_rows:
+            raise ValueError(f"{self._table}: a load writing no row of the table names no drops")
+        self._prune(copy)
+        handed: dict[str, Any] = {_ROWS: rows}
+        order = self._ordered()
+        for at, token in enumerate(order):
+            handed[f"{_NOTE}{at}{_UNITS}"] = self._note[token].units
+            handed[f"{_NOTE}{at}{_DROPS}"] = self._note[token].drops
+        done = await self._pool.run(
+            let_go_job,
+            copy.copy.root,
+            copy.copy.version,
+            self._rule.plain(),
+            copy.copy.rules[self._held],
+            copy.copy.rules[self._table],
+            self._scope,
+            len(order),
+            read=False,
+            tables=handed,
+            result_pieces=_RESULT_PIECE_BYTES,
+        )
+        answer: _Answer = done.value
+        segment = done.segment
+        if segment is None:
+            raise RuntimeError(f"{self._table}: the drops' job wrote no result")
+        try:
+            # kept past the close, the tables keep their files (the store counts them) until the note lets them go
+            units, drops = segment.tables[_UNITS], segment.tables[_DROPS]
+        finally:
+            segment.close()
+        refused = sorted(set(answer.scopes) - self._ready)
+        if refused:
+            raise ScopeNotReadyError(self._table, refused)
+        return NamedDrops(
+            copy_only_prefixes=answer.prefixes,
+            copy_only_scope=None,
+            drops=drops,
+            units=units,
+            scopes=frozenset(answer.scopes),
+            counts=answer.counts,
+        )
+
+    def committed(self, named: NamedDrops, token: str) -> None:
+        """note a commit of ``named``'s load (its token of the table) until the copy applies it. A load committing in
+        several requests is noted at each (or at its last, which carries the drops).
+
+        :param named: the load's drops, as :meth:`name` answered
+        :ptype named: NamedDrops
+        :param token: the commit's generation token of the table
+        :ptype token: str
+        :return: nothing
+        :rtype: None
+        :raises ValueError: for a token that is not ``incarnation:sequence``
+        """
+        at = split_generation_token(token)
+        if at is None:
+            raise ValueError(f"{self._table}: a commit's token is incarnation:sequence, not {token!r}")
+        if self._incarnation is None:
+            self._incarnation = at[0]
+        self._note[token] = _Noted(units=named.units, drops=named.drops, scopes=named.scopes)
+
+
+# -- in a worker --------------------------------------------------------------------------------------------------------
+
+
+def _held_of(root: str, version: str, rule: PartRule, groups: Any) -> tuple[Any, int, int]:
+    """the held units of ``groups`` (key prefixes of the held-units table), and the rows and parts the read touched."""
+    read = keyed_version_prefix_rows(root, version, rule, groups)
+    return read.rows.combine_chunks(), read.counts.taken, read.counts.parts_mapped
+
+
+def _pending(rule: KeepNewestUnits, held: Any, notes: Sequence[tuple[Any, Any]], groups: Any) -> tuple[Any, int]:
+    """``held`` (the copy's units of ``groups``), then each pending commit in the log's order: its units of ``groups``
+    added, the units it dropped taken out. And how many noted units were counted."""
+    counted = 0
+    names = held.schema.names
+    for units, drops in notes:
+        mine = units.take(pa.array(rows_named(units, groups, rule.group), pa.int64()))
+        if mine.num_rows:
+            counted += mine.num_rows
+            held = pa.concat_tables([held, mine.select(names).cast(held.schema)])
+        if drops.num_rows and held.num_rows:
+            held = held.take(rows_not_named(held, drops, rule.unit))
+    return held.combine_chunks(), counted
+
+
+def let_go_job(
+    context: JobContext,
+    root: str,
+    version: str,
+    plain: tuple[Any, ...],
+    held_rule: PartRule,
+    table_rule: PartRule,
+    scope: tuple[str, str],
+    notes: int,
+) -> _Answer:
+    """one load's drops, in a worker of the copy's ``SharedArrowPool`` (``read=False``; the caller leases ``version``).
+    Handed: the load's rows, and each pending commit's units and drops in the log's order. Writes the load's own units
+    and the units let go; answers the drops as prefixes, the rows' scopes and what it cost.
+
+    The groups the load writes are read from the copy's held units by key prefix; the units the decision lets go are
+    read from the copy's table by their key prefix, and any group of theirs not read yet is read and the decision made
+    again over it, so a unit another group keeps is never named.
+
+    :param context: the job's handed tables and result slot
+    :ptype context: JobContext
+    :param root: the copy's store's directory
+    :ptype root: str
+    :param version: the version, leased by the caller
+    :ptype version: str
+    :param plain: the rule (``KeepNewestUnits.plain``)
+    :ptype plain: tuple
+    :param held_rule: the held-units table's part rule
+    :ptype held_rule: PartRule
+    :param table_rule: the table's part rule
+    :ptype table_rule: PartRule
+    :param scope: the table's scope column and its scopes' prefix
+    :ptype scope: tuple[str, str]
+    :param notes: how many pending commits are handed
+    :ptype notes: int
+    :return: the drops as prefixes, the scopes, the counts
+    :rtype: _Answer
+    :raises ValueError: when the job is handed no rows or given no result slot
+    """
+    _require_arrow()
+    if context.tables is None or _ROWS not in context.tables.tables or context.result is None:
+        raise ValueError("a load's drops are named from its handed rows into a result slot")
+    rule = KeepNewestUnits.of(plain)
+    tables = context.tables.tables
+    rows = tables[_ROWS]
+    pending = [(tables[f"{_NOTE}{at}{_UNITS}"], tables[f"{_NOTE}{at}{_DROPS}"]) for at in range(notes)]
+    units = held_units_of(rule, rows)
+    groups = distinct_keys(units, rule.group)
+    held, held_rows, held_parts = _held_of(root, version, held_rule, groups)
+    combined, noted = _pending(rule, held, pending, groups)
+    gone = units_let_go(rule, combined, units)
+    unit_rows = unit_parts = 0
+    if gone.num_rows:
+        # a unit let go may lie in a group the load does not write, which may keep it: its groups found from its rows in
+        # the copy (by its key prefix) and in the note, any not read yet read, and the decision made again over them
+        found = keyed_version_prefix_rows(root, version, table_rule, gone)
+        unit_rows, unit_parts = found.counts.taken, found.counts.parts_mapped
+        theirs = [distinct_keys(held_units_of(rule, found.rows.combine_chunks()), rule.group)]
+        for noted_units, _ in pending:
+            of_gone = noted_units.take(pa.array(rows_named(noted_units, gone, rule.unit), pa.int64()))
+            theirs.append(distinct_keys(of_gone, rule.group).cast(groups.schema))
+        others = distinct_keys(pa.concat_tables([each.cast(groups.schema) for each in theirs]), rule.group)
+        others = others.take(rows_not_named(others, groups, rule.group))
+        if others.num_rows:
+            more, more_rows, more_parts = _held_of(root, version, held_rule, others)
+            held_rows, held_parts = held_rows + more_rows, held_parts + more_parts
+            every = pa.concat_tables([groups, others])
+            combined, noted = _pending(rule, pa.concat_tables([held, more.cast(held.schema)]), pending, every)
+            again = units_let_go(rule, combined, units)
+            gone = gone.take(pa.array(rows_named(gone, again, rule.unit), pa.int64()))
+    column, prefix = scope
+    scopes = tuple(f"{prefix}{value}" for value in pc.unique(rows.column(column)).to_pylist())
+    with context.result.writing() as step:
+        step({_UNITS: units.combine_chunks(), _DROPS: gone.combine_chunks()})
+    return _Answer(
+        prefixes=tuple(gone.to_pylist()),
+        scopes=scopes,
+        counts=DropCounts(
+            groups=groups.num_rows,
+            held_rows_read=held_rows,
+            held_parts_read=held_parts,
+            unit_rows_read=unit_rows,
+            unit_parts_read=unit_parts,
+            noted_units=noted,
+            units_named=gone.num_rows,
+        ),
+    )
