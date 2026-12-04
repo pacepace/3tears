@@ -89,6 +89,7 @@ from threetears.core.collections.epoch_change import (
     EpochChangeReader,
     delta_range_keys,
 )
+from threetears.core.collections.recreate_answers import RecreateAnswer, RecreateOutcome, recreate_answer
 from threetears.core.process_workers import JobCost, ProcessWorkers
 from threetears.core.shared_arrow import JobContext, JobResult, MappedSegment
 from threetears.observe import get_logger
@@ -111,6 +112,8 @@ __all__ = [
     "MovedKeys",
     "MovedSource",
     "MovedTable",
+    "UnknownReason",
+    "WaitReason",
     "clears_of_cut",
     "moved_keys",
     "moved_keys_job",
@@ -158,7 +161,15 @@ _SCOPE_UNKNOWN: Final = "_scope_unknown"
 #: is nowhere the writer can read it; ``keys_not_listed``: its keys were only in the file; ``no_bracket``: no epoch
 #: range to read its rows back by; ``recovering``: the writer recovers the whole table. Every other answer
 #: (``recreated``, ``present``, ``pending``, ``superseded``, ``no_writer``, ``failed``) is asked again on the next pass
-_NEVER_REBUILT: Final = frozenset({"covered", "record_not_in_log", "keys_not_listed", "no_bracket", "recovering"})
+_NEVER_REBUILT: Final = frozenset(
+    {
+        RecreateOutcome.COVERED,
+        RecreateOutcome.RECORD_NOT_IN_LOG,
+        RecreateOutcome.KEYS_NOT_LISTED,
+        RecreateOutcome.NO_BRACKET,
+        RecreateOutcome.RECOVERING,
+    }
+)
 #: why a range stopped at a record: it names its file unconfirmed (3tears' ``wait``), or its file could not be read
 #: and was asked for
 STOPPED_UNCONFIRMED: Final = UNCONFIRMED_WAIT
@@ -182,45 +193,101 @@ STOPPED_OWED: Final = OWED_WAIT
 #: cut, a token alone, made before its first round); its next round begins it and the same read places the cut
 #: (3tears ``delta_list``, "No list yet")
 PASSING_REASONS: Final = frozenset({"record_missing", STOPPED_OWED, LOG_RESTORING, LIST_NOT_STARTED})
+
+
+class UnknownReason(StrEnum):
+    """why a table's moved keys are unknown (:attr:`MovedTable.reason`): decided once, where the walk or the list's
+    read decides it (:func:`_unknown_reason`), and what :data:`_UNKNOWN` labels and ``CutUpdateCosts.cannot_advance``
+    counts by. The values are 3tears' own words (the durable list's reasons, ``DeltaRangeKeys.why``)."""
+
+    #: no writer has ever listed the table (no list of any incarnation: 3tears' existence check of its list directory)
+    NO_LIST = "no_list"
+    #: the cut stands before the list's start
+    BEFORE_LIST = "before_list"
+    #: the blocks holding the cut's place were removed
+    THINNED = "thinned"
+    #: the list names the span a gap (records the log let go before the fold listed them)
+    LIST_GAP = "list_gap"
+    #: the log let go of records the list has not reached (the fold writes that span as a gap)
+    LIST_BEHIND_LOG = "list_behind_log"
+    #: the cut's position and the copy's are of different logs
+    INCARNATION = "incarnation"
+    #: a record in the range is a reset (3tears ``DeltaRangeKeys.why``)
+    RESET = "reset"
+    #: a record in the range names no file
+    NO_FILE = "no_file"
+    #: a file in the range could not be read, and the writer answered it will never be rebuilt (:data:`_NEVER_REBUILT`:
+    #: the answer is :attr:`MovedTable.answered`)
+    FILE_UNREAD = STOPPED_FILE_UNREAD
+    #: a file in the range was recreated only in part
+    RECREATED_PARTIAL = "recreated_partial"
+    #: a record reaches the whole table by a reach its file does not name
+    UNNAMED_REACH = "unnamed_reach"
+    #: a reason this version does not know (a lower layer's newer word): final, as every reason not known to be
+    #: passing is (never a guessed wait); its word is :attr:`MovedTable.why`, and it is logged where it is read
+    UNRECOGNISED = "unrecognised"
+
+
 #: the reasons the list can never give a range as things stand: the table cannot be advanced by its keys. Any reason
-#: in neither set is taken as final too (never a guessed wait). ``no_list``: no writer has ever listed the table (no
-#: list of any incarnation: 3tears' existence check of its list directory); ``before_list``: the cut stands before the list's start; ``thinned``: the blocks holding the cut's place were
-#: removed; ``list_gap``: the list names the span a gap (records the log let go before the fold listed them);
-#: ``list_behind_log``: the log let go of records the list has not reached (the fold writes that span as a gap);
-#: ``incarnation``: the cut's position and the copy's are of different logs
-FINAL_REASONS: Final = frozenset({"no_list", "before_list", "thinned", "list_gap", "list_behind_log", "incarnation"})
+#: in neither set is taken as final too (never a guessed wait: :attr:`UnknownReason.UNRECOGNISED`)
+FINAL_REASONS: Final = frozenset(
+    {
+        UnknownReason.NO_LIST,
+        UnknownReason.BEFORE_LIST,
+        UnknownReason.THINNED,
+        UnknownReason.LIST_GAP,
+        UnknownReason.LIST_BEHIND_LOG,
+        UnknownReason.INCARNATION,
+    }
+)
 
-#: every answer the writer gives a named ask, by its first word (``recovering: <step>`` is ``recovering``): what
-#: :data:`_FILE_ASKS` labels; any other word is ``other``, so the label holds this set alone
-_ASK_ANSWERS: Final = _NEVER_REBUILT | {"recreated", "present", "pending", "superseded", "no_writer", "failed"}
 
-#: the reasons a table's range stopped short (:attr:`MovedTable.stopped_why`), as :data:`_WAITS` labels them; any other
-#: is ``other``
-_WAIT_REASONS: Final = PASSING_REASONS | {STOPPED_UNCONFIRMED, STOPPED_FILE_UNREAD}
+class WaitReason(StrEnum):
+    """why a table's range stopped short of the copy's position (:attr:`MovedTable.stopped_why`): the cut advances as
+    far as it got and the next pass reads on. What :data:`_WAITS` labels and ``CutUpdateCosts.waiting`` counts by."""
 
-#: the reasons a table's keys are unknown (:attr:`MovedTable.why`'s first word), as :data:`_UNKNOWN` labels them: the
-#: list's final reasons (:data:`FINAL_REASONS`) and 3tears ``DeltaRangeKeys.why`` for a record in the range; any other
-#: is ``other``
-_UNKNOWN_REASONS: Final = FINAL_REASONS | {
-    "reset",
-    "no_file",
-    STOPPED_FILE_UNREAD,
-    "recreated_partial",
-    "unnamed_reach",
-}
+    #: a record names its file unconfirmed (3tears ``wait``): the writer confirms it, or a later record supersedes it
+    UNCONFIRMED = STOPPED_UNCONFIRMED
+    #: a record names a change file its table's owner has not written yet (:data:`STOPPED_OWED`)
+    OWED = STOPPED_OWED
+    #: its file could not be read and was asked for by name (:attr:`MovedTable.asked`)
+    FILE_UNREAD = STOPPED_FILE_UNREAD
+    #: the log's walk of the tail the list has not reached did not find a record in it
+    RECORD_MISSING = "record_missing"
+    #: the cut's log was lost and the one restored from it is not labelled yet (3tears ``LOG_RESTORING``)
+    LOG_RESTORING = LOG_RESTORING
+    #: the writer lists the table but has not begun this incarnation's list yet (3tears ``LIST_NOT_STARTED``)
+    LIST_NOT_STARTED = LIST_NOT_STARTED
 
-#: each table whose moved keys are unknown in a read, by table and reason (:data:`_UNKNOWN_REASONS`): the typed
+
+def _unknown_reason(why: str) -> UnknownReason:
+    """a lower layer's word for why a table's keys are unknown (the durable list's final reason, or 3tears
+    ``DeltaRangeKeys.why``) as its typed reason: the one place that word is read. A word this version does not know is
+    :attr:`UnknownReason.UNRECOGNISED`, logged, and final."""
+    try:
+        return UnknownReason(why)
+    except ValueError:
+        # NOSILENT: an unknown reason is its own reason, final, and said here
+        log.warning(
+            "moved keys: a table's keys are unknown for a reason this version does not know",
+            extra={"extra_data": {"why": why}},
+        )
+        return UnknownReason.UNRECOGNISED
+
+
+#: each table whose moved keys are unknown in a read, by table and reason (:class:`UnknownReason`): the typed
 #: "cannot" with nothing behind it; the table cannot advance by its keys and nothing is written for it or in its place.
 #: Counted once a read (a set's one read, or a cut's own), where :func:`moved_keys` decides it
 _UNKNOWN = counter(
     "moved_keys_unknown_total",
     description="tables whose moved keys are unknown in a moved-keys read, by table and reason (no_list, before_list, "
-    "thinned, list_gap, list_behind_log, incarnation, reset, no_file, file_unread, recreated_partial, unnamed_reach); "
+    "thinned, list_gap, list_behind_log, incarnation, reset, no_file, file_unread, recreated_partial, unnamed_reach, "
+    "unrecognised); "
     "the table cannot advance by its keys and nothing is written in its place",
     label_names=("table", "reason"),
 )
 
-#: each delta file a walk could not read, asked for by name, by table and the writer's answer (:data:`_ASK_ANSWERS`):
+#: each delta file a walk could not read, asked for by name, by table and the writer's answer (``RecreateOutcome``):
 #: ``recreated`` is the repair; ``covered``, ``record_not_in_log``, ``keys_not_listed``, ``no_bracket`` and
 #: ``recovering`` make the table's keys unknown (``file_unread: <answer>``); every other is asked again next pass.
 #: Counted as each answer comes back, in the serving process
@@ -228,11 +295,12 @@ _FILE_ASKS = counter(
     "moved_keys_file_asks_total",
     description="delta files a moved-keys walk could not read and asked the writer for by name, by table and the "
     "writer's answer (recreated: rebuilt from L3 by key; covered, record_not_in_log, keys_not_listed, no_bracket, "
-    "recovering: never rebuilt, the table's keys unknown; any other: asked again next pass)",
+    "recovering: never rebuilt, the table's keys unknown; unrecognised: a word this version does not know; any "
+    "other: asked again next pass)",
     label_names=("table", "answer"),
 )
 
-#: each table whose range stopped short of the copy's position this read, by table and reason (:data:`_WAIT_REASONS`):
+#: each table whose range stopped short of the copy's position this read, by table and reason (:class:`WaitReason`):
 #: the cut advances as far as it got and the next pass reads on from there; nothing is unknown
 _WAITS = counter(
     "moved_keys_waits_total",
@@ -248,7 +316,7 @@ _RESULT_PIECE_BYTES: Final = 16 << 20
 
 class KeysVerdict(StrEnum):
     """whether a table's moved keys are known from its delta files: known, the keys below are every key that moved
-    in the range read; unknown, the table cannot be advanced by its keys this pass (:attr:`MovedTable.why` says why),
+    in the range read; unknown, the table cannot be advanced by its keys this pass (:attr:`MovedTable.reason` says why),
     and nothing is written for it or in its place."""
 
     KNOWN = "keys known"
@@ -313,7 +381,7 @@ class TableRead:
     start_at: DeltaListPosition
     upto_at: DeltaListPosition
     blocks_read: int = 0
-    waits: str | None = None
+    waits: WaitReason | None = None
     waits_at: str | None = None
 
 
@@ -329,7 +397,10 @@ class TableWalk:
     :ivar key_rows_read: rows and delete markers those files held
     :ivar prefixes: the key prefixes the files taken clear, each once, typed (``arrow_keys.prefix_table_schema``, as
         3tears' ``DeltaKeyRows.prefixes``); None when none, or its keys are unknown
-    :ivar why: why its keys are unknown (3tears ``DeltaRangeKeys.why``, or the list's reason); None when known
+    :ivar why: why its keys are unknown (3tears ``DeltaRangeKeys.why``, or the list's reason), typed where it is
+        decided (:func:`_unknown_reason`); None when known
+    :ivar word: the lower layer's own word for :attr:`why` (the same text, or a word this version does not know, for
+        :attr:`UnknownReason.UNRECOGNISED`); None when known
     :ivar cuts: each cut its moved keys are filed under and how many, in the rows' order (see
         :attr:`MovedTable.cut_counts`); None when no key was taken
     :ivar reached_at: :attr:`reached` with its place in the table's list; None when its keys are unknown
@@ -350,15 +421,16 @@ class TableWalk:
     files_read: int
     key_rows_read: int
     prefixes: pa.Table | None
-    why: str | None
+    why: UnknownReason | None
     cuts: pa.Table | None = None
     reached_at: DeltaListPosition | None = None
     list_blocks_read: int = 0
-    stopped_why: str | None = None
+    stopped_why: WaitReason | None = None
     unread: str | None = None
     clears: pa.Table | None = None
     prefix_cuts: pa.Array | None = None
     clears_unplaced: int = 0
+    word: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -367,10 +439,9 @@ class MovedTable:
 
     :ivar source: the table
     :ivar verdict: whether its keys are known
-    :ivar why: why they are unknown: the list's final reason when it can never give the range (:data:`FINAL_REASONS`,
-        or any reason not known to be passing), or 3tears ``DeltaRangeKeys.why`` for a record in it (``reset``,
-        ``no_file``, ``file_unread``, ``recreated_partial``, ``unnamed_reach``); None when known (a passing reason is a
-        wait: :attr:`stopped_why`)
+    :ivar why: why they are unknown, as text for the log: the reason's word (:attr:`reason`), or for a file the writer
+        will never rebuild ``file_unread: <the writer's answer>``; None when known (a passing reason is a wait:
+        :attr:`stopped_why`). Never read for the reason: that is :attr:`reason`
     :ivar start: the position the range starts after (the cut's, as it records it:
         :func:`listed_at`)
     :ivar upto: the position asked to (the copy's)
@@ -404,8 +475,8 @@ class MovedTable:
         it, or a later record supersedes it), :data:`STOPPED_FILE_UNREAD` (its file could not be read and was asked
         for: :attr:`asked`), or a passing reason of the list's (:data:`PASSING_REASONS`: the next pass reads on); None
         when not stopped
-    :ivar asked: the writer's answer to the named ask for the unread file (``DeltaRecreateRequester.named_file``);
-        None when none was asked
+    :ivar asked: the writer's answer to the named ask for the unread file (``DeltaRecreateRequester.named_file``), as
+        its text; None when none was asked
     :ivar clears: :attr:`prefixes` filed by cut and by the columns they name, a row a group, in the worker that read
         them: :data:`CUT_COLUMN` (a scope's code, the unscoped cut, the shared cut, or :data:`EVERY_CUT` for a
         prefix naming no scope), :data:`CLEARED_COLUMNS` and :data:`COUNT_COLUMN` (its prefixes). Group ``n``'s
@@ -421,6 +492,13 @@ class MovedTable:
         scope neither the file (its writer named none, ``arrow_keys.PREFIX_SCOPE``) nor a key of the range says (a clear
         with no row of the locator value written back in the range): filed under
         :data:`EVERY_CUT`, as a prefix naming no locator value is. Counted (``CutUpdateCosts.clears_every_cut``)
+    :ivar reason: why the keys are unknown, typed where it is decided: the list's final reason when it can never give
+        the range (:data:`FINAL_REASONS`), 3tears ``DeltaRangeKeys.why`` for a record in it, or
+        :attr:`UnknownReason.FILE_UNREAD` for a file the writer will never rebuild (:attr:`answered`). Set exactly when
+        :attr:`verdict` is unknown; what every count and label of an unknown table is by
+    :ivar answered: :attr:`asked` read once (``recreate_answers.recreate_answer``): the writer's typed outcome and its
+        detail; None when none was asked
+    :raises ValueError: when :attr:`reason` is set for known keys, or missing for unknown ones
     """
 
     source: MovedSource
@@ -438,12 +516,24 @@ class MovedTable:
     cut_counts: pa.Table | None = None
     reached_at: DeltaListPosition | None = None
     list_blocks_read: int = 0
-    stopped_why: str | None = None
+    stopped_why: WaitReason | None = None
     asked: str | None = None
     clears: pa.Table | None = None
     clears_named: str | None = None
     prefix_cuts: pa.Array | None = None
     clears_unplaced: int = 0
+    reason: UnknownReason | None = None
+    answered: RecreateAnswer | None = None
+
+    def __post_init__(self) -> None:
+        """refuse a reason that does not match the verdict: an unknown table always carries its typed reason.
+
+        :return: nothing
+        :rtype: None
+        :raises ValueError: when :attr:`reason` is set for known keys, or missing for unknown ones
+        """
+        if (self.reason is None) != (self.verdict is KeysVerdict.KNOWN):
+            raise ValueError(f"{self.source.table}: keys {self.verdict.value} with reason {self.reason!r}")
 
     def names_of_cut(self, cut: str, *, every: bool = False) -> tuple[str, ...]:
         """the tables of :attr:`MovedKeys.segment` holding the keys a cut takes (:attr:`cut_names`), as
@@ -823,21 +913,22 @@ class FileAsk(Protocol):
 
 
 def _decided(reached: str, why: str | None, at: DeltaListPosition | None = None, blocks: int = 0) -> TableWalk:
-    """a table's walk decided with no file read."""
+    """a table's walk decided with no file read: ``why`` the list's word for why its keys are unknown, typed here."""
     return TableWalk(
         reached=reached,
         stopped_by=None,
         files_read=0,
         key_rows_read=0,
         prefixes=None,
-        why=why,
+        why=None if why is None else _unknown_reason(why),
         reached_at=at if why is None else None,
         list_blocks_read=blocks,
+        word=why,
     )
 
 
 def _waiting(
-    reached: str, at: DeltaListPosition | None, reason: str, missing: str | None, blocks: int = 0
+    reached: str, at: DeltaListPosition | None, reason: WaitReason, missing: str | None, blocks: int = 0
 ) -> TableWalk:
     """a table's walk that waits where the cut stands, with no file read: a passing reason (:data:`PASSING_REASONS`)
     met before any record the list holds past the cut."""
@@ -931,7 +1022,7 @@ async def plan_reads(
         if isinstance(at, str) and at in PASSING_REASONS:
             # the cut's token cannot be placed yet (past the list's newest entry and the log cannot count to it yet, or
             # its list not begun): it waits as it stands
-            planned[table] = _waiting(listed_at(start[table])[0], None, at, None)
+            planned[table] = _waiting(listed_at(start[table])[0], None, WaitReason(at), None)
         elif isinstance(at, str):
             planned[table] = _decided(end, at)
         else:
@@ -949,7 +1040,7 @@ async def plan_reads(
             held = listed.held
             if held is None or not held.span.records or held.reached is None:
                 # nothing held past the cut: it waits where it stands
-                planned[span.table] = _waiting(after.token, after, reason, missing, listed.blocks_read)
+                planned[span.table] = _waiting(after.token, after, WaitReason(reason), missing, listed.blocks_read)
             else:
                 planned[span.table] = TableRead(
                     source=by_source[span.table],
@@ -957,7 +1048,7 @@ async def plan_reads(
                     start_at=after,
                     upto_at=held.reached,
                     blocks_read=listed.blocks_read + held.blocks_read,
-                    waits=reason,
+                    waits=WaitReason(reason),
                     waits_at=missing,
                 )
         elif span.outcome != "complete":
@@ -1080,7 +1171,7 @@ def _walk_table(root: Path, read: TableRead) -> tuple[pa.Table | None, TableWalk
     reached = span.after
     reached_at = read.start_at
     stopped_by: str | None = None
-    stopped_why: str | None = None
+    stopped_why: WaitReason | None = None
     unread: str | None = None
     why: str | None = None
     for record in span.records:
@@ -1094,12 +1185,12 @@ def _walk_table(root: Path, read: TableRead) -> tuple[pa.Table | None, TableWalk
         answer = delta_range_keys(replace(span, records=(record,)), reads)
         if answer.outcome == "wait":
             # an owed file names its own reason (the owner writes it); every other wait is an unconfirmed record's
-            stopped_why = answer.why if answer.why in PASSING_REASONS else STOPPED_UNCONFIRMED
+            stopped_why = WaitReason(answer.why) if answer.why in PASSING_REASONS else WaitReason.UNCONFIRMED
             stopped_by = record.token
             break
         if answer.outcome == "unknown" and answer.why == "file_unread" and record.file is not None:
             # asked for by name and read on the next pass (``moved_keys``): the range stops here, as at a wait
-            stopped_by, stopped_why, unread = record.token, STOPPED_FILE_UNREAD, record.file
+            stopped_by, stopped_why, unread = record.token, WaitReason.FILE_UNREAD, record.file
             break
         if answer.outcome == "unknown":
             why = answer.why
@@ -1133,7 +1224,7 @@ def _walk_table(root: Path, read: TableRead) -> tuple[pa.Table | None, TableWalk
         files_read=len(reads),
         key_rows_read=key_rows,
         prefixes=prefixes,
-        why=why,
+        why=None if why is None else _unknown_reason(why),
         cuts=None if distinct is None else _cut_counts(distinct),
         reached_at=reached_at if why is None else None,
         list_blocks_read=read.blocks_read,
@@ -1142,6 +1233,7 @@ def _walk_table(root: Path, read: TableRead) -> tuple[pa.Table | None, TableWalk
         clears=filed.clears,
         prefix_cuts=filed.cuts,
         clears_unplaced=filed.unplaced,
+        word=why,
     )
     return distinct, walk, filed.tables
 
@@ -1281,60 +1373,63 @@ async def moved_keys(
         decided = planned[source.table]
         index, walk = placed.get(source.table, (-1, decided))
         assert isinstance(walk, TableWalk), "a table not walked by the job was decided from the list"
-        answer = asked.get(source.table)
-        why = walk.why
-        if answer is not None and answer.partition(":")[0] in _NEVER_REBUILT:
-            why = f"{STOPPED_FILE_UNREAD}: {answer}"
-        if why is not None:
-            reason = why.partition(":")[0]
-            _UNKNOWN.labels(table=source.table, reason=reason if reason in _UNKNOWN_REASONS else "other").inc()
+        text, answer = asked.get(source.table, (None, None))
+        reason, why = walk.why, walk.word
+        if answer is not None and answer.outcome in _NEVER_REBUILT:
+            reason, why = UnknownReason.FILE_UNREAD, f"{STOPPED_FILE_UNREAD}: {text}"
+        if reason is not None:
+            _UNKNOWN.labels(table=source.table, reason=reason.value).inc()
         elif walk.stopped_why is not None:
-            waited = walk.stopped_why if walk.stopped_why in _WAIT_REASONS else "other"
-            _WAITS.labels(table=source.table, reason=waited).inc()
+            _WAITS.labels(table=source.table, reason=walk.stopped_why.value).inc()
         named = f"t{index}"
-        cut_names = _cut_names(named, walk.cuts) if why is None and index >= 0 else ()
+        cut_names = _cut_names(named, walk.cuts) if reason is None and index >= 0 else ()
         # the cuts' tables laid end to end: the moved keys as the walk sorted them, no copy
         rows = pa.concat_tables([tables[name] for name in cut_names]) if cut_names else None
         moved[source.table] = MovedTable(
             source=source,
-            verdict=KeysVerdict.KNOWN if why is None else KeysVerdict.UNKNOWN,
+            verdict=KeysVerdict.KNOWN if reason is None else KeysVerdict.UNKNOWN,
             why=why,
             start=start[source.table],
             upto=upto[source.table],
-            reached=upto[source.table] if why is not None else walk.reached,
-            stopped_by=walk.stopped_by if why is None else None,
+            reached=upto[source.table] if reason is not None else walk.reached,
+            stopped_by=walk.stopped_by if reason is None else None,
             rows=rows,
-            prefixes=walk.prefixes if why is None else None,
+            prefixes=walk.prefixes if reason is None else None,
             files_read=walk.files_read,
             key_rows_read=walk.key_rows_read,
             cut_names=cut_names,
-            reached_at=walk.reached_at if why is None else None,
+            reached_at=walk.reached_at if reason is None else None,
             list_blocks_read=walk.list_blocks_read,
-            stopped_why=walk.stopped_why if why is None else None,
-            asked=answer,
+            stopped_why=walk.stopped_why if reason is None else None,
+            asked=text,
+            answered=answer,
+            reason=reason,
             cut_counts=walk.cuts if rows is not None else None,
-            clears=walk.clears if why is None else None,
-            clears_named=named if why is None and walk.clears is not None else None,
-            prefix_cuts=walk.prefix_cuts if why is None else None,
-            clears_unplaced=walk.clears_unplaced if why is None else 0,
+            clears=walk.clears if reason is None else None,
+            clears_named=named if reason is None and walk.clears is not None else None,
+            prefix_cuts=walk.prefix_cuts if reason is None else None,
+            clears_unplaced=walk.clears_unplaced if reason is None else 0,
         )
     return MovedKeys(tables=moved, segment=segment, list_costs=list_costs)
 
 
-async def _asked(asks: FileAsk, reads: Sequence[TableRead], walks: Sequence[TableWalk]) -> dict[str, str]:
+async def _asked(
+    asks: FileAsk, reads: Sequence[TableRead], walks: Sequence[TableWalk]
+) -> dict[str, tuple[str, RecreateAnswer]]:
     """each file a walk could not read asked for by name, side by side (3tears ``DeltaRecreateRequester.named_file``:
-    the writer rebuilds it from L3 by key; nothing here reads L3), and the writer's answer, by table."""
+    the writer rebuilds it from L3 by key; nothing here reads L3), and the writer's answer, by table: its text, and
+    the text read once into its typed outcome (``recreate_answers.recreate_answer``), what every reader here goes by."""
     unread = [
         (read.source.table, walk.unread, walk.stopped_by)
         for read, walk in zip(reads, walks, strict=True)
         if walk.unread is not None and walk.stopped_by is not None
     ]
     answers = await asyncio.gather(*(asks.named_file(table, file, token) for table, file, token in unread))
-    for (table, file, token), answer in zip(unread, answers, strict=True):
-        word = answer.partition(":")[0]
-        _FILE_ASKS.labels(table=table, answer=word if word in _ASK_ANSWERS else "other").inc()
+    read = [recreate_answer(answer) for answer in answers]
+    for (table, file, token), answer, typed in zip(unread, answers, read, strict=True):
+        _FILE_ASKS.labels(table=table, answer=typed.outcome.value).inc()
         log.warning(
             "moved keys: a delta file in range could not be read; the writer was asked for it",
             extra={"extra_data": {"table": table, "file": file, "token": token, "answer": answer}},
         )
-    return {table: answer for (table, _file, _token), answer in zip(unread, answers, strict=True)}
+    return {table: (answer, typed) for (table, _file, _token), answer, typed in zip(unread, answers, read, strict=True)}

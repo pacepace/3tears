@@ -188,6 +188,7 @@ from threetears.core.collections.delta_files import (
 from threetears.core.frozen_state import frozen, with_chunk, with_entries, with_entry, without_entries, without_entry
 from threetears.core.collections.epoch_change import EVERY_STATE, EpochChangeReader, names_file_after, read_changes
 from threetears.core.collections.generation import split_generation_token
+from threetears.core.collections.recreate_answers import RecreateOutcome, recreate_answer
 from threetears.core.collections.registry import UNCONFIRMED_FILE_WAIT, CacheInvalidationMessage, WantedFile
 from threetears.core.collections.scope_epochs import ScopeEpochs
 from threetears.core.collections.whole_reloads import LOST_FILE, LOST_LOG, WHOLE_RELOADS
@@ -409,7 +410,9 @@ _EMPTIED_BY_RESET_FILE = counter(
 
 #: the copy's requests to the writer to recreate a delta file, by table and outcome: ``recreated``, ``present`` (the
 #: writer found it whole), ``recovering`` (a commit too big to list: the writer recovers the table, decision 28),
-#: ``no_writer`` (no lease holder answered: asked again), ``failed`` (the writer's recreation raised: asked again)
+#: ``no_writer`` (no lease holder answered: asked again), ``failed`` (the writer's recreation raised: asked again); the
+#: label is the answer's :class:`~threetears.core.collections.recreate_answers.RecreateOutcome` alone (``unrecognised``
+#: for a word this version does not know), never its text
 _RECREATE_ASKS = counter(
     "copy_follower_delta_file_recreate_requests_total",
     description="a copy follower's requests to the writer to recreate a missing or unreadable delta file, by table and "
@@ -418,7 +421,8 @@ _RECREATE_ASKS = counter(
 )
 
 #: the copy's asks for a table's full the volume's current full lacks, by table and outcome: ``present``,
-#: ``recovering`` (the writer's fold rebuilds it from L3 and publishes it), ``no_writer`` or ``failed`` (asked again)
+#: ``recovering`` (the writer's fold rebuilds it from L3 and publishes it), ``no_writer`` or ``failed`` (asked again);
+#: the label is the answer's ``RecreateOutcome`` alone (``unrecognised`` for a word this version does not know)
 _FULL_ASKS = counter(
     "copy_follower_full_requests_total",
     description="a copy follower's asks to the writer for a table's full the volume's current full lacks, by table and "
@@ -3961,7 +3965,7 @@ class CopyFollower:
         # waited with every scope held: every report answered empty for over ten minutes
         states = _reload_states(self._tables[table], after.scopes) or frozenset({EVERY_STATE})
         answer = await asks.full_of_states(table, states, after.token)
-        _FULL_ASKS.labels(table=table, outcome=answer.partition(":")[0]).inc()
+        _FULL_ASKS.labels(table=table, outcome=recreate_answer(answer).outcome.value).inc()
         # read and replaced after the ask, with no await between: the writer's last answer, logged only when it changes
         if answer != self._states_asked.get(table):
             self._states_asked = with_entry(self._states_asked, table, answer)
@@ -3993,7 +3997,7 @@ class CopyFollower:
         if self._recovery_asked.get(table) == after:
             return
         answer = await self._ask_full(asks, table)
-        if answer.partition(":")[0] in ("no_writer", "failed"):
+        if recreate_answer(answer).outcome in (RecreateOutcome.NO_WRITER, RecreateOutcome.FAILED):
             return
         self._recovery_asked = with_entry(self._recovery_asked, table, after)
         log.warning(
@@ -4646,7 +4650,7 @@ class CopyFollower:
         except Exception as exc:  # noqa: BLE001 - a requester that raised is asked again at the next poll, said
             contain(exc, log=log, what="a copy follower's request to recreate a delta file failed; it asks again")
             answer = "failed"
-        _RECREATE_ASKS.labels(table=table, outcome=answer).inc()
+        _RECREATE_ASKS.labels(table=table, outcome=recreate_answer(answer).outcome.value).inc()
         log.warning(
             "a copy follower asked the writer to recreate a delta file",
             extra={"extra_data": {"table": table, "file": wait.file, "epoch": wait.epoch, "answer": answer}},
@@ -5222,8 +5226,9 @@ class CopyFollower:
         :rtype: str
         """
         answer = await asks.full(table)
-        # counted by the outcome word alone: the rebuild's step after it is for the status, never a label
-        _FULL_ASKS.labels(table=table, outcome=answer.partition(":")[0]).inc()
+        # counted by the outcome alone (recreate_answers.recreate_answer): the rebuild's step after it is for the status,
+        # never a label
+        _FULL_ASKS.labels(table=table, outcome=recreate_answer(answer).outcome.value).inc()
         return answer
 
     async def _warm_tables(self, whys: Mapping[str, str]) -> None:

@@ -253,8 +253,7 @@ def said(done: SetUpdate) -> None:
             f"{write.costs.l3_requests} L3 request(s)"
         )
         for stuck in write.cannot_advance:
-            reason = stuck.why.partition(":")[0]
-            print(f"  {stuck.table} cannot advance: {stuck.kind} ({reason}); nothing written in its place")
+            print(f"  {stuck.table} cannot advance: {stuck.kind} ({stuck.reason}); nothing written in its place")
 
 
 async def publish(shop: Shop, positions: KvBucketLike, leases: KvBucketLike) -> None:

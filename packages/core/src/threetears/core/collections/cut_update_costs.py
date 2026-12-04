@@ -76,8 +76,8 @@ from enum import StrEnum
 from typing import Any, Final
 
 from threetears.core.backends.request_timing import RequestTimings, timing_requests
-from threetears.core.collections.moved_keys import JobPool, KeysVerdict, MovedKeys, moved_keys_job
-from threetears.core.collections.moved_rows import MovedRows, RowsVerdict, cut_rows_job
+from threetears.core.collections.moved_keys import JobPool, KeysVerdict, MovedKeys, WaitReason, moved_keys_job
+from threetears.core.collections.moved_rows import MovedRows, cut_rows_job
 from threetears.core.frozen_state import EMPTY, frozen
 from threetears.core.process_workers import JobCost, job_cost
 from threetears.core.shared_arrow import JobResult
@@ -263,10 +263,11 @@ class CutUpdateCosts:
     :ivar waiting: the tables whose range stopped short of the copy this pass, by why (``MovedTable.stopped_why``:
         ``unconfirmed``, ``file_unread``, or a passing reason of the list's such as ``record_missing``): each advanced
         to its stop, the rest read next pass. Counted for a metric to expose; empty when none waited
-    :ivar cannot_advance: the tables this pass cannot advance by their keys, by reason (``MovedTable.why`` for keys
-        unknown; the refusal's error type, ``PartNotInKeyOrderError`` or ``MisshapenTableError``, for a keyed read the
-        copy refused; ``prefix_unsayable`` for a cleared prefix the file-set key cannot say): nothing written for them
-        and nothing in their place. Counted for a metric to expose; empty when none
+    :ivar cannot_advance: the tables this pass cannot advance by their keys, by typed reason
+        (``moved_rows.CannotAdvanceReason``: ``MovedTable.reason`` for keys unknown, such as ``list_gap`` or
+        ``file_unread``; the refusal's ``KeyedRefusal``, such as ``part_not_in_key_order``, for a keyed read the copy
+        refused; ``prefix_unsayable`` for a cleared prefix the file-set key cannot say), never by a reason's text:
+        nothing written for them and nothing in their place. Counted for a metric to expose; empty when none
     :ivar prefixes_written: key prefixes the version written clears (``moved_rows.MovedRows.prefixes_cleared``: each
         prefix once, the empty prefix of a reset one); their bytes are in :attr:`bytes_written` (3tears writes them as
         one small stream per table and shape: 525 bytes for one scope's prefix, plain and gzip, at night size)
@@ -436,20 +437,21 @@ class CutUpdateCosts:
 
 def _waiting(moved: MovedKeys) -> Mapping[str, int]:
     """the tables whose range stopped short, by why: a row a table, at most the set's tables."""
-    counted = Counter(table.stopped_why for table in moved.tables.values() if table.stopped_why is not None)
-    return frozen(sorted(counted.items()))
+    counted: Counter[WaitReason] = Counter(
+        table.stopped_why for table in moved.tables.values() if table.stopped_why is not None
+    )
+    return frozen(sorted((reason.value, count) for reason, count in counted.items()))
 
 
 def _cannot_advance(moved: MovedKeys, rows: Sequence[MovedRows]) -> Mapping[str, int]:
-    """the tables that cannot advance by their keys, by reason: keys unknown by the moved keys' own reason, a refused
-    keyed read by the refusal's error type alone (its message names a part: never a label)."""
-    counted = Counter(
-        table.why or table.verdict.value for table in moved.tables.values() if table.verdict is KeysVerdict.UNKNOWN
-    )
+    """the tables that cannot advance by their keys, by typed reason: keys unknown by the moved keys' own
+    (``MovedTable.reason``), a known table's by the rows' (``CutTableRows.reason``: the refusal's type, or a prefix the
+    key cannot say). Never by a reason's text (a refusal's message names a part, a writer's answer its detail)."""
+    counted: Counter[str] = Counter(table.reason.value for table in moved.tables.values() if table.reason is not None)
     for cut in rows:
         for table in cut.tables.values():
-            if table.verdict is RowsVerdict.CANNOT_ADVANCE and table.moved.verdict is KeysVerdict.KNOWN:
-                counted[(table.why or table.verdict.value).partition(":")[0]] += 1
+            if table.reason is not None and table.moved.verdict is KeysVerdict.KNOWN:
+                counted[table.reason.value] += 1
     return frozen(sorted(counted.items()))
 
 

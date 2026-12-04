@@ -42,7 +42,8 @@ from threetears.core.collections.file_sets import (
     FileSetVersion,
     FileSetWriter,
 )
-from threetears.core.collections.moved_keys import STOPPED_FILE_UNREAD, FileAsk
+from threetears.core.collections.moved_keys import STOPPED_FILE_UNREAD, FileAsk, UnknownReason
+from threetears.core.collections.moved_rows import RowsReason
 from threetears.core.coordination import KVLease
 from threetears.core.collections.cut_update_costs import CutUpdateCosts, StageCosts
 from threetears.core.process_workers import ProcessWorkers
@@ -58,7 +59,7 @@ from threetears.core.testing.kv import FakeKvBucket, FakeNatsClient
 from threetears.core.testing.l3_tripwire import install, tripwires, uses
 from threetears.nats.kv import KvBucketLike
 
-from threetears.core.collections.shared_copy import ruled_schema
+from threetears.core.collections.shared_copy import KeyedRefusal, ruled_schema
 from threetears.core.collections.cut_updates import (
     CannotAdvanceKind,
     CutUpdate,
@@ -865,9 +866,10 @@ async def test_a_table_the_copy_refuses_to_read_by_key_writes_nothing_and_names_
     assert (
         need.table == RESULTS_TABLE
         and need.kind is CannotAdvanceKind.COPY_REFUSED
+        and need.reason is KeyedRefusal.PART_NOT_IN_KEY_ORDER
         and "PartNotInKeyOrderError" in need.why
     )
-    assert done.write.costs.cannot_advance == {"PartNotInKeyOrderError": 1}
+    assert done.write.costs.cannot_advance == {"part_not_in_key_order": 1}
 
 
 async def test_a_final_list_reason_writes_nothing_reads_nothing_from_the_copy_and_is_counted(
@@ -1262,7 +1264,30 @@ async def test_a_prefix_over_a_column_held_as_text_compared_by_value_cannot_adva
     assert done.write.wrote is Wrote.CANNOT_ADVANCE
     (stuck,) = done.write.cannot_advance
     assert stuck.kind is CannotAdvanceKind.PREFIX_UNSAYABLE and "held as text" in stuck.why
+    assert stuck.reason is RowsReason.PREFIX_UNSAYABLE
+    assert done.write.costs.cannot_advance == {"prefix_unsayable": 1}
     assert _files(volume, "VA", "md") == [] and _files(volume, "VA", "d") == []
+
+
+async def test_a_file_the_writer_will_never_rebuild_is_counted_by_its_reason_not_the_writers_answer(
+    pool: SharedArrowPool, lists: ProcessWorkers, volume: _Volume, copy: NightCopy, night_parts: dict[str, pa.Table]
+) -> None:
+    """Flips if a table whose unread file the writer will never rebuild (answered ``covered``) is counted in
+    ``CutUpdateCosts.cannot_advance`` by the free text its reason was carried in (``file_unread: covered``, the
+    writer's answer and its detail) rather than by the typed reason, ``file_unread``: the count is by reason, so a
+    second answer word, or detail after it, must never make a key of its own. The answer itself is kept typed beside it
+    (``MovedTable.answered``) and the text for the log (``CannotAdvance.why``)."""
+    await _full(volume.writer(), _spec("VA"), night_parts["VA"], volume.start)
+    odd = results_delta([("VA", _MOVED_GEO[0])])
+    odd.prefixes = ({"geo_id": str(_MOVED_GEO[1])},)
+    volume.commit(RESULTS_TABLE, odd)
+    asks = NamedAsks("covered")
+    done = await _unchanged(pool, lists, volume, copy, asks=asks)
+    assert done.write is not None and done.write.wrote is Wrote.CANNOT_ADVANCE
+    (stuck,) = done.write.cannot_advance
+    assert stuck.kind is CannotAdvanceKind.KEYS_UNKNOWN and stuck.reason is UnknownReason.FILE_UNREAD
+    assert stuck.why == f"{STOPPED_FILE_UNREAD}: covered"
+    assert done.write.costs.cannot_advance == {"file_unread": 1}, done.write.costs.cannot_advance
 
 
 # -- one read per set ------------------------------------------------------------------------------------------------

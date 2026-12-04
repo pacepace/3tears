@@ -89,9 +89,12 @@ from threetears.core.collections.moved_keys import (
     KeysVerdict,
     MovedKeys,
     MovedSource,
+    UnknownReason,
+    WaitReason,
     clears_of_cut,
     moved_keys,
 )
+from threetears.core.collections.recreate_answers import RecreateAnswer, RecreateOutcome
 
 _RACES: Final = "located"
 _BINS: Final = "bins"
@@ -996,14 +999,40 @@ async def test_the_writers_answer_to_a_named_ask_decides_between_cannot_advance_
         assert _counted("moved_keys_waits_total", reason=STOPPED_FILE_UNREAD) - waits_before == (0 if never else 1)
         assert _counted("moved_keys_unknown_total", reason=STOPPED_FILE_UNREAD) - unknown_before == (1 if never else 0)
         table = moved.tables[RESULTS_TABLE]
-        assert table.asked == answer
+        assert table.asked == answer and table.answered == RecreateAnswer(RecreateOutcome(answer))
+        assert table.reason is (UnknownReason.FILE_UNREAD if never else None)
         if never:
             assert table.verdict is KeysVerdict.UNKNOWN and table.why == f"{STOPPED_FILE_UNREAD}: {answer}"
             assert table.rows is None and table.stopped_by is None and table.recorded == log.head()
         else:
             assert table.verdict is KeysVerdict.KNOWN and table.why is None
-            assert table.stopped_by == lost and table.stopped_why == STOPPED_FILE_UNREAD
+            assert table.stopped_by == lost and table.stopped_why is WaitReason.FILE_UNREAD
             assert _keys(moved, RESULTS_TABLE, "VA") == [("VA", 1)]
+    finally:
+        _close(moved)
+
+
+async def test_a_named_ask_answered_in_words_this_version_does_not_know_is_asked_again_and_labelled_so(
+    pool: SharedArrowPool, lists: ProcessWorkers, tmp_path: Path
+) -> None:
+    """Flips if a writer's answer this version does not know (a newer writer's word, with detail after it) is
+    labelled in ``moved_keys_file_asks_total`` as anything but ``unrecognised`` (``other`` hid it among every other
+    word), is read as another word's outcome, or makes the table's keys unknown: it is asked again on the next pass,
+    the range stopped at its record, the answer's text whole for the log."""
+    root = tmp_path / "delta"
+    log = MovedLog()
+    start = log.add(RESULTS_TABLE, rows=[ChangedRow(ids=["x"])])
+    log.commit(RESULTS_TABLE, written_file(root, results_commit([("VA", 1)]), "v1"))
+    lost = log.commit(RESULTS_TABLE, f"{RESULTS_TABLE}/v2-lost.arrow")
+    answer = "rebuilt_elsewhere: by a newer writer"
+    asked_before = _counted("moved_keys_file_asks_total", answer="unrecognised")
+    moved = await _moved(pool, lists, log, root, [RESULTS], {RESULTS_TABLE: start}, asks=NamedAsks(answer))
+    try:
+        assert _counted("moved_keys_file_asks_total", answer="unrecognised") - asked_before == 1
+        table = moved.tables[RESULTS_TABLE]
+        assert table.answered == RecreateAnswer(RecreateOutcome.UNRECOGNISED, answer) and table.asked == answer
+        assert table.verdict is KeysVerdict.KNOWN and table.reason is None and table.why is None
+        assert table.stopped_by == lost and table.stopped_why is WaitReason.FILE_UNREAD
     finally:
         _close(moved)
 

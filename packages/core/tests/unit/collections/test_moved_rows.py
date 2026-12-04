@@ -27,11 +27,11 @@ from threetears.core.collections.delta_files import TableDelta
 from threetears.core.collections.epoch_change import RESET_REASON, ChangedRow
 from threetears.core.collections.file_sets import FileSetSpec, FileSetTable, SegmentRows
 from threetears.core.collections.schema_backed import BIGINT_TYPE, STRING_TYPE, Column, rail_arrow_types
-from threetears.core.collections.shared_copy import ROWS, ChangePage, SharedCopyBackend, ruled_schema
+from threetears.core.collections.shared_copy import ROWS, ChangePage, KeyedRefusal, SharedCopyBackend, ruled_schema
 from threetears.core.process_workers import ProcessWorkers
 from threetears.core.shared_arrow import Parts, SharedArrowPool, SharedArrowStore
 
-from threetears.core.collections.moved_keys import KeysVerdict, MovedKeys, moved_keys
+from threetears.core.collections.moved_keys import KeysVerdict, MovedKeys, UnknownReason, moved_keys
 from threetears.core.collections.moved_rows import CopyAt, MovedRows, RowsVerdict, TableCounts, moved_rows
 from threetears.core.collections.cut_update_costs import MeasuringPool
 
@@ -433,6 +433,7 @@ async def test_an_unknown_verdict_table_is_returned_untouched_as_one_that_cannot
     try:
         results = rows.tables[RESULTS_TABLE]
         assert results.verdict is RowsVerdict.CANNOT_ADVANCE and results.why == "reset"
+        assert results.reason is UnknownReason.RESET
         assert results.moved is moved.tables[RESULTS_TABLE]
         assert results.upserts is None and results.deletes is None and results.counts.keys_asked == 0
         assert rows.tables[LSF_TABLE].verdict is RowsVerdict.DELTA and rows.tables[LSF_TABLE].counts.taken == 1
@@ -462,6 +463,7 @@ async def test_a_part_not_marked_in_key_order_makes_its_table_one_that_cannot_ad
         results = rows.tables[RESULTS_TABLE]
         assert results.verdict is RowsVerdict.CANNOT_ADVANCE
         assert results.why is not None and "PartNotInKeyOrderError" in results.why
+        assert results.reason is KeyedRefusal.PART_NOT_IN_KEY_ORDER
         assert results.upserts is None and results.deletes is None and results.counts.taken == 0
         assert rows.tables[LSF_TABLE].verdict is RowsVerdict.DELTA and rows.tables[LSF_TABLE].counts.taken == 1
     finally:
@@ -497,6 +499,7 @@ async def test_a_table_not_in_its_rules_shape_cannot_advance_and_the_other_table
         results = rows.tables[RESULTS_TABLE]
         assert results.verdict is RowsVerdict.CANNOT_ADVANCE
         assert results.why is not None and results.why.startswith("MisshapenTableError: ")
+        assert results.reason is KeyedRefusal.MISSHAPEN_TABLE
         assert refused == 1, "the refusal was not counted once in moved_rows_cannot_advance_total"
         assert results.upserts is None and results.deletes is None, "never answered absent, never a delete"
         assert results.counts == TableCounts()
@@ -639,6 +642,7 @@ async def test_a_table_its_version_records_no_rule_for_cannot_advance_and_the_ot
         results = rows.tables[RESULTS_TABLE]
         assert results.verdict is RowsVerdict.CANNOT_ADVANCE
         assert results.why is not None and results.why.startswith("_UnrecordedRuleError: "), results.why
+        assert results.reason is KeyedRefusal.UNRECORDED_RULE
         assert results.upserts is None and results.deletes is None and results.counts == TableCounts()
         lsf = rows.tables[LSF_TABLE]
         assert lsf.verdict is RowsVerdict.DELTA and lsf.counts.taken == 1 and lsf.upserts is not None
