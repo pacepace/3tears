@@ -10,11 +10,15 @@ Only the serving process switches (:func:`use_system_pool_in_serving_process`, o
 :func:`use_system_pool_if_installed` where pyarrow is optional; every tool pod's boot calls it): worker processes started by spawn
 import pyarrow afresh and keep mimalloc, which is fastest for their short whole-batch work and is given back when the
 worker ends.
+
+A worker process tracing what its jobs allocate (a test's: ``process_workers.trace_job_allocations``) gives each job a
+pool of its own (:class:`JobArrowPool`), whose high-water mark is the job's share in Arrow.
 """
 
 from __future__ import annotations
 
 import time
+from typing import Any
 
 from threetears.observe import get_logger
 
@@ -25,7 +29,7 @@ try:
 except ImportError:  # NOSILENT: the snapshot extra is optional; both calls refuse without it, saying so
     _PYARROW = False
 
-__all__ = ["release_unused", "use_system_pool_if_installed", "use_system_pool_in_serving_process"]
+__all__ = ["JobArrowPool", "release_unused", "use_system_pool_if_installed", "use_system_pool_in_serving_process"]
 
 log = get_logger(__name__)
 
@@ -97,3 +101,48 @@ def release_unused() -> int:
         },
     )
     return allocated
+
+
+#: each job's own pool (:class:`JobArrowPool`), kept for the process's life: a buffer the job made frees through the
+#: pool that made it whenever it goes (after the job, in a later one, or never), an empty buffer too, so a pool let go
+#: before every such buffer is a use after free (a crash, seen: a proxy pool set as the default and let go). Only in a
+#: worker made to trace its jobs' allocations, which a test's pool is; one small object a job (57 bytes of Python
+#: wrapper, measured, and Arrow's few of its own), tens of jobs a test worker. A worker ends by ``os._exit``
+#: (multiprocessing's fork server), so no interpreter teardown drops this list first
+_KEPT_JOB_POOLS: list[Any] = []
+
+
+class JobArrowPool:
+    """Arrow's default memory pool for one job of a worker process: a pool of the job's own (``pa.proxy_memory_pool``
+    over the pool before it, every allocation passed through), made the default as the job starts, and the pool
+    before put back as it ends (:meth:`ended`), which answers the most the job had allocated through Arrow at once
+    (the proxy's own ``max_memory``, checked with pyarrow 25). One job at a time a process: the default pool is the
+    process's. Without pyarrow, nothing is set and the job allocated nothing through Arrow.
+
+    What it costs (2026-12-03, macOS, pyarrow 25): 1.00 to 1.07 times the CPU of a million-row sort and of 20,000 small
+    arrays, and the pool kept for the process's life (:data:`_KEPT_JOB_POOLS`), which is why only a worker tracing its
+    jobs' allocations makes one (``process_workers.trace_job_allocations``), never a production worker running jobs
+    for days.
+    """
+
+    __slots__ = ("_before", "_job")
+
+    def __init__(self) -> None:
+        self._before: Any = None
+        self._job: Any = None
+        if _PYARROW:
+            self._before = pa.default_memory_pool()
+            self._job = pa.proxy_memory_pool(self._before)
+            _KEPT_JOB_POOLS.append(self._job)
+            pa.set_memory_pool(self._job)
+
+    def ended(self) -> int:
+        """put the pool before back as the default, and answer the job's high-water mark.
+
+        :return: the most bytes the job had allocated through Arrow at once; 0 without pyarrow
+        :rtype: int
+        """
+        if self._job is None:
+            return 0
+        pa.set_memory_pool(self._before)
+        return int(self._job.max_memory())

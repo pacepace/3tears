@@ -21,6 +21,39 @@ uuid4's: the same shape and length (`<table>/owed-<32 hex>.arrow`), and nothing 
 
 **Consumers:** none.
 
+### core: change-cost tests bound a job's memory by the bytes it allocated, the same every run
+
+**Fixed:** the change-cost memory bounds (`threetears.core.testing.change_costs`) failed in 1 to 9% of runs on macOS.
+They asserted on the worker's physical footprint high-water, which moves by whole 16 KiB pages with the CPU cluster
+the job's thread runs on: the same 5-row keyed read added 0 to 377 KB. They now assert on a new figure,
+`JobCost.allocated_bytes`: the bytes the job allocated at its peak, counted by the allocators. Arrow's share comes from
+a pool of the job's own (`pa.proxy_memory_pool`, its `max_memory`). Python's and NumPy's share is `tracemalloc`'s peak,
+reset as the job starts. The same job on the same data in 150 fresh workers gave one value; the footprint gave six.
+
+- `ProcessWorkers(..., trace_allocations=False)` and `SharedArrowPool(..., trace_allocations=False)`: when True, each
+  worker starts `tracemalloc` as it starts (`process_workers.trace_job_allocations()`), and each job's cost carries
+  `allocated_bytes`. Otherwise it is None. A test's switch, never production's: `tracemalloc` cost 8.3 times the CPU
+  of a job making a million small strings (an Arrow sort: unchanged).
+- `JobCost.allocated_bytes: int | None = None`, a new last field. The cost crosses as a six-element tuple
+  (`PlainCost`).
+- `StageCosts.largest_allocated_bytes: int | None = None`, a new last field: the most any one of a stage's jobs
+  allocated.
+- `change_costs.allocated_bound(change) -> int`: the most a reading stage of a change may allocate at its peak.
+- `assert_costs_the_change` holds each reading stage's `largest_allocated_bytes` to 192 KiB + 16 × the change, and the
+  writer's to 384 KiB + 16 × the change, on every platform. Measured: a 5-row keyed read allocates 147,606 bytes, a
+  5-row write about 314,150, and reading the cut's whole part into memory 1,208,695, 6 times the 5-row bound. When a pool
+  does not trace, it fails and says to set `trace_allocations=True`. The macOS footprint is still reported
+  (`added_bytes`, the metrics); nothing asserts on it. Linux's resident bounds (2 parts for the reading stages,
+  512 KiB + 16 × the change for the writer) are asserted as before, beside the new ones.
+
+**Consumers:** the reports product's `tests/pod/test_update_files.py` and `tests/pod/test_no_l3_while_making.py` must
+make the pools the change costs measure with `trace_allocations=True`: the reading stages' `SharedArrowPool` (the
+`pool` fixture in both) and, in `test_update_files.py`, the writer's `ProcessWorkers` (the `writing` fixture). Until
+they do, `assert_costs_the_change` fails, saying so. The comment in `test_update_files.py` naming
+`change_costs._WRITE_FLOOR` now names `_WRITE_ALLOCATED_FLOOR`, and its measured macOS footprint figures may give way
+to the allocated ones. Their own `JobCost(...)` and `StageCosts(...)` literals are unchanged: both new fields default
+to None.
+
 ### core: a lost log's recovery reads nothing under a leftover file's copy-only drop
 
 **Fixed:** after a lost epoch log, the writer's recovery (decision 28) read every prefix a leftover delta file named

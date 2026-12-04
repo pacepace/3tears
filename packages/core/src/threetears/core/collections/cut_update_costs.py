@@ -24,6 +24,10 @@ raised, ``job_cost(error)``), and only read here. Per job:
   says ``MemoryMeasure.NOT_MEASURED`` and the bytes are None. Here such a job is counted
   (:attr:`StageCosts.memory_not_measured`) and left out of the largest figure, never added as 0: a stage none of
   whose jobs was measured has :attr:`StageCosts.largest_added_bytes` None.
+- Allocated memory: the bytes the job allocated at its peak, counted by the allocators (``JobCost.allocated_bytes``:
+  Arrow's pool for the job and ``tracemalloc``'s peak), the same for the same job every run: what a change-cost test
+  bounds a stage's memory by (``threetears.core.testing.change_costs``). Only from a pool made with
+  ``trace_allocations=True`` (a test's); None for a stage none of whose jobs traced it.
 
 **Per stage** (:class:`StageCosts`; the names are the modules that run their jobs). Every worker job a pass runs is
 in exactly one stage (``test_cut_updates``, the pool's own job count against the stages' sum):
@@ -128,12 +132,15 @@ class StageCosts:
         jobs whose memory was measured; None when none was (never 0 for "not measured")
     :ivar memory_not_measured: jobs whose memory 3tears reported as not measured (``MemoryMeasure.NOT_MEASURED``):
         counted here, left out of :attr:`largest_added_bytes`
+    :ivar largest_allocated_bytes: the most bytes any one of them allocated at its peak (``JobCost.allocated_bytes``),
+        over the jobs whose worker traced allocations; None when none did
     """
 
     jobs: int = 0
     cpu_seconds: float = 0.0
     largest_added_bytes: int | None = None
     memory_not_measured: int = 0
+    largest_allocated_bytes: int | None = None
 
     @classmethod
     def of(cls, costs: Sequence[JobCost]) -> StageCosts:
@@ -145,11 +152,13 @@ class StageCosts:
         :rtype: StageCosts
         """
         added = [cost.added_bytes for cost in costs if cost.added_bytes is not None]
+        allocated = [cost.allocated_bytes for cost in costs if cost.allocated_bytes is not None]
         return cls(
             jobs=len(costs),
             cpu_seconds=sum(cost.cpu_seconds for cost in costs),
             largest_added_bytes=max(added) if added else None,
             memory_not_measured=len(costs) - len(added),
+            largest_allocated_bytes=max(allocated) if allocated else None,
         )
 
 

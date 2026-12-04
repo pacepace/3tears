@@ -56,7 +56,42 @@ The peak is a high-water mark reset as the job starts, so it is this job's, neve
 The cost of measuring, per job, in the worker (:class:`JobMeter`, 10,000 runs each, 2026-12-03): Linux (a container,
 Python 3.14), the reset and two reads of ``/proc/self/status``, 18 microseconds; macOS, the reset and two
 ``proc_pid_rusage`` calls, 3 microseconds.
-The cost crosses as a five-element tuple of plain data in the job's own result message: no extra round trip.
+The cost crosses as a six-element tuple of plain data in the job's own result message: no extra round trip.
+
+**What a job allocated, exactly: for tests that bound a job's memory** (:attr:`JobCost.allocated_bytes`). The peaks
+above are the process's, by whole pages, and not repeatable on macOS: the footprint counts the pages the allocator
+hands a thread, and when the OS moves a job's thread to another CPU cluster mid-job the allocator hands it pages it
+never touched (measured 2026-12-03 on an M-series laptop: the same 5-row keyed read added 0 to 377 KB, 7 to 23 pages of
+16 KiB, with no difference in data or code; pinned to the efficiency cores, 155 runs of 155 were identical). A test
+bounding a job's memory asserts on the bytes the job allocated at its peak instead, counted by the allocators
+themselves, so the same job on the same data in a fresh worker gives the same number every run (measured 2026-12-03:
+150 fresh workers, one value, where the footprint of the same job took six):
+
+- Arrow's share: every Arrow allocation of the job goes through a pool of its own
+  (:class:`~threetears.core.arrow_pool.JobArrowPool`: ``pa.proxy_memory_pool`` over the worker's pool, set as Arrow's
+  default for the job and the worker's put back at its end), and its high-water mark (``max_memory``: the proxy's own,
+  checked with pyarrow 25) is the job's.
+- Python's and NumPy's share: ``tracemalloc``'s peak, reset as the job starts (``tracemalloc.reset_peak``), less what
+  it traced then. NumPy reports its buffers to ``tracemalloc``; zlib's state (``gzip``) comes from Python's allocator.
+- The figure is the two peaks added: never less than the most the job held at once, the two peaks maybe at different
+  moments. What it does not see: memory a native library takes from the system allocator itself (DuckDB's buffer
+  manager, a C extension's own ``malloc``), and pages of a mapped file read without a copy (the mapped part itself).
+- What still moves it is the job's own data: a name made of a ``uuid7`` (its random and clock-made integers differ
+  in size run to run: 446 to 550 bytes for three names) or a longer path moves it by those bytes. In the stages
+  ``testing.change_costs`` bounds, about a hundred bytes at most: over 40 runs, the moved keys' job 10,750 to 10,862
+  and the writer's 314,097 to 314,192 (each names files by ``uuid7``); the keyed read 147,606 every run but one, the
+  yardstick 58,088,460 every run.
+
+It is on only in a pool made with ``trace_allocations=True`` (:class:`ProcessWorkers`, and
+:class:`~threetears.core.shared_arrow.SharedArrowPool`), which starts ``tracemalloc`` in each worker as it starts
+(:func:`trace_job_allocations`); elsewhere it is None. Never in production: ``tracemalloc`` records every Python
+allocation, measured 2026-12-03 on macOS (Python 3.14) at 8.3 times the CPU of a job that makes a million small
+strings (an Arrow sort of a million rows: unchanged, 0.97 times). Arrow's pool for the job costs nothing measurable
+(1.00 to 1.07 times the CPU of a million-row sort and of 20,000 small arrays; the set-up and read, the type cache
+cleared, 4 microseconds a job), but it is not on alone either: it must be kept for the worker's life (a buffer the job
+made, even an empty one, frees through it whenever it goes, so a pool let go is a use after free: a crash, seen), one
+small object a job (57 bytes of Python wrapper and Arrow's few of its own), which a production worker running jobs
+for days would pile up; and Arrow's share alone, without Python's, bounds nothing.
 """
 
 from __future__ import annotations
@@ -69,12 +104,14 @@ import sys
 import threading
 import time
 import traceback
+import tracemalloc
 from collections.abc import Callable, Sequence
 from concurrent.futures import Future, ProcessPoolExecutor
 from concurrent.futures.process import BrokenProcessPool
 from dataclasses import dataclass
 from typing import Any, Final
 
+from threetears.core.arrow_pool import JobArrowPool
 from threetears.core.processes import start_pool_worker, start_worker_server
 from threetears.core.utils.cpu_quota import arrow_io_threads, effective_cpu_count
 from threetears.interfaces.errors import sendable_error
@@ -89,6 +126,7 @@ __all__ = [
     "job_cost",
     "job_costs",
     "meter_job_cost",
+    "trace_job_allocations",
     "with_job_cost",
     "with_job_costs",
 ]
@@ -140,8 +178,9 @@ class MemoryMeasure(enum.StrEnum):
 
 
 #: what a job's cost crosses the process as: cpu seconds, wall seconds, how its memory was measured, the bytes at its
-#: start and at its peak (None for not measured). Plain data (:func:`require_plain`)
-PlainCost = tuple[float, float, str, int | None, int | None]
+#: start and at its peak (None for not measured), and the bytes it allocated at its peak (None where its worker does
+#: not trace allocations). Plain data (:func:`require_plain`)
+PlainCost = tuple[float, float, str, int | None, int | None, int | None]
 
 
 @dataclass(frozen=True, slots=True)
@@ -154,6 +193,10 @@ class JobCost:
     :ivar memory: how the bytes were measured; :attr:`MemoryMeasure.NOT_MEASURED` with both bytes None
     :ivar start_bytes: the measure at the job's start (the high-water mark just reset: the memory held then)
     :ivar peak_bytes: the highest the measure reached while the job ran
+    :ivar allocated_bytes: the bytes the job allocated at its peak, counted by the allocators (Arrow's pool for the
+        job, and ``tracemalloc``'s peak less its start): the same for the same job every run, what a test bounds a
+        job's memory by (the module docstring says what it sees). None where the worker does not trace allocations
+        (a pool made without ``trace_allocations``, an inline job)
     """
 
     cpu_seconds: float
@@ -161,6 +204,7 @@ class JobCost:
     memory: MemoryMeasure
     start_bytes: int | None
     peak_bytes: int | None
+    allocated_bytes: int | None = None
 
     @property
     def added_bytes(self) -> int | None:
@@ -182,8 +226,15 @@ class JobCost:
         :return: the cost
         :rtype: JobCost
         """
-        cpu, wall, memory, start, peak = plain
-        return cls(cpu_seconds=cpu, wall_seconds=wall, memory=MemoryMeasure(memory), start_bytes=start, peak_bytes=peak)
+        cpu, wall, memory, start, peak, allocated = plain
+        return cls(
+            cpu_seconds=cpu,
+            wall_seconds=wall,
+            memory=MemoryMeasure(memory),
+            start_bytes=start,
+            peak_bytes=peak,
+            allocated_bytes=allocated,
+        )
 
 
 class _RusageInfoV4(ctypes.Structure):
@@ -346,15 +397,64 @@ def _high_water(memory: MemoryMeasure) -> int | None:
     return None
 
 
+def trace_job_allocations() -> None:
+    """trace what each job of this worker allocates (:attr:`JobCost.allocated_bytes`): ``tracemalloc`` started for the
+    process's life. A worker's start, in a pool made with ``trace_allocations=True``; a test's, never production's
+    (the module docstring says what it costs). Started already, it changes nothing.
+
+    :return: nothing
+    :rtype: None
+    """
+    if not tracemalloc.is_tracing():
+        tracemalloc.start()
+
+
+class _TracedAllocations:
+    """what one job allocates, counted by the allocators (the module docstring says how): set up just before the job,
+    read just after (:meth:`ended`), which puts the worker's Arrow pool back. One job at a time a process, so the
+    default Arrow pool and the traced peak it resets are the job's alone.
+    """
+
+    __slots__ = ("_arrow", "_python")
+
+    def __init__(self) -> None:
+        self._arrow = JobArrowPool()
+        # the interpreter's type cache holds a reference to each attribute name it caches, and drops one as another
+        # name takes its slot, by the names' addresses: a string made at import, held by the cache alone, was freed
+        # mid-job in some workers and not others, and the same job's figure moved by 45 to 110 bytes (measured
+        # 2026-12-03, 4 of 12 fresh processes). Cleared here (the C API's public ``PyType_ClearCache``), those strings
+        # go before the start is read: 16 of 16 the same to the byte
+        ctypes.pythonapi.PyType_ClearCache()
+        # last, so the set-up's own objects are in the start, not the job's peak
+        tracemalloc.reset_peak()
+        self._python = tracemalloc.get_traced_memory()[0]
+
+    def ended(self) -> int | None:
+        """the bytes the job allocated at its peak; the worker's Arrow pool put back whatever happens.
+
+        :return: bytes; None when tracing stopped during the job (the job stopped it)
+        :rtype: int | None
+        """
+        try:
+            traced = tracemalloc.is_tracing()
+            python_peak = tracemalloc.get_traced_memory()[1]
+        finally:
+            arrow_peak = self._arrow.ended()
+        if not traced:
+            return None
+        return arrow_peak + max(0, python_peak - self._python)
+
+
 class JobMeter:
     """a job's cost, measured in the process that runs it: started just before the job, ended just after
-    (:meth:`ended`). One job at a time a process: the high-water mark it resets is the process's.
+    (:meth:`ended`). One job at a time a process: the high-water mark it resets is the process's. In a worker that
+    traces allocations (:func:`trace_job_allocations`) it counts what the job allocated too.
 
     :param inline: the job runs on a thread of the serving process (``inline=True``): that thread's CPU, and no memory
     :ptype inline: bool
     """
 
-    __slots__ = ("_cpu", "_inline", "_memory", "_start", "_wall")
+    __slots__ = ("_allocations", "_cpu", "_inline", "_memory", "_start", "_wall")
 
     def __init__(self, *, inline: bool = False) -> None:
         self._inline = inline
@@ -362,6 +462,8 @@ class JobMeter:
             self._memory, self._start = MemoryMeasure.NOT_MEASURED, None
         else:
             self._memory, self._start = _reset_high_water()
+        # after the high-water reset and before the clocks: its set-up is in neither the job's figure nor its CPU
+        self._allocations = _TracedAllocations() if not inline and tracemalloc.is_tracing() else None
         self._cpu = time.thread_time() if inline else time.process_time()
         self._wall = time.perf_counter()
 
@@ -373,10 +475,11 @@ class JobMeter:
         """
         wall = time.perf_counter() - self._wall
         cpu = (time.thread_time() if self._inline else time.process_time()) - self._cpu
+        allocated = None if self._allocations is None else self._allocations.ended()
         peak = _high_water(self._memory)
         if peak is None:
-            return cpu, wall, MemoryMeasure.NOT_MEASURED.value, None, None
-        return cpu, wall, self._memory.value, self._start, peak
+            return cpu, wall, MemoryMeasure.NOT_MEASURED.value, None, None, allocated
+        return cpu, wall, self._memory.value, self._start, peak, allocated
 
 
 #: the attribute a job's error carries its cost on, in the serving process (:func:`with_job_cost`)
@@ -595,8 +698,10 @@ def _worker_start(
     io_threads: int,
     initializer: Callable[..., object] | None,
     initargs: tuple[Any, ...],
+    trace_allocations: bool = False,
 ) -> None:
-    """a worker's start: :func:`~threetears.core.processes.start_pool_worker`, then the pool's own initializer.
+    """a worker's start: :func:`~threetears.core.processes.start_pool_worker`, then allocation tracing where the pool
+    asks for it (:func:`trace_job_allocations`), then the pool's own initializer.
 
     :param serving: the serving process's pid
     :ptype serving: int
@@ -610,10 +715,14 @@ def _worker_start(
     :ptype initializer: Callable[..., object] | None
     :param initargs: its arguments
     :ptype initargs: tuple[Any, ...]
+    :param trace_allocations: trace what each job allocates (a test's pool)
+    :ptype trace_allocations: bool
     :return: nothing
     :rtype: None
     """
     start_pool_worker(serving, process_name, cpu_threads, io_threads)
+    if trace_allocations:
+        trace_job_allocations()
     if initializer is not None:
         initializer(*initargs)
 
@@ -655,6 +764,10 @@ class ProcessWorkers:
     :ptype initializer: Callable[..., object] | None
     :param initargs: the initializer's arguments: plain data
     :ptype initargs: tuple[Any, ...]
+    :param trace_allocations: each worker traces what its jobs allocate (:attr:`JobCost.allocated_bytes`), from its
+        start: a test's pool that bounds a job's memory, never production's (``tracemalloc``'s cost: the module
+        docstring)
+    :ptype trace_allocations: bool
     """
 
     def __init__(
@@ -666,12 +779,14 @@ class ProcessWorkers:
         private_bytes: int | None = None,
         initializer: Callable[..., object] | None = None,
         initargs: tuple[Any, ...] = (),
+        trace_allocations: bool = False,
     ) -> None:
         if workers < 1:
             raise ValueError("a pool needs a worker")
         require_plain(initargs, what=f"the initializer arguments of the {name!r} pool")
         self._initializer = initializer
         self._initargs = initargs
+        self._trace_allocations = trace_allocations
         self._workers = workers
         self._name = name
         self._process_name = process_name
@@ -865,6 +980,7 @@ class ProcessWorkers:
                         arrow_io_threads(cpus),
                         self._initializer,
                         self._initargs,
+                        self._trace_allocations,
                     ),
                 )
                 self._broken = False
