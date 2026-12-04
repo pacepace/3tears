@@ -15,6 +15,7 @@ from uuid import UUID, uuid4
 
 import pytest
 
+from threetears.core import frozen_state
 from threetears.core.collections.epoch_change import ChangedRow
 from threetears.core.collections.registry import CacheInvalidationMessage, CollectionRegistry
 from threetears.core.testing.keyed_statements import bound_values
@@ -517,10 +518,11 @@ def _counted(value: str, touches: _Touches) -> _Counted:
 _TOUCHES_A_TURN = 300_000
 
 
-async def test_no_turn_of_the_cold_build_touches_more_than_a_bounded_slice_of_rows() -> None:
+@pytest.mark.parametrize("found_by", [(), ("b",)])
+async def test_no_turn_of_the_cold_build_touches_more_than_a_bounded_slice_of_rows(found_by: tuple[str, ...]) -> None:
     """Flips if one turn of the event loop judges, hashes or compares more than a step's worth of the cold read's rows:
     the cold build of 30,000 rows must let the loop run between bounded steps (counted, not timed), and still hold
-    every row."""
+    every row. With a found-by column declared, its lookup is built in such steps too."""
     touches = _Touches()
     size = 30_000
 
@@ -528,7 +530,15 @@ async def test_no_turn_of_the_cold_build_touches_more_than_a_bounded_slice_of_ro
         touches.count += 1
         return bool(row["keep"])
 
-    standing = Standing(table="t", key=("a", "b"), key_types=("text", "text"), held=("keep",), member=member)
+    standing = Standing(
+        table="t",
+        key=("a", "b"),
+        key_types=("text", "text"),
+        held=("keep",),
+        member=member,
+        found_by=found_by,
+        found_by_types=("text",) * len(found_by),
+    )
     cold_rows = [
         {"a": _counted(f"c{n % 97:03d}", touches), "b": _counted(f"r{n:06d}", touches), "keep": True}
         for n in range(size)
@@ -725,3 +735,297 @@ async def test_holds_touches_a_path_of_the_set_not_its_every_row() -> None:
     for at_small, at_large in zip(small, large, strict=True):
         assert at_large < 500, f"touches at 10,000 rows (held, absent): {large}"
         assert at_large <= 3 * at_small, f"touches at 1,000 rows {small} against 10,000 rows {large}"
+
+
+def _owned() -> Standing:
+    """the agents, findable by their id (a key column) and their owner (a held column, NULL for some)."""
+    return Standing(
+        table=_TABLE,
+        key=("customer_id", "id"),
+        key_types=("uuid", "uuid"),
+        held=("is_deleted", "owner"),
+        member=lambda row: not row["is_deleted"],
+        found_by=("id", "owner"),
+        found_by_types=("uuid", "text"),
+    )
+
+
+def _owned_set(db: _FakeAgentsDb, calls: list[int] | None = None) -> StandingRows:
+    """a set of ``_owned`` over ``db``, its cold read every row's held columns (each call counted in ``calls``)."""
+
+    async def cold() -> list[dict[str, Any]]:
+        if calls is not None:
+            calls.append(1)
+        return [{column: row[column] for column in _owned().columns} for row in db.rows.values()]
+
+    return StandingRows(db, _owned(), cold=cold, generations=EpochGenerationReader(FakeNatsClient()), name="owned")
+
+
+def _owner_row(
+    customer: UUID, owner: str | None, *, agent: UUID | None = None, deleted: bool = False
+) -> dict[str, Any]:
+    return {"customer_id": customer, "id": agent or uuid4(), "is_deleted": deleted, "owner": owner, "name": "a"}
+
+
+def test_a_found_by_declaration_is_checked() -> None:
+    """Flips if a found-by column the set could not keep a lookup of is accepted: one it does not hold, one without its
+    own type (or of a type the set does not know), one named twice, or a key column declared as another type."""
+
+    def member(row: Mapping[str, Any]) -> bool:
+        return True
+
+    def declared(found_by: tuple[str, ...], found_by_types: tuple[str, ...]) -> Standing:
+        return Standing(
+            table="t",
+            key=("id",),
+            key_types=("uuid",),
+            held=("owner",),
+            member=member,
+            found_by=found_by,
+            found_by_types=found_by_types,
+        )
+
+    with pytest.raises(ValueError, match="one SQL type per found-by column"):
+        declared(("owner",), ())
+    with pytest.raises(ValueError, match="not among"):
+        declared(("owner",), ("jsonb",))
+    with pytest.raises(ValueError, match="neither key nor held"):
+        declared(("name",), ("text",))
+    with pytest.raises(ValueError, match="named twice"):
+        declared(("owner", "owner"), ("text", "text"))
+    with pytest.raises(ValueError, match="other than as keyed"):
+        declared(("id",), ("text",))
+    assert declared(("id", "owner"), ("uuid", "text")).found_by == ("id", "owner")
+
+
+async def test_found_by_answers_every_match_in_key_order() -> None:
+    """Flips if ``found_by`` misses a row of the value, answers one of another value, assumes one row a value (a second
+    with the same value answered alone, or raising), answers out of key order, answers a row that does not stand, or
+    finds a row whose column is NULL; or if a value no row has answers other than empty."""
+    customer, other = uuid4(), uuid4()
+    first, second, third = _owner_row(customer, "ann"), _owner_row(other, "ann"), _owner_row(customer, "bob")
+    unowned, gone = _owner_row(customer, None), _owner_row(customer, "ann", deleted=True)
+    db = _FakeAgentsDb([first, second, third, unowned, gone])
+    rows = _owned_set(db)
+
+    def key(row: Mapping[str, Any]) -> tuple[Any, ...]:
+        return (row["customer_id"], row["id"])
+
+    assert await rows.found_by("owner", "ann") == sorted([key(first), key(second)])
+    assert await rows.found_by("owner", "bob") == [key(third)]
+    assert await rows.found_by("owner", "nobody") == []
+    assert await rows.found_by("owner", "") == []
+    assert await rows.found_by("id", first["id"]) == [key(first)]
+    assert await rows.found_by("id", unowned["id"]) == [key(unowned)], "a NULL owner is no bar to its other lookups"
+    assert await rows.found_by("id", gone["id"]) == [], "a row that does not stand is not found"
+    # the same id under two customers: both are answered, in key order, and neither is an error
+    twin = _owner_row(other, "bob", agent=first["id"])
+    db.rows[key(twin)] = twin
+    rows.rows.on_row(_TABLE, _changed(twin))
+    await rows.settled()
+    assert await rows.found_by("id", first["id"]) == sorted([key(first), key(twin)])
+    assert await rows.held_row(key(twin)) == {
+        "customer_id": other,
+        "id": first["id"],
+        "is_deleted": False,
+        "owner": "bob",
+    }
+    assert await rows.held_row(key(gone)) is None
+    assert await rows.held_row((uuid4(), uuid4())) is None
+
+
+async def test_found_by_refuses_an_undeclared_column_or_a_value_of_another_type_before_reading_anything() -> None:
+    """Flips if ``found_by`` answers a column its Standing did not declare (by walking the held rows, or quietly
+    empty), answers a value of another type than its column's (the id's text for a UUID, None) quietly, or reads the
+    table cold first; or if ``held_row`` takes a key of another shape."""
+    db = _FakeAgentsDb([_owner_row(uuid4(), "ann")])
+    calls: list[int] = []
+    rows = _owned_set(db, calls)
+    customer, agent = next(iter(db.rows))
+    with pytest.raises(ValueError, match=r"declares found_by \('id', 'owner'\), never a walk; 'is_deleted'"):
+        await rows.found_by("is_deleted", False)
+    with pytest.raises(ValueError, match="never a walk"):
+        await rows.found_by("customer_id", customer)
+    for column, wrong in (("id", str(agent)), ("id", None), ("owner", None), ("owner", 1)):
+        with pytest.raises(ValueError, match=r"takes a value of its type"):
+            await rows.found_by(column, wrong)
+    with pytest.raises(ValueError, match=r"held_row\(\) takes the whole key"):
+        await rows.held_row((agent,))
+    assert calls == []
+    undeclared = _held_from(_standing(), [{"customer_id": customer, "id": agent, "is_deleted": False}])
+    with pytest.raises(ValueError, match=r"declares found_by \(\), never a walk"):
+        await undeclared.found_by("id", agent)
+
+
+async def test_a_held_value_of_another_type_than_declared_is_refused_and_nothing_is_replaced() -> None:
+    """Flips if a found-by column's held value of another type than declared is kept (a lookup of two types cannot be
+    ordered, and would answer neither), or if refusing it at a followed change leaves the held rows and the lookup
+    apart (the row held, its lookup entry not)."""
+    customer = uuid4()
+    kept = _owner_row(customer, "ann")
+    db = _FakeAgentsDb([kept])
+    rows = _owned_set(db)
+    assert await rows.found_by("owner", "ann") == [(customer, kept["id"])]
+    wrong = _owner_row(customer, 7)  # type: ignore[arg-type]  # the wrong type is the test
+    db.rows[(customer, wrong["id"])] = wrong
+    rows.rows.on_row(_TABLE, _changed(wrong))
+    await rows.settled()
+    with pytest.raises(ValueError, match="not a str"):
+        await rows.holds((customer, wrong["id"]))
+    del db.rows[(customer, wrong["id"])]
+    assert await rows.holds((customer, wrong["id"])) is False, "read again once it is gone, nothing held of it"
+    assert await rows.found_by("owner", "ann") == [(customer, kept["id"])]
+    cold_wrong = _owned_set(_FakeAgentsDb([_owner_row(customer, 7)]))  # type: ignore[arg-type]
+    with pytest.raises(ValueError, match="not a str"):
+        await cold_wrong.count()
+
+
+def _walked(held: Mapping[tuple[Any, ...], Mapping[str, Any]], column: str, value: Any) -> list[tuple[Any, ...]]:  # noqa: ANN401
+    """what ``found_by`` must answer, by a walk of every held row."""
+    return sorted(key for key, row in held.items() if row[column] == value)
+
+
+async def test_found_by_never_drifts_from_a_walk_of_the_held_rows() -> None:
+    """Flips if, after a long random mix of followed inserts, owner changes (to and from NULL), deletes, rows that
+    stop and start standing, failed reads read again, slices a load or a clear reaches and resets, any found-by answer
+    differs from a walk of ``held()``: the lookup is kept at each place the held rows are, from the row before and the
+    row after, or it drifts."""
+    pick = random.Random(966)
+    customers = [uuid4() for _ in range(4)]
+    owners: list[str | None] = ["ann", "bob", "cy", "dee", None]
+    db = _FakeAgentsDb([_owner_row(pick.choice(customers), pick.choice(owners)) for _ in range(40)])
+    rows = _owned_set(db)
+    assert await rows.count() == 40
+    ids_seen = {agent for _customer, agent in db.rows}
+    checked = 0
+    for step in range(1_500):
+        roll = pick.random()
+        if roll < 0.25 or not db.rows:
+            # an insert; now and then an id already seen under another customer
+            agent = pick.choice(sorted(ids_seen)) if pick.random() < 0.1 else uuid4()
+            row = _owner_row(pick.choice(customers), pick.choice(owners), agent=agent)
+            db.rows[(row["customer_id"], row["id"])] = row
+            ids_seen.add(agent)
+            rows.rows.on_row(_TABLE, _changed(row))
+        elif roll < 0.55:
+            key = pick.choice(sorted(db.rows))
+            db.rows[key]["owner"] = pick.choice(owners)
+            rows.rows.on_row(_TABLE, _changed(db.rows[key]))
+        elif roll < 0.68:
+            key = pick.choice(sorted(db.rows))
+            db.rows[key]["is_deleted"] = not db.rows[key]["is_deleted"]
+            rows.rows.on_row(_TABLE, _changed(db.rows[key]))
+        elif roll < 0.80:
+            key = pick.choice(sorted(db.rows))
+            gone = db.rows.pop(key)
+            rows.rows.on_row(_TABLE, _changed(gone))
+        elif roll < 0.86:
+            # a load reaches a customer's slice: several of its rows changed, unheard one by one
+            customer = pick.choice(customers)
+            for key in [key for key in sorted(db.rows) if key[0] == customer]:
+                if pick.random() < 0.5:
+                    db.rows[key]["owner"] = pick.choice(owners)
+                elif pick.random() < 0.3:
+                    del db.rows[key]
+            added = _owner_row(customer, pick.choice(owners))
+            db.rows[(customer, added["id"])] = added
+            ids_seen.add(added["id"])
+            rows.rows.on_partition(_TABLE, {"customer_id": str(customer)})
+        elif roll < 0.89:
+            # a reset: the table rewritten unheard, read cold at the next question
+            for key in sorted(db.rows):
+                db.rows[key]["owner"] = pick.choice(owners)
+            rows.on_table_dropped()
+        else:
+            # a change whose read fails: read again before the next answer
+            key = pick.choice(sorted(db.rows))
+            db.rows[key]["owner"] = pick.choice(owners)
+            db.fail_next = 1
+            rows.rows.on_row(_TABLE, _changed(db.rows[key]))
+        await rows.settled()
+        if step % 5 == 0:
+            held = await rows.held()
+            for owner in owners:
+                if owner is not None:
+                    assert await rows.found_by("owner", owner) == _walked(held, "owner", owner), f"step {step}"
+            for agent in sorted(ids_seen):
+                assert await rows.found_by("id", agent) == _walked(held, "id", agent), f"step {step}"
+            checked += 1
+    held = await rows.held()
+    assert held, "the mix ends with rows standing"
+    found = [key for owner in owners if owner is not None for key in await rows.found_by("owner", owner)]
+    assert sorted(found) == sorted(key for key, row in held.items() if row["owner"] is not None), (
+        "every row with an owner is found by it once, and none without"
+    )
+    assert checked == 300
+
+
+async def _found_by_touches(size: int) -> int:
+    """the value touches (hashes and comparisons) one ``found_by`` takes in a set of ``size`` rows each with its own
+    owner (text): of a value one row has."""
+    touches = _Touches()
+    standing = Standing(
+        table="t",
+        key=("a", "b"),
+        key_types=("text", "text"),
+        held=("o",),
+        member=lambda row: True,
+        found_by=("o",),
+        found_by_types=("text",),
+    )
+    cold_rows = [
+        {"a": f"c{n % 97:03d}", "b": f"r{n:06d}", "o": _counted(f"o{(n * 7919) % size:06d}", touches)}
+        for n in range(size)
+    ]
+    rows = _held_from(standing, cold_rows)
+    assert await rows.count() == size
+    probe = _counted(f"o{size // 2:06d}", touches)
+    touches.count = 0
+    assert len(await rows.found_by("o", probe)) == 1
+    return touches.count
+
+
+async def test_found_by_touches_a_path_of_its_lookup_not_every_held_row() -> None:
+    """Flips if ``found_by`` walks the held rows (as ``keys(where=row[column] == value)`` does): asked of sets of 1,000
+    and 10,000 rows for a value one row has, a range read of its lookup touches about log n values at both sizes
+    (counted, not timed), where a walk touches every row, ten times as many at the larger size."""
+    small, large = await _found_by_touches(1_000), await _found_by_touches(10_000)
+    assert large < 500, f"touches at 10,000 rows: {large}"
+    assert large <= 3 * small, f"touches at 1,000 rows {small} against 10,000 rows {large}"
+
+
+async def test_a_set_that_declares_no_found_by_column_builds_no_lookup(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Flips if a set whose Standing declares no found-by column pays for one: a second map built at its cold read, or
+    a second map changed at a followed change. One declared column costs one of each."""
+    built: list[int] = []
+    changed: list[int] = []
+    steps = frozen_state.sorted_map_steps
+    set_one = frozen_state.SortedMap.set
+
+    def counted_steps(*args: Any, **kwargs: Any) -> Any:  # noqa: ANN401
+        built.append(1)
+        return steps(*args, **kwargs)
+
+    def counted_set(self: Any, key: Any, value: Any) -> Any:  # noqa: ANN401
+        changed.append(1)
+        return set_one(self, key, value)
+
+    monkeypatch.setattr("threetears.epoch.standing_rows.sorted_map_steps", counted_steps)
+    monkeypatch.setattr(frozen_state.SortedMap, "set", counted_set)
+    for standing, maps in ((_standing(), 1), (_owned(), 3)):
+        customer = uuid4()
+        db = _FakeAgentsDb([_owner_row(customer, "ann")])
+
+        async def cold(db: _FakeAgentsDb = db) -> list[dict[str, Any]]:
+            return [dict(row) for row in db.rows.values()]
+
+        rows = StandingRows(db, standing, cold=cold, generations=EpochGenerationReader(FakeNatsClient()), name="n")
+        built.clear()
+        assert await rows.count() == 1
+        assert len(built) == maps, f"maps built at the cold read for {standing.found_by}"
+        added = _owner_row(customer, "bob")
+        db.rows[(customer, added["id"])] = added
+        changed.clear()
+        rows.rows.on_row(_TABLE, _changed(added))
+        await rows.settled()
+        assert len(changed) == maps, f"maps changed at a followed insert for {standing.found_by}"

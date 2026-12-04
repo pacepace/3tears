@@ -123,7 +123,20 @@ let go as `Standing.member` judges it. Ask it for `keys(where=...)`, `holds(key)
 (`read(columns, where=...)`). `holds(key)` answers whether one whole key stands with one
 lookup in the held map (log n): use it, never `count(where=...)` naming one key, which walks
 every held row. The key is a tuple in declared order (`(id,)` for a one-column key); a key of
-another shape or part type raises `ValueError`.
+another shape or part type raises `ValueError`. `held_row(key)` answers that one row's held
+columns (or None) by the same lookup, where `held()` copies every row.
+
+A set is found by a column other than its whole key only when its `Standing` declares that
+column up front: `found_by=("id",)` with its SQL type in `found_by_types=("uuid",)` (several
+columns may be declared, each kept as its own lookup). A declared column must be a key column
+(of its key type) or a held column; anything else raises `ValueError` when the `Standing` is
+built. `found_by(column, value)` then answers the whole keys of EVERY held row whose column
+has that value, in key order, and `[]` when none does: one value is never assumed to be one
+row's, and two rows sharing it are never an error. It is a range read of a second sorted map
+kept beside the held rows (log n, then one step a match), never a walk; a column the
+`Standing` did not declare raises `ValueError` rather than walking, and so does a value of
+another type (None included). A row whose column is NULL is not found by it. Each declared
+column costs about 90 bytes a held row; a set that declares none keeps no second map.
 A changed row whose read fails is read again before the next answer; a table's reset reads
 cold at the next question. A cold read taken before `follow()` is followed from its
 generation (`generations=`), as above.
@@ -132,7 +145,8 @@ generation (`generations=`), as above.
 active = StandingRows(
     pool,
     Standing(table="agents", key=("customer_id", "id"), key_types=("uuid", "uuid"),
-             held=("is_deleted", "status"), member=lambda row: not row["is_deleted"]),
+             held=("is_deleted", "status"), member=lambda row: not row["is_deleted"],
+             found_by=("id",), found_by_types=("uuid",)),
     cold=read_active_agents_cold,  # whole_read(kind="cold_start", ...) where it is written
     generations=EpochGenerationReader(nats),
     name="active-agents",
@@ -140,7 +154,10 @@ active = StandingRows(
 active.follow(registry, reader)
 ids = await active.keys(where=lambda row: row["status"] == "active")
 if await active.holds((customer_id, agent_id)):  # one lookup, never a walk
-    ...
+    row = await active.held_row((customer_id, agent_id))  # its held columns, or None
+keys = await active.found_by("id", agent_id)  # every (customer_id, id) with that id; [] when none
+is_agent = bool(keys)
+await active.found_by("status", "active")  # ValueError: "status" is not declared found_by
 ```
 
 A caller that acts on each row that starts or stops standing passes `on_change=`: an async
