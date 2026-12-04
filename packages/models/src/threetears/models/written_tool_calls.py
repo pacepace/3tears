@@ -52,7 +52,6 @@ from threetears.models.tool_name_validation import is_valid_tool_name
 from threetears.observe import get_logger
 
 __all__ = [
-    "MAX_WRITTEN_CALLS",
     "WRITTEN_CALL_OPENERS",
     "bound_tool_names",
     "has_written_tool_call",
@@ -70,7 +69,7 @@ _logger = get_logger(__name__)
 #: thousands until its output runs out (4357 copies of one call, in samhla on 2026-12-03, whose
 #: results then overflowed every later call's context); past this many, none is run and the caller
 #: asks the model again.
-MAX_WRITTEN_CALLS: Final = 64
+_MAX_WRITTEN_CALLS: Final = 64
 
 # ``<function=NAME>``: the name is any run of non-space, non-``>`` characters.
 _FUNCTION_OPEN_RE = re.compile(r"<\s*function\s*=\s*([^>\s]+)\s*>", re.IGNORECASE)
@@ -436,7 +435,7 @@ def resolved_written_calls(text: str, bound_names: Sequence[str]) -> list[ToolCa
     """The calls written in ``text``, each under its bound tool's name; ``None`` unless all resolve.
 
     A call written again with the same arguments is one call: a reply means each call once, and a
-    model repeating itself writes the same one over and over. More than :data:`MAX_WRITTEN_CALLS`
+    model repeating itself writes the same one over and over. More than 64 (``_MAX_WRITTEN_CALLS``)
     distinct calls is a runaway, not a plan: none is returned, so nothing runs.
 
     :param text: the model's reply text
@@ -444,7 +443,7 @@ def resolved_written_calls(text: str, bound_names: Sequence[str]) -> list[ToolCa
     :param bound_names: the names of the tools the call was made with
     :ptype bound_names: Sequence[str]
     :return: the calls, or ``None`` when there are none, any names a tool that was not bound, or
-        there are more than :data:`MAX_WRITTEN_CALLS`
+        there are more than 64 (``_MAX_WRITTEN_CALLS``)
     :rtype: list[ToolCall] | None
     """
     calls = parse_written_tool_calls(text)
@@ -466,10 +465,10 @@ def resolved_written_calls(text: str, bound_names: Sequence[str]) -> list[ToolCa
             "the model wrote the same tool call more than once; each runs once",
             extra={"extra_data": {"written": len(calls), "distinct": len(resolved)}},
         )
-    if len(resolved) > MAX_WRITTEN_CALLS:
+    if len(resolved) > _MAX_WRITTEN_CALLS:
         _logger.warning(
             "the model wrote more tool calls than one reply may run; none runs",
-            extra={"extra_data": {"distinct": len(resolved), "max": MAX_WRITTEN_CALLS}},
+            extra={"extra_data": {"distinct": len(resolved), "max": _MAX_WRITTEN_CALLS}},
         )
         return None
     return resolved

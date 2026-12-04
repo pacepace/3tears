@@ -15,7 +15,6 @@ from langchain_core.messages import AIMessage, AIMessageChunk
 from langchain_core.tools import tool
 
 from threetears.models.written_tool_calls import (
-    MAX_WRITTEN_CALLS,
     WRITTEN_CALL_OPENERS,
     bound_tool_names,
     has_written_tool_call,
@@ -396,6 +395,10 @@ class TestBracketedCalls:
         assert message.tool_calls and message.content == "I'm sending that to the dev agent now."
 
 
+#: the most distinct calls one reply may have run (the module's cap)
+_CAP = 64
+
+
 class TestARunawayReply:
     """samhla, 2026-12-03: a reply on the subscription route wrote one call 4357 times until its output
     ran out; every copy ran, and their results overflowed every later call's context."""
@@ -422,11 +425,11 @@ class TestARunawayReply:
         assert [c["args"] for c in calls] == [{"q": "ferry"}, {"q": "harbour"}]
 
     def test_past_the_cap_nothing_runs(self) -> None:
-        text = "".join(self._invoke("look_up", q=str(i)) for i in range(MAX_WRITTEN_CALLS + 1))
+        text = "".join(self._invoke("look_up", q=str(i)) for i in range(_CAP + 1))
         message = AIMessage(content=text)
         assert promote_written_tool_calls(message, ["look_up"]) == []
         assert message.tool_calls == [] and message.content == text, "left as written, for the caller to ask again"
 
     def test_at_the_cap_every_call_runs(self) -> None:
-        text = "".join(self._invoke("look_up", q=str(i)) for i in range(MAX_WRITTEN_CALLS))
-        assert len(promote_written_tool_calls(AIMessage(content=text), ["look_up"])) == MAX_WRITTEN_CALLS
+        text = "".join(self._invoke("look_up", q=str(i)) for i in range(_CAP))
+        assert len(promote_written_tool_calls(AIMessage(content=text), ["look_up"])) == _CAP

@@ -12,7 +12,7 @@ packages (bumped in lock-step).
 its output ran out, and `promote_written_tool_calls` made every copy a real call: samhla ran them all, and their
 results overflowed every later call's context window. `resolved_written_calls` (which every promotion reads) now
 runs a call written again with the same arguments once, and promotes nothing when one reply writes more than
-`MAX_WRITTEN_CALLS` (new, 64) distinct calls: the markup is left as written, so `WrittenToolCallMiddleware` asks the
+64 distinct calls: the markup is left as written, so `WrittenToolCallMiddleware` asks the
 model again. Both are logged at WARNING.
 
 **Consumers:** nothing to change.
