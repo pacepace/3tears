@@ -216,7 +216,7 @@ async def publish_first(shop: Shop, rows: pa.Table) -> None:
         await shop.writer.write_full(cut_spec(region), 0, {TABLE: part}, data_time=AT, reached={TABLE: token})
 
 
-async def one_pass(shop: Shop, positions: KvBucketLike, leases: KvBucketLike, rule: PartRule = RULE) -> SetUpdate:
+async def one_pass(shop: Shop, positions: KvBucketLike, leases: KvBucketLike) -> SetUpdate:
     """one pass over the whole set: what moved since the set's position, read once, written into the cuts it names."""
     version = shop.version()
     at = UpdatePass(
@@ -226,7 +226,7 @@ async def one_pass(shop: Shop, positions: KvBucketLike, leases: KvBucketLike, ru
         list_workers=shop.files,
         asks=shop.asks,
         sources=(SOURCE,),
-        copy=CopyAt(root=str(shop.store.root), version=version, rules={TABLE: rule}, schemas={TABLE: SCHEMA}),
+        copy=CopyAt(root=str(shop.store.root), version=version, rules=shop.copy.rules, schemas={TABLE: SCHEMA}),
         wanted={TABLE: shop.log.head()},
         data_time=AT,
     )
@@ -376,7 +376,7 @@ async def recover(shop: Shop, positions: KvBucketLike, leases: KvBucketLike) -> 
     changed = orders([("east", 9, 9, 90)])
     shop.log.commit(changed)
     await shop.copy.apply([ChangePage(ROWS, TABLE, changed)])
-    said(await one_pass(shop, positions, leases, rule=wrong))
+    # a pass reads each table by the rule its version recorded for its parts, never the rule it is handed
     said(await one_pass(shop, positions, leases))
 
     print("== recovery: a gap in the list")

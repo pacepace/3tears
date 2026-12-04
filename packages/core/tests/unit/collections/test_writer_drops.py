@@ -140,11 +140,12 @@ class _World:
     def at(
         self, applied: str | None, *, held: frozenset[str] = frozenset(), derived: bool = True
     ) -> Iterator[WriterCopy]:
-        """the copy's current version, leased, as the writer hands it in."""
+        """the copy's current version, leased, as the writer hands it in: with the backend's rules of the moment, as
+        the reports pod hands them (``followed_copy.writer_copy``)."""
         current = self.store.current
         assert current is not None
         with self.store.lease(current.name):
-            copy = CopyAt(root=str(self.store.root), version=current.name, rules=PART_RULES, schemas={})
+            copy = CopyAt(root=str(self.store.root), version=current.name, rules=self.backend.rules, schemas={})
             yield WriterCopy(copy=copy, applied=applied, held=held, derived=derived)
 
 
@@ -200,6 +201,22 @@ async def test_two_units_of_one_group_in_one_load_drop_the_older_in_the_same_com
     delta = LoadDelta(rows=[rows], copy_only_prefixes=named.copy_only_prefixes, copy_only_scope=named.copy_only_scope)
     assert list(delta.copy_only_prefixes) == [{"state": "GA", "run_id": 1, "office_key": "r"}]
     assert named.counts.groups == 1 and named.counts.units_named == 1
+
+
+async def test_a_table_the_backend_re_ruled_is_read_by_the_rule_its_version_recorded(world: _World) -> None:
+    """Flips if the drops' job reads the copy's table by the backend's rule of the moment (``CopyAt.rules``) and not
+    the rule its version's parts were cut by (``shared_copy.recorded_rule``): after ``use_rules`` tiers the table and
+    before any change re-cuts it, the read of the unit let go is refused (``MisshapenTableError``: a part a state read
+    as tiers) and the load cannot name its drops, where it must name the older run, read from the one part."""
+    await world.apply(_rows(("GA", 1, "r", "lsf a run 1", "2026-11-03T20:00:00Z")))
+    tiered = PartRule(TABLE, KEY, scope_column="state", run_column="run_id")
+    world.backend.use_rules({**PART_RULES, TABLE: tiered})
+    with world.at("inc:3") as copy:
+        assert copy.copy.rules[TABLE] == tiered, "the window: the backend tiers the table, the version does not"
+    writer = _writer(world, _Head("inc:3"))
+    named = await _named(writer, world, _rows(("GA", 2, "r", "lsf a run 2", "2026-11-03T21:00:00Z")), "inc:3")
+    assert _units(named) == [("GA", 1, "r")]
+    assert named.counts.unit_rows_read == 1 and named.counts.held_rows_read == 1
 
 
 async def test_a_unit_written_before_and_not_yet_applied_is_counted_from_the_note(world: _World) -> None:

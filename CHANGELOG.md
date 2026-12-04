@@ -6,6 +6,34 @@ packages (bumped in lock-step).
 
 ## Unreleased
 
+### core: a cut's moved rows and a writer's drops read each table by the rule its version recorded
+
+**Changed**: `moved_rows.moved_rows` and `WriterDrops.name` read each copy table by the rule the version recorded for
+its parts (`shared_copy.recorded_rule`), never `CopyAt.rules`, the backend's rule of the moment. A table the backend
+re-ruled (`use_rules`, its re-tiering) and not yet re-cut was read by the new rule against old-shaped parts and
+refused (`MisshapenTableError`): in a files pass the table could not advance; in a writer's drops the load failed. It
+is now read by its old rule until its next change re-cuts it.
+
+- Where: in the worker job, never the serving process. `moved_rows.cut_rows_job` (new, public so
+  `cut_update_costs.MeasuringPool` names its stage, `moved_rows`) reads the rules, then decides each table's key
+  coverage and trim by them and runs `shared_copy.keyed_reads_job` in the same job: still one job a cut. The drops'
+  job reads its two tables' rules the same way.
+- Cost: the version's manifest read once more and each table's columns file's footer (`<table>@.arrow`, the schema
+  alone, no row; about 1 KB) opened; no part read added. Counted tests unchanged (`test_moved_rows`,
+  `test_cut_updates`, `test_cut_update_costs`, `test_writer_drops`).
+- A table whose version records no rule (published whole, not by a copy's writer) cannot advance in a pass, its
+  refusal `_UnrecordedRuleError: ...` named in `CutTableRows.why` (`CannotAdvanceKind.COPY_REFUSED`); the cut's other
+  tables are read. In a writer's drops it is raised (a `LookupError`), as the copy lookup raises it.
+- `CopyAt` is unchanged (`CopyAt(root, version, rules, schemas, casts=EMPTY)`). `rules` is now read for one thing:
+  the locator column a pass files a cleared locator value by (`cut_updates.UpdatePass.sources`).
+
+**Consumers (reports):** no source change; keep passing `rules=core.rules` (`followed_copy.writer_copy`). A test that
+publishes a copy's tables with `SharedArrowStore.publish` (not through `SharedCopyBackend`) and reads them with
+`moved_rows` or the writer's drops must record each table's rule in its columns:
+`Parts(ruled_schema(<columns>, <the table's PartRule>), parts)` (`shared_copy.ruled_schema`). In reports that is
+`tests/pod/moved_fixtures.py`'s `NightCopy` (its `_order_said(...)` schemas for `_RESULTS`, `_LSF`, `_BINS`, `_RACES`,
+and any test publishing over it); without it those tables answer `CANNOT_ADVANCE` with `_UnrecordedRuleError`.
+
 ### docs: copies, delta files and file sets, for other teams
 
 **New** (docs and a sample only; no code changes): `docs/copies-and-file-sets.md` covers four tasks: publishing

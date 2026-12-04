@@ -87,10 +87,14 @@ async def publish_first(shop: Shop, rows: pa.Table) -> None:
 
 After each data change, run one pass over the whole set. Hold a lease on the copy's version while it runs. In a pod,
 `reader` is the epoch log reader (`threetears.epoch.generation.EpochGenerationReader`) and `asks` is
-`DeltaRecreateRequester`.
+`DeltaRecreateRequester`. The pass
+reads each table by the rule the version recorded for its parts (`shared_copy.recorded_rule`), never by
+`CopyAt.rules`: a table the copy's backend re-rules is read by its old rule until its next change re-cuts it.
+`CopyAt.rules` is the backend's rules of the moment (`SharedCopyBackend.rules`), read only for the column that places a
+cleared locator value in its scope's cut.
 
 ```python
-async def one_pass(shop: Shop, positions: KvBucketLike, leases: KvBucketLike, rule: PartRule = RULE) -> SetUpdate:
+async def one_pass(shop: Shop, positions: KvBucketLike, leases: KvBucketLike) -> SetUpdate:
     """one pass over the whole set: what moved since the set's position, read once, written into the cuts it names."""
     version = shop.version()
     at = UpdatePass(
@@ -100,7 +104,7 @@ async def one_pass(shop: Shop, positions: KvBucketLike, leases: KvBucketLike, ru
         list_workers=shop.files,
         asks=shop.asks,
         sources=(SOURCE,),
-        copy=CopyAt(root=str(shop.store.root), version=version, rules={TABLE: rule}, schemas={TABLE: SCHEMA}),
+        copy=CopyAt(root=str(shop.store.root), version=version, rules=shop.copy.rules, schemas={TABLE: SCHEMA}),
         wanted={TABLE: shop.log.head()},
         data_time=AT,
     )
@@ -280,8 +284,6 @@ cuts named: ['north']; changes read once: 1 delta file(s)
 == recovery: a part the keyed read refuses
 refused, never answered absent: MisshapenTableError for orders
 cuts named: ['east']; changes read once: 1 delta file(s)
-  east: a table cannot advance by its keys, 0 row(s) in 0 file(s), 0 copy part(s) read, 0 L3 request(s)
-  orders cannot advance: the copy refused the keyed read (MisshapenTableError); nothing written in its place
   east: written, 1 row(s) in 1 file(s), 1 copy part(s) read, 0 L3 request(s)
 == recovery: a gap in the list
 cannot advance: {'list_gap': 1}; cuts named: []

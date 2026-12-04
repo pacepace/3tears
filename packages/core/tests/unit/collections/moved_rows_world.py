@@ -19,7 +19,7 @@ from threetears.core.collections.delta_files import TableDelta
 from threetears.core.collections.moved_keys import MovedSource
 from threetears.core.collections.moved_rows import CopyAt
 from threetears.core.collections.schema_backed import BIGINT_TYPE, STRING_TYPE, Column, rail_arrow_types
-from threetears.core.collections.shared_copy import INDEX_PREFIXES
+from threetears.core.collections.shared_copy import INDEX_PREFIXES, ruled_schema
 from threetears.core.shared_arrow import Parts, SharedArrowStore
 
 from packages.core.tests.unit.collections.moved_keys_world import CUT_RULE, RESULTS_TABLE, SCOPE_COLUMN, UNSCOPED
@@ -100,6 +100,13 @@ def order_said(schema: pa.Schema, key: Sequence[str]) -> pa.Schema:
     return schema.with_metadata({KEY_ORDER_MARK: json.dumps(list(key)).encode()})
 
 
+def copy_columns(table: str) -> pa.Schema:
+    """a copy table's columns as the copy's writer publishes them: in key order and saying so, and recording the rule
+    its parts are cut by (``shared_copy.ruled_schema``), which a keyed read of the version reads it by."""
+    rule = PART_RULES[table]
+    return ruled_schema(order_said(SCHEMAS[table], rule.key), rule)
+
+
 def results_part(scope: str, geo: np.ndarray) -> pa.Table:
     count = len(geo)
     return pa.table(
@@ -153,13 +160,13 @@ class NightCopy:
         located = locator.located
         self.version = self.publish(
             {
-                RESULTS_TABLE: Parts(order_said(RESULTS_SCHEMA, PART_RULES[RESULTS_TABLE].key), dict(night)),
+                RESULTS_TABLE: Parts(copy_columns(RESULTS_TABLE), dict(night)),
                 LSF_TABLE: Parts(
-                    order_said(LSF_SCHEMA, PART_RULES[LSF_TABLE].key),
+                    copy_columns(LSF_TABLE),
                     {scope: key_ordered(lsf_part(scope), PART_RULES[LSF_TABLE].key) for scope in ("VA", "IL")},
                 ),
                 BINS_TABLE: Parts(
-                    order_said(BINS_SCHEMA, PART_RULES[BINS_TABLE].key),
+                    copy_columns(BINS_TABLE),
                     {
                         UNSCOPED: key_ordered(
                             pa.table(
@@ -175,7 +182,7 @@ class NightCopy:
                     },
                 ),
                 RACES_TABLE: Parts(
-                    order_said(RACES_SCHEMA, PART_RULES[RACES_TABLE].key),
+                    copy_columns(RACES_TABLE),
                     {scope: key_ordered(rows, PART_RULES[RACES_TABLE].key) for scope, rows in by_scope.items()},
                 ),
                 # the locator value-keyed table's locator, as the copy's writer holds it beside the table
