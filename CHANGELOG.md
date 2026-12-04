@@ -43,6 +43,7 @@ as strings, and never writes (no entry set or deleted, no `update`, no rebinding
 counts; a pick from any other mapping is judged by every entry, as before. A pick by a lookup function
 (`_settle_key(name)`) is not read; write the pick in the call. Nothing a consumer has becomes a finding that was not
 one: the change only narrows a pick by a declared value, and the rule's run over 3tears is unchanged.
+
 ### core: the writer's note records its own removals, so a removed unit outranks no load
 
 **Fixed** (the owner's ruling of 2026-12-03): `WriterDrops`' note held only the loads passed to `committed()`. A unit
