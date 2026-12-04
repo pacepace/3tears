@@ -10,6 +10,9 @@ on:
     # Found the first time a hotfix needed to reach main without shipping the
     # unreleased work sitting on develop.
     branches: [develop, main]
+    # ready_for_review on top of the default three: a draft runs nothing (the gate on `route` and
+    # `integration` below), so marking it ready is the event that runs the suite once.
+    types: [opened, synchronize, reopened, ready_for_review]
   # The merged develop head, not just the pre-merge PR ref. A PR check runs
   # against a throwaway merge ref whose SHA nobody keeps, so the commit that
   # actually lands on develop carries no status of its own. Stamping it here
@@ -43,7 +46,14 @@ jobs:
   #   (outcome `unreachable`: never a test failure, which fails CI on the pool's verdict).
   # A job's `if:` cannot read a secret, so `route` turns everything it decided into outputs.
   # docs/testing.md, "CI on the testament pool".
+  #
+  # A draft pull request runs no suite (owner ruling 2026-12-04): drafts are pushed to often, and one
+  # full run comes when the PR is marked ready for review (`ready_for_review` above). Skipping `route`
+  # skips `unit-pool` and `unit` with it; `check` still runs (`always()`) and goes RED on a draft, never
+  # skipped: a skipped job reads as success to a required context, and after "ready for review" that
+  # stale success would stand on the head commit until the new run's `check` starts, ~25 minutes later.
   route:
+    if: github.event_name != 'pull_request' || github.event.pull_request.draft == false
     runs-on: ubuntu-latest
     timeout-minutes: 10
     outputs:
@@ -288,8 +298,14 @@ jobs:
           TIMING: ${{ needs.unit-pool.outputs.timing }}
           TIMING_WHY: ${{ needs.unit-pool.outputs.timing_why }}
           TIMING_FALLBACK: ${{ needs.unit-pool.outputs.timing_fallback }}
+          # 'true' only on a draft pull request, which skips `route` (see its gate): red, with the way out
+          DRAFT: ${{ github.event.pull_request.draft }}
         run: |
           level=notice
+          if [ "${DRAFT:-}" = true ] && [ -z "$ROUTE" ]; then
+            echo "::error title=draft::a draft pull request runs no CI; mark it ready for review to run the suite once"
+            exit 1
+          fi
           case "$ROUTE" in
             true)
               if [ "$POOL_OUTCOME" = unreachable ]; then
@@ -430,6 +446,8 @@ jobs:
   # status and gates the release PR, and these need services `check` does not.
   # Folding them in would make every docs-only PR wait on a database.
   integration:
+    # no run on a draft pull request: one when it is marked ready for review (see `route`)
+    if: github.event_name != 'pull_request' || github.event.pull_request.draft == false
     runs-on: ubuntu-latest
     services:
       # Postgres only. NATS needs a command argument and is started in a step below.
