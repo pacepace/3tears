@@ -61,6 +61,8 @@ from typing import TYPE_CHECKING, Any, Final, Protocol
 
 from threetears.core.collections.delta_keep import KeepNewestUnits
 from threetears.core.collections.generation import split_generation_token
+from threetears.core.frozen_state import EMPTY, with_entry, without_entries
+from threetears.interfaces.errors import PicklesWhole
 from threetears.observe.metrics import gauge
 
 try:
@@ -134,7 +136,7 @@ class LogHead(Protocol):
         ...
 
 
-class ScopeNotReadyError(ValueError):
+class ScopeNotReadyError(PicklesWhole, ValueError):
     """a load's rows hold a scope its writer's copy is not ready for (:meth:`WriterDrops.ready` did not answer it):
     the drops of that scope cannot be named, so its rows are not loaded this round.
 
@@ -301,9 +303,11 @@ class WriterDrops:
         self._pool = pool
         self._head = head
         #: the scopes ready for this object's life (the module's "Takeover and restart")
-        self._ready: set[str] = set()
+        #: replaced whole on each change, never changed in place (``threetears.core.frozen_state``)
+        self._ready: frozenset[str] = frozenset()
         #: each commit of this writer its copy has not applied, by its token of the table
-        self._note: dict[str, _Noted] = {}
+        #: a read-only snapshot replaced whole on each change; its values are Arrow
+        self._note: Mapping[str, _Noted] = EMPTY
         #: the log's incarnation the note and the ready scopes are of; None before the first copy seen
         self._incarnation: str | None = None
         #: the log's head as it stood when this object first had a scope waiting (the takeover head), kept: read once
@@ -352,20 +356,21 @@ class WriterDrops:
         if self._incarnation is None:
             self._incarnation = incarnation
         if incarnation != self._incarnation:
-            self._note.clear()
-            self._ready.clear()
+            self._note = EMPTY
+            self._ready = frozenset()
             self._takeover = None
             self._incarnation = incarnation
             return
-        for token in list(self._note):
-            at = split_generation_token(token)
-            if (
-                at is not None
-                and at[0] == incarnation
-                and at[1] <= applied
-                and not self._note[token].scopes & copy.held
-            ):
-                del self._note[token]
+        applied_tokens = [
+            token
+            for token, noted in self._note.items()
+            if (at := split_generation_token(token)) is not None
+            and at[0] == incarnation
+            and at[1] <= applied
+            and not noted.scopes & copy.held
+        ]
+        if applied_tokens:
+            self._note = without_entries(self._note, applied_tokens)
 
     async def ready(self, copy: WriterCopy, scopes: Iterable[str]) -> frozenset[str]:
         """the scopes of ``scopes`` the copy is ready for: those whose drops :meth:`name` can name. A scope not ready
@@ -401,8 +406,8 @@ class WriterDrops:
                 _SKIPPED.labels(table=self._table, scope=scope).set(0 if ready else 1)
                 _BEHIND.labels(table=self._table, scope=scope).set(behind)
                 if ready:
-                    self._ready.add(scope)
-        return asked & frozenset(self._ready)
+                    self._ready = self._ready | {scope}
+        return asked & self._ready
 
     async def name(self, rows: Any, copy: WriterCopy) -> NamedDrops:
         """the units the rule lets go once ``rows`` are written: read from the copy by key prefix, beside the note and
@@ -477,7 +482,7 @@ class WriterDrops:
             raise ValueError(f"{self._table}: a commit's token is incarnation:sequence, not {token!r}")
         if self._incarnation is None:
             self._incarnation = at[0]
-        self._note[token] = _Noted(units=named.units, drops=named.drops, scopes=named.scopes)
+        self._note = with_entry(self._note, token, _Noted(units=named.units, drops=named.drops, scopes=named.scopes))
 
 
 # -- in a worker --------------------------------------------------------------------------------------------------------
