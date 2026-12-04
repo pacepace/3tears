@@ -106,7 +106,8 @@ try:
         rows_not_named,
     )
     from threetears.core.collections.keep_units import held_units_of, units_let_go
-    from threetears.core.collections.shared_copy import keyed_version_prefix_rows
+    from threetears.core.collections.shared_copy import keyed_version_prefix_rows, recorded_rule
+    from threetears.core.shared_arrow import version_files
 
     _PYARROW = True
 except ImportError:  # NOSILENT: the arrow extra is optional; every call refuses without it, saying so
@@ -198,7 +199,8 @@ class ScopeNotReadyError(PicklesWhole, ValueError):
 class WriterCopy:
     """the writer's copy as one call reads it: a version, leased by the caller for the call, and where it stands.
 
-    :ivar copy: the version (``CopyAt``: its store's root, the version, each table's part rule)
+    :ivar copy: the version (``CopyAt``: its store's root and the version; each table is read by the rule the version
+        recorded for its parts, never ``CopyAt.rules``)
     :ivar applied: the copy's mark of the table in that version (the token it has applied through); None for none
     :ivar held: the scopes the copy's label holds at an older epoch than its mark: a ``PartialStamp``'s ``held``, a
         settled stamp's ``pending``
@@ -539,8 +541,8 @@ class WriterDrops:
             copy.copy.root,
             copy.copy.version,
             self._rule.plain(),
-            copy.copy.rules[self._held],
-            copy.copy.rules[self._table],
+            self._held,
+            self._table,
             self._scope,
             len(order),
             read=False,
@@ -716,9 +718,9 @@ def _joined(noted: Any, more: Any) -> Any:
 # -- in a worker --------------------------------------------------------------------------------------------------------
 
 
-def _held_of(root: str, version: str, rule: PartRule, groups: Any) -> tuple[Any, int, int]:
+def _held_of(root: str, version: str, rule: PartRule, groups: Any, files: Mapping[str, Any]) -> tuple[Any, int, int]:
     """the held units of ``groups`` (key prefixes of the held-units table), and the rows and parts the read touched."""
-    read = keyed_version_prefix_rows(root, version, rule, groups)
+    read = keyed_version_prefix_rows(root, version, rule, groups, files=files)
     return read.rows.combine_chunks(), read.counts.taken, read.counts.parts_mapped
 
 
@@ -793,8 +795,8 @@ def let_go_job(
     root: str,
     version: str,
     plain: tuple[Any, ...],
-    held_rule: PartRule,
-    table_rule: PartRule,
+    held_table: str,
+    table: str,
     scope: tuple[str, str],
     notes: int,
 ) -> _Answer:
@@ -815,10 +817,10 @@ def let_go_job(
     :ptype version: str
     :param plain: the rule (``KeepNewestUnits.plain``)
     :ptype plain: tuple
-    :param held_rule: the held-units table's part rule
-    :ptype held_rule: PartRule
-    :param table_rule: the table's part rule
-    :ptype table_rule: PartRule
+    :param held_table: the held-units table, read by the rule ``version`` recorded for its parts
+    :ptype held_table: str
+    :param table: the table, read by the rule ``version`` recorded for its parts
+    :ptype table: str
     :param scope: the table's scope column and its scopes' prefix
     :ptype scope: tuple[str, str]
     :param notes: how many pending commits are handed
@@ -826,6 +828,8 @@ def let_go_job(
     :return: the drops as prefixes, the scopes, the counts
     :rtype: _Answer
     :raises ValueError: when the job is handed no rows or given no result slot
+    :raises LookupError: when the version holds either table in no parts, or records no rule for it
+        (``shared_copy.recorded_rule``)
     """
     _require_arrow()
     if context.tables is None or _ROWS not in context.tables.tables or context.result is None:
@@ -838,14 +842,19 @@ def let_go_job(
     column, prefix = scope
     units = held_units_of(rule, rows)
     groups = distinct_keys(units, rule.group)
-    held, held_rows, held_parts = _held_of(root, version, held_rule, groups)
+    # each table read by the rule its version's parts were cut by (the version's manifest once, each table's columns
+    # file's footer, no part), never the copy's backend's rule of the moment, which a re-rule puts ahead of the parts
+    # until the table's next change re-cuts them (``shared_copy.recorded_rule``, 2026-12-03)
+    files = version_files(root, version)
+    held_rule, table_rule = recorded_rule(files, held_table), recorded_rule(files, table)
+    held, held_rows, held_parts = _held_of(root, version, held_rule, groups, files)
     combined, noted, taken = _decided(rule, column, held, pending, groups, replaced)
     gone = units_let_go(rule, combined, units)
     unit_rows = unit_parts = 0
     if gone.num_rows:
         # a unit let go may lie in a group the load does not write, which may keep it: its groups found from its rows in
         # the copy (by its key prefix) and in the note, any not read yet read, and the decision made again over them
-        found = keyed_version_prefix_rows(root, version, table_rule, gone)
+        found = keyed_version_prefix_rows(root, version, table_rule, gone, files=files)
         unit_rows, unit_parts = found.counts.taken, found.counts.parts_mapped
         theirs = [distinct_keys(held_units_of(rule, found.rows.combine_chunks()), rule.group)]
         for _, _, noted_units, _ in pending:
@@ -856,7 +865,7 @@ def let_go_job(
         others = distinct_keys(pa.concat_tables([each.cast(groups.schema) for each in theirs]), rule.group)
         others = others.take(rows_not_named(others, groups, rule.group))
         if others.num_rows:
-            more, more_rows, more_parts = _held_of(root, version, held_rule, others)
+            more, more_rows, more_parts = _held_of(root, version, held_rule, others, files)
             held_rows, held_parts = held_rows + more_rows, held_parts + more_parts
             every = pa.concat_tables([groups, others])
             combined, noted, taken = _decided(

@@ -7,7 +7,7 @@ set, so the values are the copy's, which has folded them. Whether a key is an up
 holds it, never the delta file's flag (a recreated file's flags are L3's at recreate time): found, an upsert; absent,
 a delete.
 
-**The one read of the copy** is the keyed read in a worker (``shared_copy.keyed_reads_job``, over
+**The one read of the copy** is the keyed read in a worker (:func:`cut_rows_job`, over ``shared_copy.keyed_reads_job``,
 ``keyed_version_rows`` and ``keyed_parts.keyed_rows``), ONE job for the cut's tables: each key's part is named from
 the key itself, only those parts are mapped, each is searched by binary search over its key columns, and only the
 columns the file-set table holds are taken. Each table is one ``KeyedRead`` (two for a scope's cut taking every-scope
@@ -15,6 +15,12 @@ deletes too); its keys are the moved keys' own tables of the cut (``MovedTable.n
 (``MappedSegment.lend``): the serving process copies none of them. The cut's rows come back in the job's result and
 are lent to the file-set writer from there (``file_sets.SegmentRows``). Its cost is counted per table, never timed:
 keys asked, parts mapped, key values compared, rows taken, rows emitted.
+
+**Each table is read by the rule its version recorded** for its parts (``shared_copy.recorded_rule``, read in the
+worker: the version's manifest once and each table's columns file footer, no part), never the copy's backend's rule of
+the moment (``CopyAt.rules``), which is ahead of the parts between a re-rule and the table's next change. The key
+coverage and whether the read's answer is the cut's as it stands are decided by that rule, in the same worker
+(:func:`_reads_of`). A table whose version records no rule cannot advance, the refusal named.
 
 **Around the read**: a part the read refuses (``PartNotInKeyOrderError``) or a table not in the shape its rule names
 (``MisshapenTableError``) makes that table one that cannot advance by its keys (:attr:`RowsVerdict.CANNOT_ADVANCE`),
@@ -66,13 +72,17 @@ from threetears.core.collections.copy_parts import PartRule
 from threetears.core.collections.file_sets import FileSetSpec, SegmentRows
 from threetears.core.collections.shared_copy import (
     KEYED_READ_TABLES,
+    KeyedAnswer,
     KeyedRead,
     KeyedReads,
     KeyedStep,
+    file_name,
     keyed_reads_job,
+    recorded_rule,
 )
 from threetears.core.frozen_state import EMPTY
-from threetears.core.shared_arrow import MappedSegment
+from threetears.core.shared_arrow import JobContext, MappedSegment, SegmentTables, version_files
+from threetears.interfaces.errors import sendable_error
 from threetears.observe import get_logger
 
 from threetears.core.collections.moved_keys import (
@@ -93,6 +103,7 @@ __all__ = [
     "MovedRows",
     "RowsVerdict",
     "TableCounts",
+    "cut_rows_job",
     "cut_rows_step",
     "moved_rows",
 ]
@@ -151,7 +162,11 @@ class CopyAt:
 
     :ivar root: the copy's store's directory
     :ivar version: the version, leased by the caller
-    :ivar rules: each copy table's parts (``SharedCopyBackend.rules``)
+    :ivar rules: each copy table's rule as the copy's backend holds it now (``SharedCopyBackend.rules``), read for one
+        thing alone: which key column of a table keyed without its scope names one scope (``PartRule.locator``), the
+        column a pass files a cleared locator value by (``cut_updates.UpdatePass.sources``). **Never what a part is
+        read by**: a read of the version takes the rule the version recorded for the table's parts
+        (``shared_copy.recorded_rule``), which the backend's may be ahead of until the table's next change re-cuts it
     :ivar schemas: each copy table's columns
     :ivar casts: per table, each key column's SQL type, for a column the copy holds as text compared by value
         (``keyed_parts.keyed_rows``' ``casts``); none for most
@@ -352,23 +367,35 @@ class _StepTable:
 
 @dataclass(frozen=True, slots=True)
 class _TablePlan:
-    """one table's lookup, held in the serving process: the cut's keys' tables in the moved keys' result (lent to the
-    read where they are, never copied), and what the read is asked.
+    """one table's lookup as the serving process asks it (a job argument, pickled to the worker: names and schemas, no
+    rows): the cut's keys' tables in the moved keys' result (lent to the read where they are, never copied), and what
+    the read is asked. Its rule is not here: the worker reads it from the version read (:func:`_reads_of`).
 
     :ivar table: the table
+    :ivar named: what its answer's tables are named after in the job's result (:attr:`_StepTable.named`)
+    :ivar reads: its reads' names, one a table of :attr:`keys`
     :ivar keys: the moved keys' tables the cut takes (``MovedTable.names_of_cut``)
-    :ivar rule: its parts in the copy
+    :ivar key: the file-set table's key
+    :ivar scope_column: the column a found row's scope is read from, to keep a row the copy holds in another cut out
+        of this one; None when every row found is the cut's (a cut taking every key, a shared table)
+    :ivar unscoped: the cut a row of no scope is the cut of (``CutRule.unscoped``)
     :ivar schema: the file-set table's schema: the columns asked of the copy, in order, and their types
+    :ivar keys_schema: the moved keys' schema
+    :ivar copy_schema: the copy table's columns (``CopyAt.schemas``)
     :ivar casts: each key column's SQL type, as ``keyed_rows`` takes them
-    :ivar trim: what the read's answer needs before it is the cut's; None when it is the cut's as 3tears writes it
     """
 
     table: str
+    named: str
+    reads: tuple[str, ...]
     keys: tuple[str, ...]
-    rule: PartRule
+    key: tuple[str, ...]
+    scope_column: str | None
+    unscoped: str
     schema: pa.Schema
+    keys_schema: pa.Schema
+    copy_schema: pa.Schema
     casts: tuple[tuple[str, str], ...]
-    trim: _Trim | None
 
 
 @dataclass(frozen=True, slots=True)
@@ -459,6 +486,112 @@ def cut_rows_step(tables: Mapping[str, pa.Table], cut: str, wanted: tuple[_StepT
         if absent.num_rows:
             answered[f"{table.named}{_DELETES}"] = absent
     return answered
+
+
+def _reads_of(plan: _TablePlan, rule: PartRule) -> tuple[list[KeyedRead], _StepTable]:
+    """one table's reads and the step's word on them, by ``rule``: the rule the version's parts of it were cut by.
+    Over the plan's names and schemas alone: no key is visited here.
+
+    :raises ValueError: when the copy's key for the table lacks a column of the file-set table's key (a definition the
+        copy does not match: raised, never answered as a table that cannot advance)
+    """
+    missing = sorted(set(plan.key) - set(rule.key))
+    if missing:
+        raise ValueError(f"{plan.table}: the copy keys it by {list(rule.key)}, without {missing} of its key")
+    # a table keyed without its scope: a found row may be held under another scope (a delete here), and a key may be
+    # filed twice (under its scope and as a delete naming none, ``moved_keys.EVERY_SCOPE_CUT``; or under two scopes, for
+    # a cut taking every key)
+    unkeyed_state = rule.scope_column is not None and rule.scope_column not in rule.key
+    copy_key = pa.schema([plan.copy_schema.field(column) for column in rule.key])
+    as_is = (
+        not unkeyed_state
+        and (plan.scope_column is None or plan.scope_column in rule.key)
+        and plan.key == tuple(rule.key)
+        and pa.schema([plan.keys_schema.field(column) for column in rule.key]).equals(copy_key)
+    )
+    trim = (
+        None
+        if as_is
+        else _Trim(
+            schema=plan.schema,
+            key=plan.key,
+            asked=tuple(rule.key),
+            scope_column=plan.scope_column,
+            unscoped=plan.unscoped,
+        )
+    )
+    reads = [
+        KeyedRead(
+            name=read,
+            rule=rule,
+            keys=given,
+            columns=tuple(plan.schema.names),
+            casts=plan.casts,
+            key_columns=tuple(rule.key),
+        )
+        for read, given in zip(plan.reads, plan.keys, strict=True)
+    ]
+    return reads, _StepTable(named=plan.named, reads=plan.reads, trim=trim)
+
+
+def cut_rows_job(
+    context: JobContext,
+    root: str,
+    version: str,
+    plans: tuple[_TablePlan, ...],
+    lent: tuple[SegmentTables, ...],
+    cut: str,
+) -> KeyedReads:
+    """the cut's tables read from the copy in a worker (:func:`moved_rows`' one job, run by it on the pod's pool; public
+    so a pool measuring a files update names its stage, ``cut_update_costs``): each table's rule the one ``version``
+    recorded for its parts (``shared_copy.recorded_rule``), never the copy's backend's rule of the moment, then 3tears'
+    many-table keyed read (``keyed_reads_job``) by it, the cut's trim its step (:func:`cut_rows_step`).
+
+    **Why the version's rule** (2026-12-03): the backend changes a table's rule (``SharedCopyBackend.use_rules``, its
+    re-tiering) before the next change to the table re-cuts its parts; a read by the rule of the moment found parts of
+    another shape and the table could not advance (``MisshapenTableError``), the change that would re-cut it read the
+    same way. **Its cost**: the version's manifest read once (``shared_arrow.version_files``) and, a table, its columns
+    file's footer (``{table}@.arrow``: the table's schema, no row), no part mapped. A table whose version records no rule
+    (published whole, not by a copy's writer) is that table's refusal, the copy lookup's own
+    (``shared_copy._UnrecordedRuleError``, a ``LookupError``), the cut's other tables read on.
+
+    :param context: the job's result slot (the keys are lent, ``lent``)
+    :ptype context: JobContext
+    :param root: the copy's store's directory
+    :ptype root: str
+    :param version: the version, leased by the caller
+    :ptype version: str
+    :param plans: the cut's tables, as the serving process asks them
+    :ptype plans: tuple[_TablePlan, ...]
+    :param lent: the moved keys' result's tables the reads ask by, lent (``MappedSegment.lend``)
+    :ptype lent: tuple[SegmentTables, ...]
+    :param cut: the cut
+    :ptype cut: str
+    :return: each read's answer (a refused table's reads answered refused), and the step's counts
+    :rtype: KeyedReads
+    :raises LookupError: for a table the version does not hold in parts
+    :raises ValueError: when the copy's key for a table lacks a column of its file-set key
+    """
+    files = version_files(root, version)
+    reads: list[KeyedRead] = []
+    wanted: list[_StepTable] = []
+    refused: list[KeyedAnswer] = []
+    for plan in plans:
+        try:
+            rule = recorded_rule(files, plan.table)
+        except LookupError as unread:
+            if file_name(plan.table, "") not in files:
+                raise
+            # NOSILENT: the table's verdict, its refusal named to the caller; the cut's other tables read on
+            refused.extend(KeyedAnswer(read, None, refused=sendable_error(unread)) for read in plan.reads)
+            continue
+        asked, step = _reads_of(plan, rule)
+        reads.extend(asked)
+        wanted.append(step)
+    if not reads:
+        return KeyedReads(tuple(refused))
+    done = keyed_reads_job(context, root, version, tuple(reads), lent, KeyedStep.of(cut_rows_step, cut, tuple(wanted)))
+    return KeyedReads((*done.answers, *refused), done.step)
 
 
 # -- the serving process's half: what to look up, and the answer mapped back ------------------------------------------
@@ -564,53 +697,27 @@ def _prefixes_of(held: MovedTable, cut: str, every: bool) -> tuple[pa.Table | No
 
 
 def _plan(
-    definition: _Declared, moved: MovedTable, copy: CopyAt, schema: pa.Schema, cut: str, every: bool
+    definition: _Declared, moved: MovedTable, copy: CopyAt, schema: pa.Schema, cut: str, every: bool, named: str
 ) -> _TablePlan | None:
     """one table's lookup; None when no key of the table moved in the cut (nothing to read). Over the cut counts and
-    the keys' schemas alone: no key is visited here.
-
-    :raises ValueError: when the copy's key for the table lacks a column of the definition's key (a definition the
-        copy does not match: raised, never answered as a table that cannot advance)
-    """
-    rule = copy.rules[definition.table]
-    missing = sorted(set(definition.key) - set(rule.key))
-    if missing:
-        raise ValueError(f"{definition.table}: the copy keys it by {list(rule.key)}, without {missing} of its key")
+    the keys' schemas alone: no key is visited here, and no rule: the worker reads the rule the version's parts were
+    cut by (:func:`cut_rows_job`), and decides the read and its trim by it (:func:`_reads_of`)."""
     assert moved.rows is not None and moved.cut_counts is not None, "a table looked up has moved keys"
     filed = moved.names_of_cut(cut, every=every)
     if not filed:
         return None
-    scope = None if every or definition.shared else definition.scope_column
-    # a table keyed without its scope: a found row may be held under another scope (a delete here), and a key may be
-    # filed twice (under its scope and as a delete naming none, ``moved_keys.EVERY_SCOPE_CUT``; or under two scopes, for
-    # a cut taking every key)
-    unkeyed_state = rule.scope_column is not None and rule.scope_column not in rule.key
-    copy_key = pa.schema([copy.schemas[definition.table].field(column) for column in rule.key])
-    keys_schema = moved.rows.schema
-    as_is = (
-        not unkeyed_state
-        and (scope is None or scope in rule.key)
-        and tuple(definition.key) == tuple(rule.key)
-        and pa.schema([keys_schema.field(column) for column in rule.key]).equals(copy_key)
-    )
-    trim = (
-        None
-        if as_is
-        else _Trim(
-            schema=schema,
-            key=tuple(definition.key),
-            asked=tuple(rule.key),
-            scope_column=scope,
-            unscoped=moved.source.cuts.unscoped,
-        )
-    )
     return _TablePlan(
         table=definition.table,
+        named=named,
+        reads=tuple(f"{named}k{piece}" for piece in range(len(filed))),
         keys=filed,
-        rule=rule,
+        key=tuple(definition.key),
+        scope_column=None if every or definition.shared else definition.scope_column,
+        unscoped=moved.source.cuts.unscoped,
         schema=schema,
+        keys_schema=moved.rows.schema,
+        copy_schema=copy.schemas[definition.table],
         casts=tuple(sorted(copy.casts.get(definition.table, EMPTY).items())),
-        trim=trim,
     )
 
 
@@ -626,10 +733,11 @@ def _refusal(refused: BaseException) -> str:
 async def _looked_up(
     pool: JobPool, copy: CopyAt, cut: str, plans: Sequence[_TablePlan], keys: MappedSegment
 ) -> tuple[dict[str, _TableDone], MappedSegment | None]:
-    """the cut's tables read from the copy in ONE job (3tears ``keyed_reads_job``): each table's keys lent from the
-    moved keys' result where they are (never handed: the serving process copies none), each table one or two
-    ``KeyedRead`` (its own cut's keys, and a scope cut's every-scope keys), a table the copy refuses that table's
-    verdict alone, and the cut's trim run as the job's step in the same worker (:func:`cut_rows_step`).
+    """the cut's tables read from the copy in ONE job (:func:`cut_rows_job`: each table's rule the version's own,
+    then 3tears ``keyed_reads_job``): each table's keys lent from the moved keys' result where they are (never handed:
+    the serving process copies none), each table one or two ``KeyedRead`` (its own cut's keys, and a scope cut's
+    every-scope keys), a table the copy refuses that table's verdict alone, and the cut's trim run as the job's step in
+    the same worker (:func:`cut_rows_step`).
 
     **Why one job** (measured, the reports product's ``test_update_files``): one job a table, and one more a trimmed table, paid a pool round
     trip, a hand-off of the keys (every key byte copied by the serving process) and a result slot each; a trimmed
@@ -645,32 +753,14 @@ async def _looked_up(
     :raises SegmentGoneError: when the moved keys' result was closed before the worker mapped it
     :raises BrokenProcessPool: when a worker died
     """
-    reads: list[KeyedRead] = []
-    wanted: list[_StepTable] = []
-    for at, plan in enumerate(plans):
-        named = f"r{at}"
-        asked = tuple(f"{named}k{piece}" for piece in range(len(plan.keys)))
-        for read, given in zip(asked, plan.keys, strict=True):
-            reads.append(
-                KeyedRead(
-                    name=read,
-                    rule=plan.rule,
-                    keys=given,
-                    columns=tuple(plan.schema.names),
-                    casts=plan.casts,
-                    key_columns=tuple(plan.rule.key),
-                )
-            )
-        wanted.append(_StepTable(named=named, reads=asked, trim=plan.trim))
     lent = keys.lend({name for plan in plans for name in plan.keys})
-    step = KeyedStep.of(cut_rows_step, cut, tuple(wanted))
     done = await pool.run(
-        keyed_reads_job,
+        cut_rows_job,
         copy.root,
         copy.version,
-        tuple(reads),
+        tuple(plans),
         (lent,),
-        step,
+        cut,
         read=False,
         result_pieces=_RESULT_PIECE_BYTES,
     )
@@ -679,13 +769,13 @@ async def _looked_up(
     held = {} if segment is None else segment.tables
     answers = {each.name: each for each in answer.answers}
     by_table: dict[str, _TableDone] = {}
-    for plan, table in zip(plans, wanted, strict=True):
-        mine = [answers[read] for read in table.reads]
+    for plan in plans:
+        mine = [answers[read] for read in plan.reads]
         refused = next((each.refused for each in mine if each.refused is not None), None)
         if refused is not None:
             by_table[plan.table] = _TableDone(refused=_refusal(refused), counts=TableCounts())
             continue
-        upserts, deletes = f"{table.named}{_UPSERTS}", f"{table.named}{_DELETES}"
+        upserts, deletes = f"{plan.named}{_UPSERTS}", f"{plan.named}{_DELETES}"
         found = held[upserts].num_rows if upserts in held else 0
         gone = held[deletes].num_rows if deletes in held else 0
         spent = [each.counts for each in mine if each.counts is not None]
@@ -729,9 +819,11 @@ async def moved_rows(
     :ptype every: bool
     :return: each table's rows, and the result they are mapped from (the caller's to close)
     :rtype: MovedRows
-    :raises KeyError: for a table the moved keys or the copy do not hold
-    :raises ValueError: when the copy's key for a table lacks a column of its definition's, or the moved keys' result
-        is closed
+    :raises KeyError: for a table the moved keys or ``copy.schemas`` do not hold
+    :raises LookupError: for a table read whose version holds it in no parts (a table it holds in parts but records no
+        rule for is that table's verdict, :attr:`RowsVerdict.CANNOT_ADVANCE`, never raised)
+    :raises ValueError: when the rule the version recorded for a table keys it without a column of its definition's
+        key, or the moved keys' result is closed
     :raises SharedArrowFullError: when the store has no room for the rows
     :raises SegmentGoneError: when the moved keys' result was closed before the worker mapped it
     :raises BrokenProcessPool: when a worker died
@@ -756,7 +848,7 @@ async def moved_rows(
     for table in declared:
         held = moved.tables[table.table]
         if held.verdict is KeysVerdict.KNOWN and held.rows is not None and unsayable[table.table] is None:
-            plan = _plan(table, held, copy, schemas[table.table].schema, cut, every)
+            plan = _plan(table, held, copy, schemas[table.table].schema, cut, every, f"r{len(plans)}")
             if plan is not None:
                 plans.append(plan)
     by_table: dict[str, _TableDone] = {}

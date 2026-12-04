@@ -21,17 +21,20 @@ import numpy as np
 import pyarrow as pa
 import pyarrow.compute as pc
 import pytest
+from threetears.core.collections.copy_parts import PartRule
 from threetears.core.collections.delta_files import TableDelta
 from threetears.core.collections.epoch_change import RESET_REASON, ChangedRow
 from threetears.core.collections.file_sets import FileSetSpec, FileSetTable, SegmentRows
 from threetears.core.collections.schema_backed import BIGINT_TYPE, STRING_TYPE, Column, rail_arrow_types
+from threetears.core.collections.shared_copy import ROWS, ChangePage, SharedCopyBackend, ruled_schema
 from threetears.core.process_workers import ProcessWorkers
 from threetears.core.shared_arrow import Parts, SharedArrowPool, SharedArrowStore
 
 from threetears.core.collections.moved_keys import KeysVerdict, MovedKeys, moved_keys
-from threetears.core.collections.moved_rows import MovedRows, RowsVerdict, TableCounts, moved_rows
+from threetears.core.collections.moved_rows import CopyAt, MovedRows, RowsVerdict, TableCounts, moved_rows
 from threetears.core.collections.cut_update_costs import MeasuringPool
 
+from packages.core.tests.unit.collections import copy_hooks
 from packages.core.tests.unit.collections.moved_keys_world import (
     MovedLog,
     NIGHT_ROWS,
@@ -55,8 +58,10 @@ from packages.core.tests.unit.collections.moved_rows_world import (
     SCHEMAS,
     SET_TABLES,
     SOURCES,
+    copy_columns,
     key_ordered,
     lsf_delta,
+    lsf_part,
     order_said,
     races_delta,
     results_delta,
@@ -440,7 +445,12 @@ async def test_a_part_not_marked_in_key_order_makes_its_table_one_that_cannot_ad
     """Flips if a part whose writer did not say it is in key order is searched anyway, read another way, or makes
     another table one that cannot advance: the refusal is named."""
     unmarked = copy.publish(
-        {RESULTS_TABLE: Parts(RESULTS_SCHEMA, {"VA": night_parts["VA"].replace_schema_metadata(None)})},
+        {
+            RESULTS_TABLE: Parts(
+                ruled_schema(RESULTS_SCHEMA, PART_RULES[RESULTS_TABLE]),
+                {"VA": night_parts["VA"].replace_schema_metadata(None)},
+            )
+        },
         base=copy.version,
     )
     moves.commit(RESULTS_TABLE, results_delta([("VA", 50)]))
@@ -466,7 +476,7 @@ async def test_a_table_not_in_its_rules_shape_cannot_advance_and_the_other_table
     named, and the cut's other tables are read as ever, by the same pool."""
     whole = key_ordered(pa.concat_tables([night_parts["VA"], night_parts["S07"]]), PART_RULES[RESULTS_TABLE].key)
     misshapen = copy.publish(
-        {RESULTS_TABLE: Parts(order_said(RESULTS_SCHEMA, PART_RULES[RESULTS_TABLE].key), {"all": whole})},
+        {RESULTS_TABLE: Parts(copy_columns(RESULTS_TABLE), {"all": whole})},
         base=copy.version,
     )
     moves.commit(RESULTS_TABLE, results_delta([("VA", 50)]))
@@ -475,7 +485,7 @@ async def test_a_table_not_in_its_rules_shape_cannot_advance_and_the_other_table
     rows = await _rows(pool, moved, "VA", copy, misshapen)
     # the whole part dropped, the scope parts back
     recut = copy.publish(
-        {RESULTS_TABLE: Parts(order_said(RESULTS_SCHEMA, PART_RULES[RESULTS_TABLE].key), {**night_parts, "all": None})},
+        {RESULTS_TABLE: Parts(copy_columns(RESULTS_TABLE), {**night_parts, "all": None})},
         base=misshapen,
     )
     again = await _rows(pool, moved, "VA", copy, recut)
@@ -505,7 +515,7 @@ async def test_nothing_is_held_between_two_calls(pool: SharedArrowPool, copy: Ni
     newer = copy.publish(
         {
             RESULTS_TABLE: Parts(
-                order_said(RESULTS_SCHEMA, PART_RULES[RESULTS_TABLE].key),
+                copy_columns(RESULTS_TABLE),
                 {"VA": key_ordered(results_part("VA", np.array([50])), PART_RULES[RESULTS_TABLE].key)},
             )
         },
@@ -559,6 +569,74 @@ async def test_a_cuts_tables_are_read_in_one_job_their_keys_lent_and_nothing_han
             assert keys is not None
             handed += keys.select(list(PART_RULES[name].key)).nbytes
         print(f"one job, 0 bytes handed; one job a table handed {handed} bytes in 4 jobs")  # noqa: T201
+    finally:
+        _close(rows, moved)
+
+
+#: the newest-rows table re-ruled by the backend: each scope's runs in tiers, where the copy cut it a part a scope
+_LSF_BY_RUN = PartRule(LSF_TABLE, PART_RULES[LSF_TABLE].key, scope_column=SCOPE_COLUMN, run_column="run_id")
+
+
+async def test_a_table_the_backend_re_ruled_is_read_by_the_rule_its_version_recorded(
+    store: SharedArrowStore, pool: SharedArrowPool, moves: _Moves
+) -> None:
+    """Flips if a cut's table is read by the copy's backend's rule of the moment (``CopyAt.rules``), not the rule its
+    version's parts were cut by (``shared_copy.recorded_rule``): after ``use_rules`` tiers the newest-rows table and
+    before any change re-cuts it, the read is refused (``MisshapenTableError``: a part a scope read as tiers) and the
+    table cannot advance, where it must answer its moved keys' rows, a key the copy does not hold a delete, at the
+    cost of the one part the moved scope holds."""
+    backend = SharedCopyBackend(
+        store,
+        {LSF_TABLE: SCHEMAS[LSF_TABLE]},
+        {LSF_TABLE: PART_RULES[LSF_TABLE]},
+        merges=copy_hooks.MergesNone(),
+        preload=(copy_hooks.__name__,),
+    )
+    try:
+        await backend.apply([ChangePage(ROWS, LSF_TABLE, lsf_part(scope)) for scope in ("VA", "IL")])
+        backend.use_rules({LSF_TABLE: _LSF_BY_RUN})
+        moves.commit(LSF_TABLE, lsf_delta([("VA", 2, "VA-S"), ("VA", 9, "VA-G")]))
+        moved = await moves.keys(pool)
+        current = store.current
+        assert current is not None
+        # the window: the backend tiers the table, the version still holds a part a scope
+        at = CopyAt(root=str(store.root), version=current.name, rules=backend.rules, schemas=SCHEMAS)
+        assert at.rules[LSF_TABLE] == _LSF_BY_RUN
+        with store.lease(at.version):
+            rows = await moved_rows(pool, moved, _spec("VA"), at)
+        try:
+            table = rows.tables[LSF_TABLE]
+            assert table.verdict is RowsVerdict.DELTA and table.why is None, table.why
+            assert table.counts.upserts == 1 and table.counts.deletes == 1 and table.counts.parts_mapped == 1
+            assert table.upserts is not None and table.upserts.rows["estimate"].to_pylist() == [0.4]
+            assert table.deletes is not None and table.deletes.rows["run_id"].to_pylist() == [9]
+        finally:
+            _close(rows, moved)
+    finally:
+        await backend.close()
+
+
+async def test_a_table_its_version_records_no_rule_for_cannot_advance_and_the_others_are_still_read(
+    pool: SharedArrowPool, copy: NightCopy, moves: _Moves, night_parts: dict[str, pa.Table]
+) -> None:
+    """Flips if a table whose version records no rule its parts were cut by (published whole by something other than
+    a copy's writer) is read by the rule handed in, answered absent, or fails the cut: it is that table's typed
+    verdict, the lookup's refusal (``shared_copy._UnrecordedRuleError``) named, and the cut's other tables read."""
+    unruled = copy.publish(
+        {RESULTS_TABLE: Parts(order_said(RESULTS_SCHEMA, PART_RULES[RESULTS_TABLE].key), dict(night_parts))},
+        base=copy.version,
+    )
+    moves.commit(RESULTS_TABLE, results_delta([("VA", 50)]))
+    moves.commit(LSF_TABLE, lsf_delta([("VA", 1, "VA-G")]))
+    moved = await moves.keys(pool)
+    rows = await _rows(pool, moved, "VA", copy, unruled)
+    try:
+        results = rows.tables[RESULTS_TABLE]
+        assert results.verdict is RowsVerdict.CANNOT_ADVANCE
+        assert results.why is not None and results.why.startswith("_UnrecordedRuleError: "), results.why
+        assert results.upserts is None and results.deletes is None and results.counts == TableCounts()
+        lsf = rows.tables[LSF_TABLE]
+        assert lsf.verdict is RowsVerdict.DELTA and lsf.counts.taken == 1 and lsf.upserts is not None
     finally:
         _close(rows, moved)
 

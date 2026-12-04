@@ -58,6 +58,7 @@ from threetears.core.testing.kv import FakeKvBucket, FakeNatsClient
 from threetears.core.testing.l3_tripwire import install, tripwires, uses
 from threetears.nats.kv import KvBucketLike
 
+from threetears.core.collections.shared_copy import ruled_schema
 from threetears.core.collections.cut_updates import (
     CannotAdvanceKind,
     CutUpdate,
@@ -83,7 +84,6 @@ from packages.core.tests.unit.collections.moved_rows_world import (
     LSF_TABLE,
     NightCopy,
     PART_RULES,
-    RACES_SCHEMA,
     RACES_TABLE,
     RESULTS_SCHEMA,
     SCHEMAS,
@@ -91,7 +91,7 @@ from packages.core.tests.unit.collections.moved_rows_world import (
     SOURCES,
     key_ordered,
     lsf_delta,
-    order_said,
+    copy_columns,
     races_delta,
     races_part,
     results_delta,
@@ -478,11 +478,7 @@ async def test_one_scopes_part_cleared_and_200_rows_written_back_at_night_size_c
     back = va["geo_id"].to_numpy()[:200].tolist()
     rewritten = _rewritten(va, back, [], amount=-1)
     newer = copy.publish(
-        {
-            RESULTS_TABLE: Parts(
-                order_said(RESULTS_SCHEMA, PART_RULES[RESULTS_TABLE].key), {**night_parts, "VA": rewritten}
-            )
-        },
+        {RESULTS_TABLE: Parts(copy_columns(RESULTS_TABLE), {**night_parts, "VA": rewritten})},
         base=copy.version,
     )
     volume.commit(RESULTS_TABLE, results_delta([("VA", geo) for geo in back], clears=[{SCOPE_COLUMN: "VA"}]))
@@ -643,7 +639,7 @@ async def test_applying_the_file_to_the_cuts_rows_gives_the_copys_new_rows_delet
     added = va.slice(0, 1).set_column(1, "geo_id", pa.array([new], pa.int64()))
     newer_va = key_ordered(pa.concat_tables([kept, added]), PART_RULES[RESULTS_TABLE].key)
     newer = copy.publish(
-        {RESULTS_TABLE: Parts(order_said(RESULTS_SCHEMA, PART_RULES[RESULTS_TABLE].key), {"VA": newer_va})},
+        {RESULTS_TABLE: Parts(copy_columns(RESULTS_TABLE), {"VA": newer_va})},
         base=copy.version,
     )
     # a full rebuilt by merge at this version, so the reader's apply is 3tears' own and its answer a file to read
@@ -833,7 +829,12 @@ async def test_a_table_the_copy_refuses_to_read_by_key_writes_nothing_and_names_
 ) -> None:
     """Flips if a part not marked in key order lets the other tables' rows be written without it."""
     unmarked = copy.publish(
-        {RESULTS_TABLE: Parts(RESULTS_SCHEMA, {"VA": night_parts["VA"].replace_schema_metadata(None)})},
+        {
+            RESULTS_TABLE: Parts(
+                ruled_schema(RESULTS_SCHEMA, PART_RULES[RESULTS_TABLE]),
+                {"VA": night_parts["VA"].replace_schema_metadata(None)},
+            )
+        },
         base=copy.version,
     )
     await _full(volume.writer(), _spec("VA"), night_parts["VA"], volume.start)
@@ -967,11 +968,7 @@ async def test_a_prefix_naming_the_cuts_scope_is_written_with_the_rows_under_it_
     kept, new = va["geo_id"].to_numpy()[:150].tolist(), [2_000_000_000 + n * len(SCOPES) for n in range(50)]
     newer_va = _rewritten(va, kept, new, amount=-7)
     newer = copy.publish(
-        {
-            RESULTS_TABLE: Parts(
-                order_said(RESULTS_SCHEMA, PART_RULES[RESULTS_TABLE].key), {**night_parts, "VA": newer_va}
-            )
-        },
+        {RESULTS_TABLE: Parts(copy_columns(RESULTS_TABLE), {**night_parts, "VA": newer_va})},
         base=copy.version,
     )
     specs = {cut: _spec(cut, full_share=1e-9) for cut in ("VA", "S07", UNSCOPED)}
@@ -1006,11 +1003,7 @@ async def test_a_commit_of_two_runs_dropping_the_older_from_the_copy_only_writes
     added = va.slice(0, 1).set_column(1, "geo_id", pa.array([newer_geo], pa.int64()))
     newer_va = key_ordered(pa.concat_tables([va, added]), PART_RULES[RESULTS_TABLE].key)
     newer = copy.publish(
-        {
-            RESULTS_TABLE: Parts(
-                order_said(RESULTS_SCHEMA, PART_RULES[RESULTS_TABLE].key), {**night_parts, "VA": newer_va}
-            )
-        },
+        {RESULTS_TABLE: Parts(copy_columns(RESULTS_TABLE), {**night_parts, "VA": newer_va})},
         base=copy.version,
     )
     spec = _spec("VA", full_share=1e-9)
@@ -1040,7 +1033,7 @@ async def test_a_prefix_naming_no_scope_reaches_every_scope_cut_and_the_unscoped
     newer = copy.publish(
         {
             RACES_TABLE: Parts(
-                order_said(RACES_SCHEMA, PART_RULES[RACES_TABLE].key),
+                copy_columns(RACES_TABLE),
                 {scope: key_ordered(rows, PART_RULES[RACES_TABLE].key) for scope, rows in newer_located.items()},
             )
         },
@@ -1077,7 +1070,7 @@ def _publish_located(copy: NightCopy, rows: Mapping[str, pa.Table]) -> str:
     return copy.publish(
         {
             RACES_TABLE: Parts(
-                order_said(RACES_SCHEMA, PART_RULES[RACES_TABLE].key),
+                copy_columns(RACES_TABLE),
                 {scope: key_ordered(part, PART_RULES[RACES_TABLE].key) for scope, part in rows.items()},
             )
         },
@@ -1161,11 +1154,7 @@ async def test_several_commits_in_one_version_apply_in_their_order_whichever_com
     # clear first: [clear VA + 2 rows back, 1 row] -> 3 rows; rows first: [1 row, clear VA + 2 rows back] -> 2 rows
     newer_va = _rewritten(va, back, [alone] if clear_first else [], amount=-3)
     newer = copy.publish(
-        {
-            RESULTS_TABLE: Parts(
-                order_said(RESULTS_SCHEMA, PART_RULES[RESULTS_TABLE].key), {**night_parts, "VA": newer_va}
-            )
-        },
+        {RESULTS_TABLE: Parts(copy_columns(RESULTS_TABLE), {**night_parts, "VA": newer_va})},
         base=copy.version,
     )
     spec = _spec("VA", full_share=1e-9)
@@ -1194,7 +1183,7 @@ async def test_a_reset_the_empty_prefix_and_its_rows_applies_to_exactly_those_ro
     back = va["geo_id"].to_numpy()[:3].tolist()
     newer_va = _rewritten(va, back, [], amount=-9)
     newer = copy.publish(
-        {RESULTS_TABLE: Parts(order_said(RESULTS_SCHEMA, PART_RULES[RESULTS_TABLE].key), {"VA": newer_va})},
+        {RESULTS_TABLE: Parts(copy_columns(RESULTS_TABLE), {"VA": newer_va})},
         base=copy.version,
     )
     specs = {cut: _spec(cut, full_share=1e-9) for cut in ("VA", "S07", UNSCOPED)}
