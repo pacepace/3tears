@@ -438,7 +438,7 @@ def _lookup_in_worker(context: JobContext, lookup: _Lookup, version: str) -> tup
     :ptype version: str
     :return: the rows found, and what the read cost
     :rtype: tuple[int, KeyedCounts]
-    :raises LookupError: when the version holds no such table in parts, or records no rule for it
+    :raises LookupError: when the version holds no such table in parts, or holds parts of it and records no rule for it
     :raises MisshapenTableError: for a table not in the shape its rule names (``keyed_parts``)
     :raises PartNotInKeyOrderError: for a part that does not say it is in key order (``arrow_keys``)
     :raises KeyPrefixError: for keys that are no leading slice of the table's key (``arrow_keys``)
@@ -448,9 +448,11 @@ def _lookup_in_worker(context: JobContext, lookup: _Lookup, version: str) -> tup
     keys = context.tables.tables[_KEYS]
     casts = dict(lookup.casts)
     # the version's manifest, read once for the rule and the read; the rule the version's parts were cut by, from the
-    # table's columns file (one small footer read, no part mapped), never the backend's rule of the moment
+    # table's columns file (one small footer read, no part mapped), never the backend's rule of the moment; a table
+    # holding no part and recording no rule (a consumer's first version) read as held whole by the asked columns: no
+    # part mapped, no row (``shared_copy.recorded_rule``'s ``asked``)
     files = version_files(lookup.root, version)
-    rule = recorded_rule(files, lookup.table)
+    rule = recorded_rule(files, lookup.table, asked=lookup.key)
     # the whole key (in any order) is an exact read; anything else is read as a prefix, which refuses a column set
     # that is no leading slice of the key (arrow_keys.KeyPrefixError)
     if sorted(lookup.key) != sorted(rule.key):
@@ -1204,7 +1206,10 @@ class CopyQueries:
         change to the table re-cuts it, and a read by the new rule refused the old-shaped version, the change that
         would re-cut it included (``test_copy_lookup_rule_change``). Reading it costs the columns file's footer (no
         rows, about a kilobyte), opened twice, by the rule's read and by the read's own columns; no part file, and the
-        version's manifest is read once for both. Nothing is cached between lookups.
+        version's manifest is read once for both. Nothing is cached between lookups. A table the version holds no part
+        of and records no rule for (a consumer's first version, published empty before the copy's writer cut it)
+        answers no rows, its columns as a ruled empty table's, every count zero (``shared_copy.recorded_rule``'s
+        ``asked``); one holding parts and no rule is refused.
 
         **Why** (2026-12-03). The lookup hashed every row of the table (``arrow_keys.rows_found`` over the whole
         version's table): 5 keys at 1,000,000 rows in 51 parts probed 1,000,000 rows and mapped every part, whatever
@@ -1246,7 +1251,7 @@ class CopyQueries:
             closes it
         :rtype: QueryAnswer
         :raises LookupError: when nothing is published, the version named is gone, it holds no such table in parts, or
-            it records no rule its parts were cut by (a table published whole)
+            it holds parts of it and records no rule they were cut by (a table published whole)
         :raises KeyError: for a key column ``keys`` lacks
         :raises keyed_parts.MisshapenTableError: for a table not in the shape its rule names
         :raises arrow_keys.PartNotInKeyOrderError: for a part that does not say it is in key order

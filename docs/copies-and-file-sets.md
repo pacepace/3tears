@@ -197,8 +197,9 @@ for 5 keys over 51 parts (`keyed_parts` module docstring). A prefix read of 5 gr
 measured at 186 compares within one part and 6,236 across all 51 parts when the prefix does not name the scope.
 
 `CopyQueries(store).lookup` answers the same question for a query worker. It reads by key from the key-ordered parts,
-using the part rule recorded in the version it reads, and it refuses a table whose version records no rule with a
-typed error.
+using the part rule recorded in the version it reads. A table with no part files and no recorded rule (a copy's first
+version, published empty by the consumer) answers no rows. A table with part files and no recorded rule is refused
+with a typed error.
 
 ## Follow delta files from any position
 

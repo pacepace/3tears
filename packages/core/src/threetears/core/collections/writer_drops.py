@@ -828,8 +828,8 @@ def let_go_job(
     :return: the drops as prefixes, the scopes, the counts
     :rtype: _Answer
     :raises ValueError: when the job is handed no rows or given no result slot
-    :raises LookupError: when the version holds either table in no parts, or records no rule for it
-        (``shared_copy.recorded_rule``)
+    :raises LookupError: when the version holds either table in no parts, or holds parts of it and records no rule for
+        it (``shared_copy.recorded_rule``)
     """
     _require_arrow()
     if context.tables is None or _ROWS not in context.tables.tables or context.result is None:
@@ -844,9 +844,14 @@ def let_go_job(
     groups = distinct_keys(units, rule.group)
     # each table read by the rule its version's parts were cut by (the version's manifest once, each table's columns
     # file's footer, no part), never the copy's backend's rule of the moment, which a re-rule puts ahead of the parts
-    # until the table's next change re-cuts them (``shared_copy.recorded_rule``, 2026-12-03)
+    # until the table's next change re-cuts them (``shared_copy.recorded_rule``, 2026-12-03); a table holding no part
+    # and recording no rule (a consumer's first version) read as held whole by the columns asked: no unit held, no part
+    # mapped (``shared_copy.recorded_rule``'s ``asked``)
     files = version_files(root, version)
-    held_rule, table_rule = recorded_rule(files, held_table), recorded_rule(files, table)
+    held_rule, table_rule = (
+        recorded_rule(files, held_table, asked=rule.group),
+        recorded_rule(files, table, asked=rule.unit),
+    )
     held, held_rows, held_parts = _held_of(root, version, held_rule, groups, files)
     combined, noted, taken = _decided(rule, column, held, pending, groups, replaced)
     gone = units_let_go(rule, combined, units)

@@ -36,7 +36,7 @@ from threetears.core.collections.schema_backed import (
 )
 from threetears.core.collections.shared_copy import KEYS, ROWS, ChangePage, SharedCopyBackend
 from threetears.core.collections.writer_drops import NamedDrops, ScopeNotReadyError, WriterCopy, WriterDrops
-from threetears.core.shared_arrow import SharedArrowPool, SharedArrowStore, read_version
+from threetears.core.shared_arrow import Parts, SharedArrowPool, SharedArrowStore, read_version
 from threetears.core.testing.l1_tables import TEST_L1_TABLE
 from threetears.core.testing.l3_tripwire import install, tripwires, uses
 
@@ -217,6 +217,25 @@ async def test_a_table_the_backend_re_ruled_is_read_by_the_rule_its_version_reco
     named = await _named(writer, world, _rows(("GA", 2, "r", "lsf a run 2", "2026-11-03T21:00:00Z")), "inc:3")
     assert _units(named) == [("GA", 1, "r")]
     assert named.counts.unit_rows_read == 1 and named.counts.held_rows_read == 1
+
+
+async def test_an_empty_held_units_table_its_version_records_no_rule_for_names_no_drops(world: _World) -> None:
+    """Flips if the drops' job refuses a held-units table (or its table) that holds no part and records no rule: the
+    copy's first version as a consumer publishes it, every table empty before the copy's writer cut it, raised
+    ``_UnrecordedRuleError: <table>__held_units`` and the load could not commit. With no part there is nothing a rule
+    could mis-read: no unit is held, so a load names no drops and reads no row; a load writing two runs of one group
+    still drops the older from its own rows."""
+    world.store.publish("c-0", {TABLE: Parts(SCHEMA, {}), HELD: Parts(HELD_SCHEMA, {})})
+    writer = _writer(world, _Head("inc:3"))
+    named = await _named(writer, world, _rows(("GA", 2, "r", "lsf a run 2", "2026-11-03T21:00:00Z")), "inc:3")
+    assert _units(named) == []
+    assert named.counts.groups == 1 and named.counts.held_rows_read == 0 and named.counts.held_parts_read == 0
+    both = _rows(
+        ("GA", 1, "r", "lsf a run 1", "2026-11-03T20:00:00Z"), ("GA", 2, "r", "lsf a run 2", "2026-11-03T21:00:00Z")
+    )
+    named = await _named(writer, world, both, "inc:3")
+    assert _units(named) == [("GA", 1, "r")]
+    assert named.counts.held_parts_read == 0 and named.counts.unit_parts_read == 0
 
 
 async def test_a_unit_written_before_and_not_yet_applied_is_counted_from_the_note(world: _World) -> None:

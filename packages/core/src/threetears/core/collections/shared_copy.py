@@ -1306,20 +1306,38 @@ def ruled_schema(schema: pa.Schema, rule: PartRule) -> pa.Schema:
     return schema.with_metadata({**(schema.metadata or {}), _RULE_METADATA: json.dumps(said).encode()})
 
 
-def recorded_rule(files: Mapping[str, VersionFile], table: str) -> PartRule:
+def recorded_rule(files: Mapping[str, VersionFile], table: str, *, asked: Sequence[str] | None = None) -> PartRule:
     """the rule a version's parts of ``table`` were cut by, read from the table's columns file (:func:`ruled_schema`):
     the rule a keyed read of that version must read it by, whatever the copy's backend holds the table by now. One
     small file's footer read (the columns file holds no rows), no part file mapped. Blocking (IO): in a worker or on
     a thread, the version held.
 
+    **A table with no part file** (``asked`` given): for a table the version holds no part of and records no rule for,
+    the rule a keyed read asking by the columns ``asked`` reads it by is the table held whole keyed by ``asked``, which
+    maps no part and answers every asked key absent and every asked prefix nothing, its rows of the table's columns
+    (its columns file's), its counts all zero: what a read by the table's own rule answers of it, since with no part
+    there is nothing a rule could mis-read. A table holding parts and recording no rule is refused either way.
+
+    **Why** (2026-12-03): a consumer publishes its copy's first version itself, every table empty and no rule (the
+    reports pod's ``store.publish("c-0", {table: Parts(schema=schema, parts={})})``, before its backend is attached),
+    and a table keeps that columns file until the backend's first change to it. The follower reads a change's keys
+    from the copy before it applies them, so the refusal failed every pass and the change that would record the rule
+    never applied (a wedge); a writer's drops refused its held-units table the same way. The table's first change
+    publishes through the backend, which records its rule. The keyed reads (``copy_queries``' lookup,
+    ``moved_rows.cut_rows_job``, ``writer_drops.let_go_job``) pass ``asked``; whether the table holds a part is read
+    from ``files``, the manifest already read: no listing and no other file.
+
     :param files: the version's files (``shared_arrow.version_files``)
     :ptype files: Mapping[str, VersionFile]
     :param table: the table
     :ptype table: str
+    :param asked: the columns a keyed read asks by (its keys' or its prefixes'), for a read that takes a table with no
+        part file and no rule as held whole by them; None to refuse every table recording no rule
+    :ptype asked: Sequence[str] | None
     :return: the rule
     :rtype: PartRule
-    :raises LookupError: when the version holds no such table in parts, or records no rule for it (a private
-        ``LookupError``)
+    :raises LookupError: when the version holds no such table in parts, or records no rule for it (with ``asked``,
+        only when it also holds a part of it) (a private ``LookupError``)
     """
     columns = files.get(file_name(table, ""))
     if columns is None:
@@ -1327,7 +1345,9 @@ def recorded_rule(files: Mapping[str, VersionFile], table: str) -> PartRule:
     with pa.memory_map(str(columns.path), "r") as source:
         said = (ipc.open_file(source).schema.metadata or {}).get(_RULE_METADATA)
     if said is None:
-        raise _UnrecordedRuleError(table)
+        if asked is None or _parts_of(files, table):
+            raise _UnrecordedRuleError(table)
+        return PartRule(table, tuple(asked))
     fields = json.loads(said)
     return PartRule(**{**fields, "key": tuple(fields["key"])})
 
