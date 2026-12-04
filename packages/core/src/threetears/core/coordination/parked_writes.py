@@ -63,9 +63,7 @@ if TYPE_CHECKING:
     from threetears.nats.kv import KvBucketLike, KvDeclaringClient
 
 __all__ = [
-    "MAX_PARKED_KEY_BYTES",
     "MAX_PARKED_PAYLOAD_BYTES",
-    "PARKED_WRITES_MAX_BYTES",
     "STUCK_AFTER_TRIES",
     "ParkedEntry",
     "ParkedWrites",
