@@ -1702,18 +1702,10 @@ class CallProxy:
             # well-typed response rather than a bare TOOL_TIMEOUT for a
             # connectivity blip.
             #
-            # a pod whose call handler failed answers so (RequestFailedError). busy means the pod ran out of a
-            # resource it waits for and the step that needed it did not run; this proxy treats that as
-            # TOOL_UNAVAILABLE and the failover loop sends the call to a sibling, as before this answer existed.
-            # anything else may have run the tool, so TOOL_FAILED, which the loop never sends again.
-            if isinstance(exc, RequestBusyError):
-                error_code = "TOOL_UNAVAILABLE"
-                error_msg = (
-                    f"tool pod {pod_id} ran out of a resource it waits for; the step that needed it did not run: {exc}"
-                )
-            elif isinstance(exc, RequestFailedError):
-                error_code = "TOOL_FAILED"
-                error_msg = f"tool pod {pod_id} failed while handling the call; it may have run the tool: {exc}"
+            # a pod whose call handler failed answers so (RequestFailedError): never failed over, see
+            # _failure_answer_code.
+            if isinstance(exc, RequestFailedError):
+                error_code, error_msg = _failure_answer_code(exc, pod_id)
             elif isinstance(exc, RequestError) and "timed out" not in str(exc):
                 error_code = "TOOL_UNAVAILABLE"
                 error_msg = f"tool call transport failure after {effective_timeout}s: {exc}"
@@ -1956,6 +1948,26 @@ class CallProxy:
                 payload=internal_payload,
                 timeout=timedelta(seconds=RESULT_ACK_TIMEOUT_SECONDS),
             )
+        except RequestFailedError as exc:
+            # the pod's handler failed and said so: answered to the caller at once, never failed over to a
+            # sibling (owner ruling 1; _failure_answer_code). the timeout and transport branch below would
+            # have made it TOOL_UNAVAILABLE, which the failover loop resends.
+            error_code, error_msg = _failure_answer_code(exc, pod_id)
+            log.warning(
+                "tool pod answered a durably-delivered call with a failure",
+                extra={
+                    "extra_data": {
+                        "pod_id": pod_id,
+                        "tool_name": request.tool_name,
+                        "correlation_id": correlation_id_log,
+                        "error_code": error_code,
+                        "reference": exc.reference,
+                    }
+                },
+            )
+            return ProxyCallResponse(
+                success=False, content="", error=error_msg, error_code=error_code, context=request.context
+            )
         except (TimeoutError, RequestError) as exc:
             # TOOL_UNAVAILABLE for BOTH shapes here, unlike the synchronous path. There the timeout
             # could mean "the pod is running your tool", so retrying elsewhere risked a double
@@ -2146,6 +2158,37 @@ class CallProxy:
                 forwarded |= {"identity_token": None, "user_identity_token": None}
             result = request.model_copy(update={"context": context.model_copy(update=forwarded)})
         return result
+
+
+def _failure_answer_code(failure: RequestFailedError, pod_id: str) -> tuple[str, str]:
+    """the code and message a tool call gets when its pod's handler failed and answered so.
+
+    Nothing is sent again for such a call, to a sibling pod or the same one (owner ruling 1 of
+    ``design-failed-request-answer.md``): it fails to its caller at once, which alone knows whether
+    sending it again is safe. Busy (:class:`~threetears.nats.errors.RequestBusyError`) means the pod ran
+    out of a resource it waits for and the step that needed it did not run, though earlier steps of the
+    tool may have: ``TOOL_NOT_READY``, the platform's code for "the tool cannot answer right now; the
+    same call can succeed shortly" (``threetears.agent.tools.base_tool.TOOL_NOT_READY``, HTTP 503 at
+    the hub), which the failover loop never resends and no platform caller resends on its own. Any
+    other failure may have run the tool: ``TOOL_FAILED``. Neither is ``TOOL_UNAVAILABLE``, the one code
+    the failover loop resends: that stays for a pod that is not there (no responders, a timed-out
+    accept).
+
+    :param failure: the failure answer the pod sent
+    :ptype failure: RequestFailedError
+    :param pod_id: the pod that sent it
+    :ptype pod_id: str
+    :return: the error code and message for the caller
+    :rtype: tuple[str, str]
+    """
+    answer = ("TOOL_FAILED", f"tool pod {pod_id} failed while handling the call; it may have run the tool: {failure}")
+    if isinstance(failure, RequestBusyError):
+        answer = (
+            "TOOL_NOT_READY",
+            f"tool pod {pod_id} ran out of a resource it waits for; the step that needed it did not run, though "
+            f"earlier steps of the tool may have; whether sending again is safe is the caller's to know: {failure}",
+        )
+    return answer
 
 
 def _published_kids(jwks: Mapping[str, Any]) -> set[str]:
