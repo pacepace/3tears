@@ -17,9 +17,10 @@ Against a real database: ``tests/integration/test_lost_writes_live.py``.
 from __future__ import annotations
 
 import asyncio
+import inspect
 import json
 import logging
-from collections.abc import Callable, Sequence
+from collections.abc import AsyncIterator, Callable, Sequence
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -53,7 +54,7 @@ from threetears.core.collections.epoch_change import (
 from threetears.core.collections.schema_backed import BIGINT_TYPE, STRING_TYPE, Column, TableSchema
 from threetears.core.ddl.row_epoch import row_versions
 from threetears.core.eviction import Declared, Policy
-from threetears.core.collections.epoch_reads import epoch_range
+from threetears.core.collections.epoch_reads import RangeRow, epoch_range, range_rows
 from threetears.core.collections.lost_writes import (
     WriteBackstop,
     WriterBeats,
@@ -227,6 +228,78 @@ async def test_a_dead_writer_s_window_is_announced_from_its_rows_and_its_key_del
     assert await bucket.get(key=writer.key) is None
     assert await bucket.get(key=holder.key) is not None
     assert (await holder.recover_pass()).recovered == ()
+
+
+class _HandedRows:
+    """a read of a relation's rows stamped in an epoch range, handed in through ``rows_in_range``: each relation's
+    range names one row ``(TX, y)``; each call kept as its relation, floor, ceiling and page."""
+
+    def __init__(self) -> None:
+        self.calls: list[tuple[str, str, int, int, int]] = []
+
+    async def __call__(
+        self, pool: Any, relation: RestoredTable, floor: int, ceiling: int, *, page: int
+    ) -> AsyncIterator[list[RangeRow]]:
+        self.calls.append((relation.schema, relation.table, floor, ceiling, page))
+        yield [RangeRow(keys=("TX", "y"), tenant=None, columns=None)]
+
+
+def test_the_read_of_a_window_s_rows_defaults_to_l3_s_own() -> None:
+    """Flips if ``announce_window`` or ``WriteBackstop`` reads a window's rows by anything but
+    ``epoch_reads.range_rows`` when no reader is handed in (production would stop reading L3's stamped rows)."""
+    assert inspect.signature(announce_window).parameters["rows_in_range"].default is range_rows
+    assert inspect.signature(WriteBackstop).parameters["rows_in_range"].default is range_rows
+
+
+async def test_a_window_s_rows_handed_in_are_recorded_and_l3_s_rows_are_not_read() -> None:
+    """Flips if ``announce_window(rows_in_range=)`` is not asked for each relation's rows in the window's epoch range
+    (one record's worth plus one a page), or if the rows it names are not the ones recorded, or if the table's rows are
+    still read from the pool beside it."""
+    pool, source, handed = _Pool(), _Source(), _HandedRows()
+    since, until = _at(_START - 1), _at(_START + 1)
+
+    done = await announce_window(
+        pool,
+        generation_source=source,
+        notes_schema="platform",
+        since=since,
+        until=until,
+        why="recovery",
+        rows_in_range=handed,
+    )
+
+    assert done.advanced == (STAMPED,) and not done.failed
+    floor, ceiling = epoch_range((since, until))
+    assert [call[:4] for call in handed.calls] == [("platform", STAMPED, floor, ceiling)]
+    assert handed.calls[0][4] > 1, "a page holds more than one row"
+    assert source.records == [(STAMPED, [["TX", "y"]], False)], "the handed-in rows, never the pool's (CA, x)"
+    assert pool.data_reads(STAMPED) == []
+
+
+async def test_a_backstop_s_migration_window_reads_its_rows_by_the_reader_it_was_built_with() -> None:
+    """Flips if ``WriteBackstop(rows_in_range=)`` is not the read its migration hook (``announce_window``) records a
+    window's rows from."""
+    nats, pool, source, handed = FakeNatsClient(), _Pool(), _Source(), _HandedRows()
+    clock = _Clock()
+    backstop = WriteBackstop(
+        pool,  # type: ignore[arg-type]
+        generation_source=source,
+        notes_schema="platform",
+        lease=KVLease(nats, pod_id="writer"),
+        process_id="writer",
+        ledger=WriteLedger(clock=clock),
+        recover=False,
+        stale_seconds=_STALE,
+        clock=clock,
+        rows_in_range=handed,
+    )
+
+    done = await backstop.announce_window(_at(_START - 1), _at(_START + 1), schema="platform")
+
+    assert done.advanced == (STAMPED,) and not done.failed
+    assert [call[:2] for call in handed.calls] == [("platform", STAMPED)]
+    assert source.records == [(STAMPED, [["TX", "y"]], False)]
+    assert pool.data_reads(STAMPED) == []
 
 
 async def test_a_window_that_cannot_be_announced_keeps_the_key_for_the_next_pass() -> None:
