@@ -1,0 +1,473 @@
+"""The writer names the units a keep rule lets go (:mod:`~threetears.core.collections.writer_drops`): from its own
+copy's held units, read by the groups a load writes as key prefixes, its note of commits the copy has not applied, and
+the load's rows; a scope named for only once its copy is ready (at the log's head, not held back, derived). No L3.
+
+The rule is LSF county projections' (as ``test_keep_units``): a group is a state, a race and a model's family; a unit
+is a run's rows of a race (``state, run_id, office_key``); its order value its largest ``data_time``.
+"""
+
+from __future__ import annotations
+
+import asyncio
+from collections.abc import AsyncIterator, Iterator
+from contextlib import contextmanager
+from pathlib import Path
+from typing import Any
+
+import numpy as np
+import pyarrow as pa
+import pyarrow.compute as pc
+import pytest
+from prometheus_client import REGISTRY
+
+from threetears.core.collections.copy_parts import PartRule
+from threetears.core.collections.delta_files import LoadDelta
+from threetears.core.collections.delta_fold import FoldedTable
+from threetears.core.collections.delta_keep import KeepNewestUnits
+from threetears.core.collections.keep_units import held_units_of, held_units_schema
+from threetears.core.collections.moved_rows import CopyAt
+from threetears.core.collections.schema_backed import (
+    BIGINT_TYPE,
+    DATETIMETZ_TYPE,
+    STRING_TYPE,
+    Column,
+    TableSchema,
+    rail_arrow_types,
+)
+from threetears.core.collections.shared_copy import KEYS, ROWS, ChangePage, SharedCopyBackend
+from threetears.core.collections.writer_drops import NamedDrops, ScopeNotReadyError, WriterCopy, WriterDrops
+from threetears.core.shared_arrow import SharedArrowPool, SharedArrowStore, read_version
+from threetears.core.testing.l1_tables import TEST_L1_TABLE
+from threetears.core.testing.l3_tripwire import install, tripwires, uses
+
+_NO_MODEL = "(no model) run (none)"
+RULE = KeepNewestUnits(
+    unit=("state", "run_id", "office_key"),
+    group=("state", "office_key", "model"),
+    order="instant",
+    computed=(
+        ("model", "string", f"coalesce(split_part(model_version, ' run ', 1), '{_NO_MODEL}')"),
+        ("instant", "bigint", "epoch_us(CAST(data_time AS TIMESTAMPTZ))"),
+    ),
+)
+TABLE = "county"
+HELD = KeepNewestUnits.held_name(TABLE)
+KEY = ("state", "run_id", "office_key", "geo_id")
+SCOPE = ("state", "state:")
+COLUMNS = (
+    Column("state", STRING_TYPE),
+    Column("run_id", BIGINT_TYPE),
+    Column("office_key", STRING_TYPE),
+    Column("geo_id", STRING_TYPE),
+    Column("model_version", STRING_TYPE, nullable=True),
+    Column("data_time", DATETIMETZ_TYPE, nullable=True),
+    Column("votes", BIGINT_TYPE, nullable=True),
+)
+SCHEMA = pa.schema(list(rail_arrow_types(COLUMNS).items()))
+HELD_SCHEMA = held_units_schema(RULE, SCHEMA)
+TABLE_SCHEMA = TableSchema(
+    name=TABLE,
+    primary_key=KEY,
+    columns=list(COLUMNS),
+    l1_eviction=TEST_L1_TABLE,
+    delta_files=True,
+    delta_state_scope=SCOPE,
+    delta_keep_units=RULE,
+)
+PART_RULES = {
+    TABLE: PartRule(TABLE, KEY, scope_column="state"),
+    HELD: PartRule(HELD, RULE.held_key, scope_column="state"),
+}
+
+Row = tuple[str, int, str, str | None, str | None]
+
+
+def _rows(*rows: Row, geo: int = 0) -> pa.Table:
+    """rows of the table: each ``(state, run, office, model_version, data_time)``, geos numbered from ``geo``."""
+    return pa.table(
+        {
+            "state": [row[0] for row in rows],
+            "run_id": pa.array([row[1] for row in rows], pa.int64()),
+            "office_key": [row[2] for row in rows],
+            "geo_id": [str(geo + at) for at in range(len(rows))],
+            "model_version": pa.array([row[3] for row in rows], pa.string()),
+            "data_time": pa.array([row[4] for row in rows], pa.string()),
+            "votes": pa.array([1] * len(rows), pa.int64()),
+        },
+        schema=SCHEMA,
+    )
+
+
+def _units(named: NamedDrops) -> list[tuple[Any, ...]]:
+    return sorted(tuple(prefix[column] for column in RULE.unit) for prefix in named.copy_only_prefixes)
+
+
+class _Head:
+    """the change log's head for the table, as the writer's generation source answers it (NATS, here a value)."""
+
+    def __init__(self, token: str) -> None:
+        self.token = token
+        self.reads = 0
+
+    async def current(self, table_name: str) -> str:
+        assert table_name == TABLE
+        self.reads += 1
+        return self.token
+
+
+class _World:
+    """a writer's copy (a shared Arrow store kept by a copy backend with the held-units table) and its worker pool,
+    L3 rigged to fail in the pool's worker and in this process."""
+
+    def __init__(self, store: SharedArrowStore, backend: SharedCopyBackend, pool: SharedArrowPool) -> None:
+        self.store, self.backend, self.pool = store, backend, pool
+        self.started = False
+
+    async def apply(self, rows: pa.Table) -> None:
+        """the copy applies a commit's rows."""
+        whole = None if self.started else {TABLE}
+        self.started = True
+        if whole:
+            await self.backend.apply([ChangePage(ROWS, TABLE, rows)], whole=whole)
+        else:
+            await self.backend.apply([ChangePage(ROWS, TABLE, rows)])
+
+    async def drop(self, rows: pa.Table) -> None:
+        """the copy applies a copy-only drop of the units ``rows`` are of: their keys deleted."""
+        await self.backend.apply([ChangePage(KEYS, TABLE, rows.select(list(KEY)))])
+
+    @contextmanager
+    def at(
+        self, applied: str | None, *, held: frozenset[str] = frozenset(), derived: bool = True
+    ) -> Iterator[WriterCopy]:
+        """the copy's current version, leased, as the writer hands it in."""
+        current = self.store.current
+        assert current is not None
+        with self.store.lease(current.name):
+            copy = CopyAt(root=str(self.store.root), version=current.name, rules=PART_RULES, schemas={})
+            yield WriterCopy(copy=copy, applied=applied, held=held, derived=derived)
+
+
+@pytest.fixture
+def record(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> str:
+    written = str(tmp_path / "l3-used.log")
+    for owner, name, replacement in tripwires(written):
+        monkeypatch.setattr(owner, name, replacement)
+    return written
+
+
+@pytest.fixture
+async def world(tmp_path: Path, record: str) -> AsyncIterator[_World]:
+    store = SharedArrowStore(tmp_path / "shm", max_bytes=1 << 30)
+    backend = SharedCopyBackend(
+        store, {TABLE: SCHEMA, HELD: HELD_SCHEMA}, dict(PART_RULES), keeps={TABLE: RULE}, pack_below=0
+    )
+    pool = SharedArrowPool(
+        store, workers=1, private_bytes=1 << 30, name="writer-drops-test", initializer=install, initargs=(record,)
+    )
+    made = _World(store, backend, pool)
+    try:
+        yield made
+    finally:
+        await pool.close()
+        await backend.close()
+    assert uses(record) == [], "naming drops sent no L3 statement and opened no connection"
+
+
+def _writer(world: _World, head: _Head) -> WriterDrops:
+    return WriterDrops(TABLE_SCHEMA, pool=world.pool, head=head)
+
+
+async def _named(writer: WriterDrops, world: _World, rows: pa.Table, applied: str, **at: Any) -> NamedDrops:
+    with world.at(applied, **at) as copy:
+        assert await writer.ready(copy, {writer.scope_of("GA")}) == {"state:GA"}
+        return await writer.name(rows, copy)
+
+
+# -- the decision, from the copy, the note and the load ---------------------------------------------------------------
+
+
+async def test_two_units_of_one_group_in_one_load_drop_the_older_in_the_same_commit(world: _World) -> None:
+    """Flips if a load writing two runs of one race and model does not name the older, which it writes itself, as a
+    copy-only drop its own commit carries."""
+    await world.apply(_rows(("CA", 1, "r", "lsf a run 1", "2026-11-03T20:00:00Z")))
+    writer = _writer(world, _Head("inc:3"))
+    rows = _rows(
+        ("GA", 1, "r", "lsf a run 1", "2026-11-03T20:00:00Z"), ("GA", 2, "r", "lsf a run 2", "2026-11-03T21:00:00Z")
+    )
+    named = await _named(writer, world, rows, "inc:3")
+    assert _units(named) == [("GA", 1, "r")]
+    delta = LoadDelta(rows=[rows], copy_only_prefixes=named.copy_only_prefixes, copy_only_scope=named.copy_only_scope)
+    assert list(delta.copy_only_prefixes) == [{"state": "GA", "run_id": 1, "office_key": "r"}]
+    assert named.counts.groups == 1 and named.counts.units_named == 1
+
+
+async def test_a_unit_written_before_and_not_yet_applied_is_counted_from_the_note(world: _World) -> None:
+    """Flips if a run this writer wrote in its last load, which its copy has not applied, is not counted: the next run
+    of its race would not let it go."""
+    await world.apply(_rows(("CA", 1, "r", "lsf a run 1", "2026-11-03T20:00:00Z")))
+    writer = _writer(world, _Head("inc:3"))
+    first = await _named(writer, world, _rows(("GA", 1, "r", "lsf a run 1", "2026-11-03T20:00:00Z")), "inc:3")
+    assert _units(first) == []
+    writer.committed(first, "inc:4")
+    second = await _named(writer, world, _rows(("GA", 2, "r", "lsf a run 2", "2026-11-03T21:00:00Z")), "inc:3")
+    assert _units(second) == [("GA", 1, "r")]
+    assert second.counts.noted_units == 1 and second.counts.held_rows_read == 0
+    assert writer.noted == ("inc:4",)
+
+
+async def test_a_tie_at_the_newest_keeps_every_unit_of_it(world: _World) -> None:
+    """Flips if a load tied with the copy's newest run lets either go."""
+    await world.apply(_rows(("GA", 1, "r", "lsf a run 1", "2026-11-03T20:00:00Z")))
+    writer = _writer(world, _Head("inc:3"))
+    named = await _named(writer, world, _rows(("GA", 2, "r", "lsf a run 2", "2026-11-03T20:00:00+00")), "inc:3")
+    assert _units(named) == []
+    assert named.counts.held_rows_read == 1 and named.counts.held_parts_read == 1
+
+
+async def test_a_unit_with_no_order_value_is_kept(world: _World) -> None:
+    """Flips if a run of no time is let go, or decides its race's newest."""
+    await world.apply(_rows(("GA", 1, "r", "lsf a", None), ("GA", 2, "r", "lsf a", "2026-11-03T18:00:00Z"), geo=0))
+    writer = _writer(world, _Head("inc:3"))
+    named = await _named(writer, world, _rows(("GA", 3, "r", "lsf a", "2026-11-03T20:00:00Z")), "inc:3")
+    assert _units(named) == [("GA", 2, "r")]
+
+
+async def test_a_unit_another_of_its_groups_keeps_is_not_dropped(world: _World) -> None:
+    """Flips if a run older than the load's in one model's group is named though it is the newest of another model's
+    group it also lies in (a group the load does not write), or a run of the first group alone is not named."""
+    await world.apply(
+        pa.concat_tables(
+            [
+                _rows(("GA", 1, "r", "lsf a run 1", "2026-11-03T20:00:00Z"), geo=0),
+                _rows(("GA", 1, "r", "lsf b run 1", "2026-11-03T20:00:00Z"), geo=1),
+                _rows(("GA", 3, "r", "lsf a run 3", "2026-11-03T19:00:00Z"), geo=0),
+            ]
+        )
+    )
+    writer = _writer(world, _Head("inc:3"))
+    named = await _named(writer, world, _rows(("GA", 2, "r", "lsf a run 2", "2026-11-03T21:00:00Z")), "inc:3")
+    assert _units(named) == [("GA", 3, "r")]
+    # run 1's two rows and run 3's one read back by their key prefixes; model b's group read for run 1
+    assert named.counts.unit_rows_read == 3
+    assert named.counts.held_rows_read == 2 + 1
+
+
+async def test_after_the_copy_applies_the_note_is_pruned_and_the_answer_is_the_same(world: _World) -> None:
+    """Flips if the note keeps a commit its copy holds, lets one go while the copy's label holds its scope back, or
+    the drops differ once the copy holds what the note held."""
+    await world.apply(_rows(("CA", 1, "r", "lsf a run 1", "2026-11-03T20:00:00Z")))
+    writer = _writer(world, _Head("inc:3"))
+    first_rows = _rows(("GA", 1, "r", "lsf a run 1", "2026-11-03T20:00:00Z"))
+    first = await _named(writer, world, first_rows, "inc:3")
+    writer.committed(first, "inc:4")
+    second_rows = _rows(("GA", 2, "r", "lsf a run 2", "2026-11-03T21:00:00Z"))
+    before = await _named(writer, world, second_rows, "inc:3")
+    await world.apply(first_rows)
+    held_back = await _named(writer, world, second_rows, "inc:4", held=frozenset({"state:GA"}))
+    assert writer.noted == ("inc:4",), "a commit whose scope the copy's label holds back stays noted"
+    assert _units(held_back) == _units(before)
+    after = await _named(writer, world, second_rows, "inc:4")
+    assert writer.noted == ()
+    assert _units(after) == _units(before) == [("GA", 1, "r")]
+    assert after.counts.noted_units == 0 and after.counts.held_rows_read == 1
+
+
+async def test_a_noted_drop_is_not_named_again_while_the_copy_still_holds_the_unit(world: _World) -> None:
+    """Flips if a run this writer already dropped in a commit its copy has not applied is named again."""
+    await world.apply(_rows(("GA", 1, "r", "lsf a run 1", "2026-11-03T20:00:00Z")))
+    writer = _writer(world, _Head("inc:3"))
+    first = await _named(writer, world, _rows(("GA", 2, "r", "lsf a run 2", "2026-11-03T21:00:00Z")), "inc:3")
+    assert _units(first) == [("GA", 1, "r")]
+    writer.committed(first, "inc:4")
+    second = await _named(writer, world, _rows(("GA", 3, "r", "lsf a run 3", "2026-11-03T22:00:00Z")), "inc:3")
+    assert _units(second) == [("GA", 2, "r")]
+
+
+# -- takeover and restart: a scope named for once its copy is ready ---------------------------------------------------
+
+
+def _gauge(name: str, scope: str) -> float | None:
+    return REGISTRY.get_sample_value(name, {"table": TABLE, "scope": scope})
+
+
+async def test_a_takeover_with_its_copy_behind_skips_the_scope_and_names_the_other(world: _World) -> None:
+    """Flips if a writer that just took the lease names drops for a state its copy holds back, or for any state while
+    its copy is behind the log's head; or skips a state its copy is at the head of; or its gauges do not say it."""
+    await world.apply(_rows(("CA", 1, "r", "lsf a run 1", "2026-11-03T20:00:00Z")))
+    head = _Head("inc:9")
+    writer = _writer(world, head)
+    every = {"state:GA", "state:CA"}
+    with world.at("inc:7") as copy:
+        assert await writer.ready(copy, every) == frozenset()
+    assert _gauge("threetears_keep_units_scope_skipped", "state:GA") == 1
+    assert _gauge("threetears_keep_units_copy_behind", "state:CA") == 2
+    with world.at("inc:9", held=frozenset({"state:GA"})) as copy:
+        assert await writer.ready(copy, every) == {"state:CA"}
+        with pytest.raises(ScopeNotReadyError, match="state:GA"):
+            await writer.name(_rows(("GA", 2, "r", "lsf a run 2", "2026-11-03T21:00:00Z")), copy)
+        ca = await writer.name(_rows(("CA", 2, "r", "lsf a run 2", "2026-11-03T21:00:00Z")), copy)
+    assert _units(ca) == [("CA", 1, "r")]
+    assert _gauge("threetears_keep_units_scope_skipped", "state:GA") == 1
+    assert _gauge("threetears_keep_units_scope_skipped", "state:CA") == 0
+    assert _gauge("threetears_keep_units_copy_behind", "state:CA") == 0
+    with world.at("inc:9") as copy:
+        assert await writer.ready(copy, every) == every
+    assert _gauge("threetears_keep_units_scope_skipped", "state:GA") == 0
+    reads = head.reads
+    with world.at("inc:9") as copy:
+        assert await writer.ready(copy, every) == every
+    assert head.reads == reads, "the log's head is read only while a scope asked is not ready"
+
+
+async def test_a_takeover_with_its_copy_at_the_head_is_ready_and_names_the_copys_units(world: _World) -> None:
+    """Flips if a fresh writer whose copy is at the log's head is not ready, or names other drops than the units its
+    copy holds make."""
+    await world.apply(
+        _rows(("GA", 1, "r", "lsf a run 1", "2026-11-03T20:00:00Z"), ("GA", 2, "r", "lsf a run 2", None), geo=0)
+    )
+    writer = _writer(world, _Head("inc:12"))
+    named = await _named(writer, world, _rows(("GA", 3, "r", "lsf a run 3", "2026-11-03T21:00:00Z")), "inc:12")
+    assert _units(named) == [("GA", 1, "r")]
+
+
+async def test_a_copy_whose_whole_settle_is_due_is_not_ready(world: _World) -> None:
+    """Flips if a copy whose held units are not derived yet (its whole settle due) counts as ready."""
+    await world.apply(_rows(("GA", 1, "r", "lsf a run 1", "2026-11-03T20:00:00Z")))
+    writer = _writer(world, _Head("inc:3"))
+    with world.at("inc:3", derived=False) as copy:
+        assert await writer.ready(copy, {"state:GA"}) == frozenset()
+
+
+async def test_a_copy_of_a_restored_log_starts_the_writer_again(world: _World) -> None:
+    """Flips if a note of one log's tokens is compared with a copy's mark of another (a restored log): the writer
+    forgets its note and is ready only once the copy is at the new log's head."""
+    await world.apply(_rows(("GA", 1, "r", "lsf a run 1", "2026-11-03T20:00:00Z")))
+    head = _Head("inc:3")
+    writer = _writer(world, head)
+    first = await _named(writer, world, _rows(("GA", 2, "r", "lsf a run 2", "2026-11-03T21:00:00Z")), "inc:3")
+    writer.committed(first, "inc:4")
+    head.token = "new:2"
+    with world.at("new:1") as copy:
+        assert await writer.ready(copy, {"state:GA"}) == frozenset()
+    assert writer.noted == ()
+
+
+# -- at night size: a change costs its groups' held units -------------------------------------------------------------
+
+#: 51 states of 20 races, 20 runs a race, 49 counties a run: 999,600 rows before the rule keeps them
+_STATES, _OFFICES, _RUNS, _GEOS = 51, 20, 20, 49
+
+
+def _night(seed: int) -> pa.Table:
+    """a generated night (as ``test_keep_units``' ``_night``): each run one model of two families or none, each run's
+    rows one time (pairs of runs tied; about a tenth of runs with no time)."""
+    states, offices, runs, geos = _STATES, _OFFICES, _RUNS, _GEOS
+    rng = np.random.default_rng(seed)
+    state = np.repeat(np.arange(states), offices * runs * geos)
+    office = np.tile(np.repeat(np.arange(offices), runs * geos), states)
+    run = np.tile(np.repeat(np.arange(runs), geos), states * offices)
+    geo = np.tile(np.arange(geos), states * offices * runs)
+    family = rng.integers(0, 3, states * offices * runs)
+    untimed = rng.random(states * offices * runs) < 0.1
+    unit = (state * offices + office) * runs + run
+    model = pa.array(np.array(["lsf aaaa run 1", "lsf bbbb run 2", ""], dtype=object)[family[unit]], pa.string())
+    model = pc.if_else(pc.equal(model, ""), pa.nulls(len(model), pa.string()), model)
+    seconds = 1_793_750_000 + (run // 2) * 60
+    times = pc.strftime(pa.array(seconds * 1_000_000, pa.timestamp("us", tz="UTC")), format="%Y-%m-%dT%H:%M:%SZ")
+    times = pc.if_else(pa.array(untimed[unit]), pa.nulls(len(times), pa.string()), times)
+    return pa.table(
+        {
+            "state": pa.array([f"S{value:02d}" for value in range(states)], pa.string()).take(pa.array(state)),
+            "run_id": pa.array(run, pa.int64()),
+            "office_key": pc.cast(pa.array(office), pa.string()),
+            "geo_id": pc.cast(pa.array(geo), pa.string()),
+            "model_version": model,
+            "data_time": times,
+            "votes": pa.array(rng.integers(0, 1000, len(state)), pa.int64()),
+        },
+        schema=SCHEMA,
+    )
+
+
+def _kept_night() -> pa.Table:
+    """the night as the writer's copy holds it once the rule kept it: every group's newest runs, and its runs of no
+    time. Blocking, CPU: off the loop."""
+    night = _night(8)
+    assert night.num_rows == 999_600
+    return FoldedTable.of(TABLE_SCHEMA, scope=SCOPE).kept(night)
+
+
+def _expected(kept: pa.Table, load: pa.Table) -> tuple[int, set[tuple[Any, ...]], int]:
+    """for a load of one unit of race S17/3: the group's held units, the units the rule (the fold's, over the race's
+    rows and the load) lets go, and those units' rows in the copy. Blocking, CPU: off the loop."""
+    race = kept.filter(pc.and_(pc.equal(kept["state"], "S17"), pc.equal(kept["office_key"], "3")))
+    family = held_units_of(RULE, load)["model"][0].as_py()
+    held = held_units_of(RULE, race)
+    in_group = int(pc.sum(pc.equal(held["model"], family)).as_py())
+    every = pa.concat_tables([race, load])
+    kept_after = FoldedTable.of(TABLE_SCHEMA, scope=SCOPE).kept(every)
+
+    def units(rows: pa.Table) -> set[tuple[Any, ...]]:
+        return set(zip(*(rows[column].to_pylist() for column in RULE.unit), strict=True))
+
+    gone = units(every) - units(kept_after)
+    rows = sum(1 for unit in zip(*(race[column].to_pylist() for column in RULE.unit), strict=True) if unit in gone)
+    return in_group, gone, rows
+
+
+async def test_a_five_row_load_beside_a_night_reads_its_groups_held_units_alone(world: _World) -> None:
+    """Flips if naming a 5-row load of one new run beside a night of 999,600 rows (51 states) reads more of the
+    copy than its group's held units (one part) and the let-go runs' rows (one part), or names other runs than the
+    rule lets go: exactly the runs of its race and model the new run makes lose their place."""
+    kept = await asyncio.to_thread(_kept_night)
+    await world.apply(kept)
+    load = _rows(*[("S17", _RUNS, "3", "lsf aaaa run 9", "2026-12-01T00:00:00Z")] * 5)
+    in_group, gone, gone_rows = await asyncio.to_thread(_expected, kept, load)
+    assert gone, "the new run makes its race and model's newest lose its place"
+    writer = _writer(world, _Head("inc:1"))
+    with world.at("inc:1") as copy:
+        assert await writer.ready(copy, {"state:S17"}) == {"state:S17"}
+        named = await writer.name(load, copy)
+    assert set(_units(named)) == gone
+    counts = named.counts
+    assert counts.groups == 1
+    assert counts.held_rows_read == in_group, "the group's held units, by its key prefix"
+    assert counts.held_parts_read == 1, "the state's part alone"
+    assert counts.unit_rows_read == gone_rows and counts.unit_parts_read == 1, "the let-go runs' rows, by their prefix"
+    assert counts.units_named == len(gone)
+    assert counts.noted_units == 0
+
+
+async def test_a_load_of_an_older_unit_names_that_unit(world: _World) -> None:
+    """Flips if a load whose run is older than its race and model's newest is not named as its own drop."""
+    await world.apply(_rows(("GA", 5, "r", "lsf a run 5", "2026-11-03T22:00:00Z")))
+    writer = _writer(world, _Head("inc:3"))
+    named = await _named(writer, world, _rows(("GA", 4, "r", "lsf a run 4", "2026-11-03T21:00:00Z")), "inc:3")
+    assert _units(named) == [("GA", 4, "r")]
+
+
+def _version_rows(store: SharedArrowStore, table: str) -> pa.Table:
+    current = store.current
+    assert current is not None
+    with read_version(store.root, current.name) as mapped:
+        return mapped.tables[table].combine_chunks()
+
+
+def _held_rows(world: _World) -> int:
+    return _version_rows(world.store, HELD).num_rows
+
+
+async def test_a_copy_dropping_a_named_unit_keeps_the_answer(world: _World) -> None:
+    """Flips if, once the copy applies a commit's drop, the next load of the race names other runs than before."""
+    await world.apply(_rows(("GA", 1, "r", "lsf a run 1", "2026-11-03T20:00:00Z")))
+    writer = _writer(world, _Head("inc:3"))
+    second = _rows(("GA", 2, "r", "lsf a run 2", "2026-11-03T21:00:00Z"), geo=5)
+    first = await _named(writer, world, second, "inc:3")
+    writer.committed(first, "inc:4")
+    await world.apply(second)
+    await world.drop(_rows(("GA", 1, "r", "lsf a run 1", "2026-11-03T20:00:00Z")))
+    assert await asyncio.to_thread(_held_rows, world) == 1
+    third = await _named(writer, world, _rows(("GA", 3, "r", "lsf a run 3", "2026-11-03T22:00:00Z")), "inc:4")
+    assert writer.noted == ()
+    assert _units(third) == [("GA", 2, "r")]

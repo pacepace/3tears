@@ -688,6 +688,8 @@ module = [
     "threetears.core.collections.delta_fold",
     # and a keep rule as data worked out in Arrow: a group's held units, the units it lets go
     "threetears.core.collections.keep_units",
+    # and a writer naming the units a keep rule lets go, from its copy's held units read in a worker
+    "threetears.core.collections.writer_drops",
     # and a table's delta files (Arrow IPC) and the rail's Arrow types its columns are typed by
     "threetears.core.collections.delta_files",
     # and a batched invalidation's keys, packed and read as Arrow text columns

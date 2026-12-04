@@ -6,6 +6,53 @@ packages (bumped in lock-step).
 
 ## Unreleased
 
+### core: the writer names the units a keep rule lets go, from its own copy
+
+**New** (the owner's decisions of 2026-12-03, "rows the settle lets go", step 3 of 4): a writer loading a table that
+declares its keep rule as data names the units the load makes lose their place as copy-only drops in the load's own
+commit, and the loader names nothing itself. `threetears.core.collections.writer_drops`:
+
+- `WriterDrops(schema, *, pool, head)`: one a table (declaring `delta_keep_units` and `delta_state_scope`) and a lease
+  taken. `pool` is the pod's worker pool over its copy's store; `head` its generation source (`current(table)`, the
+  table's newest epoch in the change log, read from NATS).
+- `await ready(copy, scopes) -> frozenset[str]`: the scopes (`scope_of(value)`, `state:GA`) whose drops can be named.
+  A writer that has just taken the lease or restarted does not know what was written before it and not yet applied by
+  its copy, so a scope is ready once its copy's mark of the table is at or past the log's head, the copy's label does
+  not hold it back, and its held units are derived (no whole settle due). It then stays ready for the object's life.
+  A scope not ready is skipped that round, tried the next. Nothing blocks or waits; no time rule. The log's head is
+  read only while some scope asked is not ready yet.
+- `await name(rows, copy) -> NamedDrops`: in one worker job, the copy's held units of exactly the groups `rows` write
+  (one keyed range read of `<table>__held_units` by the groups as key prefixes), the note's units of those groups,
+  and the rows' own units, decided by `units_let_go`. A unit let go is read back from the copy's table by its key
+  prefix; any of its groups not read yet is read and decided again, so a unit another group keeps is never named.
+  `NamedDrops.copy_only_prefixes` / `copy_only_scope` go to `LoadDelta(...)` or
+  `CallerTransaction.record_copy_only_prefixes`. Rows of a scope not ready raise `ScopeNotReadyError`.
+- `committed(named, token)`: notes a commit (its token of the table) in memory, as Arrow, until the copy holds it: its
+  mark at or past the token and none of the commit's scopes held back. Pruned at the next call from the position
+  handed in; a copy of another log's incarnation (a restored log) starts the object again.
+- `WriterCopy(copy, applied, held=frozenset(), derived=True)`, or `WriterCopy.of(copy, table, stamp, marks,
+  settle_due=)` from `CopyFollower.current()`: the pinned version (`CopyAt`, leased by the caller), the table's mark,
+  the scopes its label holds back, and whether its held units are derived.
+- Gauges by table and scope: `threetears_keep_units_scope_skipped` (1 while skipped) and
+  `threetears_keep_units_copy_behind` (log positions behind the head at the last check of a scope not ready).
+- `DropCounts` counts each call: groups, held rows and parts read, the let-go units' rows and parts read, noted units,
+  units named.
+
+No L3 read or statement (shown with the L3 tripwire in the worker and the test's process). Measured at night size
+(999,600 rows generated in 51 states, kept by the rule; a 5-row load of one new run of one race): one group, its held
+units read by its key prefix from one part, the run(s) it makes lose their place read back from one part and named,
+exactly as the rule's fold lets them go.
+
+**Consumers (reports):** in step 4, the LSF county loader makes one `WriterDrops(lsf_county_projections schema,
+pool=ComputeWorkers.pool, head=<the pod's generation source>)` when it takes the write lease. Each round it pins its
+copy (`CopyFollower.current()`, `SharedCopyBackend.whole_settle_due` read first), asks `ready()` for the states it
+would load and loads only those; for each load it calls `name(rows, copy)` with the load's rows (constants included,
+in the copy's column types), passes the drops in `LoadDelta(copy_only_prefixes=, copy_only_scope=)`, and from
+`load_files(on_commit=)` calls `committed(named, generations[table])` for each commit of the table. The settle's
+let-go of those runs is deleted in the same step.
+
+**Upgrade:** none. Nothing calls it until a product does.
+
 ### core: a reset naming its delta file is dropped through the registry's one drop; owed file names use uuid7
 
 **Changed:** a reader applying a reset whose record names its delta file drops the table here through
