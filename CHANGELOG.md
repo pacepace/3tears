@@ -6,6 +6,8 @@ packages (bumped in lock-step).
 
 ## Unreleased
 
+## v0.96.6 -- 2026-12-03
+
 ### What a consumer must do at 0.96.6: take it, and move a test that stands in for `asyncpg.create_pool`
 
 Seven names a consumer calls changed inside; none changed its signature, so a 0.96.5 caller runs as it is:
