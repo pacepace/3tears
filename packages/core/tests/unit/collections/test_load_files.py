@@ -25,6 +25,7 @@ from collections.abc import Mapping, Sequence
 from datetime import UTC, datetime
 from typing import Any, ClassVar, Literal
 
+import pyarrow as pa  # type: ignore[import-untyped]
 import pytest
 from sqlalchemy import MetaData
 
@@ -648,6 +649,97 @@ async def test_a_failed_loads_epoch_still_names_its_prefixes_never_the_whole_tab
         await _load(pod)
     record = source.changes[("lsf_results", "inc:1")]
     assert record.prefixes == _PREFIXES
+
+
+# ----------------------------------------------------------------------
+# the key prefixes as one column and an Arrow array of its values (owner ruling, 2026-12-04): the same load as the
+# mappings naming them, so the request, the epoch and the wire are unchanged
+# ----------------------------------------------------------------------
+
+
+async def _loaded_both_ways(
+    bus: FakeNatsClient, mappings: Sequence[Mapping[str, Any]], values: pa.Array | pa.ChunkedArray
+) -> tuple[tuple[Any, ...], tuple[Any, ...]]:
+    """one load naming its prefixes as mappings, one as the column ``id`` and ``values``, each on its own pod and
+    store: what each store was handed and each epoch named."""
+    seen = []
+    for named in ({"prefixes": mappings}, {"prefix_column": "id", "prefix_values": values}):
+        store, source = _TableStore(), _CountingSource()
+        pod = _Pod(bus, store, source=source)
+        written = await pod.results.load_files(_FILES, columns=["id", "votes"], constants={"votes": 1}, **named)
+        record = source.changes[("lsf_results", "inc:1")]
+        seen.append((written, store.loads, store.key_prefixes, record.prefixes, record.partition))
+    return seen[0], seen[1]
+
+
+async def test_prefixes_as_a_column_and_its_arrow_values_load_exactly_as_the_mappings_naming_them(
+    bus: FakeNatsClient,
+) -> None:
+    by_mappings, by_arrow = await _loaded_both_ways(
+        bus, [{"id": "a"}, {"id": "b"}, {"id": "a"}], pa.array(["a", "b", "a"], pa.string())
+    )
+    assert by_arrow == by_mappings
+    assert by_arrow[2] == [[{"id": "a"}, {"id": "b"}]]
+
+
+async def test_a_chunked_array_of_prefix_values_loads_as_its_values_in_order(bus: FakeNatsClient) -> None:
+    by_mappings, by_arrow = await _loaded_both_ways(
+        bus, [{"id": "c"}, {"id": "a"}, {"id": "b"}], pa.chunked_array([["c"], [], ["a", "b"]], pa.string())
+    )
+    assert by_arrow == by_mappings
+    assert by_arrow[2] == [[{"id": "c"}, {"id": "a"}, {"id": "b"}]]
+
+
+async def test_an_empty_array_of_prefix_values_is_refused_as_an_empty_list_of_prefixes_is(
+    bus: FakeNatsClient, store: _TableStore, source: _CountingSource
+) -> None:
+    pod = _Pod(bus, store, source=source)
+    with pytest.raises(ValueError, match="prefixes= names none"):
+        await pod.results.load_files(_FILES, columns=["id", "votes"], prefixes=[])
+    with pytest.raises(ValueError, match="prefixes= names none"):
+        await pod.results.load_files(
+            _FILES, columns=["id", "votes"], prefix_column="id", prefix_values=pa.array([], pa.string())
+        )
+    with pytest.raises(ValueError, match="prefixes= names none"):
+        await pod.results.load_files(
+            _FILES, columns=["id", "votes"], prefix_column="id", prefix_values=pa.chunked_array([], pa.string())
+        )
+    assert store.loads == []
+    assert source.counts == {}
+
+
+@pytest.mark.parametrize(
+    ("named", "match"),
+    [
+        (
+            {"prefixes": [{"id": "a"}], "prefix_column": "id", "prefix_values": pa.array(["a"])},
+            "either as mappings .* never both",
+        ),
+        ({"prefix_column": "id"}, "prefix_values= is missing"),
+        ({"prefix_values": pa.array(["a"])}, "prefix_column= is missing"),
+        ({"prefix_column": "id", "prefix_values": pa.array(["a", None, "b"])}, "1 null values of 'id'"),
+        ({"prefix_column": "id", "prefix_values": pa.chunked_array([["a"], [None]])}, "1 null values of 'id'"),
+    ],
+)
+async def test_prefixes_as_a_column_are_refused_before_anything_is_sent_unless_given_whole_alone_and_non_null(
+    bus: FakeNatsClient, store: _TableStore, source: _CountingSource, named: dict[str, Any], match: str
+) -> None:
+    pod = _Pod(bus, store, source=source)
+    with pytest.raises(ValueError, match=match):
+        await pod.results.load_files(_FILES, columns=["id", "votes"], **named)
+    assert store.loads == []
+    assert source.counts == {}
+
+
+async def test_a_prefix_column_that_does_not_lead_the_key_is_refused_as_the_mapping_is(
+    bus: FakeNatsClient, store: _TableStore
+) -> None:
+    pod = _Pod(bus, store)
+    with pytest.raises(ValueError, match="not a key prefix"):
+        await pod.results.load_files(
+            _FILES, columns=["id", "votes"], prefix_column="votes", prefix_values=pa.array([1], pa.int64())
+        )
+    assert store.loads == []
 
 
 # ----------------------------------------------------------------------
