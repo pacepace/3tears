@@ -437,11 +437,88 @@ async def bare_loop_lateness(threads: int, seconds: float, *, every: float = 0.0
     workers = [asyncio.create_task(asyncio.to_thread(busy)) for _ in range(threads)]
     try:
         ends = time.perf_counter() + seconds
-        while time.perf_counter() < ends:
-            asked = time.perf_counter()
-            await asyncio.sleep(every)
-            late = max(late, time.perf_counter() - asked - every)
+        late = await _ticker_lateness(lambda: time.perf_counter() >= ends, every)
     finally:
         stop.set()
         await asyncio.gather(*workers)
+    return late
+
+
+#: the least time :func:`bare_loop_lateness_beside` ticks beside its load, in seconds: a shorter load is run again,
+#: back to back, until its runs add up to this. The window the hub's and langgraph's loop-timing tests give
+#: :func:`bare_loop_lateness` (``max(ran, 0.5)``), so the two baselines of a short pass tick over as long a window
+LOOP_LATENESS_AT_LEAST = 0.5
+
+
+async def bare_loop_lateness_beside(
+    load: Callable[[], Awaitable[Any]], *, at_least: float = LOOP_LATENESS_AT_LEAST, every: float = 0.002
+) -> float:
+    """the most a ticker on the running loop wakes late while the loop does nothing but await ``load()``: this
+    machine's own scheduling delay under the work under test's own off-loop load, right now.
+
+    :func:`bare_loop_lateness` loads the cores with GIL-free threads of its own. A path whose off-loop work is other
+    processes (a worker parsing on all its Arrow threads, the database answering) loads the machine differently, and
+    a baseline taken beside one idle thread does not measure the delay that load puts on the loop's thread. This one
+    runs that same load -- the path's worker jobs and database reads, handed in as ``load`` -- with the loop doing
+    nothing but the ticker and one await of it, so a test bounding the path's lateness at this plus its allowance
+    allows the machine exactly the delay its own load causes, and no more. The ticker is :func:`bare_loop_lateness`'s
+    (same sleep, same statistic: the worst wake past ``every``, in seconds), ticking from the load's start until the
+    tick in flight when its last run ends. The load runs once at least; a load shorter than ``at_least`` is run again,
+    back to back, until its runs add up to it. One that raises ends the measurement with that error, and a cancelled
+    measurement cancels the run in flight and waits for it, so no task outlives the call.
+
+    .. code-block:: python
+
+        bare = await bare_loop_lateness_beside(
+            lambda: asyncio.gather(*(workers.run(job) for job in jobs), *(db_pool.fetch(sql) for sql in reads)),
+            every=0.001,
+        )
+        assert late < bare + LOOP_MAY_BE_LATE
+
+    :param load: makes the off-loop work's awaitable, once a run: the path's worker jobs and reads, awaited together
+    :ptype load: Callable[[], Awaitable[Any]]
+    :param at_least: the least seconds of load to tick beside (:data:`LOOP_LATENESS_AT_LEAST`)
+    :ptype at_least: float
+    :param every: the ticker's sleep, as the test's own ticker sleeps
+    :ptype every: float
+    :return: the most the ticker woke late, in seconds
+    :rtype: float
+    """
+    TimesApart.check("bare_loop_lateness_beside()")
+    late = 0.0
+    ran = 0.0
+    runs = 0
+    # at least one run, however small ``at_least``
+    while runs == 0 or ran < at_least:
+        runs += 1
+        began = time.perf_counter()
+        running = asyncio.ensure_future(load())
+        try:
+            late = max(late, await _ticker_lateness(running.done, every))
+        finally:
+            if not running.done():
+                # cancelled while ticking: the load's run goes too, and is waited for, so no task outlives this call
+                running.cancel()
+                await asyncio.wait([running])
+        # the run's own answer: an error it raised propagates from here
+        await running
+        ran += time.perf_counter() - began
+    return late
+
+
+async def _ticker_lateness(over: Callable[[], bool], every: float) -> float:
+    """the most a ticker sleeping ``every`` on the running loop wakes late, ticking until ``over()``.
+
+    :param over: whether to stop, asked before each tick
+    :ptype over: Callable[[], bool]
+    :param every: the ticker's sleep
+    :ptype every: float
+    :return: the most the ticker woke late, in seconds (0 when it never ticked)
+    :rtype: float
+    """
+    late = 0.0
+    while not over():
+        asked = time.perf_counter()
+        await asyncio.sleep(every)
+        late = max(late, time.perf_counter() - asked - every)
     return late
