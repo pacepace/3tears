@@ -35,6 +35,7 @@ from threetears.datasources.drivers import (
 from threetears.datasources.drivers.asyncpg_driver import BORROWED_POOL_ACQUIRE_TIMEOUT_SECONDS, AsyncpgDriver
 from threetears.datasources.drivers.errors import DriverPoolBusyError
 from threetears.datasources.entities import DataSourceType
+from threetears.observe.failures import ResourceBusyError
 
 
 def _single_catalog_query(pool: MagicMock, schemas: list[str]) -> str:
@@ -1332,11 +1333,11 @@ class TestAPlatformPoolsNamedTimeout:
         assert raised.value.__cause__ is ran_out
 
     @pytest.mark.asyncio
-    async def test_an_owned_pool_that_ran_out_raises_the_timeout_itself(
+    async def test_an_owned_pool_that_ran_out_is_busy_too(
         self, postgres_config: PostgresConnectionConfig, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        """Flips if the driver's own pool's exhausted wait is turned into the borrowed pool's busy answer, or into
-        anything but the timeout the pool raised (the owned path re-raised asyncpg's TimeoutError as itself)."""
+        """Flips if the driver's own pool's exhausted wait escapes as a bare timeout (a host answers a bare
+        ``TimeoutError`` as a statement that passed its deadline, where nothing ran)."""
         pool = _build_mock_pool()
         ran_out = _out_of_connections()
 
@@ -1348,7 +1349,29 @@ class TestAPlatformPoolsNamedTimeout:
         pool.acquire = exhausted
         driver = _driver_owning(pool, postgres_config, monkeypatch)
 
+        with pytest.raises(DriverPoolBusyError, match="hub_l3.*4 of 4 in use") as raised:
+            await driver.fetch("SELECT 1")
+        assert raised.value.__cause__ is ran_out
+        # it declares a resource it waits for ran out, so a request handler failing with it answers its caller "busy"
+        assert isinstance(raised.value, ResourceBusyError)
+
+    @pytest.mark.asyncio
+    async def test_an_owned_pools_other_timeout_stays_itself(
+        self, postgres_config: PostgresConnectionConfig, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Flips if a timeout the pool did not name as a used-up wait (a connect's own bound) is answered busy."""
+        pool = _build_mock_pool()
+        connect_bound = TimeoutError("connect timed out")
+
+        @asynccontextmanager
+        async def slow_connect(**options: Any) -> Any:
+            raise connect_bound
+            yield  # pragma: no cover - never reached
+
+        pool.acquire = slow_connect
+        driver = _driver_owning(pool, postgres_config, monkeypatch)
+
         with pytest.raises(TimeoutError) as raised:
             await driver.fetch("SELECT 1")
-        assert raised.value is ran_out
+        assert raised.value is connect_bound
         assert not isinstance(raised.value, DriverPoolBusyError)

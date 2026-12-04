@@ -15,7 +15,14 @@ from threetears.core.tool_wire import CallContext
 from threetears.core.tool_wire import HeartbeatMessage, RegistrationManifest, ToolManifestEntry
 from threetears.core.collections.registry import CollectionRegistry
 from threetears.core.config import DefaultCoreConfig
-from threetears.nats import IncomingMessage, RequestError, set_default_namespace
+from threetears.nats import (
+    IncomingMessage,
+    RequestBusyError,
+    RequestError,
+    RequestFailedError,
+    RequestFailureKind,
+    set_default_namespace,
+)
 from threetears.registry.catalog import CatalogEntry, ToolCatalog, ToolEndpoint
 from threetears.registry.discovery import DiscoverRequest, DiscoverToolEntry, DiscoveryHandler
 from threetears.registry.health import HeartbeatSubscriber
@@ -567,6 +574,72 @@ class TestMultiPodFailover:
         published = nc.publish_reply.call_args.kwargs["message"]
         assert published.success is False
         assert published.error_code == "TOOL_TIMEOUT"
+
+    @pytest.mark.asyncio
+    async def test_a_pod_whose_handler_failed_is_not_failed_over(self) -> None:
+        """a pod that answered its handler failed may have run the tool: TOOL_FAILED, never sent to a sibling.
+
+        Flips if the failure answer reads as a dead pod (TOOL_UNAVAILABLE), which the loop sends to the next pod
+        and the hub's scheduled calls retry, running a tool that may have done part of its work a second time.
+        """
+        catalog = ToolCatalog()
+        entry = _make_catalog_entry(
+            endpoints=[
+                _make_endpoint(pod_id="pod-A", in_flight=0),
+                _make_endpoint(pod_id="pod-B", in_flight=0),
+            ],
+        )
+        await catalog.register(entry)
+
+        proxy = _make_proxy(catalog, namespace="test", timeout=5.0)
+        nc = AsyncMock()
+        failed = RequestFailedError(
+            subject="test.tools.internal.pod-A", kind=RequestFailureKind.BROKE, reference="1a2b3c4d"
+        )
+        nc.request_raw = AsyncMock(side_effect=failed)
+        await proxy.start(nc)
+
+        request = _make_call_request()
+        msg = _make_nats_msg(data=request.model_dump_json().encode("utf-8"))
+        await proxy.handle_call(msg)
+        await asyncio.sleep(0)
+
+        assert nc.request_raw.await_count == 1
+        published = nc.publish_reply.call_args.kwargs["message"]
+        assert published.success is False
+        assert published.error_code == "TOOL_FAILED"
+        assert "1a2b3c4d" in published.error and "may have run" in published.error
+
+    @pytest.mark.asyncio
+    async def test_a_pod_that_answered_busy_fails_over(self) -> None:
+        """a pod that answered busy ran out of a resource it waits for, so the call goes to a sibling, as for a dead pod."""
+        catalog = ToolCatalog()
+        entry = _make_catalog_entry(
+            endpoints=[
+                _make_endpoint(pod_id="pod-busy", in_flight=0),
+                _make_endpoint(pod_id="pod-live", in_flight=0),
+            ],
+        )
+        await catalog.register(entry)
+
+        proxy = _make_proxy(catalog, namespace="test", timeout=5.0)
+        nc = AsyncMock()
+        nc.request_raw = AsyncMock(
+            side_effect=[
+                RequestBusyError(subject="test.tools.internal.pod-busy", reference="5e6f7a8b"),
+                _make_tool_response(success=True, content="result: ok"),
+            ]
+        )
+        await proxy.start(nc)
+
+        request = _make_call_request()
+        msg = _make_nats_msg(data=request.model_dump_json().encode("utf-8"))
+        await proxy.handle_call(msg)
+        await asyncio.sleep(0)
+
+        assert nc.request_raw.await_count == 2
+        published = nc.publish_reply.call_args.kwargs["message"]
+        assert published.success is True
 
     @pytest.mark.asyncio
     async def test_all_pods_dead_removes_entry(self) -> None:
