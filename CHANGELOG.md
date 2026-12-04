@@ -6,6 +6,16 @@ packages (bumped in lock-step).
 
 ## Unreleased
 
+### conversations: the request collections declare the defaults their v002 migration gives
+
+`ConversationRequestsCollection` declared `revision` and `closers`, and `RequestAnswersCollection` declared `revision`,
+without the server default v002 adds them with, so a host's tier-parity check against the migrated tables reported
+three findings. They now declare `server_default="0"` (both `revision` columns) and `server_default="'[]'::jsonb"`
+(`closers`). No migration changes, and the package's own writes always name all three, so what they store is
+unchanged. The package's live test now holds all three request collections to their migrated tables.
+
+**Consumers:** nothing to change; the tier-parity findings for these three columns clear on the bump.
+
 ### core: a load's key prefixes as one column and an Arrow array of its values
 
 A consumer whose data is Arrow end to end built one small mapping per prefix to name a load's reach (`[{state_column:

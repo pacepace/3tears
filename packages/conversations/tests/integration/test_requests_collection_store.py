@@ -3,7 +3,9 @@
 pins what only a database can: the request tables' migration applies and replays; the collection
 store's compare-and-set holds under concurrent writers (an approval settles once, one sender claims a
 copy, a held call runs once); an answerer's second answer is dropped by the table; the scans (open,
-due, a dead sender's claims) read what was written; and v016's yolo pair round-trips.
+due, a dead sender's claims) read what was written; v016's yolo pair round-trips; and each request
+collection's ``TableSchema`` is the table its migrations build (every column, type, nullability, default
+and the primary key).
 """
 
 from __future__ import annotations
@@ -44,6 +46,7 @@ from threetears.core.collections import init_connection
 from threetears.core.collections.registry import CollectionRegistry
 from threetears.core.config import DefaultCoreConfig
 from threetears.core.data.migrations import MigrationRunner
+from threetears.core.testing.tier_parity import live_tier_parity_findings
 
 from .conftest import AsyncpgStore
 from .static_resolver import StaticAddressResolver
@@ -365,3 +368,20 @@ async def test_a_second_process_decides_on_what_the_first_wrote(
     finally:
         await pool.close()
         l1.reset()
+
+
+async def test_each_request_schema_is_its_migrated_table(
+    pg_schema: tuple[str, str], store: CollectionRequestStore
+) -> None:
+    """each request collection's declaration is the table v001-v003 leave: a column the migration gives a
+    default the declaration lacks is a finding (a consumer's tier-parity check found three, 2026-12-04)."""
+    url, schema = pg_schema  # the store fixture has migrated it
+    conn = await asyncpg.connect(url, server_settings={"search_path": f'"{schema}",public'})
+    try:
+        await init_connection(conn)
+        findings = await live_tier_parity_findings(
+            conn, [ConversationRequestsCollection, RequestAnswersCollection, RequestDeliveriesCollection]
+        )
+    finally:
+        await conn.close()
+    assert not findings, "\n".join(findings)
