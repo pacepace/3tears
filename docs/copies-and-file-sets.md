@@ -1,0 +1,300 @@
+# Copies, delta files and file sets
+
+3tears keeps a copy of your tables in shared memory on each pod and a delta file for every commit on a shared volume.
+This page covers four tasks: publishing files from a table that readers fetch, reading the copy by key, following the
+delta files from any position, and what happens when something is lost. Each step costs work in proportion to the
+change, not to the table. Nothing on this path reads L3, and nothing rebuilds a whole table.
+
+Every Python block below is a verbatim excerpt of one runnable sample,
+[`packages/core/examples/orders_file_sets.py`](../packages/core/examples/orders_file_sets.py). It uses one table,
+`orders`, keyed `(region, customer, order_id)`, with one part and one file-set cut per region. Run it from the repo
+root:
+
+```bash
+uv run --frozen python packages/core/examples/orders_file_sets.py
+```
+
+It needs no database and no NATS server. Two stand-ins in the sample play
+what a pod gets from 3tears' writer: `SampleLog`, the epoch log plus the writer's fold of it into the durable list,
+and `SampleAsks`, the writer's answer to a request for a lost file. Everything else is the library as a pod runs it.
+
+## Shared facts
+
+| Name | What it is | Value or unit |
+|---|---|---|
+| token | A commit's place in a table's epoch log | `{incarnation}:{N}`; `N` is shared by every table, so one table's numbers are not consecutive |
+| list position | A record's place in the table's durable delta list | `DeltaListPosition(token, position)`; `position` counts 1, 2, 3 for each table |
+| recorded position | What a file-set cut records for each source table | `{incarnation}:{N}@{K}` (`position_text`, `listed_at`); a full records the token alone |
+| list block | One file of the durable list | 128 entries; JSON; a full block never changes |
+| range read | Reading R records after a list position | `ceil(R / 128) + 1` blocks, opened by name; no directory listing |
+| part | One file of a copied table | One per scope value (`PartRule.scope_column`), in key order, marked so (`arrow_keys.KEY_ORDER_MARK`) |
+| set, cut | A file set and one slice of it | `FileSetSpec(set_name, cut, tables)`; names are 1 to 4 segments of letters, digits, `-`, `_` |
+| bundling | How a cut's files tier | `fan_out=10` files per bundle, `levels=1` (1 or 2), a new full once deltas reach `full_share=0.5` of the last full |
+| cut lease | Who writes a cut's next file | `KVLease` on `file-set-cut.<set>.<cut>`; TTL 30 s, renewed every 10 s |
+| set position | Where every cut of a set is at least | One NATS key, `file-set-position.<set segments>`, changed only by compare-and-set; bucket: memory storage, 3 replicas, no TTL |
+| `absent` | Asked keys a keyed read did not find | Safe to treat as deleted: a held key is only ever in the part its rule names |
+| `MisshapenTableError` | The copy's parts are not the shape the rule names | The keys are refused, never answered absent |
+| `PartNotInKeyOrderError` | A part does not say it is in key order | The keys are refused; the part is never sorted on read |
+| `KeysVerdict.UNKNOWN` | A table's moved keys cannot be named for a range | The table is not advanced this pass; `MovedTable.why` gives the reason |
+| waits | Reasons that pass on their own | `record_missing`, `owed`, `log_restoring`, `list_not_started`, `unconfirmed`, `file_unread` |
+| final reasons | Reasons the list can never give a range | `no_list`, `before_list`, `thinned`, `list_gap`, `list_behind_log`, `incarnation` |
+| `Wrote` | What one cut's pass wrote | `written`, `nothing moved`, `a table cannot advance by its keys`, `the cut has no file` |
+| `CannotAdvanceKind` | Which stage stopped a table | `keys unknown`, `the copy refused the keyed read`, `a cleared prefix the file-set key cannot say` |
+| named-ask answers | The writer's reply when a lost file is requested (`DeltaRecreateRequester.named_file`) | Ask again: `recreated`, `present`, `pending`, `superseded`, `no_writer`, `failed`. Never rebuilt: `covered`, `record_not_in_log`, `keys_not_listed`, `no_bracket`, `recovering` |
+| `FilelessResetError` | A whole-table reset whose record names no file | The writer's start fails; nothing is rebuilt from L3 |
+| `DeltaListMismatchError` | The list disagrees with a reader's position | The read stops; it never guesses |
+
+## Rules every consumer holds
+
+- **Every read is by key.** A keyed read maps only the parts the asked keys name and binary-searches each one. A
+  5-key change touches 5 keys in the parts they live in, never the table.
+- **Work is caused by a data change, never by a reader.** A pass runs because commits landed. Readers fetch immutable
+  files and do their own merging; nothing on this page runs per reader.
+- **No CPU work in the serving process.** File I/O runs on a thread. Searches, merges and file writes run in worker
+  processes (`SharedArrowPool`, `ProcessWorkers`). Rows cross the process boundary as Arrow in shared memory, never as
+  pickled Python objects.
+- **No fallback rebuilds or republishes a whole table.** When a table cannot advance by its keys, the answer is typed
+  and nothing is written in its place.
+- **No time-based rules.** Whether a record is lost, waiting or final comes from the list and the log's own answers.
+  Age decides none of it.
+
+## Publish files from your table
+
+You declare each cut once: its tables, their schemas and keys, and how rows merge. Then you call one pass per data
+change. The pass reads which keys moved since the set's position, reads each moved key's row from the copy, writes one
+delta file per cut the change names, and advances the set's position by compare-and-set. Cuts the change does not name
+are not read.
+
+A cut's first file is a full, written once at the cold start:
+
+```python
+def cut_spec(region: str) -> FileSetSpec:
+    """one region's cut: the table's columns, its key, the newest row per key."""
+    return FileSetSpec(set_name=SET, cut=region, tables={TABLE: FileSetTable(schema=SCHEMA, key=KEY, kind="newest")})
+
+
+SOURCE: Final = MovedSource(table=TABLE, key=KEY, scope_column="region")
+
+
+async def publish_first(shop: Shop, rows: pa.Table) -> None:
+    """the cold start: the copy takes every row, and each cut's first file is a full."""
+    token = shop.log.commit(rows)
+    await shop.copy.apply([ChangePage(ROWS, TABLE, rows)], whole={TABLE})
+    for region in REGIONS:
+        part = rows.filter(pc.equal(rows["region"], region))
+        await shop.writer.write_full(cut_spec(region), 0, {TABLE: part}, data_time=AT, reached={TABLE: token})
+```
+
+After each data change, run one pass over the whole set. Hold a lease on the copy's version while it runs. In a pod,
+`reader` is the epoch log reader (`threetears.epoch.generation.EpochGenerationReader`) and `asks` is
+`DeltaRecreateRequester`.
+
+```python
+async def one_pass(shop: Shop, positions: KvBucketLike, leases: KvBucketLike, rule: PartRule = RULE) -> SetUpdate:
+    """one pass over the whole set: what moved since the set's position, read once, written into the cuts it names."""
+    version = shop.version()
+    at = UpdatePass(
+        pool=shop.reads,
+        reader=shop.log,
+        delta_root=shop.volume,
+        list_workers=shop.files,
+        asks=shop.asks,
+        sources=(SOURCE,),
+        copy=CopyAt(root=str(shop.store.root), version=version, rules={TABLE: rule}, schemas={TABLE: SCHEMA}),
+        wanted={TABLE: shop.log.head()},
+        data_time=AT,
+    )
+    with shop.store.lease(version):
+        return await update_set(
+            positions,
+            KVLease(None, bucket=leases, pod_id="pod-a"),
+            shop.writer,
+            at,
+            [cut_spec(region) for region in REGIONS],
+            concurrency=2,
+        )
+```
+
+The sample's change upserts two `east` orders, upserts one `west` order and deletes another `west` order. The pass
+writes into those two cuts only:
+
+```text
+cuts named: ['east', 'west']; changes read once: 1 delta file(s)
+  east: written, 2 row(s) in 1 file(s), 1 copy part(s) read, 0 L3 request(s)
+  west: written, 2 row(s) in 1 file(s), 1 copy part(s) read, 0 L3 request(s)
+east's live chain: ['full', 'd']
+```
+
+What it costs, as `test_cut_updates.py` asserts at 1,000,000 rows (5 keys moved in one scope of 51): one file of 5
+rows; 10 rows read (5 key rows and 5 copy rows); 1 copy part mapped; 1 delta file read; 0 L3 requests; and written
+bytes under 1/500 of the cut's whole file (726 times smaller when measured). With two processes on one cut, one
+writes and the other reads nothing (`Outcome.HELD_ELSEWHERE`). `update_cuts` and `update_cut` run the same pass
+over named cuts, without the set's position.
+
+## Read a copy by key
+
+`keyed_rows_job` runs in a `SharedArrowPool` worker over a leased version. You hand it the keys and it returns the
+rows found and the keys absent. `keyed_prefix_rows_job` returns every row whose key starts with a given prefix (the
+key's first k columns), such as one customer's orders. `keyed_reads_job` reads several tables in one job. It can
+borrow keys already in shared memory from an earlier job's result, and it returns a refused table as that table's
+answer while reading the others.
+
+```python
+    version = shop.version()
+    asked = keys_of([("east", 7, 3), ("west", 2, 5), ("west", 2, 6)])
+    with shop.store.lease(version):
+        done = await shop.reads.run(
+            keyed_rows_job,
+            str(shop.store.root),
+            version,
+            RULE,
+            None,
+            read=False,
+            tables={KEYED_READ_TABLES[0]: asked},
+            result_bytes=1 << 20,
+        )
+    assert done.segment is not None
+    try:
+        found, absent = done.segment.tables[KEYED_READ_TABLES[1]], done.segment.tables[KEYED_READ_TABLES[2]]
+        print(f"found: {found.to_pylist()}")
+        print(f"absent (safe to treat as deleted): {absent.to_pylist()}")
+        print(f"parts mapped: {done.value.parts_mapped} of {len(REGIONS)}; rows taken: {done.value.taken}")
+    finally:
+        done.segment.close()
+```
+
+```python
+    customer = pa.table({"region": ["east"], "customer": pa.array([7], pa.int64())})
+    with shop.store.lease(version):
+        group = await shop.reads.run(
+            keyed_prefix_rows_job,
+            str(shop.store.root),
+            version,
+            RULE,
+            ("order_id", "amount"),
+            read=False,
+            tables={KEYED_PREFIX_TABLES[0]: customer},
+            result_bytes=1 << 20,
+        )
+```
+
+```text
+found: [{'region': 'east', 'customer': 7, 'order_id': 3, 'amount': 999}, {'region': 'west', 'customer': 2, 'order_id': 5, 'amount': 55}]
+absent (safe to treat as deleted): [{'region': 'west', 'customer': 2, 'order_id': 6}]
+parts mapped: 2 of 4; rows taken: 2
+east customer 7: 21 orders, 2989 in all
+```
+
+What it costs, as `test_keyed_parts.py` and `test_keyed_prefix_reads.py` assert: only the asked keys' parts are
+mapped, and each key costs about `log2` of its part's rows in compares per key column. The build plan measured 5 keys
+at 1,000,000 rows as 3 parts and about 231 compares, where a hash of the whole table reads all 1,000,000 rows. For a
+table keyed without its scope column, the part is found through its locator by binary search: 4,080 compares at most
+for 5 keys over 51 parts (`keyed_parts` module docstring). A prefix read of 5 groups of 40 rows at 1,000,000 rows was
+measured at 186 compares within one part and 6,236 across all 51 parts when the prefix does not name the scope.
+
+`CopyQueries(store).lookup` answers the same question for a query worker. It reads by key from the key-ordered parts,
+using the part rule recorded in the version it reads, and it refuses a table whose version records no rule with a
+typed error.
+
+## Follow delta files from any position
+
+The epoch log keeps records for a limited time. The durable delta list keeps every record for as long as its delta
+file exists, so a reader any distance behind reads the same way as one a second behind. Hold your place as
+`(token, list position)`. If you hold only a token (a full's), find its list position once with
+`delta_list_position`, then read ranges with `delta_file_ranges_at`. Read each named file's keys with
+`read_delta_key_rows`, which decodes only the key columns, the scope column and the delete flag. Pass the range to
+`delta_range_keys` to learn whether its keys are `known`, `unknown` or a `wait`.
+
+```python
+async def follow(shop: Shop, since: str) -> None:
+    print("== follow delta files from any position")
+    place = await delta_list_position(shop.log, shop.volume, TABLE, since, workers=shop.files)
+    assert place.position is not None, place.reason
+    (span,) = await delta_file_ranges_at(
+        shop.log, shop.volume, {TABLE: (place.position, shop.log.head())}, workers=shop.files
+    )
+    print(f"from {since}: {len(span.span.records)} record(s), {span.blocks_read} list block(s) read")
+    reads = {}
+    for record in span.span.records:
+        assert record.file is not None
+        # a small file read in a thread; a range of many goes through moved_keys, which reads in a worker
+        reads[record.file] = await asyncio.to_thread(
+            read_delta_key_rows, shop.volume / record.file, state_column="region"
+        )
+        moved = reads[record.file].rows
+        print(f"  {record.token}: {moved.num_rows} key(s) moved, {sum(moved[DELETED_COLUMN].to_pylist())} deleted")
+    assert span.reached is not None
+    print(f"keys: {delta_range_keys(span.span, reads).outcome}; next read starts after {position_text(span.reached)}")
+```
+
+```text
+from log:1: 1 record(s), 1 list block(s) read
+  log:2: 4 key(s) moved, 1 deleted
+keys: known; next read starts after log:2@2
+```
+
+The file's delete flag is not authoritative: a rebuilt file carries L3's flags as of the rebuild. Decide upsert or
+delete by reading the key from the copy, as the file-set pass does. To file keys under cuts in one worker job, use
+`moved_keys` (`MovedKeys`, `MovedTable`, `CutRule`), which wraps these four calls. A range that stops at a wait
+returns everything before the stop (`DeltaListRange.held`), so the next read continues from there and never opens the
+same blocks again.
+
+## Recovery
+
+| What goes wrong | What 3tears does | What you get | What is not done |
+|---|---|---|---|
+| A delta file is missing or unreadable | The pass requests it by name (`FileAsk.named_file`); the writer rebuilds it from L3 by key under the same name | The range stops at that record (`waiting: {'file_unread': 1}`); the next pass reads the file and writes the cut | No L3 read by the reader; no table rebuild. An answer that it will never be rebuilt makes the table's keys unknown |
+| A rebuilt file is marked partial, so its keys may be fewer than the commit's | Nothing more | The table's keys are unknown (`recreated_partial`) | The file is not used as complete |
+| The list has a gap: the log dropped records before the fold recorded them | The fold records the span as a gap entry | The table's keys are unknown (`list_gap`); its cuts get no file; the set's position stays where it was | The gap is not filled or guessed, and nothing is republished. A later change to the table still cannot be published past it |
+| The copy's part is the wrong shape for its rule, or not marked in key order | The read refuses the part. The copy repairs an unmarked part on its own (a one-part reorder) | `MisshapenTableError` or `PartNotInKeyOrderError`, raised as itself across the worker; in a pass, `CannotAdvanceKind.COPY_REFUSED` with nothing written; the next pass reads the same keys again | Keys are never answered absent, and nothing is sorted on read |
+| A whole-table reset | A reset that names its file is applied as a clear of every row (the empty prefix) followed by its rows | Every cut but the shared one gets one file: the clear, then the rows | A reset that names no file is not rebuilt: the writer's start raises `FilelessResetError`, and a reader gets keys unknown (`reset`) |
+| The list is not readable yet, the log is being restored, or a file is owed or unconfirmed | Nothing; these are waits | The range stops at the last listed position and the next pass continues from there | Not treated as unknown |
+
+On a per-cut pass (`update_cut`, `update_cuts`), a table that cannot advance is listed in `CutWrite.cannot_advance`.
+On a set pass (`update_set`), a table whose keys are unknown names no cut, so it shows up only as a count by reason
+in `SetUpdate.read_costs.cannot_advance`, and the set's position stays where it was. Either way the count is in
+`CutUpdateCosts.cannot_advance`. The sample reads it this way:
+
+```python
+        for stuck in write.cannot_advance:
+            reason = stuck.why.partition(":")[0]
+            print(f"  {stuck.table} cannot advance: {stuck.kind} ({reason}); nothing written in its place")
+```
+
+```python
+    print("== recovery: a gap in the list")
+    shop.log.lost_span()
+    changed = orders([("south", 4, 2, 77)])
+    shop.log.commit(changed)
+    await shop.copy.apply([ChangePage(ROWS, TABLE, changed)])
+    gapped = await one_pass(shop, positions, leases)
+    print(f"cannot advance: {dict(gapped.read_costs.cannot_advance)}; cuts named: {list(gapped.named)}")
+    print(f"the set's position held: {gapped.reached == gapped.start}")
+```
+
+```text
+== recovery: a lost delta file
+asked for: ['orders orders/w3.arrow at log:3']; waiting: {'file_unread': 1}; cuts named: []
+cuts named: ['north']; changes read once: 1 delta file(s)
+  north: written, 1 row(s) in 1 file(s), 1 copy part(s) read, 0 L3 request(s)
+== recovery: a part the keyed read refuses
+refused, never answered absent: MisshapenTableError for orders
+cuts named: ['east']; changes read once: 1 delta file(s)
+  east: a table cannot advance by its keys, 0 row(s) in 0 file(s), 0 copy part(s) read, 0 L3 request(s)
+  orders cannot advance: the copy refused the keyed read (MisshapenTableError); nothing written in its place
+  east: written, 1 row(s) in 1 file(s), 1 copy part(s) read, 0 L3 request(s)
+== recovery: a gap in the list
+cannot advance: {'list_gap': 1}; cuts named: []
+the set's position held: True
+```
+
+No automatic repair exists today for a table whose keys are unknown: its cuts stay where they are, and each pass counts
+it. A lost set position is the one thing rebuilt automatically. It is re-derived from the cuts' own listings (one
+`live.json` read per cut, no data file opened) and counted in `file_set_position_rederived_total`.
+
+## How this page is kept true
+
+`packages/core/tests/unit/collections/test_orders_file_sets_sample.py` runs the sample. It checks that every Python
+block on this page appears verbatim in the sample file, and that every line of every `text` block is a line the
+sample printed. The cost figures quoted above come from the named tests' assertions and from the 3tears build plan's
+measurements. The page restates none of them as a new promise.
