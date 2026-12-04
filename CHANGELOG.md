@@ -61,17 +61,29 @@ let go and the group was left holding neither. `threetears.core.collections.writ
   applies in the log's order, each commit as its delta file does (removals, then its rows, then its drops): a unit
   removed and written again by a later commit is held again, and a commit that removes and writes a unit (one token,
   `removed` and `committed` in either order) holds it.
-- `DropCounts.removed_units`: the held units the note's removals took out of the groups decided.
+- `WriterDrops.name(rows, copy, *, replaces=())`: a load that replaces rows hands the prefixes it replaces (the same
+  shape as `removed(prefixes=)`; a prefix wider than the unit refused). The load is named before its commit, so its
+  own removal was not in the note: the unit's old rows still counted as its order value (a unit held and written is
+  one unit at its largest order value), and a replacement lowering it named a unit between the old value and the new
+  as let go for that load. Now every unit under `replaces` is taken out of the held units after the note and before
+  the load's units, as a removal noted at the load's own token is. A filter of the held units already read: no read
+  of its own (the night-size read counts unchanged).
+- `DropCounts.removed_units`: the held units the note's removals and the load's `replaces` took out of the groups
+  decided.
 
 No L3 read or statement; the job's reads are unchanged (shown at night size: a removal of a race's newest runs and a
 clear of another state noted, a 5-row load reads its group's held units from one part and nothing of the cleared
 state).
 
+Still outside: an update lowering a row's order value in place (no replaced prefix, no delete marker), and any
+removal the caller does not hand in.
+
 **Consumers (reports):** the LSF county loader calls `removed(generations[table], ...)` from the same `on_commit`
 where it calls `committed`, for every commit of the table that removes rows: its `delete_prefixes` of runs the source
 let go (`prefixes=` those prefixes), a clear of a state (`scopes=[writer.scope_of(state)]`, or its `{"state": ...}`
 prefix), a reset (`prefixes=[{}]`), and a load replacing a unit's rows (`prefixes=` its `LoadDelta.replaces`, same
-token as its `committed`).
+token as its `committed`). A load replacing rows also calls `name(rows, copy, replaces=<its LoadDelta.replaces>)`
+before its commit (for delete markers then new rows in one commit, `replaces=` those markers' prefixes).
 
 **Upgrade:** none until a product calls it.
 
