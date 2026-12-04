@@ -21,9 +21,18 @@ is now read by its old rule until its next change re-cuts it.
 - Cost: the version's manifest read once more and each table's columns file's footer (`<table>@.arrow`, the schema
   alone, no row; about 1 KB) opened; no part read added. Counted tests unchanged (`test_moved_rows`,
   `test_cut_updates`, `test_cut_update_costs`, `test_writer_drops`).
-- A table whose version records no rule (published whole, not by a copy's writer) cannot advance in a pass, its
-  refusal `_UnrecordedRuleError: ...` named in `CutTableRows.why` (`CannotAdvanceKind.COPY_REFUSED`); the cut's other
-  tables are read. In a writer's drops it is raised (a `LookupError`), as the copy lookup raises it.
+- A table whose version holds part files of it and records no rule (published whole, not by a copy's writer) cannot
+  advance in a pass, its refusal `_UnrecordedRuleError: ...` named in `CutTableRows.why`
+  (`CannotAdvanceKind.COPY_REFUSED`); the cut's other tables are read. In a writer's drops it is raised (a
+  `LookupError`), as the copy lookup raises it. A table whose version holds **no part file** of it and records no rule
+  (a consumer's first version, every table published empty, e.g. reports' `store.publish("c-0", {table:
+  Parts(schema=schema, parts={})})`) is read as nothing held, exactly as the same table recording its rule: in a pass
+  no row moved in and every moved key a delete, no part mapped; in a writer's drops no unit held. Its first change
+  publishes through the copy's backend, which records the rule. `shared_copy.recorded_rule(files, table, asked=...)`
+  (the keyword is new) is the one place the three reads (lookup, cut, drops) take the rule from: the recorded rule,
+  or, given `asked`, for a table with no part file and no rule the table held whole keyed by the asked columns.
+  Without `asked` it refuses every unruled table, as before. It reads the columns file's footer, as before; whether a
+  part is held is read from the version's manifest already read, no listing and no other file.
 - `CopyAt` is unchanged (`CopyAt(root, version, rules, schemas, casts=EMPTY)`). `rules` is now read for one thing:
   the locator column a pass files a cleared locator value by (`cut_updates.UpdatePass.sources`).
 
@@ -65,7 +74,10 @@ removed, with no fallback.
   added, nothing cached. `shared_copy.ruled_schema(schema, rule)` (new) is the writer's half.
   `shared_arrow` now rewrites a table's columns file when only its metadata changed (it kept the base's before).
 - A table the keyed read cannot answer is refused with its typed error: a `LookupError` for a table whose version
-  records no rule (a copy published before this release: the next change to it records one); `keyed_parts.MisshapenTableError` for a table not in its rule's shape;
+  holds part files of it and records no rule (a copy published before this release: the next change to it records
+  one), while a table holding no part file and recording no rule (a consumer's first version, published empty)
+  answers no rows, its columns, types and counts as a ruled empty table's (`recorded_rule(..., asked=)`);
+  `keyed_parts.MisshapenTableError` for a table not in its rule's shape;
   `arrow_keys.PartNotInKeyOrderError` for a part not marked in key order; `arrow_keys.KeyPrefixError` for key columns
   that are neither the table's key nor a leading slice of it.
 - Tests: `testing.published_copy.PublishedCopy` now publishes every table with a primary key in key-ordered parts by a

@@ -551,9 +551,11 @@ def cut_rows_job(
     re-tiering) before the next change to the table re-cuts its parts; a read by the rule of the moment found parts of
     another shape and the table could not advance (``MisshapenTableError``), the change that would re-cut it read the
     same way. **Its cost**: the version's manifest read once (``shared_arrow.version_files``) and, a table, its columns
-    file's footer (``{table}@.arrow``: the table's schema, no row), no part mapped. A table whose version records no rule
-    (published whole, not by a copy's writer) is that table's refusal, the copy lookup's own
-    (``shared_copy._UnrecordedRuleError``, a ``LookupError``), the cut's other tables read on.
+    file's footer (``{table}@.arrow``: the table's schema, no row), no part mapped. A table holding parts whose version
+    records no rule (published whole, not by a copy's writer) is that table's refusal, the copy lookup's own
+    (``shared_copy._UnrecordedRuleError``, a ``LookupError``), the cut's other tables read on; one holding no part and
+    recording no rule (a consumer's first version) is read as held whole by its file-set key, every moved key absent,
+    no part mapped, as a ruled empty table is read (``shared_copy.recorded_rule``'s ``asked``).
 
     :param context: the job's result slot (the keys are lent, ``lent``)
     :ptype context: JobContext
@@ -578,7 +580,7 @@ def cut_rows_job(
     refused: list[KeyedAnswer] = []
     for plan in plans:
         try:
-            rule = recorded_rule(files, plan.table)
+            rule = recorded_rule(files, plan.table, asked=plan.key)
         except LookupError as unread:
             if file_name(plan.table, "") not in files:
                 raise

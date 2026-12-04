@@ -18,9 +18,15 @@ import numpy as np
 import pyarrow as pa
 import pytest
 
+from threetears.core.cache.duckdb import STAGE_PREFIX, StagedChange
+from threetears.core.collections.copy_follower import FollowedTable
 from threetears.core.collections.copy_parts import PartRule, tier_of
 from threetears.core.collections.copy_queries import CopyQueries
-from threetears.core.collections.shared_copy import ROWS, ChangePage, SharedCopyBackend, recorded_rule
+from threetears.core.collections.copy_reads import QueriedReads
+from threetears.core.collections.copy_stages import SharedCopyStages
+from threetears.core.collections.keyed_parts import KeyedCounts
+from threetears.core.collections.schema_backed import BIGINT_TYPE, STRING_TYPE, Column
+from threetears.core.collections.shared_copy import ROWS, ChangePage, SharedCopyBackend, recorded_rule, ruled_schema
 from threetears.core.shared_arrow import Parts, SharedArrowStore, version_files
 
 from packages.core.tests.unit.collections import copy_hooks
@@ -165,3 +171,115 @@ async def test_a_store_started_on_a_copy_published_before_rules_records_every_ta
     finally:
         await queries.close()
         await backend.close()
+
+
+#: the second table as the follower declares it: its keys reach the copy's read as text, as a change record names them
+_SEATS_FOLLOWED = FollowedTable(
+    name="seats", key=_SEATS_KEY, columns=(Column("seat_id", BIGINT_TYPE), Column("holder", STRING_TYPE))
+)
+
+
+def _seats(*ids: int) -> pa.Table:
+    return pa.table({"seat_id": pa.array(list(ids), pa.int64()), "holder": [f"h{at}" for at in ids]}, schema=_SEATS)
+
+
+async def _ruled_empty_answer(tmp_path: Path, asked: pa.Table) -> tuple[pa.Schema, KeyedCounts | None]:
+    """what a lookup of ``seats`` answers over a version recording its rule and holding no part: the answer an empty
+    unruled table must equal."""
+    store = SharedArrowStore(tmp_path / "ruled", max_bytes=1 << 28)
+    store.publish("c-0", {"seats": Parts(ruled_schema(_SEATS, _SEATS_RULE), {})})
+    queries = CopyQueries(store, workers=1)
+    try:
+        answer = await queries.lookup("seats", asked, _SEATS_KEY, casts={"seat_id": "BIGINT"})
+        try:
+            assert answer.table.num_rows == 0
+            return answer.table.schema, answer.counts
+        finally:
+            await answer.aclose()
+    finally:
+        await queries.close()
+
+
+async def test_an_empty_table_its_first_version_records_no_rule_for_is_read_as_no_rows_until_its_first_change(
+    tmp_path: Path,
+) -> None:
+    """Flips if a table a consumer published empty in the copy's first version, with no rule (the reports pod's
+    ``store.publish("c-0", {table: Parts(schema, {})})`` before the backend is attached), is refused by the follower's
+    read before its first change (``shared_copy._UnrecordedRuleError``): the pass fails and is retried for ever, and the
+    change that would record the rule never applies (a wedge, 2026-12-03). With no part held there is nothing a rule
+    could mis-read: the read answers no rows, as a ruled empty table answers (same columns, types, counts), and the
+    change then lands through the follower's own stage and apply, which records the rule its parts are cut by."""
+    root = tmp_path / "shm"
+    store = SharedArrowStore(root, max_bytes=1 << 28)
+    # the consumer's first version, every table empty and no rule, before the backend is attached
+    store.publish("c-0", {"runs": Parts(_SCHEMA, {}), "seats": Parts(_SEATS, {})})
+    stages = SharedCopyStages(
+        SharedCopyBackend(
+            store,
+            {"runs": _SCHEMA, "seats": _SEATS},
+            {"runs": _BY_STATE, "seats": _SEATS_RULE},
+            merges=copy_hooks.MergesNone(),
+            preload=(copy_hooks.__name__,),
+        )
+    )
+    queries = CopyQueries(store, workers=1)
+    reads = QueriedReads(queries)
+    try:
+        await stages.start()
+        assert store.current is not None and store.current.name == "c-0", "the consumer's version is the copy's first"
+        # both tables empty and unruled: a whole-key read and a read by a leading slice of the key answer nothing
+        assert await _votes(queries, ("VA", 1, 3)) == []
+        prefix = await queries.lookup("runs", pa.table({"state": pa.array(["VA"], pa.string())}), ("state",))
+        try:
+            assert prefix.table.num_rows == 0 and prefix.table.schema.equals(_SCHEMA)
+        finally:
+            await prefix.aclose()
+        # a change to the other table first: its publish rides on the consumer's version, ``seats`` untouched
+        await stages.backend.apply([ChangePage(ROWS, "runs", _rows("VA", 1, 1))])
+        current = store.current
+        assert current is not None and current.name != "c-0"
+        files = version_files(root, current.name)
+        assert recorded_rule(files, "runs") == _BY_STATE
+        with pytest.raises(LookupError):
+            recorded_rule(files, "seats")
+        assert not [name for name in files if name.startswith("seats@") and name != "seats@.arrow"], "no part held"
+
+        asked = pa.table({"seat_id": pa.array(["7", "8"], pa.string())})
+        # the follower's read before the change (``copy_follower._held_arrow``): no rows, never refused
+        before = await reads.rows_of_keys(_SEATS_FOLLOWED, list(_SEATS_KEY), asked, ["seat_id", "holder"])
+        assert before.num_rows == 0
+        answer = await queries.lookup("seats", asked, _SEATS_KEY, casts={"seat_id": "BIGINT"})
+        try:
+            unruled = answer.table.schema, answer.counts
+        finally:
+            await answer.aclose()
+        assert unruled[1] == KeyedCounts(parts_mapped=0, compared=0, taken=0)
+        ruled = await _ruled_empty_answer(tmp_path, asked)
+        assert unruled[0].equals(ruled[0], check_metadata=True) and unruled[1] == ruled[1]
+
+        # the change, through the follower's stage and apply
+        stage = f"{STAGE_PREFIX}seats_rows"
+        assert stages.stage_rows(stage, "seats", _seats(7, 9), _SEATS_KEY) == 2
+        assert await stages.apply_staged([StagedChange(table="seats", key=_SEATS_KEY, rows=stage)], mark=1) == 2
+        current = store.current
+        assert current is not None
+        assert recorded_rule(version_files(root, current.name), "seats") == _SEATS_RULE
+        after = await reads.rows_of_keys(_SEATS_FOLLOWED, list(_SEATS_KEY), asked, ["seat_id", "holder"])
+        assert after.to_pylist() == [{"seat_id": 7, "holder": "h7"}]
+    finally:
+        await queries.close()
+        await stages.close()
+
+
+async def test_a_table_holding_parts_its_version_records_no_rule_for_is_still_refused(tmp_path: Path) -> None:
+    """Flips if a table that holds part files but records no rule its parts were cut by (published whole, not by a
+    copy's writer) is read by a rule guessed for it, or answered absent: a rule could mis-read its parts, so the
+    lookup is refused (``shared_copy._UnrecordedRuleError``, a ``LookupError``), never answered."""
+    store = SharedArrowStore(tmp_path / "shm", max_bytes=1 << 28)
+    store.publish("c-0", {"seats": Parts(_SEATS, {"all": _seats(7, 9)})})
+    queries = CopyQueries(store, workers=1)
+    try:
+        with pytest.raises(LookupError, match="records no rule"):
+            await queries.lookup("seats", pa.table({"seat_id": pa.array([7], pa.int64())}), _SEATS_KEY)
+    finally:
+        await queries.close()

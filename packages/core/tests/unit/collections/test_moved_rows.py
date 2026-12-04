@@ -641,6 +641,36 @@ async def test_a_table_its_version_records_no_rule_for_cannot_advance_and_the_ot
         _close(rows, moved)
 
 
+async def test_an_empty_table_its_version_records_no_rule_for_is_read_as_a_ruled_empty_table(
+    pool: SharedArrowPool, copy: NightCopy, moves: _Moves
+) -> None:
+    """Flips if a table that holds no part and records no rule (a consumer's first version, every table published
+    empty before the copy's writer cut it) cannot advance (``_UnrecordedRuleError``): with no part there is nothing a
+    rule could mis-read. It is read as nothing held, no row moved in and every moved key answered absent, exactly as
+    the same empty table recording its rule is read (same deletes, same counts: no part mapped)."""
+    emptied = {scope: None for scope in ("VA", "IL")}
+    lsf_key = PART_RULES[LSF_TABLE].key
+    moves.commit(LSF_TABLE, lsf_delta([("VA", 1, "VA-G"), ("VA", 2, "VA-S")]))
+    moves.commit(RESULTS_TABLE, results_delta([("VA", 50)]))
+    moved = await moves.keys(pool)
+    unruled = copy.publish({LSF_TABLE: Parts(order_said(SCHEMAS[LSF_TABLE], lsf_key), emptied)}, base=copy.version)
+    rows = await _rows(pool, moved, "VA", copy, unruled)
+    # the same version, the table's rule recorded with its columns, no part held
+    ruled = copy.publish({LSF_TABLE: Parts(copy_columns(LSF_TABLE), {})}, base=unruled)
+    held = await _rows(pool, moved, "VA", copy, ruled)
+    try:
+        lsf, ruled_lsf = rows.tables[LSF_TABLE], held.tables[LSF_TABLE]
+        assert lsf.verdict is RowsVerdict.DELTA and lsf.why is None, lsf.why
+        assert lsf.upserts is None and lsf.counts.taken == 0 and lsf.counts.parts_mapped == 0
+        assert lsf.counts == ruled_lsf.counts and lsf.counts.deletes == 2
+        assert lsf.deletes is not None and ruled_lsf.deletes is not None
+        assert lsf.deletes.rows.equals(ruled_lsf.deletes.rows, check_metadata=True)
+        results = rows.tables[RESULTS_TABLE]
+        assert results.verdict is RowsVerdict.DELTA and results.counts.taken == 1
+    finally:
+        _close(rows, held, moved)
+
+
 def _segments_of(table: Any) -> list[Any]:
     return [each.segment for each in (table.upserts, table.deletes) if each is not None]
 
