@@ -27,6 +27,22 @@ another). A wait that runs out, at that limit or at a caller's own ``timeout=``,
 one ``threetears_pg_pool_acquire_timeouts_total{pool}``. Every wait that gets a connection or runs out
 is one sample of ``threetears_pg_pool_acquire_wait_seconds{pool}``, so a pool filling up shows before
 it times out. A cancelled wait propagates :class:`asyncio.CancelledError` and counts nothing.
+
+**The release is bounded by the same limit.** asyncpg keeps an acquire's ``timeout`` on the connection's
+holder (``Pool._acquire``, ``pool.py`` 1004-1006: ``ch._timeout = timeout``) and uses it as the release's
+budget when the release names none (``Pool.release`` 1049-1050), which is every release:
+``PoolAcquireContext.__aexit__`` calls ``self.pool.release(con)`` with no timeout (1186-1194). The holder's
+release spends that budget waiting for a statement's cancellation to be acknowledged
+(``PoolConnectionHolder.release`` 253-258, ``protocol.pyx`` ``_wait_for_cancellation`` 746-772) and then on the
+reset (269-274); when it runs out, asyncpg terminates the connection (``protocol.pyx`` 759-765, or the
+``except`` at ``pool.py`` 275-286) and the pool opens a fresh one on the next acquire. An acquire that named
+no timeout used to leave that budget None: a statement cancelled on a peer that vanished without a reset
+left its connection checked out for ever, and the pool looked full for ever. So a wait that names no
+``timeout`` hands the pool's limit to asyncpg as the acquire's own (the same bound, and the release's
+budget with it), and :meth:`BoundedAcquirePool.release` counts and logs, once at ERROR, a release that ran out
+of its budget (``threetears_pg_pool_connections_terminated_on_release_total{pool}``), then raises asyncpg's
+``TimeoutError`` as asyncpg always has. A caller's own ``timeout=`` is its release's budget, as before; a pool
+built with ``acquire_timeout=None`` keeps asyncpg's unbounded release.
 """
 
 from __future__ import annotations
@@ -78,6 +94,14 @@ _ACQUIRE_WAIT_SECONDS = histogram(
     description="seconds a caller waited to get a pool connection (those that got one and those that ran out), by pool",
     label_names=("pool",),
     buckets=_ACQUIRE_WAIT_BUCKETS_SECONDS,
+)
+
+
+_TERMINATED_ON_RELEASE = counter(
+    "threetears_pg_pool_connections_terminated_on_release_total",
+    description="pool connections asyncpg terminated because their release ran out of its budget (a statement's "
+    "cancellation never acknowledged, or a reset never answered), by pool",
+    label_names=("pool",),
 )
 
 
@@ -221,6 +245,7 @@ class BoundedAcquirePool(asyncpg.Pool):  # type: ignore[misc]
         # the labelled children, looked up once: a wait then costs one clock read and one observe
         self._wait_seconds = _ACQUIRE_WAIT_SECONDS.labels(pool=pool_name)
         self._timeouts = _ACQUIRE_TIMEOUTS.labels(pool=pool_name)
+        self._terminated_on_release = _TERMINATED_ON_RELEASE.labels(pool=pool_name)
 
     @property
     def pool_name(self) -> str:
@@ -249,7 +274,38 @@ class BoundedAcquirePool(asyncpg.Pool):  # type: ignore[misc]
         :return: the acquire, to enter or await
         :rtype: _BoundedAcquire
         """
-        return _BoundedAcquire(super().acquire(timeout=timeout), self._bounded, timeout)
+        # asyncpg is handed the pool's limit when the caller names none: it keeps it as the release's budget
+        # (module docstring). The wait itself is still bounded and named by ``_bounded``, whose own timer is
+        # armed first, so it is the one that has expired whenever asyncpg's fires.
+        handed = self._acquire_timeout if timeout is None else timeout
+        return _BoundedAcquire(super().acquire(timeout=handed), self._bounded, timeout)
+
+    async def release(self, connection: Any, *, timeout: float | None = None) -> None:
+        """release ``connection`` to the pool, as asyncpg does; one that ran out of its budget is counted and logged.
+
+        The budget is ``timeout``, else the acquire's (the caller's own ``timeout=``, else the pool's limit). A
+        release that runs out of it has had its connection terminated by asyncpg; the pool opens a fresh one on
+        demand.
+
+        :param connection: the connection the pool handed out
+        :ptype connection: Any
+        :param timeout: this release's budget in seconds; None for the acquire's
+        :ptype timeout: float | None
+        :return: nothing
+        :rtype: None
+        :raises TimeoutError: asyncpg's own, when the release ran out of its budget and the connection was terminated
+        """
+        try:
+            await super().release(connection, timeout=timeout)
+        except TimeoutError:
+            self._terminated_on_release.inc()
+            log.error(
+                f"pg pool connection terminated on release: name={self._pool_name} max_size={self.get_max_size()}: "
+                "its release ran out of its budget (a statement's cancellation never acknowledged, or the reset never "
+                "answered: a database peer that stopped answering); the pool opens a fresh connection on demand",
+                extra={"extra_data": {"pool_name": self._pool_name, "max_size": self.get_max_size()}},
+            )
+            raise
 
     async def _bounded(self, acquiring: Awaitable[Any], timeout: float | None) -> Any:
         """``acquiring``, cut off at the limit, timed; a wait that ran out is logged, counted and named.
@@ -258,7 +314,10 @@ class BoundedAcquirePool(asyncpg.Pool):  # type: ignore[misc]
         release's default bound), so this adds no second timer for it; every ``TimeoutError`` from such a
         wait is read as the wait running out, as asyncpg's ``wait_for`` and every caller already read it.
         A wait with no ``timeout`` runs under the pool's own limit here, and only that limit expiring is
-        the wait running out: a ``TimeoutError`` from inside (a connect's own bound) stays itself.
+        the wait running out: a ``TimeoutError`` from inside (a connect's own bound) stays itself. asyncpg is
+        handed the same limit (for the release's budget) and arms its timer after this one, at a deadline no
+        earlier: the event loop runs every timer due by a given moment together, so whenever asyncpg's has
+        fired, this one has too, and ``window.expired()`` reads it.
 
         :param acquiring: asyncpg's acquire, not yet started
         :ptype acquiring: Awaitable[Any]

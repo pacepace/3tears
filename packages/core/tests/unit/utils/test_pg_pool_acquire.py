@@ -41,11 +41,21 @@ class _Settings:
 
 @dataclass
 class _Protocol:
-    """the wire under asyncpg's own ``Connection``: answers every statement at once, never cancelling."""
+    """the wire under asyncpg's own ``Connection``: answers every statement at once.
+
+    Stranded (``strand``), it stands for a peer that stopped answering: a statement runs out of its time and its
+    cancellation is never acknowledged. Its cancellation wait is asyncpg's own, line for line
+    (``protocol.pyx`` 740-772, asyncpg 0.32.0): bounded by the budget it is given, and when that runs out the
+    connection is terminated and the timeout raised. Losing the connection completes the wait (asyncpg's
+    ``connection_lost`` calls ``_complete_cancel_waiters``, ``protocol.pyx`` 701).
+    """
 
     connected: bool = True
     queries_count: int = 0
     statements: list[str] = field(default_factory=list)
+    strand: bool = False
+    cancel: asyncio.Future[None] | None = None
+    connection: Any = None
 
     def get_settings(self) -> _Settings:
         return _Settings()
@@ -56,18 +66,38 @@ class _Protocol:
     def is_in_transaction(self) -> bool:
         return False
 
+    def get_connection(self) -> Any:
+        return self.connection
+
     def _is_cancelling(self) -> bool:
-        return False
+        return self.cancel is not None
+
+    async def _wait_for_cancellation(self, timeout: float | None) -> float | None:
+        if self.cancel is not None:
+            try:
+                async with asyncio.timeout(timeout):
+                    await asyncio.shield(self.cancel)
+            except TimeoutError:
+                self.connection.terminate()
+                raise
+            self.cancel = None
+        return timeout
 
     async def query(self, query: str, timeout: float | None) -> str:
         self.statements.append(query)
+        if self.strand:
+            # the statement ran out of its time: asyncpg asks the server to cancel it and raises the timeout
+            self.cancel = asyncio.get_running_loop().create_future()
+            raise TimeoutError
         return query.split()[0].upper()
 
     async def close(self, timeout: float | None) -> None:
-        self.connected = False
+        self.abort()
 
     def abort(self) -> None:
         self.connected = False
+        if self.cancel is not None and not self.cancel.done():
+            self.cancel.set_result(None)
 
 
 class _Config(NamedTuple):
@@ -82,6 +112,19 @@ class _Config(NamedTuple):
 async def _connect(*_args: Any, loop: asyncio.AbstractEventLoop, connection_class: type, **_kwargs: Any) -> Any:
     """asyncpg's own connection of the pool's class, over a protocol that answers at once."""
     return connection_class(_Protocol(), None, loop, ("127.0.0.1", 1), _Config(None, 0, 0, 0), None)
+
+
+def _recording(wires: list[_Protocol]) -> Callable[..., Awaitable[Any]]:
+    """a connect hook like :func:`_connect` that keeps each connection's protocol in ``wires``, in order."""
+
+    async def connect(*_args: Any, loop: asyncio.AbstractEventLoop, connection_class: type, **_kwargs: Any) -> Any:
+        wire = _Protocol()
+        connection = connection_class(wire, None, loop, ("127.0.0.1", 1), _Config(None, 0, 0, 0), None)
+        wire.connection = connection
+        wires.append(wire)
+        return connection
+
+    return connect
 
 
 async def _connect_times_out(*_args: Any, **_kwargs: Any) -> Any:
@@ -118,6 +161,11 @@ def _timeouts(pool: str) -> float:
 
 def _waits(pool: str) -> float:
     value = REGISTRY.get_sample_value("threetears_pg_pool_acquire_wait_seconds_count", {"pool": pool})
+    return 0.0 if value is None else value
+
+
+def _terminated(pool: str) -> float:
+    value = REGISTRY.get_sample_value("threetears_pg_pool_connections_terminated_on_release_total", {"pool": pool})
     return 0.0 if value is None else value
 
 
@@ -288,6 +336,97 @@ class TestAWaitThatEndsOtherwise:
 
         assert not isinstance(raised.value, PoolAcquireTimeoutError)
         assert _timeouts("acq_connect_timeout") == 0
+
+
+class TestARelease:
+    """a release is bounded: a connection whose cancellation is never acknowledged is terminated, not held for ever."""
+
+    def test_the_asyncpg_shape_it_rests_on(self) -> None:
+        """Pins asyncpg's route from an acquire's timeout to the release's budget (asyncpg 0.32.0 ``pool.py``). Flips
+        if a release stops going through the public ``Pool.release`` or stops defaulting to the acquire's timeout."""
+        assert "self.pool.release(con)" in inspect.getsource(asyncpg.pool.PoolAcquireContext.__aexit__)
+        assert "timeout = ch._timeout" in inspect.getsource(asyncpg.pool.Pool.release)
+        assert "ch._timeout = timeout" in inspect.getsource(asyncpg.pool.Pool)
+        holder_release = inspect.getsource(asyncpg.pool.PoolConnectionHolder.release)
+        assert "_wait_for_cancellation(" in holder_release
+        assert "budget" in holder_release
+
+    async def test_a_stranded_connection_is_terminated_at_the_limit_and_replaced(
+        self, pools: PoolMaker, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        """Flips if a connection whose statement timed out and whose cancel is never acknowledged stays checked out
+        for ever (asyncpg's release budget was None for an acquire that named no timeout), or is not counted and
+        logged, or the pool does not serve the next acquire on a fresh connection."""
+        wires: list[_Protocol] = []
+        pool = await pools("rel_stranded", acquire_timeout=_TINY, connect=_recording(wires))
+        before = _terminated("rel_stranded")
+
+        with caplog.at_level(logging.ERROR, logger=_LOGGER):
+            with pytest.raises(TimeoutError):
+                async with pool.acquire() as connection:
+                    wires[0].strand = True
+                    await connection.execute("SELECT pg_sleep(60)")
+
+        assert not wires[0].connected
+        assert _terminated("rel_stranded") == before + 1
+        (logged,) = [record for record in _errors(caplog) if "terminated on release" in record.getMessage()]
+        assert "name=rel_stranded" in logged.getMessage()
+        assert await pool.execute("SELECT 1") == "SELECT"
+        assert len(wires) == 2
+        assert wires[1].statements[0] == "SELECT 1"
+
+    async def test_a_connection_released_normally_is_kept_and_reused(self, pools: PoolMaker) -> None:
+        """Flips if bounding the release costs a healthy connection its place in the pool."""
+        wires: list[_Protocol] = []
+        pool = await pools("rel_normal", connect=_recording(wires))
+
+        async with pool.acquire() as connection:
+            await connection.execute("SELECT 1")
+        await pool.execute("SELECT 2")
+
+        assert len(wires) == 1
+        assert wires[0].connected
+        assert _terminated("rel_normal") == 0
+
+    async def test_a_callers_own_timeout_is_its_releases_budget(self, pools: PoolMaker) -> None:
+        """Flips if the pool's limit replaces a caller's own ``timeout=`` as its release's budget: the pool's limit
+        here is 30 s, and the release must end at the caller's 0.05 s."""
+        wires: list[_Protocol] = []
+        pool = await pools("rel_callers", connect=_recording(wires))
+        assert pool.acquire_timeout == DEFAULT_POOL_ACQUIRE_TIMEOUT_SECONDS
+
+        async def stranded_by_the_caller() -> None:
+            async with pool.acquire(timeout=_TINY) as connection:
+                wires[0].strand = True
+                await connection.execute("SELECT pg_sleep(60)")
+
+        with pytest.raises(TimeoutError):
+            await asyncio.wait_for(stranded_by_the_caller(), timeout=5.0)
+        assert not wires[0].connected
+        assert _terminated("rel_callers") == 1
+
+    async def test_an_unbounded_pool_keeps_asyncpgs_unbounded_release(self, pools: PoolMaker) -> None:
+        """Flips if ``acquire_timeout=None`` (the explicit opt-out) bounds the release after all: it waits for the
+        cancellation until it is acknowledged, then keeps the connection."""
+        wires: list[_Protocol] = []
+        pool = await pools("rel_unbounded", acquire_timeout=None, connect=_recording(wires))
+        connection = await pool.acquire()
+        wires[0].strand = True
+        with pytest.raises(TimeoutError):
+            await connection.execute("SELECT pg_sleep(60)")
+        wires[0].strand = False
+
+        releasing = asyncio.create_task(pool.release(connection))
+        done, _pending = await asyncio.wait({releasing}, timeout=_TINY * 4)
+        assert not done
+        assert wires[0].cancel is not None
+        wires[0].cancel.set_result(None)
+        await releasing
+
+        assert wires[0].connected
+        assert _terminated("rel_unbounded") == 0
+        await pool.execute("SELECT 1")
+        assert len(wires) == 1
 
 
 class TestTheWaitHistogram:
