@@ -32,7 +32,9 @@ from threetears.core.collections.copy_queries import (
     QueryWorkerDied,
     query_workers,
 )
+from threetears.core.collections.copy_parts import PartRule
 from threetears.core.shared_arrow import SharedArrowStore, read_version
+from threetears.core.testing.published_copy import publish_in_parts
 
 _STATES = pa.array(["AZ", "GA", "NC", "PA", "VA"], pa.string())
 
@@ -63,9 +65,14 @@ def _rows(count: int, seed: int) -> pa.Table:
     )
 
 
+#: the copy's rule for ``results``: a part a state, keyed by its three key columns, as the copy's backend cuts it
+_RULES = {"results": PartRule("results", ("state", "office_key", "candidate_id"), scope_column="state")}
+
+
 async def _publish(store: SharedArrowStore, version: str, rows: pa.Table) -> None:
+    """``rows`` published as the copy's backend holds them: cut by state, each part in key order and saying so."""
     located = pa.table({"office_key": rows["office_key"], "state": rows["state"]})
-    await asyncio.to_thread(store.publish, version, {"results": rows, f"{_LOCATED}results": located})
+    await asyncio.to_thread(publish_in_parts, store, version, {"results": rows, f"{_LOCATED}results": located}, _RULES)
 
 
 def _in_process(store: SharedArrowStore, version: str, sql: str, binds: list[Any], **tables: pa.Table) -> pa.Table:

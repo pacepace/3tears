@@ -38,13 +38,28 @@ from threetears.core.collections.copy_queries import CopyQueries
 from threetears.core.collections.copy_stages import SharedCopyStages
 from threetears.core.collections.delta_files import ORDERED_METADATA, in_key_order
 from threetears.core.collections.schema_backed import rail_arrow_types
-from threetears.core.collections.shared_copy import MARK_TABLE, ApplyHooks, ColumnHooks, SharedCopyBackend, held_parts
+from threetears.core.collections.shared_copy import (
+    MARK_TABLE,
+    ApplyHooks,
+    ColumnHooks,
+    SharedCopyBackend,
+    held_parts,
+    ruled_schema,
+)
+from threetears.core.frozen_state import frozen
 from threetears.core.shared_arrow import MappedSegment, Parts, SharedArrowStore, version_files
 from threetears.core.sql_fragments import quote_identifier
 from threetears.interfaces.keyed.rows import DeclaredKey
 from threetears.observe import get_logger, remove_tree
 
-__all__ = ["TEST_PACK_BELOW_BYTES", "PublishedCopy", "SharedCopy", "close_published_copies", "copy_rows"]
+__all__ = [
+    "TEST_PACK_BELOW_BYTES",
+    "PublishedCopy",
+    "SharedCopy",
+    "close_published_copies",
+    "copy_rows",
+    "publish_in_parts",
+]
 
 log = get_logger(__name__)
 
@@ -80,11 +95,13 @@ class PublishedCopy:
     :ptype tables: Sequence[str] | None
     :param workers: the query workers
     :ptype workers: int
-    :param rules: tables published as the copy's worker backend holds them: cut into parts by their rule
-        (``copy_parts.parts_of_keys``), each part in its key's order and saying so (``arrow_keys.KEY_ORDER_MARK``), so
-        a test's keyed read (``shared_copy.keyed_version_rows``) runs the real path over them. A table without a rule
-        is published whole, in the DuckDB's order, and a keyed read refuses it. A rule keyed without its scope column
-        (a locator's) is refused: its locator is the worker backend's own (:class:`SharedCopy`)
+    :param rules: each table's parts: every table is published as the copy's worker backend holds it, cut into
+        parts by its rule (``copy_parts.parts_of_keys``), each part in its key's order and saying so
+        (``arrow_keys.KEY_ORDER_MARK``), so the follower's lookups (``CopyQueries.lookup``, the copy's keyed read) run
+        the real path over them. A table given no rule here is held by a default one: one part, its key the DuckDB
+        table's primary key (:func:`_whole_rules`). A table with no primary key (a key-less one) is published whole, in
+        the DuckDB's order, and a lookup refuses it. A rule keyed without its scope column (a locator's) is refused:
+        its locator is the worker backend's own (:class:`SharedCopy`)
     :ptype rules: Mapping[str, PartRule] | None
     :raises ValueError: for a rule keyed without its scope column
     """
@@ -102,11 +119,14 @@ class PublishedCopy:
             raise ValueError(f"{located}: a table keyed without its scope column is published by SharedCopy alone")
         self.backend = backend
         self._tables = None if tables is None else tuple(tables)
-        self._rules: Mapping[str, PartRule] = dict(rules or {})
+        self._given: Mapping[str, PartRule] = frozen(rules or {})
+        #: each published table's rule: the given ones, and a whole one for each other table with a primary key.
+        #: Replaced whole at each publish (a table the DuckDB made since gets its rule then)
+        self._rules: Mapping[str, PartRule] = self._given
         self._root = Path(tempfile.mkdtemp(prefix="published-copy-"))
         #: the store each applied state is published to
         self.store = SharedArrowStore(self._root / "shm", max_bytes=_STORE_BYTES)
-        #: the follower's query pool over the store
+        #: the follower's query pool over the store, reading each table by the rule its version records
         self.queries = CopyQueries(self.store, workers=workers)
         self._published = 0
         _OPEN.append(self)
@@ -130,29 +150,10 @@ class PublishedCopy:
                 for name in names
             }
             mark = self.backend.staged_mark(cursor)
+            keys = _primary_keys(cursor, names)
+        self._rules = frozen({**_whole_rules(keys), **self._given})
         tables[MARK_TABLE] = pa.table({"mark": pa.array([mark], pa.int64())})
-        cut = {name: _key_ordered_parts(self._rules[name], tables[name]) for name in tables if name in self._rules}
-        if not cut:
-            self.store.publish(f"c-{self._published}", tables)
-            self._published += 1
-            return
-        # each part written as a result's file, its order mark with it, and linked as the part: a part given to a
-        # publish as rows is written with the table's own columns, its metadata dropped
-        written = {f"{name}.{at}": rows for name, parts in cut.items() for at, rows in enumerate(parts.values())}
-        segment: MappedSegment | None = None
-        if written:
-            slot = self.store.reserve(2 * sum(rows.nbytes for rows in written.values()) + (1 << 20))
-            slot.write(written)
-            segment = self.store.claim(slot)
-        try:
-            for name, parts in cut.items():
-                files = {} if segment is None else segment.files
-                linked = {part: files[f"{name}.{at}"] for at, part in enumerate(parts)}
-                tables[name] = Parts(schema=tables[name].schema.remove_metadata(), parts=linked)
-            self.store.publish(f"c-{self._published}", tables)
-        finally:
-            if segment is not None:
-                segment.close()
+        publish_in_parts(self.store, f"c-{self._published}", tables, self._rules)
         self._published += 1
 
     def stage_rows(
@@ -356,7 +357,14 @@ class SharedCopy:
         for name, (schema, rule) in (derived or {}).items():
             schemas[name] = schema
             held[name] = rule
-        self.store.publish("c-0", {table: Parts(schema=schema, parts={}) for table, schema in schemas.items()})
+        # each table's rule recorded with its columns, as the backend's every publish records it (a lookup reads by it)
+        self.store.publish(
+            "c-0",
+            {
+                table: Parts(schema=schema if table not in held else ruled_schema(schema, held[table]), parts={})
+                for table, schema in schemas.items()
+            },
+        )
         #: the follower's backend
         self.copy = SharedCopyStages(
             SharedCopyBackend(
@@ -416,6 +424,69 @@ def _key_ordered_parts(rule: PartRule, rows: pa.Table) -> dict[str, pa.Table]:
             metadata[ORDERED_METADATA] = json.dumps(list(rule.key)).encode()
         parts[str(name)] = part.replace_schema_metadata(metadata or None)
     return parts
+
+
+def _whole_rules(keys: Mapping[str, Sequence[str]]) -> Mapping[str, PartRule]:
+    """a rule for each table held as one part (``copy_parts.WHOLE_PART``) by its key: a test copy's default, so a
+    table is published in key order and read by key as the copy's worker backend holds a table with no declared scope.
+
+    :param keys: table -> its key's columns, in key order
+    :ptype keys: Mapping[str, Sequence[str]]
+    :return: table -> its rule
+    :rtype: Mapping[str, PartRule]
+    """
+    return frozen((name, PartRule(name, tuple(key))) for name, key in keys.items())
+
+
+def _primary_keys(cursor: Any, names: Sequence[str]) -> Mapping[str, tuple[str, ...]]:
+    """each of ``names``' primary key columns in the DuckDB, in key order; a table with none left out. A fixture's
+    read of the catalog, never a serving path."""
+    found = cursor.execute(
+        "SELECT table_name, constraint_column_names FROM duckdb_constraints() WHERE constraint_type = 'PRIMARY KEY'"
+    ).fetchall()
+    return frozen((str(table), tuple(columns)) for table, columns in found if table in names and columns)
+
+
+def publish_in_parts(
+    store: SharedArrowStore, version: str, tables: Mapping[str, Any], rules: Mapping[str, PartRule]
+) -> None:
+    """publish ``tables`` as ``version`` of ``store``, each table with a rule as the copy's worker backend holds it:
+    cut into its rule's parts (``copy_parts.parts_of_keys``), each part's rows in key order and saying so exactly when
+    they are (judged as the copy's writers judge, ``delta_files.in_key_order``), each written as a file and linked as
+    the part, the rule recorded in its columns file (``shared_copy.ruled_schema``). A table without a rule is published
+    as given. Blocking (IO); a fixture's publish, never a serving path.
+
+    :param store: the store
+    :ptype store: SharedArrowStore
+    :param version: the version's name
+    :ptype version: str
+    :param tables: table -> its rows (``pyarrow.Table``), or any table the store publishes as it is
+    :ptype tables: Mapping[str, Any]
+    :param rules: table -> its rule; a table not named is published as given
+    :ptype rules: Mapping[str, PartRule]
+    :return: nothing
+    :rtype: None
+    """
+    held = dict(tables)
+    cut = {name: _key_ordered_parts(rules[name], held[name]) for name in held if name in rules}
+    # each part written as a result's file, its order mark with it, and linked as the part: a part given to a
+    # publish as rows is written with the table's own columns, its metadata dropped
+    written = {f"{name}.{at}": rows for name, parts in cut.items() for at, rows in enumerate(parts.values())}
+    segment: MappedSegment | None = None
+    if written:
+        slot = store.reserve(2 * sum(rows.nbytes for rows in written.values()) + (1 << 20))
+        slot.write(written)
+        segment = store.claim(slot)
+    try:
+        for name, parts in cut.items():
+            files = {} if segment is None else segment.files
+            linked = {part: files[f"{name}.{at}"] for at, part in enumerate(parts)}
+            # the rule recorded with the columns, as the copy's writer records it: a lookup reads by it
+            held[name] = Parts(schema=ruled_schema(held[name].schema.remove_metadata(), rules[name]), parts=linked)
+        store.publish(version, held)
+    finally:
+        if segment is not None:
+            segment.close()
 
 
 def copy_rows(store: SharedArrowStore, table: str, columns: Sequence[str] | None = None) -> list[tuple[Any, ...]]:

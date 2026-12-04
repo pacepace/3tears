@@ -1509,13 +1509,20 @@ def _write_parts(
             held = None if base is None else base.lines.get(name)
             if held is not None and schema_file in held:
                 _, held_dir, _ = _line_fields(held[schema_file])
-                if not _held_schema(str(part_dir.parent / held_dir / schema_file)).equals(source.schema):
+                held_schema = _held_schema(str(part_dir.parent / held_dir / schema_file))
+                if not held_schema.equals(source.schema):
                     raise ValueError(f"table {name!r} changed its columns from the base version's; publish it whole")
                 # the base's schema file names the same columns: kept as its line, as an unchanged part is, never
                 # written again (an empty Arrow file's create, write and stat: about 80 us of a 2 ms publish of four
                 # changed parts on macOS, 2026-11-16)
                 table_lines = dict(held)
                 size = nbytes[name]
+                if not held_schema.equals(source.schema, check_metadata=True):
+                    # the same columns saying something new of the table (a copy's rule its parts were cut by,
+                    # ``shared_copy.ruled_schema``): written again with the parts it describes, in the same publish
+                    stat = _write_file(placed(schema_file), source.schema, iter(()), left, what=name, reclaim=reclaim)
+                    written += stat.st_size
+                    size += recorded(table_lines, schema_file, stat)
             else:
                 path = placed(schema_file)
                 stat = _write_file(path, source.schema, iter(()), left, what=name, reclaim=reclaim)

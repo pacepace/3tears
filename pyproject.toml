@@ -782,6 +782,8 @@ module = [
     "packages.core.tests.unit.collections.test_copy_queries",
     "packages.core.tests.unit.collections.test_copy_let_go_loop",
     "packages.core.tests.unit.collections.test_copy_lookup_key_types",
+    "packages.core.tests.unit.collections.test_copy_lookup_change_cost",
+    "packages.core.tests.unit.collections.test_copy_lookup_rule_change",
     "packages.core.tests.unit.collections.test_copy_bounded_files",
     "packages.core.tests.unit.collections.test_copy_follower_reads",
     "packages.core.tests.unit.collections.test_copy_settle_hooks",

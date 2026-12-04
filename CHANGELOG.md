@@ -16,6 +16,35 @@ is run by `test_orders_file_sets_sample.py`, which holds every snippet and outpu
 
 **Consumers:** nothing to do.
 
+### core: a copy lookup is the copy's keyed read; the whole-table hash is gone
+
+**Changed** (breaking): `CopyQueries.lookup` reads by the copy's keyed read (`shared_copy.keyed_version_rows`; a
+leading slice of the key, `keyed_version_prefix_rows`) in its query worker: the asked keys' parts alone mapped, each
+searched by binary search. The hash of every row of the table (`arrow_keys.rows_found` over the version's table) is
+removed, with no fallback.
+
+- Measured, counted (`test_copy_lookup_change_cost`): 5 keys in a table of 1,000,000 rows in 51 parts probed
+  1,000,000 rows and mapped every part; now 1 part mapped and 234 key values compared (5 keys in 5 scopes: 5 parts,
+  231). 5 prefixes of the key's first two columns: 1 part, 332 values, their 21 rows.
+- Same signature, answer, row order (a part's rows in key order, parts in name order), `casts`, absent and duplicate
+  keys (each row once), pinned `version`, `reader` and `timeout`. `QueryAnswer.counts` (new, None for a query) says
+  what a lookup's read cost.
+- The read is by the rule the version records its table was cut by, never the backend's rule of the moment: each
+  publish of the copy's backend (and `publish_in_parts`) records, per table, its rule in the table's columns file
+  (`<table>@.arrow`, schema metadata `threetears.copy.rule`), and `shared_copy.recorded_rule(files, table)` (new)
+  reads it. A table re-ruled (`use_rules`, the backend's re-tiering) and not yet re-cut is read by its old rule.
+  Cost: the version's manifest read once and the columns file's footer (no rows, about 1 KB) opened; no part read
+  added, nothing cached. `shared_copy.ruled_schema(schema, rule)` (new) is the writer's half.
+  `shared_arrow` now rewrites a table's columns file when only its metadata changed (it kept the base's before).
+- A table the keyed read cannot answer is refused with its typed error: a `LookupError` for a table whose version
+  records no rule (a copy published before this release: the next change to it records one); `keyed_parts.MisshapenTableError` for a table not in its rule's shape;
+  `arrow_keys.PartNotInKeyOrderError` for a part not marked in key order; `arrow_keys.KeyPrefixError` for key columns
+  that are neither the table's key nor a leading slice of it.
+- Tests: `testing.published_copy.PublishedCopy` now publishes every table with a primary key in key-ordered parts by a
+  default whole-table rule by its primary key, and `publish_in_parts` (new) publishes a fixture's tables so.
+
+**Consumers:** nothing to do. `CopyQueries(store, workers=...)` is unchanged.
+
 ### core: a copy's let-go count includes the rows a writer's copy-only drops removed
 
 **Changed** (the owner's ruling of 2026-12-03: "rows let go" means every row the copy let go, whichever mechanism did
