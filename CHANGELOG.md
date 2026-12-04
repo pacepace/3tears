@@ -6,6 +6,28 @@ packages (bumped in lock-step).
 
 ## Unreleased
 
+### core: a few values out of Arrow as Python, through one capped door
+
+Bulk data stays Arrow end to end, and consumers forbid `.as_py()`, `.to_pylist()` and a dict per row in their own
+code. A few sites need a handful of values as Python (a failed check's example rows for a log line, the newest marker
+of each table asked); each needed an exemption line. This is the one sanctioned door: the caller states its cap, and
+more is refused before anything is converted, never cut short.
+
+**New** in `threetears.core.few_values` (new module; imports without pyarrow):
+
+- `few_values(values: pa.Array | pa.ChunkedArray, *, at_most: int) -> list[Any]`: the values as Python objects, in
+  order (a null is `None`).
+- `few_rows(table: pa.Table | pa.RecordBatch, *, at_most: int, columns: Sequence[str] | None = None) ->
+  list[dict[str, Any]]`: the rows as dicts, only the named columns in the order named when `columns` is given
+  (`KeyError` for one the table lacks).
+- `FEW_VALUES_CEILING: Final = 256`: `at_most` must be 1 to this, else `ValueError` naming it.
+- `TooManyValuesError(count: int, at_most: int)`, a `ValueError`: more than `at_most` values or rows; `count` and
+  `at_most` are fields and in its message. Crosses a process as itself (`PicklesWhole`).
+
+**Consumers:** use it where a site needs a few Arrow values as Python (reports' `pod/lsf.py` `_check_examples`,
+`pod/storage.py` `CollectionTableStore._newest_reset_markers`) and drop that site's exemption line. Bulk data never
+goes through it: a read that can hold more than a few hundred values stays Arrow.
+
 ### core: the file-set pass's reasons are typed, never read out of a sentence
 
 Each reason is decided once, where the outcome is made, and carried as an enum beside the free-text `why` (now text
