@@ -50,6 +50,57 @@ now bounds a wait for a connection at 30 s (below). Two things follow for a cons
   the pool); the keywords it reads are the same, plus asyncpg's own `create_pool` defaults, `pool_name` and
   `acquire_timeout`. Left on `asyncpg.create_pool`, such a test starts a real pool.
 
+A request whose handler fails is now answered at once (below). A caller of `request` / `request_raw` that today waits
+out its timeout when the other side's handler raises gets `RequestFailedError` (a `RequestError`) the moment the answer
+arrives; `RequestBusyError` when the responder ran out of a resource it waits for, so the step that needed it did not
+run, and whether sending again is safe is the caller's to know. A caller that sends a request again, or moves it to
+another responder, on any `RequestError` that is not a timeout now does so for a handler that may have done part of its
+work: such a caller catches `RequestFailedError` first. Only requests this client sent get a failure answer (they carry
+`Threetears-Expects-Answer: 1`); a raw nats-py request and a JetStream acknowledgement inbox get nothing, as before. A
+handler needs no change, except a subscription that is one of several answering the same request with no shared queue
+group (every replica answers, the first answer wins): it passes `one_of_several_answerers=True`, or a replica that failed
+can beat a real answer with its failure. In the hub: `agents.register` (`agent_router/registration.py:135`),
+`tools.register` (`hub/tools/namespace_emitter.py:1177`, `hub/faces/rest_route_reload.py:210`), `gateway.health`
+(`gateway/service.py:1316`) and the `l3.tx.*` broker subjects (`hub/broker/proxy.py:4779-4827`). The registry proxy's new
+`TOOL_FAILED` code needs a face in the hub's `error_faces._ERROR_FACES` and an entry in `rest_openapi.MESH_ERROR_CODES`.
+Every pod and the hub take the release together.
+
+### nats: a request whose handler fails is answered at once, with a reference instead of the error
+
+When a request this client family sent (it carries `Threetears-Expects-Answer: 1` and a reply subject) has a handler
+(`subscribe`, `subscribe_typed`, a body that does not validate included) that raises before anything was published to
+that subject through the client, the client sends one failure answer to it, on by default, no code in the handler. Until
+now it sent nothing and the caller waited out its whole timeout.
+
+- **What a caller sees:** `request` and `request_raw` (both forms of `request`) raise `RequestFailedError` at once,
+  never waiting out the timeout and never sending again. It carries `subject`, `kind` and `reference`, and its message
+  names the reference. `RequestBusyError` is its subclass for `kind == RequestFailureKind.BUSY`: the responder ran out
+  of a resource it waits for; the step that needed it did not run, though earlier steps may have; whether sending again
+  is safe is the caller's to know. Any other failure is `RequestFailureKind.BROKE`: part of the work may have run, and
+  only the caller knows whether sending again is safe.
+- **What is sent:** two headers and an empty body, `Threetears-Request-Failed: busy|broke` and
+  `Threetears-Failure-Reference: <8 hex>`. Never the error's text, type or traceback. The reference is also on the
+  responder's own log line for the failure (`subscribe callback raised`, `subscribe_typed validation failure`), so one
+  search finds it.
+- **Busy is declared, never guessed:** only a failure that is a `threetears.observe.failures.ResourceBusyError`
+  (new, in `3tears-observe`, which every package already depends on) answers busy. `PoolAcquireTimeoutError` and
+  `DriverPoolBusyError` now are one. No package gains a dependency.
+- **Which requests:** every request path stamps `Threetears-Expects-Answer: 1` (`request` in both forms,
+  `request_raw`, and a request large enough to go out unjoined). A message with a reply subject but no header, such as
+  a JetStream publish's acknowledgement inbox or a raw nats-py request, gets no failure answer.
+- **Handed on:** a handler that publishes the request on with its own reply subject as `reply_to` hands on the header
+  and the answer. The final responder answers its own failure, once; the relay sends nothing if it fails afterwards.
+- **Several answerers:** `subscribe(..., one_of_several_answerers=True)` (and `subscribe_typed`) sends no failure
+  answer, for a subscription that is one of several answering the same request with no shared queue group, where a
+  failure answer could beat a real one. The registry's `tools.register` subscription sets it. Default off.
+- **Not sent:** when the handler already answered (any publish of the client to the reply subject marks it), for a
+  message with no reply subject (exactly as before), and for a handler cancelled by `unsubscribe`. The dead letter and
+  the log line are as before; an answer that cannot be sent is logged and the caller waits out its timeout, as before.
+- **Counted:** `threetears_nats_failure_answers_sent{kind="busy"|"broke"}` on the responder.
+- **The registry proxy:** a tool pod that answers busy (the step needing the resource did not run) is failed over to
+  a sibling, as a dead pod is (`TOOL_UNAVAILABLE`); one whose handler failed answers the agent the new code
+  `TOOL_FAILED` and is never sent again, since it may have run the tool. Before, both read as a dead pod and were failed over.
+
 ### enforcement: no_whole_reads judges a `by=` named by a mapping constant on its pins
 
 A keyed helper whose `by=` names a mapping of pins bound once at a module's top level (a dict literal, or one wrapped in

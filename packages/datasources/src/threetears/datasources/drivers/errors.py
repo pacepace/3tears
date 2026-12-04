@@ -36,6 +36,8 @@ from typing import Final, Protocol
 
 from pydantic import SecretStr
 
+from threetears.observe.failures import ResourceBusyError
+
 __all__ = [
     "AUTH_SQLSTATES",
     "DriverAuthError",
@@ -103,12 +105,15 @@ class DriverConnectError(Exception):
         self.server_message = server_message
 
 
-class DriverPoolBusyError(Exception):
+class DriverPoolBusyError(ResourceBusyError):
     """the pool a driver reads through (one it borrows from its host, or its own) had no connection to spare within
     the bound.
 
     Nothing ran. Not a statement timeout (the warehouse never saw the statement) and not a login
-    failure: the host is busy, and the same query may succeed a moment later.
+    failure: the host is busy, and the same query may succeed a moment later. A
+    :class:`~threetears.observe.failures.ResourceBusyError`, so a request handler that fails with it answers
+    its caller "busy" (``threetears.nats.RequestBusyError``), not "something broke": the query that waited did not
+    run, though earlier steps of the same handler may have.
     """
 
 
