@@ -1036,6 +1036,15 @@ class ParkedWrites:
         # prawduct:allow prawduct/broad-except -- a failed redo is counted, kept and tried again (or stuck)
         except Exception as exc:
             failure = exc
+            busy = self._is_busy(exc)
+            contain(
+                exc,
+                log=log,
+                what="a parked write was busy; it is tried again without counting"
+                if busy
+                else "a parked write failed; it is tried again until the stuck pile's limit",
+                extra={"kind": kind.name, "key": entry.key, "tries_before": entry.tries},
+            )
         result: tuple[str, ParkedEntry, int]
         if failure is None:
             _LANDED.labels(kind=kind.name).inc()
@@ -1044,10 +1053,6 @@ class ParkedWrites:
             result = ("landed", entry, 0) if removed else ("waiting", entry, 0)
         elif self._is_busy(failure):
             _TRIES_FAILED.labels(kind=kind.name, reason="busy").inc()
-            log.info(
-                "a parked write was busy again; it is tried again without counting",
-                extra={"extra_data": {"kind": kind.name, "key": entry.key, "error": _error_text(failure)}},
-            )
             result = ("waiting", entry, 1)
         else:
             _TRIES_FAILED.labels(kind=kind.name, reason="other").inc()
@@ -1056,22 +1061,14 @@ class ParkedWrites:
             settled = await bucket.update(key=stored, value=_encode(after), revision=revision) is not None
             if settled and after.stuck:
                 _STUCK.labels(kind=kind.name).inc()
-                contain(
-                    failure,
-                    log=log,
-                    what="a parked write failed its last allowed try and is in the stuck pile: a person re-runs or "
-                    "drops it",
-                    extra={"kind": kind.name, "key": entry.key, "tries": tries},
-                    level="error",
+                log.error(
+                    "a parked write failed its last allowed try and is in the stuck pile: a person re-runs or drops it",
+                    extra={
+                        "extra_data": {"kind": kind.name, "key": entry.key, "tries": tries, "error": after.last_error}
+                    },
                 )
                 result = ("stuck", after, 1)
             else:
-                contain(
-                    failure,
-                    log=log,
-                    what="a parked write failed again; it is tried again",
-                    extra={"kind": kind.name, "key": entry.key, "tries": tries},
-                )
                 result = ("waiting", after if settled else entry, 1)
         return result
 
