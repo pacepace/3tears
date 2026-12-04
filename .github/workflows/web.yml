@@ -7,6 +7,9 @@ name: Web
 
 on:
   pull_request:
+    # ready_for_review on top of the default three: a draft runs nothing (the gate on `web` below),
+    # so marking it ready is the event that runs it once.
+    types: [opened, synchronize, reopened, ready_for_review]
     paths:
       - "web/**"
       - ".github/workflows/web.yml"
@@ -25,6 +28,9 @@ permissions:
 
 jobs:
   web:
+    # A draft pull request runs nothing (owner ruling 2026-12-04): drafts are pushed to often, and one
+    # full run comes when the PR is marked ready for review. Not a required context, so skipped is fine.
+    if: github.event_name != 'pull_request' || github.event.pull_request.draft == false
     runs-on: ubuntu-latest
     defaults:
       run:

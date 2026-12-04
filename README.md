@@ -171,7 +171,8 @@ Cross-pod behaviour is tested only in the integration tests. `check-all.sh` runs
 1. Cut a feature branch from `develop`, in a fork if you can't push here.
 2. Write tests for new behaviour. Tests are contracts: fix the code, never weaken a test.
 3. Run `./scripts/check-all.sh` (and `./scripts/test-integration.sh --here -rs` when your change touches scrape, search or a credentialed package), and account for every skip.
-4. Open a pull request into `develop`. It merges with a merge commit, never a squash.
+4. Open a pull request into `develop`. It merges with a merge commit, never a squash. A draft PR runs no CI
+   (its `check` is red until then); mark it ready for review to run CI once.
 
 [CLAUDE.md](CLAUDE.md) has the rest of the repo's rules, for people and coding agents alike.
 

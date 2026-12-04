@@ -37,7 +37,9 @@ package run stays a path, which also works locally.
 
 Run everything at the gates: before you open a PR (`./scripts/check-all.sh`, which runs
 `./scripts/test.sh` and the suites below that it does not), and on the integration branch before it
-merges into `develop`. CI runs everything on every PR as well.
+merges into `develop`. CI runs everything on every PR as well, except a draft: a draft PR runs
+no suite, so push to it freely, and marking it ready for review runs CI once. On a draft the required
+`check` is red, saying so (never skipped, which would read as a pass), until that run.
 
 `check-all.sh` also runs the two suites CI's `check` job runs beside the unit suite:
 `./scripts/test-mcp-floor.sh` (the MCP tests of 3tears-mcp, 3tears-models and 3tears-evals' fastmcp
