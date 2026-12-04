@@ -110,6 +110,16 @@ from threetears.observe import cancel_and_wait, contain, get_logger, representat
 from threetears.observe.resilience import retry_until_done
 
 from threetears.nats.diagnostics import permissions_violation_remedy
+from threetears.nats.failure_answer import (
+    FAILURE_ANSWERS_SENT,
+    AnswerLatch,
+    answering,
+    failure_answer_error,
+    failure_answer_headers,
+    failure_kind,
+    new_reference,
+    note_answered,
+)
 from threetears.nats._nats_py_internals import (
     UNJOINED_FROM_BYTES,
     force_reconnect,
@@ -5472,6 +5482,7 @@ class NatsClient:
                 label="publish_reply failed",
             ) from exc
         self._note_publish_success()  # resilience-task-03
+        note_answered(reply_subject)
 
     async def publish_raw_reply(
         self,
@@ -5508,6 +5519,7 @@ class NatsClient:
                 label="publish_raw_reply failed",
             ) from exc
         self._note_publish_success()  # resilience-task-03
+        note_answered(reply_subject)
 
     async def _publish_bytes(
         self,
@@ -5554,6 +5566,7 @@ class NatsClient:
                 label="publish failed",
             ) from exc
         self._note_publish_success()
+        note_answered(subject.path)
 
     # ------------------------------------------------------------------
     # subscribe
@@ -5589,6 +5602,21 @@ class NatsClient:
         its own per-key serialization on top: concurrent callbacks for
         the same key race each other's read-modify-write and lazy-create
         paths. Stateless one-shot handlers have no such hazard.
+
+        **a request whose callback fails is answered.** when a message carries
+        a reply subject and the callback raises (any ``Exception``) before
+        anything was published to that subject through this client, the
+        client sends ONE failure answer to it -- two headers and an empty
+        body (:mod:`threetears.nats.failure_answer`): ``busy`` when the
+        failure is a :class:`~threetears.observe.failures.BusyNothingRanError`
+        (nothing ran), ``broke`` for anything else, and a reference code that
+        is also on this client's log line for the failure. never the error's
+        text. the caller's request then raises
+        :class:`~threetears.nats.errors.RequestFailedError` at once. a callback
+        needs no code for it; one that answered and then raised sends nothing
+        more. a message with no reply subject, and a callback cancelled by
+        :meth:`unsubscribe`, send nothing. the dead letter and the log line
+        are as before; a failure answer that cannot be sent is logged.
 
         :param subject: subject (point or wildcard pattern) to subscribe on
         :ptype subject: Subject
@@ -5633,7 +5661,10 @@ class NatsClient:
         each incoming message is parsed via
         ``message_type.model_validate_json``. validation failures
         publish to deadletter (when enabled) and are not delivered to
-        the callback.
+        the callback. a request (a message with a reply subject) whose body
+        does not validate, or whose callback raises, is sent the failure
+        answer :meth:`subscribe` describes: a typed callback cannot answer, so
+        it gets one whenever it fails.
 
         :param subject: subject (point or wildcard pattern)
         :ptype subject: Subject
@@ -5715,47 +5746,55 @@ class NatsClient:
         semaphore: asyncio.Semaphore | None = asyncio.Semaphore(max_in_flight) if max_in_flight is not None else None
 
         async def _dispatch_one(msg: "_NatsMsg", received: float) -> None:
-            """process one message; deadletter on failure when enabled."""
-            try:
-                if typed_cb is not None and message_type is not None:
-                    parsed = message_type.model_validate_json(msg.data)
-                    await typed_cb(parsed)
-                else:
-                    assert raw_cb is not None
-                    incoming = IncomingMessage(
-                        data=msg.data,
-                        reply_subject=msg.reply or None,
-                        subject=msg.subject,
-                        monotonic_received=received,
+            """process one message; on a failure, answer a request its handler left unanswered, then deadletter
+            when enabled. ``reference`` ties the failure answer to this log line."""
+            with answering(msg.reply) as latch:
+                try:
+                    if typed_cb is not None and message_type is not None:
+                        parsed = message_type.model_validate_json(msg.data)
+                        await typed_cb(parsed)
+                    else:
+                        assert raw_cb is not None
+                        incoming = IncomingMessage(
+                            data=msg.data,
+                            reply_subject=msg.reply or None,
+                            subject=msg.subject,
+                            monotonic_received=received,
+                        )
+                        await raw_cb(incoming)
+                except ValidationError as exc:
+                    reference = new_reference()
+                    log.warning(
+                        "subscribe_typed validation failure",
+                        extra={
+                            "extra_data": {
+                                "subject": subject.path,
+                                "message_type": message_type.__name__ if message_type else None,
+                                "error": str(exc),
+                                "reference": reference,
+                            }
+                        },
                     )
-                    await raw_cb(incoming)
-            except ValidationError as exc:
-                log.warning(
-                    "subscribe_typed validation failure",
-                    extra={
-                        "extra_data": {
+                    await self._answer_failure(latch, exc, reference=reference)
+                    if deadletter_on_failure:
+                        await self._deadletter(subject=subject, payload=msg.data, error=exc)
+                except Exception as exc:  # noqa: BLE001 — boundary: we MUST catch everything to keep the dispatch loop alive
+                    reference = new_reference()
+                    contain(
+                        exc,
+                        log=log,
+                        what="subscribe callback raised",
+                        extra={
                             "subject": subject.path,
-                            "message_type": message_type.__name__ if message_type else None,
+                            "error_type": type(exc).__name__,
                             "error": str(exc),
-                        }
-                    },
-                )
-                if deadletter_on_failure:
-                    await self._deadletter(subject=subject, payload=msg.data, error=exc)
-            except Exception as exc:  # noqa: BLE001 — boundary: we MUST catch everything to keep the dispatch loop alive
-                contain(
-                    exc,
-                    log=log,
-                    what="subscribe callback raised",
-                    extra={
-                        "subject": subject.path,
-                        "error_type": type(exc).__name__,
-                        "error": str(exc),
-                    },
-                    level="error",
-                )
-                if deadletter_on_failure:
-                    await self._deadletter(subject=subject, payload=msg.data, error=exc)
+                            "reference": reference,
+                        },
+                        level="error",
+                    )
+                    await self._answer_failure(latch, exc, reference=reference)
+                    if deadletter_on_failure:
+                        await self._deadletter(subject=subject, payload=msg.data, error=exc)
 
         async def _run_bounded(msg: "_NatsMsg", received: float, slot: asyncio.Semaphore) -> None:
             """process one message under the concurrency cap, freeing the slot when done."""
@@ -6027,9 +6066,17 @@ class NatsClient:
         :param timeout: max wait for reply; ``int`` / ``float`` is
             interpreted as seconds (raw-nats parity)
         :ptype timeout: timedelta | float
+        a responder whose handler failed answers at once with a failure
+        answer (see :meth:`subscribe`), which raises
+        :class:`~threetears.nats.errors.RequestFailedError` here in both
+        forms, never waiting out ``timeout`` and never sending again.
+
         :return: decoded :class:`BaseModel` (kw form) or raw nats-py
             ``Msg`` (positional form)
         :rtype: Any
+        :raises RequestBusyError: the responder was too busy to run it; nothing ran,
+            it may be sent again later
+        :raises RequestFailedError: the responder's handler failed; part of it may have run
         :raises RequestError: on timeout, no responders, transport
             failure, or response decode failure
         """
@@ -6060,6 +6107,9 @@ class NatsClient:
                 self._note_if_outbound_overflow(exc)  # resilience-task-03
                 raise RequestError(f"request failed: subject={sub.path}: {exc}") from exc
             self._note_publish_success()  # resilience-task-03
+            failed = failure_answer_error(subject=sub.path, headers=msg.headers)
+            if failed is not None:
+                raise failed
             return msg
         if subject is None or message is None or response_type is None:
             raise RequestError(
@@ -6092,6 +6142,13 @@ class NatsClient:
         unset). A request stuck there waited for ever, with nothing in the log; bounded here it is a
         :class:`RequestTimeoutError` like any lost reply, which a caller sends again and says so.
 
+        A responder whose handler failed answers at once with a failure answer (see :meth:`subscribe`): two
+        headers and an empty body, raised here as :class:`~threetears.nats.errors.RequestFailedError` the moment
+        it arrives, carrying the subject, the kind and the responder's reference code. Never sent again: the
+        handler may have done part of its work, so only the caller knows whether that is safe;
+        :class:`~threetears.nats.errors.RequestBusyError`, the kind on which nothing ran, is the one a caller
+        may send again by type.
+
         :param subject: target subject (point only)
         :ptype subject: Subject
         :param payload: pre-serialized request bytes
@@ -6100,6 +6157,8 @@ class NatsClient:
         :ptype timeout: timedelta
         :return: response payload bytes
         :rtype: bytes
+        :raises RequestBusyError: the responder was too busy to run it; nothing ran, it may be sent again later
+        :raises RequestFailedError: the responder's handler failed; part of it may have run
         :raises RequestError: on timeout, no responders, transport failure
         """
         seconds = timeout.total_seconds()
@@ -6119,6 +6178,9 @@ class NatsClient:
             self._note_if_outbound_overflow(exc)  # resilience-task-03
             raise RequestError(f"request failed: subject={subject.path}: {exc}") from exc
         self._note_publish_success()  # resilience-task-03
+        failed = failure_answer_error(subject=subject.path, headers=msg.headers)
+        if failed is not None:
+            raise failed
         return bytes(msg.data)
 
     # ------------------------------------------------------------------
@@ -7346,6 +7408,40 @@ class NatsClient:
         :rtype: Any
         """
         return self._raw.jetstream()
+
+    async def _answer_failure(self, latch: AnswerLatch | None, failure: Exception, *, reference: str) -> None:
+        """send the one failure answer a request is owed when its handler failed without answering it.
+
+        Nothing for a message with no return address (``latch`` is ``None``) or one its handler already answered.
+        The answer is two headers and an empty body (:mod:`threetears.nats.failure_answer`): the kind, ``busy``
+        only for a failure that declares nothing ran, and ``reference``, which is on the handler's log line. It
+        leaves on the connection that received the request, as any reply does (:meth:`_reply_connection`). A send
+        that fails is logged and goes no further: the caller then waits out its timeout, as before.
+
+        :param latch: the request's latch, ``None`` for a message with no return address
+        :ptype latch: AnswerLatch | None
+        :param failure: what the handler raised
+        :ptype failure: Exception
+        :param reference: the code on the handler's log line
+        :ptype reference: str
+        :return: nothing
+        :rtype: None
+        """
+        if latch is not None and not latch.answered:
+            kind = failure_kind(failure)
+            try:
+                connection = await self._reply_connection(latch.reply_subject)
+                await connection.publish(latch.reply_subject, b"", headers=failure_answer_headers(kind, reference))
+            except Exception as exc:  # noqa: BLE001 -- the dispatch loop goes on; the caller waits out its timeout
+                contain(
+                    exc,
+                    log=log,
+                    what="the failure answer to a request whose handler failed could not be sent; its caller "
+                    "waits out its timeout",
+                    extra={"reference": reference, "kind": kind.value, "error": str(exc)},
+                )
+            else:
+                FAILURE_ANSWERS_SENT.labels(kind=kind.value).inc()
 
     async def _deadletter(
         self,

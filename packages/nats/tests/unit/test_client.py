@@ -82,14 +82,26 @@ class _FakeSubscription:
         return _gen()
 
 
-# parity-exempt: minimal Msg dataclass for the NATS wrapper handler shim; nats-py Msg carries reply/sid/headers metadata the unit tests do not exercise
+# parity-exempt: minimal Msg dataclass for the NATS wrapper handler shim; nats-py Msg carries reply/sid metadata the unit tests do not exercise
 class _FakeMsg:
-    """tiny stand-in for nats.aio.msg.Msg with .data, .reply, and .subject."""
+    """tiny stand-in for nats.aio.msg.Msg with .data, .reply, .subject and .headers.
 
-    def __init__(self, *, data: bytes, reply: str = "", subject: str = "3tears.tools.call") -> None:
+    ``headers`` is ``None`` as on a nats-py message sent without any: a request reads it, since a failure
+    answer is told from a real one by its headers.
+    """
+
+    def __init__(
+        self,
+        *,
+        data: bytes,
+        reply: str = "",
+        subject: str = "3tears.tools.call",
+        headers: dict[str, str] | None = None,
+    ) -> None:
         self.data = data
         self.reply = reply
         self.subject = subject
+        self.headers = headers
 
 
 # parity-exempt: stands in for nats-py's transport; the round trip hands it the pending buffer and a PING

@@ -164,7 +164,10 @@ from threetears.nats.errors import (
     OpLogSequenceConflict,
     PayloadTooLargeError,
     PublishError,
+    RequestBusyError,
     RequestError,
+    RequestFailedError,
+    RequestFailureKind,
     RequestTimeoutError,
     SubscribeError,
 )
@@ -660,7 +663,10 @@ __all__ = [
     "PayloadTooLargeError",
     "PublishError",
     "NoRespondersError",
+    "RequestBusyError",
     "RequestError",
+    "RequestFailedError",
+    "RequestFailureKind",
     "RequestTimeoutError",
     "SubscribeError",
     # classifying a RAW nats-py handle's failures without importing nats-py

@@ -69,6 +69,28 @@ await bucket.put(key="agent-1", value=b"config-payload")
 await nc.shutdown()
 ```
 
+## When a request's handler fails
+
+A request whose handler raises before answering is answered anyway, at once. Nothing to write on either side.
+
+| | |
+|---|---|
+| The caller | `request` and `request_raw` raise `RequestFailedError` (a `RequestError`) the moment the answer arrives, never waiting out the timeout, never sending again. It carries `subject`, `kind` and `reference`. |
+| `RequestBusyError` | The subclass for `kind == "busy"`: the responder was too busy to start, nothing ran, the same request may be sent again later. Any other failure is `kind == "broke"`: part of the work may have run. |
+| The responder | Sends one answer: headers `Threetears-Request-Failed: busy\|broke` and `Threetears-Failure-Reference: <8 hex>`, empty body. Never the error's text. The same reference is on its log line for the failure. |
+| Busy | Only for a failure that is a `threetears.observe.failures.BusyNothingRanError`: `PoolAcquireTimeoutError` and `DriverPoolBusyError` are. |
+| Not sent | When the handler already answered, when the message has no reply subject, or when unsubscribe cancelled the handler. |
+| Counted | `threetears_nats_failure_answers_sent{kind}` on the responder. |
+
+```python
+try:
+    reply = await nc.request_raw(subject=subject, payload=payload, timeout=timedelta(seconds=5))
+except RequestBusyError:
+    ...  # nothing ran: safe to send again after a wait of your own
+except RequestFailedError as exc:
+    ...  # part of it may have run; exc.reference finds the responder's log line
+```
+
 ## Distributed locks
 
 The cross-pod job lock is not in this package: `nats_distributed_lock` (with `LockHeld`, `LockHold`, `LockLost`) lives in core, `threetears.core.coordination`, beside the `KVLease` it runs on. It takes the `NatsClient` from this package as its `client`. Only `LockLossReason`, the reason a lost hold reports, is defined here (`threetears.nats.errors`).
