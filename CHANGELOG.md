@@ -6,6 +6,38 @@ packages (bumped in lock-step).
 
 ## Unreleased
 
+### core: a recorded position is read by one parser and compared by name
+
+**New** in `threetears.core.collections.delta_list`:
+
+- `RecordedPosition(token: str, incarnation: str, count: int, place: int | None = None)`, frozen: a table's position
+  as a cut, a set or a copy records it, `{incarnation}:{N}` or `{incarnation}:{N}@{K}` (the text form is unchanged).
+  - `RecordedPosition.parse(text: str) -> RecordedPosition`: the one parser; raises `PositionTextError` (a
+    `ValueError`) for any other text.
+  - `listed -> DeltaListPosition | None`: the list place it records.
+  - `same_incarnation(other: RecordedPosition) -> bool`.
+  - `covers(other: RecordedPosition) -> bool`: at or past (same incarnation, count no lower): nothing left to make.
+  - `is_past(other: RecordedPosition) -> bool`: strictly past: a cut reads from its own listing only then.
+  - `rank(incarnation: str) -> tuple[bool, int, bool]`: the sort key of several against the copy's incarnation.
+
+  Both comparisons answer False across incarnations; the list place never counts as distance.
+
+`cut_claims`, `cut_updates` and `moved_keys` read positions through it (no site splits the text by hand), and
+`delta_list.listed_at` is `parse` returning `(token, listed)`.
+
+**Fixed:**
+
+- a listed position that is no position (`"7"`) is refused with `PositionTextError`; split by hand it read as a count
+  of an empty incarnation, so `cut_claims.reaches` took a cut listed at garbage as reaching the copy and skipped it.
+- `epoch_change.walk_by_count` (the log of L2-kept tables, and the registry's) reads nothing and answers incomplete at
+  `upto` when the mark and the generation read are of different incarnations, or either is no token, as the epoch
+  log's own reader does; before, it read the mark's incarnation up to the other's count and answered complete.
+
+`split_generation_token` is defined in `epoch_change` now and still exported from `generation`, unchanged.
+`moved_keys` no longer re-exports `listed_at` (no caller; import it from `delta_list`).
+
+**Consumers:** nothing to do. A malformed stored position now raises `PositionTextError` where it was read wrongly.
+
 ### core: a counter for every failure and repair of copies, delta files and file sets
 
 **New** (metrics only; no behaviour changes): every outcome below is a Prometheus counter, incremented in the

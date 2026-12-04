@@ -7,7 +7,8 @@ The contract this pins:
 - an advance is accounted for when every row message of it has been heard, in any order, and the
   mark moves only across advances heard in full with none skipped;
 - a generation the mark has not reached, under the mark's incarnation, is a missed broadcast;
-- a generation under another incarnation is a replaced store, whatever its count;
+- a generation under another incarnation is a replaced store, whatever its count; a walk by count between a mark
+  and a generation of different incarnations reads none of either's epochs and answers incomplete;
 - a pod's own advances need no broadcast;
 - a table nobody follows records nothing.
 """
@@ -18,6 +19,7 @@ import asyncio
 
 import pytest
 
+from threetears.core.collections.epoch_change import EpochChange, EpochWalk, walk_by_count
 from threetears.core.collections.generation import (
     GenerationMarks,
     GenerationVerdict,
@@ -154,6 +156,45 @@ class TestAnotherIncarnationIsAReplacedStore:
         marks = _followed("opaque-1")
         assert _settle(marks, _TABLE, "opaque-1") is GenerationVerdict.CURRENT
         assert _settle(marks, _TABLE, "opaque-2") is GenerationVerdict.REPLACED
+
+
+class _CountedLog:
+    """a log numbering one table's epochs one apart, under any incarnation: what it was asked, and what it holds."""
+
+    def __init__(self, held: set[str]) -> None:
+        self.held = held
+        self.asked: list[str] = []
+
+    async def change(self, table_name: str, token: str) -> EpochChange | None:
+        self.asked.append(token)
+        return EpochChange(table=table_name, token=token, keys_unknown=True) if token in self.held else None
+
+    async def changes_after(self, table_name: str, after: str, upto: str) -> EpochWalk:
+        return await walk_by_count(self, table_name, after, upto)
+
+
+class TestAWalkByCountStaysInItsIncarnation:
+    async def test_a_mark_and_a_generation_of_different_incarnations_read_nothing_and_are_incomplete(self) -> None:
+        """Flips if a walk by count reads the mark's incarnation up to the count of a generation of another: before,
+        ``inc-a:3`` to ``inc-b:5`` read ``inc-a:4`` and ``inc-a:5`` and answered complete, so a follower took the old
+        log's epochs as the new log's and caught up past epochs of the new log it never read."""
+        log = _CountedLog({"inc-a:4", "inc-a:5", "inc-b:4", "inc-b:5"})
+        walk = await walk_by_count(log, _TABLE, "inc-a:3", "inc-b:5")
+        assert not walk.complete and walk.changes == () and walk.first_missing == "inc-b:5"
+        assert log.asked == []
+
+    async def test_a_mark_or_a_generation_that_is_no_token_reads_nothing_and_is_incomplete(self) -> None:
+        log = _CountedLog({"inc-a:4"})
+        for after, upto in (("inc-a:3", "inc-a:x"), ("opaque", "inc-a:4")):
+            walk = await walk_by_count(log, _TABLE, after, upto)
+            assert not walk.complete and walk.changes == () and walk.first_missing == upto
+        assert log.asked == []
+
+    async def test_one_incarnation_is_walked_count_by_count(self) -> None:
+        log = _CountedLog({"inc-a:4", "inc-a:6"})
+        walk = await walk_by_count(log, _TABLE, "inc-a:3", "inc-a:6")
+        assert [change.token for change in walk.changes] == ["inc-a:4", "inc-a:6"]
+        assert not walk.complete and walk.first_missing == "inc-a:5" and log.asked == ["inc-a:4", "inc-a:5", "inc-a:6"]
 
 
 class TestWhatIsNotFollowedCostsNothing:

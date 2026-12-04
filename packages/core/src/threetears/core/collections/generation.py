@@ -43,7 +43,12 @@ from threetears.core.backends.broker_generation import (
     note_advanced_generation,
     taken_statement_stamp,
 )
-from threetears.core.collections.epoch_change import RESET_REASON, advance_recording, records_changes
+from threetears.core.collections.epoch_change import (
+    RESET_REASON,
+    advance_recording,
+    records_changes,
+    split_generation_token,
+)
 from threetears.core.collections.undeclared_tables import report_undeclared_table
 from threetears.core.frozen_state import frozen, logged, with_entry, without_entry
 from threetears.observe import FrozenWeakSet
@@ -272,24 +277,6 @@ def source_reads(source: GenerationSource | None) -> bool:
     :rtype: bool
     """
     return source is not None and bool(getattr(source, READS_GENERATIONS_ATTRIBUTE, True))
-
-
-def split_generation_token(token: str) -> tuple[str, int] | None:
-    """split a followable generation token into its incarnation and its count.
-
-    The incarnation names one lifetime of the store holding the generation: it changes when the
-    store is replaced, so a count under one incarnation is never compared with a count under
-    another. The count moves on by one with every advance.
-
-    :param token: a generation token
-    :ptype token: str
-    :return: ``(incarnation, count)``, or ``None`` when the token is not ``{incarnation}:{count}``
-    :rtype: tuple[str, int] | None
-    """
-    incarnation, separator, count = token.rpartition(":")
-    if not separator or not incarnation or not count.isdigit():
-        return None
-    return incarnation, int(count)
 
 
 class WriteGeneration:

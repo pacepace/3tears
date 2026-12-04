@@ -14,7 +14,10 @@ The contract this pins:
 - cost: adding one record writes one block of bounded size, and reading R records opens at most ceil(R / 128) + 1
   blocks, over a history of 100,000 records;
 - a token-only position is adopted once: its list position found in the list by name, or counted from the log past it;
-- deleting, blocks whose every file is gone are removed with them, and a read below is told ``thinned``.
+- deleting, blocks whose every file is gone are removed with them, and a read below is told ``thinned``;
+- a recorded position (``{incarnation}:{N}[@{K}]``) is read by one parser that refuses anything else, and compared only
+  through its named comparisons: ``covers`` (at or past), ``is_past`` (strictly past), ``rank`` (the order of several
+  against the copy's incarnation), each False or lowest across incarnations, never by count alone.
 """
 
 from __future__ import annotations
@@ -44,6 +47,8 @@ from threetears.core.collections.delta_fold import DeltaFolds, FoldedTable  # no
 from threetears.core.collections.delta_list import (  # noqa: E402
     DeltaListMismatchError,
     DeltaListPosition,
+    PositionTextError,
+    RecordedPosition,
     append_delta_list_job,
     begin_delta_list_job,
     delta_file_ranges_at,
@@ -1266,3 +1271,45 @@ async def test_the_owner_hears_an_owed_file_as_its_list_follows_the_table_and_wr
     listed = {entry[1]: entry for entry in _entries_on_disk(tmp_path)}
     assert reset in listed
     await folds.close()
+
+
+def test_a_recorded_position_is_read_once_into_its_token_its_count_and_its_list_place() -> None:
+    """Flips if the one parser of a recorded position splits it differently from the text the cuts write (the token
+    before ``@``, the count after the token's last ``:``, the place after ``@``), whatever the incarnation's spelling."""
+    assert RecordedPosition.parse("i:5@3") == RecordedPosition(token="i:5", incarnation="i", count=5, place=3)
+    assert RecordedPosition.parse("i:5").listed is None
+    assert RecordedPosition.parse("i:5@3").listed == DeltaListPosition(token="i:5", position=3)
+    odd = RecordedPosition.parse("a@1:b:7@12")
+    assert (odd.token, odd.incarnation, odd.count, odd.place) == ("a@1:b:7", "a@1:b", 7, 12)
+    assert RecordedPosition.parse("a@1:b:7") == RecordedPosition(token="a@1:b:7", incarnation="a@1:b", count=7)
+
+
+@pytest.mark.parametrize("text", ["", "7", ":5", "i:", "i:x", "i:-1", "i:5@", "i:5@x", "i:5@3@4", "i:²", "i:5 "])
+def test_a_text_that_is_not_a_recorded_position_is_refused_by_a_typed_error(text: str) -> None:
+    """Flips if a text that is no position is read as one. Split by hand, ``"7"`` and ``"5"`` read as counts of one
+    empty incarnation, so a cut listed at garbage was taken as at or past the copy's position and skipped."""
+    with pytest.raises(PositionTextError):
+        RecordedPosition.parse(text)
+
+
+def test_at_or_past_and_strictly_past_differ_only_at_an_equal_count_and_never_cross_an_incarnation() -> None:
+    """Flips if ``covers`` (nothing left to make: equal is enough) and ``is_past`` (a cut reads from its own listing:
+    equal gives way to the set's read) disagree anywhere but an equal count, if the list place counts as distance,
+    or if either compares counts across incarnations (a log replaced since is behind, never at or past)."""
+    at = RecordedPosition.parse
+    assert at("i:5").covers(at("i:5")) and not at("i:5").is_past(at("i:5"))
+    assert at("i:5@3").covers(at("i:5")) and at("i:5").covers(at("i:5@3")) and not at("i:5@3").is_past(at("i:5"))
+    assert at("i:6").covers(at("i:5@9")) and at("i:6").is_past(at("i:5@9"))
+    assert not at("i:4@9").covers(at("i:5")) and not at("i:4@9").is_past(at("i:5"))
+    for higher, lower in (("old:90", "new:2"), ("new:90", "old:2"), ("old:5@3", "new:5")):
+        assert not at(higher).same_incarnation(at(lower))
+        assert not at(higher).covers(at(lower)) and not at(higher).is_past(at(lower))
+
+
+def test_several_positions_rank_another_incarnation_than_the_copy_s_lowest_then_by_count_then_the_listed_one() -> None:
+    """Flips if a position from before the log was replaced ranks above one of the copy's incarnation (a set's
+    position would move back onto a log that no longer is), or the same token with its list place ranks below the
+    token alone (the slower read kept)."""
+    positions = ["new:9", "old:90", "new:3@2", "new:3", "other:1"]
+    ranked = sorted(positions, key=lambda text: RecordedPosition.parse(text).rank("new"))
+    assert ranked == ["other:1", "old:90", "new:3", "new:3@2", "new:9"]

@@ -31,12 +31,12 @@ opened), as one of two typed answers (:data:`CutStanding`):
 **What a position is, per source table** (:data:`CutPosition`): the writer's token ``{incarnation}:{N}`` and, once a
 delta has reached it, the table's place in 3tears' durable delta list at that token (``delta_list.DeltaListPosition``:
 the list position of the table's last record at or before the token), written as one text,
-``{incarnation}:{N}@{K}`` (``delta_list.position_text``, read back by ``delta_list.listed_at``). Why both: the cut's next delta is
-read from the list by position (``delta_list.delta_file_ranges_at``: ``ceil(R / 128) + 1`` blocks for R records, by
-name), whatever its age; a token alone needs a one-time search of the list for its place
+``{incarnation}:{N}@{K}`` (``delta_list.position_text``, read back by ``delta_list.RecordedPosition.parse``). Why
+both: the cut's next delta is read from the list by position (``delta_list.delta_file_ranges_at``,
+``ceil(R / 128) + 1`` blocks for R records, by name), whatever its age; a token alone needs a one-time search of the list for its place
 (``delta_list.delta_list_position``, about ``log2(blocks)`` block reads). A full's position is the copy's token alone
 (a full is made from the copy, not the list), and its next delta takes that search once. Every comparison of positions
-here is by the token alone: the list position says where the token is, never how far.
+here is by the token alone (``RecordedPosition.covers``): the list position says where the token is, never how far.
 
 A listing without recorded positions is never written by a file set that follows a copy (every write passes
 ``reached=``), so one is an error (:class:`ListingWithoutPositionsError`), never a
@@ -65,7 +65,7 @@ from enum import StrEnum
 from typing import ClassVar, Final
 
 from threetears.core.collections.file_sets import FileSetPositions, FileSetWriter
-from threetears.core.collections.delta_list import listed_at
+from threetears.core.collections.delta_list import RecordedPosition
 from threetears.core.coordination import HeldLease, KVLease, LeaseUnavailable
 from threetears.core.frozen_state import frozen
 from threetears.observe import contain, get_logger
@@ -245,19 +245,9 @@ def cut_lease_key(cut: CutKey, prefix: str = CUT_LEASE_PREFIX) -> str:
     return ".".join((prefix, *cut.set_name.split("/"), cut.cut))
 
 
-def _token(position: str) -> tuple[str, int]:
-    """a position's incarnation and count (``{incarnation}:{N}``, its list place, if it records one, aside)."""
-    incarnation, _, count = listed_at(position)[0].rpartition(":")
-    return incarnation, int(count)
-
-
 def _covers(held: str | None, position: str) -> bool:
-    """whether a listed position is at or past ``position``: the same incarnation, and a count no lower."""
-    if held is None:
-        return False
-    held_incarnation, held_count = _token(held)
-    incarnation, count = _token(position)
-    return held_incarnation == incarnation and held_count >= count
+    """whether a listed position is at or past ``position`` (:meth:`RecordedPosition.covers`)."""
+    return held is not None and RecordedPosition.parse(held).covers(RecordedPosition.parse(position))
 
 
 def reaches(standing: CutStanding, wanted: CutPosition) -> bool:
@@ -271,6 +261,7 @@ def reaches(standing: CutStanding, wanted: CutPosition) -> bool:
     :ptype wanted: CutPosition
     :return: True when there is nothing to make
     :rtype: bool
+    :raises PositionTextError: when a position's text is not a position (``delta_list.RecordedPosition.parse``)
     """
     if not isinstance(standing, Recorded):
         return False

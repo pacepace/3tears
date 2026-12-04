@@ -1102,6 +1102,27 @@ async def read_changes(
     return tuple([await reader.change(table_name, token) for token in tokens])
 
 
+def split_generation_token(token: str) -> tuple[str, int] | None:
+    """split a followable generation token into its incarnation and its count.
+
+    The incarnation names one lifetime of the store holding the generation: it changes when the store is replaced,
+    so a count under one incarnation is never compared with a count under another. The count moves on by one with
+    every advance.
+
+    Defined here, beside the log whose tokens it reads, so this module reads tokens with it too (:func:`walk_by_count`);
+    :mod:`~threetears.core.collections.generation`, which exports it, imports this module.
+
+    :param token: a generation token
+    :ptype token: str
+    :return: ``(incarnation, count)``, or ``None`` when the token is not ``{incarnation}:{count}``
+    :rtype: tuple[str, int] | None
+    """
+    incarnation, separator, count = token.rpartition(":")
+    if not separator or not incarnation or not count.isdigit():
+        return None
+    return incarnation, int(count)
+
+
 @dataclass(frozen=True, slots=True)
 class EpochWalk:
     """the epochs of one table a follower reads to catch up, in order.
@@ -1125,7 +1146,9 @@ async def walk_by_count(reader: EpochChangeReader, table_name: str, after: str, 
     """the walk of a log that numbers one table's epochs one apart: each count in turn.
 
     For a log that keeps a table's epochs at consecutive counts (a table kept in L2, a test's log). A count
-    the log does not hold is an epoch missing; the counts after it are still read.
+    the log does not hold is an epoch missing; the counts after it are still read. A mark and a generation read of
+    different incarnations (or either not a token) read nothing and answer incomplete at ``upto``, as the epoch log's
+    own reader (``threetears.epoch.EpochGenerationReader.changes_after``) does.
 
     :param reader: reads one epoch's record
     :ptype reader: EpochChangeReader
@@ -1139,11 +1162,15 @@ async def walk_by_count(reader: EpochChangeReader, table_name: str, after: str, 
     :rtype: EpochWalk
     :raises GenerationUnavailableError: when a record cannot be read
     """
-    incarnation, _, low = after.rpartition(":")
-    _, _, high = upto.rpartition(":")
+    low, high = split_generation_token(after), split_generation_token(upto)
+    if low is None or high is None or low[0] != high[0]:
+        # the mark and the generation read are not of one incarnation (the store was replaced since), or one is no
+        # token: no count of one names an epoch of the other, so nothing is read, as the epoch log's own reader answers
+        return EpochWalk(changes=(), complete=False, first_missing=upto)
+    incarnation = low[0]
     changes: list[EpochChange] = []
     missing: str | None = None
-    for count in range(int(low) + 1, int(high) + 1):
+    for count in range(low[1] + 1, high[1] + 1):
         token = f"{incarnation}:{count}"
         change = await reader.change(table_name, token)
         if change is None:

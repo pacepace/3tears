@@ -24,7 +24,7 @@ and `SampleAsks`, the writer's answer to a request for a lost file. Everything e
 |---|---|---|
 | token | A commit's place in a table's epoch log | `{incarnation}:{N}`; `N` is shared by every table, so one table's numbers are not consecutive |
 | list position | A record's place in the table's durable delta list | `DeltaListPosition(token, position)`; `position` counts 1, 2, 3 for each table |
-| recorded position | What a file-set cut records for each source table | `{incarnation}:{N}@{K}` (`position_text`, `listed_at`); a full records the token alone |
+| recorded position | What a file-set cut records for each source table | `{incarnation}:{N}@{K}` (`position_text`; read by `delta_list.RecordedPosition.parse`, compared by its `covers`, `is_past`, `rank`); a full records the token alone |
 | list block | One file of the durable list | 128 entries; JSON; a full block never changes |
 | range read | Reading R records after a list position | `ceil(R / 128) + 1` blocks, opened by name; no directory listing |
 | part | One file of a copied table | One per scope value (`PartRule.scope_column`), in key order, marked so (`arrow_keys.KEY_ORDER_MARK`) |
