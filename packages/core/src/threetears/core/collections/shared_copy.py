@@ -4517,6 +4517,7 @@ class _Located:
         was held, one part's.
 
         :param likely: each key's likely part name, at its row number; null (or None for all) for none
+        :ptype likely: pyarrow.Array | None
         """
         if self.reloaded is not None or WHOLE_PART in self.names:
             # a reload's locator in memory, or one held as one part (a version written before the locator was a part

@@ -33,6 +33,7 @@ from threetears.core.collections.keep_units import check_rule, held_units_of, he
 from threetears.core.collections.schema_backed import (
     BIGINT_TYPE,
     DATETIMETZ_TYPE,
+    NUMERIC_TYPE,
     STRING_TYPE,
     Column,
     TableSchema,
@@ -286,6 +287,25 @@ def test_the_rule_as_data_keeps_the_rows_the_code_rule_keeps_on_a_generated_nigh
     assert kept.equals(code.kept(night))
     assert 0 < kept.num_rows < night.num_rows, "the night lets some runs go and keeps others"
     assert pc.sum(pc.is_null(kept["data_time"])).as_py() > 0, "runs of no time are kept"
+
+
+def test_a_table_with_a_numeric_column_folds_under_a_rule_as_data() -> None:
+    """Flips if a table holding a ``NUMERIC`` column (LSF county projections' estimates) cannot be folded under a keep
+    rule as data: the rule's check at the declaration built each column from its type tag alone, which a ``NUMERIC``
+    refuses for want of its precision and scale, so the writer did not start."""
+    columns = [*COLUMNS, Column("estimate", NUMERIC_TYPE, nullable=True, precision=20, scale=6)]
+    schema = TableSchema(
+        name=TABLE,
+        primary_key=KEY,
+        columns=columns,
+        l1_eviction=TEST_L1_TABLE,
+        delta_files=True,
+        delta_state_scope=SCOPE,
+        delta_keep_units=RULE,
+    )
+    folded = FoldedTable.of(schema, scope=SCOPE)
+    assert folded.keep_units == RULE
+    assert dict(folded.kinds)["estimate"] == NUMERIC_TYPE
 
 
 def test_the_rule_as_data_is_monotone() -> None:

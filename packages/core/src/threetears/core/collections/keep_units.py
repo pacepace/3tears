@@ -174,10 +174,15 @@ def _combined(rows: Any, key: Sequence[str], order: Any, unordered: Any) -> Any:
     and whether any row says it is unordered. Grouped by key codes and NumPy, never ``group_by``.
 
     :param rows: rows holding ``key``'s columns
+    :ptype rows: pyarrow.Table
     :param key: the columns a row of the answer is
+    :ptype key: Sequence[str]
     :param order: each row's order value, int64 (null for none)
+    :ptype order: pyarrow.Array
     :param unordered: each row's flag, a NumPy bool array
+    :ptype unordered: numpy.ndarray
     :return: ``key``'s columns, then :data:`HELD_ORDER` and :data:`HELD_UNORDERED`
+    :rtype: pyarrow.Table
     """
     keyed = rows.select(list(key))
     if not rows.num_rows:

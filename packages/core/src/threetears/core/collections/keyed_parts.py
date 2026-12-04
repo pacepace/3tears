@@ -493,9 +493,12 @@ def _wanted(
     run no tier holds names none.
 
     :param names: each of ``named``'s part name (null for none)
+    :ptype names: pyarrow.Array
     :param named: the asked rows searched (``searched``'s)
+    :ptype named: pyarrow.Table
     :param indexed: whether ``names`` came from the version's own index (its locator): a name it does not hold is then
         a misshapen table, never an absent row
+    :ptype indexed: bool
     :raises MisshapenTableError: for an index (a locator, a packs index) naming a part the table does not hold
     """
     tiers = _tiers(parts) if rule.run_column is not None else {}
