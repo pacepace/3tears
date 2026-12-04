@@ -640,8 +640,8 @@ async def test_a_reset_in_a_window_owes_the_clear_alone() -> None:
     clear alone (``cleared``): a file of its own under the table's name, and no bracket (a clear reads no key).
 
     The window holds the reset as a real reset leaves it: its marker in the run-marker table, nothing else.
-    ``_owed_of``'s other whole-change branch (a whole change naming no prefixes that is no reset, owing nothing) is
-    not reached here: no window can hold one (the window's whole changes are ``table_resets``' resets and
+    A whole change naming no prefixes that is no reset is refused where the owed file is named, and is not reached
+    here: no window can hold one (the window's whole changes are ``table_resets``' resets and
     ``run_marker_changes``' runs, each naming at least one prefix), so no honest data produces it."""
     pool = _Pool()
     pool.declared = {VERSIONED: RESULTS}

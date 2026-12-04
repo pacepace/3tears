@@ -361,7 +361,7 @@ async def _changes_of(
     return [unnamed, *(_Advance(tenant=change.tenant, whole=change) for change in whole)]
 
 
-def _owed_of(table: str, advance: _Advance) -> tuple[str | None, OwedKind | None, int | None, int | None]:
+def _owed_of(table: str, advance: _Advance) -> tuple[str, OwedKind, int | None, int | None]:
     """the owed file one advance names, its kind, and its bracket: a reset's clear alone, else the keys it names (its
     rows, its run's prefixes, or its window's bracket).
 
@@ -369,15 +369,23 @@ def _owed_of(table: str, advance: _Advance) -> tuple[str | None, OwedKind | None
     :ptype table: str
     :param advance: the advance
     :ptype advance: _Advance
-    :return: ``(name, kind, s_min, s_max)``; all ``None`` for a whole change no owed file describes (a whole change
-        naming no prefixes that is no reset: none is recorded today)
-    :rtype: tuple[str | None, OwedKind | None, int | None, int | None]
+    :return: ``(name, kind, s_min, s_max)``
+    :rtype: tuple[str, OwedKind, int | None, int | None]
+    :raises ValueError: for a whole change naming no prefixes that is no reset
     """
     whole = advance.whole
     name = owed_delta_file_name(table)
     if whole is not None and not whole.prefixes:
+        # Why a refusal and not an answer: a window's whole changes are ``epoch_reads.whole_changes``' alone, which
+        # are ``table_resets``' (each a reset) and ``run_marker_changes``' (each naming at least one prefix), so
+        # nothing records this one. Answered as a reset it would owe a clear of the whole table, and every copy
+        # would drop rows L3 still holds; answered as keys it would name none. A new kind of whole change says here
+        # what it owes before it is recorded
         if whole.reason != RESET_REASON:
-            return None, None, None, None
+            raise ValueError(
+                f"{table}: a whole change that names no prefix and is no reset (reason {whole.reason!r}); "
+                "nothing records one, and what it owes is not decided"
+            )
         return name, OWED_CLEARED, None, None
     if advance.noted_between is not None:
         s_min, s_max = epoch_range(advance.noted_between)
