@@ -225,8 +225,14 @@ class NoWholeReadsConfig:
         parameter holds one of them, any other a collection a loop over it binds each of; a name a loop of the
         function binds (``apply_states.table`` for ``for table, pieces in small.items()``) each of them. Every read naming one is
         judged once per value, through names the function binds from it once and its module's lookup functions
-        (``_state_column(table)``), so its key must key every member. Keep the values a module constant the repo's
-        own test holds equal to what runs; a declaration naming no parameter of the walk is a finding
+        (``_state_column(table)``), so its key must key every member. A ``delete_matching`` ``on=`` a module function
+        builds from a pick of a module-constant mapping by the declared name (``on=_alike(SETTLE_KEYS.get(name,
+        _PANEL_KEY))``, ``SETTLE_KEYS[name]``) is judged per value by that value's own entry, or the ``.get`` default
+        when the mapping names no such key, so each member's entry must key that member alone. Only a mapping the
+        module binds once to a dict literal of string keys and never writes (no entry set or deleted, no ``update``,
+        no rebinding, no parameter or local of its name) counts; any other pick may be any entry, judged by each.
+        Keep the values a module constant the repo's own test holds equal to what runs; a declaration naming no
+        parameter of the walk is a finding
     :ivar dependency_schema: whether 3tears' own declarations (its change log, notes and collections, which a
         consumer reads) key reads too; its indexes are never the repo's to give a purpose
     :ivar threetears_tables_only: whether only the tables 3tears declares are data tables (a ``TableSchema``, a

@@ -1897,6 +1897,52 @@ def _lookup_functions(
     return found
 
 
+#: the methods that change a mapping in place: a mapping one is called on is no constant
+_MAPPING_WRITES: Final[frozenset[str]] = frozenset(
+    {"update", "setdefault", "pop", "popitem", "clear", "__setitem__", "__delitem__", "__ior__"}
+)
+
+
+def _constant_mappings(tree: ast.Module) -> frozenset[str]:
+    """the module's constant mappings: a name its top level binds once, to a dict literal, that nothing in the module
+    binds again (an assignment, a loop, an import, a parameter or a ``del`` of the name, in any scope), writes an
+    entry of (``M[k] = ...``, ``del M[k]``) or changes by a method (:data:`_MAPPING_WRITES`). A pick from one by a
+    declared value (``declared_parameters``) is that value's entry alone (:meth:`_ModuleWalk._column_choices`).
+
+    :param tree: the module
+    :ptype tree: ast.Module
+    :return: the mappings' names
+    :rtype: frozenset[str]
+    """
+    literals = [
+        target.id
+        for statement in tree.body
+        if isinstance(statement, (ast.Assign, ast.AnnAssign)) and isinstance(statement.value, ast.Dict)
+        for target in (statement.targets if isinstance(statement, ast.Assign) else [statement.target])
+        if isinstance(target, ast.Name)
+    ]
+    bindings: dict[str, int] = {}
+    written: set[str] = set()
+    for node in walk_tree(tree):
+        if isinstance(node, ast.Name) and not isinstance(node.ctx, ast.Load):
+            bindings[node.id] = bindings.get(node.id, 0) + 1
+        elif isinstance(node, ast.arg):
+            written.add(node.arg)
+        elif isinstance(node, ast.alias):
+            written.add(node.asname or node.name.split(".", 1)[0])
+        elif isinstance(node, ast.Subscript) and not isinstance(node.ctx, ast.Load):
+            if isinstance(node.value, ast.Name):
+                written.add(node.value.id)
+        elif (
+            isinstance(node, ast.Call)
+            and isinstance(node.func, ast.Attribute)
+            and node.func.attr in _MAPPING_WRITES
+            and isinstance(node.func.value, ast.Name)
+        ):
+            written.add(node.func.value.id)
+    return frozenset(name for name in literals if bindings.get(name) == 1 and name not in written)
+
+
 def _relation_wrappers(tree: ast.Module) -> frozenset[str]:
     """the module's top-level functions of one parameter that hand a step that parameter as its relation: every
     ``return`` is ``Quoted(<the parameter>)`` or a ``Derived(...)`` over nothing but it (a snapshot's relation, or the
@@ -2611,6 +2657,9 @@ class _ModuleWalk(ast.NodeVisitor):
         # a sort order another module of the repo declares and this one imports (``from x import OLDEST_FIRST``):
         # read as this module's own constant of that shape; one the module binds itself wins
         self._module_values = {**(sort_orders or {}), **self._module_values}
+        #: the module's mappings no statement writes after their one binding (:func:`_constant_mappings`): a pick from
+        #: one by a declared value is that value's entry alone
+        self._constant_mappings: frozenset[str] = _constant_mappings(tree)
         #: in a module of :data:`_KEYED_HELPER_MODULES`, the parameters and fields that hold a keyed helper's relation
         #: parameter (:func:`_helper_relations`): a statement over one is judged at the helper's call sites
         self._helper_parameters, self._helper_fields = (
@@ -4627,7 +4676,7 @@ class _ModuleWalk(ast.NodeVisitor):
     def _match_calls(self, call: ast.Call) -> list[ast.Call]:
         """a ``delete_matching`` call once for each ``Match`` list its ``on=`` may be, where a repo function builds it
         (:class:`MatchBuilder`): called there (``on=_alike(SETTLE_KEYS.get(name, _PANEL_KEY))``, each of the module
-        mapping's values in turn), or bound once from one (``on, also = let_go_on(table)``); the call itself
+        mapping's values in turn; for a declared ``name``, its own entry alone, :meth:`_own_entry`), or bound once from one (``on, also = let_go_on(table)``); the call itself
         otherwise.
 
         :param call: the helper call, its known strings already literals
@@ -4713,7 +4762,8 @@ class _ModuleWalk(ast.NodeVisitor):
     def _column_choices(self, node: ast.expr) -> list[list[str | None]] | None:
         """the column lists an expression may be: a sequence of column names (a literal, a module constant), or a pick
         from a module mapping of them (``SETTLE_KEYS[name]``, ``SETTLE_KEYS.get(name, _PANEL_KEY)``: each value, and the
-        default); None when the walk cannot tell."""
+        default; a pick by a declared value from a constant mapping, :meth:`_own_entry`, that value's entry alone);
+        None when the walk cannot tell."""
         env = self._envs[-1]
 
         def columns(value: ast.expr | None) -> list[str | None] | None:
@@ -4725,19 +4775,53 @@ class _ModuleWalk(ast.NodeVisitor):
 
         picked: list[ast.expr] = []
         mapping: ast.expr | None = None
+        key: ast.expr | None = None
         if isinstance(node, ast.Subscript):
-            mapping = node.value
+            mapping, key = node.value, node.slice
         elif isinstance(node, ast.Call) and _final(node) == "get" and isinstance(node.func, ast.Attribute):
             mapping = node.func.value
+            key = node.args[0] if node.args and not node.keywords else None
             picked += node.args[1:2]
         if isinstance(mapping, ast.Name):
             held = self._module_values.get(mapping.id)
             if not isinstance(held, ast.Dict) or not held.values:
                 return None
-            choices = [columns(value) for value in [*held.values, *picked]]
+            own = self._own_entry(mapping.id, held, key, picked[0] if picked else None)
+            choices = [columns(value) for value in ([*held.values, *picked] if own is None else [own])]
             return None if any(choice is None for choice in choices) else [c for c in choices if c is not None]
         single = columns(node)
         return None if single is None else [single]
+
+    def _own_entry(self, name: str, held: ast.Dict, key: ast.expr | None, default: ast.expr | None) -> ast.expr | None:
+        """the one entry a pick from a module mapping is for a declared value (``declared_parameters``: the loop name or
+        parameter a declared call puts each value in place of, :meth:`_declared_calls`): the value's own entry, or the
+        ``.get`` default when the mapping names no such key. Only from a constant mapping (:func:`_constant_mappings`)
+        whose every key the walk reads as a string; None otherwise (a run-time key, a mapping the module writes, a key
+        it cannot read, a subscript of a missing key), and the pick may be any entry.
+
+        :param name: the mapping's module name
+        :ptype name: str
+        :param held: the dict literal the module binds it to
+        :ptype held: ast.Dict
+        :param key: the key picked by, or None
+        :ptype key: ast.expr | None
+        :param default: the ``.get`` default, or None for a subscript
+        :ptype default: ast.expr | None
+        :return: the entry, or None
+        :rtype: ast.expr | None
+        """
+        entry: ast.expr | None = None
+        if (
+            name in self._constant_mappings
+            and isinstance(key, ast.Constant)
+            and isinstance(key.value, str)
+            and key.value in self._declared_values
+        ):
+            keys = [None if each is None else _constant_text(each, self._envs[-1]) for each in held.keys]
+            own = [value for each, value in zip(keys, held.values, strict=True) if each == key.value]
+            if all(each is not None for each in keys):
+                entry = own[0] if len(own) == 1 else default if not own else None
+        return entry
 
     def _judge_statements(self, site: ast.Call, node: ast.Call) -> None:
         """judge each statement a keyed helper call sends, its findings recorded at ``site``.
@@ -6163,8 +6247,9 @@ class _ModuleWalk(ast.NodeVisitor):
         """the call once per value of each name in it bound to a declared family (``declared_parameters``): the
         declared parameter itself, a name a loop over it binds (``for table in tables``), and a name the function
         binds once from either (``held_in = f"main.{table}"``, ``column = quote_identifier(_state_column(table))``),
-        put in place, each value a literal, a lookup function over it read (:func:`_lookup_functions`). Every value
-        is judged, so a key the read binds must key every member; a call naming no such name is itself.
+        put in place, each value a literal, a lookup function over it read (:func:`_lookup_functions`) and a pick of a
+        constant mapping by it its own entry (:meth:`_own_entry`). Every value is judged, so a key the read binds must
+        key every member; a call naming no such name is itself.
 
         :param call: the helper call, as written
         :ptype call: ast.Call

@@ -5642,6 +5642,156 @@ def test_a_delete_matching_on_built_by_a_function_over_a_copy_table_named_at_run
     assert "drops_by_run" in functions, found
 
 
+_LOOKUP_NAMES = """
+    STATE = "state"
+    FINISH_TABLE = "model_finish"
+"""
+
+#: a settle's deletes over a declared loop name (``declared_parameters``), each table's ``on=`` built by a repo
+#: function from its own entry of a module-constant mapping, the default for a table the mapping does not name
+_LOOKUP_DELETES = """
+    from collections.abc import Mapping
+    from typing import Final
+
+    from threetears.core import keyed
+    from threetears.core.keyed import InlineDuckDB, run_inline
+
+    from pkg.names import FINISH_TABLE, STATE
+
+    _KEYS = "_keys"
+    SETTLE_KEYS: Final[Mapping[str, tuple[str, ...]]] = {
+        "projections": (STATE, "office_key"),
+        "needle": NEEDLE_KEY,
+        FINISH_TABLE: ("model", "tbl"),
+    }
+    _PANEL_KEY = (STATE,)
+    MUTATION
+
+
+    def _alike(columns):
+        return [keyed.Match(column, null_safe=True) for column in columns]
+
+
+    def apply_settled(cursor, settled):
+        db = InlineDuckDB(cursor)
+        for derived, keys in sorted(settled.derived_keys.items()):
+            table = f"main.{derived}"
+            cursor.register(keyed.change_relation(_KEYS), keys)
+            run_inline(keyed.delete_matching(db, table, _KEYS, on=_alike(SETTLE_KEYS.get(derived, _PANEL_KEY))))
+"""
+
+#: each copy table's own key: two by the state, one by the model and its table
+_LOOKUP_COPY_KEYS: dict[str, tuple[tuple[str, ...], ...]] = {
+    "*": (("state",),),
+    "projections": (("state", "office_key"),),
+    "needle": (("state", "office_key", "run_id"),),
+    "model_finish": (("model", "tbl"),),
+}
+
+
+def _lookup_found(
+    tmp_path: Path,
+    tables: tuple[str, ...],
+    *,
+    needle_key: str = '(STATE, "office_key", "run_id")',
+    mutation: str = "",
+    function: str = "apply_settled",
+    copy_keys: dict[str, tuple[tuple[str, ...], ...]] | None = None,
+) -> set[tuple[str, str]]:
+    """the findings of :data:`_LOOKUP_DELETES` with its loop name declared to ``tables``.
+
+    :param tmp_path: the repo root
+    :ptype tmp_path: Path
+    :param tables: the values the loop name is declared to hold
+    :ptype tables: tuple[str, ...]
+    :param needle_key: the mapping's entry for ``needle``, as written
+    :ptype needle_key: str
+    :param mutation: a module statement put after the mapping's constants, or none
+    :ptype mutation: str
+    :param function: the qualified function whose loop name is declared
+    :ptype function: str
+    :param copy_keys: the copy tables' keys (``local_relations``), :data:`_LOOKUP_COPY_KEYS` when None
+    :ptype copy_keys: dict[str, tuple[tuple[str, ...], ...]] | None
+    :return: ``(function, symbol)`` of each finding
+    :rtype: set[tuple[str, str]]
+    """
+    source = _LOOKUP_DELETES.replace("NEEDLE_KEY", needle_key).replace("MUTATION", mutation)
+    return _symbols(
+        _config(
+            tmp_path,
+            {"pkg/names.py": _LOOKUP_NAMES, "pkg/settle.py": source},
+            local_relations=_LOOKUP_COPY_KEYS if copy_keys is None else copy_keys,
+            transient_relations=r"^_keys$",
+            declared_parameters={f"{function}.derived": tables},
+        )
+    )
+
+
+def test_a_declared_loop_name_picks_each_tables_own_key_from_a_module_constant_mapping(tmp_path: Path) -> None:
+    """Flips if a delete over a declared loop name (``declared_parameters``) whose ``on=`` a repo function builds from
+    ``SETTLE_KEYS.get(<name>, _PANEL_KEY)`` judges every table by every entry of the mapping, so the model-keyed
+    table's entry fails the state-keyed tables (and theirs the model-keyed one): each is judged by its own entry."""
+    found = _lookup_found(tmp_path, ("projections", "needle", "model_finish"))
+    assert not {function for function, _ in found}, found
+
+
+def test_a_declared_loop_names_looked_up_key_that_keys_no_member_is_a_finding_naming_that_member(
+    tmp_path: Path,
+) -> None:
+    """Flips if a table whose own entry of the mapping is no leading prefix of its key (``needle`` replaced by the
+    office and run alone, its key the state first) passes, or if the finding is anyone's but that table's."""
+    found = _lookup_found(tmp_path, ("projections", "needle", "model_finish"), needle_key='("office_key", "run_id")')
+    assert {symbol for _, symbol in found if symbol.split(" ", 1)[1].replace('"', "").endswith(".needle")}, found
+    assert len(found) == 1, found
+    assert all(function == "apply_settled" for function, _ in found), found
+
+
+@pytest.mark.parametrize(
+    "mutation",
+    [
+        'SETTLE_KEYS["projections"] = ("model", "tbl")',
+        'SETTLE_KEYS.update({"projections": ("model", "tbl")})',
+        "SETTLE_KEYS = dict(SETTLE_KEYS)",
+        'del SETTLE_KEYS["needle"]',
+    ],
+)
+def test_a_lookup_in_a_mapping_the_module_changes_is_not_trusted(tmp_path: Path, mutation: str) -> None:
+    """Flips if a mapping the module writes after binding it (an entry set, an update, a rebinding, an entry
+    deleted) is read as a constant, its entry per declared table trusted: the delete is judged as before, by every
+    entry, and the model-keyed entry fails a state-keyed table."""
+    found = _lookup_found(tmp_path, ("projections", "needle", "model_finish"), mutation=mutation)
+    assert "apply_settled" in {function for function, _ in found}, found
+
+
+def test_a_lookup_in_a_mapping_the_function_is_handed_is_not_trusted(tmp_path: Path) -> None:
+    """Flips if a mapping named like a module constant but bound in the function (a parameter of the same name)
+    is read as the module's: the pick is unseen, as any run-time mapping's is."""
+    source = _LOOKUP_DELETES.replace("NEEDLE_KEY", '(STATE, "office_key", "run_id")').replace("MUTATION", "")
+    source = source.replace("def apply_settled(cursor, settled):", "def apply_settled(cursor, settled, SETTLE_KEYS):")
+    found = _symbols(
+        _config(
+            tmp_path,
+            {"pkg/names.py": _LOOKUP_NAMES, "pkg/settle.py": source},
+            local_relations=_LOOKUP_COPY_KEYS,
+            transient_relations=r"^_keys$",
+            declared_parameters={"apply_settled.derived": ("projections", "needle", "model_finish")},
+        )
+    )
+    assert "apply_settled" in {function for function, _ in found}, found
+
+
+def test_a_declared_table_the_mapping_does_not_name_is_judged_by_the_lookups_default(tmp_path: Path) -> None:
+    """Flips if a declared table absent from the mapping is judged by anything but the ``.get`` default: a panel
+    keyed by its state passes by the default ``(STATE,)``; a panel keyed by the model and its table fails by it,
+    though an entry of the mapping (``model_finish``'s) would key it."""
+    passing = _lookup_found(tmp_path / "state", ("projections", "panel_a"))
+    assert not passing, passing
+    keys: dict[str, tuple[tuple[str, ...], ...]] = {**_LOOKUP_COPY_KEYS, "panel_b": (("model", "tbl"),)}
+    failing = _lookup_found(tmp_path / "model", ("projections", "panel_b"), copy_keys=keys)
+    assert {symbol for _, symbol in failing if symbol.split(" ", 1)[1].replace('"', "").endswith(".panel_b")}, failing
+    assert len(failing) == 1, failing
+
+
 #: a follower's stage deletes (reports #56, ``aibots_reports.pod.follower_parts.Stages._add_keys``): ``on=`` built by
 #: a repo function over the followed table's declared key, a parameter annotated as one
 _DECLARED_KEY_DELETES = """

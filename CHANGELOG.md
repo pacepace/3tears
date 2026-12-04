@@ -29,6 +29,21 @@ count, beside the rows the hooks let go, the held rows a writer's copy-only drop
 a status reading `SharedCopyBackend.let_go` now sees the writer's copy-only drops beside the settle's let-go; once the
 LSF loader names its drops (step 4), the settle's let-go of those runs goes and the count keeps showing them.
 
+### enforcement: a declared name's pick from a constant mapping is judged by its own entry
+
+**New** (the owner's ruling of 2026-12-03): in the no-whole-reads rule, a `delete_matching` whose `on=` a module
+function builds from a pick of a module mapping by a declared parameter or loop name (`declared_parameters`), as in
+`on=_alike(SETTLE_KEYS.get(name, _PANEL_KEY))` or `SETTLE_KEYS[name]`, is judged once per declared value by that
+value's own entry of the mapping, or by the `.get` default when the mapping has no such key. Before, every declared
+table was judged by every entry, so a table keyed by other columns than the rest failed the others. A consumer can now
+declare such a loop name (`declared_parameters={"apply_settled.derived": (<the tables>)}`) and give each table's key in
+`local_relations`; each table must be keyed by its own entry, and an entry that is no leading prefix of its table's
+key is a finding naming that table. Only a mapping the module binds once, to a dict literal whose keys the walk reads
+as strings, and never writes (no entry set or deleted, no `update`, no rebinding, no parameter or local of its name)
+counts; a pick from any other mapping is judged by every entry, as before. A pick by a lookup function
+(`_settle_key(name)`) is not read; write the pick in the call. Nothing a consumer has becomes a finding that was not
+one: the change only narrows a pick by a declared value, and the rule's run over 3tears is unchanged.
+
 ### core: a table with a `NUMERIC` column folds under a keep rule as data
 
 **Fixed**: `FoldedTable` checked a keep rule as data (`keep_units`) against columns built from their type tags alone,
