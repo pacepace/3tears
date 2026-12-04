@@ -14,9 +14,12 @@ from __future__ import annotations
 
 import ast
 import importlib
+from collections.abc import Iterable
 from pathlib import Path
 
+from pydantic import BaseModel, ConfigDict
 from threetears.enforcement.common import parse_python_path
+from threetears.nats.owed_file_requests import OwedFileWrittenRequest
 from threetears.core.wire import TolerantWireModel
 
 _REPO_ROOT = Path(__file__).resolve().parents[2]
@@ -44,6 +47,8 @@ _WIRE_MODELS: dict[str, str] = {
     "threetears.conversations.requests.wire._RequestResolveReply": "a channel adapter or the chat door, from the hub",
     "threetears.conversations.requests.wire._RequestWithdrawBody": "the hub, from an agent",
     "threetears.conversations.requests.wire._RequestEventBody": "a channel adapter, from the hub",
+    "threetears.core.hub_readers.TolerantOwedFileWrittenRequest": "the hub, from a tool pod",
+    "threetears.core.hub_readers.TolerantCacheIndexMovedRequest": "the hub, from a tool pod",
 }
 
 _SOURCE_ROOTS = tuple(
@@ -78,6 +83,22 @@ def _tolerant_subclasses_in_source() -> set[str]:
     return found
 
 
+def _refusing(models: Iterable[type[BaseModel]]) -> list[str]:
+    """
+    the models that would refuse a newer sender's field: not a tolerant reader, or one made strict again.
+
+    :param models: the models a separately deployed receiver reads
+    :ptype models: Iterable[type[BaseModel]]
+    :return: each refusing model's qualified name
+    :rtype: list[str]
+    """
+    return [
+        f"{model.__module__}.{model.__qualname__}"
+        for model in models
+        if not issubclass(model, TolerantWireModel) or model.model_config.get("extra") != "ignore"
+    ]
+
+
 def test_every_inventoried_wire_model_is_a_tolerant_reader() -> None:
     """
     each model a separately deployed receiver reads ignores unknown fields.
@@ -85,13 +106,32 @@ def test_every_inventoried_wire_model_is_a_tolerant_reader() -> None:
     :return: nothing
     :rtype: None
     """
-    strict: list[str] = []
+    models: list[type[BaseModel]] = []
     for fqname in _WIRE_MODELS:
         module_name, _, class_name = fqname.rpartition(".")
-        model = getattr(importlib.import_module(module_name), class_name)
-        if not issubclass(model, TolerantWireModel) or model.model_config.get("extra") != "ignore":
-            strict.append(fqname)
+        models.append(getattr(importlib.import_module(module_name), class_name))
+    strict = _refusing(models)
     assert not strict, f"wire models that would refuse a newer sender's field: {strict}"
+
+
+class _StrictAgain(TolerantWireModel):
+    """a tolerant reader made strict again by its own config: what the check must still catch."""
+
+    model_config = ConfigDict(extra="forbid")
+
+
+def test_the_check_catches_a_strict_hub_read_model() -> None:
+    """
+    the gate can fail: the pod's own strict owed-file request, read by the hub as it is, is caught, and so is a
+    tolerant reader made strict again.
+
+    :return: nothing
+    :rtype: None
+    """
+    assert _refusing([OwedFileWrittenRequest, _StrictAgain]) == [
+        f"{OwedFileWrittenRequest.__module__}.OwedFileWrittenRequest",
+        f"{__name__}._StrictAgain",
+    ]
 
 
 def test_no_model_outside_the_inventory_is_loosened() -> None:
