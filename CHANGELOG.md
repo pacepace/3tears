@@ -50,6 +50,39 @@ now bounds a wait for a connection at 30 s (below). Two things follow for a cons
   the pool); the keywords it reads are the same, plus asyncpg's own `create_pool` defaults, `pool_name` and
   `acquire_timeout`. Left on `asyncpg.create_pool`, such a test starts a real pool.
 
+A request whose handler fails is now answered at once (below). A caller of `request` / `request_raw` that today waits
+out its timeout when the other side's handler raises gets `RequestFailedError` (a `RequestError`) the moment the answer
+arrives, `RequestBusyError` when nothing ran. A caller that sends a request again, or moves it to another responder,
+on any `RequestError` that is not a timeout now does so for a handler that may have done part of its work: such a caller
+catches `RequestFailedError` first and sends again only on `RequestBusyError`. A handler needs no change. Every pod and
+the hub take the release together.
+
+### nats: a request whose handler fails is answered at once, with a reference instead of the error
+
+When a message carries a reply subject and its handler (`subscribe`, `subscribe_typed`, a body that does not validate
+included) raises before anything was published to that subject through the client, the client sends one failure answer
+to it, on by default, no code in the handler. Until now it sent nothing and the caller waited out its whole timeout.
+
+- **What a caller sees:** `request` and `request_raw` (both forms of `request`) raise `RequestFailedError` at once,
+  never waiting out the timeout and never sending again. It carries `subject`, `kind` and `reference`, and its message
+  names the reference. `RequestBusyError` is its subclass for `kind == RequestFailureKind.BUSY`: the responder was too
+  busy to start and nothing ran, so the same request may be sent again later. Any other failure is
+  `RequestFailureKind.BROKE`: part of the work may have run, and only the caller knows whether sending again is safe.
+- **What is sent:** two headers and an empty body, `Threetears-Request-Failed: busy|broke` and
+  `Threetears-Failure-Reference: <8 hex>`. Never the error's text, type or traceback. The reference is also on the
+  responder's own log line for the failure (`subscribe callback raised`, `subscribe_typed validation failure`), so one
+  search finds it.
+- **Busy is declared, never guessed:** only a failure that is a `threetears.observe.failures.BusyNothingRanError`
+  (new, in `3tears-observe`, which every package already depends on) answers busy. `PoolAcquireTimeoutError` and
+  `DriverPoolBusyError` now are one. No package gains a dependency.
+- **Not sent:** when the handler already answered (any publish of the client to the reply subject marks it), for a
+  message with no reply subject (exactly as before), and for a handler cancelled by `unsubscribe`. The dead letter and
+  the log line are as before; an answer that cannot be sent is logged and the caller waits out its timeout, as before.
+- **Counted:** `threetears_nats_failure_answers_sent{kind="busy"|"broke"}` on the responder.
+- **The registry proxy:** a tool pod that answers busy is failed over to a sibling, as a dead pod is
+  (`TOOL_UNAVAILABLE`); one whose handler failed answers the agent the new code `TOOL_FAILED` and is never sent again,
+  since it may have run the tool. Before, both read as a dead pod and were failed over.
+
 ### enforcement: no_whole_reads judges a `by=` named by a mapping constant on its pins
 
 A keyed helper whose `by=` names a mapping of pins bound once at a module's top level (a dict literal, or one wrapped in
