@@ -71,6 +71,7 @@ __all__ = [
     "KV_KEY_SCOPE_GRAMMAR",
     "GATEWAY_DOOR_PROOF_NONCE_BUCKET",
     "KV_STREAM_PREFIX",
+    "PARKED_WRITES_BUCKET",
     "MAX_COORDINATION_BUCKETS",
     "MAX_COORDINATION_BUCKET_SUFFIX_CHARS",
     "SERVER_USER_INFO_SUBJECT",
@@ -188,6 +189,11 @@ KV_STREAM_PREFIX: Final[str] = "KV_"
 #: the bucket suffix of the gateway's ledger of spent door-proof ids (the wrapper prefixes the
 #: namespace); the gateway declares it, and its grant is the gateway principal's
 GATEWAY_DOOR_PROOF_NONCE_BUCKET: Final[str] = "gateway-door-proof-nonces"
+
+#: the bucket suffix of the hub's parked writes (the wrapper prefixes the namespace): extra writes that failed, kept
+#: until they are done again (``threetears.core.coordination.parked_writes``). The hub declares it at start; its grant
+#: is the hub principal's
+PARKED_WRITES_BUCKET: Final[str] = "parked-writes"
 
 #: the server's own answer to "what is my credential": a connection that publishes here gets its
 #: OWN user, account, permissions and remaining credential lifetime back on its inbox, and nothing
@@ -2518,6 +2524,9 @@ def _hub(
             JsResource.kv(f"{ns}-ratelimits", scope=None, writable=True),
             JsResource.kv(f"{ns}-proxy_assertion_nonces", scope=None, writable=True),
             JsResource.kv(f"{ns}-leases", scope=None, writable=True),
+            # the hub's parked writes: extra writes that failed, done again under a lease until they land
+            # (``threetears.core.coordination.parked_writes``); the hub alone parks and works them
+            JsResource.kv(f"{ns}-{PARKED_WRITES_BUCKET}", scope=None, writable=True),
         ),
     )
 

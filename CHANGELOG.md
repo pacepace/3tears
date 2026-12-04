@@ -111,6 +111,25 @@ now it sent nothing and the caller waited out its whole timeout.
   (`TOOL_UNAVAILABLE`) and were failed over. A pod that is not there (no responders, a timed-out request or accept) is
   failed over as before.
 
+### coordination: an extra write that failed is parked in NATS and done again until it lands
+
+New: `threetears.core.coordination.parked_writes.ParkedWrites` (owner rulings, 2026-12-03). A product registers a kind
+with an async `redo(key, payload)` (typed `Redo`) and calls `park(kind, key, payload)` when an extra write after its
+request's commit fails. `park` never raises: a write it cannot store (the message system down, the bucket full, a
+payload over `MAX_PARKED_PAYLOAD_BYTES`) is counted lost by kind (`parked_write_lost_total`) and logged at ERROR.
+One replica at a time, under a `KVLease`, redoes each entry until it lands; a busy failure (`PoolAcquireTimeoutError`
+by default) never counts; after `STUCK_AFTER_TRIES` (10) other failures the entry is stuck, kept and not retried until
+a person calls `rerun` or `drop`. `stuck()` reads the stuck pile a page at a time (`StuckPage` of `ParkedEntry`).
+Metrics: `parked_write_parked_total`, `_landed_total`, `_lost_total`, `_tries_failed_total` (busy or other),
+`_stuck_total`, `_dropped_total`, `_unannounced_total`, and the gauges `parked_write_entries` (waiting, stuck),
+`parked_write_unknown_kind_entries` and `parked_write_oldest_waiting_seconds`.
+
+What a consumer does: nothing until it adopts it (no consumer calls it at 0.96.6; the hub's adoption, hub 0.6.0, rides
+this release). An adopter builds one at start with its deployment's NATS replica count and calls `start()`, which
+declares the KV bucket `<namespace>-parked-writes` (memory storage, 32 MiB, a write past it refused) and raises
+`ParkedWritesUnavailableError` when it cannot: the process must not start without it, and there is no setting that
+skips it. The hub principal is granted `<namespace>-parked-writes` in `subject_permissions` (`PARKED_WRITES_BUCKET`).
+
 ### enforcement: no_whole_reads judges a `by=` named by a mapping constant on its pins
 
 A keyed helper whose `by=` names a mapping of pins bound once at a module's top level (a dict literal, or one wrapped in

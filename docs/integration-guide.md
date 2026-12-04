@@ -223,6 +223,43 @@ Unless noted, these are exported from `threetears.core` (see §15).
   `Protocol`, so your own settings object can satisfy it without inheritance).
 - **Coordination** -- `KVLease` + `LeaseHandle` (NATS-backed distributed lock) for
   multi-pod mutual exclusion.
+- **Parked writes** (`threetears.core.coordination.parked_writes`) -- an extra write that
+  failed after a request's own commit is parked in NATS and done again until it lands (below).
+
+### Parked writes: an extra write that must not be lost
+
+Use it for a small write done after the request's own work is committed (an audit row, a
+refresh, an epoch bump, a cleanup), where the request answers "done" whether or not that
+write lands. Register each kind once at start with a `redo(key, payload)` that is safe to
+run twice and works from the data as it stands; park when the write fails:
+
+```python
+from threetears.core.coordination.lease import KVLease
+from threetears.core.coordination.parked_writes import ParkedWrites
+
+parked = ParkedWrites(nats_client, lease=KVLease(nats_client), replicas=3)
+
+
+async def refresh_digest(key: str, payload: bytes) -> None:
+    await rebuild_schema_digest(source_id=key)  # reads the source as it is now
+
+
+parked.register("schema-digest", refresh_digest)
+parked.register("audit-row", insert_audit_row_if_absent, records=True)  # key = the row's id, payload = the row
+await parked.start()  # declares <namespace>-parked-writes; raises ParkedWritesUnavailableError without it
+
+try:
+    await rebuild_schema_digest(source_id=source_id)
+except Exception:
+    await parked.park("schema-digest", source_id, b"")  # never raises; counted lost if it cannot park
+...
+await parked.stop()
+```
+
+One entry per kind and key, so a burst of failures parks once. One replica at a time works the
+entries; a busy failure (`PoolAcquireTimeoutError`) is never counted, and ten other failures
+move an entry to the stuck pile, which `stuck()`, `rerun(kind, key)` and `drop(kind, key)` read
+and settle. The bucket is memory storage, 32 MiB, refusing a write past that bound.
 
 ---
 
