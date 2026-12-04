@@ -43,6 +43,36 @@ as strings, and never writes (no entry set or deleted, no `update`, no rebinding
 counts; a pick from any other mapping is judged by every entry, as before. A pick by a lookup function
 (`_settle_key(name)`) is not read; write the pick in the call. Nothing a consumer has becomes a finding that was not
 one: the change only narrows a pick by a declared value, and the rule's run over 3tears is unchanged.
+### core: the writer's note records its own removals, so a removed unit outranks no load
+
+**Fixed** (the owner's ruling of 2026-12-03): `WriterDrops`' note held only the loads passed to `committed()`. A unit
+the writer removed itself (a delete marker for a run the source let go, a cleared state, a unit's rows replaced) stayed
+in its copy's held units until the copy applied the removal, so a load of an older unit of the same group was named as
+let go and the group was left holding neither. `threetears.core.collections.writer_drops`:
+
+- `WriterDrops.removed(token, *, prefixes=(), scopes=())`: notes a commit's removals until the copy applies it.
+  `prefixes`: the key prefixes the commit deleted, each a leading slice of the rule's unit (`{"state": "GA",
+  "run_id": 7}`; `{}` for the whole table), exactly what the caller passed to `delete_prefixes` or `LoadDelta.replaces`;
+  a prefix wider than the unit is refused (the unit's other rows may still hold it). `scopes`: the scopes it cleared
+  whole (`scope_of(value)`). No read: a cleared scope filters only the held units `name()` already reads by the load's
+  groups. Until the copy's mark reaches the token (and its label holds none of the removal's scopes back), `name()`
+  counts none of those units held; then the entry falls away and the copy's held units are the truth. The note
+  applies in the log's order, each commit as its delta file does (removals, then its rows, then its drops): a unit
+  removed and written again by a later commit is held again, and a commit that removes and writes a unit (one token,
+  `removed` and `committed` in either order) holds it.
+- `DropCounts.removed_units`: the held units the note's removals took out of the groups decided.
+
+No L3 read or statement; the job's reads are unchanged (shown at night size: a removal of a race's newest runs and a
+clear of another state noted, a 5-row load reads its group's held units from one part and nothing of the cleared
+state).
+
+**Consumers (reports):** the LSF county loader calls `removed(generations[table], ...)` from the same `on_commit`
+where it calls `committed`, for every commit of the table that removes rows: its `delete_prefixes` of runs the source
+let go (`prefixes=` those prefixes), a clear of a state (`scopes=[writer.scope_of(state)]`, or its `{"state": ...}`
+prefix), a reset (`prefixes=[{}]`), and a load replacing a unit's rows (`prefixes=` its `LoadDelta.replaces`, same
+token as its `committed`).
+
+**Upgrade:** none until a product calls it.
 
 ### core: a table with a `NUMERIC` column folds under a keep rule as data
 

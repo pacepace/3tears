@@ -23,7 +23,7 @@ from prometheus_client import REGISTRY
 from threetears.core.collections.copy_parts import PartRule
 from threetears.core.collections.delta_files import LoadDelta
 from threetears.core.collections.delta_fold import FoldedTable
-from threetears.core.collections.delta_keep import KeepNewestUnits
+from threetears.core.collections.delta_keep import HELD_ORDER, KeepNewestUnits
 from threetears.core.collections.keep_units import held_units_of, held_units_schema
 from threetears.core.collections.moved_rows import CopyAt
 from threetears.core.collections.schema_backed import (
@@ -284,6 +284,120 @@ async def test_a_noted_drop_is_not_named_again_while_the_copy_still_holds_the_un
     assert _units(second) == [("GA", 2, "r")]
 
 
+# -- this writer's own removals, noted until its copy applies them ----------------------------------------------------
+
+_RUN_1 = ("GA", 1, "r", "lsf a run 1", "2026-11-03T20:00:00Z")
+_RUN_2 = ("GA", 2, "r", "lsf a run 2", "2026-11-03T22:00:00Z")
+_RUN_3 = ("GA", 3, "r", "lsf a run 3", "2026-11-03T21:00:00Z")
+
+
+async def test_a_unit_this_writer_removed_does_not_outrank_an_older_load(world: _World) -> None:
+    """Flips if a run this writer removed itself (its delete marker of a run the source let go), in a commit its copy
+    has not applied, still outranks a load of an older run of its race and model: the load would be named as let go
+    and the race left holding neither. Without the note the gap shows: the older run is named."""
+    await world.apply(_rows(_RUN_1, _RUN_2))
+    writer = _writer(world, _Head("inc:3"))
+    load = _rows(_RUN_3, geo=5)
+    gap = await _named(writer, world, load, "inc:3")
+    assert _units(gap) == [("GA", 1, "r"), ("GA", 3, "r")], "without the note the removed run 2 outranks the load"
+    writer.removed("inc:4", prefixes=[{"state": "GA", "run_id": 2}])
+    named = await _named(writer, world, load, "inc:3")
+    assert _units(named) == [("GA", 1, "r")]
+    assert named.counts.removed_units == 1 and named.counts.held_rows_read == 2
+    assert writer.noted == ("inc:4",)
+
+
+async def test_a_noted_removal_falls_away_once_the_copy_applies_it(world: _World) -> None:
+    """Flips if a noted removal stays once the copy's mark passes its token (and its scope is not held back), goes
+    while the copy's label holds its scope back, or the drops differ once the copy holds the removal itself."""
+    await world.apply(_rows(_RUN_1, _RUN_2))
+    writer = _writer(world, _Head("inc:3"))
+    load = _rows(_RUN_3, geo=5)
+    writer.removed("inc:4", prefixes=[{"state": "GA", "run_id": 2}])
+    before = await _named(writer, world, load, "inc:3")
+    await world.drop(_rows(_RUN_2, geo=1))
+    held_back = await _named(writer, world, load, "inc:4", held=frozenset({"state:GA"}))
+    assert writer.noted == ("inc:4",), "a removal whose scope the copy's label holds back stays noted"
+    after = await _named(writer, world, load, "inc:4")
+    assert not writer.noted, "gone once the copy's mark is at its token and no scope of it is held back"
+    assert _units(before) == _units(held_back) == _units(after) == [("GA", 1, "r")]
+    assert after.counts.removed_units == 0 and after.counts.held_rows_read == 1
+
+
+async def test_a_unit_removed_then_loaded_again_is_held_again(world: _World) -> None:
+    """Flips if the note is not applied in the log's order: a run removed and then written again by a later commit
+    of this writer is held again (it outranks an older load), and removed again by a still later one is not."""
+    await world.apply(_rows(_RUN_1, _RUN_2))
+    writer = _writer(world, _Head("inc:3"))
+    writer.removed("inc:4", prefixes=[{"state": "GA", "run_id": 2, "office_key": "r"}])
+    again = await _named(writer, world, _rows(_RUN_2, geo=1), "inc:3")
+    assert _units(again) == [("GA", 1, "r")]
+    writer.committed(again, "inc:5")
+    load = _rows(_RUN_3, geo=5)
+    held = await _named(writer, world, load, "inc:3")
+    assert _units(held) == [("GA", 3, "r")], "run 2, written again at inc:5, outranks run 3"
+    writer.removed("inc:6", prefixes=[{"state": "GA", "run_id": 2, "office_key": "r"}])
+    gone = await _named(writer, world, load, "inc:3")
+    assert _units(gone) == []
+    assert writer.noted == ("inc:4", "inc:5", "inc:6")
+
+
+async def test_a_commit_replacing_a_unit_removes_it_before_its_rows(world: _World) -> None:
+    """Flips if a commit that both removes a run and writes it (an update replacing a run's rows: one token) is not
+    applied as the commit is, its prefixes cleared first and its rows after: the run written must stay held."""
+    await world.apply(_rows(_RUN_1, _RUN_2))
+    writer = _writer(world, _Head("inc:3"))
+    replaced = await _named(writer, world, _rows(_RUN_2, geo=1), "inc:3")
+    writer.committed(replaced, "inc:4")
+    writer.removed("inc:4", prefixes=[{"state": "GA", "run_id": 2, "office_key": "r"}])
+    named = await _named(writer, world, _rows(_RUN_3, geo=5), "inc:3")
+    assert _units(named) == [("GA", 3, "r")]
+    assert writer.noted == ("inc:4",)
+
+
+async def test_a_cleared_scope_holds_none_of_its_units_until_the_copy_applies_it(world: _World) -> None:
+    """Flips if a state this writer cleared still outranks a load of it while its copy has not applied the clear, if
+    the clear touches another state, or if a clear of the whole table (the empty prefix) does not count every state's
+    units removed and stay noted while any state of the copy is held back."""
+    await world.apply(_rows(_RUN_2, ("CA", 2, "r", "lsf a run 2", "2026-11-03T22:00:00Z")))
+    writer = _writer(world, _Head("inc:3"))
+    ga_load = _rows(_RUN_1, geo=5)
+    ca_load = _rows(("CA", 1, "r", "lsf a run 1", "2026-11-03T20:00:00Z"), geo=5)
+    every = {"state:GA", "state:CA"}
+    with world.at("inc:3") as copy:
+        assert await writer.ready(copy, every) == every
+        assert _units(await writer.name(ga_load, copy)) == [("GA", 1, "r")], "without the note: the gap"
+    writer.removed("inc:4", scopes=[writer.scope_of("GA")])
+    with world.at("inc:3") as copy:
+        ga = await writer.name(ga_load, copy)
+        ca = await writer.name(ca_load, copy)
+    assert _units(ga) == [] and ga.counts.removed_units == 1 and ga.counts.held_rows_read == 1
+    assert _units(ca) == [("CA", 1, "r")] and ca.counts.removed_units == 0
+    writer.removed("inc:5", prefixes=[{}])
+    with world.at("inc:3") as copy:
+        assert _units(await writer.name(ca_load, copy)) == []
+    with world.at("inc:5", held=frozenset({"state:CA"})) as copy:
+        await writer.ready(copy, every)
+    assert writer.noted == ("inc:5",), "the GA clear falls away; the whole table's stays while CA is held back"
+
+
+async def test_a_removal_that_does_not_name_whole_units_is_refused(world: _World) -> None:
+    """Flips if a removal narrower than a unit (its other rows may still hold it), a prefix not leading the key, a
+    scope of another table's naming, an empty call or a token not of the log is taken."""
+    writer = _writer(world, _Head("inc:3"))
+    for wrong in (
+        {"prefixes": [{"state": "GA", "run_id": 2, "office_key": "r", "geo_id": "0"}]},
+        {"prefixes": [{"run_id": 2}]},
+        {"scopes": ["GA"]},
+        {},
+    ):
+        with pytest.raises(ValueError):
+            writer.removed("inc:4", **wrong)
+    with pytest.raises(ValueError):
+        writer.removed("4", scopes=["state:GA"])
+    assert writer.noted == ()
+
+
 # -- takeover and restart: a scope named for once its copy is ready ---------------------------------------------------
 
 
@@ -437,6 +551,72 @@ async def test_a_five_row_load_beside_a_night_reads_its_groups_held_units_alone(
     assert counts.unit_rows_read == gone_rows and counts.unit_parts_read == 1, "the let-go runs' rows, by their prefix"
     assert counts.units_named == len(gone)
     assert counts.noted_units == 0
+    assert counts.removed_units == 0
+
+
+def _newest_runs(kept: pa.Table, load: pa.Table) -> list[int]:
+    """the runs at the newest order value of the load's group (race S17/3, its model's family) in the copy. Blocking,
+    CPU: off the loop."""
+    race = kept.filter(pc.and_(pc.equal(kept["state"], "S17"), pc.equal(kept["office_key"], "3")))
+    family = held_units_of(RULE, load)["model"][0].as_py()
+    held = held_units_of(RULE, race)
+    group = held.filter(pc.and_(pc.equal(held["model"], family), pc.is_valid(held[HELD_ORDER])))
+    newest = pc.max(group[HELD_ORDER])
+    runs: list[int] = group.filter(pc.equal(group[HELD_ORDER], newest))["run_id"].to_pylist()
+    return runs
+
+
+def _expected_removed(kept: pa.Table, load: pa.Table, runs: list[int]) -> tuple[int, int, set[tuple[Any, ...]], int]:
+    """for the load beside ``runs`` of state S17 removed by this writer (not yet applied by its copy): the group's held
+    units in the copy, those of them the removal takes out, the units the rule lets go over the race without those
+    runs plus the load, and their rows in the copy. Blocking, CPU: off the loop."""
+    race = kept.filter(pc.and_(pc.equal(kept["state"], "S17"), pc.equal(kept["office_key"], "3")))
+    family = held_units_of(RULE, load)["model"][0].as_py()
+    units_held = held_units_of(RULE, race)
+    held = units_held.filter(pc.equal(units_held["model"], family))
+    taken = int(pc.sum(pc.is_in(held["run_id"], pa.array(runs, pa.int64()))).as_py())
+    left = race.filter(pc.invert(pc.is_in(race["run_id"], pa.array(runs, pa.int64()))))
+    every = pa.concat_tables([left, load])
+    kept_after = FoldedTable.of(TABLE_SCHEMA, scope=SCOPE).kept(every)
+
+    def units(rows: pa.Table) -> set[tuple[Any, ...]]:
+        return set(zip(*(rows[column].to_pylist() for column in RULE.unit), strict=True))
+
+    gone = units(every) - units(kept_after)
+    rows = sum(1 for unit in zip(*(race[column].to_pylist() for column in RULE.unit), strict=True) if unit in gone)
+    return held.num_rows, taken, gone, rows
+
+
+async def test_a_load_beside_a_night_with_removals_noted_reads_its_groups_held_units_alone(world: _World) -> None:
+    """Flips if, with this writer's removal of its race's newest runs (a delete marker a run, by the state and run)
+    and its clear of another state noted and not yet applied, naming a 5-row load of an older run beside a night of
+    999,600 rows reads more of the copy than its group's held units (one part), reads anything of the cleared state,
+    or names other runs than the rule lets go over the race without the removed runs: the load, older than the removed
+    runs and named as let go without the note, is not named, and the count of held units the note took out is exact."""
+    kept = await asyncio.to_thread(_kept_night)
+    await world.apply(kept)
+    load = _rows(*[("S17", _RUNS, "3", "lsf aaaa run 9", "2026-11-01T00:00:00Z")] * 5)
+    runs = await asyncio.to_thread(_newest_runs, kept, load)
+    in_group, taken, gone, gone_rows = await asyncio.to_thread(_expected_removed, kept, load, runs)
+    _, without_note, _ = await asyncio.to_thread(_expected, kept, load)
+    assert runs and taken == len(runs) and ("S17", _RUNS, "3") in without_note, "the gap, at night size"
+    writer = _writer(world, _Head("inc:1"))
+    writer.removed("inc:2", prefixes=[{"state": "S17", "run_id": run} for run in runs])
+    writer.removed("inc:3", scopes=[writer.scope_of("S20")])
+    with world.at("inc:1") as copy:
+        assert await writer.ready(copy, {"state:S17"}) == {"state:S17"}
+        named = await writer.name(load, copy)
+    assert set(_units(named)) == gone
+    assert not {("S17", run, "3") for run in runs} & gone
+    counts = named.counts
+    assert counts.groups == 1
+    assert counts.held_rows_read == in_group, "the group's held units, by its key prefix: the clear read nothing"
+    assert counts.held_parts_read == 1, "the state's part alone"
+    assert counts.unit_rows_read == gone_rows and counts.unit_parts_read == (1 if gone else 0), "by their prefix"
+    assert counts.removed_units == taken, "the held units the note's removals took out of the group read"
+    assert counts.units_named == len(gone)
+    assert counts.noted_units == 0
+    assert writer.noted == ("inc:2", "inc:3")
 
 
 async def test_a_load_of_an_older_unit_names_that_unit(world: _World) -> None:
