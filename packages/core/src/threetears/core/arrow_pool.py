@@ -17,8 +17,9 @@ pool of its own (:class:`JobArrowPool`), whose high-water mark is the job's shar
 
 from __future__ import annotations
 
+import threading
 import time
-from typing import Any
+from typing import Any, Final
 
 from threetears.observe import get_logger
 
@@ -108,8 +109,23 @@ def release_unused() -> int:
 #: before every such buffer is a use after free (a crash, seen: a proxy pool set as the default and let go). Only in a
 #: worker made to trace its jobs' allocations, which a test's pool is; one small object a job (57 bytes of Python
 #: wrapper, measured, and Arrow's few of its own), tens of jobs a test worker. A worker ends by ``os._exit``
-#: (multiprocessing's fork server), so no interpreter teardown drops this list first
-_KEPT_JOB_POOLS: list[Any] = []
+#: (multiprocessing's fork server), so no interpreter teardown drops this list first.
+#:
+#: WHY a tuple replaced whole (decisions 45/46, ``threetears.core.frozen_state``): pyarrow holds no reference to the
+#: pool ``set_memory_pool`` makes the default, so this tuple is the only thing keeping each pool alive; letting one go
+#: while a buffer it made lives crashed the worker (exit 139). Each new tuple is the old one plus the job's pool, built
+#: and assigned under :data:`_KEPT_LOCK`, so no two jobs' replacements can race and drop a pool: every pool kept is in
+#: every tuple after it
+_KEPT_JOB_POOLS: tuple[Any, ...] = ()
+#: held while :data:`_KEPT_JOB_POOLS` is replaced, so a replacement always starts from the newest tuple
+_KEPT_LOCK: Final = threading.Lock()
+
+
+def _keep_job_pool(pool: Any) -> None:
+    """keep ``pool`` for the process's life: :data:`_KEPT_JOB_POOLS` replaced whole, under its lock (its WHY)."""
+    global _KEPT_JOB_POOLS
+    with _KEPT_LOCK:
+        _KEPT_JOB_POOLS = (*_KEPT_JOB_POOLS, pool)
 
 
 class JobArrowPool:
@@ -133,7 +149,7 @@ class JobArrowPool:
         if _PYARROW:
             self._before = pa.default_memory_pool()
             self._job = pa.proxy_memory_pool(self._before)
-            _KEPT_JOB_POOLS.append(self._job)
+            _keep_job_pool(self._job)
             pa.set_memory_pool(self._job)
 
     def ended(self) -> int:
