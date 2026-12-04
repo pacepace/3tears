@@ -62,7 +62,8 @@ group (every replica answers, the first answer wins): it passes `one_of_several_
 can beat a real answer with its failure. In the hub: `agents.register` (`agent_router/registration.py:135`),
 `tools.register` (`hub/tools/namespace_emitter.py:1177`, `hub/faces/rest_route_reload.py:210`), `gateway.health`
 (`gateway/service.py:1316`) and the `l3.tx.*` broker subjects (`hub/broker/proxy.py:4779-4827`). The registry proxy's new
-`TOOL_FAILED` code needs a face in the hub's `error_faces._ERROR_FACES` and an entry in `rest_openapi.MESH_ERROR_CODES`.
+`TOOL_FAILED` code (a pod whose handler failed; busy is `TOOL_NOT_READY`, which the hub already maps, and neither is
+failed over to another pod) needs a face in the hub's `error_faces._ERROR_FACES` and an entry in `rest_openapi.MESH_ERROR_CODES`.
 Every pod and the hub take the release together.
 
 ### nats: a request whose handler fails is answered at once, with a reference instead of the error
@@ -97,9 +98,13 @@ now it sent nothing and the caller waited out its whole timeout.
   message with no reply subject (exactly as before), and for a handler cancelled by `unsubscribe`. The dead letter and
   the log line are as before; an answer that cannot be sent is logged and the caller waits out its timeout, as before.
 - **Counted:** `threetears_nats_failure_answers_sent{kind="busy"|"broke"}` on the responder.
-- **The registry proxy:** a tool pod that answers busy (the step needing the resource did not run) is failed over to
-  a sibling, as a dead pod is (`TOOL_UNAVAILABLE`); one whose handler failed answers the agent the new code
-  `TOOL_FAILED` and is never sent again, since it may have run the tool. Before, both read as a dead pod and were failed over.
+- **The registry proxy:** a tool call whose pod answered a failure is never sent again, to a sibling pod or the same
+  one, on the synchronous path and the durable path's accept alike; the caller hears at once and decides. Busy (earlier
+  steps of the tool may have run) answers `TOOL_NOT_READY`, the existing "cannot answer right now; the same call can
+  succeed shortly" code (HTTP 503 at the hub; the hub's scheduled tool calls neither pause nor retry on it, so the next
+  fire is the schedule's own). Any other failure answers the new code `TOOL_FAILED`. Before, both read as a dead pod
+  (`TOOL_UNAVAILABLE`) and were failed over. A pod that is not there (no responders, a timed-out request or accept) is
+  failed over as before.
 
 ### enforcement: no_whole_reads judges a `by=` named by a mapping constant on its pins
 
