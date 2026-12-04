@@ -16,7 +16,7 @@ from collections.abc import AsyncIterator
 import pytest
 from prometheus_client import REGISTRY
 
-from packages.core.tests.unit.shared_arrow.jobs import allocates_through_each
+from packages.core.tests.unit.shared_arrow.jobs import allocates_in_arrow, allocates_through_each
 from threetears.core.process_workers import JobCost, MemoryMeasure, ProcessWorkers, job_cost, job_costs
 
 #: the bytes the memory tests allocate
@@ -168,35 +168,64 @@ class TestCpu:
         assert (cost.start_bytes, cost.peak_bytes, cost.added_bytes) == (None, None, None)
 
 
-class TestMemory:
-    async def test_a_job_that_allocates_reports_a_peak_that_much_above_one_that_allocates_nothing(
-        self, one: ProcessWorkers
-    ) -> None:
-        """Flips if a job's peak memory is not measured around the job where the platform can (a resettable
-        high-water mark on Linux and macOS), or is a made-up figure where it cannot."""
-        await one.run_costed(_touches, 0)
-        _, nothing = await one.run_costed(_touches, 0)
-        _, big = await one.run_costed(_touches, _BIG + _SLACK)
+def _assert_reported(cost: JobCost) -> None:
+    """the platform's peak is reported where it can be measured, and only reported: present, whole bytes, never below
+    0, and none where it cannot be measured. It is never held to a size here on macOS (``TestMemory``).
 
-        assert nothing.memory is _EXPECTED and big.memory is _EXPECTED
-        if _EXPECTED is MemoryMeasure.NOT_MEASURED:
-            assert (big.peak_bytes, big.added_bytes, nothing.peak_bytes) == (None, None, None)
-            return
-        assert big.peak_bytes is not None and nothing.peak_bytes is not None
-        assert big.added_bytes is not None and nothing.added_bytes is not None
-        assert big.added_bytes >= _BIG, big
-        assert nothing.added_bytes < 8 * _MIB, nothing
-        assert big.peak_bytes - nothing.peak_bytes >= _BIG, (nothing, big)
+    :param cost: a worker job's cost
+    :ptype cost: JobCost
+    """
+    assert cost.memory is _EXPECTED, cost
+    if _EXPECTED is MemoryMeasure.NOT_MEASURED:
+        assert (cost.start_bytes, cost.peak_bytes, cost.added_bytes) == (None, None, None), cost
+        return
+    assert isinstance(cost.start_bytes, int) and cost.start_bytes >= 0, cost
+    assert isinstance(cost.peak_bytes, int) and cost.peak_bytes >= 0, cost
+    assert cost.added_bytes is not None and cost.added_bytes >= 0, cost
+
+
+class TestMemory:
+    async def test_a_job_that_allocates_reports_that_many_bytes_more_than_one_that_allocates_nothing(self) -> None:
+        """Flips if a job's memory is not its own, measured around it: a job that allocates 64 MiB reports at least
+        that much more than one that allocates nothing, by the bytes it allocated (``allocated_bytes``, the same every
+        run), and the platform's peak is reported beside it.
+
+        The platform's peak is not held to a size here: it moved for reasons that are not the job. macOS's footprint
+        moves by whole 16 KiB pages when the job's thread changes CPU cluster (``process_workers``' docstring); Linux's
+        resident start fell during a job that touched 64 MiB and 68 MiB, so the job "added" 66,097,152 and 66,424,832
+        bytes, less than the 67,108,864 it touched (2 of 12 runs on monad-1, 2026-12-03: 1.0 and 4.6 MiB the worker let
+        go while the job ran). That a reset high-water mark sees a big job on Linux is proved by the reused worker's
+        test below, with 32 MiB to spare."""
+        traced = ProcessWorkers(workers=1, name="costs", trace_allocations=True)
+        try:
+            await traced.run_costed(allocates_in_arrow, None, 0)  # warm: the worker's first job imports the jobs
+            _, nothing = await traced.run_costed(allocates_in_arrow, None, 0)
+            _, big = await traced.run_costed(allocates_in_arrow, None, _BIG)
+        finally:
+            await traced.close()
+
+        # the job's own few objects come on top of what it asks Arrow for, and are not quite the same for the two
+        # sizes (the size's int, its answer: 1,464 bytes for 0 and 1,448 above 64 MiB measured): so at least 64 MiB
+        # for the big job and under 1 MiB for nothing, not their difference to the byte
+        assert nothing.allocated_bytes is not None and big.allocated_bytes is not None, (nothing, big)
+        assert big.allocated_bytes >= _BIG, big
+        assert nothing.allocated_bytes < _MIB, nothing
+        _assert_reported(nothing)
+        _assert_reported(big)
 
     async def test_a_reused_worker_s_small_job_does_not_inherit_a_big_job_s_peak(self, one: ProcessWorkers) -> None:
         """Flips if a worker's high-water mark is not reset as each job starts: ``ru_maxrss`` is the process's lifetime
-        peak, so a reused worker's every job after a big one would report the big one's."""
+        peak, so a reused worker's every job after a big one would report the big one's. Held to sizes on Linux only,
+        where the change-cost bounds still read it; macOS's footprint is reported, never compared to a size (it moves
+        by whole pages: ``process_workers``' docstring), and the bytes a job allocated prove the same reset on every
+        platform (``TestAllocated``)."""
         first, big = await one.run_costed(_touches, _BIG + _SLACK)
         second, small = await one.run_costed(_touches, 0)
 
         assert first == second, "the same worker ran both"
-        if _EXPECTED is MemoryMeasure.NOT_MEASURED:
-            assert small.peak_bytes is None
+        _assert_reported(big)
+        _assert_reported(small)
+        if _EXPECTED is not MemoryMeasure.RESIDENT_HIGH_WATER:
             return
         assert big.peak_bytes is not None and small.peak_bytes is not None and small.added_bytes is not None
         assert small.peak_bytes <= big.peak_bytes - _BIG // 2, (big, small)

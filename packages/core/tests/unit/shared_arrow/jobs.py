@@ -492,7 +492,7 @@ def allocates_through_each(_context: JobContext | None, rows: int) -> int:
     return int(table.sort_by([("a", "ascending"), ("b", "descending")]).num_rows) + len(words)
 
 
-def allocates_in_arrow(_context: JobContext, nbytes: int) -> int:
+def allocates_in_arrow(_context: JobContext | None, nbytes: int) -> int:
     """allocate ``nbytes`` through Arrow's default pool, and let them go.
 
     :return: the bytes allocated

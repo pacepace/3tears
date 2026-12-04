@@ -83,7 +83,13 @@ async def test_a_job_s_peak_is_its_own_and_a_reused_worker_s_next_job_does_not_i
     single: SharedArrowPool,
 ) -> None:
     """Flips if a job's peak is not measured around it where the platform can, or a reused worker's next small job
-    reports the big one's peak (a lifetime high-water mark never reset)."""
+    reports the big one's peak (a lifetime high-water mark never reset).
+
+    Held to sizes on Linux only, and only by the reset: the next job's peak at least 32 MiB under the big one's.
+    macOS's footprint is reported, never compared to a size (it moves by whole 16 KiB pages when the job's thread
+    changes CPU cluster: ``process_workers``' docstring); nor is the big job held to adding all it touched on Linux,
+    where the worker's resident start fell 1.0 and 4.6 MiB while such a job ran (``test_process_worker_costs``). The
+    bytes a job allocated prove both on every platform, the same every run (the traced pool's test below)."""
     await single.run(touches, 0, read=False)
     nothing = await single.run(touches, 0, read=False)
     big = await single.run(touches, _BIG + _SLACK, read=False)
@@ -95,10 +101,13 @@ async def test_a_job_s_peak_is_its_own_and_a_reused_worker_s_next_job_does_not_i
     if _EXPECTED is MemoryMeasure.NOT_MEASURED:
         assert all(cost.peak_bytes is None and cost.added_bytes is None for cost in costs)
         return
-    assert big.cost.added_bytes is not None and big.cost.added_bytes >= _BIG, big.cost
-    assert nothing.cost.peak_bytes is not None and big.cost.peak_bytes is not None
-    assert big.cost.peak_bytes - nothing.cost.peak_bytes >= _BIG, costs
-    assert after.cost.peak_bytes is not None and after.cost.added_bytes is not None
+    for cost in costs:
+        assert isinstance(cost.start_bytes, int) and cost.start_bytes >= 0, cost
+        assert isinstance(cost.peak_bytes, int) and cost.peak_bytes >= 0, cost
+        assert cost.added_bytes is not None and cost.added_bytes >= 0, cost
+    if _EXPECTED is not MemoryMeasure.RESIDENT_HIGH_WATER:
+        return
+    assert big.cost.peak_bytes is not None and after.cost.peak_bytes is not None and after.cost.added_bytes is not None
     assert after.cost.peak_bytes <= big.cost.peak_bytes - _BIG // 2, costs
     assert after.cost.added_bytes < 8 * _MIB, after.cost
 
