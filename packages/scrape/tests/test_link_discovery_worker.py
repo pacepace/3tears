@@ -3,7 +3,7 @@
 The walk itself (``discover_links_labeled``) is unchanged and pinned by ``test_driver_multi_document.py``; these tests
 pin where it runs, what crosses (the body's bytes in, one Arrow table of ``LINK_SCHEMA`` out), that the answer is the
 same as the walk run in place, and each failure path. Why a worker, with the measured numbers:
-:mod:`threetears.scrape._link_discovery`.
+:mod:`threetears.scrape.link_discovery`.
 """
 
 from __future__ import annotations
@@ -16,8 +16,9 @@ import httpx
 import pyarrow as pa
 import pyarrow.ipc as ipc
 import pytest
-import threetears.scrape._link_discovery as link_discovery
-from threetears.scrape._link_discovery import LINK_SCHEMA, discover_links_labeled, labeled_links_ipc, links_table
+import threetears.scrape.link_discovery as link_discovery
+from threetears.scrape.link_discovery import LINK_SCHEMA, discover_links_labeled, labeled_links_ipc, links_table
+from threetears.core.process_workers import ProcessWorkers
 from threetears.scrape.driver import RenderedPage, ScrapeDriver
 from threetears.scrape.drivers import multi_document
 from threetears.scrape.drivers.multi_document import MultiDocumentDriver, MultiDocumentDriverError, discover_links
@@ -205,20 +206,28 @@ class TestRenderFindsTheLinksInTheWorker:
         assert page.html == "<html><body></body></html>"
 
 
+class _DeadWorkers(ProcessWorkers):
+    """A pool whose worker dies running every job, as a killed worker process's pool answers."""
+
+    def __init__(self) -> None:
+        super().__init__(workers=1, name="dead link discovery")
+
+    async def run(self, job: Callable[..., Any], *args: Any, inline: bool = False) -> Any:
+        raise BrokenProcessPool("a worker process died running it")
+
+
 class TestTheWorkerDying:
     async def test_a_dead_worker_fails_the_listing_without_running_the_walk_here(
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        async def dies(job: Callable[..., Any], *args: Any, inline: bool = False) -> Any:
-            raise BrokenProcessPool("a worker process died running it")
-
         def on_the_loop(*args: Any, **kwargs: Any) -> Any:
             raise AssertionError("link discovery fell back to the serving process")
 
-        monkeypatch.setattr(multi_document._LINK_WORKERS, "run", dies)  # noqa: SLF001 -- the pool, standing in for a dead worker
         monkeypatch.setattr(link_discovery, "BeautifulSoup", on_the_loop)
         documents = _FakeDocumentDriver()
-        driver = MultiDocumentDriver(document_driver=documents, client=_client(_listing(3).encode()))
+        driver = MultiDocumentDriver(
+            document_driver=documents, client=_client(_listing(3).encode()), link_workers=_DeadWorkers()
+        )
 
         with pytest.raises(MultiDocumentDriverError) as caught:
             await driver.render("https://h/list", link_selector="a.doc")

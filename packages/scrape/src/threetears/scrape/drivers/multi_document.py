@@ -88,7 +88,7 @@ from threetears.core.egress import EgressDriver
 from threetears.core.process_workers import ProcessWorkers
 from threetears.observe import contain, get_logger
 
-from .._link_discovery import discover_links_labeled, labeled_links_ipc, links_table
+from ..link_discovery import discover_links_labeled, labeled_links_ipc, links_table
 from .._private_hosts import refuse_private_hosts
 from ..driver import NavStep, RenderedPage, ScrapeDriver, egress_name
 from ..extraction import NOTICE_DOCUMENT_CLASS
@@ -110,7 +110,7 @@ _DEFAULT_USER_AGENT = (
 #: if a real target ever needs otherwise.
 _DEFAULT_MAX_DOCUMENTS = 20
 
-#: the worker a listing's links are found in (:mod:`threetears.scrape._link_discovery`, whose docstring holds the
+#: the worker a listing's links are found in (:mod:`threetears.scrape.link_discovery`, whose docstring holds the
 #: measured why): made at its first listing. Always there, never inline for a small listing: the stall it ended was a
 #: two-link listing's (the parser's first use in the process), and one render pays one round trip
 _LINK_WORKERS: Final = ProcessWorkers(workers=1, name="multi-document link discovery", process_name="3t-scrape-links")
@@ -168,24 +168,28 @@ def _discover_links_json(data: Any, results_path: str, fragment_field: str) -> l
     return [str(record[fragment_field]) for record in records if isinstance(record, dict) and fragment_field in record]
 
 
-async def _discover_links_in_worker(response: httpx.Response, link_selector: str) -> pa.StringArray:
-    """The listing's document URLs, found in the link worker (:data:`_LINK_WORKERS`); the loop only waits.
+async def _discover_links_in_worker(
+    response: httpx.Response, link_selector: str, workers: ProcessWorkers
+) -> pa.StringArray:
+    """The listing's document URLs, found in the link worker (*workers*); the loop only waits.
 
     The body crosses as its bytes and the codec ``response.text`` would decode it with; the links come back as one
-    Arrow table (:data:`~threetears.scrape._link_discovery.LINK_SCHEMA`). No fallback to the loop: a worker that dies
+    Arrow table (:data:`~threetears.scrape.link_discovery.LINK_SCHEMA`). No fallback to the loop: a worker that dies
     fails this listing, and the pool is replaced at the next.
 
     :param response: the listing's response
     :ptype response: httpx.Response
     :param link_selector: a CSS selector for the anchors to follow
     :ptype link_selector: str
+    :param workers: the worker processes the links are found in
+    :ptype workers: ProcessWorkers
     :return: every matched href resolved to an absolute URL, in document order
     :rtype: pa.StringArray
     :raises MultiDocumentDriverError: ``discovery_failed`` when the worker died
     """
     final_url = str(response.url)
     try:
-        stream: bytes = await _LINK_WORKERS.run(
+        stream: bytes = await workers.run(
             labeled_links_ipc, response.content, response.encoding or "utf-8", final_url, link_selector, "href"
         )
     except BrokenProcessPool as exc:
@@ -204,6 +208,7 @@ class MultiDocumentDriver(ScrapeDriver):
         client: httpx.AsyncClient | None = None,
         max_documents: int = _DEFAULT_MAX_DOCUMENTS,
         egress: EgressDriver | None = None,
+        link_workers: ProcessWorkers | None = None,
     ) -> None:
         """
         :param document_driver: fetches and parses one document URL into a
@@ -226,11 +231,15 @@ class MultiDocumentDriver(ScrapeDriver):
             unless a split is intended, and see :meth:`egress` for what this
             class reports when they disagree.
         :ptype egress: EgressDriver | None
+        :param link_workers: the worker processes an HTML listing's links are found in; None shares the process's
+            one (:data:`_LINK_WORKERS`). Never the event loop: a pool that fails fails the listing
+        :ptype link_workers: ProcessWorkers | None
         """
         self._document_driver = document_driver
         self._client = client
         self._max_documents = max_documents
         self._egress = egress
+        self._link_workers = _LINK_WORKERS if link_workers is None else link_workers
         self._warn_on_internal_split()
 
     @property
@@ -388,7 +397,7 @@ class MultiDocumentDriver(ScrapeDriver):
 
         if html_mode:
             assert link_selector is not None  # narrowed by html_mode above
-            document_urls = await _discover_links_in_worker(response, link_selector)
+            document_urls = await _discover_links_in_worker(response, link_selector, self._link_workers)
         else:
             assert results_path is not None and fragment_field is not None  # narrowed by json_mode above
             try:

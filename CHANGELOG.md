@@ -28,7 +28,10 @@ loop-stall guard's 0.250 s; a 20,000-link listing (1.2 MB) held it 0.43 s. The w
 in, the links come back as one Arrow table (`url`, `label`, both strings), and the loop only waits. A worker that
 dies fails that listing with `MultiDocumentDriverError` code `discovery_failed`; the pool is replaced at the next.
 `discover_links` and `discover_links_labeled` are unchanged and still importable from
-`threetears.scrape.drivers.multi_document`: plain functions that run where they are called.
+`threetears.scrape.drivers.multi_document`: plain functions that run where they are called. The worker's half is the
+public module `threetears.scrape.link_discovery` (`LINK_SCHEMA`, `discover_links_labeled`, `labeled_links_ipc`,
+`links_table`), and `MultiDocumentDriver(link_workers=...)` takes the pool the links are found in (default: the
+process's shared one).
 
 **Consumers:** nothing to change. `3tears-scrape` now depends on `pyarrow>=17` directly; DIPP and identity, the
 two direct installers, already lock it. A caller that runs `discover_links_labeled` from async code holds its own
