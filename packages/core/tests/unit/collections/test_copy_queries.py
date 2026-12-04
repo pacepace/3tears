@@ -112,14 +112,14 @@ async def store(tmp_path: Path) -> SharedArrowStore:
 
 @pytest.fixture
 async def queries(store: SharedArrowStore) -> AsyncIterator[CopyQueries]:
-    pool = CopyQueries(store, rules=_RULES, workers=2, prepare=copy_query_jobs.views, declared=_DECLARED)
+    pool = CopyQueries(store, workers=2, prepare=copy_query_jobs.views, declared=_DECLARED)
     yield pool
     await pool.close()
 
 
 @pytest.fixture
 async def one_worker(store: SharedArrowStore) -> AsyncIterator[CopyQueries]:
-    pool = CopyQueries(store, rules=_RULES, workers=1, max_waiting=2, declared=_DECLARED)
+    pool = CopyQueries(store, workers=1, max_waiting=2, declared=_DECLARED)
     yield pool
     await pool.close()
 
@@ -327,7 +327,7 @@ class TestADeadWorker:
     async def test_a_dead_worker_fails_its_own_query_alone(self, store: SharedArrowStore, tmp_path: Path) -> None:
         sql = "SELECT state, sum(votes) AS v FROM results WHERE state = ? GROUP BY state"
         gate = tmp_path / "gate"
-        queries = CopyQueries(store, rules=_RULES, workers=3, max_waiting=0, declared=_DECLARED)
+        queries = CopyQueries(store, workers=3, max_waiting=0, declared=_DECLARED)
         try:
             # two queries running in two workers, then the third worker dies under its own query
             started = [tmp_path / "a", tmp_path / "b"]

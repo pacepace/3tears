@@ -24,6 +24,7 @@ import pytest
 
 from threetears.core.collections.copy_parts import PartRule
 from threetears.core.collections.copy_queries import CopyQueries
+from threetears.core.collections.shared_copy import ruled_schema
 from threetears.core.shared_arrow import Parts, SharedArrowStore
 
 from packages.core.tests.unit.collections.moved_rows_world import key_ordered, order_said
@@ -68,8 +69,9 @@ def night() -> dict[str, pa.Table]:
 @pytest.fixture
 async def queries(tmp_path: Path, night: dict[str, pa.Table]) -> AsyncIterator[CopyQueries]:
     store = SharedArrowStore(tmp_path / "shm", max_bytes=1 << 30)
-    store.publish("c-0", {_TABLE: Parts(order_said(_SCHEMA, _KEY), dict(night))})
-    pool = CopyQueries(store, workers=1, rules={_TABLE: _RULE})
+    # each part in key order and saying so, the rule they are cut by recorded, as the copy's writer publishes them
+    store.publish("c-0", {_TABLE: Parts(ruled_schema(order_said(_SCHEMA, _KEY), _RULE), dict(night))})
+    pool = CopyQueries(store, workers=1)
     yield pool
     await pool.close()
 

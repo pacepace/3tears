@@ -38,8 +38,15 @@ from threetears.core.collections.copy_queries import CopyQueries
 from threetears.core.collections.copy_stages import SharedCopyStages
 from threetears.core.collections.delta_files import ORDERED_METADATA, in_key_order
 from threetears.core.collections.schema_backed import rail_arrow_types
+from threetears.core.collections.shared_copy import (
+    MARK_TABLE,
+    ApplyHooks,
+    ColumnHooks,
+    SharedCopyBackend,
+    held_parts,
+    ruled_schema,
+)
 from threetears.core.frozen_state import frozen
-from threetears.core.collections.shared_copy import MARK_TABLE, ApplyHooks, ColumnHooks, SharedCopyBackend, held_parts
 from threetears.core.shared_arrow import MappedSegment, Parts, SharedArrowStore, version_files
 from threetears.core.sql_fragments import quote_identifier
 from threetears.interfaces.keyed.rows import DeclaredKey
@@ -119,19 +126,11 @@ class PublishedCopy:
         self._root = Path(tempfile.mkdtemp(prefix="published-copy-"))
         #: the store each applied state is published to
         self.store = SharedArrowStore(self._root / "shm", max_bytes=_STORE_BYTES)
-        #: the follower's query pool over the store, reading each table by the rule it was published by
-        self.queries = CopyQueries(self.store, workers=workers, rules=self._published_rules)
+        #: the follower's query pool over the store, reading each table by the rule its version records
+        self.queries = CopyQueries(self.store, workers=workers)
         self._published = 0
         _OPEN.append(self)
         self.publish()
-
-    def _published_rules(self) -> Mapping[str, PartRule]:
-        """each published table's rule, as the last publish held it (the query pool's ``rules``).
-
-        :return: table -> its rule
-        :rtype: Mapping[str, PartRule]
-        """
-        return self._rules
 
     def publish(self) -> None:
         """publish the state the DuckDB holds now, with the mark of the change it holds. Blocking (IO).
@@ -358,7 +357,14 @@ class SharedCopy:
         for name, (schema, rule) in (derived or {}).items():
             schemas[name] = schema
             held[name] = rule
-        self.store.publish("c-0", {table: Parts(schema=schema, parts={}) for table, schema in schemas.items()})
+        # each table's rule recorded with its columns, as the backend's every publish records it (a lookup reads by it)
+        self.store.publish(
+            "c-0",
+            {
+                table: Parts(schema=schema if table not in held else ruled_schema(schema, held[table]), parts={})
+                for table, schema in schemas.items()
+            },
+        )
         #: the follower's backend
         self.copy = SharedCopyStages(
             SharedCopyBackend(
@@ -366,16 +372,8 @@ class SharedCopy:
             )
         )
         #: the follower's query pool over the store
-        self.queries = CopyQueries(self.store, workers=workers, rules=self._backend_rules)
+        self.queries = CopyQueries(self.store, workers=workers)
         _OPEN.append(self)
-
-    def _backend_rules(self) -> Mapping[str, PartRule]:
-        """the copy's rules now (``SharedCopyBackend.rules``, replaced whole as it re-cuts a table): the query pool's.
-
-        :return: table -> its rule
-        :rtype: Mapping[str, PartRule]
-        """
-        return self.copy.backend.rules
 
     async def started(self) -> SharedCopy:
         """the copy's first version published (every table empty), when the store holds none (it does once made).
@@ -455,7 +453,8 @@ def publish_in_parts(
     """publish ``tables`` as ``version`` of ``store``, each table with a rule as the copy's worker backend holds it:
     cut into its rule's parts (``copy_parts.parts_of_keys``), each part's rows in key order and saying so exactly when
     they are (judged as the copy's writers judge, ``delta_files.in_key_order``), each written as a file and linked as
-    the part. A table without a rule is published as given. Blocking (IO); a fixture's publish, never a serving path.
+    the part, the rule recorded in its columns file (``shared_copy.ruled_schema``). A table without a rule is published
+    as given. Blocking (IO); a fixture's publish, never a serving path.
 
     :param store: the store
     :ptype store: SharedArrowStore
@@ -482,7 +481,8 @@ def publish_in_parts(
         for name, parts in cut.items():
             files = {} if segment is None else segment.files
             linked = {part: files[f"{name}.{at}"] for at, part in enumerate(parts)}
-            held[name] = Parts(schema=held[name].schema.remove_metadata(), parts=linked)
+            # the rule recorded with the columns, as the copy's writer records it: a lookup reads by it
+            held[name] = Parts(schema=ruled_schema(held[name].schema.remove_metadata(), rules[name]), parts=linked)
         store.publish(version, held)
     finally:
         if segment is not None:

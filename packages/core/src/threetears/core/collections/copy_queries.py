@@ -42,7 +42,8 @@ given again: its caller decides, since a query that killed one worker would kill
 
 **Keyed lookups** (:meth:`CopyQueries.lookup`) find a table's rows by the copy's keyed read
 (``shared_copy.keyed_version_rows``; by a leading slice of the key, ``keyed_version_prefix_rows``): the asked keys'
-parts alone mapped, each searched by binary search, by the table's rule (the pool's ``rules``), never DuckDB, never a
+parts alone mapped, each searched by binary search, by the rule the version records it was cut by
+(``shared_copy.recorded_rule``), never DuckDB, never a
 hash of the table, never a Python object a key, in a query worker like any query, whatever the count of keys (why
 there is no inline path: :meth:`CopyQueries.lookup`).
 
@@ -80,13 +81,13 @@ from typing import Any, Final
 import pyarrow as pa
 import pyarrow.ipc as ipc
 
-from threetears.core.collections.copy_parts import PartRule
 from threetears.core.collections.keyed_parts import KeyedCounts
 from threetears.core.collections.shared_copy import (
     INDEX_PREFIXES,
     MARK_TABLE,
     keyed_version_prefix_rows,
     keyed_version_rows,
+    recorded_rule,
 )
 from threetears.core.config import DEFAULT_COPY_QUERY_TIMEOUT_SECONDS
 from threetears.core.frozen_state import EMPTY, frozen
@@ -99,7 +100,6 @@ from threetears.core.shared_arrow import (
     version_files,
 )
 from threetears.core.utils.cpu_quota import bound_native_threads, effective_cpu_count
-from threetears.interfaces.errors import PicklesWhole
 from threetears.observe import contain, get_logger
 
 __all__ = [
@@ -110,7 +110,6 @@ __all__ = [
     "QueryStatus",
     "QueryTimeout",
     "QueryWorkerDied",
-    "UnruledTableError",
     "query_workers",
 ]
 
@@ -222,22 +221,6 @@ class QueryWorkerDied(RuntimeError):
     again."""
 
 
-class UnruledTableError(PicklesWhole, LookupError):
-    """a lookup of a table the pool has no rule for (``CopyQueries(rules=)``): a lookup is the copy's keyed read,
-    which finds a key's part by the table's rule, so a table without one cannot be read by key and is refused, never
-    hashed whole.
-
-    :ivar table: the table
-    """
-
-    def __init__(self, table: str) -> None:
-        super().__init__(
-            f"the copy's query pool has no rule for table {table!r}, so it holds no table {table!r} it can read by "
-            "key: give the pool the copy's rules (CopyQueries(rules=), the backend's SharedCopyBackend.rules)"
-        )
-        self.table = table
-
-
 def query_workers(cpus: int | None = None, *, held_back: int = _HELD_BACK_CPUS) -> int:
     """the query workers a pod runs: its CPU allowance less what the rest of it holds (:data:`_HELD_BACK_CPUS`), at
     least one.
@@ -342,15 +325,14 @@ class _Lookup:
     """a keyed lookup as its worker is given it (pickled: a few names, never a key).
 
     :ivar root: the store's directory
-    :ivar rule: the table's rule
-    :ivar prefix: whether the keys are a leading slice of the key (``shared_copy.keyed_version_prefix_rows``), else
-        the whole key (``shared_copy.keyed_version_rows``)
+    :ivar table: the table
+    :ivar key: the key columns the keys name: the table's whole key (any order) or a leading slice of it
     :ivar casts: each key column's SQL type, ``(column, type)`` pairs, for a column held as text compared by value
     """
 
     root: str
-    rule: PartRule
-    prefix: bool
+    table: str
+    key: tuple[str, ...]
     casts: tuple[tuple[str, str], ...]
 
 
@@ -456,7 +438,7 @@ def _lookup_in_worker(context: JobContext, lookup: _Lookup, version: str) -> tup
     :ptype version: str
     :return: the rows found, and what the read cost
     :rtype: tuple[int, KeyedCounts]
-    :raises LookupError: when the version holds no such table in parts
+    :raises LookupError: when the version holds no such table in parts, or records no rule for it
     :raises MisshapenTableError: for a table not in the shape its rule names (``keyed_parts``)
     :raises PartNotInKeyOrderError: for a part that does not say it is in key order (``arrow_keys``)
     :raises KeyPrefixError: for keys that are no leading slice of the table's key (``arrow_keys``)
@@ -465,11 +447,17 @@ def _lookup_in_worker(context: JobContext, lookup: _Lookup, version: str) -> tup
         raise ValueError("a copy lookup is handed its keys")
     keys = context.tables.tables[_KEYS]
     casts = dict(lookup.casts)
-    if lookup.prefix:
-        ranged = keyed_version_prefix_rows(lookup.root, version, lookup.rule, keys, casts=casts)
+    # the version's manifest, read once for the rule and the read; the rule the version's parts were cut by, from the
+    # table's columns file (one small footer read, no part mapped), never the backend's rule of the moment
+    files = version_files(lookup.root, version)
+    rule = recorded_rule(files, lookup.table)
+    # the whole key (in any order) is an exact read; anything else is read as a prefix, which refuses a column set
+    # that is no leading slice of the key (arrow_keys.KeyPrefixError)
+    if sorted(lookup.key) != sorted(rule.key):
+        ranged = keyed_version_prefix_rows(lookup.root, version, rule, keys, casts=casts, files=files)
         rows, counts = ranged.rows, ranged.counts
     else:
-        exact = keyed_version_rows(lookup.root, version, lookup.rule, keys, casts=casts)
+        exact = keyed_version_rows(lookup.root, version, rule, keys, casts=casts, files=files)
         rows, counts = exact.rows, exact.counts
     return _write_answer(context, _batches(rows)), counts
 
@@ -776,13 +764,6 @@ class CopyQueries:
 
     :param store: the store the copy's versions are published in (``SharedCopyBackend.store``)
     :ptype store: SharedArrowStore
-    :param rules: each table's parts, by which :meth:`lookup` reads it by key: the copy's backend's
-        (``SharedCopyBackend.rules``). Required, so a pool made without them fails here, never at its first lookup.
-        A mapping is held as given (frozen); a function is asked at each lookup for the rules then. **The copy's rules
-        change over its life** (a per-run table crossing the tier floor is cut in tiers, ``SharedCopyBackend.
-        use_rules``): the backend replaces its rules whole, never mutates them, so a pod gives the function reading
-        them (``rules=lambda: backend.rules``) and each lookup takes the backend's current value, one object, whole
-    :ptype rules: Mapping[str, PartRule] | Callable[[], Mapping[str, PartRule]]
     :param workers: the worker processes; None for :func:`query_workers`
     :ptype workers: int | None
     :param prepare: run on each query's connection after its tables are views: a module-level function taking the
@@ -810,7 +791,6 @@ class CopyQueries:
         self,
         store: SharedArrowStore,
         *,
-        rules: Mapping[str, PartRule] | Callable[[], Mapping[str, PartRule]],
         workers: int | None = None,
         prepare: Callable[[Any], object] | None = None,
         declared: Mapping[str, Callable[[Any, Sequence[Any]], Any]] = EMPTY,
@@ -828,10 +808,6 @@ class CopyQueries:
         for name, function in declared.items():
             _picklable(f"the declared query {name!r}", function)
         self._store = store
-        #: the tables' rules (frozen), or the function asked for the copy's current ones at each lookup
-        self._rules: Mapping[str, PartRule] | Callable[[], Mapping[str, PartRule]] = (
-            rules if callable(rules) else frozen(rules)
-        )
         self._workers = count
         self._prepare = prepare
         self._declared = frozen(declared)
@@ -1222,6 +1198,14 @@ class CopyQueries:
         (``shared_copy.keyed_version_prefix_rows``). Each row found once, a key or a prefix asked twice included
         (distinct prefixes of one width are disjoint runs). :attr:`QueryAnswer.counts` says what the read cost.
 
+        **The rule is the version's** (2026-12-03). The table is read by the rule the version records its parts were
+        cut by (``shared_copy.recorded_rule``, from the table's columns file), never the copy's backend's rule of the
+        moment: a backend changes a table's rule (``SharedCopyBackend.use_rules``, its re-tiering) before the next
+        change to the table re-cuts it, and a read by the new rule refused the old-shaped version, the change that
+        would re-cut it included (``test_copy_lookup_rule_change``). Reading it costs the columns file's footer (no
+        rows, about a kilobyte), opened twice, by the rule's read and by the read's own columns; no part file, and the
+        version's manifest is read once for both. Nothing is cached between lookups.
+
         **Why** (2026-12-03). The lookup hashed every row of the table (``arrow_keys.rows_found`` over the whole
         version's table): 5 keys at 1,000,000 rows in 51 parts probed 1,000,000 rows and mapped every part, whatever
         the keys. Now 5 keys in one scope map that scope's part alone and compare 234 key values (the binary
@@ -1261,8 +1245,8 @@ class CopyQueries:
         :return: the rows found, in their order in each part (a part's in key order, parts in name order); the caller
             closes it
         :rtype: QueryAnswer
-        :raises LookupError: when nothing is published, the version named is gone, or it holds no such table in parts
-        :raises UnruledTableError: for a table the pool has no rule for (a ``LookupError``)
+        :raises LookupError: when nothing is published, the version named is gone, it holds no such table in parts, or
+            it records no rule its parts were cut by (a table published whole)
         :raises KeyError: for a key column ``keys`` lacks
         :raises keyed_parts.MisshapenTableError: for a table not in the shape its rule names
         :raises arrow_keys.PartNotInKeyOrderError: for a part that does not say it is in key order
@@ -1271,15 +1255,9 @@ class CopyQueries:
         missing = sorted(set(key) - set(keys.column_names))
         if missing:
             raise KeyError(f"a lookup's keys lack its key columns: {missing}")
-        rule = (self._rules() if callable(self._rules) else self._rules).get(table)
-        if rule is None:
-            raise UnruledTableError(table)
         named = keys.select(list(key))
         compared = tuple((column, casts[column]) for column in key if column in casts)
-        # the whole key (in any order) is an exact read; anything else is read as a prefix, which refuses a column
-        # set that is no leading slice of the key (arrow_keys.KeyPrefixError)
-        prefix = sorted(key) != sorted(rule.key)
-        lookup = _Lookup(root=str(self._store.root), rule=rule, prefix=prefix, casts=compared)
+        lookup = _Lookup(root=str(self._store.root), table=table, key=tuple(key), casts=compared)
         query = _Query(sql=None, declared=None, binds=(), prepare=None, lookup=lookup)
         return await self._answer(query, {_KEYS: named}, version, timeout, reader, True)
 

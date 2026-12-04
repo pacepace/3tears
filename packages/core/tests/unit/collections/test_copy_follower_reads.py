@@ -111,8 +111,8 @@ def _rules(key: tuple[str, ...]) -> dict[str, PartRule]:
 
 
 @pytest.fixture
-async def queries(store: SharedArrowStore, key: tuple[str, ...]) -> AsyncIterator[CopyQueries]:
-    pool = CopyQueries(store, rules=_rules(key), workers=1)
+async def queries(store: SharedArrowStore) -> AsyncIterator[CopyQueries]:
+    pool = CopyQueries(store, workers=1)
     try:
         yield pool
     finally:

@@ -237,7 +237,7 @@ from threetears.core.shared_arrow import (
     stamped,
     version_files,
 )
-from threetears.interfaces.errors import sendable_error
+from threetears.interfaces.errors import PicklesWhole, sendable_error
 from threetears.observe import contain, get_logger
 from threetears.observe.metrics import counter, gauge
 
@@ -288,6 +288,8 @@ __all__ = [
     "keyed_version_rows",
     "part_files_page",
     "part_runs_job",
+    "recorded_rule",
+    "ruled_schema",
 ]
 
 log = get_logger(__name__)
@@ -1263,6 +1265,73 @@ def held_parts(root: Path | str, version: str, table: str) -> Mapping[str, Path]
     return _parts_of(version_files(root, version), table)
 
 
+#: the key of a table's columns file's metadata (``{table}@.arrow``, one a table a version, no rows) recording the rule
+#: the version's parts of that table were cut by: JSON of the :class:`~threetears.core.collections.copy_parts.PartRule`.
+#: **Why** (2026-12-03): a copy's rules change over its life (``SharedCopyBackend.use_rules``, its re-tiering), and a
+#: table keeps its old shape until the next change to it re-cuts it, so a read by the backend's rule of the moment
+#: refused a version cut by the one before (``keyed_parts.MisshapenTableError``). Recorded in the file the version
+#: already writes for the table, in the same publish as its parts, the rule and the parts cannot disagree, and a version
+#: needs no file more
+_RULE_METADATA: Final = b"threetears.copy.rule"
+
+
+class _UnrecordedRuleError(PicklesWhole, LookupError):
+    """a keyed read of a table whose version records no rule for it (:func:`recorded_rule`): a table published whole,
+    not cut in parts by a copy's writer, cannot be read by key and is refused, never read whole.
+
+    :ivar table: the table
+    """
+
+    def __init__(self, table: str) -> None:
+        super().__init__(
+            f"{table}: the copy's version records no rule its parts were cut by (its columns file says none), so it "
+            "cannot be read by key; a copy's writer cuts a table in parts and records its rule as it publishes them"
+        )
+        self.table = table
+
+
+def ruled_schema(schema: pa.Schema, rule: PartRule) -> pa.Schema:
+    """``schema`` recording ``rule`` in its metadata (:data:`_RULE_METADATA`), its other metadata kept: the columns a
+    copy's writer publishes a table's parts under (``shared_arrow.Parts.schema``), so the version's columns file says
+    what the parts were cut by (:func:`recorded_rule`).
+
+    :param schema: the table's columns
+    :ptype schema: pa.Schema
+    :param rule: the rule its parts are cut by in this publish
+    :ptype rule: PartRule
+    :return: the schema with the rule recorded
+    :rtype: pa.Schema
+    """
+    said = {field.name: getattr(rule, field.name) for field in dataclasses.fields(rule)}
+    return schema.with_metadata({**(schema.metadata or {}), _RULE_METADATA: json.dumps(said).encode()})
+
+
+def recorded_rule(files: Mapping[str, VersionFile], table: str) -> PartRule:
+    """the rule a version's parts of ``table`` were cut by, read from the table's columns file (:func:`ruled_schema`):
+    the rule a keyed read of that version must read it by, whatever the copy's backend holds the table by now. One
+    small file's footer read (the columns file holds no rows), no part file mapped. Blocking (IO): in a worker or on
+    a thread, the version held.
+
+    :param files: the version's files (``shared_arrow.version_files``)
+    :ptype files: Mapping[str, VersionFile]
+    :param table: the table
+    :ptype table: str
+    :return: the rule
+    :rtype: PartRule
+    :raises LookupError: when the version holds no such table in parts, or records no rule for it (a private
+        ``LookupError``)
+    """
+    columns = files.get(file_name(table, ""))
+    if columns is None:
+        raise LookupError(f"the copy's version holds no table {table!r} in parts")
+    with pa.memory_map(str(columns.path), "r") as source:
+        said = (ipc.open_file(source).schema.metadata or {}).get(_RULE_METADATA)
+    if said is None:
+        raise _UnrecordedRuleError(table)
+    fields = json.loads(said)
+    return PartRule(**{**fields, "key": tuple(fields["key"])})
+
+
 def keyed_version_rows(
     root: Path | str,
     version: str,
@@ -1271,6 +1340,7 @@ def keyed_version_rows(
     *,
     columns: Sequence[str] | None = None,
     casts: Mapping[str, str] = EMPTY,
+    files: Mapping[str, VersionFile] | None = None,
 ) -> KeyedRows:
     """the rows of ``rule.table`` in ``version`` whose key ``keys`` names, read from the asked keys' parts alone,
     each searched by key (``keyed_parts.keyed_rows``): the version's manifest read for its file names, the table's
@@ -1290,11 +1360,13 @@ def keyed_version_rows(
     :ptype columns: Sequence[str] | None
     :param casts: as ``keyed_parts.keyed_rows``
     :ptype casts: Mapping[str, str]
+    :param files: the version's files when the caller has read them (``shared_arrow.version_files``); None reads them
+    :ptype files: Mapping[str, VersionFile] | None
     :return: the rows, the absent keys, what the read cost
     :rtype: KeyedRows
     :raises LookupError: when the version holds no such table in parts
     """
-    files, schema = _keyed_table(root, version, rule)
+    files, schema = _keyed_table(root, version, rule, files)
     located = rule.locator is not None and rule.scope_column not in keys.column_names
     return keyed_rows(
         _parts_of(files, rule.table),
@@ -1308,12 +1380,15 @@ def keyed_version_rows(
     )
 
 
-def _keyed_table(root: Path | str, version: str, rule: PartRule) -> tuple[Mapping[str, VersionFile], pa.Schema]:
-    """a version's files and ``rule.table``'s columns (its columns file's schema), for a keyed read.
+def _keyed_table(
+    root: Path | str, version: str, rule: PartRule, files: Mapping[str, VersionFile] | None = None
+) -> tuple[Mapping[str, VersionFile], pa.Schema]:
+    """a version's files (read here unless given) and ``rule.table``'s columns (its columns file's schema, its
+    metadata dropped), for a keyed read.
 
     :raises LookupError: when the version holds no such table in parts
     """
-    files = version_files(root, version)
+    files = version_files(root, version) if files is None else files
     schema_file = files.get(file_name(rule.table, ""))
     if schema_file is None:
         raise LookupError(f"the copy's version {version} holds no table {rule.table!r} in parts")
@@ -1335,6 +1410,7 @@ def keyed_version_prefix_rows(
     *,
     columns: Sequence[str] | None = None,
     casts: Mapping[str, str] = EMPTY,
+    files: Mapping[str, VersionFile] | None = None,
 ) -> PrefixRows:
     """every row of ``rule.table`` in ``version`` whose key starts with an asked prefix (``keyed_parts.
     keyed_prefix_rows``): the version's manifest read for its file names, the table's packs index and, for a prefix
@@ -1355,11 +1431,13 @@ def keyed_version_prefix_rows(
     :ptype columns: Sequence[str] | None
     :param casts: as ``keyed_parts.keyed_rows``
     :ptype casts: Mapping[str, str]
+    :param files: as :func:`keyed_version_rows`
+    :ptype files: Mapping[str, VersionFile] | None
     :return: the groups' rows, which prefix each run answers, the prefixes matching nothing, what the read cost
     :rtype: PrefixRows
     :raises LookupError: when the version holds no such table in parts
     """
-    files, schema = _keyed_table(root, version, rule)
+    files, schema = _keyed_table(root, version, rule, files)
     # the columns the prefixes name, a width-tagged table's (a file's cleared prefixes of one width) its width's alone
     asked = set(checked_prefixes(prefixes, rule.key, schema, casts).column_names)
     located = rule.locator is not None and rule.scope_column not in asked and rule.locator in asked
@@ -6693,9 +6771,10 @@ class SharedCopyBackend:
             landing = time.monotonic()
             current = self._store.current
             base = None if current is None else current.name
+            plan = replace(self._plan(sent, whole, reloads), landed=landed)
             done = await self._pool.run(
                 apply_job,
-                replace(self._plan(sent, whole, reloads), landed=landed),
+                plan,
                 read=False if base is None else base,
                 tables={f"p{at}": page.rows for at, page in enumerate(sent)} or None,
                 result_pieces=apply_piece_bytes(self._store.max_bytes, sent, self._held_largest(base, sent)),
@@ -6707,7 +6786,9 @@ class SharedCopyBackend:
             version = f"c-{self._next}"
             let_went = worked
             try:
-                files = await asyncio.to_thread(self._publish_change, version, base, outcome, done.segment, mark)
+                files = await asyncio.to_thread(
+                    self._publish_change, version, base, outcome, done.segment, mark, plan.rules
+                )
                 published = let_went = time.monotonic()
                 self._next += 1
                 over = self._said_over(version, files)
@@ -6883,7 +6964,7 @@ class SharedCopyBackend:
         outcome: _Outcome = done.value
         version = f"c-{self._next}"
         try:
-            await asyncio.to_thread(self._publish_change, version, base, outcome, done.segment, None)
+            await asyncio.to_thread(self._publish_change, version, base, outcome, done.segment, None, plan.rules)
             self._next += 1
         finally:
             if done.segment is not None:
@@ -6939,7 +7020,9 @@ class SharedCopyBackend:
         try:
             if outcome.parts:
                 published = f"c-{self._next}"
-                count = await asyncio.to_thread(self._publish_change, published, version, outcome, done.segment, None)
+                count = await asyncio.to_thread(
+                    self._publish_change, published, version, outcome, done.segment, None, plan.rules
+                )
                 self._next += 1
                 over = self._said_over(published, count)
         finally:
@@ -7030,9 +7113,10 @@ class SharedCopyBackend:
             current = self._store.current
             if current is None:
                 return None
+            plan = replace(self._plan((), ()), hooks=hooks, keeps=self._keeps)
             done = await self._pool.run(
                 _settle_whole_job,
-                replace(self._plan((), ()), hooks=hooks, keeps=self._keeps),
+                plan,
                 read=current.name,
                 # which derived tables it writes is the hooks' to find: a piece of the least, each file growing its
                 # own (:data:`~threetears.core.collections.copy_pieces._APPLY_STORE_SHARE`'s why), never a GiB held for the settle's whole run
@@ -7044,7 +7128,7 @@ class SharedCopyBackend:
             version = f"c-{self._next}"
             try:
                 files = await asyncio.to_thread(
-                    self._publish_change, version, current.name, outcome, done.segment, None
+                    self._publish_change, version, current.name, outcome, done.segment, None, plan.rules
                 )
             finally:
                 if done.segment is not None:
@@ -7167,10 +7251,18 @@ class SharedCopyBackend:
         return _staged(running, rules, frozen(scopes))
 
     def _publish_change(
-        self, version: str, base: str | None, outcome: _Outcome, segment: MappedSegment | None, mark: int | None
+        self,
+        version: str,
+        base: str | None,
+        outcome: _Outcome,
+        segment: MappedSegment | None,
+        mark: int | None,
+        rules: tuple[tuple[str, PartRule], ...],
     ) -> int:
         """publish a change's result on its base (a thread's: IO alone, each written part linked, never copied; a
-        reload's staged parts linked from where it staged them); the files the version holds."""
+        reload's staged parts linked from where it staged them); the files the version holds. Each table it writes
+        records the rule its parts were cut by (``rules``: the worker's plan's, :func:`ruled_schema`) in the same
+        publish; a table it does not touch keeps its base's columns file, and so the rule its parts still have."""
         files = EMPTY if segment is None else segment.files
         by_table: dict[str, dict[str, Path | None]] = {}
         for table, part, path in outcome.staged:
@@ -7180,8 +7272,15 @@ class SharedCopyBackend:
         if base is None:
             for table in self._schemas:
                 by_table.setdefault(table, {})
+        cut_by = dict(rules)  # function-local: each table's rule in the plan the parts were cut by
         tables: dict[str, Any] = {
-            table: Parts(schema=self._schema_of(table), parts=parts) for table, parts in by_table.items()
+            table: Parts(
+                schema=ruled_schema(self._schema_of(table), cut_by[table])
+                if table in cut_by
+                else self._schema_of(table),
+                parts=parts,
+            )
+            for table, parts in by_table.items()
         }
         if mark is not None:
             tables[MARK_TABLE] = pa.table({"mark": pa.array([int(mark)], pa.int64())})
@@ -7211,18 +7310,19 @@ class SharedCopyBackend:
             current = self._store.current
             if current is None:
                 return None
+            merge_plan = _MergePlan(
+                root=str(self._store.root),
+                rules=tuple(self._rules.items()),
+                policy=self._merges,
+                schemas=tuple(self._schemas.items()),
+                pack_below=self._pack_below,
+                pack_target=self._pack_target,
+                max_files=self._max_files,
+                run_times=self._run_times,
+            )
             done = await self._pool.run(
                 _merge_job,
-                _MergePlan(
-                    root=str(self._store.root),
-                    rules=tuple(self._rules.items()),
-                    policy=self._merges,
-                    schemas=tuple(self._schemas.items()),
-                    pack_below=self._pack_below,
-                    pack_target=self._pack_target,
-                    max_files=self._max_files,
-                    run_times=self._run_times,
-                ),
+                merge_plan,
                 read=current.name,
                 # which table merges is the worker's to find: a piece of the least, each merged file growing its own
                 # to its rows (a pack's target, a tier's parts), never a GiB held for the merge's whole run
@@ -7245,7 +7345,10 @@ class SharedCopyBackend:
                     **dict.fromkeys(outcome.dropped),
                     **{part: segment.files[name] for part, name in outcome.written},
                 }
-                tables: dict[str, Parts] = {table: Parts(self._schemas[table], parts)}
+                # the merged parts are cut by the merge's plan's rule, recorded in the same publish
+                tables: dict[str, Parts] = {
+                    table: Parts(ruled_schema(self._schemas[table], dict(merge_plan.rules)[table]), parts)
+                }
                 if outcome.index is not None or outcome.index_dropped:
                     index = None if outcome.index is None else segment.files[outcome.index]
                     tables[f"{_PACKED_PREFIX}{table}"] = Parts(_INDEX, {WHOLE_PART: index})

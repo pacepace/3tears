@@ -19,16 +19,21 @@ removed, with no fallback.
 - Same signature, answer, row order (a part's rows in key order, parts in name order), `casts`, absent and duplicate
   keys (each row once), pinned `version`, `reader` and `timeout`. `QueryAnswer.counts` (new, None for a query) says
   what a lookup's read cost.
-- A table the keyed read cannot answer is refused with its typed error: `UnruledTableError` (a `LookupError`, new) for
-  a table the pool has no rule for; `keyed_parts.MisshapenTableError` for a table not in its rule's shape;
+- The read is by the rule the version records its table was cut by, never the backend's rule of the moment: each
+  publish of the copy's backend (and `publish_in_parts`) records, per table, its rule in the table's columns file
+  (`<table>@.arrow`, schema metadata `threetears.copy.rule`), and `shared_copy.recorded_rule(files, table)` (new)
+  reads it. A table re-ruled (`use_rules`, the backend's re-tiering) and not yet re-cut is read by its old rule.
+  Cost: the version's manifest read once and the columns file's footer (no rows, about 1 KB) opened; no part read
+  added, nothing cached. `shared_copy.ruled_schema(schema, rule)` (new) is the writer's half.
+  `shared_arrow` now rewrites a table's columns file when only its metadata changed (it kept the base's before).
+- A table the keyed read cannot answer is refused with its typed error: a `LookupError` for a table whose version
+  records no rule (a copy published before this release: the next change to it records one); `keyed_parts.MisshapenTableError` for a table not in its rule's shape;
   `arrow_keys.PartNotInKeyOrderError` for a part not marked in key order; `arrow_keys.KeyPrefixError` for key columns
   that are neither the table's key nor a leading slice of it.
 - Tests: `testing.published_copy.PublishedCopy` now publishes every table with a primary key in key-ordered parts by a
   default whole-table rule by its primary key, and `publish_in_parts` (new) publishes a fixture's tables so.
 
-**Consumers (reports) MUST pass `rules=`:** `CopyQueries(store, rules=...)` is a required keyword, so an old call
-fails at construction, never at the first lookup. Pass the copy backend's rules as a function, since the backend
-replaces them whole when it re-cuts a table: `CopyQueries(backend.store, rules=lambda: backend.rules)`.
+**Consumers:** nothing to do. `CopyQueries(store, workers=...)` is unchanged.
 
 ### core: a copy's let-go count includes the rows a writer's copy-only drops removed
 

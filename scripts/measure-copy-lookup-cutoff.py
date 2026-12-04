@@ -137,7 +137,7 @@ async def main(count: int) -> None:
     with tempfile.TemporaryDirectory() as root:
         store = SharedArrowStore(Path(root) / "shm", max_bytes=8 << 30)
         await asyncio.to_thread(_published, store, rows)
-        queries = CopyQueries(store, rules={"results": _RULE}, workers=1)
+        queries = CopyQueries(store, workers=1)
         try:
             warm = rows.slice(0, 10).select(list(_KEY))
             await (await queries.lookup("results", warm, _KEY)).aclose()
