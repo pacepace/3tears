@@ -818,6 +818,18 @@ private names in `threetears.core.utils._asyncpg_internals`). Same signatures; e
 Nothing for a consumer to change. The hub's `statement_bound.py` and `typed_params.py` move to it after taking 0.96.6,
 for writes and reads with no transaction as well as inside one.
 
+### epoch: `StandingRows.holds(key)` answers whether one key stands, with one lookup
+
+**Added:** `StandingRows.holds(key) -> bool`: whether the row of one whole key stands, answered by one lookup in the
+held `SortedMap` (log n: 25, 37 and 44 key-value comparisons at 1,000, 10,000 and 100,000 rows), no held row walked,
+read or copied. Asked as `keys()` and `count()` are: under the set's lock, once the set is settled (read cold when
+nothing is held, a missed row read again first), so an answer is never taken half-way through a followed change. The
+key is a tuple in declared order (`(id,)` for a one-column key); one of another length or with a part of another type
+(the id's text for a `uuid` column) raises `ValueError`, never a quiet `False`.
+
+Consumer note: ask `holds(key)` instead of `count(where=lambda row: row[...] == ...) > 0` for "is this key held"; the
+`count` form walks every held row (the hub's `RbacReaders._is_tool_pod`, at every agent that leaves).
+
 ### epoch: a standing set's change costs its key, not the set
 
 **Fixed:** `StandingRows` held its rows as a map replaced whole on every followed change, so one added, re-read or let-go

@@ -10,9 +10,10 @@ The cold read is the caller's (``cold=``): written where the table is named, so 
 declares it a cold start (``threetears.core.declared.whole_read``) beside its proof and speed test. Nothing here
 writes SQL over the table but the keyed read of a changed row.
 
-A caller asks for the keys it holds (:meth:`StandingRows.keys`), a count (:meth:`StandingRows.count`), the held
-columns (:meth:`StandingRows.held`), or the rows themselves, read by those keys (:meth:`StandingRows.read`), each read
-row judged again so a row that stopped standing since is never answered.
+A caller asks for the keys it holds (:meth:`StandingRows.keys`), whether it holds one key
+(:meth:`StandingRows.holds`, one lookup, never a walk), a count (:meth:`StandingRows.count`), the held columns
+(:meth:`StandingRows.held`), or the rows themselves, read by those keys (:meth:`StandingRows.read`), each read row
+judged again so a row that stopped standing since is never answered.
 
 A cold read taken before :meth:`StandingRows.follow` (a process's start sweeps long before it follows) is followed
 from the generation read just before it (:func:`~threetears.epoch.cold_read_generations`), so no row written between
@@ -58,6 +59,10 @@ OnChange = Callable[[tuple[Any, ...], Mapping[str, Any] | None, Mapping[str, Any
 
 #: how a change note's key value (always text) is made the key column's value, by the column's SQL type
 _PARSE: Final[Mapping[str, Callable[[str], Any]]] = {"uuid": UUID, "text": str, "bigint": int, "integer": int}
+
+#: the Python type a held key's part has, by the key column's SQL type (what :meth:`StandingRows.holds` checks a
+#: caller's key against: a part of another type is a usage error, never a quiet "not held")
+_PART_TYPE: Final[Mapping[str, type]] = {"uuid": UUID, "text": str, "bigint": int, "integer": int}
 
 
 #: each integer-like key type as a part of a key packed into one ``int``: its width in bits, and what is added to make
@@ -342,6 +347,36 @@ class StandingRows:
             if where is None:
                 return len(self._held)
             return sum(1 for row in self._held.values() if where(row))
+
+    async def holds(self, key: tuple[Any, ...]) -> bool:
+        """whether the row of ``key`` stands: one lookup in the held map, log n whatever the set's size; no held row
+        is walked, read or copied. Ask it rather than ``count(where=...)`` naming one key, which walks every held row.
+
+        Asked as :meth:`keys` and :meth:`count` are, under the set's lock and once the set is settled (read cold when
+        nothing is held, each missed row read again first): a followed change is applied under the same lock, so the
+        answer is the set before a change or after it, never between.
+
+        :param key: the row's whole key, a tuple in declared order (``(id,)`` for a one-column key), each part of its
+            column's type (a ``UUID`` for ``uuid``, ``str`` for ``text``, ``int`` for ``bigint`` and ``integer``)
+        :ptype key: tuple[Any, ...]
+        :return: whether it is held
+        :rtype: bool
+        :raises ValueError: when ``key`` is not a tuple of the key's length, or a part is not of its column's type
+        :raises Exception: what the cold read, or a missed row's second read, raises
+        """
+        standing = self._standing
+        shaped = isinstance(key, tuple) and len(key) == len(standing.key)
+        if not shaped or not all(
+            isinstance(part, _PART_TYPE[kind]) for part, kind in zip(key, standing.key_types, strict=True)
+        ):
+            raise ValueError(
+                f"{standing.table}: holds() takes the whole key {standing.key} as a tuple of {standing.key_types}, "
+                f"got {key!r}"
+            )
+        async with self._lock:
+            await self._settle()
+            held = key in self._held
+        return held
 
     async def _settle(self) -> None:
         """make what is held answerable: read cold when nothing is held, then each missed row again. Under the lock.

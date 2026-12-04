@@ -118,8 +118,12 @@ right after their follows, before anything awaits).
 `StandingRows` holds "every row of a table that stands" (every active agent, every active
 customer) by key: read cold once through the caller's own `cold=` read (declared a cold start
 where the table is named), then kept by each changed row, read by its whole key and held or
-let go as `Standing.member` judges it. Ask it for `keys(where=...)`, `count(where=...)`,
-`held()`, or the rows themselves, read by key a page at a time (`read(columns, where=...)`).
+let go as `Standing.member` judges it. Ask it for `keys(where=...)`, `holds(key)`,
+`count(where=...)`, `held()`, or the rows themselves, read by key a page at a time
+(`read(columns, where=...)`). `holds(key)` answers whether one whole key stands with one
+lookup in the held map (log n): use it, never `count(where=...)` naming one key, which walks
+every held row. The key is a tuple in declared order (`(id,)` for a one-column key); a key of
+another shape or part type raises `ValueError`.
 A changed row whose read fails is read again before the next answer; a table's reset reads
 cold at the next question. A cold read taken before `follow()` is followed from its
 generation (`generations=`), as above.
@@ -135,6 +139,8 @@ active = StandingRows(
 )
 active.follow(registry, reader)
 ids = await active.keys(where=lambda row: row["status"] == "active")
+if await active.holds((customer_id, agent_id)):  # one lookup, never a walk
+    ...
 ```
 
 A caller that acts on each row that starts or stops standing passes `on_change=`: an async
