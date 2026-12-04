@@ -45,6 +45,8 @@ commit, and the loader names nothing itself. `threetears.core.collections.writer
 - Gauges by table and scope: `threetears_keep_units_scope_skipped` (1 while skipped) and
   `threetears_keep_units_copy_behind` (log positions from the copy's mark to the takeover head at the last check of a
   scope not ready; 0 once past it).
+- `LogHead`: the protocol `head=` is typed by: `async current(table_name) -> str`, the table's current generation
+  (`incarnation:sequence`, its newest epoch in the change log). A consumer passes its generation source; nothing to implement when it already has one.
 - `DropCounts` counts each call: groups, held rows and parts read, the let-go units' rows and parts read, noted units,
   units named.
 
