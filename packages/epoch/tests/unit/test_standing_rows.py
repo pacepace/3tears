@@ -636,3 +636,92 @@ async def test_a_reset_heard_during_the_cold_read_reads_cold_again_at_the_next_q
     assert await rows.count() == 1
     assert await rows.count() == 1
     assert len(calls) == 2
+
+
+async def test_holds_answers_whether_one_key_stands_as_the_set_changes() -> None:
+    """Flips if ``holds`` answers a held key absent or an absent one held, misses a row a followed change added or
+    still answers one it let go, or answers from what was held before a reset (the next question reads cold)."""
+    standing, absent = _agent(), _agent()
+    db = _FakeAgentsDb([standing, _agent(deleted=True)])
+    cold = _Cold(db)
+    rows = _set(db, cold)
+    deleted = next(key for key, row in db.rows.items() if row["is_deleted"])
+
+    assert await rows.holds((standing["customer_id"], standing["id"])) is True
+    assert await rows.holds((absent["customer_id"], absent["id"])) is False
+    assert await rows.holds(deleted) is False, "a row that does not stand is not held"
+    assert cold.calls == 1, "the first question reads cold"
+
+    added = _agent(standing["customer_id"])
+    db.rows[(added["customer_id"], added["id"])] = added
+    rows.rows.on_row(_TABLE, _changed(added))
+    await rows.settled()
+    assert await rows.holds((added["customer_id"], added["id"])) is True, "after a followed insert"
+
+    db.rows[(standing["customer_id"], standing["id"])]["is_deleted"] = True
+    rows.rows.on_row(_TABLE, _changed(standing))
+    await rows.settled()
+    assert await rows.holds((standing["customer_id"], standing["id"])) is False, "after a followed delete"
+
+    del db.rows[(added["customer_id"], added["id"])]
+    db.rows[(absent["customer_id"], absent["id"])] = absent
+    rows.on_table_dropped()
+    assert await rows.holds((absent["customer_id"], absent["id"])) is True, "read cold again after the reset"
+    assert await rows.holds((added["customer_id"], added["id"])) is False
+    assert cold.calls == 2
+    assert len(db.statements) == 2, "only the two followed rows were read by key"
+
+
+async def test_holds_answers_a_one_column_key_as_its_tuple() -> None:
+    """Flips if a set keyed by one column is not asked by that key's one-part tuple (the hub's tool pods, by ``id``)."""
+    standing = Standing(table="pods", key=("id",), key_types=("uuid",), held=("on",), member=lambda row: row["on"])
+    on, off = uuid4(), uuid4()
+    rows = _held_from(standing, [{"id": on, "on": True}, {"id": off, "on": False}])
+    assert await rows.holds((on,)) is True
+    assert await rows.holds((off,)) is False
+    assert await rows.holds((uuid4(),)) is False
+
+
+async def test_holds_refuses_a_key_of_another_shape_before_reading_anything() -> None:
+    """Flips if a key not shaped as the set is keyed (a bare value, too few or too many parts, a part of another type:
+    the id's text for a UUID) answers False quietly, where it can never be held, or reads the table cold first."""
+    db = _FakeAgentsDb([_agent()])
+    cold = _Cold(db)
+    rows = _set(db, cold)
+    customer, agent = next(iter(db.rows))
+    for wrong in (agent, (agent,), (customer, agent, agent), (customer, str(agent)), [customer, agent]):
+        with pytest.raises(ValueError, match=r"holds\(\) takes the whole key"):
+            await rows.holds(wrong)  # type: ignore[arg-type]  # the wrong shapes are the test
+    assert cold.calls == 0
+    texts = Standing(table="t", key=("a", "n"), key_types=("text", "bigint"), held=(), member=lambda row: True)
+    named = _held_from(texts, [{"a": "x", "n": 1}])
+    assert await named.holds(("x", 1)) is True
+    with pytest.raises(ValueError, match="whole key"):
+        await named.holds(("x", "1"))
+
+
+async def _holds_touches(size: int) -> tuple[int, int]:
+    """the key-value touches (hashes and comparisons) one ``holds`` takes in a set of ``size`` two-part text keys: of a
+    held key, and of one never held."""
+    touches = _Touches()
+    standing = Standing(table="t", key=("a", "b"), key_types=("text", "text"), held=(), member=lambda row: True)
+    cold_rows = [{"a": _counted(f"c{n % 97:03d}", touches), "b": _counted(f"r{n:06d}", touches)} for n in range(size)]
+    rows = _held_from(standing, cold_rows)
+    assert await rows.count() == size
+    measured: list[int] = []
+    for probe, expected in (((f"c{(size // 2) % 97:03d}", f"r{size // 2:06d}"), True), (("c050", "r-absent"), False)):
+        key = (_counted(probe[0], touches), _counted(probe[1], touches))
+        touches.count = 0
+        assert await rows.holds(key) is expected
+        measured.append(touches.count)
+    return measured[0], measured[1]
+
+
+async def test_holds_touches_a_path_of_the_set_not_its_every_row() -> None:
+    """Flips if ``holds`` walks the held rows (as ``count(where=key == ...)`` does): asked of sets of 1,000 and 10,000
+    rows, a lookup down the held map touches about log n key values at both sizes (counted, not timed), where a walk
+    touches every row, ten times as many at the larger size."""
+    small, large = await _holds_touches(1_000), await _holds_touches(10_000)
+    for at_small, at_large in zip(small, large, strict=True):
+        assert at_large < 500, f"touches at 10,000 rows (held, absent): {large}"
+        assert at_large <= 3 * at_small, f"touches at 1,000 rows {small} against 10,000 rows {large}"
