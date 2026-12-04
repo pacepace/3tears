@@ -119,8 +119,9 @@ New: `threetears.core.coordination.parked_writes.ParkedWrites` (owner rulings, 2
 with an async `redo(key, payload)` (typed `Redo`) and calls `park(kind, key, payload)` when an extra write after its
 request's commit fails. `park` never raises: a write it cannot store (the message system down, the bucket full, a
 payload over `MAX_PARKED_PAYLOAD_BYTES`) is counted lost by kind (`parked_write_lost_total`) and logged at ERROR.
-One replica at a time, under a `KVLease`, redoes each entry until it lands; a busy failure (`PoolAcquireTimeoutError`
-by default) never counts; after `STUCK_AFTER_TRIES` (10) other failures the entry is stuck, kept and not retried until
+One replica at a time, under a `KVLease`, redoes each entry until it lands; a busy failure never counts (by default a
+`ResourceBusyError`, which `PoolAcquireTimeoutError`, `DriverPoolBusyError` and `DriverConnectionWaitError` are, or an
+error caused by one; `busy_errors=` names others); after `STUCK_AFTER_TRIES` (10) other failures the entry is stuck, kept and not retried until
 a person calls `rerun` or `drop`. `stuck()` reads the stuck pile a page at a time (`StuckPage` of `ParkedEntry`).
 A holder that stops (a deploy) or loses its lease with entries left rings again after letting the lease go, so a
 running replica takes over the waiting entries, the stuck pile and its gauges, and the kinds the old holder did not

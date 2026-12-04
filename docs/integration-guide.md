@@ -257,7 +257,8 @@ await parked.stop()
 ```
 
 One entry per kind and key, so a burst of failures parks once. One replica at a time works the
-entries; a busy failure (`PoolAcquireTimeoutError`) is never counted, and ten other failures
+entries; a busy failure (a `ResourceBusyError`, which a full pool's `PoolAcquireTimeoutError`
+and the datasource drivers' busy errors are) is never counted, and ten other failures
 move an entry to the stuck pile, which `stuck()`, `rerun(kind, key)` and `drop(kind, key)` read
 and settle. When the replica working them stops or loses its lease, another running replica
 takes the entries and the stuck pile over. The bucket is memory storage, 32 MiB, refusing a
