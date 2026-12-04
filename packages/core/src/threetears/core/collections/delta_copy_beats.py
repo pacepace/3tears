@@ -5,8 +5,8 @@ deleted each file the moment a new full covered it, with no input about copies: 
 their writer by a median 7.7 s found 536 files gone, each a lost file, and 91 whole-table reloads followed. So each copy
 says how far it has applied each table, and the fold deletes a covered file only once every live copy is past it.
 
-**The first rule: when in doubt, keep** (Pace, 2026-11-24: "really try to make sure we don't delete the deltas until all
-the pods don't need it"). Every doubt keeps every file that round, never a guess:
+**The first rule: when in doubt, keep** (Pace, 2026-11-24: never delete a delta until no pod
+needs it any more). Every doubt keeps every file that round, never a guess:
 
 - a copy registers a ``starting`` beat before it does anything else (:meth:`CopyBeats.register`): its position is
   unknown, so the fold deletes nothing while any copy is starting;

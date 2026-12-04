@@ -1213,7 +1213,7 @@ always sent, and is abandoned as before. Lanes only (the default lane's record i
 
 **Fixed:** per-row Python work in the serving process for every committed write. Measured on a 12-run LSF load of
 722,000 rows (reports evidence-2026-12-01-lsf-load): 1.44M `BaseCollection._fence_key` calls (11.0 s) and 707,699
-`CollectionRegistry._apply_row_message` calls (9.4 s). Pace, 2026-12-01: "batch at a time for everyone".
+`CollectionRegistry._apply_row_message` calls (9.4 s). Pace, 2026-12-01: batch at a time, for every caller.
 
 - A many-key L1 eviction (a write's `save_arrow` eviction, every `CallerTransaction` settle) makes no key's fence text
   while no read is in flight: the fence only counts the change then, so the text was never used. With a read in flight
@@ -1241,7 +1241,7 @@ one new scope (`test_a_kept_stage_past_the_pass_bound_never_holds_back_a_change_
 
 **Added:** `test_copy_start_budget` (a `loop_timing` test): the real follower over the shared copy starts from a full
 on the volume at election-night size plus every delta a night holds between folds, and fails past 120 s from its
-start to current, scaled by the host's factor (Pace, 2026-12-01: "2m is good"). Fold timing is unchanged.
+start to current, scaled by the host's factor (Pace, 2026-12-01: two minutes is the bar). Fold timing is unchanged.
 
 - The scale: `lsf_projections` 9.0M rows over 51 states and `results` 4.4M rows (13.4M; the 0.96.1 start that night
   held 11.2M), plus half that again in deltas by the fold's half rule (a state folds once its changes reach half its
@@ -1270,8 +1270,8 @@ report answered empty (cobalt prod, 09:23-09:43 2026-12-01). Pace's standing rul
 
 **Fixed:** a running copy's whole change of a table it holds (a reload from the writer's full) wrote every new part
 into its result while the version it replaces held every old one, so the copy's shared memory doubled during the
-publish (2 x 2.5-3 GB at LSF size; cobalt prod, 2026-12-01). Pace, 2026-12-01: "yes as long as the state data isn't
-partial".
+publish (2 x 2.5-3 GB at LSF size; cobalt prod, 2026-12-01). Pace, 2026-12-01: approved, provided no state's data
+is ever served partial.
 
 - `SharedCopyBackend` lands such a change a part file at a time (`_land_by_state`): one apply job and one publish
   each, on the version current then, the store settled (the superseded version retired, its replaced parts removed)

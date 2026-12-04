@@ -32,18 +32,16 @@ make sense for that campaign.
 - Every number on the page has one owner and one spelling. A sentence points at the number. It does not restate it.
 - Names are declared, never derived. The fallback is the full label or expression.
 
-**Constraints (owner, verbatim, relayed).**
-- "we can't templatize the memo at a detailed level; other memos will be about wildly different topics. To the
-  extent there's a template or fixed requirements it needs to be at a very high level of abstraction that can adapt
-  to wildly different subject matters and eval shapes."
-- Use "one or more subagents to address fable's issues, focusing on generalizability and not optimizing for this one
-  report at all."
+**Constraints (the owner's, relayed).**
+- The memo cannot be templated at a detailed level: other memos will cover very different topics. Any template or
+  fixed requirement sits at a high level of abstraction that adapts to different subject matters and eval shapes.
+- One or more subagents address Fable's issues, focusing on generalizability and not optimizing for this one report.
 - Aggregates such as "production spend" can be produced, with stated assumptions about how scenarios are weighted:
-  equal weight for now ("in the future we might measure weighting from logs"). "That also unblocks charts for
-  aggregate values, like cost/quality frontier."
-- 2026-10-24: "Any date concerns should be flagged as a caveat to the whole report, not repeated over and over to add
-  'but what if we're cheating ourselves' uncertainty each individual finding." Also: "Recommended: September (high
-  confidence)" passes on confidence. A post-hoc declaration does not by itself lower a recommendation's confidence.
+  equal weight for now (weighting may later be measured from logs). That also unblocks charts for aggregate values,
+  such as a cost/quality frontier.
+- 2026-10-24: a date concern is flagged once, as a caveat to the whole report, never repeated on each finding as
+  added uncertainty. A recommendation such as "Recommended: September (high confidence)" passes on confidence. A
+  post-hoc declaration does not by itself lower a recommendation's confidence.
 - 2026-10-24, reporter labels: a label's form matches its dimension's scale. The owner rejected a 5-to-2 mapping
   and rejected moving the dimensions to ordinal.
 - Standing rulings that bind:

@@ -13,8 +13,8 @@ a whole is current to (a state with no part holds no rows at it). A delta file m
 its delete markers are dropped as it loads, and any column beyond the table's own is left out. Files never change once
 written; a new full is new parts for the states that changed plus a new manifest naming every part.
 
-**Uncompressed, each key once, in key order** (0.96.2, Pace 2026-12-01: "I don't care at all about EFS space in this
-regard"). A part is written with no codec inside (:func:`write_full_part`), so a copy's apply worker maps it and
+**Uncompressed, each key once, in key order** (0.96.2, Pace 2026-12-01: EFS space is no concern
+here). A part is written with no codec inside (:func:`write_full_part`), so a copy's apply worker maps it and
 copies it into the shared store as it is, never decoding it into its own memory: Arrow reads an uncompressed IPC file
 off a memory map zero-copy, and a compressed one only by decoding every buffer into new memory. Its rows are each key
 once, in the table's key order, and its metadata says so (:data:`ORDERED_METADATA`, the key they are ordered by), so
@@ -26,8 +26,8 @@ writer's part (zstd, its rows in the order folded, nothing said of order) and an
 delta file is written so too from 0.96.2 (``delta_files.build_file_table``), so a delta named as a part is uncompressed
 and in key order like any part, and says so when its rows are each key once.
 
-**Written as a copy's store holds it** (Pace, 2026-12-02: "don't we need the writer to write in a format that is easy
-to read?"). The writer's fold names, per state's part, the copy's part it is (``copy_parts.part_name`` of its one scope
+**Written as a copy's store holds it** (Pace, 2026-12-02: the writer writes in a format that is easy
+to read). The writer's fold names, per state's part, the copy's part it is (``copy_parts.part_name`` of its one scope
 value) and :data:`STORE_LAYOUT`, and writes the column tokens a store's part carries: the file's IPC bytes are then the
 part. A copy whose rule holds the table a part a scope value (no run tiers, no packs, nothing computed or respelled)
 copies those bytes into its store as the part, hashing them as they pass, and converts no row
@@ -234,8 +234,8 @@ STORE_LAYOUT: Final = "store-1"
 #: a part's layout when its file holds the writer's own columns (the L3 table's, bookkeeping and all, as the fold reads
 #: them) and its pieces (:attr:`FullPart.pieces`) hold the state's rows exactly as a copy's store holds them, each a
 #: part byte for byte (:data:`STORE_LAYOUT`'s shape, in the consumer's declared store schema, ``write_full_part``'s
-#: ``stored``): a per-run state's run-range tiers, or one piece the state's part. Why (Pace, 2026-12-02: "the writer
-#: writes exactly the columns the pod holds"): the fold's file never equals the copy's schema (five L3 bookkeeping
+#: ``stored``): a per-run state's run-range tiers, or one piece the state's part. Why (Pace, 2026-12-02: the writer
+#: writes the very columns the pod holds): the fold's file never equals the copy's schema (five L3 bookkeeping
 #: columns, NUMERIC as text, the copy's computed columns missing), so a copy adopted none of it (reports wiring test:
 #: ``parts_adopted`` 0 for every table). The file stays the fold's: the fold, its fingerprint and older copies read it
 PIECES_LAYOUT: Final = "pieces-1"
@@ -897,8 +897,8 @@ def write_full_part(
     :param scope_column: with ``key`` and ``scope``, the table's scope column: a part whose rows hold one value of it
         is written as a copy's store holds that value's part (:data:`STORE_LAYOUT`: its column tokens in its metadata,
         ``shared_arrow.stamped``) and its manifest entry names the part (``copy_parts.part_name``), so a copy takes
-        the file's bytes as its part, no row converted. Why (Pace, 2026-12-02: "don't we need the writer to write in a
-        format that is easy to read?"): the writer holds the part's rows in its worker already; a copy that cut,
+        the file's bytes as its part, no row converted. Why (Pace, 2026-12-02: the writer writes in a
+        format that is easy to read): the writer holds the part's rows in its worker already; a copy that cut,
         checked and re-wrote them did it for every part of every table at every start. None writes no layout
     :ptype scope_column: str | None
     :param runs: with a store layout, a per-run table's runs as its copy follows them (``FollowedTable.runs``: run
@@ -1600,8 +1600,8 @@ class VolumeFulls:
             the copy's worker; None when its runs are not ranges of it): the
             table is then loaded newest first, never whole: the runs holding each key's newest row, of every state, in
             steps of at most ``segment_rows`` (the first whole, emptying the table), and its older runs are left to the
-            caller's back fill (``on_loaded``). Why (Pace, 2026-12-02): "we load the newest first and work back", "we
-            can't do a full load". None loads every table whole
+            caller's back fill (``on_loaded``). Why (Pace, 2026-12-02): load the newest first and work back,
+            never a full load. None loads every table whole
         :ptype part_runs: Callable[[FollowedTable, FullPart, Path], Awaitable[tuple[CheckedFile | None, Any]]] | None
         :param segment_rows: the most rows a step of a per-run table stages (with ``part_runs``)
         :ptype segment_rows: int

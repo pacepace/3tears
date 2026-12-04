@@ -513,8 +513,8 @@ PASS_STAGE_KEYS: Final = 250_000
 
 #: the most rows of a per-run table (:attr:`FollowedTable.runs`) one step of a start from the volume stages and
 #: applies: the newest runs before readers are let in, then the older runs newest to oldest while the copy serves
-#: (:meth:`CopyFollower._back_fill`); a run larger than it alone is cut. Why (Pace, 2026-12-02: "we load the newest
-#: first and work back", "we can't do a full load", "we loaded in segments based on size not on states"): a start
+#: (:meth:`CopyFollower._back_fill`); a run larger than it alone is cut. Why (Pace, 2026-12-02: load the newest
+#: first and work back, never a full load, in segments by size rather than by state): a start
 #: loaded every table whole before it served (lsf_projections 9,040,089 rows on cobalt prod, 2026-12-01). Sized as
 #: :data:`PASS_STAGE_KEYS` is, for the same copy worker and its 1 GiB (:data:`_COPY_PRIVATE_BYTES`)
 START_SEGMENT_ROWS: Final = 250_000

@@ -313,8 +313,8 @@ the browser.
     `core/testing` and `evals` (nothing serving imports them); the hub's five operator CLIs; reports' 44 operator,
     preview and CLI modules (36 ops modules `pod.serve` imports stay in); the SDK's CLI-only, devx-only and testing
     modules.
-50. **The recovery that recreates bad files also detects no files** (Pace, 2026-11-24: "something needs to check for
-    the files and create them if they are not there"). A local burst replay started a pod on an empty volume while L3
+50. **The recovery that recreates bad files also detects no files** (Pace, 2026-11-24: something must check for the
+    files and create any that are missing). A local burst replay started a pod on an empty volume while L3
     held the data; its first load had nothing new to write, never began a write, so the fold (started at a write's
     first begin, decision 24 and the 11-23 audit) never rebuilt the full, and every copy waited for ever. Now a copy
     whose volume's full lacks a table asks the writer through decision 29's request (`{"table", "want": "full"}`,
@@ -328,8 +328,8 @@ the browser.
     `no_writer` of its wait starts the pod's load as the self-check asks it (`writer_holding.PodRecreate`,
     `RefreshService.load_for_full`), once per wait and never when a load runs or is queued, beside the copy's look;
     that load's holding check rebuilds the full.
-51. **Delta files are kept by default for reports; deleting them is an option** (Pace, 2026-11-24: "sometimes we might
-    want to delete deltas; it should be an option and we will happen to run in don't-delete mode"). The fold had
+51. **Delta files are kept by default for reports; deleting them is an option** (Pace, 2026-11-24: deleting deltas is
+    sometimes wanted, so it is an option, and reports run in don't-delete mode). The fold had
     deleted each delta the moment a new full covered it, with no input about copies, against decision 21 ("nothing a
     copy needs to catch up then expires"): on the 2026-11-24 replay copies lagging their writer by a median 7.7 s found
     536 files gone, each a lost file, and 91 whole-table reloads of 339k rows followed. Now 3tears' fold takes a
@@ -447,8 +447,8 @@ taken from the notes) is no longer needed once this lands, since nothing expires
     the states its prefixes name. It reloads the whole table when a prefix does not name the table's state column or
     the table's key does not hold it. A wait whose states are known and are none ends with nothing reloaded.
 55. **AP marks are kept per state; a load is a bounded slice; one failed page never throws a load away** (Pace,
-    2026-11-25: "a load's time tracks the rows it writes, never the point in the night; one slow or failed page never
-    throws away a whole load"). **Before:** one mark per table; one `_PagesFailed` cancelled every state's task and the
+    2026-11-25: a load's time follows the rows it writes, not the point in the night; one slow or failed page never
+    drops a whole load). **Before:** one mark per table; one `_PagesFailed` cancelled every state's task and the
     load committed nothing, so the next load named the whole backlog again, and a backlog grew each load's time with the
     night. **Now:** (a) **Marks per state.** Each report table keeps rows `(<table>#mark, <state>)` (and `#changed` for
     the stamped candidates) beside its `WHOLE_TABLE` row, which is the low-water mark (the oldest state's), read by the

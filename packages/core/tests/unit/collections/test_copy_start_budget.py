@@ -1,5 +1,5 @@
-"""A copy starts from the volume, at election-night size, and is current within 2 minutes (Pace, 2026-12-01: "2m is
-good"; ``design-copy-memory.md`` in the reports repo, "Decided").
+"""A copy starts from the volume, at election-night size, and is current within 2 minutes (Pace, 2026-12-01: two
+minutes is the bar; ``design-copy-memory.md`` in the reports repo, "Decided").
 
 The world is the real follower over the real shared copy (its apply and query workers), a full on the volume written
 as the writer's fold writes it, and every delta a night holds between folds as delta files the log's records name.
