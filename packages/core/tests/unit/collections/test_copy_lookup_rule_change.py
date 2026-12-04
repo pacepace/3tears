@@ -20,8 +20,8 @@ import pytest
 
 from threetears.core.collections.copy_parts import PartRule, tier_of
 from threetears.core.collections.copy_queries import CopyQueries
-from threetears.core.collections.shared_copy import ROWS, ChangePage, SharedCopyBackend
-from threetears.core.shared_arrow import SharedArrowStore, version_files
+from threetears.core.collections.shared_copy import ROWS, ChangePage, SharedCopyBackend, recorded_rule
+from threetears.core.shared_arrow import Parts, SharedArrowStore, version_files
 
 from packages.core.tests.unit.collections import copy_hooks
 
@@ -111,3 +111,57 @@ async def test_a_lookup_reads_by_its_versions_rule_across_a_rule_change(
     parts = _parts(store)
     assert parts and all(tier_of(part) is not None for part in parts), parts
     assert await _votes(queries, ("VA", 1, 3), ("VA", 2, 4), ("VA", 9, 0)) == [(1, 1), (2, 20)]
+
+
+#: a second table the start's change leaves untouched
+_SEATS_KEY = ("seat_id",)
+_SEATS = pa.schema([pa.field("seat_id", pa.int64()), pa.field("holder", pa.string())])
+_SEATS_RULE = PartRule("seats", _SEATS_KEY)
+
+
+async def test_a_store_started_on_a_copy_published_before_rules_records_every_tables_rule_first(tmp_path: Path) -> None:
+    """Flips if a store started on a root that holds a version published before versions recorded their rules (an
+    upgrade's restart) takes that version up, or if its first publish leaves a table's columns file without its rule:
+    a lookup of the table, the follower's read before a change included, is then refused
+    (``shared_copy._UnrecordedRuleError``) and the change that would record the rule never applies.
+
+    Why it holds (2026-12-03): a store starts with no current version (``SharedArrowStore``, ``_current`` None until it
+    publishes), so the backend's first publish has no base and writes every table's columns file with its rule
+    (``SharedCopyBackend._publish_change``)."""
+    root = tmp_path / "shm"
+    old = SharedArrowStore(root, max_bytes=1 << 28)
+    # as the code before the rules published: each table's columns with no rule
+    old.publish("c-0", {"runs": Parts(_SCHEMA, {}), "seats": Parts(_SEATS, {})})
+    with pytest.raises(LookupError):
+        recorded_rule(version_files(root, "c-0"), "seats")
+
+    store = SharedArrowStore(root, max_bytes=1 << 28)
+    assert store.current is None
+    backend = SharedCopyBackend(
+        store,
+        {"runs": _SCHEMA, "seats": _SEATS},
+        {"runs": _BY_STATE, "seats": _SEATS_RULE},
+        merges=copy_hooks.MergesNone(),
+        preload=(copy_hooks.__name__,),
+    )
+    queries = CopyQueries(store, workers=1)
+    try:
+        await backend.apply([ChangePage(ROWS, "runs", _rows("VA", 1, 1))])
+        current = store.current
+        assert current is not None
+        files = version_files(root, current.name)
+        assert {table: recorded_rule(files, table) for table in ("runs", "seats")} == {
+            "runs": _BY_STATE,
+            "seats": _SEATS_RULE,
+        }
+        # the untouched table is read by its recorded rule, never refused
+        asked = pa.table({"seat_id": pa.array([7], pa.int64())})
+        answer = await queries.lookup("seats", asked, _SEATS_KEY)
+        try:
+            assert answer.table.num_rows == 0
+        finally:
+            await answer.aclose()
+        assert await _votes(queries, ("VA", 1, 3)) == [(1, 1)]
+    finally:
+        await queries.close()
+        await backend.close()
