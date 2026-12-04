@@ -27,7 +27,22 @@ statement (the owner's ruling: the per-group knowledge is not an L3 table read a
   back by the copy's label (a ``PartialStamp``'s ``held``; a removal spanning every scope, the empty prefix, waits for
   none held back). From then the copy's own held units are the truth. No clock and no poll: it is pruned at the next
   call, from the position the caller hands in.
+- **The load's own removals**: the key prefixes a replacing load removes in its own commit (``name(replaces=)``, the
+  prefixes of its ``LoadDelta.replaces``, or of its delete markers then new rows in one commit). The load is named
+  before its commit, so its removal is not in the note yet; a unit held and written is one unit at its largest order
+  value of either (``keep_units.units_let_go``), so the unit's old rows would set its order value, and a replacement
+  lowering it would name a unit lying between the old value and the new as let go for that load. Applied after the
+  note, as a removal noted at the load's own token would be: removals first, then the load's units. A filter of the
+  held units already read, no read of its own. **The caller's duty**: a replacing load passes its replaced prefixes to
+  :meth:`WriterDrops.name` and the same prefixes to :meth:`WriterDrops.removed` with its commit's token once it lands.
 - **The load's own units**: ``held_units_of`` over its rows, in the same worker job.
+
+**Writes the rule's monotone note leaves out** (``KeepNewestUnits``: a write that lowers a held row's order value or
+deletes a group's newest unit). Here the writer names its drops from its own copy and note, so a removal this writer
+made is covered once it is handed in: a replacing load that lowers a unit's order value, when it passes ``replaces``
+to :meth:`WriterDrops.name` and :meth:`WriterDrops.removed`; a deleted newest unit, when its commit is noted with
+:meth:`WriterDrops.removed`. Still outside: an update that lowers a row's order value in place (no replaced prefix, no
+delete marker: the copy's old value counts until it applies the commit), and any removal the caller does not hand in.
 
 A unit let go may lie in a group the load does not write, which may keep it (a unit is kept while any of its groups
 keeps it). So each unit the first decision lets go is read back from the copy's table by its key prefix (a unit is a
@@ -115,8 +130,10 @@ __all__ = [
 
 #: the handed table of the load's rows, and of each pending commit's units and drops (``note<i>units``, ``note<i>drops``)
 #: and the removals it committed (``note<i>removed``, its key prefixes; ``note<i>cleared``, its cleared scopes), each
-#: handed only when the commit has it
+#: handed only when the commit has it; and the key prefixes the load itself replaces (``replaces``), handed only when
+#: it names some
 _ROWS: Final = "rows"
+_REPLACES: Final = "replaces"
 _NOTE: Final = "note"
 _REMOVED: Final = "removed"
 _CLEARED: Final = "cleared"
@@ -229,9 +246,10 @@ class DropCounts:
     :ivar unit_rows_read: the copy's rows of the units let go, read by the units as key prefixes (their groups)
     :ivar unit_parts_read: the table's parts mapped by that read
     :ivar noted_units: the note's units counted beside the copy's (those of the groups decided)
-    :ivar removed_units: the held units (the copy's or the note's, of the groups decided) the note's removals took out:
-        this writer's own removals its copy has not applied (:meth:`WriterDrops.removed`), filtered from the rows
-        already read, never a read of their own
+    :ivar removed_units: the held units (the copy's or the note's, of the groups decided) the note's removals and the
+        load's own replaced prefixes took out: this writer's own removals its copy has not applied
+        (:meth:`WriterDrops.removed`, :meth:`WriterDrops.name`'s ``replaces``), filtered from the rows already read,
+        never a read of their own
     :ivar units_named: the units named as drops
     """
 
@@ -327,7 +345,9 @@ class WriterDrops:
     :meth:`removed` with the commit's token once it lands, naming what the commit's delete named: its
     ``delete_prefixes`` prefixes (a run the source let go), a load's ``LoadDelta.replaces`` (a unit's rows replaced: same
     token as its :meth:`committed`), a scope it cleared. A removal not noted outranks older loads of its group until the
-    copy applies it.
+    copy applies it. A load that replaces rows also hands the same prefixes to :meth:`name` before its commit
+    (``name(rows, copy, replaces=delta_replaces)``): its own removal is not noted yet, and the units' old rows would
+    otherwise count for this load's naming.
 
     :param schema: the table's schema: it declares its rule (``delta_keep_units``) and its state scope
     :ptype schema: TableSchema
@@ -469,24 +489,42 @@ class WriterDrops:
                     self._ready = self._ready | {scope}
         return asked & self._ready
 
-    async def name(self, rows: Any, copy: WriterCopy) -> NamedDrops:
+    async def name(self, rows: Any, copy: WriterCopy, *, replaces: Sequence[Mapping[str, Any]] = ()) -> NamedDrops:
         """the units the rule lets go once ``rows`` are written: read from the copy by key prefix, beside the note and
         the rows' own units, decided in one worker job. The caller holds a lease on ``copy``'s version for the call.
+
+        A load that replaces rows (its ``LoadDelta.replaces``, or delete markers then new rows in one commit) hands
+        the prefixes it replaces as ``replaces``: every unit under them is taken out of the held units (the copy's and
+        the note's) before the load's own units are counted, exactly as a removal noted at the load's own token would
+        be (its delta file's order: the cleared prefixes, then its rows). Why (the owner's ruling, 2026-12-03): the load
+        is named before its commit, so its own removal is not in the note yet; a unit's old rows still held count as
+        its order value (a unit held and written is one unit, its largest order value of either), and a replacement
+        lowering that value named a unit between the old value and the new as let go for that load. The same prefixes
+        go to :meth:`removed` with the commit's token once it lands, which makes the later loads right. No read of its
+        own: a filter of the held units already read by the load's groups.
 
         :param rows: the rows the load writes of the table (every column the rule reads, as the copy holds them)
         :ptype rows: pyarrow.Table
         :param copy: the writer's copy now
         :ptype copy: WriterCopy
+        :param replaces: the key prefixes the load's commit replaces, each a leading slice of the unit
+            (``{"state": "GA", "run_id": 7}``; ``{}``: the whole table), as its ``LoadDelta.replaces`` names them
+        :ptype replaces: Sequence[Mapping[str, Any]]
         :return: the drops, for the load's commit, and the load's units, for :meth:`committed`
         :rtype: NamedDrops
+        :raises ValueError: for a load of no row; for a replaced prefix that is not a leading slice of the unit (one
+            wider than the unit replaces part of a unit, whose other rows may still hold it)
         :raises ScopeNotReadyError: when the rows hold a scope :meth:`ready` has not answered
         :raises LookupError: when the copy's version holds no held-units table of the table
         """
         _require_arrow()
         if not rows.num_rows:
             raise ValueError(f"{self._table}: a load writing no row of the table names no drops")
+        replaced, _, _ = self._unit_prefixes(replaces)
         self._prune(copy)
         handed: dict[str, Any] = {_ROWS: rows}
+        if replaced is not None:
+            handed[_REPLACES] = replaced
         order = self._ordered()
         for at, token in enumerate(order):
             noted = self._note[token]
@@ -587,6 +625,43 @@ class WriterDrops:
         if not prefixes and not cleared:
             raise ValueError(f"{self._table}: a removal names key prefixes or scopes")
         column, named = self._scope
+        removed, touched, every_scope = self._unit_prefixes(prefixes)
+        values: list[str] = []
+        for scope in cleared:
+            if not scope.startswith(named):
+                raise ValueError(f"{self._table}: a cleared scope is named {named}<value> (scope_of), not {scope!r}")
+            values.append(scope[len(named) :])
+            touched.append(scope)
+        self._noting(token)
+        scope_rows = None
+        if values:
+            kind = self._unit_fields[self._rule.unit.index(column)].type
+            scope_rows = pa.table({column: pa.array(values, pa.string()).cast(kind)})
+        noted = self._note.get(token, _Noted())
+        entry = replace(
+            noted,
+            scopes=noted.scopes | frozenset(touched),
+            removed=_joined(noted.removed, removed),
+            cleared=_joined(noted.cleared, scope_rows),
+            every_scope=noted.every_scope or every_scope,
+        )
+        self._note = with_entry(self._note, token, entry)
+
+    def _unit_prefixes(self, prefixes: Sequence[Mapping[str, Any]]) -> tuple[Any, list[str], bool]:
+        """``prefixes`` as Arrow (``arrow_keys.prefix_table_schema`` of the unit's columns, typed by their declared
+        types, never inferred; None for none), the scopes they name, and whether one spans every scope (narrower than
+        the scope column: the empty prefix). Each must be a leading slice of the unit: one wider than the unit removes
+        part of a unit, whose other rows may still hold it, and is refused. What :meth:`removed` notes and
+        :meth:`name`'s ``replaces`` hands to the job.
+
+        :param prefixes: key prefixes, each the unit's leading columns and their values
+        :ptype prefixes: Sequence[Mapping[str, Any]]
+        :return: the prefixes as Arrow, the scopes they name, whether one spans every scope
+        :rtype: tuple[pyarrow.Table | None, list[str], bool]
+        :raises ValueError: for a prefix that is not a leading slice of the unit
+        :raises pyarrow.ArrowInvalid: for a prefix value the unit's column does not take
+        """
+        column = self._scope[0]
         unit = self._rule.unit
         # the scope column's place in the unit: a prefix as wide or wider names its scope, a narrower one spans all
         scope_at = unit.index(column)
@@ -607,37 +682,18 @@ class WriterDrops:
                 touched.append(self.scope_of(prefix[column]))
             else:
                 every_scope = True
-        values: list[str] = []
-        for scope in cleared:
-            if not scope.startswith(named):
-                raise ValueError(f"{self._table}: a cleared scope is named {named}<value> (scope_of), not {scope!r}")
-            values.append(scope[len(named) :])
-            touched.append(scope)
-        self._noting(token)
-        removed = None
-        if prefixes:
-            # a few prefixes a commit, typed by the unit's declared columns (never inferred): the note keeps Arrow
-            fields = self._unit_fields
-            removed = pa.Table.from_arrays(
-                [
-                    *(pa.array([prefix.get(field.name) for prefix in prefixes], field.type) for field in fields),
-                    pa.array(widths, pa.int32()),
-                ],
-                schema=prefix_table_schema(list(fields)),
-            )
-        scope_rows = None
-        if values:
-            kind = self._unit_fields[scope_at].type
-            scope_rows = pa.table({column: pa.array(values, pa.string()).cast(kind)})
-        noted = self._note.get(token, _Noted())
-        entry = replace(
-            noted,
-            scopes=noted.scopes | frozenset(touched),
-            removed=_joined(noted.removed, removed),
-            cleared=_joined(noted.cleared, scope_rows),
-            every_scope=noted.every_scope or every_scope,
+        if not prefixes:
+            return None, touched, every_scope
+        # a few prefixes a commit, typed by the unit's declared columns (never inferred): the note keeps Arrow
+        fields = self._unit_fields
+        table = pa.Table.from_arrays(
+            [
+                *(pa.array([prefix.get(field.name) for prefix in prefixes], field.type) for field in fields),
+                pa.array(widths, pa.int32()),
+            ],
+            schema=prefix_table_schema(list(fields)),
         )
-        self._note = with_entry(self._note, token, entry)
+        return table, touched, every_scope
 
     def _noting(self, token: str) -> None:
         """refuse a token not of the log; take its incarnation when none is known yet."""
@@ -719,6 +775,19 @@ def _pending(
     return held.combine_chunks(), counted, taken
 
 
+def _decided(
+    rule: KeepNewestUnits, scope_column: str, held: Any, notes: Sequence[_Pending], groups: Any, replaced: Any
+) -> tuple[Any, int, int]:
+    """:func:`_pending`, then the load's own replaced prefixes taken out (None for none): the load commits after every
+    noted commit, its removals before its rows. The counts as :func:`_pending`'s, the load's removals in ``taken``."""
+    held, counted, taken = _pending(rule, scope_column, held, notes, groups)
+    if replaced is None:
+        return held, counted, taken
+    before = held.num_rows
+    held = _without_removed(held, replaced, None, scope_column)
+    return held.combine_chunks(), counted, taken + before - held.num_rows
+
+
 def let_go_job(
     context: JobContext,
     root: str,
@@ -730,8 +799,9 @@ def let_go_job(
     notes: int,
 ) -> _Answer:
     """one load's drops, in a worker of the copy's ``SharedArrowPool`` (``read=False``; the caller leases ``version``).
-    Handed: the load's rows, and each pending commit's removals, units and drops in the log's order. Writes the load's own units
-    and the units let go; answers the drops as prefixes, the rows' scopes and what it cost.
+    Handed: the load's rows, each pending commit's removals, units and drops in the log's order, and the prefixes the
+    load replaces (taken out after the pending commits, before the load's units). Writes the load's own units and the
+    units let go; answers the drops as prefixes, the rows' scopes and what it cost.
 
     The groups the load writes are read from the copy's held units by key prefix; the units the decision lets go are
     read from the copy's table by their key prefix, and any group of theirs not read yet is read and the decision made
@@ -764,11 +834,12 @@ def let_go_job(
     tables = context.tables.tables
     rows = tables[_ROWS]
     pending = [_pending_of(tables, at) for at in range(notes)]
+    replaced = tables.get(_REPLACES)
     column, prefix = scope
     units = held_units_of(rule, rows)
     groups = distinct_keys(units, rule.group)
     held, held_rows, held_parts = _held_of(root, version, held_rule, groups)
-    combined, noted, taken = _pending(rule, column, held, pending, groups)
+    combined, noted, taken = _decided(rule, column, held, pending, groups, replaced)
     gone = units_let_go(rule, combined, units)
     unit_rows = unit_parts = 0
     if gone.num_rows:
@@ -788,8 +859,8 @@ def let_go_job(
             more, more_rows, more_parts = _held_of(root, version, held_rule, others)
             held_rows, held_parts = held_rows + more_rows, held_parts + more_parts
             every = pa.concat_tables([groups, others])
-            combined, noted, taken = _pending(
-                rule, column, pa.concat_tables([held, more.cast(held.schema)]), pending, every
+            combined, noted, taken = _decided(
+                rule, column, pa.concat_tables([held, more.cast(held.schema)]), pending, every, replaced
             )
             again = units_let_go(rule, combined, units)
             gone = gone.take(pa.array(rows_named(gone, again, rule.unit), pa.int64()))

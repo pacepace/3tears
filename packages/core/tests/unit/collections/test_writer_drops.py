@@ -355,6 +355,65 @@ async def test_a_commit_replacing_a_unit_removes_it_before_its_rows(world: _Worl
     assert writer.noted == ("inc:4",)
 
 
+_UNIT_1 = {"state": "GA", "run_id": 1, "office_key": "r"}
+
+
+async def _replacing(
+    writer: WriterDrops, world: _World, rows: pa.Table, replaces: list[dict[str, Any]] | None
+) -> NamedDrops:
+    """the load's drops named with its replaced prefixes handed in, or (None) without them."""
+    with world.at("inc:3") as copy:
+        assert await writer.ready(copy, {writer.scope_of("GA")}) == {"state:GA"}
+        if replaces is None:
+            return await writer.name(rows, copy)
+        return await writer.name(rows, copy, replaces=replaces)
+
+
+async def test_a_load_replacing_a_unit_with_a_lower_order_value_lets_the_right_unit_go(world: _World) -> None:
+    """Flips if a load replacing a run's rows (its ``LoadDelta.replaces``) with an older time than the copy holds for
+    it is decided over the copy's old rows of that run: the run at 22:00 replaced by rows at 20:00, a run of its race
+    and model at 21:00 is the newest after the commit, so the replaced run loses its place. Without ``replaces=`` the
+    gap shows: the copy's old 22:00 counts as the run's order value and the 21:00 run is named wrongly."""
+    await world.apply(_rows(("GA", 1, "r", "lsf a run 1", "2026-11-03T22:00:00Z"), _RUN_3))
+    writer = _writer(world, _Head("inc:3"))
+    load = _rows(("GA", 1, "r", "lsf a run 1", "2026-11-03T20:00:00Z"), geo=5)
+    gap = await _replacing(writer, world, load, None)
+    assert _units(gap) == [("GA", 3, "r")], "without replaces= the copy's old rows of run 1 outrank run 3"
+    named = await _replacing(writer, world, load, [_UNIT_1])
+    assert _units(named) == [("GA", 1, "r")]
+    assert named.counts.removed_units == 1
+    assert named.counts.held_rows_read == gap.counts.held_rows_read == 2, "no read of its own: a filter of the held"
+    assert writer.noted == (), "name() notes nothing: the caller's removed() at the commit does"
+
+
+async def test_a_replaced_unit_the_load_does_not_write_again_is_not_held(world: _World) -> None:
+    """Flips if a unit under the load's replaced prefixes that the load does not write again still counts as held for
+    its naming: run 1 at 22:00 replaced by nothing of its own, run 2 at 21:30 written, run 3 at 21:00 held: run 3 alone
+    loses its place (with run 1 counted, run 2 and run 3 both would)."""
+    await world.apply(_rows(("GA", 1, "r", "lsf a run 1", "2026-11-03T22:00:00Z"), _RUN_3))
+    writer = _writer(world, _Head("inc:3"))
+    load = _rows(("GA", 2, "r", "lsf a run 2", "2026-11-03T21:30:00Z"), geo=5)
+    gap = await _replacing(writer, world, load, None)
+    assert _units(gap) == [("GA", 2, "r"), ("GA", 3, "r")]
+    named = await _replacing(writer, world, load, [{"state": "GA", "run_id": 1}])
+    assert _units(named) == [("GA", 3, "r")]
+    assert named.counts.removed_units == 1
+    whole = await _replacing(writer, world, load, [{}])
+    assert _units(whole) == [], "the empty prefix replaces the whole table: the load's run is the group's only one"
+    assert whole.counts.removed_units == 2
+
+
+async def test_a_replaced_prefix_that_does_not_name_whole_units_is_refused(world: _World) -> None:
+    """Flips if ``name(replaces=)`` takes a prefix wider than the unit (the unit's other rows may still hold it) or
+    one not leading the unit, as :meth:`WriterDrops.removed` refuses them."""
+    await world.apply(_rows(_RUN_1))
+    writer = _writer(world, _Head("inc:3"))
+    load = _rows(_RUN_3, geo=5)
+    for wrong in ([{**_UNIT_1, "geo_id": "0"}], [{"run_id": 1}]):
+        with pytest.raises(ValueError):
+            await _replacing(writer, world, load, wrong)
+
+
 async def test_a_cleared_scope_holds_none_of_its_units_until_the_copy_applies_it(world: _World) -> None:
     """Flips if a state this writer cleared still outranks a load of it while its copy has not applied the clear, if
     the clear touches another state, or if a clear of the whole table (the empty prefix) does not count every state's
@@ -533,7 +592,8 @@ def _expected(kept: pa.Table, load: pa.Table) -> tuple[int, set[tuple[Any, ...]]
 async def test_a_five_row_load_beside_a_night_reads_its_groups_held_units_alone(world: _World) -> None:
     """Flips if naming a 5-row load of one new run beside a night of 999,600 rows (51 states) reads more of the
     copy than its group's held units (one part) and the let-go runs' rows (one part), or names other runs than the
-    rule lets go: exactly the runs of its race and model the new run makes lose their place."""
+    rule lets go: exactly the runs of its race and model the new run makes lose their place. Named with an empty
+    ``replaces=``: the replaced prefixes add no read."""
     kept = await asyncio.to_thread(_kept_night)
     await world.apply(kept)
     load = _rows(*[("S17", _RUNS, "3", "lsf aaaa run 9", "2026-12-01T00:00:00Z")] * 5)
@@ -542,7 +602,7 @@ async def test_a_five_row_load_beside_a_night_reads_its_groups_held_units_alone(
     writer = _writer(world, _Head("inc:1"))
     with world.at("inc:1") as copy:
         assert await writer.ready(copy, {"state:S17"}) == {"state:S17"}
-        named = await writer.name(load, copy)
+        named = await writer.name(load, copy, replaces=())
     assert set(_units(named)) == gone
     counts = named.counts
     assert counts.groups == 1
