@@ -19,6 +19,7 @@ import pytest
 pa = pytest.importorskip("pyarrow")
 pa_ipc = pytest.importorskip("pyarrow.ipc")
 
+
 from threetears.core.collections import delta_files, delta_recreate  # noqa: E402
 from threetears.core.collections.delta_files import (  # noqa: E402
     DeltaFileUnreadableError,

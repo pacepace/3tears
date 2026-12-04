@@ -79,20 +79,6 @@ OWED_FILES_SCHEMA: Final = TableSchema(
 )
 
 
-def _relation(schema: str | None, table: str) -> str:
-    """the holds table as a statement names it: ``schema.table`` when the schema is named (the hub, writing into an
-    owner's schema), else bare (a pod reading its own, on its own search path).
-
-    :param schema: the owner's schema, or None
-    :ptype schema: str | None
-    :param table: the holds table's name
-    :ptype table: str
-    :return: the relation, unquoted (the keyed helpers quote it a segment at a time)
-    :rtype: str
-    """
-    return table if schema is None else f"{schema}.{table}"
-
-
 async def hold_owed_file(pool: Any, schema: str, table: str, *, file: str, s_min: int, s_max: int) -> None:
     """hold ``table``'s cleanup for an owed ``keys`` file of the bracket ``[s_min, s_max]``: one insert by the key,
     nothing when the row is there already (idempotent, keyed by the file).
@@ -148,8 +134,10 @@ async def confirm_owed_file(pool: Any, schema: str, table: str, *, file: str, s_
     :return: whether a hold was removed (False for one already removed, or never written: a confirm is idempotent)
     :rtype: bool
     """
+    # the relation is written out here, the owner's schema before the holds table's own name, so the statement's
+    # table (and so its key) is what its text says: a relation built elsewhere is one no reader of this code can tie
     gone = await delete_keyed(
-        pool, _relation(schema, OWED_FILES_TABLE), by={"table_name": table, "s_min": s_min, "file": file}
+        pool, f"{schema}.{OWED_FILES_TABLE}", by={"table_name": table, "s_min": s_min, "file": file}
     )
     return gone.count > 0
 
@@ -167,7 +155,7 @@ async def release_owed_files(pool: Any, schema: str, table: str) -> int:
     :return: the holds released
     :rtype: int
     """
-    gone = await delete_keyed(pool, _relation(schema, OWED_FILES_TABLE), by={"table_name": table})
+    gone = await delete_keyed(pool, f"{schema}.{OWED_FILES_TABLE}", by={"table_name": table})
     return gone.count
 
 
@@ -190,25 +178,26 @@ class OwedHold:
     file: str
 
 
-async def oldest_owed_hold(pool: Any, table: str, *, holds: str = OWED_FILES_TABLE) -> OwedHold | None:
+async def oldest_owed_hold(pool: Any, table: str) -> OwedHold | None:
     """``table``'s oldest hold, or None when it holds none: the first row of the key's ``table_name`` range, in key
     order (``s_min``, then ``file``). One keyed statement asking two rows (a page of one and its look past it),
     whatever the holds table holds: its key's prefix seeks the table's range, and its order is the key's. Its ``s_min``
     sets cleanup's floor; its ``file`` is what the owner is reminded of (module docstring, "Offered back to its owner"),
     read by the same statement, so the reminder costs no read.
 
-    :param pool: the L3 (the pod's own schema on its search path, or ``holds`` names it)
+    It reads the owner's own holds table, :data:`OWED_FILES_TABLE` on its search path, named here and nowhere else:
+    the one table this read is ever of, so the statement's table and key are what its text says.
+
+    :param pool: the L3, the pod's own schema on its search path
     :ptype pool: Any
     :param table: the table
     :ptype table: str
-    :param holds: the holds table (``schema.table`` or bare)
-    :ptype holds: str
     :return: the oldest hold, or None
     :rtype: OwedHold | None
     """
     page = await keyset_page(
         pool,
-        holds,
+        OWED_FILES_TABLE,
         columns=("s_min", "file"),
         by={"table_name": table},
         order=(Sort("s_min", cast="bigint"), Sort("file")),

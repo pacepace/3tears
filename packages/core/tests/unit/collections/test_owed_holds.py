@@ -216,6 +216,13 @@ def test_the_holds_table_is_keyed_by_table_then_s_min_then_file() -> None:
     assert OWED_FILES_SCHEMA.primary_key == ("table_name", "s_min", "file")
 
 
+def test_cleanup_reads_only_its_own_schema_s_holds_table_or_none(conn: duckdb.DuckDBPyConnection) -> None:
+    """Flips if cleanup takes a holds table under another name: its hold read names the owner's own holds table
+    itself (``oldest_owed_hold``), so another name would be taken and never read, and its tables held by nothing."""
+    with pytest.raises(ValueError, match="owed-file holds of the tables' own schema"):
+        _cleanup(_Spy(conn), owed_files=f"elsewhere.{OWED_FILES_TABLE}")
+
+
 async def test_a_hold_is_written_once_however_often_it_is_written(conn: duckdb.DuckDBPyConnection) -> None:
     """Flips if writing one file's hold twice (a retried caller) makes two rows or fails, or an empty bracket is
     held."""

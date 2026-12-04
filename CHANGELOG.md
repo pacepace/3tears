@@ -42,8 +42,9 @@ offered that file again: its fold hands over only files that do not yet read con
 is answered `present` with no notice. The hold then stopped that table's cleanup until the table was dropped. The
 hold row is now the reminder; nothing is kept in memory, no statement is added, and no age rule applies.
 
-- `oldest_owed_hold(pool, table, *, holds=OWED_FILES_TABLE) -> OwedHold | None` replaces `oldest_owed_epoch`
-  (unreleased): the same one statement of at most two rows, answering the oldest hold whole.
+- `oldest_owed_hold(pool, table) -> OwedHold | None` replaces `oldest_owed_epoch` (unreleased): the same one
+  statement of at most two rows, answering the oldest hold whole. It reads `OWED_FILES_TABLE` on the pool's search
+  path and takes no other holds table, so its statement names its table and key itself.
   `OwedHold(table, s_min, file)` is a hold's key, frozen: what `report_owed_file_written` takes.
 - `QuietCleanup(..., owed_reminder=None)`: a `Callable[[OwedHold], None]` handed the oldest hold of each table a pass
   finds held, at most once a table a pass, from the read the pass already makes. It runs on the event loop inside the
@@ -265,7 +266,8 @@ restore index when it writes the file, so cleanup must keep those versions.
   `table`, `s_min` and `file`): one statement by the key's `table_name` prefix, in key order, at most two rows (a page
   of one and its look past it).
 
-`QuietCleanup` takes `owed_files=OWED_FILES_TABLE` (None only for a schema no owed file ever names). Each table is
+`QuietCleanup` takes `owed_files=OWED_FILES_TABLE` (None only for a schema no owed file ever names; any other name is
+refused with a `ValueError`: the holds read is of the tables' own schema on the pool's search path). Each table is
 cleaned to `min(F, cleanup_floor(s_min))` of its oldest hold. The hold is read once a table a pass, and only when the
 table is behind F. A held table stops alone; the others are cleaned to F. New gauges by table:
 `threetears_quiet_cleanup_owed_hold` (1 while held below F) and `threetears_quiet_cleanup_owed_hold_lag_ms` (how far
