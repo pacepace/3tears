@@ -58,6 +58,15 @@
 # callers.
 
 [[release]]
+version = "0.96.6"
+since = "v0.96.5"
+summary = """
+Core, epoch, nats, registry, mcp and agent-acl changes only (bounded pool waits, a failed request gets an answer, parked
+writes, keyed reads). No public name of 3tears-evals moved or was removed, and no judge wording changed.
+"""
+notes = []
+
+[[release]]
 version = "0.96.5"
 since = "v0.96.4"
 summary = """
