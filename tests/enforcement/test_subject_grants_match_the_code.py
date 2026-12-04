@@ -542,6 +542,12 @@ def _publish_sites() -> dict[Principal, tuple[_Site, ...]]:
                 "Subjects.hub_cache_index_moved()",
                 str(Subjects.hub_cache_index_moved()),
             ),
+            # a pod tells the hub it wrote an owed file of a bracket, so the hub lifts the file's cleanup hold
+            _here(
+                "packages/nats/src/threetears/nats/owed_file_requests.py",
+                "Subjects.hub_owed_file_written()",
+                str(Subjects.hub_owed_file_written()),
+            ),
             _here(
                 "packages/agent/tools/src/threetears/agent/tools/object_resolver.py",
                 "Subjects.hub_object_resolve(namespace=self._namespace)",
