@@ -69,6 +69,13 @@ Exports (see `src/threetears/agent/acl/__init__.py`):
   `namespaces`). Schemas use canonical RBAC names with no
   deploy-specific schema prefix; the prefix is set on the L3 pool's
   `search_path`, not in the schema name on the Collection.
+- `NamespaceCollection`'s keyed lookups, each through an index:
+  `get_by_agent_id` / `get_by_owner_and_customer` (one row by its
+  owner), `list_ids_by_agent_and_type` (the ids of one agent's
+  namespaces of a type, both partitions: the workspaces it owns),
+  `find_by_type_and_customer` / `list_ids_by_customer_and_type` (a
+  customer's namespaces of a type), `list_owned_by`,
+  `list_ids_under_name`, `page_ids`.
 - `GroupEntity`, `GroupMemberEntity`, `RoleEntity`,
   `RoleAssignmentEntity`, `NamespaceEntity` -- `BaseEntity`
   subclasses; four use composite primary keys post-row_scope

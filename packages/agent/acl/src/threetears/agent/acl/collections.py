@@ -2512,7 +2512,8 @@ class NamespaceCollection(SchemaBackedCollection[NamespaceEntity]):
     CRUD comes from the declarative :class:`TableSchema`; canonical
     lookup helpers (``find_by_id`` / ``get_by_name`` /
     ``find_by_type_and_customer`` / ``get_by_owner_and_customer`` /
-    ``list_ids_by_customer_and_type`` / ``page_ids``) stay here
+    ``list_ids_by_customer_and_type`` / ``list_ids_by_agent_and_type`` /
+    ``page_ids``) stay here
     because every rbac-consuming app needs to resolve namespace rows
     by these shapes during evaluator hydration / audit-snapshot
     composition. discovery JOINs that span app-specific tables live on
@@ -3383,6 +3384,45 @@ class NamespaceCollection(SchemaBackedCollection[NamespaceEntity]):
                 self.l3_pool,
                 "namespaces",
                 by={"row_scope": "customer", "customer_id": customer_id, "namespace_type": namespace_type},
+                columns=("namespace_id",),
+                records=True,
+            )
+            result = [row["namespace_id"] for row in rows if row["namespace_id"] is not None]
+        return result
+
+    async def list_ids_by_agent_and_type(
+        self,
+        agent_id: UUID,
+        namespace_type: str,
+    ) -> list[UUID]:
+        """return the id of every namespace of ``namespace_type`` that ``agent_id`` owns (``owner_agent_id``).
+
+        read by the owner through ``idx_namespaces_owner_agent_id`` (owner_agent_id), so its cost is the agent's own
+        rows, never the type's: the hub's ``workspace-allow`` materializer asks which workspaces one agent owns, and
+        ``list_by_type`` + a filter on ``owner_agent_id`` read every workspace on the platform to answer it.
+
+        both partitions, each by key: a workspace an agent's token names is filed ``customer``, one from an
+        event of the old shape that names no customer is filed ``platform`` (``row_scope`` follows ``customer_id``),
+        and :meth:`rescope` moves a row between them. ids only, as :meth:`list_ids_by_customer_and_type`: the
+        caller compares them with the ids its grants are bound on, and no row is promoted into L1/L2.
+
+        :param agent_id: the owning agent
+        :ptype agent_id: UUID
+        :param namespace_type: namespace type discriminator (``workspace`` ...)
+        :ptype namespace_type: str
+        :return: the owned namespaces' ids, in no promised order; empty without an L3 pool
+        :rtype: list[UUID]
+        """
+        result: list[UUID] = []
+        if self.l3_pool is not None:
+            rows = await read_by(
+                self.l3_pool,
+                "namespaces",
+                by={
+                    "row_scope": AnyOf(_PAGED_SCOPES, cast=None),
+                    "owner_agent_id": agent_id,
+                    "namespace_type": namespace_type,
+                },
                 columns=("namespace_id",),
                 records=True,
             )

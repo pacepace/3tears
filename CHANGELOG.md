@@ -132,6 +132,19 @@ declares the KV bucket `<namespace>-parked-writes` (memory storage, 32 MiB, a wr
 `ParkedWritesUnavailableError` when it cannot: the process must not start without it, and there is no setting that
 skips it. The hub principal is granted `<namespace>-parked-writes` in `subject_permissions` (`PARKED_WRITES_BUCKET`).
 
+### agent-acl: `NamespaceCollection.list_ids_by_agent_and_type` reads the namespaces one agent owns by its id
+
+**Added:** `NamespaceCollection.list_ids_by_agent_and_type(agent_id, namespace_type) -> list[UUID]`: the id of every
+namespace of one type whose `owner_agent_id` is the agent, and only the ids. One statement through
+`idx_namespaces_owner_agent_id` (agent-acl v003, which now names it as a purpose), both partitions by key
+(`row_scope` `platform` and `customer`: a workspace an event of the old shape filed with no customer is `platform`, and
+a rescope moves a row between them). No row is written into L1/L2. Empty without an L3 pool.
+
+Consumer note: ask `list_ids_by_agent_and_type(agent_id, "workspace")` instead of `list_by_type("workspace")` and a
+filter on `owner_agent_id` (the hub's `agents/access_materialization.py` `_workspace_allow_scopes`, on every agent's
+access apply and its parked re-sweep). `list_by_type` reads every namespace of the type on the platform, both
+partitions, full rows, and writes each into L1, to keep the few one agent owns.
+
 ### enforcement: no_whole_reads judges a `by=` named by a mapping constant on its pins
 
 A keyed helper whose `by=` names a mapping of pins bound once at a module's top level (a dict literal, or one wrapped in
