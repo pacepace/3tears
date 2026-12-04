@@ -170,6 +170,7 @@ __all__ = [
     "under_prefix",
     "versioned_write_id",
     "write_delta_file",
+    "write_keys_file",
     "write_table_file",
     "write_volume_file",
 ]
@@ -1206,7 +1207,7 @@ def _build_keys_file_table(
     return one_batch(typed).replace_schema_metadata(metadata)
 
 
-def _write_keys_file(
+def write_keys_file(
     root: Path,
     name: str,
     key_types: Mapping[str, Any],
@@ -1218,8 +1219,11 @@ def _write_keys_file(
     partial: bool = False,
     racing: bool = False,
 ) -> str:
-    """save a keys-only delta file (:func:`_build_keys_file_table`) under its name, as every delta file is saved
-    (:func:`write_table_file`: a temporary name, flushed, renamed, the directory flushed). Blocking.
+    """write a keys-only delta file: the keys a change moved and the prefixes it cleared, without their rows
+    (:func:`_build_keys_file_table`), saved under its name as every delta file is saved (:func:`write_table_file`: a
+    temporary name, flushed, renamed, the directory flushed). Its caller is the owner of a lost write's owed file
+    (:class:`~threetears.core.collections.delta_recreate.DeltaRecreator`), which knows the change's keys but not its
+    rows. Blocking (file IO): an async caller runs it in a thread.
 
     :param root: the delta files' directory
     :ptype root: Path

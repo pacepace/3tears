@@ -18,7 +18,7 @@ from threetears.core.collections.delta_files import (  # noqa: E402
     read_delta_file_keys,
     read_delta_key_rows,
     read_delta_table,
-    _write_keys_file,
+    write_keys_file,
 )
 from threetears.core.collections.epoch_change import (  # noqa: E402
     DeltaFileRange,
@@ -60,7 +60,7 @@ def _keys() -> object:
 
 
 def _file(root: Path, prefixes: list[dict[str, str]] | None = None) -> str:
-    return _write_keys_file(root, "results", _TYPES, _keys(), prefixes or [], "v7-lost")
+    return write_keys_file(root, "results", _TYPES, _keys(), prefixes or [], "v7-lost")
 
 
 def test_a_keys_only_file_names_each_key_once_in_key_order_typed_as_the_table(tmp_path: Path) -> None:
