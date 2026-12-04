@@ -99,6 +99,8 @@ now it sent nothing and the caller waited out its whole timeout.
 - **Several answerers:** `subscribe(..., one_of_several_answerers=True)` (and `subscribe_typed`) sends no failure
   answer, for a subscription that is one of several answering the same request with no shared queue group, where a
   failure answer could beat a real one. The registry's `tools.register` subscription sets it. Default off.
+  The `Subscriber` and `TypedSubscriber` capability types and `FakeNatsClient.subscribe_typed` take the keyword too:
+  a consumer's own test double of either type adds `one_of_several_answerers: bool = False` to its signature.
 - **Not sent:** when the handler already answered (any publish of the client to the reply subject marks it), for a
   message with no reply subject (exactly as before), and for a handler cancelled by `unsubscribe`. The dead letter and
   the log line are as before; an answer that cannot be sent is logged and the caller waits out its timeout, as before.
