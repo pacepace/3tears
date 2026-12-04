@@ -810,6 +810,10 @@ module = [
     "packages.geo.tests.unit.test_collection",
     "packages.geo.tests.unit.test_features",
     "packages.geo.tests.integration.test_tile_three_tier",
+    # scrape: a listing's links found in a worker process and answered as one Arrow table (Arrow IPC across)
+    "threetears.scrape._link_discovery",
+    "threetears.scrape.drivers.multi_document",
+    "packages.scrape.tests.test_link_discovery_worker",
 ]
 disable_error_code = ["import-untyped"]
 

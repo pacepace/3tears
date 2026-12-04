@@ -91,6 +91,10 @@ dependencies = [
     # camoufox ships a fix (or Playwright reverts/gates the new field).
     "playwright<1.61",
     "soupsieve",  # CSS selector errors (scrape.extraction); beautifulsoup4 brings it
+    # a listing's links come back from the worker that finds them as one Arrow table
+    # (scrape._link_discovery); both direct installers of this package (DIPP, identity) already
+    # lock pyarrow, and NumPy was already in this package's closure (2026-12-04)
+    "pyarrow>=17",
 ]
 
 # the modules defining this package's collection classes, imported at process start by

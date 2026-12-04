@@ -8,6 +8,21 @@ packages (bumped in lock-step).
 
 ## v0.96.6 -- 2026-12-03
 
+### scrape: a listing's links are found in a worker process, off the event loop
+
+**Fixed:** `MultiDocumentDriver.render` in HTML mode parsed the listing and walked its links on the caller's event
+loop. A two-link listing held a slow pool runner's loop 0.284 s (the parser's first use in the process), past the
+loop-stall guard's 0.250 s; a 20,000-link listing (1.2 MB) held it 0.43 s. The walk now runs in a worker process
+(`threetears.core.process_workers.ProcessWorkers`, as the page finder's candidate check does): the body's bytes go
+in, the links come back as one Arrow table (`url`, `label`, both strings), and the loop only waits. A worker that
+dies fails that listing with `MultiDocumentDriverError` code `discovery_failed`; the pool is replaced at the next.
+`discover_links` and `discover_links_labeled` are unchanged and still importable from
+`threetears.scrape.drivers.multi_document`: plain functions that run where they are called.
+
+**Consumers:** nothing to change. `3tears-scrape` now depends on `pyarrow>=17` directly; DIPP and identity, the
+two direct installers, already lock it. A caller that runs `discover_links_labeled` from async code holds its own
+loop for the parse; run it in a worker process the same way.
+
 ### core: the use-the-helper source check reads pins spread from a shared constant
 
 **Fixed:** `threetears.core.testing.rewrites.assert_source_says` read only pins written out in a call's `by=` (and
