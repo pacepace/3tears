@@ -508,7 +508,7 @@ KEPT_STAGE_ROWS: Final = 1_000_000
 #: serving process peaked at 10.0 GB, two workers at 7.6 and 6.3 GB, and the pod hit its 24 GiB limit. A load commits
 #: some 175,000 rows (replay run 20), so a follower keeping up stays one pass a change. Why the slices (start on 0.96.3,
 #: 2026-12-02): taken whole, one state's 740k keys were one pass, and the copy worker reached 1.19-1.76 GB against its
-#: 1 GiB (:data:`_COPY_PRIVATE_BYTES`); the owner's rule: "we loaded in segments based on size not on states"
+#: 1 GiB (:data:`_COPY_PRIVATE_BYTES`); the owner's rule: loads are cut by size, not by state
 PASS_STAGE_KEYS: Final = 250_000
 
 #: the most rows of a per-run table (:attr:`FollowedTable.runs`) one step of a start from the volume stages and

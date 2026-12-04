@@ -154,11 +154,6 @@ def discover_links(html: str, base_url: str, link_selector: str) -> list[str]:
     return [url for url, _label in discover_links_labeled(html, base_url, link_selector)]
 
 
-#: Backwards-compatible private alias -- the function was internal (``_discover_links_html``) before it
-#: was promoted to public :func:`discover_links`; kept so any in-tree reference keeps resolving.
-_discover_links_html = discover_links
-
-
 def _discover_links_json(data: Any, results_path: str, fragment_field: str) -> list[str]:
     """Resolve every record's *fragment_field* value to a document URL, reusing ``ApiDriver``'s own path walker."""
     try:

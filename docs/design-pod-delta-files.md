@@ -288,8 +288,8 @@ the browser.
     handed to the ledger thread; the L1 fence and write buffer hold packed key runs; the LangGraph saver's bypassed L2
     keys and the git change set's index are append-only immutable chunks. Existing 3tears pieces are reused before
     anything new (`ObjectResolutionCache`, `KeyedTaskRegistry`).
-46. **The rule's scope is state that is shared or outlives its call** (Pace, 2026-11-24): "I never wanted to restrict
-    function local use of them, those are safe, but everything else that isn't is where we need to fix." A dict, set,
+46. **The rule's scope is state that is shared or outlives its call** (Pace, 2026-11-24): function-local use is
+    safe and was never meant to be restricted; everything else is what needs fixing. A dict, set,
     list or deque built and changed inside one function, or inside an object that never outlives the call that made
     it (a per-call builder, a CLI report filled by its helpers), is allowed. Everything else, attributes of long-lived
     objects, module state, class-body fields, anything another coroutine or thread can reach, is changed only by
@@ -352,7 +352,7 @@ the browser.
     delete the volume fails (any error but "not there") keeps the file for the next round
     (`delta_fold_deltas_kept_total{why="volume_error"}`); each such delete is counted
     (`delta_fold_landed_nothing_deleted_total{table,retention}`). **How a keeping fold knows where the copies are**
-    (Pace, 2026-12-03: "yes"): a keeping pod's copies beat for their pins (`CopyBeats(marks=False)`, a put each 5 s
+    (approved by Pace, 2026-12-03): a keeping pod's copies beat for their pins (`CopyBeats(marks=False)`, a put each 5 s
     interval and at each pin, never after a change, so no L2 put a change), and each of those puts now says the marks
     the copy held at its last interval. No put is added; a mark said up to an interval late only keeps a file longer.
     A copy older than 0.96.6 says none, so the fold judges `missing_table` and keeps every such file while it runs.

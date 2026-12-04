@@ -26,8 +26,8 @@ writer's part (zstd, its rows in the order folded, nothing said of order) and an
 delta file is written so too from 0.96.2 (``delta_files.build_file_table``), so a delta named as a part is uncompressed
 and in key order like any part, and says so when its rows are each key once.
 
-**Written as a copy's store holds it** (Pace, 2026-12-02: the writer writes in a format that is easy
-to read). The writer's fold names, per state's part, the copy's part it is (``copy_parts.part_name`` of its one scope
+**Written as a copy's store holds it** (Pace asked, 2026-12-02, whether the writer should write a format
+that is easy to read; it does). The writer's fold names, per state's part, the copy's part it is (``copy_parts.part_name`` of its one scope
 value) and :data:`STORE_LAYOUT`, and writes the column tokens a store's part carries: the file's IPC bytes are then the
 part. A copy whose rule holds the table a part a scope value (no run tiers, no packs, nothing computed or respelled)
 copies those bytes into its store as the part, hashing them as they pass, and converts no row
@@ -897,8 +897,8 @@ def write_full_part(
     :param scope_column: with ``key`` and ``scope``, the table's scope column: a part whose rows hold one value of it
         is written as a copy's store holds that value's part (:data:`STORE_LAYOUT`: its column tokens in its metadata,
         ``shared_arrow.stamped``) and its manifest entry names the part (``copy_parts.part_name``), so a copy takes
-        the file's bytes as its part, no row converted. Why (Pace, 2026-12-02: the writer writes in a
-        format that is easy to read): the writer holds the part's rows in its worker already; a copy that cut,
+        the file's bytes as its part, no row converted. Why (Pace asked, 2026-12-02, whether the writer should write a
+        format that is easy to read; it does): the writer holds the part's rows in its worker already; a copy that cut,
         checked and re-wrote them did it for every part of every table at every start. None writes no layout
     :ptype scope_column: str | None
     :param runs: with a store layout, a per-run table's runs as its copy follows them (``FollowedTable.runs``: run
