@@ -35,7 +35,7 @@ from threetears.datasources.drivers import (
 from threetears.datasources.drivers.asyncpg_driver import BORROWED_POOL_ACQUIRE_TIMEOUT_SECONDS, AsyncpgDriver
 from threetears.datasources.drivers.errors import DriverPoolBusyError
 from threetears.datasources.entities import DataSourceType
-from threetears.observe.failures import BusyNothingRanError
+from threetears.observe.failures import ResourceBusyError
 
 
 def _single_catalog_query(pool: MagicMock, schemas: list[str]) -> str:
@@ -1352,8 +1352,8 @@ class TestAPlatformPoolsNamedTimeout:
         with pytest.raises(DriverPoolBusyError, match="hub_l3.*4 of 4 in use") as raised:
             await driver.fetch("SELECT 1")
         assert raised.value.__cause__ is ran_out
-        # it declares that nothing ran, so a request handler failing with it answers its caller "busy"
-        assert isinstance(raised.value, BusyNothingRanError)
+        # it declares a resource it waits for ran out, so a request handler failing with it answers its caller "busy"
+        assert isinstance(raised.value, ResourceBusyError)
 
     @pytest.mark.asyncio
     async def test_an_owned_pools_other_timeout_stays_itself(

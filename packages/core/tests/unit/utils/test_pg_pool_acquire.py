@@ -26,7 +26,7 @@ from prometheus_client import REGISTRY
 from threetears.core.config import DEFAULT_POOL_ACQUIRE_TIMEOUT_SECONDS
 from threetears.core.utils.pg_pool_acquire import BoundedAcquirePool, PoolAcquireTimeoutError
 from threetears.core.utils.pg_pool_kwargs import create_pool_with_startup_timeout
-from threetears.observe.failures import BusyNothingRanError
+from threetears.observe.failures import ResourceBusyError
 
 _LOGGER = "threetears.core.utils.pg_pool_acquire"
 _DSN = "postgresql://u:p@127.0.0.1:1/d"
@@ -149,8 +149,8 @@ class TestAFullPool:
 
         error = raised.value
         assert isinstance(error, TimeoutError)
-        # it declares that nothing ran, so a request handler failing with it answers its caller "busy"
-        assert isinstance(error, BusyNothingRanError)
+        # it declares a resource it waits for ran out, so a request handler failing with it answers its caller "busy"
+        assert isinstance(error, ResourceBusyError)
         assert (error.pool_name, error.max_size, error.in_use, error.limit_seconds) == ("acq_implicit", 1, 1, _TINY)
         assert error.waited_seconds > 0
         assert "acq_implicit" in str(error)
