@@ -818,6 +818,33 @@ private names in `threetears.core.utils._asyncpg_internals`). Same signatures; e
 Nothing for a consumer to change. The hub's `statement_bound.py` and `typed_params.py` move to it after taking 0.96.6,
 for writes and reads with no transaction as well as inside one.
 
+### epoch: a standing set is found by a column it declares, every match, never a walk
+
+**Added:** `Standing(found_by=..., found_by_types=...)` and `StandingRows.found_by(column, value) ->
+list[tuple]`: a set whose `Standing` declares a column up front (a key column of its key type, or a held column, with
+its SQL type: `uuid`, `text`, `bigint`, `integer`; several may be declared) answers the whole keys of every held row
+whose column has a value, in key order, `[]` when none does. One value is never assumed to be one row's; two rows with
+it are both answered and never an error. Each declared column is a second `SortedMap` kept beside the held rows, keyed
+by `(value, *key)`, made anew in the same places they are (the cold read, in bounded steps; each followed change and
+slice, from the row before and after; a reset's next cold read), so a value's rows are one range read: 32, 29 and 35
+value comparisons for a one-match value at 1,000, 10,000 and 100,000 rows, where a walk compares every row. About 90
+bytes a held row a column (100,000 two-UUID rows: 26.7 MB held, 35.7 MB with `id` declared); a set that declares
+nothing builds and changes no second map. A NULL value is found by nothing. Asking a column the `Standing` did not
+declare raises `ValueError` (never a walk), as does a value of another type (None included); a declaration naming a
+column the set does not hold, one twice, a type it does not know, or a key column as another type raises `ValueError`
+when the `Standing` is built; a held row whose declared column carries a value of another type is refused as read (a
+cold read raises, a followed row is read again before the next answer), never held half-indexed.
+
+**Added:** `StandingRows.held_row(key) -> dict | None`: one held row's key and held columns (a copy) by the same
+lookup as `holds`, where `held()` copies every row.
+
+Consumer note: a set asked "which rows have this value in one column" (`count(where=lambda row: row["id"] == x) > 0`,
+`keys(where=...)` naming one value) declares that column in its `Standing` and asks `found_by(column, value)`. The
+hub's `RbacReaders._is_agent` (at each tool pod that leaves and each reader membership deleted) walks every
+undeleted agent today:
+`ACTIVE_AGENTS` gains `found_by=("id",), found_by_types=("uuid",)` and `_is_agent` asks
+`bool(await self.agents.found_by("id", principal_id))`. Nothing changes for a set that declares nothing.
+
 ### epoch: `StandingRows.holds(key)` answers whether one key stands, with one lookup
 
 **Added:** `StandingRows.holds(key) -> bool`: whether the row of one whole key stands, answered by one lookup in the
