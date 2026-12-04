@@ -211,9 +211,10 @@ class _L3:
         if self.fail_next:
             self.fail_next = False
             raise ConnectionError("the L3 rail dropped the reply")
-        cursor = self.db.cursor()
-        # bound as the 3tears DuckDB readers bind (run_bound): a page of keys through Arrow, never value by value
-        rows = run_bound(cursor, sql, params, _dict_rows)
+        # bound as the 3tears DuckDB readers bind (run_bound): a page of keys through Arrow, never value by value.
+        # On a thread, as a real L3 read waits off the loop: read here, a large commit's rows held the loop 0.259 s
+        # in one turn (the stall guard's limit is 0.250 s; pool run of 2026-12-04, brooks-14th-mbp).
+        rows = await asyncio.to_thread(lambda: run_bound(self.db.cursor(), sql, params, _dict_rows))
         if sql.startswith("SELECT version()"):
             # which database it is (threetears.core.backends.dialect), asked beside a whole read: no read of the table
             return rows
