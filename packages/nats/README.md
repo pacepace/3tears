@@ -71,22 +71,24 @@ await nc.shutdown()
 
 ## When a request's handler fails
 
-A request whose handler raises before answering is answered anyway, at once. Nothing to write on either side.
+A request whose handler raises before answering is answered anyway, at once. Nothing to write on either side, except on a subscription that is one of several answering the same request (below).
 
 | | |
 |---|---|
 | The caller | `request` and `request_raw` raise `RequestFailedError` (a `RequestError`) the moment the answer arrives, never waiting out the timeout, never sending again. It carries `subject`, `kind` and `reference`. |
-| `RequestBusyError` | The subclass for `kind == "busy"`: the responder was too busy to start, nothing ran, the same request may be sent again later. Any other failure is `kind == "broke"`: part of the work may have run. |
+| `RequestBusyError` | The subclass for `kind == "busy"`: the responder ran out of a resource it waits for; the step that needed it did not run, though earlier steps may have; whether sending again is safe is the caller's to know. Any other failure is `kind == "broke"`: part of the work may have run. |
+| Which requests | Only one this client sent: every request path (`request`, `request_raw`, a large request included) stamps `Threetears-Expects-Answer: 1`, and a responder answers a failure only for a message with that header and a reply subject. A JetStream publish's acknowledgement inbox and a raw nats-py request carry no header and get nothing, as before. A handler that hands the request on with its reply subject (`publish_raw(..., reply_to=Subject.raw(msg.reply_subject))`) hands on the header and the answer: the final responder answers its own failure, and the relay sends nothing if it fails afterwards. |
 | The responder | Sends one answer: headers `Threetears-Request-Failed: busy\|broke` and `Threetears-Failure-Reference: <8 hex>`, empty body. Never the error's text. The same reference is on its log line for the failure. |
-| Busy | Only for a failure that is a `threetears.observe.failures.BusyNothingRanError`: `PoolAcquireTimeoutError` and `DriverPoolBusyError` are. |
-| Not sent | When the handler already answered, when the message has no reply subject, or when unsubscribe cancelled the handler. |
+| Busy | Only for a failure that is a `threetears.observe.failures.ResourceBusyError`: `PoolAcquireTimeoutError` and `DriverPoolBusyError` are. |
+| Not sent | When the handler already answered or handed the request on, when the message has no reply subject or no request header, when unsubscribe cancelled the handler, or on a subscription made with `one_of_several_answerers=True`. |
+| `one_of_several_answerers` | For a subscription that is one of several answering the same request with no shared queue group (every replica hears it, the first answer wins), such as the registry's `tools.register`. A failure answer from the replica that failed could beat a real answer from one that did not, so such a subscription sends none. Default off. |
 | Counted | `threetears_nats_failure_answers_sent{kind}` on the responder. |
 
 ```python
 try:
     reply = await nc.request_raw(subject=subject, payload=payload, timeout=timedelta(seconds=5))
 except RequestBusyError:
-    ...  # nothing ran: safe to send again after a wait of your own
+    ...  # the step that needed the resource did not run; send again only if you know earlier steps allow it
 except RequestFailedError as exc:
     ...  # part of it may have run; exc.reference finds the responder's log line
 ```

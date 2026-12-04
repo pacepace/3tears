@@ -217,7 +217,8 @@ class RequestFailureKind(StrEnum):
     A wire vocabulary as well as a type: the value travels in the failure answer's header, so a member is added,
     never renamed.
 
-    :cvar BUSY: the responder was too busy to start, so nothing ran; the same request may be sent again later
+    :cvar BUSY: the responder ran out of a resource it waits for; the step that needed it did not run, though
+        earlier steps of the handler may have; whether sending again is safe is the caller's to know
     :cvar BROKE: something broke while the request was handled; part of it may have run, so only the caller
         knows whether sending it again is safe
     """
@@ -233,8 +234,9 @@ class RequestFailedError(RequestError):
     :meth:`threetears.nats.NatsClient.subscribe`). It carries what failed and how, never why: the error's text,
     which can carry table names or pieces of a statement, stays in the responder's log, on a line that carries
     the same :attr:`reference`. Nothing is sent again for it: the handler may have done part of its work, so
-    only the caller knows whether sending again is safe. :class:`RequestBusyError` is the one kind a caller may
-    send again without asking that question.
+    only the caller knows whether sending again is safe. :class:`RequestBusyError` is the kind on which the
+    responder ran out of a resource it waits for: the step that needed it did not run, which often makes sending
+    again later safe -- the caller's to judge.
 
     :ivar subject: the subject the request was sent on
     :ivar kind: what the responder said about the work
@@ -255,8 +257,9 @@ class RequestFailedError(RequestError):
         """
         if kind is RequestFailureKind.BUSY:
             text = (
-                f"the responder to {subject} was too busy to run the request; nothing ran, and it may be sent "
-                f"again later (reference {reference} in the responder's log)"
+                f"the responder to {subject} ran out of a resource it waits for; the step that needed it did not "
+                f"run, though earlier steps may have; whether sending again is safe is the caller's to know "
+                f"(reference {reference} in the responder's log)"
             )
         else:
             text = (
@@ -270,10 +273,10 @@ class RequestFailedError(RequestError):
 
 
 class RequestBusyError(RequestFailedError):
-    """raised when the responder answered that it was too busy to run the request: nothing ran.
+    """raised when the responder answered busy: it ran out of a resource it waits for.
 
-    The one failure answer on which the same request may be sent again, after a wait of the caller's own; the
-    client never sends it again itself.
+    The step that needed the resource did not run; earlier steps of the same handler may have. Whether sending
+    again is safe is the caller's to know; the client never sends it again itself.
     """
 
     def __init__(self, *, subject: str, reference: str) -> None:

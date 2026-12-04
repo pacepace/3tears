@@ -162,7 +162,9 @@ class _FakeNatsPyClient:
         self.subscribed.append((subject, queue or None, sub))
         return sub
 
-    async def request(self, subject: str, payload: bytes, timeout: float) -> _FakeMsg:
+    async def request(
+        self, subject: str, payload: bytes, timeout: float, headers: dict[str, str] | None = None
+    ) -> _FakeMsg:
         self.request_calls.append((subject, payload, timeout))
         return _FakeMsg(data=self.request_response)
 
@@ -781,7 +783,9 @@ async def test_request_timeout_maps_to_request_error() -> None:
     from nats.errors import TimeoutError as NatsTimeout
 
     class _TimeoutClient(_FakeNatsPyClient):
-        async def request(self, subject: str, payload: bytes, timeout: float) -> _FakeMsg:
+        async def request(
+            self, subject: str, payload: bytes, timeout: float, headers: dict[str, str] | None = None
+        ) -> _FakeMsg:
             raise NatsTimeout()
 
     fake = _TimeoutClient()
@@ -2656,7 +2660,9 @@ async def test_no_responders_raises_the_no_responders_subclass() -> None:
     from nats.errors import NoRespondersError as NatsNoResponders
 
     class _NoRespondersClient(_FakeNatsPyClient):
-        async def request(self, subject: str, payload: bytes, timeout: float) -> _FakeMsg:
+        async def request(
+            self, subject: str, payload: bytes, timeout: float, headers: dict[str, str] | None = None
+        ) -> _FakeMsg:
             raise NatsNoResponders()
 
     client = NatsClient(raw=_NoRespondersClient(), namespace="3tears", client_name="t")  # type: ignore[arg-type]
@@ -2674,7 +2680,9 @@ async def test_timeout_raises_the_timeout_subclass() -> None:
     from nats.errors import TimeoutError as NatsTimeout
 
     class _TimeoutClient(_FakeNatsPyClient):
-        async def request(self, subject: str, payload: bytes, timeout: float) -> _FakeMsg:
+        async def request(
+            self, subject: str, payload: bytes, timeout: float, headers: dict[str, str] | None = None
+        ) -> _FakeMsg:
             raise NatsTimeout()
 
     client = NatsClient(raw=_TimeoutClient(), namespace="3tears", client_name="t")  # type: ignore[arg-type]
@@ -2693,7 +2701,9 @@ async def test_a_request_whose_publish_never_returns_times_out_within_its_deadli
     the log. The request's deadline covers the whole of it."""
 
     class _StuckPublishClient(_FakeNatsPyClient):
-        async def request(self, subject: str, payload: bytes, timeout: float) -> _FakeMsg:
+        async def request(
+            self, subject: str, payload: bytes, timeout: float, headers: dict[str, str] | None = None
+        ) -> _FakeMsg:
             await asyncio.Event().wait()  # the publish half, which nats-py does not bound
             raise AssertionError("unreachable")
 
@@ -2710,7 +2720,9 @@ async def test_the_two_conditions_are_distinguishable_from_each_other() -> None:
     from nats.errors import NoRespondersError as NatsNoResponders
 
     class _NoRespondersClient(_FakeNatsPyClient):
-        async def request(self, subject: str, payload: bytes, timeout: float) -> _FakeMsg:
+        async def request(
+            self, subject: str, payload: bytes, timeout: float, headers: dict[str, str] | None = None
+        ) -> _FakeMsg:
             raise NatsNoResponders()
 
     client = NatsClient(raw=_NoRespondersClient(), namespace="3tears", client_name="t")  # type: ignore[arg-type]
@@ -2732,7 +2744,9 @@ async def test_both_subclasses_remain_catchable_as_request_error() -> None:
     from nats.errors import NoRespondersError as NatsNoResponders
 
     class _NoRespondersClient(_FakeNatsPyClient):
-        async def request(self, subject: str, payload: bytes, timeout: float) -> _FakeMsg:
+        async def request(
+            self, subject: str, payload: bytes, timeout: float, headers: dict[str, str] | None = None
+        ) -> _FakeMsg:
             raise NatsNoResponders()
 
     client = NatsClient(raw=_NoRespondersClient(), namespace="3tears", client_name="t")  # type: ignore[arg-type]
@@ -2749,7 +2763,9 @@ async def test_the_typed_request_path_also_raises_the_subclasses() -> None:
     from nats.errors import NoRespondersError as NatsNoResponders
 
     class _NoRespondersClient(_FakeNatsPyClient):
-        async def request(self, subject: str, payload: bytes, timeout: float) -> _FakeMsg:
+        async def request(
+            self, subject: str, payload: bytes, timeout: float, headers: dict[str, str] | None = None
+        ) -> _FakeMsg:
             raise NatsNoResponders()
 
     client = NatsClient(raw=_NoRespondersClient(), namespace="3tears", client_name="t")  # type: ignore[arg-type]
