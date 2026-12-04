@@ -78,9 +78,10 @@ Exports (see `src/threetears/agent/acl/__init__.py`):
   `list_ids_under_name`, `page_ids`.
 - `GroupEntity`, `GroupMemberEntity`, `RoleEntity`,
   `RoleAssignmentEntity`, `NamespaceEntity` -- `BaseEntity`
-  subclasses; four use composite primary keys post-row_scope
-  partitioning (`(row_scope, id)` for groups / role_assignments /
-  namespaces; `(group_id, id)` for group_members).
+  subclasses; three use composite primary keys post-row_scope
+  partitioning (`(row_scope, id)` for groups / role_assignments;
+  `(group_id, id)` for group_members). `namespaces` is keyed by
+  `namespace_id` alone, and its `row_scope` is an ordinary column.
 - `CollectionMembershipLoader`, `CollectionGrantLoader` -- concrete
   loader adapters satisfying the `MembershipLoader` /
   `GrantLoader` Protocols, wired against the canonical Collections.
