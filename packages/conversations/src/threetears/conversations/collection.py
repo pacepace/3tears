@@ -153,7 +153,9 @@ class ConversationsCollection(SchemaBackedCollection[Conversation]):
             Column("date_updated", DATETIMETZ_TYPE),
             Column("date_last_message", DATETIMETZ_TYPE, nullable=True),
             Column("metadata", JSONB_TYPE, nullable=True),
-            Column("message_count", INT_TYPE),
+            # v002 adds it NOT NULL DEFAULT 0, so rows written before it read 0; the declaration
+            # carries the same default so it is the migrated table
+            Column("message_count", INT_TYPE, server_default="0"),
             # v006: postgres FTS tokenizer config for the conversation
             # name (and any future name-derived tsvector signals).
             # Default ``'english'``; valid values are any installed

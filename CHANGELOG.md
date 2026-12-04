@@ -6,6 +6,16 @@ packages (bumped in lock-step).
 
 ## Unreleased
 
+### conversations: ConversationsCollection declares the default its v002 migration gives message_count
+
+`ConversationsCollection` declared `message_count` without the `DEFAULT 0` v002 adds it with, so a tier-parity check
+against the migrated `conversations` table reported it. It now declares `server_default="0"`. No migration changes; a
+write that names `message_count` stores what it did before, and one that leaves it out now gets 0 from the table rather
+than a NOT NULL failure. The package's live test now holds `ConversationsCollection`, `FolderCollection` and
+`WaitingMessagesCollection` to their migrated tables too; the folder and waiting-message declarations already matched.
+
+**Consumers:** nothing to change; a tier-parity finding for `conversations.message_count` clears on the bump.
+
 ### conversations: the request collections declare the defaults their v002 migration gives
 
 `ConversationRequestsCollection` declared `revision` and `closers`, and `RequestAnswersCollection` declared `revision`,
