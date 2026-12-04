@@ -1296,6 +1296,9 @@ class DeltaTable:
     :ivar ordered: its writer wrote it in the table's key order, each key once (:data:`ORDERED_METADATA`)
     :ivar copy_only_rows: the file's rows and markers under a copy-only clear, left out of :attr:`rows`: the file's
         bytes hold them, so it is never applied as it is (:meth:`whole_rows`) while any is
+    :ivar copy_prefixes: the copy-only clears among :attr:`prefixes` (:data:`_COPY_ONLY_METADATA`), typed as they are;
+        None for none. A copy's merge marks the keys they leave not held (:meth:`HeldDeltaRows.dropped`), so the rows
+        a writer's copy-only drop removed are counted as let go where the copy removes them
     """
 
     table: str
@@ -1309,6 +1312,7 @@ class DeltaTable:
     confirmed: bool = False
     ordered: bool = False
     copy_only_rows: int = 0
+    copy_prefixes: Any = None
 
     def whole_rows(self, columns: Collection[str]) -> bool:
         """whether applying this file leaves each key it holds exactly its row here, whatever a copy held of it: in key
@@ -1884,6 +1888,9 @@ def read_delta_table(path: Path, *, table: str | None = None) -> DeltaTable:
         refuse_keys_only(path, metadata)
         sets = tuple(frozenset(columns) for columns in json.loads(metadata[_WRITTEN_METADATA]))
         prefixes = file_prefixes(read.schema)
+        # the copy-only clears among them: a few a file, named by position in the metadata already decoded
+        copy_only = _copy_only_positions(metadata, prefixes.num_rows)
+        copy_prefixes = prefixes.take(pa.array(copy_only, pa.int64())) if copy_only else None
         key = tuple(json.loads(metadata[_KEY_METADATA]))
         # as applied: a row under a copy-only clear left out, so every clear applies before the rows here
         read, left_out = _applied_rows(read)
@@ -1909,6 +1916,7 @@ def read_delta_table(path: Path, *, table: str | None = None) -> DeltaTable:
         confirmed=confirmed,
         ordered=ordered,
         copy_only_rows=left_out,
+        copy_prefixes=copy_prefixes,
     )
 
 
@@ -2462,6 +2470,9 @@ class HeldDeltaRows:
             {name: pa.nulls(self._count, kind) for name, kind in self._types.items()}
         )
         self._held = np.zeros(self._count, dtype=bool)
+        #: per key, whether the last file that reached it left it not held by a copy-only clear
+        #: (:attr:`DeltaTable.copy_prefixes`): set by that clear, unset by any later change or clear of the key
+        self._dropped = np.zeros(self._count, dtype=bool)
         self.applied = 0
 
     def positions_of(self, rows: Any) -> Any:
@@ -2563,6 +2574,14 @@ class HeldDeltaRows:
         if delta.prefixes is not None and delta.prefixes.num_rows:
             cleared = self._under(delta.prefixes) & reach
             self._held[cleared] = False
+        # a copy-only clear applies after the file's rows (its rows under one are left out of them): a key under one
+        # ends this file not held, by the drop. Every other key the file reaches is the file's own word now
+        dropped = (
+            self._under(delta.copy_prefixes) & reach
+            if delta.copy_prefixes is not None and delta.copy_prefixes.num_rows
+            else np.zeros(self._count, dtype=bool)
+        )
+        self._dropped[reach] = dropped[reach]
         at = self._positions(delta.rows.select(list(self.key)))
         rows = np.flatnonzero(at >= 0)
         rows = rows[reach[at[rows]]]
@@ -2613,6 +2632,16 @@ class HeldDeltaRows:
             self._columns = with_entry(self._columns, name, self._placed(self._columns[name], keys, values))
         self._held[keys] = ~deleted
         self.applied += len(keys)
+
+    def dropped(self) -> Any:
+        """per key, whether a writer's copy-only drop (:attr:`DeltaTable.copy_prefixes`) left it not held: the last file
+        that reached it cleared it so, and no later file changed it. A key one of whose rows a later file writes again
+        is not.
+
+        :return: one flag a key, in key position order
+        :rtype: numpy.ndarray
+        """
+        return self._dropped & ~self._held
 
     def rows(self) -> tuple[Any, Any]:
         """the rows held now, in key position order, and each one's position.

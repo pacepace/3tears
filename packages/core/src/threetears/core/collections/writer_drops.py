@@ -28,21 +28,27 @@ leading slice of the key), its groups found, and the held units of any group not
 made again over them: only a unit let go both times is named. Rows touched: the let-go units' rows, and their other
 groups' held units.
 
-**Takeover and restart** (the owner's rule, 2026-12-03). The note is in memory only: a writer that has just taken the
-lease, or restarted, does not know units written before it that its copy has not applied. So a scope (a state) is
-named for only once it is **ready**: its copy's mark of the table is at or past the **takeover head** (the table's
-newest epoch in the change log as it stood at the first :meth:`WriterDrops.ready` with a scope waiting, read once from
-NATS through the writer's generation source, never L3, and kept), the scope is not held back by the copy's label, and
-the copy's held units are derived (no whole settle due). Every commit this writer did not make is at or before that
-head; every later one is its own and in its note. So a scope stays ready for this object's life, and a scope asked
+**Takeover and restart** (the owner's rule, 2026-12-03). The note is in memory only: a writer that took the lease
+after another writer, or restarted, does not know units written before it that its copy has not applied. So a scope (a
+state) is named for only once it is **ready**: its copy's mark of the table is at or past the **takeover head** (the
+table's newest epoch in the change log as it stood at the first :meth:`WriterDrops.ready` with a scope waiting, read
+once from NATS through the writer's generation source, never L3, and kept), the scope is not held back by the copy's
+label, and the copy's held units are derived (no whole settle due). Every commit this writer did not make is at or
+before that head: the caller lets the object go whenever another writer held the lease in between (judged from its
+lease record, "Tied to the writer's own holdings"), so no other writer committed after the head was read. Every later
+commit is this writer's own and in its note. So a scope stays ready for this object's life, and a scope asked
 while the writer keeps loading others is judged against a fixed head, never one its own loads keep moving (which
 could starve it). A scope not ready is skipped that round: the caller loads the others and tries it again the next
 round. Nothing blocks, nothing waits, no time rule, and the lease is kept.
 
-**Tied to a lease term by its caller.** The object holds and checks no lease. The caller makes one
-:class:`WriterDrops` each time it takes the table's write lease, calls :meth:`WriterDrops.ready` only while holding it
-(so the takeover head is read after the lease is held: no earlier writer can commit after it, the lease fencing it),
-and drops the object when the lease is lost; a lease taken again gets a new one.
+**Tied to the writer's own holdings by its caller** (the owner's ruling, 2026-12-03). The object holds and checks no
+lease. The caller keeps one :class:`WriterDrops` across its own takes of the table's write lease, and makes a new one
+only at process start or when its lease record says another writer held the lease since its own last holding. Why:
+this writer knows its own commits, they are in its note, so a lease it lets go and takes again with no one between
+leaves nothing it does not know; only another writer's commits, or a restart that lost the note, need the catch-up
+wait against a head read after the lease is held. It calls :meth:`WriterDrops.ready` and :meth:`WriterDrops.name` only
+while holding the lease (so the takeover head is read after the lease is held: no other writer can commit after it,
+the lease fencing it).
 
 **Gauges** (metrics only; alerting is Grafana's): ``threetears_keep_units_scope_skipped`` (1 while a scope is skipped
 for its copy not being ready, 0 once ready) and ``threetears_keep_units_copy_behind`` (how far behind the takeover head
@@ -271,9 +277,10 @@ def _behind(applied: str | None, head: str) -> int:
 
 class WriterDrops:
     """names the units a table's keep rule lets go in each load, from the writer's own copy, its note of what the copy
-    has not applied, and the load's rows (the module's docstring). One a table and a lease taken; one load of the table
-    at a time. Make it once the write lease is held, ask :meth:`ready` only while holding it, and drop it when the lease
-    is lost (the module's "Tied to a lease term by its caller").
+    has not applied, and the load's rows (the module's docstring). One a table and a writer; one load of the table at a
+    time. Kept across this writer's own takes of the write lease; made anew only at process start or when the lease
+    record says another writer held the lease since (this writer's own commits are in its note; another's are not).
+    Ask :meth:`ready` and :meth:`name` only while holding the lease (the module's "Tied to the writer's own holdings").
 
     A load: :meth:`ready` (the scopes the copy is ready for; load those alone), then :meth:`name` over the load's rows
     (the drops, handed to the load: ``LoadDelta(copy_only_prefixes=named.copy_only_prefixes,
@@ -379,8 +386,11 @@ class WriterDrops:
         Judged against the **takeover head**: the log's head read once, at the first call with a scope waiting, and
         kept. Why fixed (the owner's question, 2026-12-03: how is a waiting scope kept from stalling): what a new writer
         does not know is only what was written before it held the lease and is not yet in its copy, and every such
-        commit is at or before the head as it stood at that first call (the lease is held then: no earlier writer
-        commits after it). Everything this writer commits later is its note's. Judged against the live head, a scope
+        commit is at or before the head as it stood at that first call (the lease is held then: no other writer
+        commits after it). That first call may come from an earlier holding of the same writer, the object kept across
+        its own takes of the lease; the answer stays true because a holding after another writer's uses a new object
+        (the module's "Tied to the writer's own holdings"). Everything this writer commits later is its note's.
+        Judged against the live head, a scope
         asked while this writer keeps loading the others would chase a head its own loads keep moving, its copy
         always a commit or more behind, and might never be loaded. So the head is read once an object's life (and once
         more after a restored log's incarnation, whose tokens are not comparable), never each round.

@@ -69,6 +69,7 @@ from threetears.core.collections.copy_reload import Reload, ReloadLane
 from threetears.core.collections.delta_files import CheckedFile
 from threetears.core.declared import whole_read_block
 from threetears.core.collections.shared_copy import (
+    DROPS,
     KEYS,
     LEAVE,
     PARTS,
@@ -388,6 +389,29 @@ class SharedCopyStages:
             self._added(_named(stage), table, page)
             if rows_stage is not None:
                 self._added(_named(rows_stage), table, page)
+        return int(keys.num_rows)
+
+    def stage_drops(self, stage: str, table: str, key: Annotated[Sequence[str], DeclaredKey], keys: Any) -> int:
+        """add keys of ``table`` a writer's copy-only drop removed to ``stage``, after its pages: a drops page
+        (``shared_copy.DROPS``), deleted as a keys page is, each held row it deletes counted as let go by the apply
+        (``SharedCopyBackend.let_go``). A later page writing a key again (a rows page) is the last word on it.
+
+        :param stage: the stage, named with ``STAGE_PREFIX``
+        :ptype stage: str
+        :param table: the table
+        :ptype table: str
+        :param key: its key columns
+        :ptype key: Annotated[Sequence[str], DeclaredKey]
+        :param keys: the keys, a column per key column, as text or typed
+        :ptype keys: pyarrow.Table
+        :return: the keys staged
+        :rtype: int
+        :raises ValueError: for an unknown table, a stage of another table or a name not a stage's
+        """
+        self._known(table)
+        page = [ChangePage(DROPS, table, keys.select(list(key)))] if keys.num_rows else []
+        with self._lock:
+            self._added(_named(stage), table, page)
         return int(keys.num_rows)
 
     def unstage_keys(

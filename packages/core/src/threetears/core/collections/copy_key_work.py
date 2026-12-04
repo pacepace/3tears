@@ -1105,12 +1105,17 @@ def _merged_of(
     whys: Sequence[tuple[str, str]],
     root: str | None,
     excluded: Any = None,
-) -> tuple[tuple[str, str, str, str] | None, Any, Any, Any, tuple[tuple[str, int, tuple[str, ...]], ...], int]:
+) -> tuple[tuple[str, str, str, str] | None, Any, Any, Any, tuple[tuple[str, int, tuple[str, ...]], ...], int, Any]:
     """a pass's rows of one table that opts in to delta files: the rows the copy holds, each epoch's file read off the
     volume in turn (the one before let go first) and applied to the keys heard at it
     (:class:`~threetears.core.collections.delta_files.HeldDeltaRows`), as L3 merged them. A key one of whose epochs
     names no file (an older writer's), or heard with no epoch that orders it, is read from L3 by key instead (a
     fallback, counted by why).
+
+    **The keys a copy-only drop removed** (``HeldDeltaRows.dropped``): a key the last file reaching it left not held by
+    a writer's copy-only clear, flagged from the files the merge reads anyway, so the copy stages it as a drop
+    (``shared_copy.DROPS``) and its apply counts the held row as let go. A key a later file writes again is not
+    flagged; nor is one read from L3 or applied as it is.
 
     :param table: the table
     :ptype table: str
@@ -1132,9 +1137,10 @@ def _merged_of(
     :ptype root: str | None
     :return: what the table waits for instead (the file, its epoch, why, and the error) or None; the rows that exist
         after the change and each one's key's position, ascending; per key, whether it is read from L3 instead; the
-        keys so read by why (their count and the files named); how many changes were applied
+        keys so read by why (their count and the files named); how many changes were applied; per key, whether a
+        copy-only drop removed it (None on a wait)
     :rtype: tuple[tuple[str, str, str, str] | None, pyarrow.Table | None, numpy.ndarray | None,
-        numpy.ndarray | None, tuple[tuple[str, int, tuple[str, ...]], ...], int]
+        numpy.ndarray | None, tuple[tuple[str, int, tuple[str, ...]], ...], int, numpy.ndarray | None]
     """
     order, positions, bounds, no_epoch = plan
     count = keys.num_rows
@@ -1176,19 +1182,19 @@ def _merged_of(
         if file is None or file[0] != name:
             file = None  # the file before is let go first: one file's Arrow held at a time
             if root is None:
-                return (name, epoch, "file_missing", ""), None, None, None, (), 0
+                return (name, epoch, "file_missing", ""), None, None, None, (), 0, None
             try:
                 file = (name, read_delta_table(Path(root) / name, table=table))
             except FileNotFoundError:
                 # NOSILENT: answered as the wait it is; the serving process counts it and logs it at WARNING
-                return (name, epoch, "file_missing", ""), None, None, None, (), 0
+                return (name, epoch, "file_missing", ""), None, None, None, (), 0, None
             except DeltaFileUnreadableError as exc:
                 # NOSILENT: answered as the wait it is, with the error; the serving process logs it at WARNING
-                return (name, epoch, "file_unreadable", str(exc)), None, None, None, (), 0
+                return (name, epoch, "file_unreadable", str(exc)), None, None, None, (), 0, None
         # the record named the key at this epoch and its file holds no change of it, nor clears a prefix of it: never
         # guessed, and never read from L3 (decision 29): the writer is asked to recreate it from the record
         if len(rows.apply(file[1], mine)):
-            return (name, epoch, "key_not_in_file", ""), None, None, None, (), 0
+            return (name, epoch, "key_not_in_file", ""), None, None, None, (), 0, None
         done[mine] = True
     file = None
     merged, at_of = rows.rows()
@@ -1196,7 +1202,9 @@ def _merged_of(
     if not keep.all():
         merged, at_of = merged.filter(pa.array(keep)), at_of[keep]
     fell_back = tuple((why, keys_read, tuple(sorted(files))) for why, (keys_read, files) in sorted(fallbacks.items()))
-    return None, merged, np.asarray(at_of, dtype=np.int64), from_l3, fell_back, rows.applied
+    # a key read from L3 or applied as it is was never merged here: its flag is the files' word on no key of it
+    dropped = rows.dropped() & ~from_l3 & ~skipped
+    return None, merged, np.asarray(at_of, dtype=np.int64), from_l3, fell_back, rows.applied, dropped
 
 
 def as_is_of(
@@ -1318,7 +1326,9 @@ def merged_job(
     whys: tuple[tuple[str, str], ...],
     root: str | None,
     excluded: bytes = b"",
-) -> tuple[tuple[str, str, str, str] | None, bytes, bytes, bytes, tuple[tuple[str, int, tuple[str, ...]], ...], int]:
+) -> tuple[
+    tuple[str, str, str, str] | None, bytes, bytes, bytes, tuple[tuple[str, int, tuple[str, ...]], ...], int, bytes
+]:
     """:func:`_merged_of`: the worker's job. The files are read here, off the volume, as the merge needs them; the keys
     ``excluded`` flags (:func:`as_is_job`'s) are neither merged nor answered.
 
@@ -1341,12 +1351,12 @@ def merged_job(
     :param root: the delta files' directory; None for none
     :ptype root: str | None
     :return: the wait or None; the rows, IPC; their positions, int64 bytes; the keys read from L3, bool bytes; the
-        fallbacks; the changes applied (each empty on a wait)
+        fallbacks; the changes applied; the keys a copy-only drop removed, bool bytes (each empty on a wait)
     :rtype: tuple[tuple[str, str, str, str] | None, bytes, bytes, bytes,
-        tuple[tuple[str, int, tuple[str, ...]], ...], int]
+        tuple[tuple[str, int, tuple[str, ...]], ...], int, bytes]
     """
     _one_cpu()
-    wait, rows, at, from_l3, fell_back, applied = _merged_of(
+    wait, rows, at, from_l3, fell_back, applied, dropped = _merged_of(
         table,
         key,
         instants,
@@ -1359,15 +1369,21 @@ def merged_job(
         _unflags(excluded),
     )
     if wait is not None:
-        return wait, b"", b"", b"", (), 0
-    return None, ipc_bytes(rows), at.tobytes(), _flags(from_l3), fell_back, applied
+        return wait, b"", b"", b"", (), 0, b""
+    return None, ipc_bytes(rows), at.tobytes(), _flags(from_l3), fell_back, applied, _flags(dropped)
 
 
 def merged_answer(
     answer: tuple[
-        tuple[str, str, str, str] | None, bytes, bytes, bytes, tuple[tuple[str, int, tuple[str, ...]], ...], int
+        tuple[str, str, str, str] | None,
+        bytes,
+        bytes,
+        bytes,
+        tuple[tuple[str, int, tuple[str, ...]], ...],
+        int,
+        bytes,
     ],
-) -> tuple[tuple[str, str, str, str] | None, Any, Any, Any, tuple[tuple[str, int, tuple[str, ...]], ...], int]:
+) -> tuple[tuple[str, str, str, str] | None, Any, Any, Any, tuple[tuple[str, int, tuple[str, ...]], ...], int, Any]:
     """:func:`merged_job`'s answer read back.
 
     :param answer: the answer
@@ -1375,10 +1391,10 @@ def merged_answer(
     :return: as :func:`_merged_of`
     :rtype: tuple
     """
-    wait, rows, at, from_l3, fell_back, applied = answer
+    wait, rows, at, from_l3, fell_back, applied, dropped = answer
     if wait is not None:
-        return wait, None, None, None, (), 0
-    return None, from_ipc(rows), _positions(at), _bools(from_l3), fell_back, applied
+        return wait, None, None, None, (), 0, None
+    return None, from_ipc(rows), _positions(at), _bools(from_l3), fell_back, applied, _bools(dropped)
 
 
 def stage_cut(key: Sequence[str], keys: Any, pairs: Any, staged: Any, left_out: Any) -> tuple[Any, Any, Any]:

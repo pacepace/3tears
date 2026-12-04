@@ -6,6 +6,29 @@ packages (bumped in lock-step).
 
 ## Unreleased
 
+### core: a copy's let-go count includes the rows a writer's copy-only drops removed
+
+**Changed** (the owner's ruling of 2026-12-03: "rows let go" means every row the copy let go, whichever mechanism did
+it): `SharedCopyBackend.let_go`, `Applied.let_go.rows` and the counter `shared_copy_let_go_rows_total{table}` now
+count, beside the rows the hooks let go, the held rows a writer's copy-only drops (`LoadDelta.copy_only_prefixes`,
+`CallerTransaction.record_copy_only_prefixes`, `WriterDrops`' `NamedDrops`) removed from the copy, each row once.
+
+- The copy's merge flags a key the last file reaching it left not held by a copy-only clear
+  (`DeltaTable.copy_prefixes`, `HeldDeltaRows.dropped()`), and the follower stages those keys as a drops page
+  (`shared_copy.DROPS`, `SharedCopyStages.stage_drops`) after the page's rows. The apply deletes them as a keys page
+  and counts the held rows it deleted for a key whose last page is a drops page. A key a later page writes again is
+  neither removed nor counted; a row a hook lets go after a drop removed it is counted once. An ordinary clear (one
+  that deleted from L3) counts nothing.
+- No read of its own: the flag comes from the files the merge reads anyway, the count from the rows the apply already
+  found deleted, one hash of the change's own keys. No L3 read, no SQL.
+- `Applied.let_go` is now set for a change whose drops removed rows even when the hooks let nothing go (its
+  `version` None then).
+- `cache.duckdb.DuckDBBackend` keeps no let-go count: it is staged the keys page alone, as before.
+
+**Consumers (reports):** nothing to call. A dashboard reading `shared_copy_let_go_rows_total` (the retention row) or
+a status reading `SharedCopyBackend.let_go` now sees the writer's copy-only drops beside the settle's let-go; once the
+LSF loader names its drops (step 4), the settle's let-go of those runs goes and the count keeps showing them.
+
 ### core: a table with a `NUMERIC` column folds under a keep rule as data
 
 **Fixed**: `FoldedTable` checked a keep rule as data (`keep_units`) against columns built from their type tags alone,
@@ -18,16 +41,16 @@ folding one did not start. The check now reads the type tags as the fold's rebui
 declares its keep rule as data names the units the load makes lose their place as copy-only drops in the load's own
 commit, and the loader names nothing itself. `threetears.core.collections.writer_drops`:
 
-- `WriterDrops(schema, *, pool, head)`: one a table (declaring `delta_keep_units` and `delta_state_scope`) and a lease
-  taken. `pool` is the pod's worker pool over its copy's store; `head` its generation source (`current(table)`, the
+- `WriterDrops(schema, *, pool, head)`: one a table (declaring `delta_keep_units` and `delta_state_scope`) and a
+  writer, kept across its own takes of the lease. `pool` is the pod's worker pool over its copy's store; `head` its generation source (`current(table)`, the
   table's newest epoch in the change log, read from NATS).
 - `await ready(copy, scopes) -> frozenset[str]`: the scopes (`scope_of(value)`, `state:GA`) whose drops can be named.
-  A writer that has just taken the lease or restarted does not know what was written before it and not yet applied by
-  its copy, so a scope is ready once its copy's mark of the table is at or past the takeover head, the copy's label
+  A writer that took the lease after another writer, or restarted, does not know what was written before it and not
+  yet applied by its copy, so a scope is ready once its copy's mark of the table is at or past the takeover head, the copy's label
   does not hold it back, and its held units are derived (no whole settle due). It then stays ready for the object's
   life. The takeover head is the log's head read once, at the first call with a scope waiting, and kept (read once
-  more after a restored log): every commit this writer did not make is at or before it, and its own later commits are
-  its note's. Judged against the live head, a state asked while the writer keeps loading others would chase a head its
+  more after a restored log): every commit this writer did not make is at or before it (the caller makes a new object
+  whenever another writer held the lease in between), and its own later commits are its note's. Judged against the live head, a state asked while the writer keeps loading others would chase a head its
   own loads move, and could be skipped for ever. A scope not ready is skipped that round, tried the next. Nothing
   blocks or waits; no time rule.
 - `await name(rows, copy) -> NamedDrops`: in one worker job, the copy's held units of exactly the groups `rows` write
@@ -56,9 +79,12 @@ units read by its key prefix from one part, the run(s) it makes lose their place
 exactly as the rule's fold lets them go.
 
 **Consumers (reports):** in step 4, the LSF county loader makes one `WriterDrops(lsf_county_projections schema,
-pool=ComputeWorkers.pool, head=<the pod's generation source>)` each time it takes the write lease, asks `ready()` only
-while holding it, and drops the object when the lease is lost: the object holds no lease itself, and its takeover head
-is right only if read after the lease is held. Each round it pins its
+pool=ComputeWorkers.pool, head=<the pod's generation source>)` at process start and keeps it across its own takes of
+the write lease, making a new one only when its lease record says another writer held the lease since its own last
+holding: its own commits are in the object's note, another writer's are not, and only those (or a restart that lost the
+note) need the catch-up wait against a head read after the lease is held. It asks `ready()` and `name()` only while
+holding the lease: the object holds no lease itself, and its takeover head is right only if read after the lease is
+held. Each round it pins its
 copy (`CopyFollower.current()`, `SharedCopyBackend.whole_settle_due` read first), asks `ready()` for the states it
 would load and loads only those; for each load it calls `name(rows, copy)` with the load's rows (constants included,
 in the copy's column types), passes the drops in `LoadDelta(copy_only_prefixes=, copy_only_scope=)`, and from

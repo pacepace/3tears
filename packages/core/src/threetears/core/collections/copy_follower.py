@@ -1085,6 +1085,18 @@ class _StagesDeltaFiles(Protocol):
         ...
 
 
+@runtime_checkable
+class _StagesCopyDrops(Protocol):
+    """a copy's backend that counts the rows a writer's copy-only drops removed as let go (``copy_stages.
+    SharedCopyStages``): the keys such a drop removed are staged as a drops page (``shared_copy.DROPS``), which its
+    apply deletes as a keys page and counts. A backend with no let-go count (``cache.duckdb.DuckDBBackend``) is staged
+    the keys page alone, as before."""
+
+    def stage_drops(self, stage: str, table: str, key: Sequence[str], keys: Any) -> int:
+        """add the keys a writer's copy-only drop removed to ``stage``, after its pages; the keys staged."""
+        ...
+
+
 @dataclass(frozen=True, slots=True)
 class _FromFiles:
     """a pass's rows of one opted-in table, merged from its epochs' files onto the copy's rows (on a thread).
@@ -1097,6 +1109,8 @@ class _FromFiles:
     :ivar as_is: the files applied as they are (``copy_key_work.as_is_of``): each one's name, as its job verified it
         (``delta_files.CheckedFile.as_plain``) and its rows; staged by name after the pass's pages, so their rows are
         the last word on their keys (whose keys pages the pass stages with every other key's)
+    :ivar dropped: per key, whether a writer's copy-only drop removed it (``HeldDeltaRows.dropped``): staged as a drops
+        page too (:class:`_StagesCopyDrops`); None for none
     """
 
     rows: Any
@@ -1105,6 +1119,7 @@ class _FromFiles:
     fallbacks: Mapping[str, tuple[int, frozenset[str]]]
     applied: int
     as_is: tuple[tuple[str, tuple[int, int, int, int, int, bytes] | None, int], ...] = ()
+    dropped: Any = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -7339,12 +7354,43 @@ class CopyFollower:
                 self._backend.stage_keys, keys_stage, table.name, table.key, chunk, rows_stage=rows_stage
             )
             await asyncio.to_thread(self._backend.stage_rows, rows_stage, table.name, rows, table.key)
+            if from_files is not None and from_files.dropped is not None:
+                await self._stage_drops(table, rows_stage, chunk, from_files.dropped[chunk_positions])
             staged[chunk_positions] = True
         if from_files is not None and from_files.as_is:
             await asyncio.to_thread(self._stage_as_is, table, rows_stage, from_files.as_is)
         if fallbacks:
             self._fell_back(table, fallbacks)
         return await self._staged_now(table, take, staged, left_out, row_scopes)
+
+    async def _stage_drops(self, table: FollowedTable, rows_stage: str, chunk: Any, flags: Any) -> None:
+        """the page's keys a writer's copy-only drop removed (``flags``, the merge's ``HeldDeltaRows.dropped``),
+        staged as a drops page after the page's rows (``shared_copy.DROPS``), for a backend that counts them
+        (:class:`_StagesCopyDrops`): its apply counts the held rows they delete as let go. A later page of the same
+        change that writes a key again (a later pass's rows) is the last word on it, so the mark never survives a
+        rewrite. The page's keys pages already delete them: a backend counting nothing is staged nothing more.
+
+        :param table: the table
+        :ptype table: FollowedTable
+        :param rows_stage: the rows' stage
+        :ptype rows_stage: str
+        :param chunk: the page's keys staged now
+        :ptype chunk: pyarrow.Table
+        :param flags: per key of ``chunk``, whether a copy-only drop removed it
+        :ptype flags: numpy.ndarray
+        :return: nothing
+        :rtype: None
+        """
+        backend = self._backend
+        if not flags.any() or not isinstance(backend, _StagesCopyDrops):
+            return
+        # a filter is a copy of the keys kept (:func:`_filtered`): the drop's keys, a few of the page's
+        dropped = (
+            _filtered(chunk, flags)
+            if chunk.num_rows < INLINE_KEYS
+            else await asyncio.to_thread(_filtered, chunk, flags)
+        )
+        await asyncio.to_thread(backend.stage_drops, rows_stage, table.name, table.key, dropped)
 
     def _stage_as_is(
         self,
@@ -7728,7 +7774,7 @@ class CopyFollower:
         # the end
         held = await self._held_arrow(table, take.keys if flags is None else take.keys.filter(pa.array(~flags)))
         keys_ipc, held_ipc, plan_bytes = await asyncio.to_thread(_merge_ipc, take.keys, held, plan)
-        wait, rows, at, from_l3, fell_back, applied = merged_answer(
+        wait, rows, at, from_l3, fell_back, applied, dropped = merged_answer(
             await self._workers.run(
                 merged_job,
                 table.name,
@@ -7763,6 +7809,7 @@ class CopyFollower:
             fallbacks=frozen({why: (count, frozenset(files)) for why, count, files in fell_back}),
             applied=applied + sum(rows for _, _, rows in as_is),
             as_is=as_is,
+            dropped=dropped if dropped is not None and dropped.any() else None,
         )
 
     async def _as_is(
