@@ -192,8 +192,10 @@ class ConversationRequestsCollection(_RequestCollectionBase):
             Column("date_settled", DATETIMETZ_TYPE, nullable=True),
             Column("date_created", DATETIMETZ_TYPE, immutable=True),
             Column("date_updated", DATETIMETZ_TYPE),
-            Column("revision", INT_TYPE),  # v002
-            Column("closers", JSONB_TYPE, immutable=True),  # v002
+            # v002 adds these two NOT NULL with a default, so rows written before it read 0 and [];
+            # the declaration carries the same defaults so it is the migrated table
+            Column("revision", INT_TYPE, server_default="0"),  # v002
+            Column("closers", JSONB_TYPE, immutable=True, server_default="'[]'::jsonb"),  # v002
             Column("closed_by", STRING_TYPE, nullable=True),  # v002
             Column("date_closed", DATETIMETZ_TYPE, nullable=True),  # v002
             Column("close_note", STRING_TYPE, nullable=True),  # v002
@@ -247,7 +249,8 @@ class RequestAnswersCollection(_RequestCollectionBase):
             Column("value", JSONB_TYPE, nullable=True, immutable=True),
             Column("text", STRING_TYPE, nullable=True, immutable=True),
             Column("date_created", DATETIMETZ_TYPE, immutable=True),
-            Column("revision", INT_TYPE, immutable=True),  # v002
+            # v002 adds it NOT NULL DEFAULT 0, so answers written before it read revision 0
+            Column("revision", INT_TYPE, immutable=True, server_default="0"),  # v002
             Column("details", JSONB_TYPE, nullable=True, immutable=True),  # v002
         ],
         on_conflict="raise",
