@@ -441,3 +441,77 @@ class MergesNone:
         :rtype: None
         """
         return None
+
+
+#: the start-from-the-volume settle test's derived table: each followed table's rows a state, and ``how`` they were
+#: derived (``change`` by a change's ``derive``, ``whole`` by the whole settle's ``derive_whole``)
+TABLE_ROWS = "table_rows"
+TABLE_ROWS_SCHEMA = pa.schema(
+    [
+        pa.field("state", pa.string()),
+        pa.field("source", pa.string()),
+        pa.field("rows", pa.int64()),
+        pa.field("how", pa.string()),
+    ]
+)
+
+
+def _table_rows(applied: AppliedTables, sources: Sequence[str], how: str) -> pa.Table:
+    pieces = []
+    for source in sources:
+        counted = applied.table(source).group_by("state").aggregate([("state", "count")])
+        pieces.append(
+            pa.table(
+                {
+                    "state": counted["state"],
+                    "source": pa.array([source] * counted.num_rows, pa.string()),
+                    "rows": pc.cast(counted["state_count"], pa.int64()),
+                    "how": pa.array([how] * counted.num_rows, pa.string()),
+                },
+                schema=TABLE_ROWS_SCHEMA,
+            )
+        )
+    return pa.concat_tables(pieces) if pieces else TABLE_ROWS_SCHEMA.empty_table()
+
+
+@dataclass(frozen=True, slots=True)
+class CountedTableRows:
+    """derives :data:`TABLE_ROWS` from ``sources`` (a ``WholeHooks``), and appends a line to the file ``path`` at each
+    run: ``derive`` at a change's settle, ``whole`` at the whole settle. The apply worker runs the hooks in its own
+    process, so the file is how a test counts them.
+
+    :ivar path: the file each run appends its line to
+    :ivar sources: the followed tables counted
+    """
+
+    path: str
+    sources: tuple[str, ...]
+
+    def _said(self, what: str) -> None:
+        with open(self.path, "a", encoding="utf-8") as said:
+            said.write(f"{what}\n")
+
+    def derive(self, applied: AppliedTables) -> Sequence[ChangePage]:
+        """every source's rows a state, marked ``change``; the run counted.
+
+        :param applied: what the change did
+        :ptype applied: AppliedTables
+        :return: one rows page
+        :rtype: Sequence[ChangePage]
+        """
+        self._said("derive")
+        return [ChangePage(ROWS, TABLE_ROWS, _table_rows(applied, self.sources, "change"))]
+
+    def derive_whole(self, applied: AppliedTables) -> DerivedPages:
+        """every source's rows a state, marked ``whole``, replacing the table whole; the run counted.
+
+        :param applied: the version read whole
+        :ptype applied: AppliedTables
+        :return: the rows, replacing the table whole
+        :rtype: DerivedPages
+        """
+        self._said("whole")
+        return DerivedPages(
+            pages=[ChangePage(ROWS, TABLE_ROWS, _table_rows(applied, self.sources, "whole"))],
+            whole=frozenset({TABLE_ROWS}),
+        )

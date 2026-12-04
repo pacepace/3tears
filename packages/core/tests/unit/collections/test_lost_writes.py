@@ -169,7 +169,67 @@ async def test_a_window_that_cannot_be_announced_keeps_the_key_for_the_next_pass
     failed = await holder.recover_pass()
     assert failed.failed == ("writer",) and failed.recovered == ()
     source.failing = False
+    clock.at += 5  # past the first wait (one beat): a failed window is tried again after it, never at once
     assert (await holder.recover_pass()).recovered == ("writer",)
+
+
+class _TwoTablesPool(_Pool):
+    """the database: both tables declared, each holding a row written as the dead writer's window began."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.declared = {STAMPED: RUNS, VERSIONED: RESULTS}
+        self.version("CA", "run1", "c1", int(_START * 1000) << 15)
+
+
+class _OneTableFailing(_Source):
+    """a recording source whose advances of ``failing_table`` fail while it is set."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.failing_table: str | None = None
+
+    async def advance_with_change(
+        self,
+        table_name: str,
+        rows: Sequence[ChangedRow] | None,
+        *,
+        keys_unknown: bool = False,
+        tenant: str | None = None,
+        prefixes: Sequence[Any] | None = None,
+        reason: str | None = None,
+    ) -> str:
+        if table_name == self.failing_table:
+            raise GenerationUnavailableError("the epoch bucket is away")
+        return await super().advance_with_change(table_name, rows, keys_unknown=keys_unknown)
+
+
+async def test_a_window_announced_in_part_waits_then_announces_only_the_tables_that_failed() -> None:
+    """Flips if a dead writer's window that failed for one table is announced again at the very next pass (no wait),
+    or if a later try announces again a table that already advanced (each such advance costs every follower
+    a re-read of the window's keys, a run deleted in it a whole reload by every copy), or if the wait never ends."""
+    nats, pool, source = FakeNatsClient(), _TwoTablesPool(), _OneTableFailing()
+    clock = _Clock()
+    writer = _backstop(nats, "writer", _Clock(), source, pool, WriteLedger(clock=clock))
+    holder = _backstop(nats, "holder", clock, source, pool, WriteLedger(clock=clock))
+    await writer.beat()
+    clock.at += _STALE + 1
+    source.failing_table = STAMPED
+
+    first = await holder.recover_pass()
+    assert first.failed == ("writer",)
+    assert [record[0] for record in source.records] == [VERSIONED]
+
+    source.failing_table = None
+    clock.at += 1  # the next pass, inside the first wait (one beat)
+    early = await holder.recover_pass()
+    assert [record[0] for record in source.records] == [VERSIONED], "tried again at once, before its wait"
+    assert early.waiting == ("writer",) and early.recovered == ()
+
+    clock.at += 5
+    done = await holder.recover_pass()
+    assert done.recovered == ("writer",)
+    assert [record[0] for record in source.records] == [VERSIONED, STAMPED], "a table that advanced was announced again"
 
 
 async def test_a_replica_that_finds_the_recovery_lease_held_does_nothing() -> None:
@@ -360,3 +420,67 @@ async def test_only_a_lost_writes_window_reaches_the_whole_changes_and_a_live_wr
     assert pool.data_reads(VERSIONED), "the dead writer's window is read"
     assert pool.data_reads(RUN_MARKERS_TABLE), "the dead writer's window's whole changes are read"
     assert _lost_writes_reloads(VERSIONED) == before + 1, "the run deleted in the window is recorded whole again"
+
+
+class _RunDeletedThenRewrittenPool(_Pool):
+    """the database: the versioned table alone declared; in the dead writer's window one of its runs deleted twice
+    (two run markers, the newer the one L3 hides by), then one of its rows written again under it."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.declared = {VERSIONED: RESULTS}
+        self.run_marker("CA", "run9", int(_START * 1000) << 15)
+        self.run_marker("CA", "run9", (int(_START * 1000) << 15) + 7)
+        self.version("CA", "run9", "c1", (int(_START * 1000) << 15) + 9)
+
+
+class _DatedSource(_Source):
+    """a recording source that records a whole change's prefixes and each prefix's delete epoch."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.whole: list[tuple[int, list[dict[str, str]] | None, list[int] | None]] = []
+
+    async def advance_with_change(
+        self,
+        table_name: str,
+        rows: Sequence[ChangedRow] | None,
+        *,
+        keys_unknown: bool = False,
+        tenant: str | None = None,
+        prefixes: Sequence[Any] | None = None,
+        reason: str | None = None,
+        run_deleted_at: Sequence[int] | None = None,
+    ) -> str:
+        token = await super().advance_with_change(table_name, rows, keys_unknown=keys_unknown)
+        if rows is None and not keys_unknown:
+            self.whole.append(
+                (
+                    len(self.records) - 1,
+                    None if prefixes is None else [dict(prefix) for prefix in prefixes],
+                    None if run_deleted_at is None else list(run_deleted_at),
+                )
+            )
+        return token
+
+
+async def test_a_dead_writer_s_run_deleted_is_recorded_dated_and_before_the_rows_written_again() -> None:
+    """Flips if a run deleted in a dead writer's window is recorded without each prefix's delete epoch (a copy of a
+    table that opts in to delta files cannot tell it from an older writer's load, so it reloads what the prefixes name
+    from the writer's next full), with an epoch other than the newest marker's (the one L3 hides rows by), or after
+    the window's rows (a copy clearing the prefix at the record's epoch would then remove a row the window wrote again
+    under it)."""
+    nats, pool, source = FakeNatsClient(), _RunDeletedThenRewrittenPool(), _DatedSource()
+    clock = _Clock()
+    writer = _backstop(nats, "writer", _Clock(), source, pool, WriteLedger(clock=clock))
+    holder = _backstop(nats, "holder", clock, source, pool, WriteLedger(clock=clock))
+    await writer.beat()
+    clock.at += _STALE + 1
+    assert (await holder.recover_pass()).recovered == ("writer",)
+
+    assert len(source.whole) == 1, "the run deleted is recorded whole, once"
+    at, prefixes, deleted_at = source.whole[0]
+    assert prefixes is not None and len(prefixes) == 1
+    assert deleted_at == [(int(_START * 1000) << 15) + 7], "each prefix's newest delete epoch"
+    rows = [index for index, (_, named, _) in enumerate(source.records) if named]
+    assert rows and all(at < index for index in rows), "the run deleted is recorded before the rows written again"

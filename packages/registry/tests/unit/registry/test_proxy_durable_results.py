@@ -32,7 +32,10 @@ from threetears.nats import (
     RESULT_ACK_TIMEOUT_SECONDS,
     IncomingMessage,
     PublishError,
+    RequestBusyError,
     RequestError,
+    RequestFailedError,
+    RequestFailureKind,
     RequestTimeoutError,
     Subject,
     Subjects,
@@ -348,6 +351,35 @@ class TestWhenTheOtherEndDoesNotPlayAlong:
         assert len(nats.request_raw_calls) == 2
         assert nats.replies[0].success is False
         assert nats.replies[0].error_code == "TOOL_RESTARTING"
+
+    @pytest.mark.asyncio
+    async def test_a_pod_whose_handler_failed_before_accepting_is_not_retried_elsewhere(self) -> None:
+        """a failure answer to the accept request is the pod's answer, never a silent endpoint: TOOL_FAILED to the
+        caller at once, no sibling asked (owner ruling 1: nothing is sent again for a failure answer).
+
+        Flips if it reads as an unacknowledged call (TOOL_UNAVAILABLE), which the failover loop resends.
+        """
+        catalog = await _registered_catalog(_LONG, pods=("pod-1", "pod-2"))
+        failed = RequestFailedError(
+            subject="ns.tools.internal.pod-1", kind=RequestFailureKind.BROKE, reference="0a1b2c3d"
+        )
+        nats = _Nats(accept=failed)
+        await _dispatch(make_proxy(catalog, namespace=_NS), nats, make_authed_request())
+
+        assert len(nats.request_raw_calls) == 1
+        assert nats.replies[0].error_code == "TOOL_FAILED"
+        assert "0a1b2c3d" in nats.replies[0].error
+
+    @pytest.mark.asyncio
+    async def test_a_busy_answer_to_the_accept_reaches_the_caller_with_no_second_pod_asked(self) -> None:
+        """busy before accepting: TOOL_NOT_READY at once, and the caller decides whether to send it again."""
+        catalog = await _registered_catalog(_LONG, pods=("pod-1", "pod-2"))
+        nats = _Nats(accept=RequestBusyError(subject="ns.tools.internal.pod-1", reference="4e5f6a7b"))
+        await _dispatch(make_proxy(catalog, namespace=_NS), nats, make_authed_request())
+
+        assert len(nats.request_raw_calls) == 1
+        assert nats.replies[0].error_code == "TOOL_NOT_READY"
+        assert "4e5f6a7b" in nats.replies[0].error
 
     @pytest.mark.asyncio
     async def test_a_pod_that_refuses_the_subject_is_not_retried_elsewhere(self) -> None:

@@ -912,21 +912,28 @@ class _Fulls:
         if current is not None and table in current.tables:
             return False
         schema = pa.schema(list(_TYPES.items()))
-        entries = {}
-        for name in (_RESULTS, _TALLIES):
-            rows = [dict(zip(_NAMES, row, strict=True)) for row in self.db.held(name)]
-            parts = tuple(
-                volume_fulls.write_full_part(
-                    self.volume,
-                    name,
-                    f"state:{state}",
-                    pa.Table.from_pylist([row for row in rows if row["state"] == state], schema=schema),
-                    f"{name}-inc:1",
+        held = {name: self.db.held(name) for name in (_RESULTS, _TALLIES)}
+
+        def published() -> None:
+            entries = {}
+            for name in (_RESULTS, _TALLIES):
+                rows = [dict(zip(_NAMES, row, strict=True)) for row in held[name]]
+                parts = tuple(
+                    volume_fulls.write_full_part(
+                        self.volume,
+                        name,
+                        f"state:{state}",
+                        pa.Table.from_pylist([row for row in rows if row["state"] == state], schema=schema),
+                        f"{name}-inc:1",
+                    )
+                    for state in sorted({row["state"] for row in rows})
                 )
-                for state in sorted({row["state"] for row in rows})
-            )
-            entries[name] = volume_fulls.FullTable(version=f"{name}-inc:1", parts=parts)
-        volume_fulls.publish_full_manifest(self.volume, term=1, tables=entries)
+                entries[name] = volume_fulls.FullTable(version=f"{name}-inc:1", parts=parts)
+            volume_fulls.publish_full_manifest(self.volume, term=1, tables=entries)
+
+        # L3 is read on the loop; the part files and manifest are written in a thread, as the writer's own process
+        # writes them, off the loop the stall guard watches
+        await asyncio.to_thread(published)
         return True
 
 

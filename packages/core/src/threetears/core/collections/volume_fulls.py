@@ -103,6 +103,7 @@ from threetears.core.collections.delta_files import (
 )
 from threetears.core.collections.generation import split_generation_token
 from threetears.core.collections.schema_backed import rail_arrow_types
+from threetears.core.collections.volume_lookup import directory_on_volume, file_on_volume, on_volume
 from threetears.core.keyed import InlineDuckDB, read_state_arrow, run_inline
 
 if TYPE_CHECKING:
@@ -584,6 +585,16 @@ class FullPart:
     part: str | None = None
     pieces: tuple[FullPiece, ...] = ()
 
+    @property
+    def cut_by_run(self) -> bool:
+        """whether the part is cut by run in its pieces: a store's layout whose every piece is a run range (a tier), so a
+        copy plans any of its runs from the manifest alone (``VolumeFulls.part_plan``), nothing read.
+
+        :return: whether it is
+        :rtype: bool
+        """
+        return self.layout in (STORE_LAYOUT, PIECES_LAYOUT) and bool(self.pieces) and all(p.tier for p in self.pieces)
+
     def own_files(self) -> tuple[str, ...]:
         """every file the part names: its own and its pieces'.
 
@@ -831,7 +842,8 @@ def _write_renamed(final: Path, write: Any) -> None:
     :raises FileExistsError: when ``final`` exists
     """
     final.parent.mkdir(parents=True, exist_ok=True)
-    if final.exists():
+    # by the volume's answer alone (volume_lookup): a volume error read as nothing there renamed over the file
+    if on_volume(final):
         raise FileExistsError(f"{final} exists; a full's files are never overwritten")
     partial = final.parent / f".{final.name}.{uuid.uuid7().hex}{_PARTIAL_SUFFIX}"
     renamed = False
@@ -1116,7 +1128,9 @@ def read_full_part(root: Path, part: FullPart) -> Any:
 def _listed_manifests(root: Path) -> list[tuple[int, int, str]]:
     """every published manifest under ``root``, as (term, seq, name), oldest first; a temporary one is not listed."""
     directory = _manifests_dir(root)
-    if not directory.is_dir():
+    # by the volume's answer alone (volume_lookup): a volume error read as no manifest at all, so a copy saw no full
+    # and a writer published one naming no previous, past a higher term's
+    if not directory_on_volume(directory):
         return []
     listed = []
     for path in directory.iterdir():
@@ -1228,11 +1242,36 @@ def deletable_full_files(
     :param pinned: the manifests live copies read now, kept with every file each names; None when they could not be
         read, which lists nothing
     :ptype pinned: Collection[str] | None
-    :return: the files, relative to ``root``
+    :return: the files, relative to ``root``; none when the volume fails a lookup (when in doubt, keep)
     :rtype: list[str]
     """
     if pinned is None:
         return []
+    try:
+        return _deletable_full_files(root, covered_deltas, pinned)
+    except OSError as error:
+        # NOSILENT: logged; nothing is listed this round (when in doubt, keep), and the next round lists again. Why
+        # not raised: every caller lists after its own publish, and a round failed past its publish is tried whole
+        log.warning(
+            "the fulls' files to delete could not be listed: the volume failed a lookup, so none is deleted this round",
+            extra={"extra_data": {"root": str(root), "error": repr(error)}},
+        )
+        return []
+
+
+def _deletable_full_files(root: Path, covered_deltas: Collection[str], pinned: Collection[str]) -> list[str]:
+    """:func:`deletable_full_files`' listing; blocking.
+
+    :param root: the delta files' root
+    :ptype root: Path
+    :param covered_deltas: as :func:`deletable_full_files`
+    :ptype covered_deltas: Collection[str]
+    :param pinned: as :func:`deletable_full_files`, read
+    :ptype pinned: Collection[str]
+    :return: the files, relative to ``root``
+    :rtype: list[str]
+    :raises OSError: when the volume fails a lookup with anything but "not there"
+    """
     current = current_full_manifest(root)
     if current is None:
         return []
@@ -1243,7 +1282,8 @@ def deletable_full_files(
     if current.previous is not None:
         held.add(current.previous)
     for name in sorted(held):
-        if (_manifests_dir(root) / name).is_file():
+        # by the volume's answer alone (volume_lookup): a volume error read as gone listed the parts a live copy reads
+        if file_on_volume(_manifests_dir(root) / name):
             kept_manifests.add(name)
             kept_files |= _read_manifest(root, name).files()
     deletable: list[str] = []
@@ -1727,39 +1767,76 @@ class VolumeFulls:
     ) -> Any | None:
         """a per-run table's runs over every part of its entry (:data:`START_PLAN_SCHEMA`), in the parts' order.
 
-        :return: the plan; None when a part's runs are not ranges of it (the table loads whole)
+        A part whose runs are not ranges of it is planned as one range of all its rows, newest and first
+        (:meth:`part_plan`'s ``whole``): that one part loads whole in the first steps, never the table. Why: one such
+        part made the whole table load whole, every run of every state, with no newest first and no back fill.
+
+        :return: the plan; None only for an entry with no part planned (never, today: kept for the caller's contract)
         :raises FileNotFoundError: when a part is not on the volume
         """
+        began = time.monotonic()
         plans: list[Any] = []  # function-local: a plan a part (a state), never a row
         for part in entry.parts:
-            found = await self.part_plan(table, part, part_runs)
+            found = await self.part_plan(table, part, part_runs, whole=True)
             if found is None:
-                log.warning(
-                    "a per-run table's part does not hold each run as one range; it loads whole",
-                    extra={"extra_data": {"table": table.name, "part": part.file}},
-                )
                 return None
             plans.append(found)
-        return pa.concat_tables(plans) if plans else START_PLAN_SCHEMA.empty_table()
+        plan = pa.concat_tables(plans) if plans else START_PLAN_SCHEMA.empty_table()
+        # WHY (cobalt prod 2026-12-03): lsf_projections' plan was inferred at 57 s, no line marking its end
+        log.info(
+            "a start planned a per-run table's runs",
+            extra={
+                "extra_data": {
+                    "table": table.name,
+                    "parts": len(entry.parts),
+                    "runs": plan.num_rows,
+                    "seconds": round(time.monotonic() - began, 3),
+                }
+            },
+        )
+        return plan
 
     async def part_plan(
         self,
         table: FollowedTable,
         part: FullPart,
         part_runs: Callable[[FollowedTable, FullPart, Path], Awaitable[Any]],
+        *,
+        whole: bool = False,
     ) -> Any | None:
         """one part's runs as a start's plan (:data:`START_PLAN_SCHEMA`), found in the copy's worker (``part_runs``).
 
-        :return: its plan; None when its runs are not ranges of it
+        :param whole: a part whose runs are not ranges of it is planned as one range of all its rows, newest, its time
+            past every run's so it loads first (:meth:`start_plan`, the one caller, which asks it for every part; a
+            back fill's replan plans a swept state's part through :meth:`start_plan` too); False answers None for it
+        :ptype whole: bool
+        :return: its plan; None when its runs are not ranges of it and not ``whole``
         :raises FileNotFoundError: when it is not on the volume
         """
-        if part.layout in (STORE_LAYOUT, PIECES_LAYOUT) and part.pieces and all(piece.tier for piece in part.pieces):
+        if part.cut_by_run:
             return await asyncio.to_thread(self._pieces_plan, part)
         path = self.root / part.file
         size = (await asyncio.to_thread(path.stat)).st_size
         checked, runs = await part_runs(table, part, path)
         if runs is None:
-            return None
+            if not whole:
+                return None
+            # NOSILENT: said, and the part planned whole: its rows are every run's, so every key's newest row with them
+            log.warning(
+                "a per-run table's part does not hold each run as one range; that part loads whole, first, the rest "
+                "of the table newest first",
+                extra={"extra_data": {"table": table.name, "part": part.file, "rows": part.rows}},
+            )
+            # one range of every row: a run no run is (-1), at a time past every run's, so it sorts first
+            runs = pa.table(
+                {
+                    "run": pa.array([-1], pa.int64()),
+                    "at": pa.array([np.inf], pa.float64()),
+                    "start": pa.array([0], pa.int64()),
+                    "length": pa.array([part.rows], pa.int64()),
+                    "newest": pa.array([True], pa.bool_()),
+                }
+            )
         count = runs.num_rows
         return pa.Table.from_arrays(
             [

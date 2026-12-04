@@ -5,7 +5,8 @@ its SQL again (the no-whole-reads rule, :mod:`threetears.enforcement.no_whole_re
 as keyed by construction, judged by the key it names):
 
 - **a keyed read** by a batch of keys or key prefixes, chunked: :func:`read_keyed`, :func:`read_keyed_arrow`
-  (:class:`KeyBatch`, ``by`` pins a tenant or scope; :class:`AnyOf` is a set filter); one key's rows, its first
+  (:class:`KeyBatch`, its key columns or a :class:`Pin` of an expression an index holds; ``by`` pins a tenant or
+  scope; :class:`AnyOf` is a set filter); one key's rows, its first
   row or that row's column, bound as a hand-written ``WHERE a = $1`` binds it: :func:`read_by`, :func:`read_row`,
   :func:`read_value`;
 - **a listing's page**: a bound prefix, a closed sort, an opaque cursor, a ``LIMIT``, visibility as a keyed
@@ -13,7 +14,9 @@ as keyed by construction, judged by the key it names):
   :func:`keyset_page` (:class:`Sort`, :func:`exists_keyed`, :class:`Fragment`); its joined rows by a keyed read of
   the values the page holds: :func:`read_joined`; a point read with joins, as a read and a keyed batch a joined
   table: :func:`read_by_joined` (:class:`Joined`); a chain of links within a table, one statement:
-  :func:`read_link_chain`; every row of a prefix as ``COPY`` CSV text: :func:`copy_keyed`. An
+  :func:`read_link_chain`; every row of a prefix as ``COPY`` CSV text: :func:`copy_keyed`; the rows a
+  :class:`KeyBatch` names (its columns Arrow arrays, one text a column a statement) as ``COPY`` CSV text:
+  :func:`copy_keyed_batch`. An
   internal drain of
   every row a prefix names, a page a statement, from a saved place: :func:`threetears.core.keyset.keyset_pages`
   (``after=``);
@@ -135,6 +138,7 @@ from threetears.core.keyed.rows import (
     KeyTooWide,
     declared_key,
     any_rows,
+    copy_keyed_batch,
     key_batch_for,
     read_joined,
     read_keyed,
@@ -264,6 +268,7 @@ __all__ = [
     "probe_access",
     "apply_stage",
     "copy_keyed",
+    "copy_keyed_batch",
     "count_at_most",
     "counts_by",
     "counts_by_relations",
