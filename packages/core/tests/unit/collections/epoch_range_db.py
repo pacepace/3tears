@@ -17,7 +17,7 @@ import duckdb
 from threetears.core.collections.owed_holds import OWED_FILES_TABLE
 from threetears.core.collections.schema_backed import BIGINT_TYPE, STRING_TYPE, Column, TableSchema
 from threetears.core.ddl.row_epoch import ROW_STAMPED, row_versions
-from threetears.core.ddl.run_markers import RUN_MARKERS_TABLE
+from threetears.core.ddl.run_markers import RUN_MARKERS_TABLE, TABLE_RESET_SCOPE
 from threetears.core.eviction import Declared, Policy
 from threetears.core.keyed import ThreadedDuckDB
 from threetears.core.tenancy import TENANT_BY_SCHEMA
@@ -28,6 +28,9 @@ VERSIONED: Final = "range_results"
 STAMPED: Final = "range_runs"
 EPOCHS: Final = "range_epochs"
 SCOPE: Final = "join_state_code"
+#: a nullable text column of the versioned table, in no key: the tenant column of a column-tenancy declaration of it,
+#: whose ``NULL`` rows are no one tenant's (``record_tenant``: ``_all``), which a key column never is
+REGION: Final = "region"
 
 #: the versioned table a consumer declares: its key, its scope, the scope epochs table naming its states
 RESULTS: Final = TableSchema(
@@ -78,6 +81,11 @@ class RangeDb:
 
     def __init__(self) -> None:
         self._conn = duckdb.connect()
+        # PostgreSQL's spelling of a column-tenancy row's digest (tenancy.column_tenant_sql: ``encode(sha256(
+        # convert_to(v, 'UTF8')), 'hex')``), which DuckDB lacks: its sha256 already answers the hex text of the UTF-8
+        # bytes, so the two are the identity here and a row's tenant reads as on PostgreSQL, digest and all
+        self._conn.execute("CREATE MACRO convert_to(text, encoding) AS text")
+        self._conn.execute("CREATE MACRO encode(digest, format) AS digest")
         self._db = ThreadedDuckDB(self._conn)
         self.sent: list[tuple[str, tuple[Any, ...]]] = []
         self.declared: dict[str, TableSchema] = {VERSIONED: RESULTS, STAMPED: RUNS}
@@ -97,7 +105,7 @@ class RangeDb:
         self._conn.execute(f"CREATE SCHEMA {schema}")
         self._conn.execute(
             f"CREATE TABLE {schema}.{VERSIONED} ({SCOPE} TEXT, run_id TEXT, candidate TEXT, votes BIGINT, "
-            "epoch BIGINT NOT NULL, gone BOOLEAN NOT NULL DEFAULT false)"
+            f"epoch BIGINT NOT NULL, gone BOOLEAN NOT NULL DEFAULT false, {REGION} TEXT)"
         )
         self._conn.execute(
             f"CREATE TABLE {schema}.{STAMPED} ({SCOPE} TEXT, run_id TEXT, rows BIGINT, epoch BIGINT NOT NULL, "
@@ -115,7 +123,15 @@ class RangeDb:
         self.schemas.append(schema)
 
     def version(
-        self, state: str, run: str, candidate: str, epoch: int, *, gone: bool = False, schema: str = SCHEMA
+        self,
+        state: str,
+        run: str,
+        candidate: str,
+        epoch: int,
+        *,
+        gone: bool = False,
+        schema: str = SCHEMA,
+        region: str | None = None,
     ) -> None:
         """a version of the versioned table, its scope touched at its epoch.
 
@@ -131,11 +147,14 @@ class RangeDb:
         :ptype gone: bool
         :param schema: the schema holding it
         :ptype schema: str
+        :param region: its :data:`REGION`, ``NULL`` when not named
+        :ptype region: str | None
         :return: nothing
         :rtype: None
         """
         self._conn.execute(
-            f"INSERT INTO {schema}.{VERSIONED} VALUES (?, ?, ?, 1, ?, ?)", [state, run, candidate, epoch, gone]
+            f"INSERT INTO {schema}.{VERSIONED} VALUES (?, ?, ?, 1, ?, ?, ?)",
+            [state, run, candidate, epoch, gone, region],
         )
         self.touch(f"state:{state}", epoch, schema=schema)
 
@@ -157,7 +176,7 @@ class RangeDb:
         :rtype: None
         """
         self._conn.execute(
-            f"INSERT INTO {schema}.{VERSIONED} SELECT ?, ?, 'c' || i::text, 1, ?, false FROM range(?) AS r(i)",
+            f"INSERT INTO {schema}.{VERSIONED} SELECT ?, ?, 'c' || i::text, 1, ?, false, NULL FROM range(?) AS r(i)",
             [state, run, epoch, count],
         )
         self.touch(f"state:{state}", epoch, schema=schema)
@@ -219,6 +238,24 @@ class RangeDb:
             [VERSIONED, state, f"{state}\x1f{run}", epoch],
         )
         self.touch(f"state:{state}", epoch, schema=schema)
+
+    def reset_marker(self, epoch: int, *, table: str = VERSIONED, schema: str = SCHEMA) -> None:
+        """``table`` reset at ``epoch``: its reset marker, the row ``table_reset_marker_sql`` writes before the reset's
+        ``TRUNCATE`` (scope :data:`~threetears.core.ddl.run_markers.TABLE_RESET_SCOPE`, an empty prefix: the whole
+        table), which ``table_resets`` reads by the run-marker table's key. No scope is touched: a reset names none.
+
+        :param epoch: the reset's stamp
+        :ptype epoch: int
+        :param table: the table reset
+        :ptype table: str
+        :param schema: the schema holding it
+        :ptype schema: str
+        :return: nothing
+        :rtype: None
+        """
+        self._conn.execute(
+            f"INSERT INTO {schema}.{RUN_MARKERS_TABLE} VALUES (?, ?, '', ?)", [table, TABLE_RESET_SCOPE, epoch]
+        )
 
     def data_reads(self, table: str) -> list[tuple[str, tuple[Any, ...]]]:
         """the statements sent that read ``table``.

@@ -197,7 +197,6 @@ from threetears.core.collections.delta_files import (
     DeltaFileUnreadableError,
     TableDelta,
     _first_written,
-    _write_keys_file,
     _key_texts,
     _text_column,
     _under_prefix_table,
@@ -209,6 +208,7 @@ from threetears.core.collections.delta_files import (
     read_delta_file_keys,
     read_delta_table,
     write_delta_file,
+    write_keys_file,
     write_table_file,
 )
 from threetears.core.collections.delta_fold import _typed_texts
@@ -1454,7 +1454,7 @@ class DeltaRecreator:
                 keys = pa.table({column: pa.array([], pa.string()) for column in table.key})
         written = (
             await asyncio.to_thread(
-                _write_keys_file,
+                write_keys_file,
                 root,
                 table.name,
                 key_types,
