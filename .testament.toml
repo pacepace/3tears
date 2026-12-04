@@ -121,6 +121,12 @@ adapter = "pytest"
 command = ["uv", "run", "--frozen", "pytest", "-m", "loop_timing and not integration and not docker and not secrets"]
 default_selection = ["packages/", "tests/"]
 exclusive = true
+# `docker-heavy`: the capacity label the pool's big machines declare. The suite holds
+# test_copy_start_prod_shape.py, which builds a start at cobalt prod's shape and refuses under 12 GiB free. On
+# markpace-mbp (no such label; its Docker had 6.0 to 6.6 GiB free) it refused 10 runs of 10, 2026-12-03 to 12-04; on
+# brooks-14th-mbp and brooks-nas (both labelled) it passed 7 of 7. With no labelled quiet runner the suite ends
+# unavailable, as above, never a pass.
+requires = ["docker-heavy"]
 
 [suites.loop_timing.areas]
 evals = ["packages/evals/**"]
