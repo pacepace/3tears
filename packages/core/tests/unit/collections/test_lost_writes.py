@@ -259,7 +259,7 @@ async def test_a_window_s_rows_handed_in_are_recorded_and_l3_s_rows_are_not_read
     since, until = _at(_START - 1), _at(_START + 1)
 
     done = await announce_window(
-        pool,  # type: ignore[arg-type]
+        pool,
         generation_source=source,
         notes_schema="platform",
         since=since,
