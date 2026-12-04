@@ -734,6 +734,8 @@ module = [
     "threetears.core.change_note_fold_job",
     # and Arrow rows matched by a key in Arrow's hash kernels (never Acero)
     "threetears.core.arrow_keys",
+    # and a few values or rows read out of Arrow as Python, capped (pyarrow named for the type checker alone)
+    "threetears.core.few_values",
     # and quiet-time cleanup's work-out of what a page of versions supersedes (Arrow's group-by and join)
     "threetears.core.collections.quiet_cleanup",
     "threetears.agent.tools.document",
@@ -816,6 +818,7 @@ module = [
     "packages.core.tests.unit.shared_arrow.test_shared_arrow_publish_cost",
     "packages.core.tests.unit.shared_arrow.test_shared_arrow_status",
     "packages.core.tests.unit.test_arrow_keys",
+    "packages.core.tests.unit.test_few_values",
     "packages.core.tests.unit.test_keyed_changed",
     "packages.core.tests.unit.test_keyed_helpers",
     "packages.core.tests.unit.test_keyed_binding",
