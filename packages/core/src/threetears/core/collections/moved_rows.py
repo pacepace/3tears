@@ -49,7 +49,7 @@ range's keys give it, and one that names neither goes to every cut of the table,
 (:attr:`CutTableRows.cleared`, lent). A prefix is said in the file-set table's key or not at all: a prefix whose
 columns are not a leading slice of the file-set key, or that names a key column the copy holds as text compared by
 value (``CopyAt.casts``: its rows' spelling is the copy's canonical one, which the prefix's text need not be), makes
-the table one that cannot advance (:data:`PREFIX_UNSAYABLE`), never widened or narrowed.
+the table one that cannot advance (:attr:`RowsReason.PREFIX_UNSAYABLE`), never widened or narrowed.
 
 **Where it runs:** one job in a worker process (a ``SharedArrowPool``), every table of the cut in it; the rows and
 deletes are in the job's result as shared Arrow, so the file-set writer takes them with no further copy.
@@ -75,12 +75,14 @@ from threetears.core.collections.shared_copy import (
     KeyedAnswer,
     KeyedRead,
     KeyedReads,
+    KeyedRefusal,
     KeyedStep,
     file_name,
     keyed_reads_job,
+    keyed_refusal,
     recorded_rule,
 )
-from threetears.core.frozen_state import EMPTY, frozen
+from threetears.core.frozen_state import EMPTY
 from threetears.core.shared_arrow import JobContext, MappedSegment, SegmentTables, version_files
 from threetears.interfaces.errors import sendable_error
 from threetears.observe import get_logger
@@ -94,14 +96,16 @@ from threetears.core.collections.moved_keys import (
     KeysVerdict,
     MovedKeys,
     MovedTable,
+    UnknownReason,
     clears_of_cut,
 )
 
 __all__ = [
-    "PREFIX_UNSAYABLE",
+    "CannotAdvanceReason",
     "CopyAt",
     "CutTableRows",
     "MovedRows",
+    "RowsReason",
     "RowsVerdict",
     "TableCounts",
     "cut_rows_job",
@@ -121,32 +125,32 @@ _UPSERTS: Final = "u"
 _DELETES: Final = "d"
 #: the row numbers a trim keeps each key's first row by: function-local to :func:`_first_of_each`
 _ROW_NUMBER: Final = "_row"
-#: why a table cannot advance when a prefix its change cleared cannot be said exactly in the file-set table's key (the
-#: reason's head, as a refusal's error type heads its: ``UpdateCosts.cannot_advance`` counts by it)
-PREFIX_UNSAYABLE: Final = "prefix_unsayable"
 
-#: why a table whose keys are known cannot advance, as :data:`_CANNOT_ADVANCE` labels it: the first word of
-#: :attr:`CutTableRows.why`, a cleared prefix the file-set key cannot say (:data:`PREFIX_UNSAYABLE`) or the keyed read's
-#: refusal by its error's name (:func:`_refusal`); any other is ``other``, so the label holds this set alone
-_CANNOT_ADVANCE_REASONS: Final = frozen(
-    {
-        PREFIX_UNSAYABLE: PREFIX_UNSAYABLE,
-        "PartNotInKeyOrderError": "part_not_in_key_order",
-        "MisshapenTableError": "misshapen_table",
-        "_UnrecordedRuleError": "unrecorded_rule",
-        "KeyPrefixError": "key_prefix",
-    }
-)
 
-#: each table of a cut whose moved keys are known and that still cannot advance, by table and reason
-#: (:data:`_CANNOT_ADVANCE_REASONS`): the copy refused its keyed read, or a prefix its change cleared cannot be said in
+class RowsReason(StrEnum):
+    """why a table whose moved keys are known cannot advance, found before the copy is read (beside the copy's
+    refusals, ``shared_copy.KeyedRefusal``)."""
+
+    #: a prefix its change cleared cannot be said exactly in the file-set table's key (:func:`_unsayable`)
+    PREFIX_UNSAYABLE = "prefix_unsayable"
+
+
+#: why a table cannot advance by its keys (:attr:`CutTableRows.reason`), typed where it is decided: its moved keys are
+#: unknown (``moved_keys.UnknownReason``), the copy refused its keyed read (``shared_copy.KeyedRefusal``, by the
+#: refusal's type), or a cleared prefix the file-set key cannot say (:class:`RowsReason`). What every count and label
+#: of such a table is by; its text (:attr:`CutTableRows.why`) is for the log alone
+type CannotAdvanceReason = UnknownReason | KeyedRefusal | RowsReason
+
+#: each table of a cut whose moved keys are known and that still cannot advance, by table and reason (the
+#: ``KeyedRefusal`` or :class:`RowsReason` of :attr:`CutTableRows.reason`): the copy refused its keyed read, or a prefix its change cleared cannot be said in
 #: its file-set key. Nothing is written for it or in its place; the next pass reads the same keys again. Counted where
 #: :func:`_answer` decides it, in the serving process (a table whose keys are unknown is ``moved_keys_unknown_total``)
 _CANNOT_ADVANCE = counter(
     "moved_rows_cannot_advance_total",
     description="tables of a file-set cut whose moved keys are known and that cannot advance, by table and reason "
     "(part_not_in_key_order, misshapen_table, unrecorded_rule, key_prefix: the copy refused the keyed read; "
-    "prefix_unsayable: a cleared prefix the file-set key cannot say); nothing is written in its place",
+    "prefix_unsayable: a cleared prefix the file-set key cannot say; lookup, unrecognised: any other refusal); nothing "
+    "is written in its place",
     label_names=("table", "reason"),
 )
 #: the SQL type of a key column held as text that the copy stores as a canonical instant (3tears ``_compared``)
@@ -243,8 +247,9 @@ class CutTableRows:
 
     :ivar table: the table
     :ivar verdict: a delta, or it cannot advance by its keys
-    :ivar why: why it cannot advance: the moved keys' own reason (``MovedTable.why``), or the keyed read's refusal
-        (``PartNotInKeyOrderError: ...``, ``MisshapenTableError: ...``); None for a delta
+    :ivar why: why it cannot advance, as text for the log: the moved keys' own (``MovedTable.why``), the keyed read's
+        refusal (``PartNotInKeyOrderError: ...``, ``MisshapenTableError: ...``) or the prefix it cannot say; None for a
+        delta. Never read for the reason: that is :attr:`reason`
     :ivar moved: the table's moved keys as they were given (untouched)
     :ivar upserts: the rows the copy holds of the cut's moved keys, in the file-set table's schema; None for none
     :ivar deletes: the cut's moved keys the copy does not hold in the cut, the key columns alone; None for none
@@ -258,6 +263,10 @@ class CutTableRows:
         each shape's prefixes lent where the moved keys' job wrote them, the empty prefix a table of no column; none
         when the table cannot advance
     :ivar prefixes_cleared: the prefixes :attr:`cleared` holds (the groups' counts; the empty prefix one)
+    :ivar reason: why it cannot advance, typed where it is decided (:data:`CannotAdvanceReason`): the moved keys'
+        ``MovedTable.reason``, the refusal's ``KeyedRefusal``, or :attr:`RowsReason.PREFIX_UNSAYABLE`. Set exactly when
+        :attr:`verdict` is cannot-advance
+    :raises ValueError: when :attr:`reason` is set for a delta, or missing for a table that cannot advance
     """
 
     table: str
@@ -271,6 +280,17 @@ class CutTableRows:
     counts: TableCounts
     cleared: tuple[SegmentRows | pa.Table, ...] = ()
     prefixes_cleared: int = 0
+    reason: CannotAdvanceReason | None = None
+
+    def __post_init__(self) -> None:
+        """refuse a reason that does not match the verdict: a table that cannot advance always carries its typed reason.
+
+        :return: nothing
+        :rtype: None
+        :raises ValueError: when :attr:`reason` is set for a delta, or missing for a table that cannot advance
+        """
+        if (self.reason is None) != (self.verdict is RowsVerdict.DELTA):
+            raise ValueError(f"{self.table}: {self.verdict.value} with reason {self.reason!r}")
 
 
 @dataclass(frozen=True, slots=True)
@@ -428,7 +448,8 @@ class _TablePlan:
 class _TableDone:
     """one table's lookup done.
 
-    :ivar refused: the keyed read's refusal; None when read
+    :ivar refused: the keyed read's refusal, as text for the log; None when read
+    :ivar refusal: :attr:`refused`'s reason, by the error's type (``shared_copy.keyed_refusal``); None when read
     :ivar counts: what it cost
     :ivar upserts: its upserts' name in the job's result; None for none
     :ivar deletes: its deletes' name in the job's result; None for none
@@ -438,6 +459,7 @@ class _TableDone:
     counts: TableCounts
     upserts: str | None = None
     deletes: str | None = None
+    refusal: KeyedRefusal | None = None
 
 
 # -- the worker's half: the cut's trim, run as the keyed read's step --------------------------------------------------
@@ -685,7 +707,8 @@ def _unsayable(
         return None
     # the reason's text alone: the prefixes as their rows say them (a few, made into the string here and dropped)
     named = [prefix for table in said if table is not None for prefix in table.to_pylist()]
-    return f"{PREFIX_UNSAYABLE}: {definition.table} cleared prefixes {named}, {why} its file-set key {list(key)}"
+    unsayable = RowsReason.PREFIX_UNSAYABLE.value
+    return f"{unsayable}: {definition.table} cleared prefixes {named}, {why} its file-set key {list(key)}"
 
 
 def _cleared(clears: _CutClears | None, segment: MappedSegment | None) -> tuple[SegmentRows | pa.Table, ...]:
@@ -801,7 +824,9 @@ async def _looked_up(
         mine = [answers[read] for read in plan.reads]
         refused = next((each.refused for each in mine if each.refused is not None), None)
         if refused is not None:
-            by_table[plan.table] = _TableDone(refused=_refusal(refused), counts=TableCounts())
+            by_table[plan.table] = _TableDone(
+                refused=_refusal(refused), counts=TableCounts(), refusal=keyed_refusal(refused)
+            )
             continue
         upserts, deletes = f"{plan.named}{_UPSERTS}", f"{plan.named}{_DELETES}"
         found = held[upserts].num_rows if upserts in held else 0
@@ -912,17 +937,20 @@ def _answer(
     clears, (said, every_cut), unsayable = taken
     done, segment = read
     refused = None if done is None else done.refused
-    stuck = held.verdict is KeysVerdict.UNKNOWN or unsayable is not None or refused is not None
+    reason: CannotAdvanceReason | None = held.reason
+    if reason is None and unsayable is not None:
+        reason = RowsReason.PREFIX_UNSAYABLE
+    elif reason is None and done is not None and done.refusal is not None:
+        reason = done.refusal
     why = held.why if held.verdict is KeysVerdict.UNKNOWN else (unsayable or refused)
     named: pa.Table | None = None
     unsplit: pa.Table | None = None
     cleared: tuple[SegmentRows | pa.Table, ...] = ()
     count = 0
     upserts = deletes = None
-    if stuck:
+    if reason is not None:
         if held.verdict is KeysVerdict.KNOWN:
-            reason = _CANNOT_ADVANCE_REASONS.get((why or "").partition(":")[0], "other")
-            _CANNOT_ADVANCE.labels(table=definition.table, reason=reason).inc()
+            _CANNOT_ADVANCE.labels(table=definition.table, reason=reason.value).inc()
             log.warning(
                 "file-set delta: a table cannot advance by its keys (the keyed read refused it, or a prefix its change "
                 "cleared cannot be said in its file-set key); nothing is written",
@@ -937,7 +965,7 @@ def _answer(
             deletes = None if done.deletes is None else SegmentRows(segment, done.deletes)
     return CutTableRows(
         table=definition.table,
-        verdict=RowsVerdict.CANNOT_ADVANCE if stuck else RowsVerdict.DELTA,
+        verdict=RowsVerdict.DELTA if reason is None else RowsVerdict.CANNOT_ADVANCE,
         why=why,
         moved=held,
         upserts=upserts,
@@ -947,4 +975,5 @@ def _answer(
         counts=TableCounts() if done is None else done.counts,
         cleared=cleared,
         prefixes_cleared=count,
+        reason=reason,
     )

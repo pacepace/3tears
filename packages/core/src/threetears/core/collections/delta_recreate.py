@@ -11,7 +11,7 @@ key, once, and writes the file back under the same name (``docs/design-pod-delta
 (:data:`~threetears.nats.DELTA_FILES_FORWARD_FAMILY`, the one spelling the NATS grant names too), keyed by the
 deployment's own key (the write lease's): ``{ns}.forward.{sha256(delta-files)}.{sha256(key)}``. Its body is JSON
 ``{"table": ..., "file": ..., "epoch": ...}`` (:class:`_Request`); the reply is one word
-(:class:`_Outcome`). Only the lease holder serves the subject (:func:`serving_recreates`, entered under the
+(:class:`RecreateOutcome`). Only the lease holder serves the subject (:func:`serving_recreates`, entered under the
 lease beside :class:`~threetears.core.collections.delta_fold.DeltaFolds`), so a replica that is not the writer never
 answers; with no writer, the copy hears ``no_writer`` and asks again later (:class:`DeltaRecreateRequester`).
 
@@ -180,7 +180,6 @@ from collections.abc import AsyncIterator, Callable, Mapping, Sequence
 from contextlib import aclosing, asynccontextmanager
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
-from enum import StrEnum
 from pathlib import Path
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Any, Final, Protocol, runtime_checkable
@@ -216,6 +215,7 @@ from threetears.core.collections.delta_list import DeltaListEntry, delta_list_en
 from threetears.core.collections.epoch_change import OWED_CLEARED, RESET_REASON, EpochChange, names_file_after
 from threetears.core.collections.generation import split_generation_token
 from threetears.core.collections.quiet_cleanup import ChangeLogStateReading, log_window_floor
+from threetears.core.collections.recreate_answers import ANSWER_SEPARATOR, RecreateOutcome
 from threetears.core.exceptions import GenerationUnavailableError
 from threetears.core.collections.epoch_reads import epoch_range
 from threetears.core.collections.noted_keys import NotedKeysPage, NotedKeysReader, noted_key_pages
@@ -342,41 +342,6 @@ class _Heads(Protocol):
         :rtype: str
         """
         ...
-
-
-class _Outcome(StrEnum):
-    """the writer's answer to a recreate request (the copy's :class:`~threetears.core.collections.copy_follower.
-    FileRecreate` answer).
-    """
-
-    #: the file was written again under its name, from L3
-    RECREATED = "recreated"
-    #: the file reads whole: nothing written
-    PRESENT = "present"
-    #: a commit too big to list: the table is handed to decision 28's recovery, whose full the copy waits for
-    RECOVERING = "recovering"
-    #: no lease holder answered (copy side only): asked again
-    NO_WRITER = "no_writer"
-    #: the writer's recreation raised, or the request was refused (copy side only): asked again
-    FAILED = "failed"
-    #: a load's intent record whose loading writer may still be loading: nothing written, asked again
-    PENDING = "pending"
-    #: a load's intent record a later record of the table names the same file in: that record alone applies it
-    SUPERSEDED = "superseded"
-    #: the file is gone and the current full covers it by its name (decisions 53 and 54: a fold that deletes took it
-    #: once every copy known was past it): never written again from L3; the copy takes that change from the full
-    COVERED = "covered"
-    #: a reader's ask for a named file (:meth:`DeltaRecreateRequester.named_file`) whose epoch's record the log no
-    #: longer holds (past its retention, or lost): nothing written, and no recovery of the table started for it
-    RECORD_NOT_IN_LOG = "record_not_in_log"
-    #: a reader's ask for a named file whose commit lists no keys (a commit too big to list, or a failed load's
-    #: request whose file is gone): its keys were only in the file, so it cannot be rebuilt by key; nothing written,
-    #: and no recovery of the table started for it (a copy's ask starts decision 28's)
-    KEYS_NOT_LISTED = "keys_not_listed"
-    #: a reader's named ask for a file whose record has left the log, whose list entry names no bracket to read its
-    #: rows back by (module docstring, "Past the log"): a writer built before ``s_max`` appended it, or no epoch-range
-    #: reader is wired, or the table carries no row epoch. Nothing written, and no recovery of the table started
-    NO_BRACKET = "no_bracket"
 
 
 #: recreations by the writer, by table and outcome (``recreated``, ``present``, ``recovering``, ``refused``, ``failed``)
@@ -736,7 +701,7 @@ class DeltaRecreator:
         #: each file being recreated, onto its one recreation: a request for it meanwhile waits for that one. A
         #: read-only snapshot replaced whole on the loop: a request adds its file's flight, and the flight removes
         #: itself as it ends (:meth:`_recreate_once`), so each entry has one holder
-        self._flight: Mapping[str, asyncio.Task[_Outcome]] = MappingProxyType({})
+        self._flight: Mapping[str, asyncio.Task[RecreateOutcome]] = MappingProxyType({})
 
     async def answer(self, payload: bytes) -> bytes:
         """the forward handler: a request's body in, the outcome's word out.
@@ -775,7 +740,7 @@ class DeltaRecreator:
                 else f"{table}: no fold is wired to rebuild a missing full"
             )
         owed = await self._fulls.full_owed(table)
-        outcome = _Outcome.RECOVERING if owed else _Outcome.PRESENT
+        outcome = RecreateOutcome.RECOVERING if owed else RecreateOutcome.PRESENT
         _FULL_ASKS.labels(table=table, outcome=outcome.value).inc()
         progress = self._fulls.rebuilding if owed and isinstance(self._fulls, _RebuildProgress) else None
         if owed:
@@ -806,13 +771,13 @@ class DeltaRecreator:
         folds = self._folds if isinstance(self._folds, _StatesFolds) else self._recovery
         if table not in self._tables or not isinstance(folds, _StatesFolds) or not folds.fold_states(table, states):
             return await self.full(table)
-        _FULL_ASKS.labels(table=table, outcome=_Outcome.RECOVERING.value).inc()
+        _FULL_ASKS.labels(table=table, outcome=RecreateOutcome.RECOVERING.value).inc()
         log.warning(
             "a copy past its held cap asked for some states of a table: the writer's fold folds them now and marks "
             "their parts current, with no L3 read",
             extra={"extra_data": {"table": table, "states": len(states), "at": at}},
         )
-        return _Outcome.RECOVERING.value
+        return RecreateOutcome.RECOVERING.value
 
     async def recreate(self, table: str, file: str, epoch: str) -> str:
         """recreate one epoch's file once: a request for it while it is being recreated waits for that recreation.
@@ -891,7 +856,7 @@ class DeltaRecreator:
         # shielded: a copy whose request is cancelled (its timeout) does not cancel the recreation the others wait for
         return (await asyncio.shield(flight)).value
 
-    async def _recreate_once(self, request: _Request, flown: str) -> _Outcome:
+    async def _recreate_once(self, request: _Request, flown: str) -> RecreateOutcome:
         try:
             outcome = await self._recreate(request)
         except _RefusedError:
@@ -910,7 +875,7 @@ class DeltaRecreator:
         _RECREATIONS.labels(table=request.table, outcome=outcome.value).inc()
         return outcome
 
-    async def _recreate(self, request: _Request) -> _Outcome:
+    async def _recreate(self, request: _Request) -> RecreateOutcome:
         table = self._tables.get(request.table)
         if table is None:
             raise _RefusedError(f"{request.table}: not a table whose delta files this writer recreates")
@@ -954,13 +919,13 @@ class DeltaRecreator:
                     "a copy asked for a delta file the current full covers: answered covered, nothing read from L3",
                     extra={"extra_data": {"table": table.name, "epoch": request.epoch, "file": request.file}},
                 )
-                return _Outcome.COVERED
+                return RecreateOutcome.COVERED
             why = "file_missing"  # NOSILENT: recreated below, logged at WARNING
         except DeltaFileUnreadableError as exc:
             why = f"file_unreadable: {exc}"
         else:
             if not lacking:
-                return _Outcome.PRESENT
+                return RecreateOutcome.PRESENT
             # it reads, and holds no change of a key its record names: a copy cannot apply that key from it
             why = f"key_not_in_file: {lacking} of the record's keys"
         if run.keys_unknown:
@@ -997,9 +962,9 @@ class DeltaRecreator:
                 }
             },
         )
-        return _Outcome.RECREATED
+        return RecreateOutcome.RECREATED
 
-    async def _from_list(self, table: FollowedTable, request: _Request, root: Path) -> _Outcome:
+    async def _from_list(self, table: FollowedTable, request: _Request, root: Path) -> RecreateOutcome:
         """a reader's named ask whose record the log no longer holds: rebuilt from the durable list's entry alone, its
         rows read back from L3 by the commit's epoch bracket (module docstring, "Past the log"); else why not, typed.
 
@@ -1011,15 +976,17 @@ class DeltaRecreator:
         :ptype root: Path
         :return: ``recreated`` (marked partial), ``present``, ``covered``, ``record_not_in_log``, ``keys_not_listed``
             or ``no_bracket``
-        :rtype: _Outcome
+        :rtype: RecreateOutcome
         :raises ValueError: when the list's entry names another file than the one asked for (refused)
         """
         if self._workers is None:
-            return self._not_rebuilt(table, request, _Outcome.RECORD_NOT_IN_LOG, "no workers wired to read the list")
+            return self._not_rebuilt(
+                table, request, RecreateOutcome.RECORD_NOT_IN_LOG, "no workers wired to read the list"
+            )
         entry: DeltaListEntry | str = await delta_list_entry_at(root, table.name, request.epoch, workers=self._workers)
         if isinstance(entry, str):
             # no_list, before_list, thinned, list_gap, not_listed_yet, no_record: the list cannot name the record
-            return self._not_rebuilt(table, request, _Outcome.RECORD_NOT_IN_LOG, f"list: {entry}")
+            return self._not_rebuilt(table, request, RecreateOutcome.RECORD_NOT_IN_LOG, f"list: {entry}")
         if entry.file != request.file:
             # the file's name comes from the list's entry alone, as from a record: a request never names where to write
             raise _RefusedError(
@@ -1031,26 +998,28 @@ class DeltaRecreator:
                 return self._not_rebuilt(
                     table,
                     request,
-                    _Outcome.KEYS_NOT_LISTED,
+                    RecreateOutcome.KEYS_NOT_LISTED,
                     "an owed entry of listed keys or prefixes: the list keeps none",
                 )
             return await self._confirm_owed(table, owed, root)
         if entry.whole_table or entry.unconfirmed or entry.intent:
             # its reach is key prefixes (a load's, a clear's) or a failed load's unconfirmed file: the list keeps no
             # prefix, and a bracket read finds rows, never the prefixes a file clears
-            return self._not_rebuilt(table, request, _Outcome.KEYS_NOT_LISTED, "a whole-table or unconfirmed entry")
+            return self._not_rebuilt(
+                table, request, RecreateOutcome.KEYS_NOT_LISTED, "a whole-table or unconfirmed entry"
+            )
         if entry.s_min is None or entry.s_max is None:
             # a writer built before s_max (or a write that joined no transaction): no bracket names the commit's rows
-            return self._not_rebuilt(table, request, _Outcome.NO_BRACKET, "the entry names no s_max")
+            return self._not_rebuilt(table, request, RecreateOutcome.NO_BRACKET, "the entry names no s_max")
         why = await self._file_state(root, table, request)
-        if isinstance(why, _Outcome):
+        if isinstance(why, RecreateOutcome):
             return why
         if self._notes is None:
-            return self._not_rebuilt(table, request, _Outcome.NO_BRACKET, "no epoch-range reader wired")
+            return self._not_rebuilt(table, request, RecreateOutcome.NO_BRACKET, "no epoch-range reader wired")
         keys = await _bracket_keys(self._notes, table, entry.s_min, entry.s_max)
         if isinstance(keys, str):
             # notes_unavailable: the table carries no row epoch, so no range read can name its rows
-            return self._not_rebuilt(table, request, _Outcome.NO_BRACKET, f"range read: {keys}")
+            return self._not_rebuilt(table, request, RecreateOutcome.NO_BRACKET, f"range read: {keys}")
         delta = TableDelta(name=table.name, types=rail_arrow_types(table.columns), key=tuple(table.key))
         read = await self._keys_from_l3(table, delta, keys)
         # always partial (module docstring, "Past the log"): what L3 still holds in the bracket may lack a key the
@@ -1084,9 +1053,9 @@ class DeltaRecreator:
                 }
             },
         )
-        return _Outcome.RECREATED
+        return RecreateOutcome.RECREATED
 
-    async def _file_state(self, root: Path, table: FollowedTable, request: _Request) -> _Outcome | str:
+    async def _file_state(self, root: Path, table: FollowedTable, request: _Request) -> RecreateOutcome | str:
         """whether the asked file must be rebuilt (why, as text) or is answered as it is: ``present`` when it reads
         whole (no record's keys to check it against: its checksum and every array are verified), ``covered`` when it
         is gone and the current full covers it by its name (decision 54).
@@ -1098,19 +1067,21 @@ class DeltaRecreator:
         :param request: the ask
         :ptype request: _Request
         :return: the answer, or why the file is rebuilt
-        :rtype: _Outcome | str
+        :rtype: RecreateOutcome | str
         """
         try:
             await asyncio.to_thread(read_delta_table, root / request.file, table=table.name)
         except FileNotFoundError:
             if await asyncio.to_thread(_covered_by_full, root, table.name, request.file):
-                return _Outcome.COVERED
+                return RecreateOutcome.COVERED
             return "file_missing"  # NOSILENT: rebuilt by the caller, logged at WARNING
         except DeltaFileUnreadableError as exc:
             return f"file_unreadable: {exc}"
-        return _Outcome.PRESENT
+        return RecreateOutcome.PRESENT
 
-    def _not_rebuilt(self, table: FollowedTable, request: _Request, outcome: _Outcome, why: str) -> _Outcome:
+    def _not_rebuilt(
+        self, table: FollowedTable, request: _Request, outcome: RecreateOutcome, why: str
+    ) -> RecreateOutcome:
         """log why a named ask past the log is not rebuilt, and answer it; no recovery of the table is started.
 
         :param table: the table
@@ -1118,11 +1089,11 @@ class DeltaRecreator:
         :param request: the ask
         :ptype request: _Request
         :param outcome: the answer
-        :ptype outcome: _Outcome
+        :ptype outcome: RecreateOutcome
         :param why: what decided it
         :ptype why: str
         :return: ``outcome``
-        :rtype: _Outcome
+        :rtype: RecreateOutcome
         """
         log.warning(
             "a reader asked for a delta file whose record has left the epoch log, and it cannot be rebuilt from the "
@@ -1297,7 +1268,7 @@ class DeltaRecreator:
             low, width = high, width * 2
         return tuple(found), True
 
-    async def _intent_held(self, table: FollowedTable, request: _Request, writer: str) -> _Outcome | None:
+    async def _intent_held(self, table: FollowedTable, request: _Request, writer: str) -> RecreateOutcome | None:
         """a load's intent record: ``superseded`` once a later record of the table names its file, ``pending`` while its
         loading writer's beat is kept, ``None`` (confirm it) once that beat is gone (module docstring).
 
@@ -1308,27 +1279,27 @@ class DeltaRecreator:
         :param writer: the loading writer's beat key, as the record names it
         :ptype writer: str
         :return: the answer, or None to confirm the file now
-        :rtype: _Outcome | None
+        :rtype: RecreateOutcome | None
         """
         if await self._superseded(table.name, request):
             log.info(
                 "a load's intent record is superseded by a later record naming its file: that record alone applies it",
                 extra={"extra_data": {"table": table.name, "epoch": request.epoch, "file": request.file}},
             )
-            return _Outcome.SUPERSEDED
+            return RecreateOutcome.SUPERSEDED
         if self._writers is None:
             log.warning(
                 "a load's intent record names its loading writer, and this writer reads no beats: it is never "
                 "confirmed until a later record supersedes it",
                 extra={"extra_data": {"table": table.name, "epoch": request.epoch, "writer": writer}},
             )
-            return _Outcome.PENDING
+            return RecreateOutcome.PENDING
         if not await self._writers.gone(writer):
-            return _Outcome.PENDING
+            return RecreateOutcome.PENDING
         # gone: no record of its own comes now. Looked for once more, so a record written just before it went is the
         # one applied, never the file confirmed over it as well
         if await self._superseded(table.name, request):
-            return _Outcome.SUPERSEDED
+            return RecreateOutcome.SUPERSEDED
         log.warning(
             "a load's loading writer is gone and no record superseded its intent: the file is confirmed from L3",
             extra={"extra_data": {"table": table.name, "epoch": request.epoch, "writer": writer}},
@@ -1354,7 +1325,7 @@ class DeltaRecreator:
         walk = await self._changes.changes_after(table, request.epoch, now)
         return names_file_after(walk.changes, request.file, request.epoch)
 
-    async def _confirm(self, table: FollowedTable, request: _Request, root: Path) -> _Outcome:
+    async def _confirm(self, table: FollowedTable, request: _Request, root: Path) -> RecreateOutcome:
         """write a failed load request's file again from L3 (module docstring): its keys, read from the file, read from
         L3 by key once; written under its name marked confirmed; the fold told.
 
@@ -1365,7 +1336,7 @@ class DeltaRecreator:
         :param root: the delta files' directory
         :ptype root: Path
         :return: ``recreated`` once confirmed, ``present`` when it was already, ``recovering`` when the file is lost
-        :rtype: _Outcome
+        :rtype: RecreateOutcome
         """
         try:
             held = await asyncio.to_thread(read_delta_file_keys, root / request.file, table=table.name)
@@ -1375,7 +1346,7 @@ class DeltaRecreator:
         except DeltaFileUnreadableError as exc:
             return await self._recover(table, request, f"unconfirmed_file_unreadable: {exc}")
         if held.confirmed:
-            return _Outcome.PRESENT
+            return RecreateOutcome.PRESENT
         delta = TableDelta(name=table.name, types=rail_arrow_types(table.columns), key=tuple(table.key))
         keys = await self._keys_from_l3(table, delta, held.keys)
         write_id = Path(request.file).stem
@@ -1397,9 +1368,9 @@ class DeltaRecreator:
         )
         if self._folds is not None:
             self._folds.confirmed(table.name, file=request.file, epoch=request.epoch)
-        return _Outcome.RECREATED
+        return RecreateOutcome.RECREATED
 
-    async def _confirm_owed(self, table: FollowedTable, record: EpochChange, root: Path) -> _Outcome:
+    async def _confirm_owed(self, table: FollowedTable, record: EpochChange, root: Path) -> RecreateOutcome:
         """write an owed file from its record alone (module docstring, "An owed file"), marked confirmed; the fold
         told it.
 
@@ -1410,7 +1381,7 @@ class DeltaRecreator:
         :param root: the delta files' directory
         :ptype root: Path
         :return: ``recreated``, ``present``, ``pending`` or ``no_bracket``
-        :rtype: _Outcome
+        :rtype: RecreateOutcome
         """
         assert record.delta_file is not None and record.delta_file_owed is not None  # noqa: S101 -- the caller's
         file = record.delta_file
@@ -1426,7 +1397,7 @@ class DeltaRecreator:
             )
             held = None
         if held is not None and held.confirmed:
-            return _Outcome.PRESENT
+            return RecreateOutcome.PRESENT
         key_types = {column: rail_arrow_types(table.columns)[column] for column in table.key}
         partial = False
         read = 0
@@ -1446,14 +1417,14 @@ class DeltaRecreator:
                         "an owed file's change has records not appended yet: it is written once every part is held",
                         extra={"extra_data": {"table": table.name, "epoch": record.token, "file": file}},
                     )
-                    return _Outcome.PENDING
+                    return RecreateOutcome.PENDING
                 keys = _record_keys(run.rows, table.key)
             elif record.s_min is not None and record.s_max is not None:
                 if self._notes is None:
                     return self._not_rebuilt(
                         table,
                         _Request(table=table.name, file=file, epoch=record.token),
-                        _Outcome.NO_BRACKET,
+                        RecreateOutcome.NO_BRACKET,
                         "no epoch-range reader wired for an owed file's bracket",
                     )
                 partial = not await self._bracket_whole(record.s_min)
@@ -1462,7 +1433,7 @@ class DeltaRecreator:
                     return self._not_rebuilt(
                         table,
                         _Request(table=table.name, file=file, epoch=record.token),
-                        _Outcome.NO_BRACKET,
+                        RecreateOutcome.NO_BRACKET,
                         f"range read: {found}",
                     )
                 keys = found
@@ -1519,7 +1490,7 @@ class DeltaRecreator:
             # exactly the files the hub holds cleanup for (lost_writes holds a bracket's keys file, never a clear or a
             # file with no bracket): the owner reports this one written, and the hub removes its hold
             self._owed_written(OwedHold(table=table.name, s_min=record.s_min, file=file), record.token)
-        return _Outcome.RECREATED
+        return RecreateOutcome.RECREATED
 
     async def _bracket_whole(self, s_min: int) -> bool:
         """whether quiet-time cleanup can have removed nothing stamped at or above ``s_min``: its floor F (the oldest
@@ -1543,10 +1514,10 @@ class DeltaRecreator:
             return False
         return floor is None or floor <= s_min
 
-    async def _recover(self, table: FollowedTable, request: _Request, why: str) -> _Outcome:
+    async def _recover(self, table: FollowedTable, request: _Request, why: str) -> RecreateOutcome:
         if request.named:
             # a reader's named ask never starts a recovery of the table (module docstring, "A reader's named ask")
-            outcome = _Outcome.RECORD_NOT_IN_LOG if why == "record_missing" else _Outcome.KEYS_NOT_LISTED
+            outcome = RecreateOutcome.RECORD_NOT_IN_LOG if why == "record_missing" else RecreateOutcome.KEYS_NOT_LISTED
             log.warning(
                 "a reader asked for a delta file that cannot be rebuilt by key; answered why, and no recovery started",
                 extra={
@@ -1570,7 +1541,7 @@ class DeltaRecreator:
                 f"{table.name}: {request.file} lists no keys and no recovery is wired to recover the table"
             )
         await self._recovery.recover_table(table.name, epoch=request.epoch, file=request.file)
-        return _Outcome.RECOVERING
+        return RecreateOutcome.RECOVERING
 
     async def _delta_from_l3(
         self,
@@ -1795,11 +1766,11 @@ async def owed_file_confirmed(root: Path, table: str, file: str) -> bool:
         return False  # NOSILENT: answered not confirmed: the owner does not report it, and the hold is offered again
 
 
-def _flight_ended(flight: asyncio.Task[_Outcome]) -> None:
+def _flight_ended(flight: asyncio.Task[RecreateOutcome]) -> None:
     """retrieve a recreation's failure and log it, so none goes unretrieved when every copy waiting on it gave up.
 
     :param flight: the recreation, done
-    :ptype flight: asyncio.Task[_Outcome]
+    :ptype flight: asyncio.Task[RecreateOutcome]
     :return: None
     :rtype: None
     """
@@ -1987,7 +1958,7 @@ class DeltaRecreateRequester:
         :ptype file: str
         :param epoch: the epoch
         :ptype epoch: str
-        :return: the writer's :class:`_Outcome`, ``no_writer`` when none answered, ``failed`` when its
+        :return: the writer's :class:`RecreateOutcome`, ``no_writer`` when none answered, ``failed`` when its
             recreation raised or the request did not cross
         :rtype: str
         """
@@ -2049,7 +2020,7 @@ class DeltaRecreateRequester:
 
         :param request: the request
         :ptype request: _Request
-        :return: the writer's :class:`_Outcome`, ``no_writer`` or ``failed``
+        :return: the writer's :class:`RecreateOutcome`, ``no_writer`` or ``failed``
         :rtype: str
         """
         table, file, epoch = request.table, request.file, request.epoch
@@ -2059,20 +2030,23 @@ class DeltaRecreateRequester:
                 self._nats, self._key, payload, timeout=self._timeout, family=DELTA_FILES_FORWARD_FAMILY
             )
         except NoOwnerError:
-            return _Outcome.NO_WRITER.value  # NOSILENT: the copy counts and logs the answer, and asks again
+            return RecreateOutcome.NO_WRITER.value  # NOSILENT: the copy counts and logs the answer, and asks again
         except (ForwardedHandlerError, RequestError) as exc:
             log.warning(
                 "the writer could not recreate a delta file a copy asked for; it asks again",
                 extra={"extra_data": {"table": table, "file": file, "epoch": epoch, "error": str(exc)}},
             )
-            return _Outcome.FAILED.value
+            return RecreateOutcome.FAILED.value
         try:
             word, _, progress = reply.decode().partition(_PROGRESS_SEPARATOR)
-            outcome = _Outcome(word).value
-            return outcome if not progress else f"{outcome}: {progress}"
+            outcome = RecreateOutcome(word).value
+            if outcome == RecreateOutcome.UNRECOGNISED:
+                # the reader's own word, never a writer's: read as any word this version does not know
+                raise ValueError(f"{word!r} is no writer's answer")
+            return outcome if not progress else f"{outcome}{ANSWER_SEPARATOR}{progress}"
         except (UnicodeDecodeError, ValueError) as exc:
             log.warning(
                 "the writer answered a recreate request with no outcome this copy knows; it asks again",
                 extra={"extra_data": {"table": table, "file": file, "reply": repr(reply[:64]), "error": str(exc)}},
             )
-            return _Outcome.FAILED.value
+            return RecreateOutcome.FAILED.value

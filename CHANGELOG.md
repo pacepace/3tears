@@ -6,6 +6,66 @@ packages (bumped in lock-step).
 
 ## Unreleased
 
+### core: the file-set pass's reasons are typed, never read out of a sentence
+
+Each reason is decided once, where the outcome is made, and carried as an enum beside the free-text `why` (now text
+for a log only). Metric labels and `CutUpdateCosts.cannot_advance` are by the enum; a value this version does not know
+is `unrecognised` (was `other`), and logged where it is read.
+
+**New** in `threetears.core.collections.recreate_answers` (new module):
+
+- `RecreateOutcome(StrEnum)`: the writer's answer words (`recreated`, `present`, `recovering`, `no_writer`, `failed`,
+  `pending`, `superseded`, `covered`, `record_not_in_log`, `keys_not_listed`, `no_bracket`), plus the reader-only
+  `UNRECOGNISED = "unrecognised"`. It was `delta_recreate._Outcome`; the wire words are unchanged, and a reply of
+  `unrecognised` is refused as any unknown word was (`failed`).
+- `RecreateAnswer(outcome: RecreateOutcome, detail: str = "")`, frozen.
+- `recreate_answer(answer: str) -> RecreateAnswer`: the one reader of an ask's answer text (`<word>` or
+  `<word>: <detail>`); an unknown word is `UNRECOGNISED` with the whole text as `detail`.
+- `ANSWER_SEPARATOR: Final = ": "`.
+
+**New** in `threetears.core.collections.moved_keys`:
+
+- `UnknownReason(StrEnum)`: `no_list`, `before_list`, `thinned`, `list_gap`, `list_behind_log`, `incarnation`,
+  `reset`, `no_file`, `file_unread`, `recreated_partial`, `unnamed_reach`, `unrecognised`.
+- `WaitReason(StrEnum)`: `unconfirmed`, `owed`, `file_unread`, `record_missing`, `log_restoring`, `list_not_started`.
+- `MovedTable.reason: UnknownReason | None = None` (set exactly when the verdict is unknown; `__post_init__` raises
+  `ValueError` otherwise) and `MovedTable.answered: RecreateAnswer | None = None` (the named ask's answer, typed).
+- `MovedTable.stopped_why` is `WaitReason | None` (was `str | None`; equal to the same strings).
+- `FINAL_REASONS` holds `UnknownReason` members (equal to the same strings).
+
+**New** in `threetears.core.collections.shared_copy`:
+
+- `KeyedRefusal(StrEnum)`: `part_not_in_key_order`, `misshapen_table`, `unrecorded_rule`, `key_prefix`, `lookup`,
+  `unrecognised`.
+- `keyed_refusal(refused: BaseException) -> KeyedRefusal`: by the error's type, never its text.
+
+**New** in `threetears.core.collections.moved_rows`:
+
+- `RowsReason(StrEnum)`: `PREFIX_UNSAYABLE = "prefix_unsayable"`.
+- `type CannotAdvanceReason = UnknownReason | KeyedRefusal | RowsReason`.
+- `CutTableRows.reason: CannotAdvanceReason | None = None` (set exactly when the verdict is cannot-advance;
+  `__post_init__` raises `ValueError` otherwise).
+
+**Changed** in `threetears.core.collections.cut_updates`: `CannotAdvance` gains the required field
+`reason: CannotAdvanceReason`; `CannotAdvance.kind` is decided from it.
+
+**Removed:** `moved_rows.PREFIX_UNSAYABLE` (use `RowsReason.PREFIX_UNSAYABLE`, the same string).
+
+**Fixed:**
+
+- `CutUpdateCosts.cannot_advance` counted a file the writer will never rebuild by the whole text
+  `file_unread: <answer>`, so each answer made its own key; it is `file_unread`. A refused keyed read is counted by
+  its `KeyedRefusal` (`part_not_in_key_order`), no longer by its error's class name (`PartNotInKeyOrderError`).
+- `CannotAdvance.kind` was picked by matching the start of a sentence; it is read from the typed reason.
+- `copy_follower_full_requests_total` and `copy_follower_delta_file_recreate_requests_total` were labelled by the
+  answer's free text; they are labelled by `RecreateOutcome`.
+- `copy_lookup_failures_total` read a `RuntimeError`'s text for the error's name; it is classified by type
+  (`keyed_refusal`).
+
+**Consumers:** read a reason from `.reason` (or `.stopped_why`, `.answered.outcome`), never by splitting `.why`.
+`docs/copies-and-file-sets.md` and the sample no longer parse `why`. Dashboards filtering these labels on `other`
+read `unrecognised`.
+
 ### core: a recorded position is read by one parser and compared by name
 
 **New** in `threetears.core.collections.delta_list`:

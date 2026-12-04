@@ -22,7 +22,7 @@ one claimed cut and one pass this:
 **A prefix clear is written.** A commit that cleared every row under a key prefix names the prefix in its delta file;
 the version says the prefix itself (``write_version(cleared=)``), which a reader applies before the version's deletes
 and upserts. Each prefix goes to the cuts ``moved_keys`` files it under (``moved_keys.clears_of_cut``). A prefix that
-cannot be said exactly in the file-set table's key (``moved_rows.PREFIX_UNSAYABLE``) makes its table one that cannot
+cannot be said exactly in the file-set table's key (``moved_rows.RowsReason.PREFIX_UNSAYABLE``) makes its table one that cannot
 advance, below.
 
 *Several commits in one version, exactly.* A version applies all its clears before all its rows. Both orders of
@@ -120,7 +120,14 @@ from threetears.core.collections.moved_keys import (
     MovedSource,
     moved_keys,
 )
-from threetears.core.collections.moved_rows import PREFIX_UNSAYABLE, CopyAt, MovedRows, RowsVerdict, moved_rows
+from threetears.core.collections.moved_rows import (
+    CannotAdvanceReason,
+    CopyAt,
+    MovedRows,
+    RowsReason,
+    RowsVerdict,
+    moved_rows,
+)
 from threetears.core.coordination import KVLease
 from threetears.core.frozen_state import EMPTY, frozen
 from threetears.core.process_workers import ProcessWorkers
@@ -178,12 +185,12 @@ class Wrote(StrEnum):
 class CannotAdvanceKind(StrEnum):
     """which stage found that a table cannot be advanced by its keys."""
 
-    #: its moved keys are unknown (``KeysVerdict.UNKNOWN``: ``MovedTable.why``), found before the copy is read
+    #: its moved keys are unknown (``KeysVerdict.UNKNOWN``: ``MovedTable.reason``), found before the copy is read
     KEYS_UNKNOWN = "keys unknown"
     #: the copy refused the keyed read (``RowsVerdict.CANNOT_ADVANCE`` with its keys known: ``PartNotInKeyOrderError``,
     #: ``MisshapenTableError``); the next pass reads the same keys again
     COPY_REFUSED = "the copy refused the keyed read"
-    #: a key prefix the change cleared cannot be said exactly in the file-set table's key (``moved_rows.PREFIX_UNSAYABLE``),
+    #: a key prefix the change cleared cannot be said exactly in the file-set table's key (``RowsReason.PREFIX_UNSAYABLE``),
     #: found before the copy is read
     PREFIX_UNSAYABLE = "a cleared prefix the file-set key cannot say"
 
@@ -196,9 +203,12 @@ class CannotAdvance:
 
     :ivar cut: the cut
     :ivar table: the table
-    :ivar kind: which stage found it
-    :ivar why: the reason, as the stage that found it says it (``MovedTable.why``, or the keyed read's refusal)
+    :ivar kind: which stage found it, from :attr:`reason`
+    :ivar why: the reason as text for the log, as the stage that found it says it (``MovedTable.why``, or the keyed
+        read's refusal); never read for the reason
     :ivar upto: the copy's position for the table (``MovedTable.upto``), for the log line
+    :ivar reason: the reason, typed where the stage decided it (``moved_rows.CannotAdvanceReason``: ``MovedTable.reason``
+        or ``CutTableRows.reason``): what ``CutUpdateCosts.cannot_advance`` counts by
     """
 
     cut: CutKey
@@ -206,6 +216,7 @@ class CannotAdvance:
     kind: CannotAdvanceKind
     why: str
     upto: str
+    reason: CannotAdvanceReason
 
 
 @dataclass(frozen=True, slots=True)
@@ -296,11 +307,12 @@ def _unknown(cut: CutKey, moved: MovedKeys) -> tuple[CannotAdvance, ...]:
             cut=cut,
             table=table.source.table,
             kind=CannotAdvanceKind.KEYS_UNKNOWN,
-            why=table.why or table.verdict.value,
+            why=table.why or table.reason,
             upto=table.upto,
+            reason=table.reason,
         )
         for table in moved.tables.values()
-        if table.verdict is KeysVerdict.UNKNOWN
+        if table.reason is not None
     )
 
 
@@ -308,16 +320,16 @@ def _refused(cut: CutKey, rows: MovedRows) -> tuple[CannotAdvance, ...]:
     """each table the copy refused to read by key, or whose cleared prefix its file-set key cannot say."""
     stuck: list[CannotAdvance] = []
     for table in rows.tables.values():
-        if table.verdict is RowsVerdict.CANNOT_ADVANCE:
-            why = table.why or table.verdict.value
-            unsayable = why.partition(":")[0] == PREFIX_UNSAYABLE
+        if table.verdict is RowsVerdict.CANNOT_ADVANCE and table.reason is not None:
+            unsayable = table.reason is RowsReason.PREFIX_UNSAYABLE
             stuck.append(
                 CannotAdvance(
                     cut=cut,
                     table=table.table,
                     kind=CannotAdvanceKind.PREFIX_UNSAYABLE if unsayable else CannotAdvanceKind.COPY_REFUSED,
-                    why=why,
+                    why=table.why or table.reason,
                     upto=table.moved.upto,
+                    reason=table.reason,
                 )
             )
     return tuple(stuck)

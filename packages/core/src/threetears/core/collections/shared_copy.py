@@ -136,6 +136,7 @@ from collections.abc import Callable, Collection, Coroutine, Iterator, Mapping, 
 from concurrent.futures.process import BrokenProcessPool
 from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass, field, replace
+from enum import StrEnum
 from pathlib import Path
 from types import MappingProxyType
 from typing import Any, Final, Protocol, runtime_checkable
@@ -264,6 +265,7 @@ __all__ = [
     "KeyedAnswer",
     "KeyedRead",
     "KeyedReads",
+    "KeyedRefusal",
     "KeyedStep",
     "KeyedStepError",
     "LetGoRows",
@@ -283,6 +285,7 @@ __all__ = [
     "held_parts",
     "keyed_prefix_rows_job",
     "keyed_reads_job",
+    "keyed_refusal",
     "keyed_rows_job",
     "keyed_version_prefix_rows",
     "keyed_version_rows",
@@ -1584,6 +1587,48 @@ def keyed_rows_job(
 #: key order, a table not in its rule's shape, a prefix that is not a leading slice of the key. Each is the table's
 #: verdict (it cannot be read by its keys), never another table's
 _PER_TABLE_REFUSALS: Final = (PartNotInKeyOrderError, MisshapenTableError, KeyPrefixError)
+
+
+class KeyedRefusal(StrEnum):
+    """why the copy refused a table's keyed read, by the refusal's type (:func:`keyed_refusal`): what a refusal is
+    counted and labelled by, never its message (which names a part)."""
+
+    #: a part that does not say it is in its key's order (``arrow_keys.PartNotInKeyOrderError``)
+    PART_NOT_IN_KEY_ORDER = "part_not_in_key_order"
+    #: parts not the shape the table's rule names (``keyed_parts.MisshapenTableError``)
+    MISSHAPEN_TABLE = "misshapen_table"
+    #: a version recording no rule its parts were cut by (:func:`recorded_rule`)
+    UNRECORDED_RULE = "unrecorded_rule"
+    #: a group asked by a prefix that is not a leading slice of the key (``arrow_keys.KeyPrefixError``)
+    KEY_PREFIX = "key_prefix"
+    #: any other ``LookupError``: nothing published, the version gone, no such table in parts
+    LOOKUP = "lookup"
+    #: an error of no type above (one that crossed back as a ``RuntimeError``, ``errors.sendable_error``, among
+    #: them): its text says what it was, never read for the reason
+    UNRECOGNISED = "unrecognised"
+
+
+def keyed_refusal(refused: BaseException) -> KeyedRefusal:
+    """why a keyed read was refused, by the error's type: the one place a refusal is classified. Each refusal type
+    crosses back from the worker as itself (each round-trips a pickle), so its type is read, never its text.
+
+    :param refused: the error the read was refused with (``KeyedAnswer.refused``, or what a lookup raised)
+    :ptype refused: BaseException
+    :return: its reason
+    :rtype: KeyedRefusal
+    """
+    if isinstance(refused, PartNotInKeyOrderError):
+        return KeyedRefusal.PART_NOT_IN_KEY_ORDER
+    if isinstance(refused, MisshapenTableError):
+        return KeyedRefusal.MISSHAPEN_TABLE
+    if isinstance(refused, KeyPrefixError):
+        return KeyedRefusal.KEY_PREFIX
+    if isinstance(refused, _UnrecordedRuleError):
+        return KeyedRefusal.UNRECORDED_RULE
+    if isinstance(refused, LookupError):
+        return KeyedRefusal.LOOKUP
+    return KeyedRefusal.UNRECOGNISED
+
 
 #: between a read's name and its answer's table in a many-table job's result (``{name}.rows``): one character the
 #: store takes in a table name (``shared_arrow.plain_name``)

@@ -983,6 +983,42 @@ async def test_a_copy_that_cannot_walk_a_tables_log_asks_the_writer_once_to_reco
     assert world.l3.statements[_RESET] == 0
 
 
+class _UnknownFullAnswers(_FullAsks):
+    """a copy's ask for a table's full answered in words this version does not know (a newer writer's, or a product's
+    requester's own), detail after them."""
+
+    async def full(self, table: str) -> str:
+        self.fulls.append(table)
+        return "rebuilding from L3: 1 of 2 tables read"
+
+
+async def test_a_full_ask_is_counted_by_its_typed_outcome_never_by_the_answers_text(_volume: Path) -> None:
+    """Flips if ``copy_follower_full_requests_total`` is labelled by the answer's text before its first colon (a
+    label set as open as the words a requester may answer) rather than by its typed outcome
+    (``recreate_answers.RecreateOutcome``): an answer this version does not know is ``unrecognised``, never a label of
+    its own."""
+
+    def counted(outcome: str) -> float:
+        sample = REGISTRY.get_sample_value("copy_follower_full_requests_total", {"table": _RESET, "outcome": outcome})
+        return sample or 0.0
+
+    unrecognised, made_up = counted("unrecognised"), counted("rebuilding from L3")
+    asks = _UnknownFullAnswers()
+    world = _World(_volume, recreate=asks)
+    await world.started()
+    world.write(_RESET, [("VA", 1, 111)])
+    assert await world.follower.catch_up()
+    world.log.lose(_RESET, "new")
+    await world.follower.catch_up()
+    for _ in range(500):
+        if asks.fulls:
+            break
+        await asyncio.sleep(0.01)
+    assert asks.fulls == [_RESET]
+    assert counted("unrecognised") - unrecognised == 1, "an answer this version does not know was not unrecognised"
+    assert counted("rebuilding from L3") - made_up == 0, "the answer's text was made a label"
+
+
 async def test_a_copy_missing_a_record_waits_for_the_recovered_full_and_applies_no_change_it_holds(
     _volume: Path,
 ) -> None:

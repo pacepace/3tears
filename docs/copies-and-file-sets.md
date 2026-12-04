@@ -35,12 +35,13 @@ and `SampleAsks`, the writer's answer to a request for a lost file. Everything e
 | `absent` | Asked keys a keyed read did not find | Safe to treat as deleted: a held key is only ever in the part its rule names |
 | `MisshapenTableError` | The copy's parts are not the shape the rule names | The keys are refused, never answered absent |
 | `PartNotInKeyOrderError` | A part does not say it is in key order | The keys are refused; the part is never sorted on read |
-| `KeysVerdict.UNKNOWN` | A table's moved keys cannot be named for a range | The table is not advanced this pass; `MovedTable.why` gives the reason |
-| waits | Reasons that pass on their own | `record_missing`, `owed`, `log_restoring`, `list_not_started`, `unconfirmed`, `file_unread` |
-| final reasons | Reasons the list can never give a range | `no_list`, `before_list`, `thinned`, `list_gap`, `list_behind_log`, `incarnation` |
+| `KeysVerdict.UNKNOWN` | A table's moved keys cannot be named for a range | The table is not advanced this pass; `MovedTable.reason` gives the reason (`UnknownReason`), `MovedTable.why` the text for a log |
+| waits | Reasons that pass on their own (`WaitReason`, `MovedTable.stopped_why`) | `record_missing`, `owed`, `log_restoring`, `list_not_started`, `unconfirmed`, `file_unread` |
+| final reasons | Reasons the list can never give a range (`UnknownReason`) | `no_list`, `before_list`, `thinned`, `list_gap`, `list_behind_log`, `incarnation` |
+| cannot-advance reasons | Why a table cannot advance (`CannotAdvance.reason`, `moved_rows.CannotAdvanceReason`) | Keys unknown: an `UnknownReason`. The copy refused the keyed read: a `KeyedRefusal` (`part_not_in_key_order`, `misshapen_table`, `unrecorded_rule`, `key_prefix`, `lookup`). A cleared prefix the key cannot say: `RowsReason.PREFIX_UNSAYABLE` |
 | `Wrote` | What one cut's pass wrote | `written`, `nothing moved`, `a table cannot advance by its keys`, `the cut has no file` |
 | `CannotAdvanceKind` | Which stage stopped a table | `keys unknown`, `the copy refused the keyed read`, `a cleared prefix the file-set key cannot say` |
-| named-ask answers | The writer's reply when a lost file is requested (`DeltaRecreateRequester.named_file`) | Ask again: `recreated`, `present`, `pending`, `superseded`, `no_writer`, `failed`. Never rebuilt: `covered`, `record_not_in_log`, `keys_not_listed`, `no_bracket`, `recovering` |
+| named-ask answers | The writer's reply when a lost file is requested (`DeltaRecreateRequester.named_file`), read once into `RecreateOutcome` (`MovedTable.answered`) | Ask again: `recreated`, `present`, `pending`, `superseded`, `no_writer`, `failed`, and `unrecognised` (a word this version does not know). Never rebuilt: `covered`, `record_not_in_log`, `keys_not_listed`, `no_bracket`, `recovering` |
 | `FilelessResetError` | A whole-table reset whose record names no file | The writer's start fails; nothing is rebuilt from L3 |
 | `DeltaListMismatchError` | The list disagrees with a reader's position | The read stops; it never guesses |
 
@@ -258,12 +259,12 @@ same blocks again.
 On a per-cut pass (`update_cut`, `update_cuts`), a table that cannot advance is listed in `CutWrite.cannot_advance`.
 On a set pass (`update_set`), a table whose keys are unknown names no cut, so it shows up only as a count by reason
 in `SetUpdate.read_costs.cannot_advance`, and the set's position stays where it was. Either way the count is in
-`CutUpdateCosts.cannot_advance`. The sample reads it this way:
+`CutUpdateCosts.cannot_advance`, counted by the typed reason. Read the reason from `CannotAdvance.reason`; `why` is
+text for a log, never parsed. The sample reads it this way:
 
 ```python
         for stuck in write.cannot_advance:
-            reason = stuck.why.partition(":")[0]
-            print(f"  {stuck.table} cannot advance: {stuck.kind} ({reason}); nothing written in its place")
+            print(f"  {stuck.table} cannot advance: {stuck.kind} ({stuck.reason}); nothing written in its place")
 ```
 
 ```python
@@ -297,19 +298,20 @@ it. A lost set position is the one thing rebuilt automatically. It is re-derived
 
 Every failure and repair above is a Prometheus counter, so a dashboard can show it. Alerting is set up in Grafana;
 3tears adds no alert rules. Each counter is incremented where the outcome is decided, in the serving process. Labels
-take values from fixed sets only. A value outside its set is counted as `other`.
+take values from fixed sets only, each set an enum's members. A value this version does not know is counted as
+`unrecognised`, and logged where it is read.
 
 | Counter | Labels | Counts |
 |---|---|---|
 | `file_set_cut_claims_total` | `outcome`: `advanced`, `current`, `unchanged`, `held_elsewhere`, `lost`, `failed` | Every claim of a cut. `lost`: the lease went mid-work. `failed`: the work raised, or listed something other than what it reported. A later pass tries the cut again |
 | `file_set_cut_passes_total` | `wrote`: `written`, `nothing_moved`, `cannot_advance`, `no_file` | Every pass of a claimed cut, by what it wrote |
-| `moved_keys_unknown_total` | `table`; `reason`: `no_list`, `before_list`, `thinned`, `list_gap`, `list_behind_log`, `incarnation`, `reset`, `no_file`, `file_unread`, `recreated_partial`, `unnamed_reach` | Tables whose moved keys are unknown, counted once per read (a set's one read, or a cut's own) |
+| `moved_keys_unknown_total` | `table`; `reason`: `no_list`, `before_list`, `thinned`, `list_gap`, `list_behind_log`, `incarnation`, `reset`, `no_file`, `file_unread`, `recreated_partial`, `unnamed_reach`, `unrecognised` | Tables whose moved keys are unknown, counted once per read (a set's one read, or a cut's own) |
 | `moved_keys_waits_total` | `table`; `reason`: `unconfirmed`, `owed`, `file_unread`, `record_missing`, `log_restoring`, `list_not_started` | Tables whose range stopped short. The next pass continues from where it stopped |
-| `moved_keys_file_asks_total` | `table`; `answer`: `recreated`, `present`, `pending`, `superseded`, `no_writer`, `failed`, `covered`, `record_not_in_log`, `keys_not_listed`, `no_bracket`, `recovering` | Unreadable delta files a pass requested by name, by the writer's answer |
-| `moved_rows_cannot_advance_total` | `table`; `reason`: `part_not_in_key_order`, `misshapen_table`, `unrecorded_rule`, `key_prefix`, `prefix_unsayable` | Tables with known keys that still cannot advance: the copy refused the keyed read, or a cleared prefix cannot be said in the file-set key |
+| `moved_keys_file_asks_total` | `table`; `answer`: `recreated`, `present`, `pending`, `superseded`, `no_writer`, `failed`, `covered`, `record_not_in_log`, `keys_not_listed`, `no_bracket`, `recovering`, `unrecognised` | Unreadable delta files a pass requested by name, by the writer's answer |
+| `moved_rows_cannot_advance_total` | `table`; `reason`: `part_not_in_key_order`, `misshapen_table`, `unrecorded_rule`, `key_prefix`, `lookup`, `unrecognised`, `prefix_unsayable` | Tables with known keys that still cannot advance: the copy refused the keyed read, or a cleared prefix cannot be said in the file-set key |
 | `delta_file_recreated_partial_total` | `table`; `why`: `unbounded`, `past_log`, `owed_bracket` | Delta files the writer rebuilt marked partial. Each one is also a `recreated` in `delta_file_recreations_total` |
 | `shared_copy_parts_reordered_total` | `when`: `apply`, `settle`, `merge` | Copy parts repaired into key order, one part at a time |
-| `copy_lookup_failures_total` | `why`: `part_not_in_key_order`, `misshapen_table`, `unrecorded_rule`, `key_prefix`, `lookup` | Keyed lookups (`CopyQueries.lookup`) that raised in their worker |
+| `copy_lookup_failures_total` | `why`: `part_not_in_key_order`, `misshapen_table`, `unrecorded_rule`, `key_prefix`, `lookup`, `unrecognised` | Keyed lookups (`CopyQueries.lookup`) that raised in their worker |
 | `threetears_owed_file_holds_total` | `table`; `event`: `placed`, `confirmed`, `confirmed_absent`, `released` | Owed-file cleanup holds placed, confirmed by their owner, or released when their table is dropped |
 
 These sit beside the counters that already existed: `delta_file_recreations_total` (the writer's answers to
