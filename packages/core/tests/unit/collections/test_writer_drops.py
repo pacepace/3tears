@@ -268,7 +268,7 @@ async def test_after_the_copy_applies_the_note_is_pruned_and_the_answer_is_the_s
     assert writer.noted == ("inc:4",), "a commit whose scope the copy's label holds back stays noted"
     assert _units(held_back) == _units(before)
     after = await _named(writer, world, second_rows, "inc:4")
-    assert writer.noted == ()
+    assert not writer.noted, "pruned once the copy holds the commit and holds no scope of it back"
     assert _units(after) == _units(before) == [("GA", 1, "r")]
     assert after.counts.noted_units == 0 and after.counts.held_rows_read == 1
 
@@ -455,7 +455,8 @@ def _version_rows(store: SharedArrowStore, table: str) -> pa.Table:
 
 
 def _held_rows(world: _World) -> int:
-    return _version_rows(world.store, HELD).num_rows
+    rows: int = _version_rows(world.store, HELD).num_rows
+    return rows
 
 
 async def test_a_copy_dropping_a_named_unit_keeps_the_answer(world: _World) -> None:
@@ -471,3 +472,85 @@ async def test_a_copy_dropping_a_named_unit_keeps_the_answer(world: _World) -> N
     third = await _named(writer, world, _rows(("GA", 3, "r", "lsf a run 3", "2026-11-03T22:00:00Z")), "inc:4")
     assert writer.noted == ()
     assert _units(third) == [("GA", 2, "r")]
+
+
+# -- the takeover head: read once, held fixed -------------------------------------------------------------------------
+
+
+async def test_a_scope_asked_while_the_writer_keeps_loading_another_becomes_ready(world: _World) -> None:
+    """Flips if a scope is judged against the live head this writer keeps moving: with GA ready and loaded every
+    round, each load advancing the head, and the copy always one commit behind the live head but past the head as it
+    stood at takeover, CA must become ready (judged against a live head it never would: starved for ever)."""
+    await world.apply(_rows(("GA", 1, "r", "lsf a run 1", "2026-11-03T20:00:00Z")))
+    head = _Head("inc:5")
+    writer = _writer(world, head)
+    with world.at("inc:5") as copy:
+        assert await writer.ready(copy, {"state:GA"}) == {"state:GA"}
+    ready: frozenset[str] = frozenset()
+    for round_ in range(1, 6):
+        live, applied = 5 + 2 * round_, 5 + 2 * round_ - 1
+        # this writer's own GA load committed at the live head; its copy applied the one before
+        named = await _named(
+            writer, world, _rows(("GA", 1 + round_, "r", "lsf a", "2026-11-03T21:00:00Z")), f"inc:{applied}"
+        )
+        writer.committed(named, f"inc:{live}")
+        head.token = f"inc:{live}"
+        with world.at(f"inc:{applied}") as copy:
+            ready = await writer.ready(copy, {"state:GA", "state:CA"})
+        if "state:CA" in ready:
+            break
+    assert ready == {"state:GA", "state:CA"}, "CA is ready once the copy is past the takeover head"
+    assert _gauge("threetears_keep_units_scope_skipped", "state:CA") == 0
+    assert _gauge("threetears_keep_units_copy_behind", "state:CA") == 0
+
+
+async def test_the_takeover_head_is_read_once_across_many_rounds(world: _World) -> None:
+    """Flips if the log's head is read again after the first round that had a scope waiting: the NATS read is once
+    an object's life, however many rounds a scope waits."""
+    await world.apply(_rows(("GA", 1, "r", "lsf a run 1", "2026-11-03T20:00:00Z")))
+    head = _Head("inc:9")
+    writer = _writer(world, head)
+    for applied in range(3, 9):
+        # the live head moves on every round; the first read (inc:9) is the takeover head
+        if applied > 3:
+            head.token = f"inc:{applied + 20}"
+        with world.at(f"inc:{applied}") as copy:
+            assert await writer.ready(copy, {"state:GA"}) == frozenset()
+    with world.at("inc:9") as copy:
+        assert await writer.ready(copy, {"state:GA", "state:CA"}) == {"state:GA", "state:CA"}
+    assert head.reads == 1
+
+
+async def test_a_copy_behind_the_takeover_head_is_skipped_and_the_gauge_says_how_far(world: _World) -> None:
+    """Flips if a scope is ready while the copy's mark is short of the takeover head, or the gauge does not say the
+    distance to that head."""
+    await world.apply(_rows(("GA", 1, "r", "lsf a run 1", "2026-11-03T20:00:00Z")))
+    head = _Head("inc:20")
+    writer = _writer(world, head)
+    with world.at("inc:14") as copy:
+        assert await writer.ready(copy, {"state:GA"}) == frozenset()
+    assert _gauge("threetears_keep_units_scope_skipped", "state:GA") == 1
+    assert _gauge("threetears_keep_units_copy_behind", "state:GA") == 6
+    head.token = "inc:40"
+    with world.at("inc:17") as copy:
+        assert await writer.ready(copy, {"state:GA"}) == frozenset()
+    assert _gauge("threetears_keep_units_copy_behind", "state:GA") == 3, "the distance to the takeover head"
+
+
+async def test_a_restored_log_reads_the_takeover_head_once_more(world: _World) -> None:
+    """Flips if, after the copy's mark moves to a restored log's incarnation, the takeover head is not read again
+    (once) under it, or is read again every round after."""
+    await world.apply(_rows(("GA", 1, "r", "lsf a run 1", "2026-11-03T20:00:00Z")))
+    head = _Head("inc:3")
+    writer = _writer(world, head)
+    with world.at("inc:3") as copy:
+        assert await writer.ready(copy, {"state:GA"}) == {"state:GA"}
+    assert head.reads == 1
+    head.token = "new:4"
+    with world.at("new:2") as copy:
+        assert await writer.ready(copy, {"state:GA"}) == frozenset()
+    assert head.reads == 2
+    head.token = "new:9"
+    with world.at("new:4") as copy:
+        assert await writer.ready(copy, {"state:GA"}) == {"state:GA"}
+    assert head.reads == 2

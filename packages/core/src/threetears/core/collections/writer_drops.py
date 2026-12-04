@@ -30,16 +30,23 @@ groups' held units.
 
 **Takeover and restart** (the owner's rule, 2026-12-03). The note is in memory only: a writer that has just taken the
 lease, or restarted, does not know units written before it that its copy has not applied. So a scope (a state) is
-named for only once it is **ready**: its copy was at the log's head for the table (the copy's mark at or past the
-table's newest epoch, read from the change log in NATS through the writer's generation source, never L3), the scope
-not held back by the copy's label, and the copy's held units derived (no whole settle due). From then on every write of
-that scope is this writer's own and in its note, so it stays ready for this object's life. A scope not ready is
-skipped that round (:meth:`WriterDrops.ready`): the caller loads the others and tries it again the next round. Nothing
-blocks, nothing waits, no time rule, and the lease is kept. Make one :class:`WriterDrops` a lease taken.
+named for only once it is **ready**: its copy's mark of the table is at or past the **takeover head** (the table's
+newest epoch in the change log as it stood at the first :meth:`WriterDrops.ready` with a scope waiting, read once from
+NATS through the writer's generation source, never L3, and kept), the scope is not held back by the copy's label, and
+the copy's held units are derived (no whole settle due). Every commit this writer did not make is at or before that
+head; every later one is its own and in its note. So a scope stays ready for this object's life, and a scope asked
+while the writer keeps loading others is judged against a fixed head, never one its own loads keep moving (which
+could starve it). A scope not ready is skipped that round: the caller loads the others and tries it again the next
+round. Nothing blocks, nothing waits, no time rule, and the lease is kept.
+
+**Tied to a lease term by its caller.** The object holds and checks no lease. The caller makes one
+:class:`WriterDrops` each time it takes the table's write lease, calls :meth:`WriterDrops.ready` only while holding it
+(so the takeover head is read after the lease is held: no earlier writer can commit after it, the lease fencing it),
+and drops the object when the lease is lost; a lease taken again gets a new one.
 
 **Gauges** (metrics only; alerting is Grafana's): ``threetears_keep_units_scope_skipped`` (1 while a scope is skipped
-for its copy not being ready, 0 once ready) and ``threetears_keep_units_copy_behind`` (how far behind the log's head
-the copy's mark of the table was, in log positions, at the last check of a scope not ready yet; 0 once ready), by
+for its copy not being ready, 0 once ready) and ``threetears_keep_units_copy_behind`` (how far behind the takeover head
+the copy's mark of the table was, in log positions, at the last check of a scope not ready yet; 0 once past it), by
 table and scope.
 
 **Imports.** pyarrow, NumPy and DuckDB are optional extras of core, so the worker's half is imported guarded, as
@@ -54,6 +61,8 @@ from typing import TYPE_CHECKING, Any, Final, Protocol
 
 from threetears.core.collections.delta_keep import KeepNewestUnits
 from threetears.core.collections.generation import split_generation_token
+from threetears.core.frozen_state import EMPTY, with_entry, without_entries
+from threetears.interfaces.errors import PicklesWhole
 from threetears.observe.metrics import gauge
 
 try:
@@ -96,13 +105,13 @@ _RESULT_PIECE_BYTES: Final = 1 << 20
 _SKIPPED = gauge(
     "threetears_keep_units_scope_skipped",
     description="1 while a scope of a table keeping by a rule as data is skipped by its writer because the writer's "
-    "copy is not ready for it (not at the log's head, held back, or its held units not derived), else 0",
+    "copy is not ready for it (short of the takeover head, held back, or its held units not derived), else 0",
     label_names=("table", "scope"),
 )
 _BEHIND = gauge(
     "threetears_keep_units_copy_behind",
-    description="how far behind the log's head the writer's copy of a table was, in log positions, at the last check "
-    "of a scope not ready yet; 0 once ready",
+    description="how far behind the takeover head (the log's head as its writer first read it, kept) the writer's copy "
+    "of a table was, in log positions, at the last check of a scope not ready yet; 0 once past it",
     label_names=("table", "scope"),
 )
 
@@ -127,7 +136,7 @@ class LogHead(Protocol):
         ...
 
 
-class ScopeNotReadyError(ValueError):
+class ScopeNotReadyError(PicklesWhole, ValueError):
     """a load's rows hold a scope its writer's copy is not ready for (:meth:`WriterDrops.ready` did not answer it):
     the drops of that scope cannot be named, so its rows are not loaded this round.
 
@@ -263,7 +272,8 @@ def _behind(applied: str | None, head: str) -> int:
 class WriterDrops:
     """names the units a table's keep rule lets go in each load, from the writer's own copy, its note of what the copy
     has not applied, and the load's rows (the module's docstring). One a table and a lease taken; one load of the table
-    at a time.
+    at a time. Make it once the write lease is held, ask :meth:`ready` only while holding it, and drop it when the lease
+    is lost (the module's "Tied to a lease term by its caller").
 
     A load: :meth:`ready` (the scopes the copy is ready for; load those alone), then :meth:`name` over the load's rows
     (the drops, handed to the load: ``LoadDelta(copy_only_prefixes=named.copy_only_prefixes,
@@ -274,7 +284,8 @@ class WriterDrops:
     :ptype schema: TableSchema
     :param pool: the pod's worker pool (``ComputeWorkers.pool``), over the copy's store
     :ptype pool: JobPool
-    :param head: the change log's head for the table, read from NATS (the writer's generation source)
+    :param head: the change log's head for the table, read from NATS (the writer's generation source): read once, the
+        takeover head
     :ptype head: LogHead
     :raises ValueError: for a table declaring no rule as data, or no state scope
     """
@@ -292,11 +303,16 @@ class WriterDrops:
         self._pool = pool
         self._head = head
         #: the scopes ready for this object's life (the module's "Takeover and restart")
-        self._ready: set[str] = set()
+        #: replaced whole on each change, never changed in place (``threetears.core.frozen_state``)
+        self._ready: frozenset[str] = frozenset()
         #: each commit of this writer its copy has not applied, by its token of the table
-        self._note: dict[str, _Noted] = {}
+        #: a read-only snapshot replaced whole on each change; its values are Arrow
+        self._note: Mapping[str, _Noted] = EMPTY
         #: the log's incarnation the note and the ready scopes are of; None before the first copy seen
         self._incarnation: str | None = None
+        #: the log's head as it stood when this object first had a scope waiting (the takeover head), kept: read once
+        #: an object's life (again once after a restored log); None until then
+        self._takeover: str | None = None
 
     @property
     def table(self) -> str:
@@ -340,24 +356,34 @@ class WriterDrops:
         if self._incarnation is None:
             self._incarnation = incarnation
         if incarnation != self._incarnation:
-            self._note.clear()
-            self._ready.clear()
+            self._note = EMPTY
+            self._ready = frozenset()
+            self._takeover = None
             self._incarnation = incarnation
             return
-        for token in list(self._note):
-            at = split_generation_token(token)
-            if (
-                at is not None
-                and at[0] == incarnation
-                and at[1] <= applied
-                and not self._note[token].scopes & copy.held
-            ):
-                del self._note[token]
+        applied_tokens = [
+            token
+            for token, noted in self._note.items()
+            if (at := split_generation_token(token)) is not None
+            and at[0] == incarnation
+            and at[1] <= applied
+            and not noted.scopes & copy.held
+        ]
+        if applied_tokens:
+            self._note = without_entries(self._note, applied_tokens)
 
     async def ready(self, copy: WriterCopy, scopes: Iterable[str]) -> frozenset[str]:
         """the scopes of ``scopes`` the copy is ready for: those whose drops :meth:`name` can name. A scope not ready
-        is skipped this round (load nothing of it) and asked again the next. Reads the log's head (NATS) only while
-        some scope asked is not ready yet; nothing once every one is.
+        is skipped this round (load nothing of it) and asked again the next.
+
+        Judged against the **takeover head**: the log's head read once, at the first call with a scope waiting, and
+        kept. Why fixed (the owner's question, 2026-12-03: how is a waiting scope kept from stalling): what a new writer
+        does not know is only what was written before it held the lease and is not yet in its copy, and every such
+        commit is at or before the head as it stood at that first call (the lease is held then: no earlier writer
+        commits after it). Everything this writer commits later is its note's. Judged against the live head, a scope
+        asked while this writer keeps loading the others would chase a head its own loads keep moving, its copy
+        always a commit or more behind, and might never be loaded. So the head is read once an object's life (and once
+        more after a restored log's incarnation, whose tokens are not comparable), never each round.
 
         :param copy: the writer's copy now
         :ptype copy: WriterCopy
@@ -371,15 +397,17 @@ class WriterDrops:
         asked = frozenset(scopes)
         waiting = sorted(asked - self._ready)
         if waiting:
-            head = await self._head.current(self._table)
-            behind = _behind(copy.applied, head)
+            if self._takeover is None:
+                # the one read of the head (NATS): every commit this writer did not make is at or before it
+                self._takeover = await self._head.current(self._table)
+            behind = _behind(copy.applied, self._takeover)
             for scope in waiting:
                 ready = behind == 0 and copy.derived and scope not in copy.held
                 _SKIPPED.labels(table=self._table, scope=scope).set(0 if ready else 1)
                 _BEHIND.labels(table=self._table, scope=scope).set(behind)
                 if ready:
-                    self._ready.add(scope)
-        return asked & frozenset(self._ready)
+                    self._ready = self._ready | {scope}
+        return asked & self._ready
 
     async def name(self, rows: Any, copy: WriterCopy) -> NamedDrops:
         """the units the rule lets go once ``rows`` are written: read from the copy by key prefix, beside the note and
@@ -454,7 +482,7 @@ class WriterDrops:
             raise ValueError(f"{self._table}: a commit's token is incarnation:sequence, not {token!r}")
         if self._incarnation is None:
             self._incarnation = at[0]
-        self._note[token] = _Noted(units=named.units, drops=named.drops, scopes=named.scopes)
+        self._note = with_entry(self._note, token, _Noted(units=named.units, drops=named.drops, scopes=named.scopes))
 
 
 # -- in a worker --------------------------------------------------------------------------------------------------------
