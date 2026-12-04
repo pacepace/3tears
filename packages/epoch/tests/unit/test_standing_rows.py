@@ -198,6 +198,24 @@ async def test_a_reset_reads_cold_at_the_next_question() -> None:
     assert cold.calls == 2
 
 
+async def test_a_cold_read_starts_from_nothing_never_from_what_was_held(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Flips if the cold read starts its set from what was held before it (705e70008): its set is its own build's
+    alone. ``sorted_map_steps`` always ends on the finished map, so the build is made to end on none here: the only way
+    the starting point shows. Before 705e70008 the rows held before the reset were answered."""
+    db = _FakeAgentsDb([_agent()])
+    cold = _Cold(db)
+    rows = _set(db, cold)
+    assert await rows.count() == 1
+    rows.on_table_dropped()
+
+    def no_map(*args: Any, **kwargs: Any) -> Any:  # noqa: ANN401
+        yield None
+
+    monkeypatch.setattr("threetears.epoch.standing_rows.sorted_map_steps", no_map)
+    assert await rows.count() == 0
+    assert cold.calls == 2
+
+
 async def test_cold_reads_counts_each_cold_read_and_no_followed_change() -> None:
     """Flips if cold_reads does not move at the first question and the first after a reset (the hub's derived counts
     rebuild from held() when it moves), moves at a reset before its question reads cold, or moves at a followed
