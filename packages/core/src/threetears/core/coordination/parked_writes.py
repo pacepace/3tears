@@ -52,12 +52,12 @@ from typing import TYPE_CHECKING, Any, Final
 from threetears.nats.kv_watch import KvKeyWatching
 from threetears.nats.subject_permissions import PARKED_WRITES_BUCKET
 from threetears.observe import contain, get_logger
+from threetears.observe.failures import ResourceBusyError
 from threetears.observe.metrics import counter, gauge
 
 from threetears.core.collections.retry_waits import RETRY_WAITS
 from threetears.core.coordination.lease import HeldLease, KVLease, LeaseUnavailable
 from threetears.core.frozen_state import EMPTY, frozen, with_entry
-from threetears.core.utils.pg_pool_acquire import PoolAcquireTimeoutError
 
 if TYPE_CHECKING:
     from threetears.nats.kv import KvBucketLike, KvDeclaringClient
@@ -361,8 +361,10 @@ class ParkedWrites:
     :ptype bucket_name: str
     :param max_bytes: the bucket's bound (:data:`PARKED_WRITES_MAX_BYTES`)
     :ptype max_bytes: int
-    :param busy_errors: the failures that mean "busy, nothing ran": a try failing with one (or caused by one) is
-        retried without counting toward the stuck pile
+    :param busy_errors: the failures that mean "busy": a try failing with one (or caused by one) is retried
+        without counting toward the stuck pile. The default is the platform's one busy marker
+        (:class:`~threetears.observe.failures.ResourceBusyError`), which a used-up connection pool's error and a
+        datasource driver's busy error both carry
     :ptype busy_errors: tuple[type[BaseException], ...]
     :param clock: wall-clock seconds since the epoch, for when an entry was parked
     :ptype clock: Callable[[], float]
@@ -376,7 +378,7 @@ class ParkedWrites:
         replicas: int | None,
         bucket_name: str = PARKED_WRITES_BUCKET,
         max_bytes: int = PARKED_WRITES_MAX_BYTES,
-        busy_errors: tuple[type[BaseException], ...] = (PoolAcquireTimeoutError,),
+        busy_errors: tuple[type[BaseException], ...] = (ResourceBusyError,),
         clock: Callable[[], float] = time.time,
     ) -> None:
         self._client = nats_client
