@@ -45,7 +45,7 @@ from threetears.core.collections.delta_recreate import DeltaRecreator
 from threetears.core.collections.epoch_change import ChangedRow, EpochChange
 from threetears.core.collections.lost_writes import announce_window
 from threetears.core.collections.noted_keys import NotedKeysPage, noted_key_pages
-from threetears.core.collections.schema_backed import STRING_TYPE, Column
+from threetears.core.collections.schema_backed import BIGINT_TYPE, STRING_TYPE, Column
 from threetears.core.ddl.row_epoch import RESTORE_BUCKETS
 from threetears.core.tenancy import schema_tenant
 from threetears.enforcement.no_whole_reads.schema import collect_schema
@@ -407,9 +407,10 @@ async def test_a_lost_file_s_bracket_reads_the_commit_s_rows_never_the_table_s_a
         ("CA", "r1", name) for name in ("ann", "bob", "cal", "dee", "eve")
     ]
     assert db.rows_read[VERSIONED] == 5, db.rows_read
-    # the page reader reads the scopes touched since s_min twice: once to look for a run deleted or a reset in the
-    # bracket (whole_changes), once for its walk; 51 scopes here, never a data row
-    assert db.rows_read[EPOCHS] == 2 * 51, db.rows_read
+    # the page reader reads the scopes touched since s_min once (plan T9b; twice until then): the look for a run deleted
+    # or a reset in the bracket (whole_changes) and the walk share it; 51 scopes here, never a data row
+    assert db.rows_read[EPOCHS] == 51, db.rows_read
+    assert len(db.data_reads(EPOCHS)) == 1, "one keyed read of the scope epochs a page"
     versioned = db.data_reads(VERSIONED)
     assert len(versioned) == 51, "one range a scope"
     since_ms, until_ms = s_min >> 15, s_max >> 15
@@ -482,3 +483,88 @@ async def test_an_owed_bracket_s_file_reads_the_change_s_rows_never_the_table_s_
     assert sorted(read.rows.column("candidate").to_pylist()) == ["ann", "bob", "cal", "dee", "eve"]
     for query, _args in db.data_reads(VERSIONED):
         assert _judged_keyed(tmp_path, query) == [], query
+
+
+class _CountingStampedDb(RangeDb):
+    """the range database, counting the rows each statement of the stamped table answers, and every statement."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.stamped_rows = 0
+
+    async def fetch(self, query: str, *args: Any) -> list[Any]:
+        rows = await super().fetch(query, *args)
+        if f'"{STAMPED}"' in query:
+            self.stamped_rows += len(rows)
+        return rows
+
+
+async def test_a_stamped_table_s_bracket_reads_the_commit_s_rows_never_the_table_s_at_a_million_rows(
+    tmp_path: Path,
+) -> None:
+    """Flips if the writer's bracket read for a stamped table (plan T9b: the read a rebuild past the log and an owed
+    ``keys`` file share, ``delta_recreate._bracket_keys``) reads anything but the restore index's 16 bucket ranges of
+    the commit's bracket: a read of the table, of a bucket whole, or of a range wider than the bracket's milliseconds.
+    A 5-row commit (four rows and one gone row, over four buckets) in a stamped table of 1,000,000 other rows over all
+    16 buckets, stamped long before it, and rows written since: exactly the commit's 5 rows read, every statement
+    counted.
+
+    Each read, its key and the rows it touches for this five-row change:
+    - the catalog's restore declarations (``pg_description``, by the table's name): one statement, no table row;
+    - the key columns' types (``pg_attribute``, by the relation and its key's names): one statement, no table row;
+    - the table's resets in the bracket (the run-marker table's key: table, the reset scope, epoch range): one
+      statement, none found;
+    - the 16 ``(epoch_bucket, epoch)`` ranges, one statement a bucket, each ``epoch_bucket = $1 AND epoch`` between
+      the bracket's floor and ceiling: 5 rows in all, the commit's; never the 1,000,000.
+    A stamped table has no scope epochs: none read."""
+    db = _CountingStampedDb()
+    db.bulk_stamped("S", 1_000_000, _FLOOR - 10_000_000)
+    for at, (run, bucket) in zip((3, 4, 6, 8), (("a", 1), ("b", 5), ("c", 9), ("d", 13)), strict=True):
+        db.stamped("CA", run, bucket, _COMMIT_FLOOR + at)
+    db.stamped("CA", "e", 2, _COMMIT_FLOOR + 9, gone=True)
+    later = ((int(_UNTIL.timestamp() * 1000) + 5_000) << 15) + 1
+    for bucket in range(RESTORE_BUCKETS):
+        db.stamped("NV", f"late{bucket}", bucket, later)
+    s_min, s_max = _COMMIT_FLOOR + 3, _COMMIT_FLOOR + 9
+    table = FollowedTable(
+        name=STAMPED,
+        key=(SCOPE, "run_id"),
+        columns=tuple(
+            Column(name=name, column_type=kind)
+            for name, kind in ((SCOPE, STRING_TYPE), ("run_id", STRING_TYPE), ("rows", BIGINT_TYPE))
+        ),
+        delta_files=True,
+    )
+    owed = f"{STAMPED}/00112233445566778899aabbccddeeff.arrow"
+    record = EpochChange(
+        table=STAMPED,
+        token="inc:9",
+        keys_unknown=True,
+        delta_file=owed,
+        delta_file_unconfirmed=True,
+        delta_file_owed="keys",
+        delta_file_keys_only=True,
+        s_min=s_min,
+        s_max=s_max,
+    )
+    reader = PoolNotedKeysReader(db, notes_schema=SCHEMA, tenant_token=_TENANT)
+    recreator = DeltaRecreator([table], db, _OwedLog(record, None), root=tmp_path, notes=reader)
+    db.sent.clear()
+    db.stamped_rows = 0
+
+    assert await recreator.confirm_owed(STAMPED, record) == "recreated"
+
+    read = read_delta_key_rows(tmp_path / owed, state_column=SCOPE, table=STAMPED)
+    assert read.confirmed and read.keys_only and not read.recreated_partial
+    assert sorted(read.rows.column("run_id").to_pylist()) == ["a", "b", "c", "d", "e"]
+    assert db.stamped_rows == 5, db.stamped_rows
+    stamped = db.data_reads(STAMPED)
+    assert len(stamped) == RESTORE_BUCKETS, "one range a bucket"
+    since_ms, until_ms = s_min >> 15, s_max >> 15
+    for query, args in stamped:
+        assert 't."epoch_bucket" = $1' in query, query
+        assert since_ms << 15 in args and ((until_ms + 1) << 15) - 1 in args, args
+    assert db.data_reads(EPOCHS) == [], "a stamped table has no scope epochs"
+    others = [query for query, _ in db.sent if f'"{STAMPED}"' not in query]
+    assert len(others) == 3, others
+    assert len(db.sent) == RESTORE_BUCKETS + 3, db.sent
