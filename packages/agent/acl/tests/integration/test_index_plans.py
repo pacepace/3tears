@@ -340,7 +340,8 @@ async def _seed_namespaces(conn: asyncpg.Connection) -> None:
 
 
 async def test_namespaces_owner_agent_id(conn: asyncpg.Connection) -> None:
-    """Flips if an agent's own namespace, or an owned one by its triple, stops reading idx_namespaces_owner_agent_id."""
+    """Flips if an agent's own namespace, an owned one by its triple, or the ids of its namespaces of a type stop
+    reading idx_namespaces_owner_agent_id."""
     await _seed_namespaces(conn)
     agent = await conn.fetchval("SELECT owner_agent_id FROM namespaces WHERE owner_agent_id IS NOT NULL LIMIT 1")
     plan = await _planned(conn, acl.NamespaceCollection, lambda namespaces: namespaces.get_by_agent_id(agent, "agent"))
@@ -351,6 +352,11 @@ async def test_namespaces_owner_agent_id(conn: asyncpg.Connection) -> None:
         lambda namespaces: namespaces.get_by_owner_and_customer(
             namespace_type="agent", owner_agent_id=agent, customer_id=uuid.uuid4()
         ),
+    )
+    assert plan_uses_index(plan, "idx_namespaces_owner_agent_id"), plan.plan
+    # the ids of one agent's namespaces of a type, both partitions by key: the hub's workspace-allow materializer
+    plan = await _planned(
+        conn, acl.NamespaceCollection, lambda namespaces: namespaces.list_ids_by_agent_and_type(agent, "workspace")
     )
     assert plan_uses_index(plan, "idx_namespaces_owner_agent_id"), plan.plan
 

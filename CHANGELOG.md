@@ -132,6 +132,39 @@ declares the KV bucket `<namespace>-parked-writes` (memory storage, 32 MiB, a wr
 `ParkedWritesUnavailableError` when it cannot: the process must not start without it, and there is no setting that
 skips it. The hub principal is granted `<namespace>-parked-writes` in `subject_permissions` (`PARKED_WRITES_BUCKET`).
 
+### agent-acl: `NamespaceCollection.list_ids_by_agent_and_type` reads the namespaces one agent owns by its id
+
+**Added:** `NamespaceCollection.list_ids_by_agent_and_type(agent_id, namespace_type) -> list[UUID]`: the id of every
+namespace of one type whose `owner_agent_id` is the agent, and only the ids. One statement through
+`idx_namespaces_owner_agent_id` (agent-acl v003, which now names it as a purpose), both partitions by key
+(`row_scope` `platform` and `customer`: a workspace an event of the old shape filed with no customer is `platform`, and
+a rescope moves a row between them). No row is written into L1/L2. Empty without an L3 pool.
+
+Consumer note: ask `list_ids_by_agent_and_type(agent_id, "workspace")` instead of `list_by_type("workspace")` and a
+filter on `owner_agent_id` (the hub's `agents/access_materialization.py` `_workspace_allow_scopes`, on every agent's
+access apply and its parked re-sweep). `list_by_type` reads every namespace of the type on the platform, both
+partitions, full rows, and writes each into L1, to keep the few one agent owns.
+
+### enforcement: dict_state_detection refuses state changed in place through an object's `__dict__`
+
+The mutated-in-place walk (narrow and widened alike) now follows a value read out of an object's attribute dict:
+`x.__dict__.setdefault(k, ...)`, `x.__dict__[k]`, `x.__dict__.get(k)`, `vars(x)[k]`, `vars(x).setdefault(k, ...)`, and
+the same through a name bound to `x.__dict__` / `vars(x)`. When that value, an entry of it, or a name bound to either
+(an annotated assignment too) is changed in place, the change is refused as `(x.__dict__).k`, in any function: a method,
+or a module-level function in a module with no other shared state, which the walk did not scan before. Reading the
+attribute dict, building a new value from it (`dict(x.__dict__)`, `{**vars(x)}`, `.copy()`), and setting an attribute
+whole through it (`x.__dict__[k] = v`, `x.__dict__.setdefault(k, v)`, `vars(x).update(...)`) stay fine.
+
+It found three in core's `SchemaBackedCollection`, each now replaced whole: the L1 change listeners (a tuple), the
+table drops running on threads (a frozenset, a finished one dropped by `_forget_l1_drop`), and the distrusted key
+prefixes (a read-only map of shapes onto a `HashedMap` of prefixes). No signature changed: `add_l1_change_listener`
+still returns its remover, `distrusted_prefixes()` still answers a dict.
+
+Consumer note: a consumer's own `run_dict_state_enforcement` run may now flag such sites. The hub's
+`customers/principal_endpoints.py` (`request.app.state.__dict__.setdefault("customer_users_resync_locks", {})`, then
+`locks.setdefault(customer_id, asyncio.Lock())`) is one: keep the locks as an immutable value assigned whole (a
+`threetears.core.frozen_state` map, rebuilt when a customer's lock is first wanted), owned by one object made at start.
+
 ### enforcement: no_whole_reads judges a `by=` named by a mapping constant on its pins
 
 A keyed helper whose `by=` names a mapping of pins bound once at a module's top level (a dict literal, or one wrapped in
