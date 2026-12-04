@@ -152,47 +152,64 @@ class TestChunks:
             )
 
 
+#: the keys the no-Python-object test binds: under the binder's worker bound (10,000 keys), so their distinct keys are
+#: found on this process
+_BOUND_KEYS = 9_000
+
+
+@pytest.fixture(params=["uuid", "composite"])
+def keys_and_teeth(request: pytest.FixtureRequest) -> tuple[KeyBatch, int, int]:
+    """a batch of :data:`_BOUND_KEYS` keys, the columns a statement binds as texts, and what the same keys allocate as
+    one Python value each (what a list bind makes): the bound's teeth.
+
+    Measured here, in a sync fixture off the event loop: holding every key as a Python object under tracemalloc is the
+    test's own CPU, no part of the binding it judges, and on the loop it held one turn 0.40 s of 0.45 s on a busy pool
+    runner (brooks-5950x, 2026-12-03), past the loop-stall limit.
+
+    :return: the keys, how many key columns a statement binds, and the bytes the keys take as Python values
+    :rtype: tuple[KeyBatch, int, int]
+    """
+    if request.param == "uuid":
+        keys = KeyBatch(("id",), [pa.array([uuid.UUID(int=n) for n in range(_BOUND_KEYS)], pa.uuid())], ("uuid",))
+    else:
+        keys = KeyBatch(
+            ("state", "id"),
+            [pa.array([f"s{n % 50}" for n in range(_BOUND_KEYS)]), pa.array(range(_BOUND_KEYS), pa.int64())],
+            ("text", "bigint"),
+        )
+    tracemalloc.start()
+    try:
+        held = [column.to_pylist() for column in keys.keys]
+        _, per_key = tracemalloc.get_traced_memory()
+    finally:
+        tracemalloc.stop()
+    assert len(held[0]) == _BOUND_KEYS
+    return keys, len(keys.columns), per_key
+
+
 class TestNoKeyIsAPythonObject:
-    async def test_binding_allocates_the_texts_alone(self) -> None:
+    async def test_binding_allocates_the_texts_alone(self, keys_and_teeth: tuple[KeyBatch, int, int]) -> None:
         """Flips if the keyed COPY makes a Python object a key on the way in (a key's tuple, a value's text, a list of
         them): what it allocates is bounded by the texts it binds, where one Python value a key is over that bound.
         Under the binder's worker bound (10,000 keys), so the distinct keys are found here, on this process; UUIDs and
         a composite key, every statement rendered and sent. The method of test_keyed_binding's
         TestNoKeyIsAPythonObjectOnTheWayIn."""
-        count = 9_000
-        cases = [
-            (KeyBatch(("id",), [pa.array([uuid.UUID(int=n) for n in range(count)], pa.uuid())], ("uuid",)), 1),
-            (
-                KeyBatch(
-                    ("state", "id"),
-                    [pa.array([f"s{n % 50}" for n in range(count)]), pa.array(range(count), pa.int64())],
-                    ("text", "bigint"),
-                ),
-                2,
-            ),
-        ]
-        for keys, width in cases:
-            await copy_keyed_batch(_Pool(Dialect.POSTGRES), "t", keys=keys, columns=["v"], batch=1_000)  # warm
-            pool = _Pool(Dialect.POSTGRES)
-            tracemalloc.start()
-            try:
-                await copy_keyed_batch(pool, "t", keys=keys, columns=["v"], batch=1_000)
-                _, peak = tracemalloc.get_traced_memory()
-            finally:
-                tracemalloc.stop()
-            binds = [param for _, params, _ in pool.copied for param in params[:width]]
-            assert len(pool.copied) == 9 and all(isinstance(bind, str) for bind in binds)
-            text_bytes = sum(len(bind.encode()) for bind in binds)
-            bound = 1.25 * text_bytes + 256 * 1024
-            assert peak <= bound, f"{width} column(s): {peak} bytes allocated binding {text_bytes} of texts"
-            # the bound's teeth: the same keys as one Python value each (what a list bind makes) are over it
-            tracemalloc.start()
-            try:
-                held = [column.to_pylist() for column in keys.keys]
-                _, per_key = tracemalloc.get_traced_memory()
-            finally:
-                tracemalloc.stop()
-            assert len(held[0]) == count and per_key > bound
+        keys, width, per_key = keys_and_teeth
+        await copy_keyed_batch(_Pool(Dialect.POSTGRES), "t", keys=keys, columns=["v"], batch=1_000)  # warm
+        pool = _Pool(Dialect.POSTGRES)
+        tracemalloc.start()
+        try:
+            await copy_keyed_batch(pool, "t", keys=keys, columns=["v"], batch=1_000)
+            _, peak = tracemalloc.get_traced_memory()
+        finally:
+            tracemalloc.stop()
+        binds = [param for _, params, _ in pool.copied for param in params[:width]]
+        assert len(pool.copied) == 9 and all(isinstance(bind, str) for bind in binds)
+        text_bytes = sum(len(bind.encode()) for bind in binds)
+        bound = 1.25 * text_bytes + 256 * 1024
+        assert peak <= bound, f"{width} column(s): {peak} bytes allocated binding {text_bytes} of texts"
+        # the bound's teeth: the same keys as one Python value each (what a list bind makes) are over it
+        assert per_key > bound
 
 
 class TestRefusals:
