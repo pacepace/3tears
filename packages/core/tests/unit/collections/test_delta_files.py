@@ -313,11 +313,17 @@ async def test_without_a_hand_off_directory_a_large_part_is_saved_on_a_thread_co
     shared-memory hand-off directory is named: it is saved on a thread of the serving process as before, counted."""
     monkeypatch.delenv("THREETEARS_DELTA_HANDOFF_DIR", raising=False)
     count = 200_000
-    rows = pa.table(
-        {"office_key": pa.array(["sn_NC1"] * count), "geo_id": pa.array([f"{i:060d}" for i in range(count)])}
-    )
-    load = _collection().table_delta()
-    load.load([rows], [count], {})
+
+    def loaded() -> TableDelta:
+        # built on a thread: 200,000 keys made and loaded in the test's coroutine held the loop past the stall limit
+        rows = pa.table(
+            {"office_key": pa.array(["sn_NC1"] * count), "geo_id": pa.array([f"{i:060d}" for i in range(count)])}
+        )
+        load = _collection().table_delta()
+        load.load([rows], [count], {})
+        return load
+
+    load = await asyncio.to_thread(loaded)
     before = _saves("thread")
     timed, spent = _save_seconds("thread")
     files = await save_delta_files({"results": load}, version=None)
