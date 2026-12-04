@@ -30,6 +30,7 @@ from prometheus_client import REGISTRY
 
 from packages.core.tests.unit.collections.epoch_range_db import (
     EPOCHS,
+    REGION,
     RESULTS,
     RUNS,
     SCOPE,
@@ -56,12 +57,8 @@ from threetears.core.collections.epoch_reads import epoch_range
 from threetears.core.collections.lost_writes import (
     WriteBackstop,
     WriterBeats,
-    _Advance,
-    _owed_of,
-    _under_owner_key,
     announce_window,
 )
-from threetears.core.collections.noted_change import NotedChange
 from threetears.core.collections.table_restore import RestoredTable, restored_tables
 from threetears.core.coordination.lease import KVLease
 from threetears.core.ddl.run_markers import RUN_MARKERS_TABLE
@@ -638,19 +635,34 @@ async def test_a_bracket_whose_append_failed_holds_nothing() -> None:
     assert pool.holds() == []
 
 
-def test_a_reset_in_a_window_owes_the_clear_alone() -> None:
+async def test_a_reset_in_a_window_owes_the_clear_alone() -> None:
     """Flips if a reset recorded again from a lost window, for an owner that writes owed files, owes anything but the
-    clear alone (``cleared``), or a whole change no owed file describes is given one."""
-    reset = _Advance(whole=NotedChange(table=VERSIONED, whole_table=True, reason="reset"))
-    name, kind, s_min, s_max = _owed_of(VERSIONED, reset)
-    assert name is not None and name.startswith(f"{VERSIONED}/owed-") and kind == "cleared"
-    assert (s_min, s_max) == (None, None)
-    assert _owed_of(VERSIONED, _Advance(whole=NotedChange(table=VERSIONED, whole_table=True))) == (
-        None,
-        None,
-        None,
-        None,
+    clear alone (``cleared``): a file of its own under the table's name, and no bracket (a clear reads no key).
+
+    The window holds the reset as a real reset leaves it: its marker in the run-marker table, nothing else.
+    ``_owed_of``'s other whole-change branch (a whole change naming no prefixes that is no reset, owing nothing) is
+    not reached here: no window can hold one (the window's whole changes are ``table_resets``' resets and
+    ``run_marker_changes``' runs, each naming at least one prefix), so no honest data produces it."""
+    pool = _Pool()
+    pool.declared = {VERSIONED: RESULTS}
+    pool.reset_marker(int(_START * 1000) << 15)
+    source = await _logged()
+    done = await announce_window(
+        pool,
+        generation_source=source,
+        notes_schema="platform",
+        since=_at(_START - 1),
+        until=_at(_START + 1),
+        why="recovery",
+        owners_write_owed=_Gate(lambda relation: True),
     )
+    assert done.advanced == (VERSIONED,) and not done.failed
+    [reset] = await _recorded(source, VERSIONED)
+    assert reset.whole_table and reset.reason == "reset" and not reset.prefixes
+    name = reset.delta_file
+    assert name is not None and name.startswith(f"{VERSIONED}/owed-") and reset.delta_file_owed == "cleared"
+    assert (reset.s_min, reset.s_max) == (None, None)
+    assert pool.holds() == [], "a cleared file reads nothing from L3, so it holds nothing"
 
 
 # --- owed files: two owners' tables of one name, told apart by their relation ----------------------------------------
@@ -999,25 +1011,99 @@ async def test_a_by_schema_tables_bracket_still_names_its_owed_file_under_its_sc
     assert everyone == []
 
 
+#: the versioned table declared tenant by its nullable :data:`REGION` (in no key): a row naming a region goes under
+#: that region's key (``v-<region>``), a row naming none under ``_all``, the key the table's owner reads
+_BY_REGION: Final = TableSchema(
+    name=VERSIONED,
+    primary_key=(SCOPE, "run_id", "candidate"),
+    columns=[
+        Column(SCOPE, STRING_TYPE),
+        Column("run_id", STRING_TYPE),
+        Column("candidate", STRING_TYPE),
+        Column("votes", BIGINT_TYPE),
+        Column(REGION, STRING_TYPE, nullable=True),
+    ],
+    tenancy=tenant_column(REGION),
+    row_epoch=row_versions(SCOPE, epochs=EPOCHS, scope_prefix="state:"),
+    l1_eviction=Declared(Policy.EVICTABLE, "a test's versioned table, tenant by a nullable column"),
+)
+
+#: the versioned table declared tenant by its run: a run deleted (its prefix naming the run) is that run's tenant's
+_BY_RUN: Final = TableSchema(
+    name=VERSIONED,
+    primary_key=(SCOPE, "run_id", "candidate"),
+    columns=[
+        Column(SCOPE, STRING_TYPE),
+        Column("run_id", STRING_TYPE),
+        Column("candidate", STRING_TYPE),
+        Column("votes", BIGINT_TYPE),
+    ],
+    tenancy=tenant_column("run_id"),
+    row_epoch=row_versions(SCOPE, epochs=EPOCHS, scope_prefix="state:"),
+    l1_eviction=Declared(Policy.EVICTABLE, "a test's versioned table, tenant by its run"),
+)
+
+
+def _rows_of(records: Sequence[EpochChange]) -> list[tuple[list[list[str]], str | None]]:
+    """each record's rows' keys, and the kind of owed file it names."""
+    return [([list(row.ids) for row in record.rows or ()], record.delta_file_owed) for record in records]
+
+
 async def test_a_column_tables_rows_owe_a_file_on_the_owner_s_key_alone_and_every_other_key_s_rows_are_as_before() -> (
     None
 ):
     """Flips if a window's rows of a column table (each under its own tenant's key) are one advance naming one owed
     file: its records then go under each customer's key, which the table's owner (``PodTenants(schema=...)``, reading
-    such a table under ``_all``) never reads, so the file is never written whole. Each tenant's rows are their own
-    advance; only the ``_all`` rows owe; a customer's rows name none, as before owed files."""
+    such a table under ``_all``) never reads, so the file is never written whole (the epoch source refuses an owed
+    file over two tenants, and the table's announce fails). Each tenant's rows are their own advance; only the
+    ``_all`` rows (a ``NULL`` tenant column) owe; a customer's rows name none, as before owed files."""
     pool = _Pool()
-    pool.declared = {VERSIONED: RESULTS}
+    pool.declared = {VERSIONED: _BY_REGION}
     pool.owner_schema(_POD)
-    (relation,) = [replace(r, tenancy=tenant_column("run_id")) for r in await restored_tables(pool) if r.schema == _POD]
-    rows = [
-        ChangedRow(ids=["CA", "r1", "c1"], tenant="v-r1"),
-        ChangedRow(ids=["CA", "r1", "c2"], tenant="v-r1"),
-        ChangedRow(ids=["CA", "r2", "c1"]),
-    ]
-    keyed = _under_owner_key([_Advance(rows=rows), _Advance(tenant="v-r1", keys_unknown=True)], relation)
-    assert [([row.ids for row in a.rows or ()], a.tenant, owes) for a, owes in keyed] == [
-        ([["CA", "r1", "c1"], ["CA", "r1", "c2"]], None, False),
-        ([["CA", "r2", "c1"]], None, True),
-        ([], "v-r1", False),
-    ]
+    pool.version("CA", "r1", "c1", (int(_START * 1000) + 5) << 15, schema=_POD, region="r1")
+    pool.version("CA", "r1", "c2", (int(_START * 1000) + 6) << 15, schema=_POD, region="r1")
+    pool.version("CA", "r2", "c1", (int(_START * 1000) + 7) << 15, schema=_POD)
+    bus = FakeNatsClient()
+    source = await _logged_on(bus)
+    done = await announce_window(
+        pool,
+        generation_source=source,
+        notes_schema="platform",
+        since=_at(_START - 1),
+        until=_at(_START + 1),
+        why="recovery",
+        owners_write_owed=_Gate(lambda relation: relation.schema == _POD),
+    )
+    assert done.advanced == (VERSIONED,) and not done.failed, "no advance spans two keys"
+    customer = await _by_key(bus, record_tenant(_POD, tenant_column(REGION), "r1"))
+    assert _rows_of(customer) == [([["CA", "r1", "c1"], ["CA", "r1", "c2"]], None)], "a customer's rows name none"
+    assert all(record.delta_file is None for record in customer)
+    assert _rows_of(await _by_key(bus, None)) == [([["CA", "r2", "c1"]], "keys")], "the owner's key's rows owe"
+
+
+async def test_a_column_tables_rowless_change_under_a_customer_s_key_names_no_owed_file() -> None:
+    """Flips if a rowless record of a column table under a customer's key (a run deleted, its prefix naming the run's
+    tenant) names an owed file: the table's owner reads it under ``_all`` alone, so a file named there is never
+    written, and every platform reader of the table waits on it for ever. Its rows of that tenant name none either."""
+    pool = _Pool()
+    pool.declared = {VERSIONED: _BY_RUN}
+    pool.owner_schema(_POD)
+    pool.run_marker("CA", "r1", int(_START * 1000) << 15, schema=_POD)
+    pool.version("CA", "r1", "c1", (int(_START * 1000) + 5) << 15, schema=_POD)
+    bus = FakeNatsClient()
+    source = await _logged_on(bus)
+    done = await announce_window(
+        pool,
+        generation_source=source,
+        notes_schema="platform",
+        since=_at(_START - 1),
+        until=_at(_START + 1),
+        why="recovery",
+        owners_write_owed=_Gate(lambda relation: relation.schema == _POD),
+    )
+    assert done.advanced == (VERSIONED,) and not done.failed
+    run, rows = await _by_key(bus, record_tenant(_POD, tenant_column("run_id"), "r1"))
+    assert run.whole_table and not run.rows and run.prefixes, "the run deleted: rowless, under the run's key"
+    assert run.delta_file is None and run.delta_file_owed is None
+    assert _rows_of([rows]) == [([["CA", "r1", "c1"]], None)]
+    assert await _by_key(bus, None) == [], "nothing under the owner's key: the window held no row of no tenant"
