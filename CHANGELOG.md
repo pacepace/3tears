@@ -8,6 +8,19 @@ packages (bumped in lock-step).
 
 ## v0.96.6 -- 2026-12-03
 
+### core: the use-the-helper source check reads pins spread from a shared constant
+
+**Fixed:** `threetears.core.testing.rewrites.assert_source_says` read only pins written out in a call's `by=` (and
+`start=`, `values=`), so a read applying a rule written once and spread in (`by={"id": agent_uuid,
+**AGENT_CREDENTIAL_RULE}`) failed the check though its statement was right. A `**NAME` or `**module.NAME` spread is now
+read by its value in the call's module (the same import the check already makes for a paged call's columns and sort),
+merged in Python's order (the last value written for a key wins), and each spread pin held to the manifest by value:
+the literal of the same type (`False` is not `0`), `AnyOf(<the literals>, cast=None)` for a literal set. A spread it
+cannot read that way (a call, a dict display, a local or parameter, a name not in the module, a value that is not a
+mapping of column names) fails the check with a message naming the spread and why.
+
+**Consumers:** nothing to change; a repo's generated `test_helper_rewrites_same_results` now holds such reads.
+
 ### core: a described statement's parameter types as one array of OIDs
 
 **Added:** `DescribedStatement.parameter_type_ids`: the type OID the database's Describe reported for each parameter,
