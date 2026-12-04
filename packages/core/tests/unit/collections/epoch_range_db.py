@@ -219,6 +219,25 @@ class RangeDb:
             f"INSERT INTO {SCHEMA}.{STAMPED} VALUES (?, ?, 1, ?, ?, ?)", [state, run, epoch, bucket, gone]
         )
 
+    def bulk_stamped(self, state: str, count: int, epoch: int) -> None:
+        """``count`` rows of the stamped table in one state, runs ``r0`` on, all at one epoch, spread over the restore
+        buckets by their number (``i % 16``).
+
+        :param state: their state
+        :ptype state: str
+        :param count: how many
+        :ptype count: int
+        :param epoch: their stamp
+        :ptype epoch: int
+        :return: nothing
+        :rtype: None
+        """
+        self._conn.execute(
+            f"INSERT INTO {SCHEMA}.{STAMPED} SELECT ?, 'r' || i::text, 1, ?, (i % 16)::SMALLINT, false "
+            "FROM range(?) AS r(i)",
+            [state, epoch, count],
+        )
+
     def run_marker(self, state: str, run: str, epoch: int, *, schema: str = SCHEMA) -> None:
         """a run of the versioned table deleted at ``epoch``: its marker, its scope touched.
 
