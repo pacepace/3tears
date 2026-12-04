@@ -2825,12 +2825,16 @@ class _ProxyConnection:
         _uncut(response, query, "tx.fetch")
         return rows
 
-    def _copy_payload(self, table: str, columns: Sequence[str], records: Sequence[Sequence[Any]]) -> dict[str, Any]:
+    def _copy_payload(
+        self, table: str, columns: Sequence[str], records: Sequence[Sequence[Any]], *, append: bool = False
+    ) -> dict[str, Any]:
         """the ``l3.tx.copy`` request for rows of ``table`` in the open transaction, saying whether its rows stamp row
         epochs (:func:`~threetears.core.backends.broker_generation.stamp_fields`).
 
         each row's values cross the rail as a statement's parameters do
-        (:func:`~threetears.core.backends.schema_sql.transport_param`), in the order of ``columns``.
+        (:func:`~threetears.core.backends.schema_sql.transport_param`), in the order of ``columns``. The rows come
+        last: a hub reads a large request's other fields from its head alone, before its rows, and refuses a field
+        named after them, which that head cannot see.
 
         :param table: the table copied into
         :ptype table: str
@@ -2838,7 +2842,9 @@ class _ProxyConnection:
         :ptype columns: Sequence[str]
         :param records: the rows' values, each in the order of ``columns``
         :ptype records: Sequence[Sequence[Any]]
-        :return: the request payload
+        :param append: the rows are a versioned table's new versions (:data:`APPEND_FIELD`)
+        :ptype append: bool
+        :return: the request payload, its rows its last field
         :rtype: dict[str, Any]
         """
         return {
@@ -2847,8 +2853,9 @@ class _ProxyConnection:
             "tx_id": str(self.tx_id),
             "table": table,
             "columns": list(columns),
-            "rows": [[transport_param(value) for value in record] for record in records],
             **stamp_fields(),
+            **({APPEND_FIELD: True} if append else {}),
+            "rows": [[transport_param(value) for value in record] for record in records],
         }
 
     def _copy_envelope(self, table: str, columns: Sequence[str], rows: ArrowCopyRows) -> dict[str, Any]:
@@ -3003,8 +3010,10 @@ class _ProxyConnection:
                 slow_path("nats_proxy.copy_json", len(records), "the hub reads no arrow copy")
             elif not arrow_copy_available():
                 slow_path("nats_proxy.copy_json", len(records), "pyarrow is not installed")
-            payload = await _on_copy_thread(self._copy_payload, table_name, columns, records)
-            response = await self.tx_request(subject, {**payload, **appending}, offload_encode="copy")
+            payload = await _on_copy_thread(
+                functools.partial(self._copy_payload, append=append), table_name, columns, records
+            )
+            response = await self.tx_request(subject, payload, offload_encode="copy")
         else:
             envelope = self._copy_envelope(table_name, columns, rows)
             response = await self.tx_request(
