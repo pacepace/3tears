@@ -78,7 +78,7 @@ from typing import Any, Final
 from threetears.core.processes import start_pool_worker, start_worker_server
 from threetears.core.utils.cpu_quota import arrow_io_threads, effective_cpu_count
 from threetears.interfaces.errors import sendable_error
-from threetears.observe import get_logger
+from threetears.observe import contain, get_logger
 from threetears.observe.metrics import counter, gauge
 
 __all__ = [
@@ -578,6 +578,10 @@ def _worker_call(job: Callable[..., Any], args: tuple[Any, ...], judged: bool) -
         answer = _plain_call(job, args)
     except Exception as exc:  # prawduct:allow prawduct/broad-except -- sent back and raised in the serving process: itself, or its text when it cannot cross
         cost = meter.ended()
+        # any job's error, whatever its type: the worker stops it here only to send it, with its cost, to the serving
+        # process, which raises it to the caller; contained (logged and counted in the worker) as SharedArrowPool's
+        # jobs are. After the meter ends, so the log line is not counted in the job's cost
+        contain(exc, log=log, what="a worker job failed; raised in the serving process", level="warning")
         trace = "".join(traceback.format_exception(exc))
         return None, sendable_error(exc), trace, cost, _private_bytes() if judged else None
     cost = meter.ended()
