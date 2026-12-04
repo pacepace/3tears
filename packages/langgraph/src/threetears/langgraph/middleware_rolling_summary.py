@@ -11,12 +11,14 @@ other shape, and their persisted cursors disagreed, so this is that shape, once:
 - **Folds only at a turn's start.** It folds only on a turn's first model call -- when the window ends
   with the user's ``HumanMessage``; a tool loop's later calls only trim.
 - **Every summary call fits.** A backlog bigger than ``fold_budget`` (one that built up while summary
-  calls kept failing, say) is folded in consecutive chunks, each one call within the budget, and each
-  stored as it lands: a failure part way keeps the chunks already folded, and the next turn carries
-  on from there. One message bigger than the budget is clipped in the transcript the summarizer
-  reads (only there: the history keeps it whole).
-- **Never an orphaned tool result.** The kept tail never opens on a ``ToolMessage`` whose requesting
-  ``AIMessage`` was folded away (providers reject that).
+  calls kept failing, say) is folded in consecutive chunks, each one call within the budget, each
+  call carrying the summary so far. A chunk may end inside a run of tool results (one call can make
+  thousands), so the summary is stored only where the next message is not a tool result: a failure
+  part way keeps what was stored, and the next turn carries on from there. One message bigger than
+  the budget is clipped in the transcript the summarizer reads (only there: the history keeps it
+  whole).
+- **Never an orphaned tool result.** Neither the kept tail nor a stored cursor ever opens on a
+  ``ToolMessage`` whose requesting ``AIMessage`` was folded away (providers reject that).
 - **A durable cursor.** The summary and a cursor -- the id of the last folded message, with a count
   as the fallback for id-less messages -- live behind a :class:`SummaryStore`. Its ``save`` is a
   compare-and-swap, so two pods folding one conversation at once cannot interleave; the loser uses
@@ -163,7 +165,9 @@ def _chunks(
     """Split ``messages``, in order, into consecutive runs that each fit ``budget`` tokens.
 
     Every run holds at least one message; a message over the budget alone is its own run (the caller
-    clips it). A tool result stays in its call's run, so no run after the first opens on one. Counting is incremental per message, so a long backlog costs one pass.
+    clips it). A run may end anywhere, a run of tool results included: the caller stores the summary
+    only where the next message is not a tool result. Counting is incremental per message, so a long
+    backlog costs one pass.
 
     :param messages: the messages to fold, oldest first
     :ptype messages: list[BaseMessage]
@@ -179,9 +183,7 @@ def _chunks(
     used = 0
     for message in messages:
         size = count_tokens([message])
-        # never a chunk that opens on a tool result: were a later chunk's summary to fail, the window
-        # the model reads would open on one, orphaned from its call
-        if run and used + size > budget and not isinstance(message, ToolMessage):
+        if run and used + size > budget:
             runs.append(run)
             run, used = [], 0
         run.append(message)
@@ -317,7 +319,11 @@ class RollingSummaryMiddleware(AgentMiddleware):
     async def _fold(
         self, store: SummaryStore, state: SummaryState | None, to_fold: list[BaseMessage], start: int
     ) -> tuple[SummaryState | None, bool]:
-        """Fold ``to_fold`` into the stored summary, a chunk per summary call, storing each as it lands.
+        """Fold ``to_fold`` into the stored summary, a chunk per summary call, each carrying the summary so far.
+
+        The summary is stored after a chunk only where the next message is not a tool result (or nothing
+        follows), so a stored cursor never leaves a tool result orphaned from its call. A failed call
+        keeps what was stored and drops the chunks summarized since: the next turn folds them again.
 
         :param store: this conversation's summary store
         :ptype store: SummaryStore
@@ -331,30 +337,37 @@ class RollingSummaryMiddleware(AgentMiddleware):
         :rtype: tuple[SummaryState | None, bool]
         """
         runs = _chunks(to_fold, budget=self._fold_budget, count_tokens=self._count_tokens)
-        through = start
+        stored, working = state, state
+        through, unsaved = start, 0
         for i, run in enumerate(runs):
-            text = await self._summarize(state, run, remaining=sum(len(r) for r in runs[i:]))
+            text = await self._summarize(working, run, remaining=sum(len(r) for r in runs[i:]))
             if text is None:
-                return state, False
+                return stored, False
             through += len(run)
-            folded = SummaryState(text=text, through_id=run[-1].id, through_count=through)
-            if not await store.save(folded, expected=state):
+            unsaved += len(run)
+            working = SummaryState(text=text, through_id=run[-1].id, through_count=through)
+            following = runs[i + 1][0] if i + 1 < len(runs) else None
+            if isinstance(following, ToolMessage):
+                # the cut falls inside a run of tool results: carry on, store at the next safe cut
+                continue
+            if not await store.save(working, expected=stored):
                 # Another writer folded this conversation first: use theirs, fold no further this turn.
                 return await store.load(), False
-            state = folded
+            stored = working
             log.info(
                 "conversation summarized",
                 extra={
                     "extra_data": {
-                        "messages_folded": len(run),
+                        "messages_folded": unsaved,
                         "chunk": i + 1,
                         "chunks": len(runs),
                         "token_budget": self._budget,
                     }
                 },
             )
-            await self._notify(len(run), text)
-        return state, True
+            await self._notify(unsaved, text)
+            unsaved = 0
+        return stored, True
 
     async def _summarize(self, state: SummaryState | None, to_fold: list[BaseMessage], *, remaining: int) -> str | None:
         """Write the next rolling summary (the prior one plus the messages being folded), or ``None``.
