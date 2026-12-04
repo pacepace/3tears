@@ -36,7 +36,7 @@ from threetears.core.collections.delta_files import (  # noqa: E402
     write_delta_file,
 )
 from threetears.core.testing.delta_files import apply_delta_row, read_delta_file
-from threetears.core.collections.delta_files import _write_keys_file, read_delta_file_keys  # noqa: E402
+from threetears.core.collections.delta_files import read_delta_file_keys  # noqa: E402
 from threetears.core.collections.delta_recreate import DeltaRecreator  # noqa: E402
 from threetears.core.testing.keyed_statements import bound_values
 from threetears.core.collections import delta_files, delta_fold  # noqa: E402
@@ -48,6 +48,7 @@ from threetears.core.testing.kv import FakeNatsClient  # noqa: E402
 from threetears.core.collections.delta_fold import DeltaFolds, FoldedTable  # noqa: E402
 from packages.core.tests.unit.collections import copy_computed  # noqa: E402
 from packages.core.tests.unit.collections.copy_computed import LABEL, VOTES_STORE  # noqa: E402
+from packages.core.tests.unit.collections.keys_only_files import keys_only_file  # noqa: E402
 from threetears.core.collections.delta_keep import DeltaKeepRule  # noqa: E402
 from threetears.core.collections.epoch_change import (  # noqa: E402
     EVERY_STATE,
@@ -2154,15 +2155,8 @@ async def test_a_keys_only_file_is_recovered_by_key_and_never_folded_as_rows(
     # a dead writer's commit: L3 holds it, its advance was lost; recovery names its keys (one more than moved)
     l3[("TX", 3)] = {**l3[("TX", 3)], "votes": 333}
     l3.pop(("TX", 4))
-    keys = pa.table({"state": ["TX", "TX", "TX"], "geo_id": pa.array([3, 4, 5], pa.int64())})
-    named = _write_keys_file(
-        tmp_path,
-        "votes",
-        {"state": pa.string(), "geo_id": pa.int64()},
-        keys,
-        [],
-        versioned_write_id(writer.version, "recovered"),
-    )
+    # the keys-only file as its one writer makes it: the table's owner, writing an owed file of listed keys
+    named = await keys_only_file(tmp_path, FollowedTable.of(schema), [("TX", "3"), ("TX", "4"), ("TX", "5")])
     log.records[("votes", "inc:2")] = EpochChange(
         table="votes", token="inc:2", keys_unknown=True, delta_file=named, delta_file_keys_only=True
     )
