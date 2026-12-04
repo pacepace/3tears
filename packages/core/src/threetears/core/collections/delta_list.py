@@ -144,6 +144,7 @@ __all__ = [
     "DeltaListMismatchError",
     "DeltaListPosition",
     "DeltaListRange",
+    "RecordedPosition",
     "append_delta_list_job",
     "begin_delta_list_job",
     "delta_file_ranges_at",
@@ -1211,12 +1212,136 @@ def thin_delta_list_job(root: str, table: str, incarnation: str) -> tuple[int, i
     return removed, floor
 
 
-#: Why the two below live here and not in moved_keys, which uses them most: they are text only, and cut_claims
-#: reads a recorded position with them. moved_keys is Arrow's own (NumPy and pyarrow at its top), so importing
-#: from it made cut_claims fail to import in a core installed without the Arrow extras
-#: a position written with its list place: the token (whose count is digits after its last ``:``), ``@``, the place. A
-#: token alone never matches: nothing follows its count
-_LISTED: Final = re.compile(r"^(?P<token>.*:\d+)@(?P<place>\d+)$")
+#: Why the position's text is read here and not in moved_keys, which uses it most: it is text only, and cut_claims
+#: reads a recorded position with it. moved_keys is Arrow's own (NumPy and pyarrow at its top), so importing from it
+#: made cut_claims fail to import in a core installed without the Arrow extras.
+#: A position's text: its token (``{incarnation}:{N}``, the incarnation everything before the count's ``:``), then
+#: ``@{K}`` when it records its list place. ASCII digits only, so every count and place reads as an int; an empty
+#: incarnation never matches
+_POSITION_TEXT: Final = re.compile(r"(?P<token>.+:[0-9]+)(?:@(?P<place>[0-9]+))?")
+
+
+class PositionTextError(ValueError):
+    """a recorded position's text is neither ``{incarnation}:{N}`` nor ``{incarnation}:{N}@{K}``. Never read as a
+    position: split by hand, ``"7"`` and ``"5"`` read as counts of one empty incarnation, and a cut listed at
+    garbage was taken as having nothing to make."""
+
+
+@dataclass(frozen=True, slots=True)
+class RecordedPosition:
+    """a table's position as a cut, a set or a copy records it, read once from its text (:meth:`parse`): its token
+    and, for a delta's, its place in the table's durable delta list. Every reader of a recorded position compares
+    positions through the named comparisons here, never by splitting the text itself, so no two readers can disagree
+    on whether one position is at or past another. The text form is unchanged (:func:`position_text` writes it).
+
+    **Across incarnations.** An incarnation names one lifetime of the epoch log; a count under one is never compared
+    with a count under another. :meth:`covers` and :meth:`is_past` answer False for positions of different
+    incarnations (a log replaced since is behind, never at or past); :meth:`rank` names how a position of another
+    incarnation than the copy's sorts.
+
+    :ivar token: the token, ``{incarnation}:{N}``, as the text spells it
+    :ivar incarnation: the token's incarnation
+    :ivar count: the token's count
+    :ivar place: the token's place in the table's durable delta list (``@{K}``); None for a token alone (a full's,
+        which reached the copy's token and no list place)
+    """
+
+    token: str
+    incarnation: str
+    count: int
+    place: int | None = None
+
+    @classmethod
+    def parse(cls, text: str) -> RecordedPosition:
+        """read a recorded position from its text: the one parser of ``{incarnation}:{N}[@{K}]``. The token is split by
+        :func:`~threetears.core.collections.generation.split_generation_token`, the validating splitter every
+        generation token is read with.
+
+        :param text: the recorded position
+        :ptype text: str
+        :return: the position
+        :rtype: RecordedPosition
+        :raises PositionTextError: when the text is not a position
+        """
+        matched = _POSITION_TEXT.fullmatch(text)
+        split = None if matched is None else split_generation_token(matched.group("token"))
+        if matched is None or split is None:
+            raise PositionTextError(f"not a recorded position, {{incarnation}}:{{N}}[@{{K}}]: {text!r}")
+        place = matched.group("place")
+        return cls(
+            token=matched.group("token"),
+            incarnation=split[0],
+            count=split[1],
+            place=None if place is None else int(place),
+        )
+
+    @property
+    def listed(self) -> DeltaListPosition | None:
+        """the position in the durable delta list it records; None for a token alone."""
+        return None if self.place is None else DeltaListPosition(token=self.token, position=self.place)
+
+    def same_incarnation(self, other: RecordedPosition) -> bool:
+        """whether the two are of one incarnation of the log, so their counts compare.
+
+        :param other: the other position
+        :ptype other: RecordedPosition
+        :return: True when both name one incarnation
+        :rtype: bool
+        """
+        return self.incarnation == other.incarnation
+
+    def covers(self, other: RecordedPosition) -> bool:
+        """whether this position is at or past ``other``: the same incarnation and a count no lower. The list place
+        never counts: it says where the token is in the list, never how far.
+
+        Right where the question is whether anything is left to do: a cut listed at a position that covers the copy's
+        has nothing to make (``cut_claims.reaches``); a set whose position covers the copy's reads nothing
+        (``cut_updates.update_set``). Equal is enough there: the records through the copy's token are all handled.
+
+        Across incarnations: False. The log was replaced since; the caller decides what a replaced log needs.
+
+        :param other: the position asked about (the copy's)
+        :ptype other: RecordedPosition
+        :return: True when at or past it
+        :rtype: bool
+        """
+        return self.same_incarnation(other) and self.count >= other.count
+
+    def is_past(self, other: RecordedPosition) -> bool:
+        """whether this position is strictly past ``other``: the same incarnation and a higher count. The list place
+        never counts.
+
+        Right where an equal position must give way to the other's read: a cut listed exactly at its set's position
+        needs exactly the range the set's one read gives, so only a cut strictly past it reads from its own listing
+        (``cut_updates``, a named cut's start). At or past (:meth:`covers`) would send an equal cut to a read of its
+        own for nothing.
+
+        Across incarnations: False, so a cut listed under a log replaced since reads from the set's position, which
+        its content is at (a cut nothing named was left where it was while the set moved on).
+
+        :param other: the position asked about (the set's)
+        :ptype other: RecordedPosition
+        :return: True when strictly past it
+        :rtype: bool
+        """
+        return self.same_incarnation(other) and self.count > other.count
+
+    def rank(self, incarnation: str) -> tuple[bool, int, bool]:
+        """this position's place among one table's positions, as a sort key, against the copy's incarnation: for the
+        lowest and the highest of several (``cut_updates``, the set's position).
+
+        A position of another incarnation than ``incarnation`` sorts before every position of it: it stands before
+        the log was replaced. Then by count; then one recording its list place after one without (the same token,
+        read faster). Two positions both of incarnations other than ``incarnation`` are ordered by count alone, as
+        they always were: incarnations have no order of their own, so that order is a tie broken by count, not a
+        claim that one is newer.
+
+        :param incarnation: the copy's incarnation of the table
+        :ptype incarnation: str
+        :return: the sort key
+        :rtype: tuple[bool, int, bool]
+        """
+        return self.incarnation == incarnation, self.count, self.place is not None
 
 
 def position_text(at: DeltaListPosition) -> str:
@@ -1232,15 +1357,14 @@ def position_text(at: DeltaListPosition) -> str:
 
 def listed_at(position: str) -> tuple[str, DeltaListPosition | None]:
     """a recorded position's token, and its place in the durable delta list when it records one (a delta's); None
-    for a token alone (a full's, which reached the copy's token and no list place).
+    for a token alone (a full's, which reached the copy's token and no list place). Read by
+    :meth:`RecordedPosition.parse`.
 
     :param position: the recorded position
     :ptype position: str
     :return: the token, and the list position or None
     :rtype: tuple[str, DeltaListPosition | None]
+    :raises PositionTextError: when the text is not a position
     """
-    matched = _LISTED.match(position)
-    if matched is None:
-        return position, None
-    token = matched.group("token")
-    return token, DeltaListPosition(token=token, position=int(matched.group("place")))
+    parsed = RecordedPosition.parse(position)
+    return parsed.token, parsed.listed

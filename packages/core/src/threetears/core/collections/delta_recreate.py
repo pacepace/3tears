@@ -214,6 +214,7 @@ from threetears.core.collections.delta_files import (
 from threetears.core.collections.delta_fold import _typed_texts
 from threetears.core.collections.delta_list import DeltaListEntry, delta_list_entry_at
 from threetears.core.collections.epoch_change import OWED_CLEARED, RESET_REASON, EpochChange, names_file_after
+from threetears.core.collections.generation import split_generation_token
 from threetears.core.collections.quiet_cleanup import ChangeLogStateReading, log_window_floor
 from threetears.core.exceptions import GenerationUnavailableError
 from threetears.core.collections.epoch_reads import epoch_range
@@ -1171,10 +1172,10 @@ class DeltaRecreator:
         :rtype: _Run
         """
         file = record.delta_file
-        incarnation, _, count = record.token.rpartition(":")
-        if file is None or not count.isdigit():
+        split = split_generation_token(record.token)
+        if file is None or split is None:
             return _Run.of((record,), bounded=False)
-        seq = int(count)
+        incarnation, seq = split
         if record.part is None:
             before, _ = await self._run_before(table, file, incarnation, seq)
             after, _ = await self._run_after(table, file, incarnation, seq)
@@ -1214,11 +1215,11 @@ class DeltaRecreator:
         heads = self._generations if self._generations is not None else self._changes
         if not isinstance(heads, _Heads):
             return
-        head_incarnation, _, head_count = (await heads.current(table)).rpartition(":")
-        if head_incarnation != incarnation or not head_count.isdigit():
+        head_at = split_generation_token(await heads.current(table))
+        if head_at is None or head_at[0] != incarnation:
             # another incarnation's head (the log was put back since): the rest cannot be read in this one
             return
-        low, head, width = seq, int(head_count), _RUN_WINDOW
+        low, head, width = seq, head_at[1], _RUN_WINDOW
         while low < head and len(found) < total:
             high = min(head, low + width)
             walk = await self._changes.changes_after(table, f"{incarnation}:{low}", f"{incarnation}:{high}")
@@ -1280,12 +1281,12 @@ class DeltaRecreator:
         heads = self._generations if self._generations is not None else self._changes
         if not isinstance(heads, _Heads):
             return (), False
-        head_incarnation, _, head_count = (await heads.current(table)).rpartition(":")
-        if head_incarnation != incarnation or not head_count.isdigit():
+        head_at = split_generation_token(await heads.current(table))
+        if head_at is None or head_at[0] != incarnation:
             # another incarnation's head (the log was put back since): the run's end cannot be read in this one
             return (), False
         found: list[EpochChange] = []
-        low, head, width = seq, int(head_count), _RUN_WINDOW
+        low, head, width = seq, head_at[1], _RUN_WINDOW
         while low < head:
             high = min(head, low + width)
             walk = await self._changes.changes_after(table, f"{incarnation}:{low}", f"{incarnation}:{high}")

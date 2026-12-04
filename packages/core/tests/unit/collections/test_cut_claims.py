@@ -31,7 +31,7 @@ from typing import Any, cast
 import pyarrow as pa
 import pytest
 from prometheus_client import REGISTRY
-from threetears.core.collections.delta_list import DeltaListPosition
+from threetears.core.collections.delta_list import DeltaListPosition, PositionTextError, listed_at
 from threetears.core.collections.file_set_files import file_set_dir, read_live_positions
 from threetears.core.collections.file_sets import FileSetPositions, FileSetSpec, FileSetTable, FileSetWriter
 from threetears.core.coordination import KVLease
@@ -42,7 +42,7 @@ from threetears.core.testing import in_virtual_time
 from threetears.core.testing.kv import FakeKvBucket, FakeNatsClient
 from threetears.nats.kv import KvBucketLike
 
-from threetears.core.collections.moved_keys import listed_at, position_text
+from threetears.core.collections.moved_keys import position_text
 from threetears.core.collections.cut_claims import (
     CutClaims,
     CutKey,
@@ -465,6 +465,15 @@ def test_a_position_with_its_list_place_reaches_by_its_token_alone() -> None:
     standing = Recorded(reached={"items": "i:5@3"})
     assert reaches(standing, {"items": "i:5"}) and reaches(standing, {"items": "i:4"})
     assert not reaches(standing, {"items": "i:6"}) and not reaches(standing, {"items": "j:5"})
+
+
+def test_a_listed_text_that_is_no_position_is_refused_never_taken_as_reaching() -> None:
+    """Flips if a cut whose listing records no position is taken as at or past the copy's: split by hand, ``"7"`` and
+    ``"5"`` were counts of one empty incarnation, so the cut was answered as reaching and skipped, never rewritten."""
+    with pytest.raises(PositionTextError):
+        reaches(Recorded(reached={"items": "7"}), {"items": "5"})
+    with pytest.raises(PositionTextError):
+        reaches(Recorded(reached={"items": "i:7"}), {"items": "i:x"})
 
 
 @in_virtual_time

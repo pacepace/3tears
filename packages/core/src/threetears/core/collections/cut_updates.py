@@ -105,6 +105,7 @@ from threetears.core.collections.cut_claims import (
     standing_of,
 )
 from threetears.core.collections.cut_update_costs import CutUpdateCosts, Making, making
+from threetears.core.collections.delta_list import RecordedPosition
 from threetears.core.collections.epoch_change import EpochChangeReader
 from threetears.core.collections.file_sets import FileSetSpec, FileSetVersion, FileSetWriter, SegmentRows
 from threetears.core.collections.moved_keys import (
@@ -117,7 +118,6 @@ from threetears.core.collections.moved_keys import (
     KeysVerdict,
     MovedKeys,
     MovedSource,
-    listed_at,
     moved_keys,
 )
 from threetears.core.collections.moved_rows import PREFIX_UNSAYABLE, CopyAt, MovedRows, RowsVerdict, moved_rows
@@ -660,16 +660,14 @@ class SetUpdate:
 
 
 def _order(position: str, incarnation: str) -> tuple[bool, int, bool]:
-    """a position's place among a table's positions: one of another incarnation than the copy's first (it stands
-    before the log was replaced), then by count, then one recording its list place after one without (the same
-    token, read faster)."""
-    token, place = listed_at(position)
-    held, _, count = token.rpartition(":")
-    return held == incarnation, int(count), place is not None
+    """a position's place among a table's positions (:meth:`RecordedPosition.rank`): one of another incarnation than
+    the copy's first (it stands before the log was replaced), then by count, then one recording its list place after
+    one without (the same token, read faster)."""
+    return RecordedPosition.parse(position).rank(incarnation)
 
 
 def _incarnation(wanted: CutPosition, table: str) -> str:
-    return listed_at(wanted[table])[0].rpartition(":")[0]
+    return RecordedPosition.parse(wanted[table]).incarnation
 
 
 def _lowest(positions: Sequence[CutPosition], tables: Sequence[str], wanted: CutPosition) -> CutPosition:
@@ -691,10 +689,8 @@ def _highest(one: CutPosition, other: CutPosition, wanted: CutPosition) -> dict[
 
 
 def _past(listed: str, position: str) -> bool:
-    """whether a cut's listed position is strictly past the set's: the same incarnation, a higher count."""
-    held, _, held_count = listed_at(listed)[0].rpartition(":")
-    at, _, count = listed_at(position)[0].rpartition(":")
-    return held == at and int(held_count) > int(count)
+    """whether a cut's listed position is strictly past the set's (:meth:`RecordedPosition.is_past`)."""
+    return RecordedPosition.parse(listed).is_past(RecordedPosition.parse(position))
 
 
 def _own_start(listed: CutPosition, position: CutPosition) -> CutPosition | None:

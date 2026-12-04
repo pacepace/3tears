@@ -73,6 +73,7 @@ from threetears.core.arrow_keys import PREFIX_SCOPE, PREFIX_WIDTH, distinct_keys
 from threetears.core.collections.delta_files import DeltaFileUnreadableError, DeltaKeyRows, read_delta_key_rows
 from threetears.core.collections.delta_list import (
     DeltaListPosition,
+    RecordedPosition,
     listed_at,
     position_text,
     DeltaListRange,
@@ -111,7 +112,6 @@ __all__ = [
     "MovedSource",
     "MovedTable",
     "clears_of_cut",
-    "listed_at",
     "moved_keys",
     "moved_keys_job",
     "position_text",
@@ -822,11 +822,6 @@ class FileAsk(Protocol):
 # -- the range read from the durable list: what to walk, and what is decided before any file -------------------------
 
 
-def _incarnation(position: str) -> str:
-    """the incarnation a position is of (``{incarnation}:{N}``)."""
-    return position.rpartition(":")[0]
-
-
 def _decided(reached: str, why: str | None, at: DeltaListPosition | None = None, blocks: int = 0) -> TableWalk:
     """a table's walk decided with no file read."""
     return TableWalk(
@@ -986,8 +981,8 @@ def _apart(start: Mapping[str, str], upto: Mapping[str, str], table: str) -> boo
     range spans them. A cut that records its list place is given to 3tears, which carries it onto a log restored from
     its own once the restore's label vouches for it, answers ``log_restoring`` (a wait) while the restore runs, and
     ``incarnation`` (final) otherwise (``delta_list``, "Across a restore")."""
-    token, at = listed_at(start[table])
-    return at is None and _incarnation(token) != _incarnation(upto[table])
+    held = RecordedPosition.parse(start[table])
+    return held.place is None and not held.same_incarnation(RecordedPosition.parse(upto[table]))
 
 
 # -- the worker's walk: each record's file read for its keys, each record judged by 3tears' rule ----------------------
