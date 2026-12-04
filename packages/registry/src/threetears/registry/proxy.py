@@ -1694,6 +1694,30 @@ class CallProxy:
                 payload=internal_payload,
                 timeout=timedelta(seconds=effective_timeout),
             )
+        except RequestFailedError as exc:
+            # the pod's call handler failed and answered so: never failed over (_failure_answer_code). logged on
+            # its own line with the answer's reference, as the durable path does, so one search finds the pod's
+            # own line; it is not a transport failure.
+            error_code, error_msg = _failure_answer_code(exc, pod_id)
+            log.warning(
+                "tool pod answered a call with a failure",
+                extra={
+                    "extra_data": {
+                        "pod_id": pod_id,
+                        "tool_name": request.tool_name,
+                        "correlation_id": correlation_id_log,
+                        "error_code": error_code,
+                        "reference": exc.reference,
+                    }
+                },
+            )
+            response = ProxyCallResponse(
+                success=False,
+                content="",
+                error=error_msg,
+                error_code=error_code,
+                context=request.context,
+            )
         except (TimeoutError, RequestError) as exc:
             # the wrapper raises RequestError ("timed out" / "no responders" /
             # "connection closed") for transport-level failures; we coalesce
@@ -1701,12 +1725,7 @@ class CallProxy:
             # surface anything else as TOOL_UNAVAILABLE so the agent gets a
             # well-typed response rather than a bare TOOL_TIMEOUT for a
             # connectivity blip.
-            #
-            # a pod whose call handler failed answers so (RequestFailedError): never failed over, see
-            # _failure_answer_code.
-            if isinstance(exc, RequestFailedError):
-                error_code, error_msg = _failure_answer_code(exc, pod_id)
-            elif isinstance(exc, RequestError) and "timed out" not in str(exc):
+            if isinstance(exc, RequestError) and "timed out" not in str(exc):
                 error_code = "TOOL_UNAVAILABLE"
                 error_msg = f"tool call transport failure after {effective_timeout}s: {exc}"
             else:
