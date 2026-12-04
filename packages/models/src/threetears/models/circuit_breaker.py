@@ -29,7 +29,7 @@ from uuid import UUID
 
 from langchain_core.callbacks import BaseCallbackHandler
 
-from threetears.models.errors import CircuitOpenError, is_provider_answer, is_rate_limit
+from threetears.models.errors import CircuitOpenError, is_provider_answer, is_rate_limit, is_request_rejected
 from threetears.observe import get_logger
 
 __all__ = [
@@ -604,7 +604,7 @@ class CircuitBreakerCallback(BaseCallbackHandler):
     ) -> None:
         """reports an error to the breaker it is about, and ends the other's probe.
 
-        four outcomes, by what the error says about the provider:
+        five outcomes, by what the error says about the provider:
 
         - **the breaker refused the call** (:class:`CircuitOpenError`): nothing; the breaker
           fast-failing is not an upstream error.
@@ -613,6 +613,9 @@ class CircuitBreakerCallback(BaseCallbackHandler):
           ``Exception``) -- langchain's streaming paths report one here. counts against neither
           breaker and hands back a probe either holds, so a cancelled probe neither re-opens a
           provider nor closes a rate-limit breaker, and user cancellations in CLOSED never open one.
+        - **a request the provider rejected** (:func:`is_request_rejected`: an invalid request, one
+          past the context window, an unknown model): counts against neither breaker; the provider
+          answered, so a probe either holds has its verdict, and closes.
         - **a rate limit**: the model's own breaker counts it; the provider answered, so its
           probe has its verdict.
         - **any other error**: the provider's breaker counts it, as it always has. one the
@@ -639,6 +642,13 @@ class CircuitBreakerCallback(BaseCallbackHandler):
             self._breaker.release_probe()
             if self._rate_limit is not None:
                 self._rate_limit.release_probe()
+            return
+        if is_request_rejected(error):
+            # the provider answered that the request is at fault (too long, malformed): it is up, and
+            # neither it nor the route is limited. both probes have their verdict; nothing counts.
+            self._breaker.record_probe_answered()
+            if self._rate_limit is not None:
+                self._rate_limit.record_probe_answered()
             return
         if self._rate_limit is not None and is_rate_limit(error):
             # one model's route is limited: its own breaker, never the provider's other models

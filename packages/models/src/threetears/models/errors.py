@@ -20,6 +20,7 @@ __all__ = [
     "is_provider_answer",
     "is_provider_error",
     "is_rate_limit",
+    "is_request_rejected",
 ]
 
 
@@ -397,6 +398,32 @@ def is_rate_limit(exc: BaseException) -> bool:
     if isinstance(exc, ModelRateLimitError) or getattr(exc, "status_code", None) == 429:
         return True
     return _is_openrouter_stream_error(exc) and "(code: 429)" in str(exc)
+
+
+#: HTTP statuses a provider answers a request it will not take with: the request is at fault (malformed,
+#: too long, a model that does not exist), not the provider or the credential. 401, 402, 403 and 429 are
+#: not here: those are about the credential or its limits, which a credential's breaker is for.
+_REQUEST_REJECTED_STATUSES: Final = frozenset({400, 404, 413, 422})
+
+#: The ``reason`` a :class:`ModelProviderError` carries when the provider rejected the request itself.
+_REQUEST_REJECTED_REASONS: Final = frozenset({"invalid_request"})
+
+
+def is_request_rejected(exc: BaseException) -> bool:
+    """Whether the provider answered that this request is at fault: malformed, too long, an unknown model.
+
+    The provider was reached and answered, so it is up; sending the same request again fails the same
+    way. A circuit breaker counts it against neither the provider nor the credential: one conversation
+    grown past the context window must not fast-fail every other call on its key.
+
+    :param exc: what the call raised
+    :ptype exc: BaseException
+    :return: ``True`` when the request, not the provider, was at fault
+    :rtype: bool
+    """
+    if isinstance(exc, ModelProviderError):
+        return exc.reason in _REQUEST_REJECTED_REASONS or exc.status in _REQUEST_REJECTED_STATUSES
+    return getattr(exc, "status_code", None) in _REQUEST_REJECTED_STATUSES
 
 
 def is_provider_answer(exc: BaseException) -> bool:
