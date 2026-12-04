@@ -229,7 +229,7 @@ from threetears.core.collections.epoch_change import (
 from threetears.core.frozen_state import EMPTY, frozen, with_entry, without_entry
 from threetears.core.collections.noted_keys import NotedKeysPage, NotedKeysReader, noted_key_pages
 from threetears.core.collections.generation import GenerationSource, split_generation_token, vouched_generation
-from threetears.core.collections.schema_backed import DATETIMETZ_TYPE, Column, TableSchema, rail_arrow_types, sql_cast
+from threetears.core.collections.schema_backed import DATETIMETZ_TYPE, TableSchema, rail_arrow_types, sql_cast
 from threetears.core.declared import whole_read
 from threetears.core.exceptions import FilelessResetError, GenerationUnavailableError
 from threetears.core.keyed import KeyBatch, read_keyed_arrow
@@ -725,7 +725,10 @@ class FoldedTable:
             if self.kinds:
                 check_rule(
                     self.keep_units,
-                    pa.schema(rail_arrow_types([Column(name, kind) for name, kind in self.kinds]).items()),
+                    # by the type tags alone (``_Kind``), never a ``Column`` built from one: a ``NUMERIC`` is
+                    # refused without its precision and scale, which refused the writer's start for a table
+                    # holding one under a rule (2026-12-03)
+                    pa.schema(_kinds_types(self.kinds).items()),
                 )
         if self.store is not None and (self.scope is None or self.scope[0] not in self.key):
             raise ValueError(f"{self.name}: a store schema is written a state's part at a time: a scope in the key")

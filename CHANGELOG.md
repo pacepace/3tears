@@ -6,6 +6,12 @@ packages (bumped in lock-step).
 
 ## Unreleased
 
+### core: a table with a `NUMERIC` column folds under a keep rule as data
+
+**Fixed**: `FoldedTable` checked a keep rule as data (`keep_units`) against columns built from their type tags alone,
+which a `NUMERIC` refuses without its precision and scale, so `FoldedTable.of` raised for any such table and a writer
+folding one did not start. The check now reads the type tags as the fold's rebuild does. No consumer change.
+
 ### core: the writer names the units a keep rule lets go, from its own copy
 
 **New** (the owner's decisions of 2026-12-03, "rows the settle lets go", step 3 of 4): a writer loading a table that
