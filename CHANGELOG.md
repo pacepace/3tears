@@ -122,6 +122,9 @@ payload over `MAX_PARKED_PAYLOAD_BYTES`) is counted lost by kind (`parked_write_
 One replica at a time, under a `KVLease`, redoes each entry until it lands; a busy failure (`PoolAcquireTimeoutError`
 by default) never counts; after `STUCK_AFTER_TRIES` (10) other failures the entry is stuck, kept and not retried until
 a person calls `rerun` or `drop`. `stuck()` reads the stuck pile a page at a time (`StuckPage` of `ParkedEntry`).
+A holder that stops (a deploy) or loses its lease with entries left rings again after letting the lease go, so a
+running replica takes over the waiting entries, the stuck pile and its gauges, and the kinds the old holder did not
+know.
 Metrics: `parked_write_parked_total`, `_landed_total`, `_lost_total`, `_tries_failed_total` (busy or other),
 `_stuck_total`, `_dropped_total`, `_unannounced_total`, and the gauges `parked_write_entries` (waiting, stuck),
 `parked_write_unknown_kind_entries` and `parked_write_oldest_waiting_seconds`.

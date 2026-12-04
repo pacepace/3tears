@@ -4,7 +4,8 @@ Over the in-memory KV double and a real ``KVLease``, so compare-and-swap, revisi
 are the genuine article. Every test runs in VIRTUAL time (:mod:`.virtual_time`): the retrier's waits (1 s doubling to
 60 s) and the lease's renewals are on the event loop's clock, so many rounds cost no wall-clock time.
 
-The module is new in 0.96.6: there is no "before" to show these failing on.
+The module is new in 0.96.6: there is no "before" to show these failing on, except the three hand-over tests (a holder
+that stops or loses its lease with entries left, Critic R-2), each shown failing on the code before their fix.
 """
 
 from __future__ import annotations
@@ -444,6 +445,132 @@ async def test_an_entry_of_a_kind_not_registered_here_is_left_alone() -> None:
         assert (held["kind"], held["tries"], held["stuck"]) == ("new-kind", 0, False)
         assert _metric("parked_write_unknown_kind_entries") == 1
     finally:
+        await older.stop()
+
+
+async def _stuck_pile_on(parked: ParkedWrites, redo: _Redo, kind: str, key: str) -> None:
+    """park one entry whose redo always fails for a reason other than busy, and wait for the stuck pile to take it."""
+    redo.fail, redo.fail_times = _broken, -1
+    assert await parked.park(kind, key, b"")
+
+    async def stuck() -> bool:
+        return bool((await parked.stuck()).entries)
+
+    await _until(stuck)
+
+
+@in_virtual_time
+async def test_a_holder_that_stops_with_a_stuck_pile_hands_it_to_another_replica(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """a rolling deploy: the new replica starts while the old holder still holds the lease, then the old one stops."""
+    client = FakeNatsClient()
+    old_redo, new_redo = _Redo(), _Redo()
+    old = _parked(client, "old")
+    old.register("cleanup", old_redo)
+    await old.start()
+    new = _parked(client, "new")
+    new.register("cleanup", new_redo)
+    try:
+        await _stuck_pile_on(old, old_redo, "cleanup", "k1")
+        await new.start()
+        # the new replica's ring is heard; the old holder keeps the lease and the pile, and the new one stops asking
+        await asyncio.sleep(120.0)
+        assert _metric("parked_write_entries", kind="cleanup", state="stuck") == 1
+        rounds: list[float] = []
+        bucket = await _bucket(client)
+        listing = bucket.list_keys
+
+        async def counted(*, prefix: str = "") -> list[str]:
+            if prefix == "e.":
+                rounds.append(asyncio.get_running_loop().time())
+            return await listing(prefix=prefix)
+
+        monkeypatch.setattr(bucket, "list_keys", counted)
+        await old.stop()
+
+        async def handed_over() -> bool:
+            return _metric("parked_write_entries", kind="cleanup", state="stuck") == 1
+
+        await _until(handed_over, within=600.0)
+        assert await KVLease(client, pod_id="probe").holder(new.lease_key) == "new"
+        # the pile is kept and counted, never worked on its own: no round runs after the hand-over's
+        handed = len(rounds)
+        await asyncio.sleep(3600.0)
+        assert len(rounds) == handed, "rounds kept running while only a stuck entry was left"
+        assert handed <= 2
+        assert new_redo.calls == []
+        assert _metric("parked_write_entries", kind="cleanup", state="stuck") == 1
+    finally:
+        await new.stop()
+        await old.stop()
+
+
+@in_virtual_time
+async def test_a_holder_that_loses_its_lease_with_a_waiting_entry_works_it_again_alone() -> None:
+    """one replica: its lease is lost while an entry waits, and nothing is parked after."""
+    client = FakeNatsClient()
+    redo = _Redo()
+    redo.gate = asyncio.Event()
+    redo.fail, redo.fail_times = _busy, 1
+    parked = _parked(client, "a")
+    parked.register("grants", redo)
+    await parked.start()
+    try:
+        assert await parked.park("grants", "a1", b"")
+
+        async def running() -> bool:
+            return bool(redo.calls)
+
+        await _until(running)
+        lease = KVLease(client, pod_id="probe")
+        leases = await lease.bucket()
+        assert await leases.delete(key=lease.stored_key(parked.lease_key))
+        await asyncio.sleep(30.0)  # the next renewal finds the entry gone: the lease is lost
+        redo.gate.set()  # the redo in flight fails busy, so the entry still waits
+
+        async def gone() -> bool:
+            return not await _stored(client)
+
+        await _until(gone, within=600.0)
+        assert len(redo.calls) == 2
+    finally:
+        await parked.stop()
+
+
+@in_virtual_time
+async def test_an_unknown_kind_held_by_an_older_replica_is_worked_by_a_newer_one_once_it_stops() -> None:
+    """a rolling upgrade: the older holder cannot work the new kind; once it stops, the replica that knows it does."""
+    client = FakeNatsClient()
+    parker_redo = _Redo()
+    parker_redo.fail, parker_redo.fail_times = _busy, -1
+    parker = _parked(client, "parker")
+    parker.register("new-kind", parker_redo)
+    await parker.start()
+    assert await parker.park("new-kind", "k1", b"note")
+    await parker.stop()
+
+    older = _parked(client, "older")
+    older.register("grants", _Redo())
+    await older.start()
+    newer_redo = _Redo()
+    newer = _parked(client, "newer")
+    newer.register("new-kind", newer_redo)
+    try:
+        await asyncio.sleep(120.0)
+        assert await KVLease(client, pod_id="probe").holder(older.lease_key) == "older"
+        await newer.start()
+        await asyncio.sleep(120.0)
+        assert newer_redo.calls == []  # the older replica still holds the lease
+        await older.stop()
+
+        async def gone() -> bool:
+            return not await _stored(client)
+
+        await _until(gone, within=600.0)
+        assert [(key, payload) for key, payload, _ in newer_redo.calls] == [("k1", b"note")]
+    finally:
+        await newer.stop()
         await older.stop()
 
 

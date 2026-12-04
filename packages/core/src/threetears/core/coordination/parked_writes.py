@@ -26,8 +26,12 @@ runs each waiting entry's ``redo``; on success it deletes the entry by compare-a
 entry parked again meanwhile stays. Rounds repeat after a wait doubling from the first to the longest of
 :data:`~threetears.core.collections.retry_waits.RETRY_WAITS` while anything failed, back to the first after a round
 where nothing did. When no entry is left waiting, the holder deletes the doorbell (by its revision, so a ring meanwhile
-means another round) and lets the lease go, unless stuck entries are left: then it keeps the lease and the gauges, so
-the stuck pile stays on the dashboard from exactly one replica. Everything a replica needs to resume is in the bucket.
+means another round) and lets the lease go, unless stuck entries (or entries of a kind it has not registered) are left:
+then it keeps the lease and the gauges, so the stuck pile stays on the dashboard from exactly one replica, and runs no
+round until the next ring. A holder that lets the lease go with entries left (it stops, as in a deploy, or loses the
+lease) rings the doorbell after the release, so a running replica takes the lease and the entries over: the pile moves
+to that replica's gauges, a replica that knows a kind the old holder did not works its entries, and a lone replica
+that lost its lease asks for it again. Everything a replica needs to resume is in the bucket.
 
 **What an idle system pays.** Nothing per request. Each replica holds one watch of the doorbell key: a push consumer
 whose only traffic while nothing is parked is the server's heartbeat every
@@ -804,11 +808,33 @@ class ParkedWrites:
         if held is None:
             await self._look_again_later(bucket, rung)
         else:
+            # a holder stopped (a deploy cancels it here) or one that lost its lease may leave entries behind
+            left = True
             try:
-                await self._hold_and_work(bucket, held, rung)
+                left = await self._hold_and_work(bucket, held, rung)
             finally:
                 await held.release()
                 self._report(None)
+                if left:
+                    await self._hand_on(rung)
+
+    async def _hand_on(self, rung: asyncio.Event) -> None:
+        """the lease was let go with entries left: ring, so a running replica takes the lease and the entries.
+
+        Why a ring: a holder with only stuck or unknown-kind entries left deletes the doorbell, and the other replicas
+        ask for the lease again only while it rings (:meth:`_look_again_later`), so without one the pile would go
+        unworked and off every replica's gauges until the next park. It is rung after the release, so the lease is
+        free when the ring is heard, and only when a holder stops or loses its lease, never per round: a pile nobody
+        can work costs one round per hand-over, not a busy loop. ``rung`` is set for this replica too, so after a
+        lost lease it asks again even when the ring could not be written.
+
+        :param rung: this replica's rings
+        :ptype rung: asyncio.Event
+        :return: nothing
+        :rtype: None
+        """
+        await self._ring(kind=None)
+        rung.set()
 
     async def _look_again_later(self, bucket: KvBucketLike, rung: asyncio.Event) -> None:
         """another replica works the entries: after one lease time, look again while the doorbell still rings.
@@ -833,7 +859,7 @@ class ParkedWrites:
         if ringing:
             rung.set()
 
-    async def _hold_and_work(self, bucket: KvBucketLike, held: HeldLease, rung: asyncio.Event) -> None:
+    async def _hold_and_work(self, bucket: KvBucketLike, held: HeldLease, rung: asyncio.Event) -> bool:
         """rounds under the lease until nothing waits (and nothing is stuck), or the lease is lost.
 
         :param bucket: the bucket
@@ -842,8 +868,8 @@ class ParkedWrites:
         :ptype held: HeldLease
         :param rung: the doorbell's rings
         :ptype rung: asyncio.Event
-        :return: nothing
-        :rtype: None
+        :return: whether entries may be left (the lease was lost); ``False`` once a round found none
+        :rtype: bool
         """
         first, most = RETRY_WAITS
         wait = first
@@ -869,6 +895,7 @@ class ParkedWrites:
                 await self._until_rung_or_lost(rung, held)
             else:
                 working = False
+        return working
 
     async def _doorbell(self, bucket: KvBucketLike) -> int | None:
         """the doorbell's revision as a round starts, or ``None`` when it is not rung (or could not be read).
