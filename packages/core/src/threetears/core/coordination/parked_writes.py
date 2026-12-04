@@ -21,13 +21,13 @@ entry when its extra write fails (:meth:`ParkedWrites.park`). One entry per kind
 kind and key replaces the earlier note's payload (its tries and first-parked time are kept), so a burst of failures for
 one key parks once. A record kind's entry is never replaced. Every park also rings the bucket's doorbell key.
 
-One replica at a time works the entries, under a lease (:class:`~threetears.core.coordination.lease.KVLease`): it runs
-each waiting entry's ``redo``; on success it deletes the entry by compare-and-delete on the revision it read, so an entry
-parked again meanwhile stays. Rounds repeat after a wait doubling from the first to the longest of
-:data:`~threetears.core.collections.retry_waits.RETRY_WAITS` while anything failed, back to the first after a round where
-nothing did. When no entry is left waiting, the holder deletes the doorbell (by its revision, so a ring meanwhile means
-another round) and lets the lease go, unless stuck entries are left: then it keeps the lease and the gauges, so the
-stuck pile stays on the dashboard from exactly one replica. Everything a replica needs to resume is in the bucket.
+One replica at a time works the entries, under a lease (:class:`~threetears.core.coordination.lease.KVLease`): it
+runs each waiting entry's ``redo``; on success it deletes the entry by compare-and-delete on the revision it read, so an
+entry parked again meanwhile stays. Rounds repeat after a wait doubling from the first to the longest of
+:data:`~threetears.core.collections.retry_waits.RETRY_WAITS` while anything failed, back to the first after a round
+where nothing did. When no entry is left waiting, the holder deletes the doorbell (by its revision, so a ring meanwhile
+means another round) and lets the lease go, unless stuck entries are left: then it keeps the lease and the gauges, so
+the stuck pile stays on the dashboard from exactly one replica. Everything a replica needs to resume is in the bucket.
 
 **What an idle system pays.** Nothing per request. Each replica holds one watch of the doorbell key: a push consumer
 whose only traffic while nothing is parked is the server's heartbeat every
@@ -149,8 +149,8 @@ _LANDED = counter(
 _LOST = counter(
     "parked_write_lost_total",
     description="extra writes that failed and could not be parked, so are lost, by kind and reason: too_large (payload "
-    "or key over its bound), not_registered (no such kind), not_started (parked before start), could_not_park (the "
-    "message system refused or did not answer, the bucket full included)",
+    "or key over its bound, or an empty key), not_registered (no such kind), not_started (parked before start), "
+    "could_not_park (the message system refused or did not answer, the bucket full included)",
     label_names=("kind", "reason"),
 )
 _TRIES_FAILED = counter(
@@ -581,7 +581,7 @@ class ParkedWrites:
         if bucket is not None:
             try:
                 await bucket.put(key=_DOORBELL, value=b"")
-            # prawduct:allow prawduct/broad-except -- the entry is stored; it is worked at the next park or retrier start
+            # prawduct:allow prawduct/broad-except -- the entry is stored; worked at the next park or retrier start
             except Exception as exc:
                 if kind is not None:
                     _UNANNOUNCED.labels(kind=kind).inc()
