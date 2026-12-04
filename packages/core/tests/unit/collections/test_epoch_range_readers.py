@@ -41,7 +41,7 @@ from packages.core.tests.unit.collections.epoch_range_db import (
 from threetears.core.collections.change_notes import PoolNotedKeysReader, noted_keys_page
 from threetears.core.collections.copy_follower import FollowedTable
 from threetears.core.collections.delta_files import read_delta_key_rows
-from threetears.core.collections.delta_recreate import DeltaRecreator, _bracket_keys
+from threetears.core.collections.delta_recreate import DeltaRecreator
 from threetears.core.collections.epoch_change import ChangedRow, EpochChange
 from threetears.core.collections.lost_writes import announce_window
 from threetears.core.collections.noted_keys import NotedKeysPage, noted_key_pages
@@ -364,7 +364,12 @@ async def test_a_lost_file_s_bracket_reads_the_commit_s_rows_never_the_table_s_a
     ``scope = $1 AND epoch >= floor AND epoch <= ceiling`` over that index (the judge holds it to it), so the engine
     touches only the index entries in the bracket, whatever the table's size; the rows a statement answers are the rows
     it touched. DuckDB answers the same rows, and 1,000,000 rows cost it under a second, so the test uses the real
-    size."""
+    size.
+
+    The bracket's read is the writer's one read of a commit's keys by its bracket, shared by that rebuild and by the
+    owner's write of an owed ``keys`` file of a bracket; it is reached here through the owner's write
+    (``DeltaRecreator.confirm_owed``), which reads nothing else for a bracket no cleanup has reached, and the keys it
+    read are the file's."""
     db = _million
     s_min, s_max = _COMMIT_FLOOR + 3, _COMMIT_FLOOR + 9
     table = FollowedTable(
@@ -376,12 +381,27 @@ async def test_a_lost_file_s_bracket_reads_the_commit_s_rows_never_the_table_s_a
         ),
         delta_files=True,
     )
+    owed = f"{VERSIONED}/fedcba9876543210fedcba9876543210.arrow"
+    record = EpochChange(
+        table=VERSIONED,
+        token="inc:9",
+        keys_unknown=True,
+        delta_file=owed,
+        delta_file_unconfirmed=True,
+        delta_file_owed="keys",
+        delta_file_keys_only=True,
+        s_min=s_min,
+        s_max=s_max,
+    )
     reader = PoolNotedKeysReader(db, notes_schema=SCHEMA, tenant_token=_TENANT)
+    # no cleanup floor published: the bracket is whole, so the write reads the bracket's keys and nothing more
+    recreator = DeltaRecreator([table], db, _OwedLog(record, None), root=tmp_path, notes=reader)
     db.sent.clear()
     db.rows_read = {VERSIONED: 0, EPOCHS: 0}
 
-    keys = await _bracket_keys(reader, table, s_min, s_max)
+    assert await recreator.confirm_owed(VERSIONED, record) == "recreated"
 
+    keys = read_delta_key_rows(tmp_path / owed, state_column=SCOPE, table=VERSIONED).rows
     assert isinstance(keys, pa.Table), keys
     assert sorted(zip(*(keys.column(name).to_pylist() for name in table.key), strict=True)) == [
         ("CA", "r1", name) for name in ("ann", "bob", "cal", "dee", "eve")

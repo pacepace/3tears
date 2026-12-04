@@ -64,7 +64,6 @@ from threetears.core.collections.change_notes import NotedKeysPage  # noqa: E402
 from threetears.core.collections.copy_follower import CopyFollower, FollowedTable, PartialStamp  # noqa: E402
 from threetears.core.testing.published_copy import PublishedCopy  # noqa: E402
 from threetears.core.collections.delta_files import TableDelta, read_delta_file_keys, write_delta_file  # noqa: E402
-from threetears.core.collections.delta_files import _write_keys_file  # noqa: E402
 from threetears.core.collections.delta_recreate import DeltaRecreator  # noqa: E402
 from threetears.core.collections.epoch_change import (  # noqa: E402
     EVERY_STATE_NAMED,
@@ -107,6 +106,7 @@ from threetears.core.collections.volume_fulls import (  # noqa: E402
 from threetears.core.collections.registry import WantedFile  # noqa: E402
 from threetears.core.config import DefaultCoreConfig  # noqa: E402
 from packages.core.tests.copy_workers_support import COPY_WORKERS as _WORKERS  # noqa: E402
+from packages.core.tests.unit.collections.keys_only_files import keys_only_file  # noqa: E402
 from threetears.core.process_workers import ProcessWorkers  # noqa: E402
 from threetears.core.entities.base import BaseEntity  # noqa: E402
 from threetears.core.testing.l1_tables import TEST_L1_TABLE as _TEST_L1_TABLE  # noqa: E402
@@ -1331,16 +1331,11 @@ async def test_a_commit_too_big_to_list_whose_record_names_no_file_is_named_from
     assert follower.status().behind == {}
 
 
-def _keys_only(volume: Path, write: str, keys: Sequence[tuple[str, int]]) -> str:
-    """a keys-only file of ``keys`` (lost-write recovery's, a log restore's): the keys, typed as the table's, alone."""
-    return _write_keys_file(
-        volume,
-        _TABLE,
-        {"state": _TYPES["state"], "geo_id": _TYPES["geo_id"]},
-        pa.table({"state": [state for state, _ in keys], "geo_id": [geo for _, geo in keys]}),
-        [],
-        write,
-    )
+async def _keys_only(volume: Path, keys: Sequence[tuple[str, int]]) -> str:
+    """a keys-only file of ``keys`` (lost-write recovery's, a log restore's): the keys, typed as the table's, alone,
+    written as the table's owner writes an owed file of listed keys."""
+    table = FollowedTable(name=_TABLE, key=_KEY, columns=_COLUMNS, scope=("state", "state:"), delta_files=True)
+    return await keys_only_file(volume, table, [(state, str(geo)) for state, geo in keys])
 
 
 @pytest.mark.parametrize("keyed", [False, True], ids=["keys_unknown", "rows_listed"])
@@ -1360,7 +1355,7 @@ async def test_a_record_naming_a_keys_only_file_reads_its_keys_from_l3_by_key_an
     l3.update(("VA", 1), votes=99, note="moved")
     l3.delete(("VA", 4))
     keys = [("VA", 1), ("VA", 4), ("IL", 2)]  # IL 2 did not change: named, read back as it was
-    name = _keys_only(_volume, "lost1", keys)
+    name = await _keys_only(_volume, keys)
     log.count += 1
     token = f"inc:{log.count}"
     log.records[token] = EpochChange(

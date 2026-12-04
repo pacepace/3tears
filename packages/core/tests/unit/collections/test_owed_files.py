@@ -8,7 +8,7 @@ from __future__ import annotations
 import asyncio
 import json
 from pathlib import Path
-from collections.abc import Callable
+from collections.abc import AsyncIterator, Callable
 from typing import Any
 
 import pytest
@@ -19,14 +19,7 @@ from threetears.core.collections.copy_follower import FollowedTable  # noqa: E40
 from threetears.core.collections.registry import CollectionRegistry  # noqa: E402
 from threetears.core.arrow_keys import PREFIX_WIDTH  # noqa: E402
 from threetears.core.collections.delta_files import read_delta_key_rows  # noqa: E402
-from threetears.core.collections.delta_list import (  # noqa: E402
-    _decoded_entry,
-    _encoded_entry,
-    _fact,
-    _records,
-    append_delta_list_job,
-    delta_list_entry,
-)
+from threetears.core.collections.delta_list import append_delta_list_job, delta_list_entry  # noqa: E402
 from threetears.core.collections.delta_recreate import DeltaRecreator, owed_file_confirmed  # noqa: E402
 from threetears.core.collections.owed_holds import OwedHold  # noqa: E402
 from threetears.core.collections.schema_backed import BIGINT_TYPE, STRING_TYPE, Column  # noqa: E402
@@ -46,8 +39,20 @@ from threetears.core.tenancy import PodTenants, tenant_column, value_tenant  # n
 from threetears.core.testing.kv import FakeNatsClient  # noqa: E402
 from threetears.epoch import EPOCH_CHANGES_BUCKET, EpochGenerationReader, EpochGenerationSource  # noqa: E402
 
+from packages.core.tests.unit.collections.listed_entries import list_alone, read_back  # noqa: E402
+
 _TABLE = "owed_results"
 _OWED = f"{_TABLE}/0123456789abcdef0123456789abcdef.arrow"
+
+
+@pytest.fixture
+async def workers() -> AsyncIterator[ProcessWorkers]:
+    """the worker process a durable list's blocks are read in."""
+    made = ProcessWorkers(workers=1, name="test owed files list")
+    try:
+        yield made
+    finally:
+        await made.close()
 
 
 def test_a_reset_names_an_owed_clear_under_its_own_fields_so_an_older_reader_reads_the_reset_as_before() -> None:
@@ -191,29 +196,33 @@ async def test_a_source_built_before_owed_files_records_the_change_naming_none()
     assert older.calls == [{"reason": "reset"}]
 
 
-def test_a_range_waits_on_an_owed_file_and_is_known_once_the_owner_confirms_it() -> None:
+async def test_a_range_waits_on_an_owed_file_and_is_known_once_the_owner_confirms_it(
+    tmp_path: Path, workers: ProcessWorkers
+) -> None:
     """Flips if a reader following by key passes an owed record before its file is written (it would miss the change)
     or answers it unknown (it would start again from a full) instead of waiting on it."""
     record = read_epoch_change_body(
         epoch_change_body(_TABLE, None, reason="reset", owed_delta_file=_OWED, owed_kind="cleared"), _TABLE, "inc:2"
     )
-    entry = delta_list_entry(1, record)
-    (listed,) = _records([_fact(_decoded_entry(json.loads(json.dumps(_encoded_entry(entry)))))])
+    # listed by the writer's fold and read back by position from the list as stored
+    list_alone(tmp_path, record)
+    listed = await read_back(tmp_path, record, workers)
     assert listed.owed == "cleared" and not listed.confirmed and listed.reset
     span = DeltaFileRange(table=_TABLE, after="inc:1", upto="inc:2", outcome="complete", records=(listed,))
     waiting = delta_range_keys(span, {})
     assert (waiting.outcome, waiting.why, waiting.token) == ("wait", OWED_WAIT, "inc:2")
 
 
-def test_an_older_list_entry_reads_without_the_owed_kind_and_an_older_reader_of_the_list_waits() -> None:
+def test_an_older_list_entry_reads_without_the_owed_kind_and_an_older_reader_of_the_list_waits(tmp_path: Path) -> None:
     """Flips if a durable list entry of a record naming no owed file gains a field (every list written before stays
     format 1), or an owed entry drops ``unconfirmed`` (an older reader of the list would pass it unwritten)."""
     plain = EpochChange(table=_TABLE, token="inc:3", rows=[ChangedRow(ids=["a"])], delta_file=_OWED)
-    assert "owed" not in _encoded_entry(delta_list_entry(3, plain))
+    # each entry as the list's block stores it, each in a list of its own
+    assert "owed" not in list_alone(tmp_path / "plain", plain)
     owed = read_epoch_change_body(
         epoch_change_body(_TABLE, [ChangedRow(ids=["a"])], owed_delta_file=_OWED, owed_kind="keys"), _TABLE, "inc:4"
     )
-    encoded = _encoded_entry(delta_list_entry(4, owed))
+    encoded = list_alone(tmp_path / "owed", owed)
     assert encoded["unconfirmed"] is True and encoded["owed"] == "keys" and encoded["keys_only"] is True
 
 
