@@ -35,7 +35,7 @@ from threetears.core.backends.protocol import DurableStore, TruncatingStore
 from threetears.core.cache.sqlite import SQLiteBackend
 from threetears.core.collections import WRITE_GENERATION, CollectionRegistry
 from threetears.core.arrow_keys import PREFIX_WIDTH
-from threetears.core.collections.delta_files import read_delta_key_rows
+from threetears.core.collections.delta_files import read_delta_key_rows, write_delta_file
 from threetears.core.collections.generation import GenerationVerdict
 from threetears.core.collections.schema_backed import (
     DATETIMETZ_TYPE,
@@ -578,3 +578,74 @@ async def test_an_opted_in_tables_reset_names_a_clear_only_file_and_a_failed_one
     with pytest.raises(DataLayerUnavailableError, match="no reply"):
         await pod.results.reset()
     assert source.files[1:] == [("reset", None)]
+
+
+class _OptedInUnswitched(collection_for_schema(dataclasses.replace(SCHEMA, delta_files=True))):  # type: ignore[misc]
+    """an opted-in table keeping no write generation: its reset's advance names no epoch in this process."""
+
+
+async def _hold_in_l1(pod: _Pod, bus: FakeNatsClient, store: _TableStore, rows: dict[str, int]) -> None:
+    """rows of the table in L3, read through into ``pod``'s L1: an opted-in table refuses a save naming no transaction,
+    so a pod of the same table that does not opt in writes them."""
+    writer = _Pod(bus, store, cls=_Results)
+    for entity_id, votes in rows.items():
+        await _save(writer, entity_id, votes)
+    for entity_id in rows:
+        assert await pod.results.get(entity_id) is not None
+        assert pod.results.exists_in_cache_sync(entity_id)
+
+
+async def test_a_reader_hearing_a_reset_naming_its_file_keeps_exactly_the_rows_after_it(
+    bus: FakeNatsClient, store: _TableStore, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Flips if a reader's registry, applying a reset whose record names its file (the clear, then the rows written after
+    it), keeps any row of the old table in its L1, tells its copy anything but the clear and then the file's keys at the
+    reset's epoch, stops counting the drop as a reset, or reads back anything but the rows after the reset. The reset
+    goes through the registry's one drop (drop_table, why=reset) as a reset naming no file does: the epoch rule's
+    whole-drop ledger allows that drop at the apply of a whole-table record and nowhere else."""
+    monkeypatch.setenv("THREETEARS_DELTA_FILES_DIR", str(tmp_path))
+    pod = _Pod(bus, store, cls=_OptedInResults)
+    await _hold_in_l1(pod, bus, store, {"a": 1, "b": 2})
+    said: list[tuple[str, Any]] = []
+    pod.registry.register_derived_cache(
+        SCHEMA.name,
+        on_row=lambda message: said.append(("row", message.ids)),
+        on_table_dropped=lambda: said.append(("dropped", None)),
+        on_partition=lambda partition: said.append(("partition", dict(partition))),
+        on_table_reset=lambda token: said.append(("reset", token)),
+        on_file_prefixes=lambda prefixes, epoch: said.append(("cleared", ([dict(p) for p in prefixes], epoch))),
+        on_keys=lambda keys, epoch: said.append(("keys", (keys.num_rows, epoch))),
+    )
+    # another pod's reset: L3 emptied, one row written after the clear, and the file saying exactly that
+    store.rows.clear()
+    await _save(_Pod(bus, store, cls=_Results), "c", 3)
+    delta = pod.results.table_delta()
+    delta.clears_table()
+    delta.rows([{"id": "c", "votes": 3}], ["id", "votes"])
+    name = write_delta_file(tmp_path, delta, "reset1")
+    drops = {"table": SCHEMA.name, "why": "reset"}
+    drops_before = REGISTRY.get_sample_value("collection_whole_table_drops_total", drops) or 0.0
+    await pod.registry.apply_epoch_change(
+        EpochChange(table=SCHEMA.name, token="inc:5", whole_table=True, reason="reset", delta_file=name)
+    )
+    assert said == [("cleared", ([{}], "inc:5")), ("keys", (1, "inc:5"))]
+    assert (REGISTRY.get_sample_value("collection_whole_table_drops_total", drops) or 0.0) - drops_before == 1
+    assert not pod.results.exists_in_cache_sync("a") and not pod.results.exists_in_cache_sync("b")
+    assert await pod.results.get("a") is None and await pod.results.get("b") is None
+    after = await pod.results.get("c")
+    assert after is not None and after.votes == 3
+
+
+async def test_a_reset_naming_its_file_with_no_epoch_here_leaves_no_old_row_in_this_process(
+    bus: FakeNatsClient, store: _TableStore, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Flips if an opted-in table's reset whose advance names no epoch in this process (no write generation of its
+    own, no broker reply naming one) leaves a row of the old table in this process's L1: no epoch is applied here to
+    drop it, so the reset's own drop must, before the advance."""
+    monkeypatch.setenv("THREETEARS_DELTA_FILES_DIR", str(tmp_path))
+    pod = _Pod(bus, store, cls=_OptedInUnswitched)
+    await _hold_in_l1(pod, bus, store, {"a": 1})
+    await pod.results.reset()
+    assert store.rows == {}
+    assert not pod.results.exists_in_cache_sync("a")
+    assert await pod.results.get("a") is None

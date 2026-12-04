@@ -5099,10 +5099,15 @@ class SchemaBackedCollection(BaseCollection[EntityT], Generic[EntityT]):
                 if why != "reset":
                     slow_path(SLOW_TABLE_DROPPED, 1, f"a whole-table change ({reason}, {why}): the table dropped")
                 registry.drop_table(self.table_name, reason=reason, why=why)
-        if registry is None or registry.get_collection(self.table_name) is not self:
+        reset_from_file = from_file and reach is not None and reach.reason == RESET_REASON
+        if registry is None or registry.get_collection(self.table_name) is not self or reset_from_file:
             # an instance the registry does not hold hears no epoch it applies, so it drops its own L1 here, after the
             # commit (a read from now on is of L3 as the change left it): one site for both paths, the whole-table
-            # change the record names (announced by the advance below)
+            # change the record names (announced by the advance below). A reset naming its file drops its own L1 here
+            # too, before the advance: the advance may name no epoch here (a collection keeping no write generation,
+            # no broker reply naming it), and this process's own rows of the old table must not outlive the commit
+            # either way; when it names one, the registry's apply of the reset drops the (now empty) L1 again, a
+            # no-op. One drop site, not a second one after the advance (the epoch rule's whole-drop ledger)
             self.drop_cached_table()
         if from_file:
             assert registry is not None and reach is not None and delta_file is not None  # noqa: S101 -- from_file
@@ -5175,10 +5180,10 @@ class SchemaBackedCollection(BaseCollection[EntityT], Generic[EntityT]):
                 )
             )
         elif reach.reason == RESET_REASON:
-            # a reset with no generation named here: this process's own rows of the table leave its L1 whole; its copy
-            # applies the reset from the file when the change log names it, as every other pod's copy does
+            # a reset with no generation named here: this process's own rows of the table left its L1 whole before the
+            # advance (:meth:`_drop_and_advance`), and its scans leave now; its copy applies the reset from the file
+            # when the change log names it, as every other pod's copy does
             registry.drop_local_scans(self.table_name)
-            self.drop_cached_table()
         else:
             # no generation named here (a transaction's commit, whose reply names none): only this process's own rows
             # under the prefixes leave its L1. Its copy is never told the prefixes: a copy of a table that opts in
