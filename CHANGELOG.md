@@ -17,10 +17,13 @@ commit, and the loader names nothing itself. `threetears.core.collections.writer
   table's newest epoch in the change log, read from NATS).
 - `await ready(copy, scopes) -> frozenset[str]`: the scopes (`scope_of(value)`, `state:GA`) whose drops can be named.
   A writer that has just taken the lease or restarted does not know what was written before it and not yet applied by
-  its copy, so a scope is ready once its copy's mark of the table is at or past the log's head, the copy's label does
-  not hold it back, and its held units are derived (no whole settle due). It then stays ready for the object's life.
-  A scope not ready is skipped that round, tried the next. Nothing blocks or waits; no time rule. The log's head is
-  read only while some scope asked is not ready yet.
+  its copy, so a scope is ready once its copy's mark of the table is at or past the takeover head, the copy's label
+  does not hold it back, and its held units are derived (no whole settle due). It then stays ready for the object's
+  life. The takeover head is the log's head read once, at the first call with a scope waiting, and kept (read once
+  more after a restored log): every commit this writer did not make is at or before it, and its own later commits are
+  its note's. Judged against the live head, a state asked while the writer keeps loading others would chase a head its
+  own loads move, and could be skipped for ever. A scope not ready is skipped that round, tried the next. Nothing
+  blocks or waits; no time rule.
 - `await name(rows, copy) -> NamedDrops`: in one worker job, the copy's held units of exactly the groups `rows` write
   (one keyed range read of `<table>__held_units` by the groups as key prefixes), the note's units of those groups,
   and the rows' own units, decided by `units_let_go`. A unit let go is read back from the copy's table by its key
@@ -34,7 +37,8 @@ commit, and the loader names nothing itself. `threetears.core.collections.writer
   settle_due=)` from `CopyFollower.current()`: the pinned version (`CopyAt`, leased by the caller), the table's mark,
   the scopes its label holds back, and whether its held units are derived.
 - Gauges by table and scope: `threetears_keep_units_scope_skipped` (1 while skipped) and
-  `threetears_keep_units_copy_behind` (log positions behind the head at the last check of a scope not ready).
+  `threetears_keep_units_copy_behind` (log positions from the copy's mark to the takeover head at the last check of a
+  scope not ready; 0 once past it).
 - `DropCounts` counts each call: groups, held rows and parts read, the let-go units' rows and parts read, noted units,
   units named.
 
@@ -44,7 +48,9 @@ units read by its key prefix from one part, the run(s) it makes lose their place
 exactly as the rule's fold lets them go.
 
 **Consumers (reports):** in step 4, the LSF county loader makes one `WriterDrops(lsf_county_projections schema,
-pool=ComputeWorkers.pool, head=<the pod's generation source>)` when it takes the write lease. Each round it pins its
+pool=ComputeWorkers.pool, head=<the pod's generation source>)` each time it takes the write lease, asks `ready()` only
+while holding it, and drops the object when the lease is lost: the object holds no lease itself, and its takeover head
+is right only if read after the lease is held. Each round it pins its
 copy (`CopyFollower.current()`, `SharedCopyBackend.whole_settle_due` read first), asks `ready()` for the states it
 would load and loads only those; for each load it calls `name(rows, copy)` with the load's rows (constants included,
 in the copy's column types), passes the drops in `LoadDelta(copy_only_prefixes=, copy_only_scope=)`, and from
