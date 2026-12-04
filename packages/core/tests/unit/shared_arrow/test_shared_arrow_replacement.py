@@ -104,6 +104,26 @@ class TestAWorkerPastItsBoundServesWhileItsReplacementStarts:
             (signals / "let-start").touch()
             await pool.close()
 
+    async def test_a_job_on_a_worker_being_replaced_skips_the_in_place_release(
+        self, store: SharedArrowStore, signals: Path
+    ) -> None:
+        """Flips if a worker of a generation being replaced is still judged after each job: its release in place (a
+        full collection) cost 71 ms median a job on an M4 laptop while its replacement started (2026-12-03)."""
+        pool = _pool(store, signals)
+        try:
+            await pool.run(jobs.process_id, read=False)
+            (signals / "hold").touch()
+            past = (await pool.run(jobs.holds_past, _PAST, read=False)).value
+            assert pool.replacing
+
+            ran = (await asyncio.wait_for(pool.run(jobs.notes_a_release, str(signals), read=False), _NO_START)).value
+
+            assert ran == past, "the job ran on the worker being replaced"
+            assert not (signals / f"released-{past}").exists(), "a worker being replaced was released in place"
+        finally:
+            (signals / "let-start").touch()
+            await pool.close()
+
     async def test_the_replacement_becomes_current_and_the_old_worker_exits_with_no_job_asked(
         self, store: SharedArrowStore, signals: Path
     ) -> None:

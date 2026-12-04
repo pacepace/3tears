@@ -180,6 +180,31 @@ def holds_past(context: JobContext, held: int) -> int:
     return os.getpid()
 
 
+def notes_a_release(context: JobContext, signals: str) -> int:
+    """a job that notes (``released-<pid>`` in ``signals``) whether its worker's memory is released in place after it.
+
+    The release's first step is a full collection of Python's cycles (``shared_arrow._release_private``), so it is
+    seen through ``gc.callbacks``; the worker's automatic collection is off until a collection starts, so only an
+    explicit ``gc.collect()`` (the release's) writes the note.
+
+    :param signals: the test's signal directory
+    :ptype signals: str
+    :return: the worker's process id
+    :rtype: int
+    """
+    note = Path(signals) / f"released-{os.getpid()}"
+
+    def collecting(phase: str, info: dict[str, int]) -> None:
+        if phase == "start" and info["generation"] == 2:
+            note.touch()
+            gc.callbacks.remove(collecting)
+            gc.enable()
+
+    gc.disable()
+    gc.callbacks.append(collecting)
+    return os.getpid()
+
+
 def held_start(signals: str) -> None:
     """a pool's initializer: note the worker started (``started-<pid>`` in ``signals``), then, once the test has made
     ``hold``, keep the worker in its start until the test's ``let-start``: a generation whose start the test holds
