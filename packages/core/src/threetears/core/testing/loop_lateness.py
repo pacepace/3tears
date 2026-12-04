@@ -151,7 +151,8 @@ asyncio.run(main())
 
 class TimesApart:
     """the gate a measurement whose verdict rests on the host passes as it starts: :func:`turn_holds`, and
-    :func:`~threetears.core.testing.calibrate.best_seconds` and
+    :func:`~threetears.core.testing.calibrate.best_seconds`,
+    :func:`~threetears.core.testing.calibrate.bare_loop_lateness_beside`, and
     :func:`~threetears.core.testing.calibrate.best_cpu_seconds` on a real clock.
 
     Open by default, so a suite that does not run its timing tests apart times as it always has. A suite that does

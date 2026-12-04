@@ -17,6 +17,7 @@ from threetears.nats import KV_KEY_SCOPE_GRAMMAR, Subjects
 from threetears.nats.errors import PublishError
 from threetears.core.keyed import WholeReads
 from threetears.core.collections.delta_files import (
+    OWN_DELTA_SAVES,
     DeltaFileUnreadableError,
     DeltaKeys,
     delta_files_root,
@@ -97,6 +98,15 @@ def _unconfirmed_files_waited() -> Any:
     )
 
 
+def _unconfirmed_files_landed_nothing() -> Any:
+    return counter(
+        "collection_unconfirmed_delta_files_landed_nothing_total",
+        description="a failed load request's epochs, naming their file unconfirmed, whose outcome says nothing of the "
+        "load landed: applied as no change, with no wait and no ask of the writer",
+        label_names=("table",),
+    )
+
+
 #: how a copy is told to wait for a load's unconfirmed file (``WantedFile.why``): the wait whose file, though it reads,
 #: is read only once the writer has answered for it (``CopyFollower._await_files``), so the copy never applies the
 #: request's own file, only the one the writer wrote again from L3; or none at all, when a later record supersedes it
@@ -149,8 +159,11 @@ BEHIND_REASONS: Final[dict[str, str]] = {
     ),
     "notes_whole": (
         "the change notes since the table was last current name a whole-table write (a reset, a file load, a large "
-        "copy) whose reach they cannot say; ends when the change-note keeper's restore of the log is labelled, "
-        "otherwise at a restart. Never a read of the table"
+        "copy) whose reach they cannot say; said once a stretch of notes (a later pass answers it with no notes "
+        "read). Every commit up to the generation the follower read is what is unknown, so a full holding the "
+        "table at or past that generation brings it current; ends when the follower reloads the table from such a "
+        "full, when the change-note keeper's restore of the log is labelled, otherwise at a restart. Never a read "
+        "of the table"
     ),
 }
 
@@ -470,6 +483,11 @@ class DerivedCacheRegistration:
         ``superseded`` would, so the changes the later record brings are never held behind a file it applies itself
         (0.96.4, cobalt prod 2026-12-02: lsf_feed_why's wait for an intent's file counted its own later record's keys,
         and the back fill's next two loads', past the held cap, and reloaded 46 states whole). ``None`` is told nothing
+    :ivar on_file_landed_nothing: called with the file and the epoch when a record names its file unconfirmed and says
+        nothing of its load landed (:meth:`CollectionRegistry._apply_unconfirmed_prefixes`), after ``on_file_read``: a
+        copy applies nothing for it and sends the writer one ask it never waits on (0.96.6's rolling upgrade, the
+        migrate step: a 0.96.5 writer that restarted while the load ran holds the file waiting to be confirmed until a
+        copy asks). ``None`` is told nothing
     """
 
     on_row: Callable[[CacheInvalidationMessage], None]
@@ -482,6 +500,7 @@ class DerivedCacheRegistration:
     on_file_wanted: Callable[[WantedFile], None] | None = None
     on_keys: Callable[[Any, str | None], None] | None = None
     on_file_read: Callable[[str, str], None] | None = None
+    on_file_landed_nothing: Callable[[str, str], None] | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -501,9 +520,11 @@ class WantedFile:
     :ivar scopes: for a commit too big to list, the scopes (states, ``state:CA``) its record names it wrote, when the
         record marks them complete (:func:`~threetears.core.collections.epoch_change.complete_scopes`, read off its
         delta file's rows), sorted and each once: a copy whose file the current full covers loads only these states'
-        parts of it (decision 54 (c)). ``None`` when the record names none or does not mark them complete (too many
-        scopes, an older writer, a table declaring no state scope) or names its rows or prefixes instead (a keyed
-        record's keys are heard at the epoch; a load's or a clear's prefixes are told beside this)
+        parts of it (decision 54 (c)). Empty when the record marks them complete and names none (a commit that wrote
+        no row): nothing to reload. ``None`` only when not known: the record names none or does not mark them complete
+        (too many scopes, an older writer, a table declaring no state scope), which a copy reads as the whole table, or
+        names its rows or prefixes instead (a keyed record's keys are heard at the epoch; a load's or a clear's
+        prefixes are told beside this)
     :ivar prefixes: for a load's or a clear's record, the key prefixes it names (each read-only): what the file
         reaches, so a copy holds only the states they name while it waits, never every state (0.96.1: a load's intent
         record held all 1,261 scopes of the reports site through back-to-back LSF loads, cobalt prod 2026-12-01).
@@ -587,6 +608,10 @@ class CollectionRegistry:
         # table -> why this registry is behind on it: an epoch whose change it could not apply. It keeps
         # serving what it holds, its derived caches included, and says so (log, counter, gauge).
         self._behind: Mapping[str, str] = frozen()
+        # table -> the ``since`` whose change notes held a whole-table note (resolve_behind_from_notes): a pass asking
+        # from the same ``since`` again is answered ``notes_whole`` with no notes read. A read-only snapshot replaced
+        # whole; an entry leaves when the table is caught up
+        self._notes_whole_since: Mapping[str, datetime] = frozen()
         # names the keys of an epoch whose writer named too many rows to record, from the change notes: the bus's
         # l3.noted_keys door, taken from an L3 transport that has one (:meth:`configure`), or set
         self._noted_keys: NotedKeysReader | None = None
@@ -1396,14 +1421,55 @@ class CollectionRegistry:
         The wait is told as :data:`UNCONFIRMED_FILE_WAIT`: a file that reads is read again only once the writer has
         answered for it, so the copy never applies the request's own file.
 
+        A record whose outcome says nothing of the load landed (:attr:`~threetears.core.collections.epoch_change.
+        EpochChange.load_outcome`: none committed, no COMMIT in doubt) changed no row:
+        nothing is applied, nothing dropped and nothing waited for; the volume is not read. A copy still waiting for
+        the same file under the load's intent record is told it is read here (``on_file_read``), so that wait ends
+        too. Why: every copy held the load's states and asked the writer every few seconds until it confirmed the
+        file, for a load that wrote nothing (cobalt prod 2026-12-03). Each copy is then told the record
+        (``on_file_landed_nothing``) and sends the writer one ask it never waits on, for a 0.96.5 writer holding the
+        file waiting to be confirmed (0.96.6's rolling upgrade, the migrate step). The process that saved the file and
+        kept it for this record (``OWN_DELTA_SAVES``) hands it to its fold's deletes here, at the record's epoch: no
+        record of 0.96.6 needs its rows, nothing else would ever delete it, and a copy older than
+        0.96.6 still waiting for it keeps it until it is past the epoch (decision 54), never the bare orphan sweep.
+        The record is kept for this process's fold too (``OWN_DELTA_SAVES.records_landed_nothing``): a writer restarted
+        while the load still ran left the file waiting to be confirmed, which an ask may never reach (``DeltaFolds``).
+        An outcome absent, not read whole, naming rows committed or a COMMIT in doubt: as above.
+
         :param change: a whole-table record of key prefixes naming its file unconfirmed
         :ptype change: EpochChange
-        :return: ``True`` once applied from the confirmed file, or once each copy waiting for files is told to wait;
-            ``False`` when no copy here waits for files, for this process's own caches to drop the prefixes
+        :return: ``True`` once applied from the confirmed file, once each copy waiting for files is told to wait, or
+            when nothing landed; ``False`` when no copy here waits for files, for this process's own caches to drop the
+            prefixes
         :rtype: bool
         :raises OSError: when the volume itself fails the read (an errno): the pass fails and is tried again
         """
         assert change.delta_file is not None and change.prefixes  # noqa: S101 -- the caller's condition
+        outcome = change.load_outcome
+        if outcome is not None and outcome.nothing_landed:
+            self._tell_file_read(change)
+            # the process that saved the file kept it for this record alone: its fold's to delete once every copy is
+            # past this epoch; and a writer restarted while the load ran lets go of the file its walk left waiting
+            held = OWN_DELTA_SAVES.record_landed_nothing(change.delta_file, epoch=change.token)
+            _unconfirmed_files_landed_nothing().labels(table=change.table).inc()
+            log.warning(
+                "a failed load request's epoch says nothing of it landed: nothing is applied and nothing waits for "
+                "the writer",
+                extra={
+                    "extra_data": {
+                        "table": change.table,
+                        "epoch": change.token,
+                        "file": change.delta_file,
+                        "held": held,
+                    }
+                },
+            )
+            # MIGRATE STEP (0.96.6 rolling upgrade; remove once no 0.96.5 writer can run): each copy sends the writer
+            # one ask for the file, never waited on
+            for registration in self._derived_caches.get(change.table, ()):
+                if registration.on_file_landed_nothing is not None:
+                    registration.on_file_landed_nothing(change.delta_file, change.token)
+            return True
         reach = await self._file_reach(change)
         if not isinstance(reach, str) and reach.confirmed:
             return await self._apply_file_prefixes(change, known=reach)
@@ -1656,8 +1722,9 @@ class CollectionRegistry:
             keys_unknown=keys_unknown,
             # the states a commit too big to list wrote, only when its record says they are every one
             # (complete_scopes): what a copy loads from the full covering the file, never the whole table (decision 54
-            # (c)); a record not marked complete may name a strict subset, so it names none here and the copy reloads
-            # the table whole. A tuple, so every copy told it holds it as is
+            # (c)); a record not marked complete may name a strict subset, so it names none here (None) and the copy
+            # reloads the table whole; one marked complete naming no state is empty: nothing to reload.
+            # A tuple, so every copy told it holds it as is
             scopes=complete_scopes(change.scopes),
             # a load's or a clear's reach, so a copy holds only the states it names (read-only, as told)
             prefixes=tuple(frozen(prefix) for prefix in change.prefixes or ()),
@@ -1755,6 +1822,16 @@ class CollectionRegistry:
         harmlessly. A whole-table note in it (a reset, a file load, a large copy) names no reach: the table stays
         behind (``notes_whole``) and is never read whole for it.
 
+        ``notes_whole`` is what every commit up to ``token`` may have changed, unknown: a full holding the table at or
+        past ``token`` (every commit up to it folded, under its incarnation) holds each of them, so a follower that
+        starts from the delta-files volume brings the table current by reloading it alone from such a full and
+        adopting the full's version as its mark (the reload a lost log takes); its next catch-up walks the log from
+        there and ends the behind. Said once a ``since``: the follower's mark does not move while behind, so every
+        later pass asked from the same ``since`` and read a bracket that only grew, holding the same whole note, and
+        got the same answer. Now such a pass is answered ``notes_whole`` with no notes
+        read and no key told again (the first answer told each key before the whole note; any after it were never
+        told either way); a new ``since``, or the table caught up, reads them again.
+
         :param table_name: a table this registry is behind on
         :ptype table_name: str
         :param since: when the follower last held it current, timezone-aware
@@ -1767,6 +1844,8 @@ class CollectionRegistry:
         reader = self._noted_keys
         if reader is None:
             return "notes_unavailable"
+        if self._notes_whole_since.get(table_name) == since:
+            return "notes_whole"  # the same stretch of notes, only grown: the same whole note (docstring)
         bracket = (since - _NOTES_CLOCK_SKEW, datetime.now(tz=since.tzinfo) + _NOTES_CLOCK_SKEW)
         keys = 0
         async with aclosing(_noted_pages(reader, table_name, bracket)) as pages:
@@ -1774,6 +1853,20 @@ class CollectionRegistry:
                 if isinstance(page, str):
                     return page
                 if page.whole_table:
+                    self._notes_whole_since = with_entry(self._notes_whole_since, table_name, since)
+                    log.warning(
+                        "the change notes since a table was last current name a whole-table write: it stays behind "
+                        "until it is reloaded from a full at or past the generation read; later passes from the same "
+                        "point read no notes",
+                        extra={
+                            "extra_data": {
+                                "table": table_name,
+                                "since": since.isoformat(),
+                                "token": token,
+                                "keys_told": keys,
+                            }
+                        },
+                    )
                     return "notes_whole"
                 await self._tell_noted_page(table_name, page)
                 keys += len(page.keys)
@@ -1877,6 +1970,8 @@ class CollectionRegistry:
         :return: nothing
         :rtype: None
         """
+        if table_name in self._notes_whole_since:
+            self._notes_whole_since = without_entry(self._notes_whole_since, table_name)
         if table_name in self._behind:
             self._behind = without_entry(self._behind, table_name)
             _tables_behind().set(len(self._behind))
@@ -2066,6 +2161,7 @@ class CollectionRegistry:
         on_file_wanted: Callable[[WantedFile], None] | None = None,
         on_keys: Callable[[Any, str | None], None] | None = None,
         on_file_read: Callable[[str, str], None] | None = None,
+        on_file_landed_nothing: Callable[[str, str], None] | None = None,
     ) -> Callable[[], None]:
         """tell a cache derived from ``table_name`` about each row that changes, and when to drop it all.
 
@@ -2120,6 +2216,9 @@ class CollectionRegistry:
         :param on_file_read: told the file and the epoch when an epoch is applied from its delta file, before anything
             of it (:class:`DerivedCacheRegistration`); ``None`` is told nothing
         :ptype on_file_read: Callable[[str, str], None] | None
+        :param on_file_landed_nothing: told the file and the epoch of a record saying nothing of its load landed, after
+            ``on_file_read`` (:class:`DerivedCacheRegistration`); ``None`` is told nothing
+        :ptype on_file_landed_nothing: Callable[[str, str], None] | None
         :return: a call that removes the registration
         :rtype: Callable[[], None]
         """
@@ -2134,6 +2233,7 @@ class CollectionRegistry:
             on_file_wanted=on_file_wanted,
             on_keys=on_keys,
             on_file_read=on_file_read,
+            on_file_landed_nothing=on_file_landed_nothing,
         )
         self._derived_caches = with_entry(
             self._derived_caches, table_name, (*self._derived_caches.get(table_name, ()), registration)

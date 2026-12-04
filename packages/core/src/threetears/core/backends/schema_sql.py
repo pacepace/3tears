@@ -284,16 +284,28 @@ def encode_jsonb(value: Any) -> Any:
     the codec; pre-encoded strings are decoded back into structures so the
     codec receives a single Python value to encode. anything else fails fast.
 
+    **one stored form at every depth.** a dict or list's platform values (bytes, datetimes,
+    UUIDs, Decimals, dates) are given the storage handler's form here (:func:`json_default`:
+    bytes base64, a datetime :func:`json_datetime`'s, a naive one refused), at every depth, before
+    any transport sees the value (:func:`_stored_json_forms`). WHY: on the L3 rail a statement
+    parameter crosses as :func:`transport_param`'s form, which recurses into lists: a jsonb LIST's
+    own elements went as ``\\x`` hex and ``isoformat()`` while the same values nested in a dict went
+    as base64 and ``json_datetime``, and a hub that stores a jsonb parameter exactly as sent (hub
+    0.6.0) stored both spellings. made safe here, the statement path, the Arrow write door
+    (``arrow_copy._encoded_jsonb_text``) and the direct pool's codec all store one text.
+
     :param value: dict, list, pre-encoded JSON string, or ``None``
     :ptype value: Any
-    :return: dict / list / ``None`` ready for asyncpg's jsonb codec
+    :return: dict / list / ``None`` ready for asyncpg's jsonb codec, holding JSON values only
     :rtype: Any
-    :raises TypeError: when ``value`` is not dict / list / str / None
+    :raises TypeError: when ``value`` is not dict / list / str / None, or holds a value
+        :func:`json_default` does not cover
+    :raises ValueError: when ``value`` holds a naive datetime (:func:`json_datetime`)
     """
     if value is None:
         result: Any = None
     elif isinstance(value, (dict, list)):
-        result = value
+        result = _stored_json_forms(value)
     elif isinstance(value, str):
         # legacy callers (e.g. test fixtures) handing a pre-encoded
         # JSON string; decode back to a structure so the codec applies
@@ -306,6 +318,57 @@ def encode_jsonb(value: Any) -> Any:
             f"JSONB column requires dict / list / str / None; got {type(value).__name__}",
         )
     return result
+
+
+def _stored_json_forms(value: Any) -> Any:
+    """``value`` with every platform value in it, at every depth, in the storage handler's form (:func:`json_default`),
+    a tuple as a list: what ``json.loads(json.dumps(value, default=json_default))`` gives, without the text. A dict or
+    list with nothing to convert is ``value`` itself, never copied; one that has is a new one, the caller's left as it
+    was. Dict keys are left as they are (``json.dumps`` spells them).
+
+    WHY a walk and not that round trip, measured (Apple M-series, CPython 3.14, 2026-12-03, per 1,000 values): plain
+    JSON values of ~200 bytes 1.1 ms (round trip 4.9 ms), values holding a datetime, a UUID and a Decimal each 3.5 ms
+    (7.0 ms); the final ``json.dumps`` of the same values costs 3.2 and 5.6 ms. A bulk write runs it on its build
+    thread (``_bulk_params``), never on the loop.
+
+    :param value: a jsonb value, or a part of one
+    :ptype value: Any
+    :return: the value holding JSON values only
+    :rtype: Any
+    :raises TypeError: for a value :func:`json_default` does not cover
+    :raises ValueError: for a naive datetime
+    """
+    kind = type(value)
+    if kind is str or kind is int or kind is float or kind is bool or value is None:
+        return value
+    if kind is dict:
+        copied: Any = None
+        for key, part in value.items():
+            stored = _stored_json_forms(part)
+            if stored is not part and copied is None:
+                copied = dict(value)
+            if copied is not None:
+                copied[key] = stored
+        return value if copied is None else copied
+    if kind is list:
+        copied = None
+        for at, part in enumerate(value):
+            stored = _stored_json_forms(part)
+            if stored is not part and copied is None:
+                copied = list(value)
+            if copied is not None:
+                copied[at] = stored
+        return value if copied is None else copied
+    if isinstance(value, tuple):
+        return [_stored_json_forms(part) for part in value]
+    if isinstance(value, dict):
+        return {key: _stored_json_forms(part) for key, part in value.items()}
+    if isinstance(value, list):
+        return [_stored_json_forms(part) for part in value]
+    if isinstance(value, (str, int, float)):
+        # a subclass json.dumps writes as its base (an enum of str or int, a bool)
+        return value
+    return json_default(value)
 
 
 def decode_jsonb(value: Any) -> Any:

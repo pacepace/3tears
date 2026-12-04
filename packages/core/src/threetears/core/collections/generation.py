@@ -44,7 +44,7 @@ from threetears.core.backends.broker_generation import (
 )
 from threetears.core.collections.epoch_change import RESET_REASON, advance_recording, records_changes
 from threetears.core.collections.undeclared_tables import report_undeclared_table
-from threetears.core.frozen_state import frozen, logged, with_entry, without_entry
+from threetears.core.frozen_state import frozen, hashed_map, with_entry, without_entry
 from threetears.observe import FrozenWeakSet
 from threetears.core.tenancy import TENANCY_UNDECLARED, Tenancy, rows_with_tenants, schema_tenant
 from threetears.core.exceptions import GenerationUnavailableError, SchemaTenantUnknownError
@@ -403,8 +403,11 @@ class _TableMark:
     :ivar accounted: every advance up to and including this count, under :attr:`incarnation`, is
         accounted for
     :ivar heard: advances beyond :attr:`accounted` this pod has heard rows of, by
-        ``(incarnation, count)``; a :func:`~threetears.core.frozen_state.logged` map, so a count (one advance set)
-        copies a key about log2(n) times over its life, never every waiting advance a count. Replaced whole by
+        ``(incarnation, count)``; a :func:`~threetears.core.frozen_state.hashed_map` (a persistent hash trie), so a
+        count (one advance set) makes anew only its key's leaf and path, never every waiting advance a count, and
+        the map stores only the advances still waiting (the logged map before it kept every 4,096 changes as a chunk
+        for ever; 20,000 advances heard and passed took 237 ms CPU on it, 150 on this, 249 on a sorted map,
+        2026-12-03). Replaced whole by
         :func:`~dataclasses.replace` and a frozen ``dict`` copied each count, hearing W waiting advances cost O(W^2):
         20,000 advances heard behind one gap held one turn 0.52 s, and counting each one's last rows 0.88 s more
         (``_MAX_REMEMBERED_ADVANCES`` waiting; macOS arm64, Python 3.14, 2026-11-25)
@@ -414,7 +417,7 @@ class _TableMark:
     sighted: bool = False
     incarnation: str | None = None
     accounted: int = 0
-    heard: Mapping[tuple[str, int], _Heard] = field(default_factory=logged)
+    heard: Mapping[tuple[str, int], _Heard] = field(default_factory=hashed_map)
     overflowed: bool = False
 
 
@@ -630,7 +633,7 @@ class GenerationMarks:
             mark,
             accounted=parts[1],
             overflowed=False,
-            heard=logged(
+            heard=hashed_map(
                 {key: heard for key, heard in mark.heard.items() if key[0] == incarnation and key[1] > parts[1]}
             ),
         )
@@ -695,7 +698,9 @@ class GenerationMarks:
         ):
             return False
         self._tables = with_entry(
-            self._tables, table_name, replace(mark, incarnation=restored, accounted=0, heard=logged(), overflowed=False)
+            self._tables,
+            table_name,
+            replace(mark, incarnation=restored, accounted=0, heard=hashed_map(), overflowed=False),
         )
         return True
 
@@ -721,7 +726,9 @@ class GenerationMarks:
             incarnation=incarnation,
             accounted=count,
             overflowed=False,
-            heard=logged({key: heard for key, heard in mark.heard.items() if key[0] == incarnation and key[1] > count}),
+            heard=hashed_map(
+                {key: heard for key, heard in mark.heard.items() if key[0] == incarnation and key[1] > count}
+            ),
         )
         self._tables = with_entry(self._tables, table_name, self._moved_on(mark))
 
@@ -1148,6 +1155,7 @@ async def advance_for_write(
     repair: bool = True,
     s_min: int | None = None,
     cleanup_floor: int | None = None,
+    unconfirmed_outcome: Mapping[str, Any] | None = None,
 ) -> str | None:
     """advance ``table_name`` after a write that ran in ``schema``, each record under the tenant its table declares.
 
@@ -1212,6 +1220,11 @@ async def advance_for_write(
         passes the floor its request named (``CLEANUP_FLOOR_FIELD``); ``None`` takes the enclosing ``cleanup_deleting``
         block's (``advance_recording``), none outside one
     :ptype cleanup_floor: int | None
+    :param unconfirmed_outcome: beside ``unconfirmed_delta_file`` on the record of a load that stopped, exactly what of
+        the request landed (``EpochChange.unconfirmed_outcome``): the broker passes its ``L3LoadOutcome`` (the hub
+        reads this parameter from the signature before it passes it). Named only beside an unconfirmed file; ``None``
+        names none, and its writer confirms the file from L3 by key as before
+    :ptype unconfirmed_outcome: Mapping[str, Any] | None
     :return: the token the advance wrote, as :func:`~threetears.core.collections.epoch_change.advance_recording`
     :rtype: str | None
     :raises SchemaTenantUnknownError: when the table is declared per schema, the source records changes itself,
@@ -1256,6 +1269,7 @@ async def advance_for_write(
         scopes=(scopes if scopes is not None else named_commit_scopes()) if keys_unknown and file else None,
         unconfirmed_delta_file=unconfirmed,
         unconfirmed_writer=unconfirmed_writer if unconfirmed is not None else None,
+        unconfirmed_outcome=unconfirmed_outcome if unconfirmed is not None else None,
         repair=repair,
         s_min=lowest,
         cleanup_floor=cleanup_floor,

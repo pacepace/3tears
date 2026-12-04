@@ -6,6 +6,981 @@ packages (bumped in lock-step).
 
 ## Unreleased
 
+## v0.96.6 -- 2026-12-03
+
+### What a consumer must do at 0.96.6: take it, and move a test that stands in for `asyncpg.create_pool`
+
+Seven names a consumer calls changed inside; none changed its signature, so a 0.96.5 caller runs as it is:
+
+- `CopyFollower` (reports' `pod/followed_copy.py`): same constructor and methods. It sends one ask, never waited on,
+  for a stopped load whose record says nothing landed (a 0.96.5 writer mid-roll answers it as any ask); a failed
+  pass waits its backoff however often it is poked; a volume error is never read as a gone file (below).
+- `DeltaRecreator` (reports' `pod/writer_holding.py`): same constructor. A stopped load whose record says nothing landed
+  is confirmed empty, reading nothing from L3.
+- `WriteBackstop` (the hub's `common/write_backstop.py` and the gateway): same constructor. A dead writer's window that
+  failed in part is tried again for its failed tables only, after a doubling wait; its run deleted record names each
+  prefix's delete epoch.
+- `apply_job` (no caller outside 3tears yet): one INFO line timing a change's derived pages after its settle hooks.
+- `SharedArrowPool` (the hub's `broker/offload.py`, reports' `pod/compute_workers.py`): same constructor and `run`. A
+  replaced worker's successor starts on the side and no job waits for it while a usable worker is left (below);
+  `replaced` counts a pool as its replacement begins; `run` after `close()` raises `RuntimeError` instead of starting
+  fresh workers that nothing would shut.
+- `SchemaBackedCollection.save_rows` and `delete_rows` (reports' `storage.py`): same signatures. To a hub that announces
+  `write_arrow` (every hub since 2026-11-15), a bulk upsert and a versioned table's gone markers go through the hub's
+  Arrow write door instead of a multi-row `INSERT` (below). Nothing to change; a replay that refuses slow paths sees
+  `sql.upsert_many_statement` only for a write the door declines, and the new site `sql.mark_gone_statement` only for
+  gone markers sent to a hub without the door.
+
+One answer is new to a caller of `l3.load_files` (reports' `pod/refresh/parts.py`): `LoadFilesBusyError` (below). On it
+nothing ran: no file fetched, no row committed, no record written. The caller sends the same request again after a wait
+of its own; the client never does. A caller that already treats `DataLayerUnavailableError` as "try again later" needs
+no change: `LoadFilesBusyError` is one.
+
+Every pool `create_pool_with_startup_timeout` starts (the hub's L3 and process pools, the gateway's, a datasource's own)
+now bounds a wait for a connection at 30 s (below). Two things follow for a consumer:
+
+- A datasource driver whose own pool is used up raises `DriverPoolBusyError` (caused by the pool's named error), as a
+  borrowed pool's does, so a host answers "busy, send it again" where a bare timeout reads as a statement that passed
+  its deadline. A timeout the pool did not name as a used-up wait (a connect's own bound) is still raised as itself.
+- A wait that used to hang now raises `PoolAcquireTimeoutError`, a `TimeoutError`. A caller that answers a timed-out
+  `acquire` with "pool busy" (the hub's broker doors) answers it the same; any other caller sees a `TimeoutError` where
+  it used to wait without end. A pool that must wait without limit passes `acquire_timeout=None`, with its reason.
+- A release is bounded by the same limit. Nothing changes while the database answers. When a peer stops answering
+  while a statement is cancelled, the connection is terminated after 30 s instead of staying checked out for ever:
+  the caller's `async with` (or `pool.release`) raises asyncpg's `TimeoutError`, one ERROR line names the pool,
+  `threetears_pg_pool_connections_terminated_on_release_total{pool}` counts it, and the pool opens a fresh connection
+  on the next acquire.
+- The helper no longer calls `asyncpg.create_pool`; it builds `BoundedAcquirePool` itself. A unit test that patches
+  `asyncpg.create_pool` to hand the helper a stand-in pool (the hub's `tests/unit/hub/test_startup_db_fail_fast.py`
+  and `test_process_pools_start_through_the_retrying_start.py`, the gateway's `tests/unit/gateway/test_service.py`)
+  patches `threetears.core.utils.pg_pool_kwargs.BoundedAcquirePool` instead, the same way (an `AsyncMock` returning
+  the pool); the keywords it reads are the same, plus asyncpg's own `create_pool` defaults, `pool_name` and
+  `acquire_timeout`. Left on `asyncpg.create_pool`, such a test starts a real pool.
+
+A request whose handler fails is now answered at once (below). A caller of `request` / `request_raw` that today waits
+out its timeout when the other side's handler raises gets `RequestFailedError` (a `RequestError`) the moment the answer
+arrives; `RequestBusyError` when the responder ran out of a resource it waits for, so the step that needed it did not
+run, and whether sending again is safe is the caller's to know. A caller that sends a request again, or moves it to
+another responder, on any `RequestError` that is not a timeout now does so for a handler that may have done part of its
+work: such a caller catches `RequestFailedError` first. Only requests this client sent get a failure answer (they carry
+`Threetears-Expects-Answer: 1`); a raw nats-py request and a JetStream acknowledgement inbox get nothing, as before. A
+handler needs no change, except a subscription that is one of several answering the same request with no shared queue
+group (every replica answers, the first answer wins): it passes `one_of_several_answerers=True`, or a replica that failed
+can beat a real answer with its failure. In the hub: `agents.register` (`agent_router/registration.py:135`),
+`tools.register` (`hub/tools/namespace_emitter.py:1177`, `hub/faces/rest_route_reload.py:210`), `gateway.health`
+(`gateway/service.py:1316`) and the `l3.tx.*` broker subjects (`hub/broker/proxy.py:4779-4827`). The registry proxy's new
+`TOOL_FAILED` code (a pod whose handler failed; busy is `TOOL_NOT_READY`, which the hub already maps, and neither is
+failed over to another pod) needs a face in the hub's `error_faces._ERROR_FACES` and an entry in `rest_openapi.MESH_ERROR_CODES`.
+Every pod and the hub take the release together.
+
+### nats: a request whose handler fails is answered at once, with a reference instead of the error
+
+When a request this client family sent (it carries `Threetears-Expects-Answer: 1` and a reply subject) has a handler
+(`subscribe`, `subscribe_typed`, a body that does not validate included) that raises before anything was published to
+that subject through the client, the client sends one failure answer to it, on by default, no code in the handler. Until
+now it sent nothing and the caller waited out its whole timeout.
+
+- **What a caller sees:** `request` and `request_raw` (both forms of `request`) raise `RequestFailedError` at once,
+  never waiting out the timeout and never sending again. It carries `subject`, `kind` and `reference`, and its message
+  names the reference. `RequestBusyError` is its subclass for `kind == RequestFailureKind.BUSY`: the responder ran out
+  of a resource it waits for; the step that needed it did not run, though earlier steps may have; whether sending again
+  is safe is the caller's to know. Any other failure is `RequestFailureKind.BROKE`: part of the work may have run, and
+  only the caller knows whether sending again is safe.
+- **What is sent:** two headers and an empty body, `Threetears-Request-Failed: busy|broke` and
+  `Threetears-Failure-Reference: <8 hex>`. Never the error's text, type or traceback. The reference is also on the
+  responder's own log line for the failure (`subscribe callback raised`, `subscribe_typed validation failure`), so one
+  search finds it.
+- **Busy is declared, never guessed:** only a failure that is a `threetears.observe.failures.ResourceBusyError`
+  (new, in `3tears-observe`, which every package already depends on) answers busy. `PoolAcquireTimeoutError` and
+  `DriverPoolBusyError` now are one. No package gains a dependency.
+- **Which requests:** every request path stamps `Threetears-Expects-Answer: 1` (`request` in both forms,
+  `request_raw`, and a request large enough to go out unjoined). A message with a reply subject but no header, such as
+  a JetStream publish's acknowledgement inbox or a raw nats-py request, gets no failure answer.
+- **Handed on:** a handler that publishes the request on with its own reply subject as `reply_to` hands on the header
+  and the answer. The final responder answers its own failure, once; the relay sends nothing if it fails afterwards.
+- **Several answerers:** `subscribe(..., one_of_several_answerers=True)` (and `subscribe_typed`) sends no failure
+  answer, for a subscription that is one of several answering the same request with no shared queue group, where a
+  failure answer could beat a real one. The registry's `tools.register` subscription sets it. Default off.
+  The `Subscriber` and `TypedSubscriber` capability types and `FakeNatsClient.subscribe_typed` take the keyword too:
+  a consumer's own test double of either type adds `one_of_several_answerers: bool = False` to its signature.
+- **Not sent:** when the handler already answered (any publish of the client to the reply subject marks it), for a
+  message with no reply subject (exactly as before), and for a handler cancelled by `unsubscribe`. The dead letter and
+  the log line are as before; an answer that cannot be sent is logged and the caller waits out its timeout, as before.
+- **Counted:** `threetears_nats_failure_answers_sent{kind="busy"|"broke"}` on the responder.
+- **The registry proxy:** a tool call whose pod answered a failure is never sent again, to a sibling pod or the same
+  one, on the synchronous path and the durable path's accept alike; the caller hears at once and decides. Busy (earlier
+  steps of the tool may have run) answers `TOOL_NOT_READY`, the existing "cannot answer right now; the same call can
+  succeed shortly" code (HTTP 503 at the hub; the hub's scheduled tool calls neither pause nor retry on it, so the next
+  fire is the schedule's own). Any other failure answers the new code `TOOL_FAILED`. Before, both read as a dead pod
+  (`TOOL_UNAVAILABLE`) and were failed over. A pod that is not there (no responders, a timed-out request or accept) is
+  failed over as before.
+
+### coordination: an extra write that failed is parked in NATS and done again until it lands
+
+New: `threetears.core.coordination.parked_writes.ParkedWrites` (owner rulings, 2026-12-03). A product registers a kind
+with an async `redo(key, payload)` (typed `Redo`) and calls `park(kind, key, payload)` when an extra write after its
+request's commit fails. `park` never raises: a write it cannot store (the message system down, the bucket full, a
+payload over `MAX_PARKED_PAYLOAD_BYTES`) is counted lost by kind (`parked_write_lost_total`) and logged at ERROR.
+One replica at a time, under a `KVLease`, redoes each entry until it lands; a busy failure never counts (by default a
+`ResourceBusyError`, which `PoolAcquireTimeoutError`, `DriverPoolBusyError` and `DriverConnectionWaitError` are, or an
+error caused by one; `busy_errors=` names others); after `STUCK_AFTER_TRIES` (10) other failures the entry is stuck, kept and not retried until
+a person calls `rerun` or `drop`. `stuck()` reads the stuck pile a page at a time (`StuckPage` of `ParkedEntry`).
+A holder that stops (a deploy) or loses its lease with entries left rings again after letting the lease go, so a
+running replica takes over the waiting entries, the stuck pile and its gauges, and the kinds the old holder did not
+know.
+Metrics: `parked_write_parked_total`, `_landed_total`, `_lost_total`, `_tries_failed_total` (busy or other),
+`_stuck_total`, `_dropped_total`, `_unannounced_total`, and the gauges `parked_write_entries` (waiting, stuck),
+`parked_write_unknown_kind_entries` and `parked_write_oldest_waiting_seconds`.
+
+What a consumer does: nothing until it adopts it (no consumer calls it at 0.96.6; the hub's adoption, hub 0.6.0, rides
+this release). An adopter builds one at start with its deployment's NATS replica count and calls `start()`, which
+declares the KV bucket `<namespace>-parked-writes` (memory storage, 32 MiB, a write past it refused) and raises
+`ParkedWritesUnavailableError` when it cannot: the process must not start without it, and there is no setting that
+skips it. The hub principal is granted `<namespace>-parked-writes` in `subject_permissions` (`PARKED_WRITES_BUCKET`).
+
+### agent-acl: `NamespaceCollection.list_ids_by_agent_and_type` reads the namespaces one agent owns by its id
+
+**Added:** `NamespaceCollection.list_ids_by_agent_and_type(agent_id, namespace_type) -> list[UUID]`: the id of every
+namespace of one type whose `owner_agent_id` is the agent, and only the ids. One statement through
+`idx_namespaces_owner_agent_id` (agent-acl v003, which now names it as a purpose), both partitions by key
+(`row_scope` `platform` and `customer`: a workspace an event of the old shape filed with no customer is `platform`, and
+a rescope moves a row between them). No row is written into L1/L2. Empty without an L3 pool.
+
+Consumer note: ask `list_ids_by_agent_and_type(agent_id, "workspace")` instead of `list_by_type("workspace")` and a
+filter on `owner_agent_id` (the hub's `agents/access_materialization.py` `_workspace_allow_scopes`, on every agent's
+access apply and its parked re-sweep). `list_by_type` reads every namespace of the type on the platform, both
+partitions, full rows, and writes each into L1, to keep the few one agent owns.
+
+### enforcement: dict_state_detection refuses state changed in place through an object's `__dict__`
+
+The mutated-in-place walk (narrow and widened alike) now follows a value read out of an object's attribute dict:
+`x.__dict__.setdefault(k, ...)`, `x.__dict__[k]`, `x.__dict__.get(k)`, `vars(x)[k]`, `vars(x).setdefault(k, ...)`, and
+the same through a name bound to `x.__dict__` / `vars(x)`. When that value, an entry of it, or a name bound to either
+(an annotated assignment too) is changed in place, the change is refused as `(x.__dict__).k`, in any function: a method,
+or a module-level function in a module with no other shared state, which the walk did not scan before. Reading the
+attribute dict, building a new value from it (`dict(x.__dict__)`, `{**vars(x)}`, `.copy()`), and setting an attribute
+whole through it (`x.__dict__[k] = v`, `x.__dict__.setdefault(k, v)`, `vars(x).update(...)`) stay fine.
+
+It found three in core's `SchemaBackedCollection`, each now replaced whole: the L1 change listeners (a tuple), the
+table drops running on threads (a frozenset, a finished one dropped by `_forget_l1_drop`), and the distrusted key
+prefixes (a read-only map of shapes onto a `HashedMap` of prefixes). No signature changed: `add_l1_change_listener`
+still returns its remover, `distrusted_prefixes()` still answers a dict.
+
+Consumer note: a consumer's own `run_dict_state_enforcement` run may now flag such sites. The hub's
+`customers/principal_endpoints.py` (`request.app.state.__dict__.setdefault("customer_users_resync_locks", {})`, then
+`locks.setdefault(customer_id, asyncio.Lock())`) is one: keep the locks as an immutable value assigned whole (a
+`threetears.core.frozen_state` map, rebuilt when a customer's lock is first wanted), owned by one object made at start.
+
+### enforcement: no_whole_reads judges a `by=` named by a mapping constant on its pins
+
+A keyed helper whose `by=` names a mapping of pins bound once at a module's top level (a dict literal, or one wrapped in
+`MappingProxyType(...)` or `dict(...)`), in the calling module or imported from another module of the repo (renamed
+too), is judged on that mapping's pins as a written `by={...}` is, where it was `unknown-predicate <helper>(by)` (the
+hub's `copy_keyed_batch(..., by=AGENT_CREDENTIAL_RULE)`). A `by=` the walk still cannot resolve (bound to a call, bound
+more than once, handed in) stays `unknown-predicate`; a read keyed by such a mapping's pins alone is named for what it
+is.
+
+### datasources: the Redshift driver bounds a statement's wait for a connection, ends a statement its caller left, and labels every statement
+
+**Fixed:** a statement waited for one of the driver's own connections (its semaphore, sized to
+`connection_cache_size`) with no bound and no log line, before its warehouse `statement_timeout` started, so an export
+queued behind the worker's other reads waited minutes unseen (2026-12-02: 1,000-row exports took 205-246 s). The wait
+now counts against the statement's deadline (`timeout_seconds`, or `query_timeout_seconds` when it names none); past
+it the statement is refused `DriverConnectionWaitError` and nothing runs. It is a `DriverPoolBusyError`, so a host that
+answers a busy pool `DATASOURCE_BUSY` answers it the same. A wait past 5 s (`RedshiftDriver(connection_wait_notice_seconds=)`) is logged at
+WARNING while it waits and when it ends, with how many statements were ahead. Every wait is one sample of the
+`datasource.driver.connection.wait` histogram (seconds), `outcome` `acquired` or `expired`. `RedshiftDriver(meter=)`
+makes this histogram and the `cancelled_on_leave` counter below on a meter of the caller's; by default the drivers'
+shared one.
+
+**Fixed:** a statement's `SET LOCAL statement_timeout` was the caller's whole timeout, set after the connection wait,
+the login and the session setup, so a statement could run on in the warehouse after its caller left. It is now what is
+left of the caller's deadline when the statement is sent, never less than 1 s.
+
+**Fixed:** a statement whose caller left (its task cancelled) had its socket closed first, then its session terminated,
+so the terminate could fail on a session already going and the statement could run on in the warehouse. The driver now
+terminates the session first (`pg_terminate_backend` by the pid read at open, from a fresh login), then closes the
+socket, each within the 5 s cancel bound, and never returns the connection to the cache. `fetch_iter` takes the same
+path; it used to close the socket only. Each such statement is one count of
+`datasource.driver.statement.cancelled_on_leave`, `outcome` `terminated`, `terminate_failed` or `no_pid`. A statement
+with no pid is logged at WARNING; a terminate that fails or does not finish is logged naming the pid.
+
+**Added:** every statement runs under a fixed warehouse label of its kind, `SET LOCAL query_group` in its own
+transaction, so the warehouse's query history shows which statements are 3tears' and of what kind: `3tears_read`
+(fetches, `fetch_within`, `fetch_iter`), `3tears_export` (UNLOAD), `3tears_fprint` (fingerprints, `table_hashes`) and
+`3tears_house` (execute, ping, catalogue reads). The labels are `QUERY_GROUP_READ`, `QUERY_GROUP_EXPORT`,
+`QUERY_GROUP_FINGERPRINT` and `QUERY_GROUP_HOUSEKEEPING`; `set_query_group_sql(label)` builds the statement and refuses
+any other text. Cost: one more statement per statement sent. A label routes a statement to a WLM queue only when the
+warehouse's owner lists it as a query group.
+
+### datasources: a driver is collectable the moment its last statement returns
+
+**Fixed:** a thread pool worker keeps its work item a moment after it sets the result, and the item held the driver's
+bound method, so a driver dropped right after a statement could outlive one `gc.collect()` and its finalize
+(`close`) ran late. The sync bridge (`drivers/sync_bridge.py`) now hands the worker a wrapper that lets go of the call
+when it returns. Redshift, Snowflake and BigQuery share the bridge. A statement that failed lets go the same way: its
+error goes to the caller in the wrapper, never onto the worker's future, whose traceback would hold the driver. A
+statement whose caller left lets go of its result or error the moment it ends, and the Redshift terminate it then runs
+(its login and `pg_terminate_backend`) goes through the same wrapper (`sync_bridge.to_thread`).
+
+### datasources: a part that changed while it was read or exported is read again alone, after a doubling wait
+
+**Fixed:** `read_partitions` (and `read_partitions_arrow`) read a whole batch of parts again, at once, when one part's
+fingerprint moved or one of its pages came back over-full. Now only that part is read again, from fresh page starts,
+after a wait of 1 s doubled each read; the parts that held still are kept. Still three
+reads in all (`CHANGED_READ_ATTEMPTS`), and nothing of a batch is handed back until every part of it is proven. A read
+of named parts does the same for an over-full page. `read_all`'s re-read of a relation that changed waits the same way.
+
+**Fixed:** a page too large for one reply (`RESULT_TOO_LARGE`) sent its whole batch to be read again part by part,
+every page already read discarded. Now only that page's key range is read again, in smaller pages; the batch's other
+pages stand. After a refusal, the pager sizes its pages from the first whole page's bytes a row and the reply budget
+(the hub's announced cap or the bus's, the smaller), and the next read of the same relation starts at that size. It
+used to grow back to the asked size and be refused again. **Added:** `DatasourceQueryClient.bus_max_payload`, the
+bus's announced message limit (None while unknown).
+
+**Fixed:** `export_partitions` refused the whole export when one part's fingerprint moved, and the caller redid the
+whole UNLOAD. Now each moved part is exported again alone (to `<destination>-again<n>`), after the same doubling wait,
+up to three exports in all; the parts that held still keep their files, each held to the manifest's count of it. A part
+still moving on the third export, or a moved NULL part, refuses the read as before. Every export a read asked is
+deleted on the way out, refused, read or stopped.
+
+### core: a stopped load's answer and record say exactly what landed; a load that landed nothing changes nothing
+
+**Added:** `LoadOutcome` (`rows_committed`, `whole_files`, `stopped_file`, `stopped_file_rows`, `rows_in_doubt`,
+`not_started_from`; `nothing_landed` when none committed and no COMMIT is in doubt), the hub's `L3LoadOutcome` field
+for field. A stopped load's reply carries it as `outcome`, and each file's committed rows as `files`; the pod collects
+both as a `LoadAnswer` (`collecting_load_answers` now collects `LoadAnswer`s, not ints). The record the hub writes after
+a load stopped carries it beside the unconfirmed file: `EpochChange.unconfirmed_outcome`, read as
+`EpochChange.load_outcome`, passed by the broker through `advance_for_write(unconfirmed_outcome=)`
+(`advance_recording`, `epoch_change_body` and `EpochGenerationSource.advance_with_change` carry it). An outcome that
+does not read whole is read as none, never as a malformed record.
+
+**Fixed:** a load of a table with no delta file that failed with nothing landed still dropped its prefixes and advanced
+the table, so every replica read the prefixes back from L3. When every request's broker answered that nothing of it
+landed (or the request was never sent), nothing is dropped and nothing advanced, counted by
+`threetears_load_failures_nothing_landed_total{table}`. A cancel, a lost reply or a broker naming no outcome still
+drops and advances.
+
+**Fixed:** a pod kept a failed request's delta file only when its broker answered rows committed, so a load whose
+intent record or COMMIT in doubt named the file with 0 rows committed had that file swept, and the writer's confirm of
+it became a recovery by key. The file is now kept while any record may name it: rows committed, a COMMIT in doubt, or
+a file begun. `threetears_load_requests_failed_total{owner="hub"}` now counts a kept file and `owner="hub_none"` a load
+where nothing ran. A file kept although its answer says nothing landed is handed to the writer's fold once the record
+saying the same is heard, or at once if it was heard first, and deleted (in delete mode) only once every copy's
+position is past that record's epoch (decision 54), never by the orphan sweep; it used to stay on the volume for ever.
+
+**Fixed:** the writer confirmed every stopped load's file by reading the request's keys from L3 by key, 0 rows
+committed included. A file whose record says nothing landed is now written again empty under its name, marked
+confirmed, reading nothing from L3 or from the file. It is never folded, and is deleted as the pod's kept file is: in
+delete mode, once every copy is past the record's epoch; never by the orphan sweep. An ask for it whose record the
+writer's own registry heard is answered from that, with no read of the epoch log: one read of the file's keys each,
+the empty file written once.
+
+**Fixed:** every copy held a stopped load's states and asked the writer every few seconds until it confirmed a file of
+a load that wrote nothing. The registry now applies such a record as no change: nothing applied, dropped or waited
+for, the volume not read; a wait for the same file under the load's intent record ends too. Counted by
+`collection_unconfirmed_delta_files_landed_nothing_total{table}`. Each copy sends the writer one ask for the file
+(`DerivedCacheRegistration.on_file_landed_nothing`), never waited on and never sent again, whatever the answer;
+counted by its answer on `copy_follower_delta_file_recreate_requests_total`.
+
+**Fixed:** the writer's fold never folds such a file and never waits for it, so no full lists it open and no state is
+held back. A writer restarted while the load still ran (its walk read the intent record as the file's newest) lets go
+of the file once a newer record of the same incarnation saying nothing landed is heard; it used to list the file open
+in every full until the log's retention passed the table's states.
+
+**Fixed:** a file of a load that landed nothing that a restarted writer skips, at its start's walk or once its
+registry hears the record later, was never deleted: the orphan sweep is ruled out for it, and nothing else took it. It
+is now doomed at that record's epoch (the newest heard past the walk's, else the walk's own) and deleted exactly as
+such a file heard in steady state: once both fulls cover it by name and every copy is past the record.
+
+**Changed:** a fold that keeps its delta files (retention `keep`, the reports pod's) now deletes the file of a failed
+load whose record says nothing of it landed (the pod's file kept for that record, and the writer's empty confirm of
+it), by the same rule delete mode uses: both fulls cover it by name, nothing in use names it, it is not in flight, and
+every live copy's beat, read right before the delete, is past the record's epoch. No row of such a file reached L3, so
+it is no history; kept, each failed load's file stayed on the volume for ever, as large as every row its request sent
+(Pace's ruling, 2026-12-03; design decision 51's exception). Everything else `keep` kept it still keeps: every file
+whose rows landed, and every orphan whose commit's reply was lost. A fold given no copies' positions (`copies=None`)
+deletes nothing. A delete the volume fails keeps the file for the next round, counted by
+`delta_fold_deltas_kept_total{why="volume_error"}` (in delete mode it used to raise out of the round). Each such
+delete is counted by `delta_fold_landed_nothing_deleted_total{table,retention}`.
+
+**Changed:** a copy beating for its pins (`CopyBeats(marks=False)`, a keeping pod's) now says its marks in the puts it
+already makes (each interval, each pin and unpin, its first after the start), so a keeping fold can tell when every copy
+is past such a record; it is still never put after a change, so no L2 put is added. A mark said up to an interval late
+only keeps a file longer. A copy older than 0.96.6 says none: the fold keeps every such file while one runs.
+
+**Fixed:** a process holds four capped lists of its own saves (orphans, files awaiting their record, records saying a
+load landed nothing, files of loads that landed nothing held for the fold), each letting its oldest names go past its
+bound. The records' list let go with no trace. Every name let go from any of the four is now logged at WARNING and
+counted by `delta_files_own_saves_let_go_total{held}` (`held`: `orphans`, `awaiting_record`,
+`records_landed_nothing`, `landed_nothing`).
+
+**Rolling:** the reply's `outcome` and `files` and the record's `unconfirmed_outcome` are added fields. A pod older
+than this reads only the reply's `row_count`; a reader older than this ignores the record's field and confirms the file
+from L3 as before. A reply or record without them is read as today: any row may have landed. The hub passes
+`unconfirmed_outcome` only when its 3tears takes it. A writer older than this that restarted while the load ran holds
+the file waiting to be confirmed until a copy asks: a copy of this version sends one ask for each such record (the
+migrate step, removed once no 0.96.5 writer can run), which that writer confirms from L3 by key, ending its hold. A
+copy older than this still waits for such a file and asks; a writer of this version confirms it empty without reading
+L3, and the file stays on the volume until every copy is past the record's epoch, so that copy reads it.
+
+### core: a platform pool's wait for a connection is bounded, named when it runs out, and counted
+
+**Fixed:** asyncpg waits for a pool connection with no limit unless the caller names one, and every implicit acquire
+(`pool.fetch`, `execute`, `executemany`, `fetchval`, `fetchrow`, `fetchmany`, `copy_*`) names none. With every
+connection held, a request waited for ever: no error, no log line, no metric. Every pool
+`create_pool_with_startup_timeout` starts is now a `BoundedAcquirePool` (`threetears.core.utils`), whose wait for a
+connection that names no `timeout=` is cut off at `acquire_timeout` (new argument; default
+`DEFAULT_POOL_ACQUIRE_TIMEOUT_SECONDS`, 30 s, the bound the hub pool's statements run under). A caller's own
+`acquire(timeout=...)` always wins, and asyncpg still keeps it as the release's bound. `acquire_timeout=None` waits
+without limit, an explicit opt-out; nothing in 3tears takes it.
+
+A wait that runs out, at the pool's limit or a caller's own, raises `PoolAcquireTimeoutError`, a `TimeoutError`
+carrying `pool_name`, `max_size`, `in_use` (connections checked out), `waited_seconds` and `limit_seconds`; logs one
+ERROR naming the pool, its size, the connections in use and the limit; and counts one
+`threetears_pg_pool_acquire_timeouts_total{pool}`. Every wait that gets a connection or runs out is one sample of
+`threetears_pg_pool_acquire_wait_seconds{pool}`, bucketed 1 ms, 5 ms, 25 ms, 100 ms, 0.5 s, 1, 2.5, 5, 10, 15, 20,
+25, 30 and 35 s: the whole range up to the 30 s limit and one past it, so a pool filling up shows before its waits run
+out (prometheus' default buckets stop at 10 s). A cancelled wait raises `CancelledError` and counts nothing; a `TimeoutError` from
+inside a wait under the pool's own limit (a connect's own bound) stays itself.
+
+**Fixed:** a release could hold its connection for ever. asyncpg spends a release's budget waiting for a cancelled
+statement's cancellation to be acknowledged and then on the reset, and takes that budget from the acquire's own
+`timeout`, which an acquire that named none left None: a statement cancelled on a peer that vanished without a TCP
+reset kept its connection checked out, and the pool looked full for ever. A wait that names no `timeout` now hands the
+pool's `acquire_timeout` to asyncpg as the acquire's timeout, so every release has that budget; when it runs out asyncpg
+terminates the connection, `BoundedAcquirePool.release` counts it in
+`threetears_pg_pool_connections_terminated_on_release_total{pool}` and logs one ERROR naming the pool, and asyncpg's
+`TimeoutError` reaches the caller as before. A caller's own `timeout=` stays its release's budget; a pool built with
+`acquire_timeout=None` keeps the unbounded release. (asyncpg 0.32.0 also ends a cancellation it cannot complete within
+the connection's `command_timeout` by terminating the connection, so a pool with a `command_timeout` was bounded on
+that path already; a pool without one, or a reset that never answers, was not.)
+
+A datasource driver answers it as it answered asyncpg's bare `TimeoutError`: a borrowed pool's (5 s,
+`BORROWED_POOL_ACQUIRE_TIMEOUT_SECONDS`) is `DriverPoolBusyError`, caused by it; the driver's own pool's is raised as
+itself, after 30 s where it used to wait without end.
+
+**Added:** `tests/enforcement/test_pools_are_built_by_the_helper.py` refuses, in every package's `src`, a call to
+`asyncpg.create_pool`, a construction of `asyncpg.Pool`, a `BoundedAcquirePool` built outside the helper, and a
+subclass of `asyncpg.Pool` outside `pg_pool_acquire.py`. The helper was the only site.
+
+### observe: `histogram()` takes the buckets it names
+
+**Added:** `threetears.observe.metrics.histogram(..., buckets=)`, the bucket upper bounds for a value whose range
+prometheus' default (5 ms to 10 s) does not resolve. Without it a histogram gets prometheus' default buckets exactly as
+before, so no existing metric changes. Every request for one name passes the same buckets: a second request with
+other buckets, or with none after some, raises prometheus' `ValueError` (`Duplicated timeseries`), as a second
+request with another kind or other label names already did; one name never carries two shapes.
+
+### core: a load the hub answers busy is raised as nothing ran; a count mismatch names each file
+
+**Added:** the pod reads `LOAD_FILES_BUSY`, the hub's answer to an `l3.load_files` request that queued on its broker
+past its whole wait, as what it is: nothing ran (no file fetched, no row committed, no record written). The client sends
+the request once and raises `LoadFilesBusyError`, a `DataLayerUnavailableError`, logged at WARNING; its collected answer
+says nothing landed, so a load of a table with no delta file drops nothing and advances nothing, and a load's delta file
+is left to the orphan sweep (no record names it). The caller sends the same request again after a wait of its own. The
+client never sends it again itself: the hub dates each request's whole-load deadline from that request's own arrival
+and answers busy only in the last half second of it, so no second send fits inside the load's one wait, and one past it
+could commit rows after the pod stopped waiting. Rolling: a hub before this never answers it; a pod before this raises it
+as a refused load.
+
+**Changed:** a load answered a success whose row count is not its files' raises `LoadCountMismatchError`, a
+`DataLayerUnavailableError` as before, carrying `declared` and `committed` (each file's rows, in request order),
+`rows` and `files_in_question` (every file when the reply named no file's count).
+
+### core: a failed fold round is tried again from the volume; a failed rebuild keeps the tables it read; an open file holds back only its states
+
+**Fixed:** three failed fold rounds in a row handed every queued table to a recovery by key, an L3 read of every change
+since the full, for a fault of the volume or the worker that the same round gets past once it clears. A failed round now
+keeps its files and is tried again, the same round from the volume, after a wait of 1 s doubling to 60 s (the copy
+follower's `RETRY_WAITS`; `DeltaFolds(retry_waits=)` sets it). Only a file the volume no longer has, or has unreadable,
+is handed to a recovery, as a lost file, and the round of the rest is tried again at once without it. The
+`delta_fold_queue_capped_total` counter and the `rounds_failed` why of `delta_fold_recoveries_total` are gone.
+
+**Fixed:** every commit pokes the fold, and a poke tried a failed round at once, so under a steady flow of commits a
+failing round was tried commit after commit, each a worker round and an ERROR with its traceback, and the doubling wait
+did nothing. No fold round is now tried until the wait ends, however often it is poked; what is told meanwhile joins
+the round tried then. A rebuild, a recovery or a start's walk still runs during the wait. `DeltaFolds(retry_sleep=)`
+sets how the wait is slept (`asyncio.sleep` by default). **Changed:** `DeltaFolds.fold_open` answers False while that
+wait runs: its asks are queued, not folded, and join the round tried once the wait ends; it used to answer True with
+nothing folded.
+
+**Fixed:** a delta file on the volume whose bytes are damaged (a checksum that does not hold, no checksum trailer, Arrow
+refusing bytes whose checksum holds) failed every round the same way, and one round folds every table, so one such file
+stopped every opted-in table's fold. The round's failure now names the file, and the writer hands that file alone to
+the lost-file recovery by key, as it does a file gone from the volume, counted by
+`delta_fold_unreadable_files_total{table}`; the rest is folded. A volume error carrying an errno (EIO, ESTALE, a mount
+gone) is not the file's damage: the round keeps every file, waits and is tried again.
+
+**Fixed:** a failed round's check of which files the volume still has read any volume error (EIO, ESTALE) as "gone", so
+during an outage every file of the round was handed to a recovery by key, an L3 read for a file still there. Only "no
+such file" is gone now; any other error hands nothing on, and the round takes its wait. A writer's start whose walk
+of the epoch log meets such an error raises it, where it used to leave the file out of the files it folds.
+
+**Fixed:** a rebuild of fulls from L3 that failed on one table's read cleared every file it had staged, and the next
+try read every table again. A table read whole before the failure now keeps its files, and the next try publishes it
+without reading it again, while the writer's term, the why it was owed for and the asks applied to it are unchanged.
+
+**Fixed:** a table with any file outside the fold's round (a commit not ended, a failed load's file waiting to be
+confirmed) had no part marked current and was never asked to refold, so one long open file kept every other state's
+part at its version until the table's floor aged past the log's retention and a recovery by key was owed. Now only the
+states that file reaches are held back; the rest are marked current and refolded. A file whose states cannot be read
+still holds back the whole table.
+
+### core: a dead writer's window: its run deleted names each prefix's delete epoch, and a table that failed is tried again after a doubling wait
+
+**Added:** `EpochChange.run_deleted_at`: on the whole-table record of a run deleted that the lost-write backstop
+announces for a dead writer's window, each prefix's newest run marker epoch, one a prefix in its order (L3 hides every
+row under the prefix stamped below it). `advance_recording`, `epoch_change_body` and
+`EpochGenerationSource.advance_with_change` carry it, handed only to a source that takes it; it is refused on any
+record but one of prefixes naming no file and no reason. No follower reads it yet: a copy of a table that opts in to
+delta files still refuses such a record and reloads the table from the next full. The window's whole changes are now
+recorded before its named or bracketed rows. Rolling: a reader before this ignores the field; one that does not read
+whole is read as none.
+
+**Fixed:** a dead writer's window that failed for one table was announced again whole at every pass (every 5 s beat),
+every table of it, each costing every follower a re-read of the window's keys. Now only the tables that failed are
+announced again, after a wait of one beat doubling to 60 s, logged at WARNING. `collection_lost_write_writers{state=
+"stale"}` counts the windows waiting too. The memory of a window announced in part is the recovering process's own: a
+recoverer that takes the lease over announces the window whole once, as before.
+
+### core: a scope epochs read continues a full leg past its cut
+
+**Fixed:** when one leg of `ScopeEpochs`' changed-scopes read filled its half page, both legs were read again from
+their start and the first statement's rows thrown away. Each leg is now continued past the last row the statement read
+of it, the pending leg first.
+
+### core: the registry reads a commit marked complete that names no state as empty; a whole-table note is read once a stretch
+
+**Fixed:** `complete_scopes` answered None (not known, read as the whole table) for a record marked complete that names
+no state, a commit whose delta files hold no row and no delete marker. It answers `()` now, and `WantedFile.scopes` is
+empty: nothing to reload. The writer's lost-file recovery still reads such a record as every state.
+
+**Fixed:** a copy behind on a table whose change notes name a whole-table write read the same notes again at every
+pass, from the same `since`, a bracket that only grew, for the same `notes_whole` answer. The registry now answers a
+pass from the same `since` `notes_whole` with no notes read, says so once at WARNING, and reads again from a new
+`since` or once the table is caught up. `BEHIND_REASONS["notes_whole"]` says what ends it.
+
+### core: a copy reloads only what a lost file, a refused prefix, a lost log or a whole-table note moved
+
+**Fixed:** a covered or lost delta file of a load or a clear reloaded the whole table from the full, since its record
+names no scopes. It now reloads the states its prefixes name, and a refused prefix record does the same; either reloads
+the whole table when a prefix does not name the state column or the key does not hold it.
+
+**Fixed:** a lost file whose commit is known to have written no state (`complete_scopes` empty) sent the table waiting
+for the whole table's full, every state held. It is no longer waited for, and a wait whose states are known and none
+ends with nothing reloaded. A wait past the held cap merged with a lost or covered file's keeps the states it still
+has to name, instead of widening to the whole table.
+
+**Fixed:** a wait for the writer's full kept one reason, the newest heard. A covered or lost file's wait, or a refused
+partition's, joining a wait past the held cap or past a whole-table note took over: the bar stayed, but the ask for
+the states stopped, as did the moved-parts-only reload, a lost log's end of the wait and the counts. A merged wait now
+keeps every reason that joined it, and each policy is read off all of them. **Added:** module `copy_full_wait`:
+`FullWait` (the wait), `merged_wait` (two waits joined: reasons and states united, the bar never lowered on a keeping
+join) and `ReloadWhy` (the reasons).
+
+**Fixed:** a lost epoch log replaced only a wait past a whole-table note. It now replaces any wait whose full must be of
+the lost log's incarnation (a reset's, a schema change's, a file's, a refused partition's or a held cap's), which the
+writer's recovery, publishing under the new incarnation, would never meet; such a wait lasted until a restart.
+
+**Fixed:** a copy whose epoch log was lost reloaded the whole table from the writer's recovered full. It now loads only
+the parts whose file, fingerprint or version differ from those it loaded and has applied since, and reads nothing when
+none differ; any doubt (a key of no known state, a table back filling its start, a table with no state split) reloads
+the table whole. The reload is counted once it lands, as what it reloaded: `collection_whole_reloads_total{why=
+"lost_log"}` for every part, the new `lost_log_parts` for some (their number at WARNING), nothing for none.
+
+**Fixed:** a copy behind on a table whose change notes name a whole-table write stayed behind until a restart. A table
+that starts from the volume now waits for a full holding it at or past the generation it read (the new reload why
+`notes_whole`), asks the writer to fold every state to there (the ask a wait past the held cap makes), and reloads the
+table from it as a lost log's reload does, never from L3; its next catch-up walks the log from the full's version.
+Counted as `notes_whole` or `notes_whole_parts`. A lost log replaces such a wait for a full of an older incarnation.
+
+### core: a copy's failures back off and keep what they finished
+
+**Fixed:** a poke ended a failed pass's retry wait, and every key heard pokes, so under a steady flow of changes a
+failing pass was tried again at once, pass after pass. The wait (1 s doubling to 60 s, `retry_waits`) is now kept,
+poked or not; what is heard meanwhile joins the next pass.
+
+**Fixed:** a reload from the volume that failed was tried again every `poll_seconds` (1 s), staging the table from the
+volume each time. It now waits from the first of `retry_waits` (or `poll_seconds`, the longer), doubling to the
+longest; the status says when it looks again.
+
+**Fixed:** a writer that answered `no_writer` or `failed` to a copy's ask for a file was asked again at every file
+poll, for as long as the wait lasted. Each such answer in a row now doubles the wait before the next ask, from
+`file_poll_seconds` to the longest of `retry_waits`; the file itself is still looked for at every poll.
+
+**Fixed:** a lost stage (`LookupError`) or a delta file staged by name that left the volume made the copy forget every
+table's stage and read every change again. Now only the tables whose stage the backend no longer lists
+(`staged_stages`), or whose staged file is gone, are forgotten; every other table keeps its stage. When nothing names
+what was lost, every stage is forgotten as before.
+
+**Fixed:** a pass that failed mid-read of a table (an L3 timeout, a file error) dropped the table's whole stage,
+earlier passes' included. The pages it finished, each with its keys and rows staged, are now kept with the earlier
+stage, and the next pass reads only the keys not staged. A keys page staged without its rows, or rows staged from files
+after the pages, still drops the stage.
+
+**Changed:** the drift check does not read again a state it found equal to the same part, version and fingerprint,
+until a change, a reload or a start writes the state's rows. Counted as the new `unchanged` outcome of
+`copy_follower_drift_checks_total`.
+
+### core: a copy's start defers settles before its first apply, and plans a part whose runs are not ranges of it as one range
+
+**Fixed:** a start from the volume deferred its settles only after the start returned, so its newest-first steps each
+re-derived pages that the whole settle after the start derives again (cobalt prod 2026-12-03: six steps at 64-68 s
+each, a reports pod 13.5 min to start). The backend is now told before the start's first apply, and the whole settle
+runs once, at a pass after the start.
+
+**Fixed:** one part of a per-run table whose runs are not ranges of it made the whole table load whole, with no newest
+first and no back fill. That part is now planned as one range of all its rows, loaded first; the rest of the table
+loads newest first (`VolumeFulls.part_plan(..., whole=True)`, said at WARNING).
+
+**Fixed:** a back fill that met a part a newer full had swept planned that state's part of the current full by its
+runs alone, so a part not ranged by run answered nothing: the state's runs still to load were dropped with an ERROR and
+missing from the copy until a restart or a reload. That state's part of the current full is now planned as a start
+plans it, and a part not ranged by run loads whole, as one range, from the volume.
+
+**Added:** INFO lines for a start's timing: a per-run table's start plan (parts, runs, seconds), and an apply's derived
+pages after its settle hooks (hook seconds, page seconds, pages, rows). `test_copy_start_prod_shape` (loop_timing)
+times a start at a reports pod's shape, a tenth of its rows by default (`THREETEARS_PROD_SHAPE_SCALE=full` for all),
+under an 8 GiB memory guard.
+
+### core: a back fill that meets a swept state's unranged part asks the writer to cut it, then reads only the runs it lacks
+
+**Fixed:** a back fill that met a part a newer full had swept, whose state's current part is not cut by run (an older
+writer's), loaded that part whole: 100% of the state's rows, since no fold rewrites a state with no open deltas. The
+copy now holds that state's missing runs out of its back fill (the log's catch-up still waits for them: stale, never
+missing) and asks the writer, through the delta-files ask, to cut that one part by run
+(`DeltaRecreateRequester.ranged_part`, body `{"table", "want": "full", "range": <scope>}`). The writer's next fold
+round rewrites it in its worker process, its rows and version as they were, beside the old part, and publishes it
+(`DeltaFolds.range_part` answers `ranged`, `ranging` or `unranged`). The copy asks once a wait, the wait doubling over
+`RETRY_WAITS` (never per pass, poke or commit), and plans only the pieces holding a missing run, from the manifest. One
+rewrite however many copies ask. A rewrite holding fewer rows than the part, or not cut by run, is deleted and never
+published; that state is then answered `unranged` and the copy loads it whole, as before. Design: decision 57.
+
+**Fixed:** a back fill replanning from a part already cut in pieces took the pieces whose highest run was still to
+load, so a piece whose highest run was not, though it held runs that were, was dropped. Pieces are now taken by their
+run range (`FullPart.cut_by_run`, new).
+
+**Bounded:** the copy's hold for the writer's cut ends for each state at its own bound, never later: the asks of the
+doubling waits up to and including the first at the longest of `retry_waits`, with `RETRY_WAITS` 8 asks over 123 s.
+Not cut by then (a writer answering `failed`, `no_writer` or `ranging` every time, or a 0.96.5 writer with no `fulls`
+wired, whose refusal the copy hears as `failed`), the state's part loads whole as for an older writer, counted
+`why=gave_up` once and said in one WARNING naming each state, its runs, its asks, the last answer and what happened
+to it (`planned`: `whole`, or `nothing_owed` when the current full holds no row of the state: L3 held none at that
+full's version, and the log's catch-up applies every change since). That no-part line is a WARNING, no longer an ERROR
+saying runs were not back filled: none are owed. A stopped copy sets the held gauge to 0. While any state
+is held the copy applies no log change; the bound caps that too. The writer answers every ask a round takes: a skipped
+ask (its table owed a rebuild, no such table or part, a round that published nothing) is said at INFO with why and
+counted `skipped`, no longer `rewrite`; `rewrite` is counted when the round rewrote the part. An asked state the same
+round folds by reusing its delta file as the part (no pieces) is cut in that round, where it was skipped.
+
+Counted: `copy_follower_ranged_part_requests_total{table,outcome}`,
+`copy_follower_ranged_part_fallbacks_total{table,why}` (`not_supported`, `unranged`, `no_asks`, `gave_up`),
+`copy_follower_ranged_part_held_states{table}` (gauge),
+`delta_part_range_requests_total{table,outcome}` (`rewrite`, `shared`, `unranged`, `skipped`) and
+`delta_fold_states_total{how="ranged"}`.
+
+**Rolling:** a 0.96.6 copy beside a 0.96.5 writer: the old writer reads the ask as an ask for the table's full and
+answers `present`, which a 0.96.6 writer never answers to it; the copy then never asks that writer again
+(`why="not_supported"`, once) and loads each such state's part whole, as before. A 0.96.5 copy never sends the ask; a
+0.96.6 writer answers every older ask as before. Nothing for a consumer to change.
+
+### core: a per-scope reload staged under a rule the table no longer has is re-cut, never read again
+
+**Fixed:** a per-scope reload staged under a table's rule that changed meanwhile (the table crossed the tier floor) was
+refused with `ReloadStale` and read again from the volume. The shared copy now applies it under the rule now, as a
+change: the scope values' held rows deleted by key, the staged rows upserted. Cost: the scope values' own held rows,
+read for their keys. `ReloadStale` is no longer raised; it stays for callers that name it.
+
+### core: a volume error is never read as a gone file
+
+**Fixed:** the copy, the fold and the fulls looked a file up with `Path.is_file` / `is_dir` / `exists`, which answer
+False on any `OSError` (Python 3.13+), so during a volume outage (EIO, ESTALE) a file still there acted as gone: a
+copy's back fill replanned parts still on the volume from the current full; an apply that met a missing file forgot the
+stage of every table whose file could not be looked up, and read its change again; the writer's list of fulls' files to
+delete dropped a pinned or previous manifest and listed the parts a live copy reads; the manifests directory read as no
+full published; a recovery's listing of leftover delta files left a file or a table's directory out. Only "no such
+file" (`FileNotFoundError`, `NotADirectoryError`) is gone now (`threetears.core.collections.volume_lookup`). Any other
+error raises: the copy's pass and the fold's round take their doubling wait with plan and stages kept, the recovery
+takes its own wait, and the list of fulls' files to delete is empty that round, logged at WARNING. Three places count
+the error and carry on instead of raising: a copy's start meeting it at its look at the full looks again at the volume's
+pace, keeping the tables it applied and asking the writer for nothing; a rebuild meeting it after its publish (listing
+the old delta files it covers, sizing its parts) stands, hands back no old delta file that round, and logs at WARNING
+(`delta_fold_rebuild_volume_errors_total`); a later rebuild of the table lists those files again.
+
+**Changed:** a failed rebuild or recovery is tried again after a doubling wait of its own (1 s to 60 s): no rebuild or
+recovery runs until it ends, however many commits come meanwhile. It was tried again at every commit, each an ERROR with
+its traceback, a rebuild's each a whole read of its tables from L3. That wait gates rebuilds and recoveries alone: fold
+rounds of every other table and the quiet passes run during it, and a failed round's wait never holds back a rebuild or
+recovery. A start whose rebuild or recovery fails answers without that table (it used to try once more before
+answering), and the table is tried once the wait ends.
+
+### core: a shared Arrow worker past its bound that gives its memory back in place is kept
+
+**Changed:** a `SharedArrowPool` worker whose private memory passed `private_bytes` during a job was replaced after it,
+and the new worker mapped the version again (every back-fill step of a copy's start did so). After such a job the
+worker now collects Python's cycles, releases Arrow's unused pages and trims glibc's heap, then reads what it holds; the
+pool replaces it only if that is still past the bound, and otherwise keeps it with its mapped version and counts it
+(`kept_in_place`). The job's peak is still read as `last_private` and logged at WARNING as it crosses. Without `/proc`
+the measure is the process's peak, so nothing changes there. Hosts need do nothing.
+
+### core: a shared Arrow worker's replacement starts on the side; a dead worker's starts as its death is heard
+
+**Fixed:** a `SharedArrowPool` worker still past `private_bytes` after its in-place release left its pool stale, and the
+next job threw the pool away and waited for a fresh one's processes: 13-147 ms a job right after a replacement on an
+M4 laptop against 6-8 ms steady, more on a loaded host (2026-12-03). The replacement now starts on a thread as the job
+that tripped the bound returns; the old workers keep taking jobs, unjudged (no release after each job: it cost 71 ms
+median a job), until every new worker has started and answered a job; then the new generation takes over and the old
+one finishes its jobs and exits. A job right after a replacement: 1.6-1.8 ms median (12 ms before, same laptop). A
+worker that dies breaks its whole executor (`BrokenProcessPool`), so there is nothing to serve on: its replacement
+now starts as the death is heard (each worker holds a lifeline pipe the pool watches), not at the next job, which waits
+only for what is left of the start. One replacement at a time; `close()` waits for one in flight and shuts both
+generations. The worst memory with two generations is what it was: the old workers as they are plus the new ones idle,
+at most `workers` jobs across both. New diagnostics `replacing` and `waited_for_start`; metrics
+`threetears_shared_arrow_worker_starts_begun`, `_ready`, `_failed`, `threetears_shared_arrow_worker_start_seconds` and
+`threetears_shared_arrow_jobs_waited_for_start` (0 for a worker past its bound), each by `pool`. Hosts need do nothing.
+
+### core: a bulk upsert and a versioned table's gone markers go through the hub's Arrow write door
+
+**Changed:** `SqlL3Backend.upsert_many` (every `save_rows` upsert, and `save_arrow` where its own Arrow plan declines)
+sends each batch to a hub that announced `write_arrow` as an Arrow `l3.tx.copy` naming the statement its multi-row
+`INSERT` stood for: `on_conflict: "update"` with the key and the mutable columns sent (`DO UPDATE`; the hub rises a
+stamped table's epoch as the `INSERT` did), an empty update list for an ignoring table (`DO NOTHING`), a plain copy for
+a raising one, an append for a versioned one. Why: the `INSERT` of 1,000 rows binds up to 32,000 parameters, and the
+hub's database driver prepares and encodes each on its event loop, about 20 ms held a statement; through the door a
+worker process encodes the rows. The staged write is 2-3 statements at the hub against 1, even with the `INSERT` or
+faster from 64 rows up. The rows keep the caller's order (the lock order) and become Arrow once, on the copy build
+thread. Through the door `upsert_many` answers the rows the hub counted (a held row `DO NOTHING` left alone is not
+among them); as the `INSERT`, the rows sent, as before.
+
+The `INSERT` stays, counted as the slow path `sql.upsert_many_statement` on the rail, only where the door is declined:
+a jsonb or vector column to a hub without `write_arrow_json_vector`, an update moving a row between tenants (the same
+rule `arrow_write_plan` declines by), a hub without `write_arrow`, no pyarrow, and one row whose Arrow alone is past
+one request (the sections below: a write handed no transaction opens one of its own; a batch past one request is
+halved). A direct pool's `INSERT` is not counted. A failed copy raises what the `INSERT` raised (`asyncpg.UniqueViolationError`
+and the rest of class 23, `DataLayerUnavailableError`); nothing is sent again.
+
+**Changed:** `mark_gone` of a versioned table (`delete_rows`) sends its gone markers to a hub with the door as a copy
+that appends (`append: true`, `max_rows` a request), never the multi-row `INSERT`.
+
+**Added:** `_ProxyConnection.copy_records_to_table(conflict_columns=, update_columns=)`: given a conflict target, the rows
+go only as the door's Arrow envelope; with no door, no pyarrow or Arrow past the budget nothing is sent and
+`ArrowWriteDoorClosedError` (a `ValueError`, with its `reason`) says so. `write_arrow_rows` raises the same for no door.
+A JSON copy never carries the conflict fields.
+
+Rolling (expand only, nothing new on the wire): a 0.96.6 pod beside a hub with `write_arrow` upserts through the door; a
+0.96.6 pod beside a hub without it sends today's `INSERT`, counted; a 0.96.5 pod sends today's `INSERT` to any hub.
+The pod reads `write_arrow` from every `tx.begin` reply, so it never sends a hub the fields it does not read.
+
+### core: a bulk write handed no transaction goes through the door too; a batch past one request is halved; each slow write is counted once
+
+**Changed:** `SqlL3Backend.upsert_many` handed no transaction (`conn=None`) on the L3 rail runs in a transaction of the
+store's own: `tx.begin`, every batch through the hub's Arrow write door, `tx.commit` naming the rows' lowest stamp; a
+failure rolls it back. Before, each batch went as the multi-row `INSERT` on `l3.query`, its own commit. **What changes
+for a caller:** a failure now lands none of the write's rows, where earlier batches stayed. The one such caller, the
+L2-first saver (`SchemaBackedCollection.save_many_to_store`), relies on no part landing: on any failure it saves the
+window again an epoch at a time, a carry being safe repeated. The session runs under the backend's statement timeout,
+the one each `l3.query` statement ran under. Rows the door declines whatever the hub (a tenant move, no pyarrow) open
+no transaction and go as before; a hub without `write_arrow` gets the `INSERT` inside the transaction, counted. A jsonb
+or vector column opens one too, since only the hub's `tx.begin` reply says whether it carries them
+(`write_arrow_json_vector`): through the door when it does, else the `INSERT` inside the transaction, counted with the
+reason `NO_JSON_VECTOR_DOOR`. A request-bound connection and a direct pool are unchanged. Why: Pace, 2026-12-03, a big write
+outside a transaction left on the `INSERT` is a time bomb.
+
+**Changed:** a batch whose Arrow is past one request (the batches are cut by the copy's JSON measure, and Arrow lays out
+some rows wider) is halved and each half sent through the door in turn, in the caller's order, until a piece fits or one
+row remains. One halving for every write to a hub with the door (`SqlL3Backend._copy_halving`): `upsert_many`'s
+upserts and plain copies, `copy_many`'s copies and appends, `mark_gone`'s appended markers, with or without a jsonb or
+vector column. Only one row whose Arrow alone is past the request goes as the `INSERT`, counted at its write's site
+(`sql.upsert_many_statement`, `sql.copy_many_statement`, `sql.mark_gone_statement`). To a hub with the door,
+`_ProxyConnection.copy_records_to_table` sends a plain copy or an append past one request no longer as a JSON copy:
+it answers `ArrowWriteDoorClosedError` with `past_budget` (new), nothing sent, for the store to halve; the connection
+answers for one request, since a connection that cut a batch and failed part way would leave its first parts sent. To a
+hub without the door that reads an Arrow copy, such rows still go as JSON, counted `nats_proxy.copy_json`.
+
+**Added:** the slow-path site `sql.copy_many_statement`: one row of `copy_many` whose Arrow alone is past one request to
+a hub with the door, sent as an `INSERT` with no conflict clause.
+
+**Added:** the slow-path site `sql.mark_gone_statement`: a versioned table's gone markers sent on the rail as the
+multi-row `INSERT` (a hub without the door, no pyarrow, a jsonb or vector key column to a hub without
+`write_arrow_json_vector`), counted as the bulk upsert's is.
+The `INSERT` needs no pyarrow. A versioned table's gone markers handed no transaction are refused before anything is
+sent, as before (`UntouchedScopesError`: their scopes are touched only in a `CallerTransaction`).
+
+**Fixed:** `SchemaBackedCollection.save_arrow` falling back to `save_rows` counted `schema_backed.save_arrow` and then
+the write counted `sql.upsert_many_statement`: one slow write, counted twice. It now counts its own only where the write
+it falls back to counts nothing itself (`ArrowWritingStore.counts_slow_write`, new on `SqlL3Backend`): the count stays
+where the cause is known, with its reason. A replay that refuses slow paths sees one site per slow write.
+
+### core: tables with jsonb and vector columns go through the hub's Arrow write door too
+
+**Changed:** to a hub whose `tx.begin` reply says `write_arrow_json_vector: true`, a table with a jsonb or vector column
+is no longer declined by the Arrow write door. `upsert_many` (`DO UPDATE`, `DO NOTHING`, a raising table's plain copy, a
+versioned table's append), `copy_many` (`save_rows(..., copy=True)`), `mark_gone`'s appended gone markers and
+`arrow_write_plan` (`save_arrow`, `delete_arrow`) send it as an Arrow `l3.tx.copy`, each such column an Arrow `string`
+(never `large_string`, never in `json_columns`) holding the text today's `INSERT` binds: jsonb
+`json.dumps(transport_param(encode_jsonb(v)), default=json_default)`, vector `encode_vector(v)`, an Arrow null exactly
+where that is None (so the jsonb text `"null"` is SQL NULL, as today). The hub casts the text to the column's type, the
+input function the `INSERT`'s `::jsonb` / `::text::public.vector` reached, so rows land or are refused exactly as
+before. Why: the owner's ruling of 2026-12-03, that no table is left writing through a workaround because the door
+lacked these types. This supersedes "a jsonb or vector column" among the declines in the section above.
+
+Costs, measured (Apple M-series, CPython 3.14, CPU per 1,000 rows, on the copy build thread taking turns with the
+loop): `save_rows`' jsonb values of ~250 bytes, 6.6 ms for the whole Arrow build (6.2 ms before, as a JSON column);
+vector(1024) already text, 28 ms, no value converted. `save_arrow` converts a value at a time, counted as the slow path
+`arrow_copy.converted_column`, only where no Arrow kernel gives the same text: jsonb given as text (8.9 ms: today's
+`INSERT` re-encodes it, `json.loads` then `json.dumps`), as a struct or list (6.3 ms). A vector given as text or as a
+list of float32 or float64 (next section), and a column of nulls, are laid out by Arrow alone.
+
+**Added:** `WRITE_ARROW_JSON_VECTOR_FIELD`, `NO_JSON_VECTOR_DOOR`, `text_cast_type` in
+`threetears.core.backends.arrow_copy`; `ArrowWritePlan.text_cast`; `copy_rows_arrow(text_cast=)`,
+`planned_write_table(text_cast=, loop=)`; `_ProxyConnection.write_arrow_json_vector` and
+`copy_records_to_table(text_cast=)`. A copy, an append or an upsert with such a column goes only as Arrow (the JSON copy
+refuses those columns): one whose Arrow is past a request is halved by the store as any door write is (above), and one
+row alone past it goes as the `INSERT`, counted.
+
+Rolling (expand only): the field is read at every `tx.begin`; a missing one is false. A 0.96.6 pod beside a hub without
+it sends such a table as today's `INSERT`, counted `sql.upsert_many_statement` with its own reason
+(`NO_JSON_VECTOR_DOOR`); `save_arrow` falls back to `save_rows` as before. Nothing for a consumer to change.
+
+### core: `save_arrow` turns a vector given as a list of floats to text by Arrow alone, storing the same float4
+
+**Changed:** a vector column handed to `save_arrow` / `delete_arrow` as Arrow `list`, `large_list` or `fixed_size_list`
+of float32 or float64 is turned to the text the hub casts by Arrow compute (each float cast to text, joined `[x,y,...]`),
+no longer by `to_pylist` and `json.dumps` a vector at a time, and is no longer counted `arrow_copy.converted_column`.
+The text is spelled differently (`1e-7`, `-0`, `1`, no space where `json.dumps` writes `1e-07`, `-0.0`, `1.0`, `, `),
+but pgvector stores the same float4 for every number, bit for bit: pgvector's `vector_in` reads each number with
+`strtof` (decimal straight to the nearest float32), and Arrow's float text is the shortest round-trip text of the value
+(double-conversion `ToShortest` / `ToShortestSingle`), the same decimal Python's `repr` gives a float64, and for a
+float32 a decimal whose nearest float32 is the value itself. Proven over awkward and random values in
+`tests/unit/backends/test_vector_text_float4.py`. A vector holding a null, a NaN or an infinity, or a float64 past
+float32's range, keeps today's text exactly, so the database refuses it as it does today, counted as before. Measured
+per 1,000 vectors of 1,024 float32 (CPU, median of 7, back to back at load 9-12, Apple M4, CPython 3.14, pyarrow 25):
+124-130 ms, from 660 ms; 61 ms at load 3. Nothing for a consumer to change.
+
+### core: `copy_keyed_batch` copies the rows a key batch names as COPY text, its Arrow keys one text a statement
+
+**Added:** `threetears.core.keyed.copy_keyed_batch(conn, table, *, keys, columns, by=None, where=(), force_quote=(),
+batch=None, with_gone=False) -> bytes`: `read_keyed`'s statements for a `KeyBatch`, each run as an asyncpg
+`copy_from_query` (CSV, no header) and their text joined, rows in no promised order. A key column handed as an Arrow
+array binds as `read_keyed` binds one: ONE text a column a statement, split back in SQL, its distinct keys found by
+Arrow's kernels (in the keyed worker process from 10,000 keys), never a Python object a key. `batch` defaults to
+`key_batch_for(conn)` (10,000 on asyncpg). A versioned table read live is refused (`read_keyed_arrow` reads its newest
+versions); `with_gone=True` reads it as stored. For the hub's connection fence, whose cold pass reads tens of thousands
+of principals and pod-sessions by key and hands the text to a worker (design-connection-fence-off-the-loop, O1).
+`copy_keyed(by={"id": AnyOf(arrow_ids)})` does not do this: a set filter binds `list(values)`, so an Arrow array there is
+a list of Arrow scalars, a Python object a key, unchunked and not a value asyncpg encodes. The no-whole-reads rule
+judges a call as the `read_keyed` it sends. Nothing for a consumer to change; existing callers are untouched.
+
+### core: a key batch can be keyed by an expression an index holds
+
+**Added:** a `KeyBatch` key column may be a `Pin` (`Pin.expr("metadata->>'tool_pod_id'")`, the type `by=` already pins
+an expression with) in place of a column name. `read_keyed`, `read_keyed_arrow`, `copy_keyed_batch` and
+`read_keyed_statements` (one statement builder) name it in its own parentheses, as an expression index holds it, and
+bind its values as a column's: ONE array a statement (`(metadata->>'tool_pod_id') = ANY($1::text[])`, an Arrow column's
+one text split back in SQL), never a Python object a key. Beside plain columns it is joined as rows as any multi-column
+key is. For the hub's provider nodes by a batch of pods, through `idx_namespaces_tool_provider_pod` (namespace_type,
+row_scope, (metadata->>'tool_pod_id')), where the only other way was `AnyOf`, a Python list:
+
+```python
+read_keyed(
+    l3, "namespaces",
+    keys=KeyBatch((Pin.expr("metadata->>'tool_pod_id'"),), [pod_ids]),
+    columns=["namespace_id", "name", Selected("metadata->>'tool_pod_id'", "tool_pod_id")],
+    by={"namespace_type": "tool_provider", "row_scope": "platform"},
+)
+```
+
+The expression is not added to the columns read: a caller grouping the rows by it selects it (`Selected`, above).
+Refused with `ValueError`: an expression key on a versioned table, and in a keyed write (`update_keyed`,
+`delete_keyed`): each names its rows by its key columns. A plain column name is quoted as before; every existing
+statement is byte for byte the same. The no-whole-reads rule judges such a call against the purposed index holding the
+expression, as it judges a `Pin` in `by=`. Nothing for a consumer to change.
+
+### nats: `build_permissions` takes the namespace it derives a grant in
+
+**Added:** `build_permissions(..., ns=None)`. Given `ns`, every subject, bucket and stream of the grant is built in it
+and the process-wide namespace (`get_default_namespace`) is never read, so the grant is a pure function of the
+arguments: byte-equal to what the process default gives for that namespace, and nothing of another. For the hub's grant
+derivation in its worker process, which no longer has to guard against a worker that resolved a different namespace.
+Omitted, the process default as before. Under it, the same optional keyword: `namespace=` on each `Subjects` builder the
+grant uses that lacked one (51 of them, `agent_register` through `workspaces_create`), `ns=` on `retired_subscriptions`
+and on `threetears.nats.result_delivery.result_stream_name`. Nothing for a consumer to change; existing callers are
+untouched.
+
+### core: a jsonb value's bytes, datetimes, UUIDs and Decimals are stored in one form at every depth
+
+**Fixed:** `encode_jsonb` (and so `normalize_write_value` of a jsonb column) gives a dict or list value's platform
+values the storage handler's form (`json_default`) at every depth before any transport sees it: bytes base64, a
+datetime `json_datetime`'s fixed-width UTC text, a UUID or a Decimal its string, a tuple a list. Before, on the L3 rail
+a jsonb LIST's own elements (at every list depth) crossed as the statement parameter's form (`transport_param`: bytes
+`\x` hex, a datetime `isoformat()`), while the same values nested in a dict went in the storage handler's, and the
+Arrow write door sent the same rail form. A hub that stores a jsonb parameter exactly as sent (0.6.0) stored the two
+spellings; one that re-typed it (0.5.x) turned a list's `\x` strings back into bytes, so stored base64 by accident,
+and kept its datetimes as `isoformat()`. Now the statement path, the door and a direct pool's codec store one text.
+
+Stored forms that change, for a jsonb value bound on the rail, a value at any list depth not inside a dict:
+
+| Input | 0.96.5 pod, hub 0.5.x | 0.96.5 pod, hub 0.6.0 | 0.96.6 pod, either hub |
+|---|---|---|---|
+| bytes `b"hi"` | `"aGk="` | `"\\x6869"` | `"aGk="` |
+| aware datetime on a whole second, `04:05:06+00:00` | `"…T04:05:06+00:00"` | `"…T04:05:06+00:00"` | `"…T04:05:06.000000+00:00"` |
+| aware datetime in another zone, `04:05:06.789-05:00` | `"…T04:05:06.789000-05:00"` | same | `"…T09:05:06.789000+00:00"` |
+| naive datetime | `"…T04:05:06"` | same | refused on the pod (`ValueError`), as in a dict |
+
+Unchanged: an aware UTC datetime with a fraction, a UUID, a Decimal, a date (one text either way), every value inside a
+dict, a direct pool's writes (its codec always used `json_default`), and every read (a read decodes the stored JSON;
+no encoder is on that path). A jsonb scalar string is sent as it is either way; hub 0.5.x's re-typing of one that
+looks like a datetime or starts `\x` is the hub's, gone in 0.6.0. A value with nothing to convert is passed through
+uncopied; the walk costs 1.1 ms per 1,000 plain values of ~200 bytes, 3.5 ms when each holds a datetime, a UUID and a
+Decimal (Apple M-series, CPython 3.14), on a bulk write's build thread.
+
+### core: a statement described for its parameter types runs through the connection's own methods, tracked
+
+**Added:** `describe_statement(conn, query, *, timeout=None) -> DescribedStatement` and `DescribedStatement` in
+`threetears.core.utils` (defined in `threetears.core.utils.described_statement`). `describe_statement` sends the Parse
+and Describe asyncpg's own `execute` sends first; `DescribedStatement.parameter_types` is the database's answer (a
+tuple of `asyncpg.types.Type`, one per `$n`); `DescribedStatement.execute(*args, timeout=None)`, `.fetch(...)` and
+`.fetchrow(...)` call the connection's own `execute`, `fetch` and `fetchrow` with the same text, the described statement
+handed to them so it is not described again. So a statement run this way is recorded by the writer ledger and seen by
+the session-settings tracker exactly as the same statement through `conn.execute` / `fetch` / `fetchrow`, inside a
+transaction or not, on failure and on cancellation, and asyncpg's query loggers (the Yugabyte pool recycler's watch)
+see it too. asyncpg's `PreparedStatement`, which the hub ran to the same end, goes past all of them. Round trips are
+`conn.execute`'s: two with `statement_cache_size=0` and no named statement left on the server; with the cache on, the
+cache's own statement, two the first time and one after.
+
+**Changed:** `write_ledger_connection_class` and `session_settings_connection_class` build their classes on the
+handover `describe_statement` needs (an override of asyncpg's `Connection._get_statement`, kept with asyncpg's other
+private names in `threetears.core.utils._asyncpg_internals`). Same signatures; every other statement runs as before.
+`describe_statement` refuses a connection of any other class with `TypeError` before anything is sent.
+
+Nothing for a consumer to change. The hub's `statement_bound.py` and `typed_params.py` move to it after taking 0.96.6,
+for writes and reads with no transaction as well as inside one.
+
+### epoch: a standing set is found by a column it declares, every match, never a walk
+
+**Added:** `Standing(found_by=..., found_by_types=...)` and `StandingRows.found_by(column, value) ->
+list[tuple]`: a set whose `Standing` declares a column up front (a key column of its key type, or a held column, with
+its SQL type: `uuid`, `text`, `bigint`, `integer`; several may be declared) answers the whole keys of every held row
+whose column has a value, in key order, `[]` when none does. One value is never assumed to be one row's; two rows with
+it are both answered and never an error. Each declared column is a second `SortedMap` kept beside the held rows, keyed
+by `(value, *key)`, made anew in the same places they are (the cold read, in bounded steps; each followed change and
+slice, from the row before and after; a reset's next cold read), so a value's rows are one range read: 32, 29 and 35
+value comparisons for a one-match value at 1,000, 10,000 and 100,000 rows, where a walk compares every row. About 90
+bytes a held row a column (100,000 two-UUID rows: 26.7 MB held, 35.7 MB with `id` declared); a set that declares
+nothing builds and changes no second map. A NULL value is found by nothing. Asking a column the `Standing` did not
+declare raises `ValueError` (never a walk), as does a value of another type (None included); a declaration naming a
+column the set does not hold, one twice, a type it does not know, or a key column as another type raises `ValueError`
+when the `Standing` is built; a held row whose declared column carries a value of another type is refused as read (a
+cold read raises, a followed row is read again before the next answer), never held half-indexed.
+
+**Added:** `StandingRows.held_row(key) -> dict | None`: one held row's key and held columns (a copy) by the same
+lookup as `holds`, where `held()` copies every row.
+
+Consumer note: a set asked "which rows have this value in one column" (`count(where=lambda row: row["id"] == x) > 0`,
+`keys(where=...)` naming one value) declares that column in its `Standing` and asks `found_by(column, value)`. The
+hub's `RbacReaders._is_agent` (at each tool pod that leaves and each reader membership deleted) walks every
+undeleted agent today:
+`ACTIVE_AGENTS` gains `found_by=("id",), found_by_types=("uuid",)` and `_is_agent` asks
+`bool(await self.agents.found_by("id", principal_id))`. Nothing changes for a set that declares nothing.
+
+### epoch: `StandingRows.holds(key)` answers whether one key stands, with one lookup
+
+**Added:** `StandingRows.holds(key) -> bool`: whether the row of one whole key stands, answered by one lookup in the
+held `SortedMap` (log n: 25, 37 and 44 key-value comparisons at 1,000, 10,000 and 100,000 rows), no held row walked,
+read or copied. Asked as `keys()` and `count()` are: under the set's lock, once the set is settled (read cold when
+nothing is held, a missed row read again first), so an answer is never taken half-way through a followed change. The
+key is a tuple in declared order (`(id,)` for a one-column key); one of another length or with a part of another type
+(the id's text for a `uuid` column) raises `ValueError`, never a quiet `False`.
+
+Consumer note: ask `holds(key)` instead of `count(where=lambda row: row[...] == ...) > 0` for "is this key held"; the
+`count` form walks every held row (the hub's `RbacReaders._is_tool_pod`, at every agent that leaves).
+
+### epoch: a standing set's change costs its key, not the set
+
+**Fixed:** `StandingRows` held its rows as a map replaced whole on every followed change, so one added, re-read or let-go
+row copied every held key: at 100,000 rows 9.3 ms CPU and 7.9-8.7 MB at peak a change, at 10,000 rows 0.3-0.7 ms
+(median of 7). It now holds them as a `SortedMap` (below): a change makes anew only its key's path, 5-8 us and 10-63 KB
+at peak (its read included) at both sizes, and a snapshot taken before a change still never sees it. `keys()` reads the
+held keys in order instead of sorting them at every question (1.6 ms at 100,000, from 350 ms), and a slice a load or a
+clear reaches is found as a range of the held keys instead of a walk of every one. `held()` answers its rows in key
+order. Nothing for a consumer to change.
+
+The cold read builds the map in bounded steps, letting the event loop run between them, where the dict it replaced
+was built in one turn of the loop (147 ms CPU at 100,000 two-UUID keys) and a one-pass build of the tree took 336 ms
+in one turn. Each step judges, keys and copies 4,096 rows, or sorts, merges, places or frees about as many; each key
+is sorted as one int (two UUIDs packed together, compared in C). At 100,000 two-UUID keys the busiest turn takes 2-9 ms
+CPU over about 250 turns (a host at load 19-25, 2026-12-03). In all it costs 1.4-2.2x the dict's build measured beside
+it: the dict never sorted (`keys()` sorted at every question instead). A question asked during the cold read waits for
+the whole set, as before. A table reset heard while the cold read runs now leaves the set to be read cold again at the
+next question; it was forgotten when the read ended.
+
+**Added:** `SortedMap`, `sorted_map(entries)` and `sorted_map_steps(keys, values, order, step=)` (the same map built
+a bounded step at a time, for a caller on an event loop; `SORTED_MAP_STEP` entries a step by default) in
+`threetears.core.frozen_state`: a read-only map that grows with rows or keys, as a persistent B-tree (nodes of at most
+64), read in key order, with `items_from(low)` for a range.
+A change makes anew at most a small multiple of log2(n) keys and children (at most 179 at 100,000 keys over 3,000
+random changes); what it stores is its live keys and the nodes above them, however long it changes. `with_entry` and
+`without_entry` keep one a `SortedMap`. Its keys must be ordered against each other.
+
+### core, mcp: maps read a key at a time stop growing; the MCP grant cache among them
+
+**Fixed:** the log-structured map behind `frozen_state.logged()` (dict chunks merged while no larger, each at most 4,096
+keys) never merged its chunks of 4,096 again, so a map that kept changing grew for as long as it ran: 200,000 random
+sets and unsets over 100,000 keys left 50 chunks and 272,420 stored slots for 125,581 live keys, and a miss read every
+chunk. Its three users move to `HashedMap` (below): the MCP grant cache's four maps (`LocalGrantAuthorizer`), the
+advances `GenerationMarks` has heard past its mark, and the fake KV bucket's maps. At 20,000 grants (CPU, median of 7,
+logged -> hashed): `allows()` 0.49 -> 0.61 us granted, 1.74 -> 2.28 us denied after five lookups; a changed grant
+24.9 -> 16.3 us; the whole fill 85.3 -> 38.3 ms, one turn of the serving loop. The fake bucket's 33,786-write refill
+407 -> 235 ms; 20,000 advances heard and passed 237 -> 150 ms. Nothing for a consumer to change.
+
+**Changed:** `FakeKvBucket.keys()` and `list_keys()` list the live keys in stream order, by the revision of each key's
+latest message, as the real bucket's listing does: a key written again moves to the end (it kept its first place).
+
+**Added:** `HashedMap` and `hashed_map(entries)` in `threetears.core.frozen_state`: a read-only map that grows with rows
+or keys, read a key at a time, as a persistent hash trie (32 children a level, leaves dicts of at most 64 keys). A
+change makes anew its leaf and one tuple a level (at most 2 x 64 + 33 x 5 slots at 100,000 keys); what it stores is
+its live keys and the tuples over them, however long it changes (1.28x its live keys after the churn above); an `in`
+is a hash, a tuple index a level and a dict lookup (0.28 us at 20,000 keys; a `SortedMap`'s 2.75 us). Any hashable
+key; no order to rely on. `with_entry` and `without_entry` keep one a `HashedMap`.
+
+**Removed:** `frozen_state.logged()` (no caller outside 3tears). A map read by range is a `SortedMap`, one read a key
+at a time a `HashedMap`.
+
+### mcp: the grant cache's read marks are held only while a read they order is in flight
+
+**Fixed:** `LocalGrantAuthorizer` kept, per grant, the number its newest keyed read landed at (so a slower read that
+started earlier cannot put back what a newer one found) until the next fill, which comes only at the cold start and a
+whole-table change: one mark a grant ever changed, revoked ones included, growing for as long as grants changed. A mark
+now goes as soon as no read in flight (a keyed read or a fill) started before it: none while nothing is in flight, at
+most one a keyed read landed since the oldest read in flight otherwise. 50,000 keyed changes over 3,000 grants with no
+fill held 3,000 marks before and none at rest now, at most one batch's while one read of it was held open. Every
+ordering holds as before. Every read the cache makes is now bounded (`read_timeout_seconds`, 60 s by default, twice
+the hub L3 pool's 30 s statement bound): a read that never ended, such as one waiting for a pool connection, which
+asyncpg's `Pool.fetch` does with no bound, held its number in flight and with it every mark landed after it; past the
+bound it fails and is owed, as any failed read is, and its marks go. The reads held for `stop()` are a `HashedMap`, so
+starting or ending one makes anew its leaf and path, not the whole set: with 10,000 reads in flight one more read
+allocated 527,445 bytes at its peak before (a frozenset copied whole), 16,309 now. **Added:** the gauges
+`threetears_mcp_grant_reads_in_flight` and `threetears_mcp_grant_read_marks_held`, changed where the maps change.
+Nothing for a consumer to change.
+
+### core: `bare_loop_lateness_beside(load)`, a loop-lateness baseline taken beside the test's own off-loop load
+
+**Added:** `threetears.core.testing.calibrate.bare_loop_lateness_beside(load, *, at_least=0.5, every=0.002)`. It runs
+the same ticker as `bare_loop_lateness` and answers the same statistic: the worst wake past `every`, in seconds. The
+ticker ticks while the loop does nothing but await `load()`, the work under test's own off-loop load (worker jobs,
+database reads). `bare_loop_lateness` loads the machine with GIL-free threads of its own instead. A load shorter than
+`at_least` (`LOOP_LATENESS_AT_LEAST`, the 0.5 s window callers already give `bare_loop_lateness`) runs again, back to
+back. An error the load raises propagates; a cancelled call cancels the run in flight and waits for it. It refuses to
+start in a 3tears test not marked `loop_timing`, as `best_seconds()` does. Its consumer is the hub's
+`tests/unit/hub/security/test_connection_fence_scale.py`, whose wall-clock bound (`bare + 2 ms`) takes it as `bare`,
+adopted in the same release. `bare_loop_lateness` is unchanged: it shares the ticker's code.
+
+### ci: pull requests into `release/0.96.x` run the checks
+
+**Changed:** `ci.yml` runs on pull requests into `release/0.96.x`, the 0.96 maintenance line cut from v0.96.5, and
+`web.yml` on pushes to it, as for `develop` and `main`. Hosts need do nothing.
+
 ## v0.96.5 -- 2026-12-02
 
 ### core: a copy starts from a volume that numbers its files above 2**63

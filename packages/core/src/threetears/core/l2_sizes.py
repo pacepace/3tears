@@ -53,6 +53,7 @@ from threetears.core.eviction import (
     policy_declare,
 )
 from threetears.nats.errors import NatsClientError
+from threetears.nats.subject_permissions import PARKED_WRITES_BUCKET
 from threetears.nats.subjects import Subject
 from threetears.observe import contain, get_logger
 from threetears.observe.background import cancel_and_wait, spawn_background
@@ -105,6 +106,7 @@ class _L2Kind(enum.StrEnum):
     CHANNELS_DELIVER = "channels-deliver"
     AUDIT = "audit"
     CHECKPOINTS = "checkpoints"
+    PARKED_WRITES = PARKED_WRITES_BUCKET
     AGENT_COORDINATION = _AGENT_COORDINATION
 
 
@@ -150,6 +152,9 @@ policy_declare(
         _L2Kind.AUDIT: Declared(Policy.KEEP, "the audit trail: a dropped record is a gap in it"),
         _L2Kind.CHECKPOINTS: Declared(
             Policy.KEEP, "a conversation's graph state: a dropped one loses the conversation"
+        ),
+        _L2Kind.PARKED_WRITES: Declared(
+            Policy.KEEP, "extra writes that failed, kept until done again: a dropped one is a write lost (2026-12-03)"
         ),
         _L2Kind.AGENT_COORDINATION: Declared(
             Policy.KEEP, "an agent's own coordination state (claims, tickets, quota cells, nonces), declared by the hub"

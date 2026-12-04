@@ -134,6 +134,24 @@ the browser.
     recovery delta, folds it into the full, publishes, and (in delete mode, decision 54) deletes the leftover files it
     covers. Copies, which lost the log too,
     wait for that manifest. A whole read stays only for a true cold start, with no full anywhere.
+    **Amended 2026-12-03 (0.96.6): a failed fold round is never a reason for this recovery.** Three fold rounds
+    failed in a row used to hand every queued table to a recovery by key, an L3 read of every change since the full,
+    for a fault of the volume or the fold's worker that the same round gets past once it clears. Now a failed round
+    keeps its files and the same round is tried again from the volume after a wait of 1 s doubling to 60 s
+    (`DeltaFolds(retry_waits=)`, the copy follower's `RETRY_WAITS` by default). Only a file the volume no longer has,
+    or has unreadable (decision 29's amendment), is handed on, as a lost file, and the round of the rest is tried again
+    at once without it. The wait holds however often the fold is poked: every commit pokes it, and a failed round was
+    tried again at the next commit, so under a steady flow of commits a failing round ran commit after commit and the
+    doubling did nothing. No fold round now runs until the wait ends; what is told meanwhile joins the round tried then,
+    and a rebuild, a recovery or a start's walk still runs during it (`DeltaFolds(retry_sleep=)` sets how it is slept).
+    A failed rebuild or recovery has a doubling wait of its own, the same 1 s to 60 s: no rebuild or recovery is tried
+    until it ends, however often the fold is poked (each try at a commit was an ERROR with its traceback, and a
+    rebuild's a whole read of its tables from L3); one that fails nothing sets it back to 1 s. The two waits gate
+    apart: the failed round's wait gates fold rounds alone, and the failed rebuild's or recovery's wait gates rebuilds
+    and recoveries alone. During the second, rounds fold every other table, leaving out the tables owed a rebuild or
+    recovery, and the quiet passes run, so one table whose rebuild keeps failing stops no other table's fold. It is one
+    wait for every table owed, not one a table. A start whose rebuild or recovery fails answers without that table,
+    which is tried once the wait ends.
 29. **A missing or corrupt delta file is recreated once by the writer; copies wait.** A copy that finds a change's file
     missing or unreadable reads nothing from L3: it marks that table waiting for the file, keeps serving the rest,
     and asks the writer (a NATS request) for that file. The writer recreates it once: that change's rows read from L3
@@ -141,6 +159,21 @@ the browser.
     keys has them only in the bad file, so the writer recovers that table with decision 28's recovery delta instead.
     Copies then apply the file and go on; a recreated file may hold newer values than the original, which later
     changes apply over, newest per key. Counted and logged. L3 is read once, by the writer, never by every pod.
+    **Amended 2026-12-03 (0.96.6): a copy waits only for a file that can hold a change for it.** A file whose
+    commit is known to have written no state (its record marked complete and naming none) is not waited for: it holds
+    nothing to apply. A load's file whose record says nothing landed is not waited for either (decision 43's
+    amendment). A load's or a clear's file that is covered or lost reloads from the full only the states its prefixes
+    name, not the whole table (decision 54's amendment).
+    **Amended 2026-12-03 (0.96.6): the writer's own fold hands an unreadable file to this recovery too.** A delta file
+    on the volume whose bytes are damaged (a checksum that does not hold, no checksum trailer, Arrow refusing bytes
+    whose checksum holds) failed every fold round the same way, and one round folds every table, so one such file
+    stopped every opted-in table's fold until a copy's ask named it. The round's read now names the file, and the
+    writer hands that file alone to the recovery by key a copy's ask would start (`recover_table`'s lost file: what it
+    named read from L3 by its record's notes or states, never from the file), counted by
+    `delta_fold_unreadable_files_total{table}`; the round of the rest is tried again at once. A volume error carrying an
+    errno (EIO, ESTALE, a mount gone) is not the file's damage: the round keeps every file and takes decision 28's
+    doubling wait. Copies are unchanged: one that finds the file unreadable waits for it and asks, as above, and
+    reloads from the full the recovery publishes.
 30. **Which pods may send and serve recreate requests is a per-pod registry setting, like `object_store`.** A tool pod
     row gains a `delta_files` opt-in (a migration, and an `aibots tool-pod` command to turn it on, run by reports'
     provisioning); the hub carries it into the pod's NATS login, and 3tears' `build_permissions` grants the
@@ -217,6 +250,31 @@ the browser.
     rewrites the file under the same name with what L3 holds, and confirms it. The pod writes no no-file record of its
     own for a request the hub owns; a hub crash with no record is found and re-read by the writer the same way. For an
     opted-in table, a partition drop from a no-file record refuses loudly instead of reading L3 in every copy.
+    **Amended 2026-12-03 (0.96.6): a load that landed nothing changes nothing, and nobody reads L3 for it.** A hub
+    that stopped a load names exactly what landed beside the unconfirmed file (`EpochChange.unconfirmed_outcome`, read
+    as `load_outcome`: rows committed, whole files, the file stopped in, rows whose COMMIT is in doubt). When it says
+    nothing landed (none committed, none in doubt), every copy's registry applies the record as no change: nothing
+    applied, dropped or waited for, the volume not read, and a wait for the same file under the load's intent record
+    ends too. Each copy sends the writer one ask for the file, never waited on and never sent again, whatever the
+    answer: the migrate step for a 0.96.5 writer that restarted while the load ran and holds the file waiting to be
+    confirmed, to be removed once no 0.96.5 writer can run (open question 4). The writer, asked, writes the file again
+    empty under its name, marked confirmed, reading nothing from L3 or from the file; its fold never folds such a file,
+    never waits for it, and lists it open in no full. The pod that saved the file keeps it while any record may name it
+    (rows committed, a COMMIT in doubt, or a file begun); such a file is deleted, in keep mode too (decision 51's
+    exception, 2026-12-03), only once every copy's beat is past the record's epoch (decision 54), never by the orphan sweep, since a copy older than 0.96.6 may
+    still be waiting to read it. A record whose outcome is absent or names rows that may have landed is read as before:
+    the writer reads the request's keys from L3 by key once and confirms the file. A load the hub answers
+    `LOAD_FILES_BUSY` ran nothing and has no record: the pod raises it (`LoadFilesBusyError`) and its file is an orphan
+    for the sweep; the caller sends the load again after a wait of its own.
+    **Amended 2026-12-03 (0.96.6): a restarted writer deletes the nothing-landed files it skips.** A writer restarted
+    during a stopped load whose record says nothing landed leaves the file out at its start's walk (the record is the
+    file's newest), or lets it go once its registry hears that record later; neither path used to doom it, and the
+    orphan sweep is ruled out for it, so in delete mode it stayed on the volume for ever. Either way it is now doomed at
+    that record's epoch (the newest heard past the walk's, else the walk's own) and deleted exactly as such a file heard
+    in steady state: once both fulls cover it by its name and every copy's beat is past the record, in keep mode too
+    (decision 51's exception, 2026-12-03). The confirm path is otherwise unchanged. Each of the process's capped holds of its own saves (orphans,
+    files awaiting their record, records saying a load landed nothing, files of such loads held for the fold) logs at
+    WARNING and counts (`delta_files_own_saves_let_go_total{held}`) every name it lets go past its bound.
 44. **A bulk load writes its intent before its first commit** (Pace, 2026-11-23). The hub writes the unconfirmed
     record, naming the file and the hub instance, before it commits any rows, and the confirmed record once the load
     finishes. A hub that crashes mid-load leaves the intent behind. The writer confirms it (decision 43) only once the
@@ -281,6 +339,23 @@ the browser.
     time travel; a later plan moves old ones to cold storage. Kept, the fold deletes only its own scratch: manifests
     and parts no manifest in use names, temporary files of writes that died, and its rebuild's and recovery's work
     files. `"delete"` deletes a covered file only once no copy can need it (decision 54).
+    **Amended 2026-12-03 (Pace's ruling, 0.96.6): keep mode deletes the files of failed loads that landed nothing.** A
+    failed load's file whose record says nothing of it landed (none committed, no COMMIT in doubt: the pod's file kept
+    for that record, and the writer's empty confirm of it) is deleted in keep mode too, once no copy needs it: by
+    decision 54's rule exactly (both fulls cover it by its name, nothing in use names it, it is not in flight, and every
+    live copy's beat, read right before the delete, is past the record's epoch). Why keep still keeps everything else:
+    keep exists so a lagging copy finds the file its next epoch names and so the files are the history of what landed.
+    Such a file holds no row that reached L3, so it is no history, and once every copy is past its record no copy reads
+    it; kept, each failed load's file stayed on the volume for ever, as large as every row its request sent. Every
+    other file stays in keep mode: a file whose rows landed (history), and an orphan whose commit's reply was lost (it
+    may have landed, and a record naming it must find it). A fold given no copies' positions deletes nothing, and a
+    delete the volume fails (any error but "not there") keeps the file for the next round
+    (`delta_fold_deltas_kept_total{why="volume_error"}`); each such delete is counted
+    (`delta_fold_landed_nothing_deleted_total{table,retention}`). **How a keeping fold knows where the copies are**
+    (Pace, 2026-12-03: "yes"): a keeping pod's copies beat for their pins (`CopyBeats(marks=False)`, a put each 5 s
+    interval and at each pin, never after a change, so no L2 put a change), and each of those puts now says the marks
+    the copy held at its last interval. No put is added; a mark said up to an interval late only keeps a file longer.
+    A copy older than 0.96.6 says none, so the fold judges `missing_table` and keeps every such file while it runs.
 
 52. **A whole-table reload never stalls another table's copy** (Pace, 2026-11-24). On a local burst replay (one
     reports pod) writer commit to copy publish was a median 0.5 s with no reload between and a median 9.4 s, up to
@@ -345,7 +420,8 @@ taken from the notes) is no longer needed once this lands, since nothing expires
     incarnation. A beat behind keeps that file only. (c) A copy that finds a file gone asks the writer as before; the
     writer answers `covered` (no L3 read, nothing written) when the current full covers it, and the copy, on that
     answer, stops asking and waits for a full at or past the file's epoch, never reading L3. Keep mode is unchanged: no
-    delta file is ever deleted. **The fallback loads only the touched states** (Pace, 2026-11-25; 3tears
+    delta file is ever deleted, but a failed load's file whose record says nothing of it landed, by this same rule
+    (decision 51's exception, 2026-12-03). **The fallback loads only the touched states** (Pace, 2026-11-25; 3tears
     `work/0950-covered-load`). On `covered`, or a lost file of a commit too big to list, the copy waits for a full
     holding the file's epoch and loads from it only the parts of the states the commit wrote, never the whole table and
     never L3: the copy's rows of those states leave and the parts' rows go in, in one change staged beside the passes
@@ -365,6 +441,11 @@ taken from the notes) is no longer needed once this lands, since nothing expires
     record's states only when marked; an unmarked record of a scoped table is recovered by every state the table holds
     (the full's and L3's, counted `every_state`; 3tears `work/0950-scope-mark`). The reports pod runs keep mode, so
     neither path runs there yet.
+    **Amended 2026-12-03 (0.96.6): a load's or a clear's file reloads only the states its prefixes name.** A record
+    without the mark is no longer a whole-table reload when it is a load's or a clear's: its prefixes are every row its
+    change wrote, so a covered or lost file of it, and a refused prefix record (decision 43), reloads from the full only
+    the states its prefixes name. It reloads the whole table when a prefix does not name the table's state column or
+    the table's key does not hold it. A wait whose states are known and are none ends with nothing reloaded.
 55. **AP marks are kept per state; a load is a bounded slice; one failed page never throws a load away** (Pace,
     2026-11-25: "a load's time tracks the rows it writes, never the point in the night; one slow or failed page never
     throws away a whole load"). **Before:** one mark per table; one `_PagesFailed` cancelled every state's task and the
@@ -394,6 +475,85 @@ taken from the notes) is no longer needed once this lands, since nothing expires
     load = 142,300: **N = 140,000**. The count is rows the change statement names, at least the rows written (only rows
     that differ are written), so a load stays at or under the target. **Not built** (said, not dropped): a cold start
     committing per state after its first per-state commit; the cold start still loads every state in one commit.
+56. **A run deleted's record names each prefix's delete epoch; no copy reads it yet** (2026-12-03, 0.96.6). The
+    lost-write backstop re-records a run deleted in a dead writer's window as a whole-table record of its prefixes, and
+    now names, one per prefix and in its order, the epoch of the prefix's newest run marker it read
+    (`EpochChange.run_deleted_at`). L3 hides every row under a prefix stamped below that epoch. **Only the record half
+    ships in 0.96.6:** it costs one field on such a record and changes nothing for any copy. **What a copy does with
+    such a record today:** it names prefixes and no file, so a copy of a table that opts in to delta files cannot tell
+    it from an older writer's load; it refuses it (`copy_follower_partition_refused_total`, logged at ERROR), reads
+    nothing from L3, and reloads the states its prefixes name from the writer's next full (the whole table when a prefix
+    names no state), as before. Any other follower drops the prefixes. **What the copy half needs:** a registry callback
+    that carries the prefixes with their delete epoch to a copy (today a fileless record reaches it only as a partition,
+    `on_partition`); a row-epoch declaration on `FollowedTable` (it has none), so a copy knows which column holds a
+    row's epoch; and, in the copy, the keys under each prefix named through its own local keyed read, filtered in Arrow
+    to those whose epoch is below the prefix's delete epoch, and staged as deletes. **The log keeper's restores do not
+    pass it:** a restored change carries the prefix epochs (`NotedChange.prefix_epochs`) but the record body the epoch
+    source builds from it names none, so a restored run deleted reads as before.
+57. **A back fill that meets a swept state's unranged part asks the writer to cut that one part by run** (Pace,
+    2026-12-03, 0.96.6). **Before:** a copy's start back fills a per-run table's older runs from the full's parts
+    (`CopyFollower._back_fill`). When a newer full swept a part meanwhile, the replan (`_replan`) took the missing runs
+    from the current full's part of the same state; a part not cut by run (no run-range pieces, its rows not in run
+    order: an older writer's) was loaded whole, 100% of that state's rows, because a state with no open deltas is never
+    rewritten by a fold and so stays unranged. **The ask.** The copy sends one request on the existing delta-files
+    forward (decision 29's), `{"table": ..., "want": "full", "range": "<scope>"}`. The lease holder's
+    `DeltaRecreator` hands it to its fold (`DeltaFolds.range_part`), which answers at once: `ranged` (the current full's
+    part of that state is already cut in run-range pieces), `ranging` (the next fold round rewrites it), or `unranged`
+    (this writer cannot cut it: no runs declared, no scope column, or a rewrite of it was refused). **The rewrite** runs
+    inside the next fold round, in the fold's worker process, never on the event loop: the part's file read once from
+    the volume, written again through `write_full_part` with the table's key, scope column, runs and store (a new file
+    and its pieces, temp name then rename), the same version, then one manifest published (renamed over the pointer), as
+    any fold publishes. Built beside and swapped whole: the old part stays until no manifest in use names it, and a
+    rewrite whose rows are fewer than the part's, or that yields no run-range pieces, is deleted and never published
+    (that state is then `unranged` for the writer's life). **Shared:** asks for a state already set or in the running
+    round join it; an ask after it finds the part ranged (`ranged`). N copies cost one rewrite
+    (`delta_part_range_requests_total{outcome=rewrite|shared|unranged}`; the rewrite counted
+    `delta_fold_states_total{how=ranged}`). **The copy** moves the swept state's missing runs out of its back-fill plan
+    into a wait of its own (the log's catch-up still waits for every run, so stale, never missing), and one task asks for
+    every waiting state, then looks at the current manifest after a wait doubling from the first to the longest of
+    `retry_waits` (`retry_waits.RETRY_WAITS`, 1 s to 60 s): a part cut in pieces is planned by the pieces whose run
+    range holds a missing run, read by the manifest alone, nothing read to plan it. Still not ranged, it asks again:
+    once per wait, never at once, never per commit or per pass. `no_writer` and `failed` take the same doubling wait.
+    Counted `copy_follower_ranged_part_requests_total{outcome}`. **Old and new side by side (expand only).** (1) New
+    copy, new writer: as above. (2) New copy, 0.96.5 writer: the old writer reads the body as an ask for the table's
+    full (it ignores `range`) and answers `present` (its full holds the table; at most it runs one quiet pass, NATS
+    only); a new writer never answers `present` to this ask, so the copy takes it as "not supported", counts
+    `copy_follower_ranged_part_fallbacks_total{why=not_supported}` once, asks that writer nothing more for its life,
+    and loads that one state's part whole as before this decision: stale is acceptable, missing never. (3) Old copy,
+    new writer: the old copy never sends the ask; the writer answers every older ask as before. (4) Old with old:
+    unchanged. A copy with no ask path wired (no `recreate`) loads the part whole as before
+    (`why=no_asks`); a writer answer `unranged` does too (`why=unranged`). **Cost a swept unranged state:** one ask a
+    copy a wait; the writer reads that one part's rows once from the volume and writes one part file, its pieces (at most
+    about 8 a state, `volume_fulls.piece_bytes`) and one manifest, per state asked, never per copy, never per viewer; no
+    L3 read or write, no new record, bucket or stream, and a manifest means what it meant (a part's pieces existed
+    since 0.96.4). The copy then stages only the pieces holding a missing run (before: every row of the state's part).
+    A part already cut in pieces is planned by its pieces' run ranges (`first`..`last`), never by a piece's highest run
+    alone, which dropped a piece whose highest run was not one still to load.
+    **Amended (Pace, 2026-12-03): the hold is bounded, a state at a time.** Stale is acceptable, missing never, and
+    nothing waits for ever. The hold ended only at a cut, a refusal or `unranged`, while the copy applied no log change
+    to any table (`CopyFollower.catch_up` takes `_back_fill` while any state waits). Three writers held it for ever: a 0.96.5
+    writer whose `DeltaRecreator` has no `fulls` wired (or does not list the table) refuses the full's ask with
+    `_RefusedError`, which the forward frames back and the copy hears as `failed`, never as an older writer (reports
+    wires `fulls=` on main and develop, so not reports' case); a 0.96.6 writer whose fold rounds keep failing answers
+    `ranging` every time; a forward that keeps timing out answers `failed` every time. Now each held state is asked at
+    most the asks of the doubling waits up to and including the first at the longest of `retry_waits`
+    (`copy_follower._ranged_asks_bound`): with `RETRY_WAITS` (1 s to 60 s) and a poll of 1 s or less, 8 asks over
+    1+2+4+8+16+32+60 = 123 s for a state held when the hold starts (a state held later meets the hold's current wait,
+    so at most 8 asks 60 s apart). Counted in asks, never by a clock. Still not cut, the state is planned whole as for
+    an older writer (`copy_follower_ranged_part_fallbacks_total{why=gave_up}`, once), and one WARNING names each state
+    given up on: its runs, its asks and the writer's last answer. Each state keeps its own count: one cut meanwhile is
+    read by its pieces. `copy_follower_ranged_part_held_states{table}` shows the states held. **The writer answers every
+    ask it takes:** a round rewrites it (`delta_part_range_requests_total{outcome=rewrite}`, counted when the round
+    ends, no longer when the ask is posted), finds it cut (`shared`), refuses it (`unranged`) or skips it (`skipped`,
+    said at INFO with why: the table owed a rebuild or recovery, no such table or part, or a round that published
+    nothing). Before, a skipped ask was dropped unsaid and the copy's next ask counted `rewrite` again while nothing was
+    rewritten. A state the same round folds is judged by the part the fold left: one reused (the delta file named as
+    the part, no pieces) is cut too, where it was skipped as though every folded part were cut. **Narrower than every
+    table?** The hold's reason is per table, even per state: a change applied before the held state's older runs land
+    would be undone by them, and no other table's rows are touched by those runs. So only the held table's log changes
+    need wait. Narrowing it would hold that table's changes heard meanwhile as a table waiting for a delta file does
+    (its held changes in Arrow, `HELD_WHILE_WAITING_CAP`, past which the table waits for the writer's next full) while
+    the other tables catch up; not built: the bound is the fix.
 
 ## How it works
 
@@ -517,3 +677,8 @@ What this says:
      50 KiB/s per GiB stored: dev holds 335 GiB (about 17 MB/s baseline), prod 549 GiB (about 27 MB/s). The night's
      busiest hour of folds is 0.11 MB/s, so no throughput change is needed.
 3. **Local stack and replay:** a shared Docker volume stands in for EFS, so the burst replay proves the same paths.
+4. **The nothing-landed migrate step's removal (contract step).** A copy of 0.96.6 sends the writer one unawaited ask
+   for each record whose load landed nothing (decision 43's 2026-12-03 amendment), only for a 0.96.5 writer that holds
+   such a file waiting to be confirmed. Remove it once no 0.96.5 writer can run: the code is marked `MIGRATE STEP`
+   (`CollectionRegistry`'s nothing-landed apply and the copy follower's ask), and this entry is where its removal is
+   tracked.

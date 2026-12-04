@@ -45,10 +45,13 @@ architecture (DS-11-01..15):
   ``cancel()`` method (verified against the v2.1.x source); the only
   cancellation primitive is :meth:`Connection.close`, which sends the
   pgwire ``TERMINATE`` message + drops the socket. on
-  :class:`asyncio.CancelledError` the driver runs ``conn.close()`` in
-  a separate thread guarded by ``asyncio.wait_for(..., 5.0)`` and
-  evicts the connection from the cache (a closed connection cannot
-  be reused). on the rare timeout/failure path the
+  :class:`asyncio.CancelledError` the driver first ends the session on
+  the warehouse (``pg_terminate_backend`` from a fresh login, by the
+  pid read at open), then runs ``conn.close()`` in a separate thread,
+  each guarded by ``asyncio.wait_for(..., 5.0)``, and evicts the
+  connection from the cache (a closed connection cannot be reused);
+  every such statement is a ``datasource.driver.statement.cancelled_on_leave``
+  count by outcome. on the rare timeout/failure path the
   ``datasource.driver.cancellation.failed`` counter is incremented,
   matching the shared observability contract.
 - **secret handling** via :meth:`RedshiftConnectionConfig.resolve_password`
@@ -139,9 +142,11 @@ import asyncio
 import contextlib
 import dataclasses
 import functools
+import math
 import socket
 import ssl
 import threading
+import time
 import weakref
 from collections.abc import AsyncIterator, Awaitable, Callable, Iterable, Iterator, Mapping, Sequence
 from typing import TYPE_CHECKING, Any
@@ -173,7 +178,7 @@ from threetears.datasources.config import RedshiftConnectionConfig
 from threetears.datasources.drivers._redshift_connector_internals import connection_socket
 from threetears.datasources.bounded_rows import DEFAULT_PAGE_ROWS, BoundedRows, RowBudget, start_budget
 from threetears.datasources.reply_arrow import ArrowBudget, BoundedArrow, rows_table, start_arrow_budget
-from threetears.datasources.drivers.sync_bridge import AsyncSyncBridge
+from threetears.datasources.drivers.sync_bridge import AsyncSyncBridge, to_thread
 from threetears.datasources.drivers.statement_rows import LAST_QUERY_INSERTED_SQL
 from threetears.datasources.drivers.statement_rows import writes_rows
 from threetears.datasources.drivers.sql_fragments import (
@@ -207,6 +212,7 @@ from threetears.datasources.export import (
 )
 from threetears.datasources.drivers.errors import (
     DriverConnectError,
+    DriverConnectionWaitError,
     DriverCredentialPausedError,
     connect_error_from,
     required_password,
@@ -526,6 +532,33 @@ class _Checkout:
     poisoned: bool = False
 
 
+@dataclasses.dataclass(frozen=True)
+class _StatementDeadline:
+    """when a statement's caller stops waiting, on :func:`time.monotonic`'s clock.
+
+    The ``SET LOCAL statement_timeout`` a statement runs under is read from this at the moment it is sent, not
+    when the statement was asked: the wait for a connection, a login (up to ``connect_timeout_seconds`` behind the
+    credential's other logins), the session setup and the bridge's queue all come before it, and every second of
+    them spent would otherwise be a second the statement could run on in the warehouse after its caller left.
+    Redshift's ``statement_timeout`` "includes planning, queueing in workload management (WLM), and
+    execution time", so a statement sent under what is left ends within about a second of the caller's deadline,
+    queued or running.
+
+    :param at: the monotonic time the caller's deadline ends
+    :ptype at: float
+    """
+
+    at: float
+
+    def seconds_left(self) -> int:
+        """the whole seconds left, never less than one (Redshift takes no zero; zero would turn the limit off).
+
+        :return: the seconds the statement may still take
+        :rtype: int
+        """
+        return max(1, math.ceil(self.at - time.monotonic()))
+
+
 def _report_late_terminate(unit: asyncio.Future[None]) -> None:
     """say how a terminate finished after nobody was waiting for it.
 
@@ -649,6 +682,27 @@ _FETCH_ITER_ARRAYSIZE = 1000
 #: call site (Name reference, not Constant literal).
 _CANCEL_TIMEOUT_SECONDS = 5.0
 
+#: a statement that has waited this long for one of the driver's own connections (the connection semaphore) is
+#: logged while it still waits, and again when it gets one. WHY: the semaphore had no bound and no log line, so an
+#: export queued behind this worker's other reads waited minutes unseen (2026-12-02: 1,000-row exports took
+#: 205-246 s); a few seconds is already far past a free connection's wait (none), and short of every statement deadline
+_CONNECTION_WAIT_NOTICE_SECONDS = 5.0
+
+#: the warehouse label (``query_group``) of each kind of statement this driver sends, so one query of the warehouse's
+#: history (``sys_query_history.query_label``, ``stl_query.label``, ``stv_inflight``) shows what we ran and of what
+#: kind, without request data. WHY: exports failed waiting in a warehouse queue our own abandoned
+#: statements may have filled, and nothing on the warehouse side said which statements were ours. Fixed labels only,
+#: never request data; each at most 15 characters, the width ``stv_inflight`` keeps (stl_query keeps 30). A label
+#: also routes a statement to a WLM queue that lists it as a query group; none of these names one unless the
+#: warehouse's owner lists it.
+QUERY_GROUP_READ = "3tears_read"
+QUERY_GROUP_EXPORT = "3tears_export"
+QUERY_GROUP_FINGERPRINT = "3tears_fprint"
+QUERY_GROUP_HOUSEKEEPING = "3tears_house"
+
+#: every label :data:`QUERY_GROUP_READ` and its siblings name: the only text a ``SET LOCAL query_group`` may carry
+_QUERY_GROUPS = frozenset({QUERY_GROUP_READ, QUERY_GROUP_EXPORT, QUERY_GROUP_FINGERPRINT, QUERY_GROUP_HOUSEKEEPING})
+
 
 # ---------------------------------------------------------------------------
 # Exception types (DS-11-12)
@@ -744,6 +798,46 @@ def _get_cancellation_failed_counter() -> Any:
             return instrument
 
         result = _instrument_cache.get(key, _build)
+    return result
+
+
+def _get_cancelled_on_leave_counter(meter: Any = None) -> Any:
+    """fetch-or-create the ``datasource.driver.statement.cancelled_on_leave`` counter.
+
+    one count per statement its caller left while it was sent (the caller's task was cancelled: its wait expired,
+    it was stopped, its host gave up on it), with ``outcome``: ``terminated`` (``pg_terminate_backend`` ended its
+    session on the warehouse), ``terminate_failed`` (the terminate did not finish or failed: the statement may run
+    on until its ``statement_timeout``), or ``no_pid`` (its session's backend pid was never read, so nothing could
+    reach it on the warehouse). WHY: a statement left running fills the warehouse's queue for every caller after it,
+    so how many we leave, and how many we could not stop, is measured, not assumed.
+
+    :param meter: the meter a driver was handed (``RedshiftDriver(meter=)``), the counter made on it; None for the
+        drivers' shared meter, the counter made once
+    :ptype meter: Any
+    :return: OTel Counter (or None if OTel isn't installed)
+    :rtype: Any
+    """
+
+    def _build(on: Any) -> Any:
+        """
+        creates this instrument on ``on``.
+
+        :param on: the meter
+        :ptype on: Any
+        :return: the new OTel instrument
+        :rtype: Any
+        """
+        return on.create_counter(
+            name="datasource.driver.statement.cancelled_on_leave",
+            description="statements cancelled on the warehouse because their caller left, by outcome",
+        )
+
+    if meter is not None:
+        return _build(meter)
+    result: Any = None
+    if _OTEL_METRICS:
+        key = ("redshift", "datasource.driver.statement.cancelled_on_leave")
+        result = _instrument_cache.get(key, lambda: _build(_drivers_meter()))
     return result
 
 
@@ -848,6 +942,43 @@ def _get_executor_saturation_gauge() -> Any:
     return result
 
 
+def _get_connection_wait_histogram(meter: Any = None) -> Any:
+    """fetch-or-create the ``datasource.driver.connection.wait`` histogram.
+
+    one sample per statement that asked for one of the driver's own connections: the seconds it waited on the
+    connection semaphore, with ``outcome`` ``acquired`` or ``expired`` (its deadline ran out first, nothing ran).
+
+    :param meter: the meter a driver was handed (``RedshiftDriver(meter=)``), the histogram made on it; None for the
+        drivers' shared meter, the histogram made once
+    :ptype meter: Any
+    :return: OTel Histogram (or None if OTel isn't installed)
+    :rtype: Any
+    """
+
+    def _build(on: Any) -> Any:
+        """
+        creates this instrument on ``on``.
+
+        :param on: the meter
+        :ptype on: Any
+        :return: the new OTel instrument
+        :rtype: Any
+        """
+        return on.create_histogram(
+            name="datasource.driver.connection.wait",
+            description="seconds a statement waited for one of the driver's open connections",
+            unit="s",
+        )
+
+    if meter is not None:
+        return _build(meter)
+    result: Any = None
+    if _OTEL_METRICS:
+        key = ("redshift", "datasource.driver.connection.wait")
+        result = _instrument_cache.get(key, lambda: _build(_drivers_meter()))
+    return result
+
+
 # ---------------------------------------------------------------------------
 # Pod-crash mitigation (DS-11-11)
 # ---------------------------------------------------------------------------
@@ -914,6 +1045,53 @@ _WITHIN_CURSOR = "threetears_fetch_within"
 
 def _leave_running() -> None:
     """the cancel callback of one page of :meth:`RedshiftDriver.fetch_within`: nothing, the page finishes.
+
+    :return: nothing
+    :rtype: None
+    """
+
+
+def set_query_group_sql(label: str) -> str:
+    """the ``SET LOCAL query_group`` that labels one statement's transaction with one of the fixed labels.
+
+    ``SET LOCAL`` ("valid for the current transaction", Redshift's SET) unwinds with the block
+    ``redshift_connector`` opens for the statement, as the per-statement ``statement_timeout`` does, so a cached
+    connection never carries one statement's label to the next. The label is inlined: Redshift takes no bind
+    parameter in ``SET``, and only the fixed labels are admitted.
+
+    :param label: one of the fixed labels (:data:`QUERY_GROUP_READ` and its siblings)
+    :ptype label: str
+    :return: the statement
+    :rtype: str
+    :raises ValueError: when ``label`` is not one of the fixed labels
+    """
+    if label not in _QUERY_GROUPS:
+        raise ValueError(f"not one of the driver's fixed query_group labels: {sorted(_QUERY_GROUPS)}")
+    return f"SET LOCAL query_group TO '{label}'"
+
+
+def _label_sync(cursor: "RedshiftCursor", label: str) -> None:
+    """label the statement about to run on ``cursor`` (sync): one ``SET LOCAL query_group`` on its transaction.
+
+    :param cursor: the cursor the statement runs on
+    :ptype cursor: RedshiftCursor
+    :param label: one of the fixed labels
+    :ptype label: str
+    :return: nothing
+    :rtype: None
+    """
+    cursor.execute(set_query_group_sql(label))
+
+
+def _left_to_the_checkout() -> None:
+    """the bridge's cancel callback for a statement run on a checkout: nothing; the checkout's cancel path acts.
+
+    WHY not close the socket here: this callback runs first, and a socket closed before the server-side terminate
+    leaves the terminate to find a session the warehouse may already be tearing down, so its failure could not be
+    told from a real one (and the cancel path's own close then failed on the closed socket, counting every cancel
+    as failed). The checkout's cancel path (:meth:`RedshiftDriver._abort_checkout`) terminates the session on the
+    warehouse first and closes the socket after, each bounded; the worker thread blocked on the statement is freed
+    by whichever ends it first.
 
     :return: nothing
     :rtype: None
@@ -1068,6 +1246,8 @@ class RedshiftDriver(Driver):
         connect_guard: ConnectGuard | None = None,
         cancel_timeout_seconds: float = _CANCEL_TIMEOUT_SECONDS,
         on_page: Callable[[int], None] | None = None,
+        connection_wait_notice_seconds: float = _CONNECTION_WAIT_NOTICE_SECONDS,
+        meter: Any = None,
     ) -> None:
         """capture config; build bridge + cache; register finalize. no I/O.
 
@@ -1086,11 +1266,19 @@ class RedshiftDriver(Driver):
         :param on_page: told the rows each ``FETCH FORWARD`` page of a :meth:`fetch_within` read asks for, as it is
             sent (an operator's or a test's count of the pages a read costs); ``None`` tells no one
         :ptype on_page: Callable[[int], None] | None
+        :param connection_wait_notice_seconds: how long a statement waits for one of the driver's connections before
+            the wait is logged; the production default is the module's notice threshold
+        :ptype connection_wait_notice_seconds: float
+        :param meter: the OTel meter this driver's own instruments (``datasource.driver.statement.cancelled_on_leave``,
+            ``datasource.driver.connection.wait``) are made on; None for the drivers' shared meter, as every other
+        :ptype meter: Any
         :return: nothing
         :rtype: None
         """
         self._config = config
         self._on_page = on_page
+        self._connection_wait_notice_seconds = connection_wait_notice_seconds
+        self._meter = meter
         self._connect_guard = connect_guard
         self._cancel_timeout_seconds = cancel_timeout_seconds
         # bridge sized from config -- the enforcement test catches
@@ -1117,6 +1305,9 @@ class RedshiftDriver(Driver):
         # retains -- the executor (executor_max_workers) bounds concurrent WORK,
         # this bounds concurrent open CONNECTIONS.
         self._connection_semaphore = asyncio.Semaphore(config.connection_cache_size)
+        # statements waiting on the semaphore now: the "how many ahead" a wait's log line names. an int changed only
+        # on the event loop, with no await between its read and its write
+        self._connection_waiters = 0
         # per-connection server-side backend pid captured at open via
         # ``SELECT pg_backend_pid()``. on cancel the driver opens a
         # FRESH connection to issue ``pg_terminate_backend(<pid>)`` --
@@ -1622,6 +1813,13 @@ class RedshiftDriver(Driver):
     async def _abort_checkout(self, checkout: _Checkout) -> None:
         """terminate the checkout's backend, close its socket, and poison it: a cancel that reached a running statement.
 
+        The caller left a statement that was sent: the terminate goes first, while the session is still the
+        one the statement runs in, then the socket is closed; each is bounded by the cancel bound. Every such
+        statement is one count of ``datasource.driver.statement.cancelled_on_leave`` by outcome, and one the
+        warehouse may still be running (no pid, or a terminate that failed) is a WARNING naming its pid, which is
+        ``session_id`` in ``sys_query_history``, so an operator can find it. The connection is poisoned first, so it
+        never goes back to the cache with the statement on it.
+
         :param checkout: the checkout whose statement is being cancelled
         :ptype checkout: _Checkout
         :return: nothing
@@ -1630,9 +1828,21 @@ class RedshiftDriver(Driver):
         checkout.poisoned = True
         cancel_fired = _get_cancellation_fired_counter()
         cancel_failed = _get_cancellation_failed_counter()
+        left = _get_cancelled_on_leave_counter(self._meter)
         pid = self._backend_pids.get(checkout.conn)
-        if pid is not None:
-            await self._terminate_backend(pid)
+        if pid is None:
+            outcome = "no_pid"
+            log.warning(
+                "a statement whose caller left could not be cancelled on the warehouse: its session's backend pid "
+                "was never read; it runs on until its statement_timeout",
+                extra={"extra_data": {"datasource_name": self._datasource_name}},
+            )
+        else:
+            outcome = "terminated" if await self._terminate_backend(pid) else "terminate_failed"
+        if left is not None:
+            left.add(
+                1, attributes={"driver_type": "redshift", "datasource_name": self._datasource_name, "outcome": outcome}
+            )
         try:
             await asyncio.wait_for(
                 asyncio.to_thread(_close_connection_sync, checkout.conn),
@@ -1762,10 +1972,10 @@ class RedshiftDriver(Driver):
         :raises Exception: any ``redshift_connector`` failure of the terminate
             statement itself propagates; the connection is closed first
         """
-        conn = await guarded_connect(self._connect_guard, lambda: asyncio.to_thread(self._login_sync))
-        await asyncio.to_thread(self._terminate_on_sync, conn, pid)
+        conn = await guarded_connect(self._connect_guard, lambda: to_thread(self._login_sync))
+        await to_thread(functools.partial(self._terminate_on_sync, conn, pid))
 
-    async def _terminate_backend(self, pid: int) -> None:
+    async def _terminate_backend(self, pid: int) -> bool:
         """terminate the server-side backend ``pid`` best-effort via a fresh connection.
 
         the fresh connection is a login with the stored credential, so it goes
@@ -1784,10 +1994,12 @@ class RedshiftDriver(Driver):
 
         :param pid: server-side backend pid to terminate
         :ptype pid: int
-        :return: nothing
-        :rtype: None
+        :return: True when the terminate ran within the cancel bound; False when it failed, was skipped, or is
+            still going on in the background (the statement may run on until its ``statement_timeout``)
+        :rtype: bool
         """
         cancel_failed = _get_cancellation_failed_counter()
+        terminated = False
         # its own task, shielded from the timeout: the timeout ends the WAIT, not the
         # terminate. the unit keeps this credential's login slot until its LOGIN resolves
         # (not through the terminate statement) and records a refusal if there is one --
@@ -1825,15 +2037,111 @@ class RedshiftDriver(Driver):
             if cancel_failed is not None:
                 cancel_failed.add(1, attributes={"driver_type": "redshift"})
         else:
+            terminated = True
             log.info("terminated server-side backend pid=%s", pid)
+        return terminated
+
+    async def _wait_for_connection(self, bound_seconds: float) -> float:
+        """take one permit of the open-connection semaphore within ``bound_seconds``; how long the wait took.
+
+        WHY a bound: the semaphore is sized to ``connection_cache_size``, so the (cache_size + 1)th statement waits
+        here, before its warehouse ``statement_timeout`` has started, and it used to wait with no bound and no log
+        line -- unseen, while the caller's own deadline ran out. Now the wait counts against the
+        statement's deadline: past it, the statement is refused :class:`DriverConnectionWaitError` (nothing ran, so
+        the host answers ``DATASOURCE_BUSY`` and the caller may ask again). A wait past
+        ``connection_wait_notice_seconds`` (:data:`_CONNECTION_WAIT_NOTICE_SECONDS` by default) is logged while it waits and when it ends, with how many were ahead,
+        and every wait is one sample of ``datasource.driver.connection.wait``.
+
+        :param bound_seconds: the most it may wait: the statement's deadline
+        :ptype bound_seconds: float
+        :return: the seconds it waited
+        :rtype: float
+        :raises DriverConnectionWaitError: when no permit came free within ``bound_seconds``
+        """
+        semaphore = self._connection_semaphore
+        histogram = _get_connection_wait_histogram(self._meter)
+        notice_seconds = self._connection_wait_notice_seconds
+        attributes = {"driver_type": "redshift", "datasource_name": self._datasource_name}
+        if not semaphore.locked():
+            # a free connection: no wait, and none to name
+            await semaphore.acquire()
+            if histogram is not None:
+                histogram.record(0.0, attributes={**attributes, "outcome": "acquired"})
+            return 0.0
+        ahead = self._connection_waiters
+        self._connection_waiters += 1
+        started = time.monotonic()
+        noticed = False
+        try:
+            try:
+                async with asyncio.timeout(min(bound_seconds, notice_seconds)):
+                    await semaphore.acquire()
+            except TimeoutError:
+                if bound_seconds <= notice_seconds:
+                    raise
+                noticed = True
+                log.warning(
+                    "a statement is waiting for one of this driver's warehouse connections",
+                    extra={
+                        "extra_data": {
+                            "datasource_name": self._datasource_name,
+                            "waited_seconds": round(time.monotonic() - started, 3),
+                            "ahead": ahead,
+                            "connections": self._config.connection_cache_size,
+                            "bound_seconds": bound_seconds,
+                        }
+                    },
+                )
+                async with asyncio.timeout(max(0.0, bound_seconds - (time.monotonic() - started))):
+                    await semaphore.acquire()
+        except TimeoutError:
+            waited = time.monotonic() - started
+            if histogram is not None:
+                histogram.record(waited, attributes={**attributes, "outcome": "expired"})
+            log.warning(
+                "a statement waited out its deadline for one of this driver's warehouse connections; nothing ran",
+                extra={
+                    "extra_data": {
+                        "datasource_name": self._datasource_name,
+                        "waited_seconds": round(waited, 3),
+                        "ahead": ahead,
+                        "connections": self._config.connection_cache_size,
+                        "bound_seconds": bound_seconds,
+                    }
+                },
+            )
+            raise DriverConnectionWaitError(
+                f"no connection came free on the driver's connection semaphore within the statement's "
+                f"{bound_seconds:g} s deadline: all {self._config.connection_cache_size} of this worker's connections "
+                f"to {self._datasource_name} were held, {ahead} statement(s) waiting ahead; nothing ran"
+            ) from None
+        finally:
+            self._connection_waiters -= 1
+        waited = time.monotonic() - started
+        if histogram is not None:
+            histogram.record(waited, attributes={**attributes, "outcome": "acquired"})
+        if noticed or waited >= notice_seconds:
+            log.warning(
+                "a statement waited for one of this driver's warehouse connections",
+                extra={
+                    "extra_data": {
+                        "datasource_name": self._datasource_name,
+                        "waited_seconds": round(waited, 3),
+                        "ahead": ahead,
+                        "connections": self._config.connection_cache_size,
+                    }
+                },
+            )
+        return waited
 
     async def _acquire_and_run(
         self,
-        op: Callable[["RedshiftConnection"], Awaitable[Any]],
+        op: Callable[["RedshiftConnection", _StatementDeadline | None], Awaitable[Any]],
         *,
-        timeout_overridden: bool = False,
+        timeout_seconds: int | None = None,
     ) -> Any:
-        """acquire the open-connection semaphore, then run ``op`` holding one connection.
+        """acquire the open-connection semaphore within the statement's deadline, then run ``op`` holding one
+        connection.
 
         the semaphore is sized to ``connection_cache_size``, so at most that many
         connections are open at once across concurrent callers: the
@@ -1844,20 +2152,36 @@ class RedshiftDriver(Driver):
         :meth:`_run_with_connection`, released after that method returns the
         connection to the cache.
 
-        :param op: callable taking the acquired connection, returning the awaitable
-        :ptype op: Callable[["RedshiftConnection"], Awaitable[Any]]
-        :param timeout_overridden: True when ``op`` issues a per-statement
-            ``SET LOCAL statement_timeout``, so the release path re-asserts
-            the datasource ceiling
-        :ptype timeout_overridden: bool
-        :return: whatever ``op(conn)`` resolved to
+        the wait is part of the statement's deadline (:meth:`_wait_for_connection`): ``op`` is handed the deadline
+        itself (:class:`_StatementDeadline`), started when the caller asked, and its ``SET LOCAL`` reads what is left
+        when it is sent, so the wait, the login, the setup and the statement together stay within what the caller
+        asked. with no ``timeout_seconds`` the wait is bounded by the connection ceiling
+        (``query_timeout_seconds``) and the statement runs under that ceiling as before.
+
+        :param op: callable taking the acquired connection and the statement's deadline (None when the caller asked
+            none), returning the awaitable
+        :ptype op: Callable[["RedshiftConnection", _StatementDeadline | None], Awaitable[Any]]
+        :param timeout_seconds: the statement's deadline, issued by ``op`` as a per-statement
+            ``SET LOCAL statement_timeout``, so the release path re-asserts the datasource ceiling
+        :ptype timeout_seconds: int | None
+        :return: whatever ``op(conn, timeout)`` resolved to
         :rtype: Any
         :raises RuntimeError: if the driver was previously closed
+        :raises DriverConnectionWaitError: when no connection came free within the deadline (nothing ran)
         """
         if self._closed:
             raise RuntimeError("RedshiftDriver is closed")
-        async with self._connection_semaphore:
-            result = await self._run_with_connection(op, timeout_overridden=timeout_overridden)
+        bound = self._config.query_timeout_seconds if timeout_seconds is None else timeout_seconds
+        # the deadline starts now, when the caller asked: the wait, the login and the setup all count against it, and
+        # the statement's SET LOCAL reads what is left when it is sent (never less than a second)
+        deadline = None if timeout_seconds is None else _StatementDeadline(at=time.monotonic() + timeout_seconds)
+        await self._wait_for_connection(bound)
+        try:
+            result = await self._run_with_connection(
+                lambda conn: op(conn, deadline), timeout_overridden=timeout_seconds is not None
+            )
+        finally:
+            self._connection_semaphore.release()
         return result
 
     async def _run_with_connection(
@@ -1931,7 +2255,7 @@ class RedshiftDriver(Driver):
     def _apply_statement_timeout_sync(
         self,
         cursor: RedshiftCursor,
-        timeout_seconds: int | None,
+        timeout_seconds: int | _StatementDeadline | None,
     ) -> None:
         """issue the transaction-local per-statement timeout, when one was asked for.
 
@@ -1944,14 +2268,18 @@ class RedshiftDriver(Driver):
         bare ``SET`` would persist on the cached connection and hand a
         bounded aggregate's 120s to whatever build borrowed it next.
 
+        a deadline is read here, as the ``SET LOCAL`` is sent: see :class:`_StatementDeadline`.
+
         :param cursor: live cursor the caller's statement will run on
         :ptype cursor: RedshiftCursor
-        :param timeout_seconds: per-statement override, or None
-        :ptype timeout_seconds: int | None
+        :param timeout_seconds: per-statement override (seconds, or the caller's deadline), or None
+        :ptype timeout_seconds: int | _StatementDeadline | None
         :return: nothing
         :rtype: None
         :raises ValueError: if the override is not a positive int
         """
+        if isinstance(timeout_seconds, _StatementDeadline):
+            timeout_seconds = timeout_seconds.seconds_left()
         if timeout_seconds is not None:
             cursor.execute(build_set_local_statement_timeout_sql(timeout_seconds))
 
@@ -1960,7 +2288,7 @@ class RedshiftDriver(Driver):
         conn: RedshiftConnection,
         sql: str,
         params: tuple[Any, ...],
-        timeout_seconds: int | None,
+        timeout_seconds: int | _StatementDeadline | None,
         max_rows: int | None = None,
     ) -> list[dict[str, Any]]:
         """run one SELECT on ``conn`` and materialize its rows (sync), at most ``max_rows`` of them.
@@ -1975,7 +2303,7 @@ class RedshiftDriver(Driver):
         :param params: positional bind values
         :ptype params: tuple[Any, ...]
         :param timeout_seconds: per-statement override, or None
-        :ptype timeout_seconds: int | None
+        :ptype timeout_seconds: int | _StatementDeadline | None
         :param max_rows: the most rows to take off the cursor; every row when None
         :ptype max_rows: int | None
         :return: list of column-name -> value dicts in row order
@@ -1983,6 +2311,7 @@ class RedshiftDriver(Driver):
         """
         cursor = conn.cursor()
         try:
+            _label_sync(cursor, QUERY_GROUP_READ)
             self._apply_statement_timeout_sync(cursor, timeout_seconds)
             # redshift_connector accepts a tuple OR None for the
             # parameters argument; pass None when there are no
@@ -2003,7 +2332,7 @@ class RedshiftDriver(Driver):
         conn: RedshiftConnection,
         sql: str,
         params: tuple[Any, ...],
-        timeout_seconds: int | None,
+        timeout_seconds: int | _StatementDeadline | None,
         max_rows: int,
         schema: Any,
     ) -> Any:
@@ -2018,7 +2347,7 @@ class RedshiftDriver(Driver):
         :param params: positional bind values
         :ptype params: tuple[Any, ...]
         :param timeout_seconds: per-statement override, or None
-        :ptype timeout_seconds: int | None
+        :ptype timeout_seconds: int | _StatementDeadline | None
         :param max_rows: the most rows to take off the cursor
         :ptype max_rows: int
         :param schema: each column asked for and its Arrow type
@@ -2028,6 +2357,7 @@ class RedshiftDriver(Driver):
         """
         cursor = conn.cursor()
         try:
+            _label_sync(cursor, QUERY_GROUP_READ)
             self._apply_statement_timeout_sync(cursor, timeout_seconds)
             if params:
                 cursor.execute(sql, params)
@@ -2044,7 +2374,7 @@ class RedshiftDriver(Driver):
         conn: RedshiftConnection,
         sql: str,
         params: tuple[Any, ...],
-        timeout_seconds: int | None,
+        timeout_seconds: int | _StatementDeadline | None,
     ) -> RedshiftCursor:
         """declare :meth:`fetch_within`'s cursor over ``sql`` on ``conn`` (sync): the statement runs here.
 
@@ -2055,11 +2385,12 @@ class RedshiftDriver(Driver):
         :param params: positional bind values
         :ptype params: tuple[Any, ...]
         :param timeout_seconds: per-statement override, or None
-        :ptype timeout_seconds: int | None
+        :ptype timeout_seconds: int | _StatementDeadline | None
         :return: the cursor the pages are fetched on
         :rtype: RedshiftCursor
         """
         cursor = conn.cursor()
+        _label_sync(cursor, QUERY_GROUP_READ)
         self._apply_statement_timeout_sync(cursor, timeout_seconds)
         declare = f"DECLARE {_WITHIN_CURSOR} CURSOR FOR {sql}"
         if params:
@@ -2073,7 +2404,7 @@ class RedshiftDriver(Driver):
         conn: RedshiftConnection,
         sql: str,
         params: tuple[Any, ...],
-        timeout_seconds: int | None,
+        timeout_seconds: int | _StatementDeadline | None,
         *,
         commit: bool,
     ) -> int | None:
@@ -2096,7 +2427,7 @@ class RedshiftDriver(Driver):
         :param params: positional bind values
         :ptype params: tuple[Any, ...]
         :param timeout_seconds: per-statement override, or None
-        :ptype timeout_seconds: int | None
+        :ptype timeout_seconds: int | _StatementDeadline | None
         :param commit: whether to commit after the statement
         :ptype commit: bool
         :return: the rows the statement wrote, or ``None`` when neither record names any
@@ -2104,6 +2435,7 @@ class RedshiftDriver(Driver):
         """
         cursor = conn.cursor()
         try:
+            _label_sync(cursor, QUERY_GROUP_HOUSEKEEPING)
             self._apply_statement_timeout_sync(cursor, timeout_seconds)
             if params:
                 cursor.execute(sql, params)
@@ -2155,15 +2487,15 @@ class RedshiftDriver(Driver):
             build_set_local_statement_timeout_sql(timeout_seconds)
         translated = translate_placeholders(sql, "pyformat")
 
-        async def _op(conn: RedshiftConnection) -> Any:
+        async def _op(conn: RedshiftConnection, left: _StatementDeadline | None) -> Any:
             return await self._bridge.to_thread_with_cancel(
-                functools.partial(self._fetch_sync, conn, translated, params, timeout_seconds),
-                cancel_cb=_closer(conn),
+                functools.partial(self._fetch_sync, conn, translated, params, left),
+                cancel_cb=_left_to_the_checkout,
             )
 
         result: list[dict[str, Any]] = await self._acquire_and_run(
             _op,
-            timeout_overridden=timeout_seconds is not None,
+            timeout_seconds=timeout_seconds,
         )
         return result
 
@@ -2208,15 +2540,15 @@ class RedshiftDriver(Driver):
             build_set_local_statement_timeout_sql(timeout_seconds)
         translated = translate_placeholders(sql, "pyformat")
 
-        async def _op(conn: RedshiftConnection) -> Any:
+        async def _op(conn: RedshiftConnection, left: _StatementDeadline | None) -> Any:
             return await self._bridge.to_thread_with_cancel(
-                functools.partial(self._fetch_sync, conn, translated, params, timeout_seconds, max_rows),
-                cancel_cb=_closer(conn),
+                functools.partial(self._fetch_sync, conn, translated, params, left, max_rows),
+                cancel_cb=_left_to_the_checkout,
             )
 
         result: list[dict[str, Any]] = await self._acquire_and_run(
             _op,
-            timeout_overridden=timeout_seconds is not None,
+            timeout_seconds=timeout_seconds,
         )
         return result
 
@@ -2272,10 +2604,10 @@ class RedshiftDriver(Driver):
             build_set_local_statement_timeout_sql(timeout_seconds)
         translated = translate_placeholders(sql.rstrip().rstrip(";"), "pyformat")
 
-        async def _op(conn: RedshiftConnection) -> None:
+        async def _op(conn: RedshiftConnection, left: _StatementDeadline | None) -> None:
             cursor = await self._bridge.to_thread_with_cancel(
-                functools.partial(self._declare_within_sync, conn, translated, params, timeout_seconds),
-                cancel_cb=_closer(conn),
+                functools.partial(self._declare_within_sync, conn, translated, params, left),
+                cancel_cb=_left_to_the_checkout,
             )
             going = True
             while going:
@@ -2300,7 +2632,7 @@ class RedshiftDriver(Driver):
                     raise
             cursor.close()
 
-        await self._acquire_and_run(_op, timeout_overridden=timeout_seconds is not None)
+        await self._acquire_and_run(_op, timeout_seconds=timeout_seconds)
         return budget.result()
 
     @traced
@@ -2334,13 +2666,13 @@ class RedshiftDriver(Driver):
             build_set_local_statement_timeout_sql(timeout_seconds)
         translated = translate_placeholders(sql, "pyformat")
 
-        async def _op(conn: RedshiftConnection) -> Any:
+        async def _op(conn: RedshiftConnection, left: _StatementDeadline | None) -> Any:
             return await self._bridge.to_thread_with_cancel(
-                functools.partial(self._fetch_arrow_sync, conn, translated, params, timeout_seconds, max_rows, schema),
-                cancel_cb=_closer(conn),
+                functools.partial(self._fetch_arrow_sync, conn, translated, params, left, max_rows, schema),
+                cancel_cb=_left_to_the_checkout,
             )
 
-        return await self._acquire_and_run(_op, timeout_overridden=timeout_seconds is not None)
+        return await self._acquire_and_run(_op, timeout_seconds=timeout_seconds)
 
     @traced
     @observed(driver_type="redshift")
@@ -2386,10 +2718,10 @@ class RedshiftDriver(Driver):
             build_set_local_statement_timeout_sql(timeout_seconds)
         translated = translate_placeholders(sql.rstrip().rstrip(";"), "pyformat")
 
-        async def _op(conn: RedshiftConnection) -> None:
+        async def _op(conn: RedshiftConnection, left: _StatementDeadline | None) -> None:
             cursor = await self._bridge.to_thread_with_cancel(
-                functools.partial(self._declare_within_sync, conn, translated, params, timeout_seconds),
-                cancel_cb=_closer(conn),
+                functools.partial(self._declare_within_sync, conn, translated, params, left),
+                cancel_cb=_left_to_the_checkout,
             )
             going = True
             while going:
@@ -2413,7 +2745,7 @@ class RedshiftDriver(Driver):
                     raise
             cursor.close()
 
-        await self._acquire_and_run(_op, timeout_overridden=timeout_seconds is not None)
+        await self._acquire_and_run(_op, timeout_seconds=timeout_seconds)
         return budget.result()
 
     @traced
@@ -2440,13 +2772,13 @@ class RedshiftDriver(Driver):
             build_set_local_statement_timeout_sql(timeout_seconds)
         translated = translate_placeholders(sql, "pyformat")
 
-        async def _op(conn: RedshiftConnection) -> Any:
+        async def _op(conn: RedshiftConnection, left: _StatementDeadline | None) -> Any:
             return await self._bridge.to_thread_with_cancel(
-                functools.partial(self._execute_sync, conn, translated, params, timeout_seconds, commit=True),
-                cancel_cb=_closer(conn),
+                functools.partial(self._execute_sync, conn, translated, params, left, commit=True),
+                cancel_cb=_left_to_the_checkout,
             )
 
-        rows: int | None = await self._acquire_and_run(_op, timeout_overridden=timeout_seconds is not None)
+        rows: int | None = await self._acquire_and_run(_op, timeout_seconds=timeout_seconds)
         return rows
 
     # -------------------------------------------------------------------
@@ -2479,7 +2811,8 @@ class RedshiftDriver(Driver):
         """
         if self._closed:
             raise RuntimeError("RedshiftDriver is closed")
-        await self._connection_semaphore.acquire()
+        # a statement with no deadline of its own: its wait for a connection is bounded by the connection ceiling
+        await self._wait_for_connection(self._config.query_timeout_seconds)
         try:
             conn = await self._acquire_connection()
         except BaseException:
@@ -2521,7 +2854,7 @@ class RedshiftDriver(Driver):
         result: list[dict[str, Any]] = await self._with_cancellation(
             lambda: self._bridge.to_thread_with_cancel(
                 functools.partial(self._fetch_sync, checkout.conn, translated, params, timeout_seconds),
-                cancel_cb=_closer(checkout.conn),
+                cancel_cb=_left_to_the_checkout,
             ),
             cancel_callback=lambda: self._cancel_checkout(checkout),
         )
@@ -2566,7 +2899,7 @@ class RedshiftDriver(Driver):
                     timeout_seconds,
                     commit=False,
                 ),
-                cancel_cb=_closer(checkout.conn),
+                cancel_cb=_left_to_the_checkout,
             ),
             cancel_callback=lambda: self._cancel_checkout(checkout),
         )
@@ -2620,9 +2953,10 @@ class RedshiftDriver(Driver):
 
         cancellation between chunks is best-effort: a cancellation
         between two ``fetchmany`` chunks propagates naturally
-        through the generator. cancellation during a ``fetchmany``
-        runs ``conn.close`` from the bridge's cancel-cb path,
-        aborting the cursor on the Redshift side. the connection is
+        through the generator. cancellation during the statement or a
+        ``fetchmany`` runs the checkout's cancel path
+        (:meth:`_cancel_checkout`): the session is terminated on the
+        warehouse, then the socket closed. the connection is
         NOT returned to the cache after this generator completes --
         the cursor lifecycle is tied to the connection lifecycle and
         a half-consumed cursor leaves the connection in an
@@ -2643,7 +2977,8 @@ class RedshiftDriver(Driver):
         # connection is checked out until the generator is exhausted or closed;
         # released in the finally after the connection is released/evicted. guard
         # the acquire so a failed open does not leak a permit.
-        await self._connection_semaphore.acquire()
+        # a statement with no deadline of its own: its wait for a connection is bounded by the connection ceiling
+        await self._wait_for_connection(self._config.query_timeout_seconds)
         try:
             conn = await self._acquire_connection()
         except BaseException:
@@ -2656,6 +2991,7 @@ class RedshiftDriver(Driver):
             """open the cursor + execute the statement; return cursor + col names."""
             cur = conn.cursor()
             cur.arraysize = _FETCH_ITER_ARRAYSIZE
+            _label_sync(cur, QUERY_GROUP_READ)
             if params:
                 cur.execute(translated, params)
             else:
@@ -2672,7 +3008,7 @@ class RedshiftDriver(Driver):
         try:
             cursor, col_names = await self._bridge.to_thread_with_cancel(
                 _open_cursor,
-                cancel_cb=_closer(conn),
+                cancel_cb=_left_to_the_checkout,
             )
             # bind cursor into a non-Optional local so the inner
             # lambda's mypy inference doesn't trip on the | None type
@@ -2685,16 +3021,17 @@ class RedshiftDriver(Driver):
             while True:
                 chunk = await self._bridge.to_thread_with_cancel(
                     _pull_next,
-                    cancel_cb=_closer(conn),
+                    cancel_cb=_left_to_the_checkout,
                 )
                 if not chunk:
                     break
                 for row in chunk:
                     yield dict(zip(col_names, row))
         except asyncio.CancelledError:
-            # cancel-cb in to_thread_with_cancel already closed the
-            # connection; flag for cleanup.
-            checkout.poisoned = True
+            # the caller left while the statement or a chunk was in flight: the same cancel path as every other
+            # statement (terminate on the warehouse, then close, counted), which poisons the checkout. it used to
+            # close the socket only, which leaves the statement running on the warehouse
+            await self._cancel_checkout(checkout)
             raise
         except Exception:
             checkout.poisoned = True
@@ -2747,6 +3084,7 @@ class RedshiftDriver(Driver):
                 # guard at the python level.
                 if not params:
                     return []
+                _label_sync(cursor, QUERY_GROUP_HOUSEKEEPING)
                 rows = _privilege_rows(conn, cursor, sql, params)
                 log_unselectable_relations(
                     datasource_name=self._datasource_name,
@@ -2757,10 +3095,10 @@ class RedshiftDriver(Driver):
             finally:
                 cursor.close()
 
-        async def _op(conn: RedshiftConnection) -> Any:
+        async def _op(conn: RedshiftConnection, _left: _StatementDeadline | None) -> Any:
             return await self._bridge.to_thread_with_cancel(
                 lambda: _do_sync(conn),
-                cancel_cb=_closer(conn),
+                cancel_cb=_left_to_the_checkout,
             )
 
         result: list[TableRow] = await self._acquire_and_run(_op)
@@ -2801,6 +3139,7 @@ class RedshiftDriver(Driver):
             try:
                 if not params:
                     return []
+                _label_sync(cursor, QUERY_GROUP_HOUSEKEEPING)
                 selectable, unselectable = _selectable_relations(conn, cursor, selectable_sql, params)
                 log_unselectable_relations(
                     datasource_name=self._datasource_name, method="list_columns", left_out=unselectable
@@ -2824,10 +3163,10 @@ class RedshiftDriver(Driver):
             finally:
                 cursor.close()
 
-        async def _op(conn: RedshiftConnection) -> Any:
+        async def _op(conn: RedshiftConnection, _left: _StatementDeadline | None) -> Any:
             return await self._bridge.to_thread_with_cancel(
                 lambda: _do_sync(conn),
-                cancel_cb=_closer(conn),
+                cancel_cb=_left_to_the_checkout,
             )
 
         result: list[ColumnRow] = await self._acquire_and_run(_op)
@@ -2941,6 +3280,7 @@ class RedshiftDriver(Driver):
         def _do_sync(conn: RedshiftConnection) -> tuple[list[tuple[Any, ...]], frozenset[str]]:
             cursor = conn.cursor()
             try:
+                _label_sync(cursor, QUERY_GROUP_FINGERPRINT)
                 booleans = known if known is not None else _read_boolean_columns(cursor, relation)
                 # the warehouse reads the relation whole and answers one row (a row a group): that aggregate is
                 # the fingerprint, by design
@@ -2970,8 +3310,8 @@ class RedshiftDriver(Driver):
             finally:
                 cursor.close()
 
-        async def _op(conn: RedshiftConnection) -> Any:
-            return await self._bridge.to_thread_with_cancel(lambda: _do_sync(conn), cancel_cb=_closer(conn))
+        async def _op(conn: RedshiftConnection, _left: _StatementDeadline | None) -> Any:
+            return await self._bridge.to_thread_with_cancel(lambda: _do_sync(conn), cancel_cb=_left_to_the_checkout)
 
         try:
             result: tuple[list[tuple[Any, ...]], frozenset[str]] = await self._acquire_and_run(_op)
@@ -3032,10 +3372,11 @@ class RedshiftDriver(Driver):
         if timeout_seconds is not None:
             build_set_local_statement_timeout_sql(timeout_seconds)
 
-        def _do_sync(conn: RedshiftConnection) -> int:
+        def _do_sync(conn: RedshiftConnection, left: _StatementDeadline | None) -> int:
             cursor = conn.cursor()
             try:
-                self._apply_statement_timeout_sync(cursor, timeout_seconds)
+                _label_sync(cursor, QUERY_GROUP_EXPORT)
+                self._apply_statement_timeout_sync(cursor, left)
                 cursor.execute(statement)
                 cursor.execute("SELECT pg_last_unload_count()")
                 row = cursor.fetchone()
@@ -3044,10 +3385,12 @@ class RedshiftDriver(Driver):
                 cursor.close()
             return int(row[0]) if row is not None else 0
 
-        async def _op(conn: RedshiftConnection) -> Any:
-            return await self._bridge.to_thread_with_cancel(lambda: _do_sync(conn), cancel_cb=_closer(conn))
+        async def _op(conn: RedshiftConnection, left: _StatementDeadline | None) -> Any:
+            return await self._bridge.to_thread_with_cancel(
+                lambda: _do_sync(conn, left), cancel_cb=_left_to_the_checkout
+            )
 
-        rows: int = await self._acquire_and_run(_op, timeout_overridden=timeout_seconds is not None)
+        rows: int = await self._acquire_and_run(_op, timeout_seconds=timeout_seconds)
         return ExportResult(row_count=rows, **location.model_dump())
 
     async def table_hashes(self, schemas: list[str]) -> dict[tuple[str, str], str]:
@@ -3083,6 +3426,7 @@ class RedshiftDriver(Driver):
             try:
                 if not params:
                     return {}
+                _label_sync(cursor, QUERY_GROUP_FINGERPRINT)
                 selectable, unselectable = _selectable_relations(conn, cursor, selectable_sql, params)
                 log_unselectable_relations(
                     datasource_name=self._datasource_name, method="table_hashes", left_out=unselectable
@@ -3099,10 +3443,10 @@ class RedshiftDriver(Driver):
             finally:
                 cursor.close()
 
-        async def _op(conn: RedshiftConnection) -> Any:
+        async def _op(conn: RedshiftConnection, _left: _StatementDeadline | None) -> Any:
             return await self._bridge.to_thread_with_cancel(
                 lambda: _do_sync(conn),
-                cancel_cb=_closer(conn),
+                cancel_cb=_left_to_the_checkout,
             )
 
         result: dict[tuple[str, str], str] = await self._acquire_and_run(_op)
@@ -3135,6 +3479,7 @@ class RedshiftDriver(Driver):
         def _do_sync(conn: RedshiftConnection) -> int:
             cursor = conn.cursor()
             try:
+                _label_sync(cursor, QUERY_GROUP_HOUSEKEEPING)
                 cursor.execute(_PING_SQL)
                 row = cursor.fetchone()
                 # row is a tuple; first column is the literal 1
@@ -3142,10 +3487,10 @@ class RedshiftDriver(Driver):
             finally:
                 cursor.close()
 
-        async def _op(conn: RedshiftConnection) -> Any:
+        async def _op(conn: RedshiftConnection, _left: _StatementDeadline | None) -> Any:
             return await self._bridge.to_thread_with_cancel(
                 lambda: _do_sync(conn),
-                cancel_cb=_closer(conn),
+                cancel_cb=_left_to_the_checkout,
             )
 
         try:

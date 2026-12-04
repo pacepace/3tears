@@ -71,6 +71,7 @@ __all__ = [
     "KV_KEY_SCOPE_GRAMMAR",
     "GATEWAY_DOOR_PROOF_NONCE_BUCKET",
     "KV_STREAM_PREFIX",
+    "PARKED_WRITES_BUCKET",
     "MAX_COORDINATION_BUCKETS",
     "MAX_COORDINATION_BUCKET_SUFFIX_CHARS",
     "SERVER_USER_INFO_SUBJECT",
@@ -188,6 +189,11 @@ KV_STREAM_PREFIX: Final[str] = "KV_"
 #: the bucket suffix of the gateway's ledger of spent door-proof ids (the wrapper prefixes the
 #: namespace); the gateway declares it, and its grant is the gateway principal's
 GATEWAY_DOOR_PROOF_NONCE_BUCKET: Final[str] = "gateway-door-proof-nonces"
+
+#: the bucket suffix of the hub's parked writes (the wrapper prefixes the namespace): extra writes that failed, kept
+#: until they are done again (``threetears.core.coordination.parked_writes``). The hub declares it at start; its grant
+#: is the hub principal's
+PARKED_WRITES_BUCKET: Final[str] = "parked-writes"
 
 #: the server's own answer to "what is my credential": a connection that publishes here gets its
 #: OWN user, account, permissions and remaining credential lifetime back on its inbox, and nothing
@@ -1298,7 +1304,7 @@ def _ns() -> str:
     return get_default_namespace()
 
 
-def _deadletters(subscribe: Sequence[str], *, inbox: str) -> tuple[str, ...]:
+def _deadletters(subscribe: Sequence[str], *, inbox: str, ns: str) -> tuple[str, ...]:
     """the dead-letter subjects of one principal's own subscriptions, and no others.
 
     ``NatsClient.subscribe`` and ``subscribe_typed`` both default ``deadletter_on_failure=True``:
@@ -1317,6 +1323,8 @@ def _deadletters(subscribe: Sequence[str], *, inbox: str) -> tuple[str, ...]:
     :ptype subscribe: Sequence[str]
     :param inbox: the principal's scoped inbox prefix
     :ptype inbox: str
+    :param ns: the subject namespace prefix
+    :ptype ns: str
     A subject kept on subscribe only for an older release, which nothing publishes any more (the
     acl invalidation subjects), gets no dead-letter: there is no message to fail, and its
     dead-letter would be a publish grant on a retired subject.
@@ -1324,24 +1332,26 @@ def _deadletters(subscribe: Sequence[str], *, inbox: str) -> tuple[str, ...]:
     :return: one dead-letter subject per live subscribed subject, in subscribe order
     :rtype: tuple[str, ...]
     """
-    retired = retired_subscriptions()
+    retired = retired_subscriptions(ns)
     return tuple(
-        str(Subjects.deadletter(subject))
+        str(Subjects.deadletter(subject, namespace=ns))
         for subject in subscribe
         if not subject.startswith(f"{inbox}.") and subject not in retired
     )
 
 
-def retired_subscriptions() -> frozenset[str]:
+def retired_subscriptions(ns: str | None = None) -> frozenset[str]:
     """the subjects still granted on subscribe for an older release that nothing publishes any more.
 
     The one list: the dead-letter derivation and the grants gate both read it. The acl invalidation
     subjects go at the contract step, once no SDK pod older than 0.66.0 runs, and with them this list.
 
-    :return: the acl invalidation subjects, under the current namespace
+    :param ns: the subject namespace prefix; the process default when omitted
+    :ptype ns: str | None
+    :return: the acl invalidation subjects, under that namespace
     :rtype: frozenset[str]
     """
-    return frozenset(str(Subjects.acl_invalidate(kind)) for kind in ("membership", "assignment", "role"))
+    return frozenset(str(Subjects.acl_invalidate(kind, namespace=ns)) for kind in ("membership", "assignment", "role"))
 
 
 def build_permissions(
@@ -1357,6 +1367,7 @@ def build_permissions(
     object_store: bool = False,
     delta_files: bool = False,
     epoch_change_grants: Sequence[EpochChangeGrant] | None = None,
+    ns: str | None = None,
 ) -> PrincipalPermissions:
     """resolve the concrete allow-list for one connecting principal.
 
@@ -1420,6 +1431,11 @@ def build_permissions(
         host that does not yet name them. Ignored for every other principal: the platform services read
         every tenant
     :ptype epoch_change_grants: Sequence[EpochChangeGrant] | None
+    :param ns: the subject namespace every subject, bucket and stream of the grant is built in. Given, it is the
+        only namespace read: the process default (:func:`threetears.nats.subjects.get_default_namespace`) is never
+        consulted, so a caller that derives grants for a namespace it names (the hub's worker process) gets a pure
+        function of its arguments. Omitted, the process default, as before
+    :ptype ns: str | None
     :return: the resolved permissions
     :rtype: PrincipalPermissions
     :raises ValueError: when ``object_store`` or ``delta_files`` is asked for another principal, when a required id for the principal is missing, when a declared
@@ -1431,6 +1447,7 @@ def build_permissions(
         raise ValueError(f"only a tool pod may hold an Object Store of its own, not a {principal.value}")
     if delta_files and principal is not Principal.TOOL_POD:
         raise ValueError(f"only a tool pod may ask and serve delta-file recreates, not a {principal.value}")
+    namespace = ns if ns is not None else _ns()
     permissions = _RESOLVERS[principal](
         agent_id=agent_id,
         pod_id=pod_id,
@@ -1439,18 +1456,21 @@ def build_permissions(
         coordination_buckets=coordination_buckets,
         agent_table_grants=agent_table_grants,
         agent_bucket_grants=agent_bucket_grants,
+        ns=namespace,
     )
     if object_store:
-        permissions = _with_object_store(permissions, pod_id=_require(pod_id, name="pod_id", principal=principal))
+        permissions = _with_object_store(
+            permissions, pod_id=_require(pod_id, name="pod_id", principal=principal), ns=namespace
+        )
     if delta_files:
-        permissions = _with_delta_file_recreates(permissions)
+        permissions = _with_delta_file_recreates(permissions, ns=namespace)
     if epoch_change_grants is not None and principal in (Principal.AGENT_POD, Principal.TOOL_POD):
-        permissions = _with_epoch_change_grants(permissions, epoch_change_grants)
+        permissions = _with_epoch_change_grants(permissions, epoch_change_grants, ns=namespace)
     return permissions
 
 
 def _with_epoch_change_grants(
-    permissions: PrincipalPermissions, grants: Sequence[EpochChangeGrant]
+    permissions: PrincipalPermissions, grants: Sequence[EpochChangeGrant], *, ns: str
 ) -> PrincipalPermissions:
     """``permissions`` with its whole-log read of the epoch change log replaced by its tenants' keys.
 
@@ -1458,15 +1478,17 @@ def _with_epoch_change_grants(
     :ptype permissions: PrincipalPermissions
     :param grants: the pod's tenants and tables
     :ptype grants: Sequence[EpochChangeGrant]
+    :param ns: the subject namespace prefix
+    :ptype ns: str
     :return: the permissions
     :rtype: PrincipalPermissions
     """
-    bucket = f"{_ns()}-epoch-changes"
+    bucket = f"{ns}-epoch-changes"
     kept = tuple(resource for resource in permissions.js_resources if resource.name != bucket)
-    return dataclasses.replace(permissions, js_resources=(*kept, *_epoch_change_resources(_ns(), grants)))
+    return dataclasses.replace(permissions, js_resources=(*kept, *_epoch_change_resources(ns, grants)))
 
 
-def _with_object_store(permissions: PrincipalPermissions, *, pod_id: str) -> PrincipalPermissions:
+def _with_object_store(permissions: PrincipalPermissions, *, pod_id: str, ns: str) -> PrincipalPermissions:
     """a tool pod's permissions with its own Object Store, pointer bucket and their two hub requests.
 
     The buckets are composed under the pod's own scope, so every replica of the pod shares them and
@@ -1478,16 +1500,17 @@ def _with_object_store(permissions: PrincipalPermissions, *, pod_id: str) -> Pri
     :ptype permissions: PrincipalPermissions
     :param pod_id: the pod's id
     :ptype pod_id: str
+    :param ns: the subject namespace prefix
+    :ptype ns: str
     :return: the permissions with the Object Store added
     :rtype: PrincipalPermissions
     """
-    ns = _ns()
     return dataclasses.replace(
         permissions,
         publish=(
             *permissions.publish,
-            str(Subjects.hub_object_store_declare()),
-            str(Subjects.hub_object_store_retire()),
+            str(Subjects.hub_object_store_declare(namespace=ns)),
+            str(Subjects.hub_object_store_retire(namespace=ns)),
         ),
         js_resources=(
             *permissions.js_resources,
@@ -1497,7 +1520,7 @@ def _with_object_store(permissions: PrincipalPermissions, *, pod_id: str) -> Pri
     )
 
 
-def _with_delta_file_recreates(permissions: PrincipalPermissions) -> PrincipalPermissions:
+def _with_delta_file_recreates(permissions: PrincipalPermissions, *, ns: str) -> PrincipalPermissions:
     """a tool pod's permissions with the :data:`DELTA_FILES_FORWARD_FAMILY` forward family, both halves.
 
     Every replica of the pod is both sides of the recreate door (decision 29): the lease holder serves the family
@@ -1508,10 +1531,12 @@ def _with_delta_file_recreates(permissions: PrincipalPermissions) -> PrincipalPe
 
     :param permissions: the tool pod's resolved permissions
     :ptype permissions: PrincipalPermissions
+    :param ns: the subject namespace prefix
+    :ptype ns: str
     :return: the permissions with the delta-files forward family on publish and subscribe
     :rtype: PrincipalPermissions
     """
-    family = str(Subjects.forward_scoped_wildcard(DELTA_FILES_FORWARD_FAMILY))
+    family = str(Subjects.forward_scoped_wildcard(DELTA_FILES_FORWARD_FAMILY, namespace=ns))
     return dataclasses.replace(
         permissions,
         publish=(*permissions.publish, family),
@@ -1521,7 +1546,7 @@ def _with_delta_file_recreates(permissions: PrincipalPermissions) -> PrincipalPe
         # beat keys alone, never a write, never another key of the bucket
         js_resources=(
             *permissions.js_resources,
-            JsResource.kv_owner_keys(f"{_ns()}-leases", scope=WRITER_BEAT_KEY_SCOPE, writable=False),
+            JsResource.kv_owner_keys(f"{ns}-leases", scope=WRITER_BEAT_KEY_SCOPE, writable=False),
         ),
     )
 
@@ -1769,6 +1794,7 @@ def _agent_pod(
     coordination_buckets: Sequence[str] | None,
     agent_table_grants: Sequence[AgentTableGrant] | None,
     agent_bucket_grants: Sequence[AgentBucketGrant] | None,
+    ns: str,
 ) -> PrincipalPermissions:
     a = _require(agent_id, name="agent_id", principal=Principal.AGENT_POD)
     p = _require(pod_id, name="pod_id", principal=Principal.AGENT_POD)
@@ -1776,28 +1802,27 @@ def _agent_pod(
     # derived from the AUTHENTICATED agent id, never the spoofable connect-name pod id --
     # ``kv_key_scope_for`` refuses ``pod_id`` for this principal for exactly that reason.
     scope = kv_key_scope_for(Principal.AGENT_POD, agent_id=a)
-    ns = _ns()
     publish = (
-        str(Subjects.agent_register()),
-        str(Subjects.agent_deregister()),
-        str(Subjects.agent_heartbeat(a, p)),  # own authed agent + own pod only
-        str(Subjects.hub_handshake()),
-        str(Subjects.hub_secrets_request()),
-        str(Subjects.hub_object_commit()),  # Path-2: catalogs a produced object under its own tenant
-        str(Subjects.hub_object_resolve()),  # Path-2: resolves an object id it owns to its stored key
+        str(Subjects.agent_register(namespace=ns)),
+        str(Subjects.agent_deregister(namespace=ns)),
+        str(Subjects.agent_heartbeat(a, p, namespace=ns)),  # own authed agent + own pod only
+        str(Subjects.hub_handshake(namespace=ns)),
+        str(Subjects.hub_secrets_request(namespace=ns)),
+        str(Subjects.hub_object_commit(namespace=ns)),  # Path-2: catalogs a produced object under its own tenant
+        str(Subjects.hub_object_resolve(namespace=ns)),  # Path-2: resolves an object id it owns to its stored key
         # HITL: on a requires_confirmation tool pause the agent records a pending-approval marker
         # with the hub (forwarding its own identity token; the hub verifies + tenant-scopes).
-        str(Subjects.hub_approval_record()),
+        str(Subjects.hub_approval_record(namespace=ns)),
         # memory bootstrap: the agent asks the hub to materialize the ``memory`` namespace row
         # for its OWN (agent, customer) pair. Granted here rather than left to the L3 write rail
         # because no agent process writes the hub's ``namespaces`` table any more -- the hub verifies
         # the forwarded identity token and refuses a request naming a pair that is not the token's.
-        str(Subjects.hub_memory_namespace_ensure()),
+        str(Subjects.hub_memory_namespace_ensure(namespace=ns)),
         # person erasure: the agent asks the hub to anonymize the audit rows IT published about the
         # people it names. Same forwarded-token auth: the hub derives the agent from the verified
         # token and touches only rows whose agent is that caller, so this subject buys no reach into
         # another agent's audit trail.
-        str(Subjects.hub_audit_anonymize()),
+        str(Subjects.hub_audit_anonymize(namespace=ns)),
         # engagement selection, READ ONLY: the runtime resolves the conversation channel's default
         # engagement at the tool-call stamp seam. Without this the publish is refused at the
         # connection, the resolve soft-fails to "unbound", and a scan that should have authorized
@@ -1806,12 +1831,12 @@ def _agent_pod(
         # channel to an engagement is an OPERATOR action and rides the hub's authenticated admin
         # HTTP surface, so no responder subscribes to those subjects and an agent has no business
         # writing the binding it reads.
-        str(Subjects.hub_channel_engagement_default_resolve()),
-        str(Subjects.hub_jwks()),
-        str(Subjects.gateway_completion()),
-        str(Subjects.gateway_embedding()),
-        str(Subjects.tools_discover()),
-        str(Subjects.tools_call()),
+        str(Subjects.hub_channel_engagement_default_resolve(namespace=ns)),
+        str(Subjects.hub_jwks(namespace=ns)),
+        str(Subjects.gateway_completion(namespace=ns)),
+        str(Subjects.gateway_embedding(namespace=ns)),
+        str(Subjects.tools_discover(namespace=ns)),
+        str(Subjects.tools_call(namespace=ns)),
         # in-process tool serving: an agent runs context-bound tools on ITS OWN ``AGENT_POD``
         # connection rather than as separate Tool Pods -- the devx ``DevInProcessStrategy`` standard
         # builtins, AND (in production) the ``ProdExternalPodsStrategy`` workspace + ``knowledge_drafts``
@@ -1821,8 +1846,10 @@ def _agent_pod(
         # ``{agent_id}.{instance}`` composite pod-id (``Subjects.agent_inprocess_pod_id``) so a tenant
         # can never publish a heartbeat under a peer agent's identity. EXTERNAL user-tool pods are a
         # separate ``TOOL_POD`` principal carrying single-token grants under their own ``_tool_pod`` JWT.
-        str(Subjects.tools_register()),
-        str(Subjects.tools_heartbeat_agent_subtree(a)),  # heartbeats only under its own authed agent subtree
+        str(Subjects.tools_register(namespace=ns)),
+        str(
+            Subjects.tools_heartbeat_agent_subtree(a, namespace=ns)
+        ),  # heartbeats only under its own authed agent subtree
         # STANDING result grant for the tools this agent serves IN-PROCESS. A tool that outlives one
         # connection lifetime cannot answer on the reply inbox at all: ``allow_responses`` belongs to
         # the connection that RECEIVED the call, and re-auth is a reconnect, so the right to answer is
@@ -1831,20 +1858,20 @@ def _agent_pod(
         # being an event the call has to survive. Scoped to this agent's own subtree for the same
         # reason ``tools.internal.{a}.>`` is: the in-process pod-id is the ``{agent_id}.{instance}``
         # composite, and no agent may deliver a result under a peer's identity.
-        str(Subjects.tools_result_agent_subtree(a)),
+        str(Subjects.tools_result_agent_subtree(a, namespace=ns)),
         # the in-process tool server emits the baseline ``tool.call`` audit envelope on every
         # dispatch (mirrors ``_tool_pod``); audit non-repudiation is required, so the grant is
         # mandatory -- without it an agent-served tool call's actor/audit row is silently dropped.
-        str(Subjects.audit_event("tool.call")),
-        str(Subjects.knowledge_draft()),
-        str(Subjects.workspaces_create()),
-        str(Subjects.namespace_discover()),
-        str(Subjects.l3_query()),
-        str(Subjects.l3_batch()),
-        str(Subjects.l3_truncate()),
-        str(Subjects.l3_load_files()),
-        str(Subjects.l3_load_lane_files()),
-        str(Subjects.l3_noted_keys()),
+        str(Subjects.audit_event("tool.call", namespace=ns)),
+        str(Subjects.knowledge_draft(namespace=ns)),
+        str(Subjects.workspaces_create(namespace=ns)),
+        str(Subjects.namespace_discover(namespace=ns)),
+        str(Subjects.l3_query(namespace=ns)),
+        str(Subjects.l3_batch(namespace=ns)),
+        str(Subjects.l3_truncate(namespace=ns)),
+        str(Subjects.l3_load_files(namespace=ns)),
+        str(Subjects.l3_load_lane_files(namespace=ns)),
+        str(Subjects.l3_noted_keys(namespace=ns)),
         f"{ns}.l3.tx.*",  # mirrors Subjects.l3_tx(op) over all its ops
         f"{ns}.channels.deliver.*",  # publishes finished answers (any inbound channel type)
         f"{ns}.hub.stream.{_seg(a)}.*",  # streams tokens for its own (per-request) correlation ids under its own authed agent id
@@ -1853,8 +1880,8 @@ def _agent_pod(
     )
     subscribe = (
         f"{inbox}.>",  # scoped reply inbox
-        str(Subjects.agent_internal(a, p)),  # own agent + own pod only
-        str(Subjects.agent_reregister_request(a, p)),  # own authed agent + own pod only
+        str(Subjects.agent_internal(a, p, namespace=ns)),  # own agent + own pod only
+        str(Subjects.agent_reregister_request(a, p, namespace=ns)),  # own authed agent + own pod only
         # in-process tool serving: receive the registry's proxied calls + reachability probe for its
         # OWN in-process tool server. scoped to the AUTHENTICATED ``agent_id`` subtree
         # (``tools.internal.{a}.>`` / ``tools.probe.{a}.>``), NOT the spoofable connect-name pod id:
@@ -1862,16 +1889,16 @@ def _agent_pod(
         # ``{agent_id}.{instance}`` composite pod-id, so a tenant can NEVER be granted a subject under
         # a peer agent's identity and thus can never wiretap another agent's proxied in-process tool
         # calls. the ``{instance}`` tail keeps replicas of the same agent independently routable.
-        str(Subjects.tools_internal_agent_subtree(a)),  # proxied calls to its own in-process tools
-        str(Subjects.tools_probe_agent_subtree(a)),  # the registry's reachability probe for its own pods
+        str(Subjects.tools_internal_agent_subtree(a, namespace=ns)),  # proxied calls to its own in-process tools
+        str(Subjects.tools_probe_agent_subtree(a, namespace=ns)),  # the registry's reachability probe for its own pods
         # nothing publishes the acl invalidation subjects any more (epoch-task-06 contract: the access
         # tables' row broadcasts and write generations are the only invalidation). Still granted to an
         # agent pod, and to nobody else, for one reason: an SDK pod a release back still subscribes at
         # start, and a refused subscribe is logged at ERROR on every connect. Remove these three once
         # no agent pod older than the contract release runs; nothing is lost when they go.
-        str(Subjects.acl_invalidate("membership")),
-        str(Subjects.acl_invalidate("assignment")),
-        str(Subjects.acl_invalidate("role")),
+        str(Subjects.acl_invalidate("membership", namespace=ns)),
+        str(Subjects.acl_invalidate("assignment", namespace=ns)),
+        str(Subjects.acl_invalidate("role", namespace=ns)),
         CROSS_PLATFORM_CACHE_INVALIDATE,
         f"{ns}.gateway.stream.{_seg(a)}.*",  # token stream for its own in-flight requests under its own authed agent id
         # NO ``mcp.rbac.epoch``. Its one subscriber is ``threetears.mcp``'s ``LocalGrantAuthorizer``,
@@ -1879,7 +1906,7 @@ def _agent_pod(
         # ``threetears.mcp`` or ``threetears.epoch``, so no release of an agent ever subscribed it.
     )
     return PrincipalPermissions(
-        publish=(*publish, *_deadletters(subscribe, inbox=inbox)),
+        publish=(*publish, *_deadletters(subscribe, inbox=inbox, ns=ns)),
         subscribe=subscribe,
         allow_responses=True,  # replies to the hub's route request
         inbox_prefix=inbox,
@@ -1937,7 +1964,9 @@ def _agent_pod(
             # (``{ns}-audit``): a JetStream publish is a core publish acknowledged on this pod's
             # own inbox, and needs no JetStream grant. A consumer grant on any of them would be a
             # read of every agent's answers or audit trail.
-            JsResource.stream_consumer(result_stream_name(), filter_subject=str(Subjects.tools_reply_agent_subtree(a))),
+            JsResource.stream_consumer(
+                result_stream_name(ns), filter_subject=str(Subjects.tools_reply_agent_subtree(a, namespace=ns))
+            ),
             # the agent's OWN data-version entry, read and watched while it waits for an upgrade
             # of its ``data:`` tables to finish. keyed on the AUTHENTICATED agent id, so replicas
             # share one key and no agent can reach another's. READ-ONLY: the hub writes it.
@@ -1966,6 +1995,7 @@ def _tool_pod(
     coordination_buckets: Sequence[str] | None,
     agent_table_grants: Sequence[AgentTableGrant] | None,
     agent_bucket_grants: Sequence[AgentBucketGrant] | None,
+    ns: str,
 ) -> PrincipalPermissions:
     p = _require(pod_id, name="pod_id", principal=Principal.TOOL_POD)
     inbox = inbox_prefix_for(Principal.TOOL_POD, conn_id=conn_id or p)
@@ -1978,7 +2008,6 @@ def _tool_pod(
     # itself sends, is deliberately collision-inducing across pods by its own docstring, and no such
     # row exists at connect. this needs NO new plumbing -- it is already in the claims.
     scope = kv_key_scope_for(Principal.TOOL_POD, pod_id=p)
-    ns = _ns()
     # human-in-the-loop session control plane: while a pod holds a display's claim it serves the
     # owner-routed session messages (open/complete a tab, read state, close the session) forwarded
     # to it. one EXACT family literal per OWNED PROVIDER NODE, minted by hashing the SAME
@@ -2000,7 +2029,7 @@ def _tool_pod(
     # on the same key, so they must derive different subjects or the queue group ``serve_owner``
     # uses would split one pod's messages between the two handlers.
     hitl_sessions = tuple(
-        str(Subjects.forward_scoped_wildcard(derive(name)))
+        str(Subjects.forward_scoped_wildcard(derive(name), namespace=ns))
         for name in (tool_namespaces or ())
         for derive in (Subjects.hitl_forward_family, Subjects.hitl_pipe_family)
     )
@@ -2010,12 +2039,14 @@ def _tool_pod(
     # per stream, long after these grants were issued. the direction segment is part of each pattern
     # rather than a ``>`` tail so PUBLISH reaches only the pod's own half (``down``) and SUBSCRIBE
     # only the caller's (``up``); one ``>`` grant would let the owner publish onto both.
-    pipe_down = tuple(str(Subjects.pipe_pod_wildcard(name, p, "down")) for name in (tool_namespaces or ()))
-    pipe_up = tuple(str(Subjects.pipe_pod_wildcard(name, p, "up")) for name in (tool_namespaces or ()))
+    pipe_down = tuple(
+        str(Subjects.pipe_pod_wildcard(name, p, "down", namespace=ns)) for name in (tool_namespaces or ())
+    )
+    pipe_up = tuple(str(Subjects.pipe_pod_wildcard(name, p, "up", namespace=ns)) for name in (tool_namespaces or ()))
     publish = (
-        str(Subjects.tools_register()),
-        str(Subjects.tools_heartbeat(p)),  # own pod only
-        str(Subjects.tools_discover()),  # polls discovery during wait_until_ready
+        str(Subjects.tools_register(namespace=ns)),
+        str(Subjects.tools_heartbeat(p, namespace=ns)),  # own pod only
+        str(Subjects.tools_discover(namespace=ns)),  # polls discovery during wait_until_ready
         # a tool pod acting ON A CALL forwards that call's identity token and needs
         # nothing of its own. Writing its OWN durable state is the case that has no
         # inbound token to forward -- nobody's behalf to act on -- so the pod presents
@@ -2023,7 +2054,7 @@ def _tool_pod(
         # same handshake an agent pod performs. Its self-minted token is verified
         # against the pod's stored public key, NOT the hub's JWKS, so it is not
         # interchangeable with this one and cannot stand in for it on the L3 path.
-        str(Subjects.hub_handshake()),
+        str(Subjects.hub_handshake(namespace=ns)),
         # a tool pod that owns a provider namespace owns the schema behind it,
         # and reaches it exactly as an agent reaches its own: over the L3 broker,
         # carrying the hub-minted token the handshake above returns. The broker
@@ -2032,12 +2063,12 @@ def _tool_pod(
         # subjects buy reach and never authority. Without them every other half
         # of provider storage is inert: the schema is provisioned, the grant is
         # materialized, and the pod cannot send the request that would use them.
-        str(Subjects.l3_query()),
-        str(Subjects.l3_batch()),
-        str(Subjects.l3_truncate()),
-        str(Subjects.l3_load_files()),
-        str(Subjects.l3_load_lane_files()),
-        str(Subjects.l3_noted_keys()),
+        str(Subjects.l3_query(namespace=ns)),
+        str(Subjects.l3_batch(namespace=ns)),
+        str(Subjects.l3_truncate(namespace=ns)),
+        str(Subjects.l3_load_files(namespace=ns)),
+        str(Subjects.l3_load_lane_files(namespace=ns)),
+        str(Subjects.l3_noted_keys(namespace=ns)),
         f"{ns}.l3.tx.*",  # mirrors Subjects.l3_tx(op) over all its ops, as the agent pod holds it
         # a datasource, reached the same way: the hub answers ``{ns}.datasource.{name}.query``
         # for every datasource it serves, verifies the forwarded hub-minted token at the
@@ -2047,7 +2078,7 @@ def _tool_pod(
         # datasource, and the hub refuses every one it was not granted. A pattern rather
         # than per-name literals because these grants are minted at connect, before the pod
         # knows which datasources an operator will declare for it.
-        str(Subjects.datasource_query_wildcard()),
+        str(Subjects.datasource_query_wildcard(namespace=ns)),
         # a platform tool -- the dataset verbs above all -- reached the same way: the registry
         # answers ``{ns}.tools.call``, verifies the forwarded hub-minted token and the per-call
         # proof of possession at the door, and evaluates the pod's OWN ``tool.call`` grant on
@@ -2055,43 +2086,43 @@ def _tool_pod(
         # names no principal, so this subject buys reach and never authority: the pod may ask
         # for any tool, and the registry refuses every one the pod's row was not granted. The
         # same subject the agent pod holds, for the same call shape.
-        str(Subjects.tools_call()),
-        str(Subjects.hub_jwks()),  # fetches the JWKS to verify proxy assertions
-        str(Subjects.audit_event("tool.call")),
+        str(Subjects.tools_call(namespace=ns)),
+        str(Subjects.hub_jwks(namespace=ns)),  # fetches the JWKS to verify proxy assertions
+        str(Subjects.audit_event("tool.call", namespace=ns)),
         # the pod's OWN audit events -- anything it records about work it did itself rather than
         # as one tool call (a collector promoted, a batch closed) -- keeping their own event type.
         # The subject carries the pod's VERIFIED id, so the hub's collector records the pod as the
         # actor from what the broker authorised rather than from a claim in the envelope, and no
         # pod can publish under another's id.
-        str(Subjects.tool_pod_audit_wildcard(p)),
+        str(Subjects.tool_pod_audit_wildcard(p, namespace=ns)),
         # person erasure on an agent's data: a pod granted WRITE on an agent's data (a survey admin
         # pod erasing a respondent) asks the hub to anonymize the audit rows THAT AGENT published
         # about the person. The subject names no owner, so this grant buys reach and never
         # authority: the hub verifies the forwarded token names a tool pod, and anonymizes only for
         # an owner the pod's ``declared_agent_data`` grants it write on; any other owner is refused.
-        str(Subjects.hub_audit_anonymize()),
+        str(Subjects.hub_audit_anonymize(namespace=ns)),
         # platform geography: a pod that registered geo layers reports a reloaded generation of
         # their shapes. The subject names no layer owner, so this grant buys reach and never
         # authority: the hub verifies the forwarded token names a tool pod and moves a layer's tile
         # version only when the pod owns the provider namespace the layer is registered under.
-        str(Subjects.hub_geo_layers_reloaded()),
+        str(Subjects.hub_geo_layers_reloaded(namespace=ns)),
         # purging the keys this pod retired from its own scope of the shared collections bucket: a
         # KV delete leaves a marker a filtered stream purge would not, and the purge is the hub's
         # verb. The request names keys relative to the pod's scope and the hub composes each subject
         # from the VERIFIED token, so this buys reach and never authority over another pod's keys.
-        str(Subjects.hub_collection_keys_purge()),
+        str(Subjects.hub_collection_keys_purge(namespace=ns)),
         # a CDN-cached index this pod serves moved to a new version: the hub purges that customer's cached
         # index. The hub verifies the forwarded token and purges only what the verified pod serves, so
         # this buys reach and never authority.
-        str(Subjects.hub_cache_index_moved()),
+        str(Subjects.hub_cache_index_moved(namespace=ns)),
         # Path-2 consume: a consuming tool resolves an object id -> its stored
         # key (forwarding the invoking agent's identity token; the hub verifies
         # + tenant-scopes). NOT hub_object_commit -- commit is agent-side.
-        str(Subjects.hub_object_resolve()),
+        str(Subjects.hub_object_resolve(namespace=ns)),
         # engagement scope (consumer A of the §2 keystone): a scan tool resolves
         # its call's engagement_id -> the authorized target set (same forwarded
         # identity-token auth; the hub verifies + tenant-scopes). read-only.
-        str(Subjects.hub_engagement_scope()),
+        str(Subjects.hub_engagement_scope(namespace=ns)),
         # "which namespaces can my caller see". Same forwarded-token auth as the two
         # resolves above, and that is the whole reason this grant is safe to hold: the
         # hub reads the calling agent, customer and acting user off a signature it
@@ -2100,7 +2131,7 @@ def _tool_pod(
         # An answer is a customer's whole namespace inventory -- every name, id and
         # owning agent -- which is why the subject must never accept a self-asserted
         # customer. Read-only; the pod asks and the hub answers.
-        str(Subjects.namespace_discover()),
+        str(Subjects.namespace_discover(namespace=ns)),
         # THE STANDING RESULT GRANT, and the reason this file changed at all. A scan tool runs for up
         # to 1200s while this connection is rebuilt every 60s to stay authenticated; the reply-inbox
         # right (``allow_responses``) belongs to the connection that received the call, so it is gone
@@ -2110,7 +2141,7 @@ def _tool_pod(
         # pod holds it -- which is what makes it safe where a standing grant on the requester's inbox
         # tree (``_INBOX_registry_*.>``) was not: that one would have let any tool pod forge a reply
         # into any other pod's in-flight call.
-        str(Subjects.tools_result_pod_wildcard(p)),
+        str(Subjects.tools_result_pod_wildcard(p, namespace=ns)),
         # a tool pod gets no hub handshake, so it learns its credential's lifetime from the server
         # that will end the connection at expiry. A pod that guessed longer than the hub minted
         # renewed after the server had already closed it, and crash-looped.
@@ -2132,14 +2163,14 @@ def _tool_pod(
     )
     subscribe = (
         f"{inbox}.>",
-        str(Subjects.tools_internal(p)),  # own pod's proxied calls only
-        str(Subjects.tools_probe(p)),  # own pod's liveness probes only
+        str(Subjects.tools_internal(p, namespace=ns)),  # own pod's proxied calls only
+        str(Subjects.tools_probe(p, namespace=ns)),  # own pod's liveness probes only
         CROSS_PLATFORM_CACHE_INVALIDATE,  # learns of a peer replica's write; see the publish half
         *hitl_sessions,  # own authorized tools' session control plane only
         *pipe_up,  # own authorized tools' streams, own pod id, caller's half only
     )
     return PrincipalPermissions(
-        publish=(*publish, *_deadletters(subscribe, inbox=inbox)),
+        publish=(*publish, *_deadletters(subscribe, inbox=inbox, ns=ns)),
         subscribe=subscribe,
         allow_responses=True,  # replies to the registry's forwarded call + probe
         inbox_prefix=inbox,
@@ -2228,21 +2259,21 @@ def _registry(
     coordination_buckets: Sequence[str] | None,
     agent_table_grants: Sequence[AgentTableGrant] | None,
     agent_bucket_grants: Sequence[AgentBucketGrant] | None,
+    ns: str,
 ) -> PrincipalPermissions:
     c = _require(conn_id, name="conn_id", principal=Principal.REGISTRY)
     inbox = inbox_prefix_for(Principal.REGISTRY, conn_id=c)
     # an infra principal's scope IS its principal value: one identity per service, and no
     # per-connection id that replicas would share.
     scope = kv_key_scope_for(Principal.REGISTRY)
-    ns = _ns()
     publish = (
         # forwards calls to / probes ANY pod. the ``>`` tail (not ``.*``) spans BOTH single-token
         # Tool Pods (``tools.internal.{pod_id}``) and two-token agent in-process pods
         # (``tools.internal.{agent_id}.{instance}``); a single-token ``.*`` would silently stop
         # routing to agent in-process tool servers the moment they adopt the composite pod-id.
-        str(Subjects.tools_internal_wildcard()),  # forwards calls to ANY pod (tool pod or agent in-process)
-        str(Subjects.tools_probe_wildcard()),  # probes ANY pod
-        str(Subjects.hub_jwks()),  # fetches the JWKS to verify identity tokens + pop
+        str(Subjects.tools_internal_wildcard(namespace=ns)),  # forwards calls to ANY pod (tool pod or agent in-process)
+        str(Subjects.tools_probe_wildcard(namespace=ns)),  # probes ANY pod
+        str(Subjects.hub_jwks(namespace=ns)),  # fetches the JWKS to verify identity tokens + pop
         # the registry's own half of durable delivery: it answers a long agent call here instead of
         # on the agent's reply inbox, for the same reason a pod does. the wildcard shape has the same
         # justification as ``tools.internal.>`` directly above -- one registry connection fronts EVERY
@@ -2250,29 +2281,29 @@ def _registry(
         # is granted ONLY to the trusted router. what keeps that wildcard from being a redirect
         # primitive is enforced in the proxy, not here: it publishes only to a subject naming the
         # call's VERIFIED agent id (re-stamped from the identity token, never the claimed envelope).
-        str(Subjects.tools_reply_wildcard()),
+        str(Subjects.tools_reply_wildcard(namespace=ns)),
         # the hub's ``registry_identity`` factory, loaded into this process, takes a hub-minted token
         # for the registry's own reads; the RBAC stack and the hub's ``registry_auth`` factories then
         # read L3 through the broker (``NatsProxyL3Backend``), which checks that token at its door.
-        str(Subjects.hub_handshake()),
-        str(Subjects.l3_query()),
-        str(Subjects.l3_batch()),
+        str(Subjects.hub_handshake(namespace=ns)),
+        str(Subjects.l3_query(namespace=ns)),
+        str(Subjects.l3_batch(namespace=ns)),
         f"{ns}.l3.tx.*",  # mirrors Subjects.l3_tx(op) over all its ops
         # the hub's ``usage_emitter`` factory, loaded into this process, reports each endpoint tool
         # call's usage
-        str(Subjects.hub_endpoint_usage_track()),
+        str(Subjects.hub_endpoint_usage_track(namespace=ns)),
         CROSS_PLATFORM_CACHE_INVALIDATE,
     )
     subscribe = (
         f"{inbox}.>",
-        str(Subjects.tools_call()),  # queue-grouped: registry
-        str(Subjects.tools_discover()),  # queue-grouped: registry
-        str(Subjects.tools_register()),
-        str(Subjects.tools_heartbeat_wildcard()),
+        str(Subjects.tools_call(namespace=ns)),  # queue-grouped: registry
+        str(Subjects.tools_discover(namespace=ns)),  # queue-grouped: registry
+        str(Subjects.tools_register(namespace=ns)),
+        str(Subjects.tools_heartbeat_wildcard(namespace=ns)),
         CROSS_PLATFORM_CACHE_INVALIDATE,
     )
     return PrincipalPermissions(
-        publish=(*publish, *_deadletters(subscribe, inbox=inbox)),
+        publish=(*publish, *_deadletters(subscribe, inbox=inbox, ns=ns)),
         subscribe=subscribe,
         allow_responses=True,  # replies to agents' tools.call / tools.discover
         inbox_prefix=inbox,
@@ -2313,7 +2344,7 @@ def _registry(
             # which the ``$JS.API.STREAM.*.{stream}`` entry the FULL capability mints is what
             # permits -- a live conflict with the narrowing above, and the reason capability is a
             # per-resource decision rather than a per-principal one.
-            JsResource.stream(result_stream_name()),
+            JsResource.stream(result_stream_name(ns)),
         ),
     )
 
@@ -2327,6 +2358,7 @@ def _hub(
     coordination_buckets: Sequence[str] | None,
     agent_table_grants: Sequence[AgentTableGrant] | None,
     agent_bucket_grants: Sequence[AgentBucketGrant] | None,
+    ns: str,
 ) -> PrincipalPermissions:
     # the hub is the broadest principal: trust anchor + control plane + L3 broker + router. it owns
     # the whole {ns}.hub.*, {ns}.agents.*, {ns}.l3.*, and the platform-write event streams. it is
@@ -2334,14 +2366,13 @@ def _hub(
     c = _require(conn_id, name="conn_id", principal=Principal.HUB)
     inbox = inbox_prefix_for(Principal.HUB, conn_id=c)
     scope = kv_key_scope_for(Principal.HUB)
-    ns = _ns()
     publish = (
         f"{ns}.agents.route.*",  # routes user messages to any agent
         f"{ns}.agents.reregister_request.*.*",  # nudges any agent's pod to re-register ({agent_id}.{pod_id})
-        str(Subjects.gateway_completion()),  # hub-side completions (e.g. summarization)
-        str(Subjects.gateway_embedding()),
-        str(Subjects.gateway_catalog_epoch()),
-        str(Subjects.mcp_rbac_epoch()),
+        str(Subjects.gateway_completion(namespace=ns)),  # hub-side completions (e.g. summarization)
+        str(Subjects.gateway_embedding(namespace=ns)),
+        str(Subjects.gateway_catalog_epoch(namespace=ns)),
+        str(Subjects.mcp_rbac_epoch(namespace=ns)),
         f"{ns}.hub.channel.installs.changed",  # notifies channel adapters of install changes
         # human-in-the-loop session control plane: the hub terminates the operator's WebSocket and
         # forwards session control to whichever pod holds that display. unlike the pod side this
@@ -2350,24 +2381,26 @@ def _hub(
         # segment is either one exact literal or ``*``; there is no prefix form. the two-token
         # pattern does not match the UNSCOPED ``{ns}.forward.{key}`` family, which stays granted to
         # nobody. publish only: the hub calls, the pod serves.
-        str(Subjects.forward_scoped_any_family()),
+        str(Subjects.forward_scoped_any_family(namespace=ns)),
         # the byte pipe's caller half. the same reasoning as the forward family directly above: one
         # hub connection fronts EVERY tool and every pod, so there is no per-connection list to mint
         # exact literals from. what stays exact is the DIRECTION -- the hub publishes only on ``up``,
         # so no wildcard here reaches an owner's own half of any stream.
-        str(Subjects.pipe_any_pod_wildcard("up")),
+        str(Subjects.pipe_any_pod_wildcard("up", namespace=ns)),
         CROSS_PLATFORM_CACHE_INVALIDATE,
     )
     subscribe = (
         f"{inbox}.>",
-        str(Subjects.pipe_any_pod_wildcard("down")),  # every pod's stream to it, never a pod's own half
-        str(Subjects.hub_handshake()),  # mints identity tokens
-        str(Subjects.hub_jwks()),  # serves the JWKS
-        str(Subjects.hub_secrets_request()),
-        str(Subjects.hub_user_resolve()),
-        str(Subjects.hub_object_commit()),  # Path-2: responds to object catalog commits
-        str(Subjects.hub_object_resolve()),  # Path-2: responds to object id -> key resolves
-        str(Subjects.hub_engagement_scope()),  # engagement scope: responds to engagement_id -> targets resolves
+        str(Subjects.pipe_any_pod_wildcard("down", namespace=ns)),  # every pod's stream to it, never a pod's own half
+        str(Subjects.hub_handshake(namespace=ns)),  # mints identity tokens
+        str(Subjects.hub_jwks(namespace=ns)),  # serves the JWKS
+        str(Subjects.hub_secrets_request(namespace=ns)),
+        str(Subjects.hub_user_resolve(namespace=ns)),
+        str(Subjects.hub_object_commit(namespace=ns)),  # Path-2: responds to object catalog commits
+        str(Subjects.hub_object_resolve(namespace=ns)),  # Path-2: responds to object id -> key resolves
+        str(
+            Subjects.hub_engagement_scope(namespace=ns)
+        ),  # engagement scope: responds to engagement_id -> targets resolves
         # ChannelDefaultResponder answers this: the agent runtime resolves a conversation
         # channel's default engagement at the tool-call stamp seam. The agent's publish half
         # was granted and this subscribe half was not -- latent only because the hub connects
@@ -2375,49 +2408,49 @@ def _hub(
         # On callout-minted permissions the subscription is refused, the resolve soft-fails
         # to "unbound", and a scan that SHOULD have authorized against a configured
         # engagement is refused for a missing one.
-        str(Subjects.hub_channel_engagement_default_resolve()),
+        str(Subjects.hub_channel_engagement_default_resolve(namespace=ns)),
         # HITL approval broker: record a pending marker (agent-forwarded) + resolve an operator reply
         # (channel-router-forwarded) into an authorized approve/deny verdict on the resume rail.
-        str(Subjects.hub_approval_record()),
-        str(Subjects.hub_approval_resolve()),
+        str(Subjects.hub_approval_record(namespace=ns)),
+        str(Subjects.hub_approval_resolve(namespace=ns)),
         # memory bootstrap: responds to an agent's memory-namespace ensure
-        str(Subjects.hub_memory_namespace_ensure()),
+        str(Subjects.hub_memory_namespace_ensure(namespace=ns)),
         # person erasure: responds to an agent's request to anonymize the audit rows it published
-        str(Subjects.hub_audit_anonymize()),
+        str(Subjects.hub_audit_anonymize(namespace=ns)),
         # platform geography: responds to a tool pod reporting reloaded shapes
-        str(Subjects.hub_geo_layers_reloaded()),
+        str(Subjects.hub_geo_layers_reloaded(namespace=ns)),
         # a tool pod's own Object Store: responds to its asks to declare the bucket and retire objects
-        str(Subjects.hub_object_store_declare()),
-        str(Subjects.hub_object_store_retire()),
+        str(Subjects.hub_object_store_declare(namespace=ns)),
+        str(Subjects.hub_object_store_retire(namespace=ns)),
         # a tool pod's retired collection keys: responds to its asks to purge them from its own scope
-        str(Subjects.hub_collection_keys_purge()),
+        str(Subjects.hub_collection_keys_purge(namespace=ns)),
         # a tool pod's CDN-cached index moved: responds by purging that customer's cached index
-        str(Subjects.hub_cache_index_moved()),
-        str(Subjects.hub_channel_installs()),
-        str(Subjects.namespace_discover()),
-        str(Subjects.agent_register()),
-        str(Subjects.agent_deregister()),
-        str(Subjects.agent_heartbeat_wildcard()),  # heartbeat monitor
-        str(Subjects.l3_query()),
-        str(Subjects.l3_batch()),
-        str(Subjects.l3_truncate()),
-        str(Subjects.l3_load_files()),
-        str(Subjects.l3_load_lane_files()),
-        str(Subjects.l3_noted_keys()),
+        str(Subjects.hub_cache_index_moved(namespace=ns)),
+        str(Subjects.hub_channel_installs(namespace=ns)),
+        str(Subjects.namespace_discover(namespace=ns)),
+        str(Subjects.agent_register(namespace=ns)),
+        str(Subjects.agent_deregister(namespace=ns)),
+        str(Subjects.agent_heartbeat_wildcard(namespace=ns)),  # heartbeat monitor
+        str(Subjects.l3_query(namespace=ns)),
+        str(Subjects.l3_batch(namespace=ns)),
+        str(Subjects.l3_truncate(namespace=ns)),
+        str(Subjects.l3_load_files(namespace=ns)),
+        str(Subjects.l3_load_lane_files(namespace=ns)),
+        str(Subjects.l3_noted_keys(namespace=ns)),
         f"{ns}.l3.tx.*",
-        str(Subjects.datasource_query_wildcard()),  # answers every datasource's query subject
-        str(Subjects.tools_register()),  # materializes tool namespace rows
-        str(Subjects.workspaces_create()),
-        str(Subjects.knowledge_draft()),
-        str(Subjects.hub_usage_track()),
-        str(Subjects.audit_wildcard()),  # unified audit consumer
+        str(Subjects.datasource_query_wildcard(namespace=ns)),  # answers every datasource's query subject
+        str(Subjects.tools_register(namespace=ns)),  # materializes tool namespace rows
+        str(Subjects.workspaces_create(namespace=ns)),
+        str(Subjects.knowledge_draft(namespace=ns)),
+        str(Subjects.hub_usage_track(namespace=ns)),
+        str(Subjects.audit_wildcard(namespace=ns)),  # unified audit consumer
         f"{ns}.hub.stream.*.*",  # subscribes to agent token streams it dispatched ({agent_id}.{correlation_id})
-        str(Subjects.gateway_catalog_epoch()),
-        str(Subjects.mcp_rbac_epoch()),
+        str(Subjects.gateway_catalog_epoch(namespace=ns)),
+        str(Subjects.mcp_rbac_epoch(namespace=ns)),
         CROSS_PLATFORM_CACHE_INVALIDATE,
     )
     return PrincipalPermissions(
-        publish=(*publish, *_deadletters(subscribe, inbox=inbox)),
+        publish=(*publish, *_deadletters(subscribe, inbox=inbox, ns=ns)),
         subscribe=subscribe,
         allow_responses=True,
         inbox_prefix=inbox,
@@ -2491,6 +2524,9 @@ def _hub(
             JsResource.kv(f"{ns}-ratelimits", scope=None, writable=True),
             JsResource.kv(f"{ns}-proxy_assertion_nonces", scope=None, writable=True),
             JsResource.kv(f"{ns}-leases", scope=None, writable=True),
+            # the hub's parked writes: extra writes that failed, done again under a lease until they land
+            # (``threetears.core.coordination.parked_writes``); the hub alone parks and works them
+            JsResource.kv(f"{ns}-{PARKED_WRITES_BUCKET}", scope=None, writable=True),
         ),
     )
 
@@ -2504,14 +2540,14 @@ def _gateway(
     coordination_buckets: Sequence[str] | None,
     agent_table_grants: Sequence[AgentTableGrant] | None,
     agent_bucket_grants: Sequence[AgentBucketGrant] | None,
+    ns: str,
 ) -> PrincipalPermissions:
     c = _require(conn_id, name="conn_id", principal=Principal.GATEWAY)
     inbox = inbox_prefix_for(Principal.GATEWAY, conn_id=c)
     scope = kv_key_scope_for(Principal.GATEWAY)
-    ns = _ns()
     publish = (
         f"{ns}.gateway.stream.*.*",  # streams tokens back for any in-flight completion ({agent_id}.{correlation_id})
-        str(Subjects.hub_usage_track()),
+        str(Subjects.hub_usage_track(namespace=ns)),
         # Path-2 consume: a completion carrying a media reference forwards the
         # CALLER'S identity token to the hub's object-resolve responder, which
         # verifies it and returns the customer-scoped key (the same forwarded-token
@@ -2519,20 +2555,20 @@ def _gateway(
         # session itself -- sessions live in the hub's own kv scope -- so this is
         # the seam that keeps media resolution customer-safe. NOT hub_object_commit:
         # the gateway produces no objects.
-        str(Subjects.hub_object_resolve()),
-        str(Subjects.hub_jwks()),  # verifies the caller's hub-minted token against the hub's key set
+        str(Subjects.hub_object_resolve(namespace=ns)),
+        str(Subjects.hub_jwks(namespace=ns)),  # verifies the caller's hub-minted token against the hub's key set
         CROSS_PLATFORM_CACHE_INVALIDATE,
     )
     subscribe = (
         f"{inbox}.>",
-        str(Subjects.gateway_completion()),  # queue-grouped: ai-gateway
-        str(Subjects.gateway_embedding()),  # queue-grouped: ai-gateway
-        str(Subjects.gateway_health()),
-        str(Subjects.gateway_catalog_epoch()),
+        str(Subjects.gateway_completion(namespace=ns)),  # queue-grouped: ai-gateway
+        str(Subjects.gateway_embedding(namespace=ns)),  # queue-grouped: ai-gateway
+        str(Subjects.gateway_health(namespace=ns)),
+        str(Subjects.gateway_catalog_epoch(namespace=ns)),
         CROSS_PLATFORM_CACHE_INVALIDATE,
     )
     return PrincipalPermissions(
-        publish=(*publish, *_deadletters(subscribe, inbox=inbox)),
+        publish=(*publish, *_deadletters(subscribe, inbox=inbox, ns=ns)),
         subscribe=subscribe,
         allow_responses=True,  # replies to completion / embedding / health requests
         inbox_prefix=inbox,
@@ -2565,21 +2601,21 @@ def _channel_adapter(
     coordination_buckets: Sequence[str] | None,
     agent_table_grants: Sequence[AgentTableGrant] | None,
     agent_bucket_grants: Sequence[AgentBucketGrant] | None,
+    ns: str,
 ) -> PrincipalPermissions:
     c = _require(conn_id, name="conn_id", principal=Principal.CHANNEL_ADAPTER)
     inbox = inbox_prefix_for(Principal.CHANNEL_ADAPTER, conn_id=c)
     scope = kv_key_scope_for(Principal.CHANNEL_ADAPTER)
-    ns = _ns()
     # NO ``agents.route.*``: the adapter has dispatched a turn as a JetStream publish of
     # ``agents.turn.{agent}`` since the hub's router-mediated delivery (2026-07-10), and nothing
     # subscribes ``agents.route`` any more.
     # NO ``channels.room.*`` either way: ``RoomFanout`` is constructed by no process in any repository.
     publish = (
-        str(Subjects.hub_channel_installs()),  # fetches its bot installs
-        str(Subjects.hub_user_resolve()),  # resolves a channel sender to a platform user
+        str(Subjects.hub_channel_installs(namespace=ns)),  # fetches its bot installs
+        str(Subjects.hub_user_resolve(namespace=ns)),  # resolves a channel sender to a platform user
         # HITL: the router (in this sandboxed adapter) forwards an operator reply to the approval
         # broker, which authorizes + resolves it into a resume verdict. reply only; no marker write.
-        str(Subjects.hub_approval_resolve()),
+        str(Subjects.hub_approval_resolve(namespace=ns)),
         # dispatches a resolved channel message as a turn, a JetStream publish of ``agents.turn.{agent}``.
         # One token: the adapter fronts every agent a workspace binds, so there is no list of agent
         # ids to mint literals from. The router and the agent run a turn only on the hub's turn
@@ -2587,10 +2623,10 @@ def _channel_adapter(
         f"{ns}.agents.turn.*",
         f"{ns}.hub.channel.installs.changed",  # best-effort orphan-reload signal
         # the delivery worker verifies the hub's turn assertion on each answer against the hub's keys
-        str(Subjects.hub_jwks()),
+        str(Subjects.hub_jwks(namespace=ns)),
         # the delivery consumer's dead-letter once an answer exhausts its budget (NatsClient's
         # redelivery policy publishes it); a stream grant does not cover a publish of its subjects
-        str(Subjects.channels_deliver("deadletter")),
+        str(Subjects.channels_deliver("deadletter", namespace=ns)),
         CROSS_PLATFORM_CACHE_INVALIDATE,
     )
     # NOT ``channels.deliver.*``: the delivery worker drains it through a JetStream PULL consumer,
@@ -2603,7 +2639,7 @@ def _channel_adapter(
         CROSS_PLATFORM_CACHE_INVALIDATE,
     )
     return PrincipalPermissions(
-        publish=(*publish, *_deadletters(subscribe, inbox=inbox)),
+        publish=(*publish, *_deadletters(subscribe, inbox=inbox, ns=ns)),
         subscribe=subscribe,
         allow_responses=True,
         inbox_prefix=inbox,
@@ -2623,6 +2659,7 @@ def _agent_router(
     coordination_buckets: Sequence[str] | None,
     agent_table_grants: Sequence[AgentTableGrant] | None,
     agent_bucket_grants: Sequence[AgentBucketGrant] | None,
+    ns: str,
 ) -> PrincipalPermissions:
     # the sticky router: it drains the durable inbound-turn stream, forwards each turn to whichever
     # pod currently owns the conversation, and awaits the pod's completion signal before acking.
@@ -2637,29 +2674,28 @@ def _agent_router(
     c = _require(conn_id, name="conn_id", principal=Principal.AGENT_ROUTER)
     inbox = inbox_prefix_for(Principal.AGENT_ROUTER, conn_id=c)
     scope = kv_key_scope_for(Principal.AGENT_ROUTER)
-    ns = _ns()
     publish = (
         f"{ns}.agents.internal.*.*",  # forwards a turn to the sticky pod ({agent_id}.{pod_id})
         f"{ns}.agents.reregister_request.*.*",  # nudges a pod to re-register
-        str(Subjects.agent_turn_deadletter()),  # parks a turn that exhausted its redelivery budget
+        str(Subjects.agent_turn_deadletter(namespace=ns)),  # parks a turn that exhausted its redelivery budget
         # the agent's answer, an early ack or a routing error, to the turn's own reply subject; the
         # router refuses any reply subject but one token under ``agents.reply``, and so does this
         f"{ns}.agents.reply.*",  # one token: Subjects.agent_reply of a random hex token
-        str(Subjects.hub_jwks()),  # ``CachedHubJwksProvider``: verifies the hub's turn assertion
+        str(Subjects.hub_jwks(namespace=ns)),  # ``CachedHubJwksProvider``: verifies the hub's turn assertion
         CROSS_PLATFORM_CACHE_INVALIDATE,
     )
     subscribe = (
         f"{inbox}.>",
-        str(Subjects.agent_register()),
-        str(Subjects.agent_deregister()),
-        str(Subjects.agent_heartbeat_wildcard()),  # liveness monitor over every agent + pod
+        str(Subjects.agent_register(namespace=ns)),
+        str(Subjects.agent_deregister(namespace=ns)),
+        str(Subjects.agent_heartbeat_wildcard(namespace=ns)),  # liveness monitor over every agent + pod
         # NOT ``agents.turn.*``: the turn consumer is a JetStream PUSH consumer, which nats-py
         # delivers on a ``new_inbox()`` subject; the stream grant below is what it needs.
         f"{ns}.agents.complete.*",  # the per-turn completion signal it awaits before acking
         CROSS_PLATFORM_CACHE_INVALIDATE,
     )
     return PrincipalPermissions(
-        publish=(*publish, *_deadletters(subscribe, inbox=inbox)),
+        publish=(*publish, *_deadletters(subscribe, inbox=inbox, ns=ns)),
         subscribe=subscribe,
         allow_responses=True,  # answers the hub's route request
         inbox_prefix=inbox,
@@ -2706,6 +2742,7 @@ def _dataset_executor(
     coordination_buckets: Sequence[str] | None,
     agent_table_grants: Sequence[AgentTableGrant] | None,
     agent_bucket_grants: Sequence[AgentBucketGrant] | None,
+    ns: str,
 ) -> PrincipalPermissions:
     # D14's separate deployment of the hub image: it drains dataset build work, holds a KVLease for
     # the run it owns, and releases the admission slots the hub took.
@@ -2723,7 +2760,6 @@ def _dataset_executor(
     c = _require(conn_id, name="conn_id", principal=Principal.DATASET_EXECUTOR)
     inbox = inbox_prefix_for(Principal.DATASET_EXECUTOR, conn_id=c)
     scope = kv_key_scope_for(Principal.DATASET_EXECUTOR)
-    ns = _ns()
     # NO ``hub.usage.track``: the executor publishes no usage event, and never has.
     publish = (CROSS_PLATFORM_CACHE_INVALIDATE,)
     subscribe = (
@@ -2731,7 +2767,7 @@ def _dataset_executor(
         CROSS_PLATFORM_CACHE_INVALIDATE,
     )
     return PrincipalPermissions(
-        publish=(*publish, *_deadletters(subscribe, inbox=inbox)),
+        publish=(*publish, *_deadletters(subscribe, inbox=inbox, ns=ns)),
         subscribe=subscribe,
         allow_responses=True,
         inbox_prefix=inbox,

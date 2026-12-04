@@ -219,7 +219,9 @@ class TestARequestNeverWedges:
             def __init__(self) -> None:
                 self.requests = 0
 
-            async def request(self, subject: str, payload: bytes, timeout: float) -> _Msg:
+            async def request(
+                self, subject: str, payload: bytes, timeout: float, headers: dict[str, str] | None = None
+            ) -> _Msg:
                 self.requests += 1
                 if self.requests == 1:
                     await asyncio.Event().wait()

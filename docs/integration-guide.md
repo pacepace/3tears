@@ -122,6 +122,34 @@ Consequences:
 1. **Direct pool** -- the process holds DB credentials and you pass a connection pool.
    The pool is **duck-typed**: any object with `async` `.execute()` / `.fetch()` /
    `.fetchrow()` works; `asyncpg` pools satisfy this directly.
+
+   A pool that writes collections that follow write generations is built with 3tears'
+   connection class, so the process's writer ledger holds every write's start:
+   `connection_class=write_ledger_connection_class()`, or over
+   `session_settings_connection_class(search_path=...)` for a pool that restores its
+   `search_path` on release (both in `threetears.core.utils`). The ledger and the
+   settings tracker see every statement sent through the connection's own `execute`,
+   `executemany`, `fetch` family and `copy` family.
+
+   To learn a statement's parameter types from the database before binding them (a
+   json or jsonb column bound as a bare `$n`), describe it on the connection and run
+   it from there; never run asyncpg's `PreparedStatement`, which goes past both
+   trackers (and the pool's query loggers):
+
+   ```python
+   from threetears.core.utils import describe_statement
+
+   async with pool.acquire() as conn:
+       described = await describe_statement(conn, "INSERT INTO docs (id, doc) VALUES ($1, $2)")
+       json_positions = [n for n, kind in enumerate(described.parameter_types, 1) if kind.oid in (114, 3802)]
+       status = await described.execute("a", '{"n": 1}')   # also .fetch(*args) / .fetchrow(*args)
+   ```
+
+   The run calls the connection's own method with the same text, so it is tracked
+   exactly as `conn.execute(query, *args)` would be, inside a transaction or not, and
+   costs the same round trips (two with `statement_cache_size=0`; no named statement is
+   left on the server). It needs one of 3tears' connection classes; any other is
+   refused with `TypeError` before anything is sent.
 2. **Proxy (`NatsProxyL3Backend`)** -- the process has **no DB credentials**. It
    serializes SQL and sends it over NATS request/reply to a central broker that owns
    the real pool, on the subjects below. Use for sandboxed worker pods. **Note:** only
@@ -145,7 +173,7 @@ entries.
 | `l3.query` | every read and single write | one statement, its own transaction; replies rows or a row count, plus a write's `generations` |
 | `l3.batch` | `NatsProxyL3Backend.execute_batch` | several statements in one request, in one transaction when it asks for one |
 | `l3.tx.begin` / `execute` / `fetchrow` / `fetch` / `commit` / `rollback` | a transaction opened on the proxy (`transaction()`) | one explicit transaction the broker holds open across requests, by `tx_id` |
-| `l3.tx.copy` | `save_rows(..., copy=True)` inside a transaction | body `{correlation_id, identity_token, tx_id, table, columns, rows}`, each value encoded as a statement parameter (`transport_param`); insert-only `COPY` into the open transaction; a key already held fails it as `asyncpg.UniqueViolationError` |
+| `l3.tx.copy` | `save_rows(..., copy=True)` inside a transaction; `save_rows` and `save_arrow` upserts and versioned gone markers to a hub that announced `write_arrow` | body `{correlation_id, identity_token, tx_id, table, columns, rows}`, each value encoded as a statement parameter (`transport_param`); insert-only `COPY` into the open transaction; a key already held fails it as `asyncpg.UniqueViolationError`. To a hub whose `tx.begin` reply says `write_arrow: true`, the rows go as Arrow behind the same fields, and the envelope may name the statement they stand for: `on_conflict: "update"` with `conflict_columns` (the key) and `update_columns` (none: `DO NOTHING`) for an upsert, `append: true` for a versioned table's versions or gone markers. A bulk upsert (`SqlL3Backend.upsert_many`) is sent so whenever the hub announced it; handed no transaction, it opens one of its own around the batches (begin, each batch, commit; rolled back on a failure, so a failure lands none of the rows). A batch whose Arrow is past one request, an upsert's, a copy's, an append's or gone markers', is halved by the store until each piece fits (the connection answers `ArrowWriteDoorClosedError` with `past_budget`, nothing sent, to a hub with the door; JSON only to a hub without it). It sends the multi-row `INSERT` on `l3.tx.execute` only for a jsonb or vector column to a hub that did not announce `write_arrow_json_vector`, an update moving a row between tenants, a hub without the door, no pyarrow or one row whose Arrow alone is past one request, each counted `threetears_slow_path_total{site="sql.upsert_many_statement"}`; gone markers sent as the `INSERT` (a hub without the door, no pyarrow, a jsonb or vector key column to a hub without `write_arrow_json_vector`) are counted `sql.mark_gone_statement`. The JSON body never carries those fields. To a hub whose `tx.begin` reply also says `write_arrow_json_vector: true`, any of these Arrow writes (a copy, an append, an upsert, a delete) carries a table's jsonb and vector columns, each an Arrow `string` (never `large_string`, never in `json_columns`) holding the text the `INSERT` binds: jsonb `json.dumps(transport_param(encode_jsonb(v)), default=json_default)`, vector `encode_vector(v)`, an Arrow null where that is None; the hub casts it to the column's type. Such a copy or append is never sent as JSON (the hub refuses those columns there); one row of `copy_many` whose Arrow alone is past one request is sent as an `INSERT`, counted `sql.copy_many_statement` |
 | `l3.truncate` | `SchemaBackedCollection.reset()` (an operator's reset) | body `{correlation_id, identity_token, namespace, table, timeout_ms}`; `TRUNCATE` alone, outside any transaction, under the database's DDL lock, only for a declared table of the caller's own data space; replies as `l3.query` does |
 | `l3.load_files` | `SchemaBackedCollection.load_files()` | body `{correlation_id, identity_token, namespace, table, columns, constants, files: [{url, rows}], format: "parquet", rows_per_transaction, timeout_ms}`; the broker fetches each file and `COPY`s its rows into a declared table of the caller's own data space, committing every `rows_per_transaction` rows, outside any transaction; replies `{success, row_count, files: [{index, rows_loaded}]}` plus `generations`. It fetches only a presigned `https` URL (no user info, no port but 443, no fragment, no redirect followed) on an S3 host of the caller's export bucket, under the prefix of an export recorded for that caller, and refuses the whole request otherwise (`LoadingStore`'s docstring). One request's wait (`timeout_ms` per transaction) never passes `LOAD_FILES_MAX_WAIT_SECONDS`: `load_files()` sends a longer load as several requests of whole files, in order (`load_requests`), and the proxy refuses a request that would pass it |
 
@@ -195,6 +223,46 @@ Unless noted, these are exported from `threetears.core` (see §15).
   `Protocol`, so your own settings object can satisfy it without inheritance).
 - **Coordination** -- `KVLease` + `LeaseHandle` (NATS-backed distributed lock) for
   multi-pod mutual exclusion.
+- **Parked writes** (`threetears.core.coordination.parked_writes`) -- an extra write that
+  failed after a request's own commit is parked in NATS and done again until it lands (below).
+
+### Parked writes: an extra write that must not be lost
+
+Use it for a small write done after the request's own work is committed (an audit row, a
+refresh, an epoch bump, a cleanup), where the request answers "done" whether or not that
+write lands. Register each kind once at start with a `redo(key, payload)` that is safe to
+run twice and works from the data as it stands; park when the write fails:
+
+```python
+from threetears.core.coordination.lease import KVLease
+from threetears.core.coordination.parked_writes import ParkedWrites
+
+parked = ParkedWrites(nats_client, lease=KVLease(nats_client), replicas=3)
+
+
+async def refresh_digest(key: str, payload: bytes) -> None:
+    await rebuild_schema_digest(source_id=key)  # reads the source as it is now
+
+
+parked.register("schema-digest", refresh_digest)
+parked.register("audit-row", insert_audit_row_if_absent, records=True)  # key = the row's id, payload = the row
+await parked.start()  # declares <namespace>-parked-writes; raises ParkedWritesUnavailableError without it
+
+try:
+    await rebuild_schema_digest(source_id=source_id)
+except Exception:
+    await parked.park("schema-digest", source_id, b"")  # never raises; counted lost if it cannot park
+...
+await parked.stop()
+```
+
+One entry per kind and key, so a burst of failures parks once. One replica at a time works the
+entries; a busy failure (a `ResourceBusyError`, which a full pool's `PoolAcquireTimeoutError`
+and the datasource drivers' busy errors are) is never counted, and ten other failures
+move an entry to the stuck pile, which `stuck()`, `rerun(kind, key)` and `drop(kind, key)` read
+and settle. When the replica working them stops or loses its lease, another running replica
+takes the entries and the stuck pile over. The bucket is memory storage, 32 MiB, refusing a
+write past that bound.
 
 ---
 
@@ -270,28 +338,29 @@ point. CRUD is identical across all three -- only the wiring differs.
 ### 8.1 Minimal: L1 + L3 (single pod, no NATS)
 
 The smallest *correct* configuration: an in-memory L1 cache in front of a durable
-PostgreSQL L3. No NATS. This exact shape -- the `DataStore` dynamic path with a raw
-`asyncpg` pool and a `uuid` primary key -- round-trips end to end (covered by an
+PostgreSQL L3. No NATS. This exact shape -- the `DataStore` dynamic path with an
+`asyncpg` pool (the platform helper's, whose wait for a connection is bounded) and a `uuid` primary key -- round-trips end to end (covered by an
 asyncpg-backed integration test in `threetears.core`).
 
 ```python
 import asyncio
 import uuid
 
-import asyncpg
-
 from threetears.core import (
     CollectionRegistry, DataStore, DefaultCoreConfig,
     TableDef, ColumnDef, IndexDef,
 )
 from threetears.core.cache.sqlite import SQLiteBackend
+from threetears.core.utils.pg_pool_kwargs import create_pool_with_startup_timeout, get_pg_pool_kwargs
 
 
 async def main() -> None:
     # --- 1. Build the tier backends (you own these) ---
     l1 = SQLiteBackend(db_name="hello_world")               # L1: in-process, in-memory
-    pg_pool = await asyncpg.create_pool(                    # L3: durable source of truth
-        dsn="postgresql://user:pass@localhost:5432/appdb",
+    pg_pool = await create_pool_with_startup_timeout(       # L3: durable source of truth
+        "postgresql://user:pass@localhost:5432/appdb",
+        pool_name="appdb",
+        **get_pg_pool_kwargs(),
     )
 
     # --- 2. Configure the DI seam (no l2_client for single-pod) ---
@@ -662,8 +731,11 @@ id.
 - Inputs: a connection DSN (`postgresql://user:pass@host:5432/db`); the schema your app
   uses; enable the `vector` extension (`CREATE EXTENSION vector`) **only if** you use
   agent-memory.
-- App counterpart: `pool = await asyncpg.create_pool(dsn=DSN)` →
-  `registry.configure(l3_pool=pool)`.
+- App counterpart: `pool = await create_pool_with_startup_timeout(DSN, pool_name="l3", **get_pg_pool_kwargs())`
+  (`threetears.core.utils.pg_pool_kwargs`) → `registry.configure(l3_pool=pool)`. The helper retries a start that
+  meets a database still coming up, inside one budget, and its pool bounds every wait for a connection at 30 s
+  (`acquire_timeout=`): a full pool raises `PoolAcquireTimeoutError` (a `TimeoutError`), logs it at ERROR and counts it
+  in `threetears_pg_pool_acquire_timeouts_total{pool}`, where `asyncpg.create_pool`'s pool waits without end.
 
 **Step 2 -- Apply migrations once per schema. Required.**
 - Inputs: a single migration runner with your packages registered. Run it as **one**
@@ -802,6 +874,12 @@ from threetears.core.egress import (
 # Migrations (canonical runner)
 from threetears.core.data.migrations import (
     MigrationRunner, PackageMigrations, MigrationScope,
+)
+
+# A direct pool's connection classes, and a statement described before it runs (§3, "Three ways to reach L3")
+from threetears.core.utils import (
+    write_ledger_connection_class, session_settings_connection_class,
+    describe_statement, DescribedStatement,
 )
 
 # Tier backends

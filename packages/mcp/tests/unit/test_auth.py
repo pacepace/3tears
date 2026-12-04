@@ -795,3 +795,108 @@ class TestLocalGrantAuthorizerAdminLogging:
                 )
             finally:
                 await authz.stop()
+
+
+#: the grants a real deployment's cache holds at its largest, as the speed test seeds (test_multi_pod_rbac)
+_REAL_GRANTS = 20_000
+
+#: the grants changed by key after the fill: the check is counted on a map that has changed, not only on one built
+#: whole
+_CHANGED_GRANTS = 2_000
+
+
+def _counting_uuid(calls: list[str]) -> type[UUID]:
+    """a UUID type that records each hash and comparison made of it in ``calls``: what a grant check costs a key.
+
+    :param calls: where each call is recorded
+    :ptype calls: list[str]
+    :return: the type
+    :rtype: type[UUID]
+    """
+
+    class _Counted(UUID):
+        __slots__ = ()
+
+        def __hash__(self) -> int:
+            calls.append("hash")
+            return super().__hash__()
+
+        def __eq__(self, other: object) -> bool:
+            calls.append("eq")
+            return super().__eq__(other)
+
+        def __lt__(self, other: UUID) -> bool:
+            calls.append("lt")
+            return super().__lt__(other)
+
+        def __gt__(self, other: UUID) -> bool:
+            calls.append("gt")
+            return super().__gt__(other)
+
+        def __le__(self, other: UUID) -> bool:
+            calls.append("le")
+            return super().__le__(other)
+
+        def __ge__(self, other: UUID) -> bool:
+            calls.append("ge")
+            return super().__ge__(other)
+
+    return _Counted
+
+
+class TestAGrantCheckCostsAKeyNotTheGrants:
+    """allows() runs on EVERY request: what it costs must not grow with the grants held or how long they changed."""
+
+    @pytest.mark.asyncio
+    async def test_a_grant_check_at_20000_grants_reads_a_bounded_path(self) -> None:
+        """Flips if a check of a principal, its groups and its roles at 20,000 grants, 2,000 of them changed by key,
+        hashes the key more than once a lookup or compares it anywhere but where it is found: one hash finds its leaf
+        and the leaf's dict reuses it (a tuple keeps its hash, Python 3.14), one comparison confirms the hit. A sorted
+        map (B-tree) compares the key at every level: 304 calls for these two checks, and an ``in`` 2.75 us against
+        0.28 us at 20,000 grants (2026-12-03). Counted, not timed: the measured CPU numbers are in the why-comment at
+        the authorizer's maps. (The logged map before 0.96.6 walked a dict a chunk on the tuple's kept hash, which
+        this count cannot see; its growth is held by frozen_state's test_a_hashed_map_keeps_only_its_live_keys_*.)"""
+        rows = [_row(uuid4(), f"tool.{each % 50}") for each in range(_REAL_GRANTS)]
+        moved_to = uuid4()
+        changed = [row["grant_id"] for row in rows[:_CHANGED_GRANTS]]
+        kept = {grant_id for grant_id in changed[: _CHANGED_GRANTS // 2]}
+
+        async def _read(grant_id: UUID) -> dict[str, Any] | None:
+            # half the changed grants move to one principal, the other half are revoked
+            return _row(moved_to, "tool.moved", grant_id) if grant_id in kept else None
+
+        reader = AsyncMock(side_effect=_read)
+        authz, registry = await _build_started_authorizer(loader=AsyncMock(return_value=rows), reader=reader)
+        try:
+            for grant_id in changed:
+                _changed(registry, grant_id)
+            await _eventually(_awaited(reader, _CHANGED_GRANTS), "every changed grant read by key")
+            await asyncio.sleep(0)
+            calls: list[str] = []
+            counted = _counting_uuid(calls)
+            granted = rows[-1]
+            asker = Identity(
+                principal_type="user",
+                principal_id=counted(int=uuid4().int),
+                groups=frozenset(counted(int=uuid4().int) for _ in range(3)),
+                roles=frozenset({counted(int=granted["principal_id"].int)}),
+            )
+            calls.clear()
+            assert await authz.allows(asker, granted["permission"]) is True
+            assert await authz.allows(asker, "tool.none") is False
+            # 5 lookups a check (the principal, 3 groups, the role: the granted role is looked up last), each hashed
+            # once, and the one found compared once
+            assert len(calls) <= 10 + 1, f"{len(calls)} hashes and comparisons of the key for two checks: {calls}"
+            assert await authz.allows(Identity(principal_type="user", principal_id=moved_to), "tool.moved") is True
+            assert (
+                await authz.allows(Identity(principal_type="user", principal_id=rows[-2]["principal_id"]), "x") is False
+            )
+            revoked = rows[_CHANGED_GRANTS - 1]
+            assert (
+                await authz.allows(
+                    Identity(principal_type="user", principal_id=revoked["principal_id"]), revoked["permission"]
+                )
+                is False
+            )
+        finally:
+            await authz.stop()

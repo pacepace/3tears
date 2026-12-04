@@ -818,8 +818,8 @@ class Merged:
 
 
 class ReloadStale(LookupError):
-    """a per-scope reload staged under a table's rule that is not its rule now (the table crossed the size floor):
-    nothing is published, and the reload is read again."""
+    """a per-scope reload staged under a table's rule that is not its rule now (the table crossed the size floor).
+    No longer raised: such a reload is re-cut under the rule now; kept for callers that name it."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -3680,7 +3680,9 @@ def apply_job(context: JobContext, plan: ApplyPlan) -> _Outcome:
         rows += sum(change.rows.num_rows for change in settled.values())
         if plan.hooks is not None:
             applied = _applied_tables(plan, version, tables, files, settled, after, view, result)
+            began = time.monotonic()
             derived = _derived(plan.hooks.derive(applied))
+            hooked = time.monotonic()
             pages_derived = [(p.kind, p.table, p.rows) for p in derived.pages if p.table not in settled]
             replaced = frozenset(derived.whole) - frozenset(settled)
             if pages_derived or replaced:
@@ -3696,6 +3698,21 @@ def apply_job(context: JobContext, plan: ApplyPlan) -> _Outcome:
                 rows += sum(change.rows.num_rows for change in more.values())
             # held in the result for the let-go's own publish after this one, never a part of this version
             let_go = tuple((table, result.hold(gone)) for table, gone in _let_go_by_table(tables, derived.let_go))
+            # WHY (cobalt prod 2026-12-03): a whole newest-first step's apply ran ~60 s after its settle hooks returned
+            # and no line timed it; this one does, beside the hooks' own seconds
+            log.info(
+                "a change's derived pages applied after its settle hooks",
+                extra={
+                    "extra_data": {
+                        "version": version,
+                        "hooks_seconds": round(hooked - began, 3),
+                        "pages_seconds": round(time.monotonic() - hooked, 3),
+                        "pages": len(pages_derived),
+                        "page_rows": sum(page.num_rows for _kind, _table, page in pages_derived),
+                        "replaced": sorted(replaced),
+                    }
+                },
+            )
         due = _pack_due(tables, files, result)
     parts, staged = _settled_parts(base, view.swaps, result.parts)
     return _Outcome(
@@ -3824,13 +3841,49 @@ def _scope_part(part: str) -> str:
     return part if tier is None else tier[0]
 
 
+def _held_scope_keys(
+    files: Mapping[str, Any], table: str, rule: PartRule, schema: pa.Schema, scope: ReloadScope
+) -> pa.Table:
+    """the keys of every row ``files`` hold of ``table`` in ``scope``'s values, whatever shape the table is held in
+    (one part, a part a value or its tiers, packs): the parts named by the values read whole, a whole part or a pack
+    filtered by the scope column. No other part is read.
+
+    :param files: the version's files
+    :ptype files: Mapping[str, Any]
+    :param table: the table
+    :ptype table: str
+    :param rule: its rule now (its key)
+    :ptype rule: PartRule
+    :param schema: its columns
+    :ptype schema: pyarrow.Schema
+    :param scope: the reload's scope
+    :ptype scope: ReloadScope
+    :return: the keys, in the key's columns
+    :rtype: pyarrow.Table
+    """
+    asked = pa.array(sorted(scope.values), pa.string())
+    names = {part_name(value) for value in scope.values}
+    found: list[pa.Table] = []
+    for part, path in sorted(_parts_of(files, table).items()):
+        if part == WHOLE_PART or is_pack(part):
+            rows = _map(path, schema)
+            found.append(rows.filter(pc.is_in(pc.cast(rows[scope.column], pa.string()), value_set=asked)))
+        elif _scope_part(part) in names:
+            found.append(_map(path, schema))
+    key = list(rule.key)
+    if not found:
+        return schema.empty_table().select(key)
+    return pa.concat_tables([rows.select(key) for rows in found])
+
+
 def _reloaded(tables: _Tables, files: Mapping[str, Any], reloads: Sequence[Reloaded], result: _Result) -> _ReloadView:
     """``files`` with each reloaded table's staged parts in place (:class:`_ReloadView`): a whole reload's every held
     part out and its staged parts in; a per-scope reload of a split table its scope values' parts alike; a per-scope
     reload of a table held as one part a change applied first. A per-scope locator is the reload's over the
     version's, written into the result.
 
-    :raises ReloadStale: for a per-scope reload staged under a rule that is not the table's now
+    A per-scope reload staged under a rule that is not the table's now is re-cut under it, as a change.
+
     :raises ValueError: for a per-scope reload naming a scope column that is not its split table's
     """
     if not reloads:
@@ -3846,9 +3899,13 @@ def _reloaded(tables: _Tables, files: Mapping[str, Any], reloads: Sequence[Reloa
         located_name = f"{_LOCATED_PREFIX}{table}"
         packed_name = f"{_PACKED_PREFIX}{table}"
         if scope is not None and rule != reload.rule:
-            raise ReloadStale(
-                f"{table} is held by another rule than its reload was staged by; the reload is read again"
-            )
+            # staged under a rule the table no longer has (it crossed the tier floor meanwhile): its staged rows are
+            # re-cut under the rule now, applied as a change (the scope values' held rows deleted by key, the staged
+            # rows upserted), never thrown away. Why: this raised ReloadStale, and the reload was read again from the
+            # volume. The cost is the scope values' own held rows, read for their keys
+            pages.append((KEYS, table, _held_scope_keys(files, table, rule, schema, scope)))
+            pages.extend((ROWS, table, _map(Path(path), schema)) for _, path in sorted(reload.parts))
+            continue
         if scope is not None and not rule.split:
             if WHOLE_PART in held:
                 rows = _map(held[WHOLE_PART], schema)
@@ -4586,8 +4643,8 @@ class SharedCopyBackend:
         :ptype mark: int | None
         :return: what it published (its rows: the reload's and the changes')
         :rtype: Applied
-        :raises ReloadStale: for a per-scope reload staged under a rule that is not its table's now. Nothing is
-            published on any failure
+        :raises ValueError: as :func:`_reloaded`'s. Nothing is published on any failure; a per-scope reload staged under
+            a rule that is not its table's now is re-cut under it, never refused
         """
         with self._measured():
             self._unknown(pages, whole)

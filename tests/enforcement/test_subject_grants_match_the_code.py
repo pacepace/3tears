@@ -285,6 +285,8 @@ def _receivers() -> dict[str, str | dict[Principal, tuple[str, ...]]]:
         # a batched KV read's replies, on an inbox made for the one request and ended with it
         "packages/nats/src/threetears/nats/kv.py::NatsKvBucket._batch_get_latest.ask": _ON_THE_INBOX,
         "packages/core/src/threetears/core/collections/base.py::BaseCollection.watch_l2_write_generation": _ON_THE_INBOX,
+        # the parked-writes doorbell is followed through the KV key watch, on the inbox
+        "packages/core/src/threetears/core/coordination/parked_writes.py::ParkedWrites._watch": _ON_THE_INBOX,
         "packages/epoch/src/threetears/epoch/listener.py::EpochListener.subscribe": {
             # hub gateway/service.py:660, the catalog epoch; the hub's mcp.rbac listener is ungated
             Principal.GATEWAY: (str(Subjects.gateway_catalog_epoch()),),

@@ -5,6 +5,7 @@ Each takes the job's context first, as :class:`~threetears.core.shared_arrow.Sha
 
 from __future__ import annotations
 
+import gc
 import hashlib
 import os
 import subprocess
@@ -17,6 +18,7 @@ from typing import Any
 import pyarrow as pa
 import pyarrow.compute as pc
 
+from threetears.core import shared_arrow
 from threetears.core.shared_arrow import HandedTables, JobContext, MappedTables, MappedVersion, Parts
 
 #: how long a job waits on the test's signal file before it gives up
@@ -136,6 +138,87 @@ def read_on_signal(context: JobContext, table: str, column: str, signals: str) -
     (where / "started").touch()
     _wait_for(where / "go")
     return column_sum(context, table, column)
+
+
+def peaks_then_frees(context: JobContext, peak: int) -> int:
+    """a job whose worker's private memory reads ``peak`` until what it freed is handed back in place, and nothing
+    after: a worker that peaked past its bound and gave it back. The release's first step is a full collection of
+    Python's cycles, so the hand-back is seen through ``gc.callbacks``: the worker's automatic collection is off until
+    that collection starts, so only an explicit ``gc.collect()`` (the release's) ends the peak. The worker's
+    ``private_bytes`` is replaced in the worker, never the test's process.
+
+    :param peak: the private bytes read until the release
+    :ptype peak: int
+    :return: the worker's process id
+    :rtype: int
+    """
+    released: list[bool] = []
+    shared_arrow.private_bytes = lambda: 0 if released else peak
+
+    def collecting(phase: str, info: dict[str, int]) -> None:
+        if phase == "start" and info["generation"] == 2:
+            released.append(True)
+            gc.callbacks.remove(collecting)
+            gc.enable()
+
+    gc.disable()
+    gc.callbacks.append(collecting)
+    return os.getpid()
+
+
+def holds_past(context: JobContext, held: int) -> int:
+    """a job after which its worker reads ``held`` private bytes for ever, what it freed handed back or not: a worker
+    still past its pool's bound after the job, so its pool is replaced, while a fresh worker reads its own. The
+    worker's ``private_bytes`` is replaced in the worker, never the test's process.
+
+    :param held: the private bytes the worker reads from now on
+    :ptype held: int
+    :return: the worker's process id
+    :rtype: int
+    """
+    shared_arrow.private_bytes = lambda: held
+    return os.getpid()
+
+
+def notes_a_release(context: JobContext, signals: str) -> int:
+    """a job that notes (``released-<pid>`` in ``signals``) whether its worker's memory is released in place after it.
+
+    The release's first step is a full collection of Python's cycles (``shared_arrow._release_private``), so it is
+    seen through ``gc.callbacks``; the worker's automatic collection is off until a collection starts, so only an
+    explicit ``gc.collect()`` (the release's) writes the note.
+
+    :param signals: the test's signal directory
+    :ptype signals: str
+    :return: the worker's process id
+    :rtype: int
+    """
+    note = Path(signals) / f"released-{os.getpid()}"
+
+    def collecting(phase: str, info: dict[str, int]) -> None:
+        if phase == "start" and info["generation"] == 2:
+            note.touch()
+            gc.callbacks.remove(collecting)
+            gc.enable()
+
+    gc.disable()
+    gc.callbacks.append(collecting)
+    return os.getpid()
+
+
+def held_start(signals: str) -> None:
+    """a pool's initializer: note the worker started (``started-<pid>`` in ``signals``), then, once the test has made
+    ``hold``, keep the worker in its start until the test's ``let-start``: a generation whose start the test holds
+    (its own signal, apart from the ``go`` a job waits on).
+
+    :param signals: the test's signal directory
+    :ptype signals: str
+    :return: nothing
+    :rtype: None
+    """
+    where = Path(signals)
+    (where / f"started-{os.getpid()}").touch()
+    if (where / "hold").exists():
+        _wait_for(where / "let-start")
 
 
 def process_id(context: JobContext) -> int:
