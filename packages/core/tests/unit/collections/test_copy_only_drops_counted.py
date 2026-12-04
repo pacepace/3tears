@@ -113,7 +113,7 @@ async def _copy(world: _World, tmp_path: Path) -> AsyncIterator[tuple[SharedCopy
     store.publish("c-0", {LSF: Parts(schema=SCHEMAS[LSF], parts={})})
     backend = SharedCopyBackend(store, {LSF: SCHEMAS[LSF]}, {LSF: RULES[LSF]})
     stages = SharedCopyStages(backend)
-    queries = CopyQueries(store, workers=1)
+    queries = CopyQueries(store, rules=lambda: backend.rules, workers=1)
     registry = CollectionRegistry()
     registry.follow_generation(LSF)
     follower = CopyFollower(

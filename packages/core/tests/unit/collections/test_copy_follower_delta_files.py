@@ -62,6 +62,7 @@ import threetears.core.collections.copy_key_work as copy_key_work  # noqa: E402
 import threetears.core.collections.delta_files as delta_files  # noqa: E402
 from threetears.core.collections.change_notes import NotedKeysPage  # noqa: E402
 from threetears.core.collections.copy_follower import CopyFollower, FollowedTable, PartialStamp  # noqa: E402
+from threetears.core.collections.copy_parts import PartRule  # noqa: E402
 from threetears.core.testing.published_copy import PublishedCopy  # noqa: E402
 from threetears.core.collections.delta_files import TableDelta, read_delta_file_keys, write_delta_file  # noqa: E402
 from threetears.core.collections.delta_recreate import DeltaRecreator  # noqa: E402
@@ -379,7 +380,8 @@ def _world(
     registry = CollectionRegistry() if registry is None else registry
     registry.follow_generation(_TABLE)
     registry.set_noted_keys_reader(notes)
-    published = PublishedCopy(backend)
+    # the copy holds the table by the follower's key, as a pod's copy does (the DuckDB's primary key may differ)
+    published = PublishedCopy(backend, rules={_TABLE: PartRule(_TABLE, key)})
     follower = CopyFollower(
         registry,
         [FollowedTable(name=_TABLE, key=key, columns=_COLUMNS, scope=("state", "state:"), delta_files=delta_files)],

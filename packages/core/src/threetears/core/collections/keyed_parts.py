@@ -1,8 +1,9 @@
 """A copied table's rows of a few asked keys, read from the parts that hold them alone, each searched by key.
 
 **Why** (the reports browser's delta, 2026-12-02). A data change moves a handful of keys, and the pages they show must
-look them up in a night-size copy. :meth:`~threetears.core.collections.copy_queries.CopyQueries.lookup` hashes every
-row of every part (``arrow_keys.rows_found``): 5 keys at 1M rows read 1M. The copy's apply by key
+look them up in a night-size copy. :meth:`~threetears.core.collections.copy_queries.CopyQueries.lookup` hashed every
+row of every part (``arrow_keys.rows_found``): 5 keys at 1M rows read 1M (it reads here since 2026-12-03: 1 part
+mapped, 234 key values compared). The copy's apply by key
 (``arrow_keys.rows_named``) hashes every row of the part a key lands in: ~19,600 rows of one state's part for 5 keys.
 Here each key's part is named from the key itself (``copy_parts.parts_of_keys``; a per-run table's tier by the key's
 run, ``copy_parts.tier_of``; a packed scope's pack by the packs index; a table keyed without its scope column by

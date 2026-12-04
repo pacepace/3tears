@@ -90,10 +90,11 @@ def store(tmp_path: Path) -> SharedArrowStore:
 @pytest.fixture
 async def reads(store: SharedArrowStore) -> AsyncIterator[QueriedReads]:
     tables = [_table(name) for name in _TABLES]
+    rules = {table.name: PartRule(table.name, tuple(table.key)) for table in tables}
     backend = SharedCopyBackend(
         store,
         {name: rows.schema for name, rows in _ROWS.items()},
-        {table.name: PartRule(table.name, tuple(table.key)) for table in tables},
+        rules,
         canonical=canonical_keys(tables),
         instants={"snapshots": {"taken_at"}},
     )
@@ -101,7 +102,7 @@ async def reads(store: SharedArrowStore) -> AsyncIterator[QueriedReads]:
         await backend.apply([ChangePage(ROWS, name, rows) for name, rows in _ROWS.items()], mark=1)
     finally:
         await backend.close()
-    pool = CopyQueries(store, workers=1)
+    pool = CopyQueries(store, rules=rules, workers=1)
     try:
         yield QueriedReads(pool)
     finally:

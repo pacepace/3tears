@@ -6,6 +6,30 @@ packages (bumped in lock-step).
 
 ## Unreleased
 
+### core: a copy lookup is the copy's keyed read; the whole-table hash is gone
+
+**Changed** (breaking): `CopyQueries.lookup` reads by the copy's keyed read (`shared_copy.keyed_version_rows`; a
+leading slice of the key, `keyed_version_prefix_rows`) in its query worker: the asked keys' parts alone mapped, each
+searched by binary search. The hash of every row of the table (`arrow_keys.rows_found` over the version's table) is
+removed, with no fallback.
+
+- Measured, counted (`test_copy_lookup_change_cost`): 5 keys in a table of 1,000,000 rows in 51 parts probed
+  1,000,000 rows and mapped every part; now 1 part mapped and 234 key values compared (5 keys in 5 scopes: 5 parts,
+  231). 5 prefixes of the key's first two columns: 1 part, 332 values, their 21 rows.
+- Same signature, answer, row order (a part's rows in key order, parts in name order), `casts`, absent and duplicate
+  keys (each row once), pinned `version`, `reader` and `timeout`. `QueryAnswer.counts` (new, None for a query) says
+  what a lookup's read cost.
+- A table the keyed read cannot answer is refused with its typed error: `UnruledTableError` (a `LookupError`, new) for
+  a table the pool has no rule for; `keyed_parts.MisshapenTableError` for a table not in its rule's shape;
+  `arrow_keys.PartNotInKeyOrderError` for a part not marked in key order; `arrow_keys.KeyPrefixError` for key columns
+  that are neither the table's key nor a leading slice of it.
+- Tests: `testing.published_copy.PublishedCopy` now publishes every table with a primary key in key-ordered parts by a
+  default whole-table rule by its primary key, and `publish_in_parts` (new) publishes a fixture's tables so.
+
+**Consumers (reports) MUST pass `rules=`:** `CopyQueries(store, rules=...)` is a required keyword, so an old call
+fails at construction, never at the first lookup. Pass the copy backend's rules as a function, since the backend
+replaces them whole when it re-cuts a table: `CopyQueries(backend.store, rules=lambda: backend.rules)`.
+
 ### core: a copy's let-go count includes the rows a writer's copy-only drops removed
 
 **Changed** (the owner's ruling of 2026-12-03: "rows let go" means every row the copy let go, whichever mechanism did

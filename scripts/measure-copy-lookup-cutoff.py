@@ -40,11 +40,14 @@ import pyarrow.compute as pc
 import pyarrow.ipc as ipc
 
 from threetears.core.arrow_keys import rows_named
+from threetears.core.collections.copy_parts import PartRule
 from threetears.core.collections.copy_queries import CopyQueries
-from threetears.core.shared_arrow import Parts, SharedArrowStore, version_files
+from threetears.core.shared_arrow import SharedArrowStore, version_files
+from threetears.core.testing.published_copy import publish_in_parts
 
 _STATES: Final = pa.array([f"S{i:02d}" for i in range(51)], pa.string())
 _KEY: Final = ("state", "office_key", "candidate_id")
+_RULE: Final = PartRule("results", _KEY, scope_column="state")
 _COUNTS: Final = (1, 10, 100, 1_000, 10_000, 100_000)
 _RUNS: Final = 9
 _INLINE_WALL_BAR: Final = 0.002
@@ -65,13 +68,9 @@ def _rows(count: int) -> pa.Table:
 
 
 def _published(store: SharedArrowStore, rows: pa.Table) -> None:
-    order = pc.sort_indices(rows["state"])
-    ordered = rows.take(order)
-    parts = {}
-    for state in _STATES.to_pylist():
-        mask = pc.equal(ordered["state"], state)
-        parts[state] = ordered.filter(mask)
-    store.publish("c-0", {"results": Parts(rows.schema, parts)})
+    # a part a state, each in key order and saying so, as the copy's backend cuts it: the worker's lookup is the
+    # copy's keyed read since 2026-12-03, and refuses parts not in key order
+    publish_in_parts(store, "c-0", {"results": rows}, {"results": _RULE})
 
 
 def _inline_lookup(
@@ -138,7 +137,7 @@ async def main(count: int) -> None:
     with tempfile.TemporaryDirectory() as root:
         store = SharedArrowStore(Path(root) / "shm", max_bytes=8 << 30)
         await asyncio.to_thread(_published, store, rows)
-        queries = CopyQueries(store, workers=1)
+        queries = CopyQueries(store, rules={"results": _RULE}, workers=1)
         try:
             warm = rows.slice(0, 10).select(list(_KEY))
             await (await queries.lookup("results", warm, _KEY)).aclose()

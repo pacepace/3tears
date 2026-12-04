@@ -40,9 +40,11 @@ queries to one crash. Here a death fails only the query that worker ran (:class:
 alone is replaced for its next query; the queries its siblings run answer as if nothing happened. A query is never
 given again: its caller decides, since a query that killed one worker would kill the next.
 
-**Keyed lookups** (:meth:`CopyQueries.lookup`) find a table's rows by key in Arrow's hash kernels
-(``arrow_keys.rows_named``), never DuckDB, never a Python object a key, in a query worker like any query, whatever
-the count of keys (why there is no inline path: :meth:`CopyQueries.lookup`).
+**Keyed lookups** (:meth:`CopyQueries.lookup`) find a table's rows by the copy's keyed read
+(``shared_copy.keyed_version_rows``; by a leading slice of the key, ``keyed_version_prefix_rows``): the asked keys'
+parts alone mapped, each searched by binary search, by the table's rule (the pool's ``rules``), never DuckDB, never a
+hash of the table, never a Python object a key, in a query worker like any query, whatever the count of keys (why
+there is no inline path: :meth:`CopyQueries.lookup`).
 
 **A job** (:meth:`CopyQueries.run_job`) is a module-level function given at the call, run in a worker over the version
 as a declared query is (the connection and its arguments), answering a table: what the copy follower runs over the
@@ -78,8 +80,14 @@ from typing import Any, Final
 import pyarrow as pa
 import pyarrow.ipc as ipc
 
-from threetears.core.arrow_keys import rows_found
-from threetears.core.collections.shared_copy import INDEX_PREFIXES, MARK_TABLE
+from threetears.core.collections.copy_parts import PartRule
+from threetears.core.collections.keyed_parts import KeyedCounts
+from threetears.core.collections.shared_copy import (
+    INDEX_PREFIXES,
+    MARK_TABLE,
+    keyed_version_prefix_rows,
+    keyed_version_rows,
+)
 from threetears.core.config import DEFAULT_COPY_QUERY_TIMEOUT_SECONDS
 from threetears.core.frozen_state import EMPTY, frozen
 from threetears.core.shared_arrow import (
@@ -91,6 +99,7 @@ from threetears.core.shared_arrow import (
     version_files,
 )
 from threetears.core.utils.cpu_quota import bound_native_threads, effective_cpu_count
+from threetears.interfaces.errors import PicklesWhole
 from threetears.observe import contain, get_logger
 
 __all__ = [
@@ -101,6 +110,7 @@ __all__ = [
     "QueryStatus",
     "QueryTimeout",
     "QueryWorkerDied",
+    "UnruledTableError",
     "query_workers",
 ]
 
@@ -212,6 +222,22 @@ class QueryWorkerDied(RuntimeError):
     again."""
 
 
+class UnruledTableError(PicklesWhole, LookupError):
+    """a lookup of a table the pool has no rule for (``CopyQueries(rules=)``): a lookup is the copy's keyed read,
+    which finds a key's part by the table's rule, so a table without one cannot be read by key and is refused, never
+    hashed whole.
+
+    :ivar table: the table
+    """
+
+    def __init__(self, table: str) -> None:
+        super().__init__(
+            f"the copy's query pool has no rule for table {table!r}, so it holds no table {table!r} it can read by "
+            "key: give the pool the copy's rules (CopyQueries(rules=), the backend's SharedCopyBackend.rules)"
+        )
+        self.table = table
+
+
 def query_workers(cpus: int | None = None, *, held_back: int = _HELD_BACK_CPUS) -> int:
     """the query workers a pod runs: its CPU allowance less what the rest of it holds (:data:`_HELD_BACK_CPUS`), at
     least one.
@@ -301,15 +327,31 @@ class _Query:
     :ivar declared: the declared query's function; None for SQL
     :ivar binds: the scalar binds
     :ivar prepare: the copy's prepare hook; None for none
-    :ivar lookup: a keyed lookup's table, key columns and each key column's SQL type (``(column, type)`` pairs:
-        :func:`~threetears.core.arrow_keys.rows_found`); its keys handed as :data:`_KEYS`. None for a query
+    :ivar lookup: a keyed lookup (:class:`_Lookup`); its keys handed as :data:`_KEYS`. None for a query
     """
 
     sql: str | None
     declared: Callable[[Any, Sequence[Any]], Any] | None
     binds: tuple[Any, ...]
     prepare: Callable[[Any], object] | None
-    lookup: tuple[str, tuple[str, ...], tuple[tuple[str, str], ...]] | None = None
+    lookup: _Lookup | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class _Lookup:
+    """a keyed lookup as its worker is given it (pickled: a few names, never a key).
+
+    :ivar root: the store's directory
+    :ivar rule: the table's rule
+    :ivar prefix: whether the keys are a leading slice of the key (``shared_copy.keyed_version_prefix_rows``), else
+        the whole key (``shared_copy.keyed_version_rows``)
+    :ivar casts: each key column's SQL type, ``(column, type)`` pairs, for a column held as text compared by value
+    """
+
+    root: str
+    rule: PartRule
+    prefix: bool
+    casts: tuple[tuple[str, str], ...]
 
 
 def _connected(context: JobContext, threads: int, prepare: Callable[[Any], object] | None) -> Any:
@@ -401,43 +443,53 @@ def _write_answer(context: JobContext, batches: pa.RecordBatchReader) -> int:
     return rows
 
 
-def _lookup_in_worker(
-    context: JobContext, table: str, key: Sequence[str], casts: Sequence[tuple[str, str]] = ()
-) -> int:
-    """a keyed lookup in its worker: the version's table probed by the handed keys (each key column compared as
-    :func:`~threetears.core.arrow_keys.rows_found` compares it), the rows found written as the answer.
+def _lookup_in_worker(context: JobContext, lookup: _Lookup, version: str) -> tuple[int, KeyedCounts]:
+    """a keyed lookup in its worker: the copy's keyed read of the handed keys over the version (the keys' parts alone
+    mapped, each searched by binary search; for a leading slice of the key, each group's run), the rows found written
+    as the answer.
 
-    :param context: the job's context
+    :param context: the job's context: the handed keys, the result slot (no version mapped: the read maps its parts)
     :ptype context: JobContext
-    :param table: the table
-    :ptype table: str
-    :param key: the key's columns
-    :ptype key: Sequence[str]
-    :param casts: each key column's SQL type, ``(column, type)`` pairs
-    :ptype casts: Sequence[tuple[str, str]]
-    :return: the rows found
-    :rtype: int
-    :raises LookupError: when the version holds no such table
+    :param lookup: the lookup
+    :ptype lookup: _Lookup
+    :param version: the version, leased by the caller
+    :ptype version: str
+    :return: the rows found, and what the read cost
+    :rtype: tuple[int, KeyedCounts]
+    :raises LookupError: when the version holds no such table in parts
+    :raises MisshapenTableError: for a table not in the shape its rule names (``keyed_parts``)
+    :raises PartNotInKeyOrderError: for a part that does not say it is in key order (``arrow_keys``)
+    :raises KeyPrefixError: for keys that are no leading slice of the table's key (``arrow_keys``)
     """
-    if context.version is None or context.tables is None:
-        raise ValueError("a copy lookup reads a version and is handed its keys")
-    rows = context.version.tables.get(table)
-    if rows is None:
-        raise LookupError(f"the copy's version {context.version.name} holds no table {table!r}")
-    return _write_answer(context, _batches(rows_found(rows, context.tables.tables[_KEYS], key, dict(casts))))
+    if context.tables is None:
+        raise ValueError("a copy lookup is handed its keys")
+    keys = context.tables.tables[_KEYS]
+    casts = dict(lookup.casts)
+    if lookup.prefix:
+        ranged = keyed_version_prefix_rows(lookup.root, version, lookup.rule, keys, casts=casts)
+        rows, counts = ranged.rows, ranged.counts
+    else:
+        exact = keyed_version_rows(lookup.root, version, lookup.rule, keys, casts=casts)
+        rows, counts = exact.rows, exact.counts
+    return _write_answer(context, _batches(rows)), counts
 
 
-def query_job(context: JobContext, ticket: int, query: _Query) -> tuple[int, int]:
-    """a query in its worker: DuckDB over the leased version, the answer written into the result slot as Arrow.
+def query_job(
+    context: JobContext, ticket: int, query: _Query, version: str | None = None
+) -> tuple[int, int, KeyedCounts | None]:
+    """a query in its worker: DuckDB over the leased version, the answer written into the result slot as Arrow; a
+    keyed lookup by the copy's keyed read.
 
-    :param context: the job's context: the version, the handed tables, the result slot
+    :param context: the job's context: the version (a query's; none for a lookup), the handed tables, the result slot
     :ptype context: JobContext
     :param ticket: the query's ticket on the cancel board
     :ptype ticket: int
     :param query: the query
     :ptype query: _Query
-    :return: the rows answered and this worker's pid
-    :rtype: tuple[int, int]
+    :param version: the version a lookup reads, leased by the caller; None for a query (its version is mapped)
+    :ptype version: str | None
+    :return: the rows answered, this worker's pid, and what a lookup's read cost (None for a query)
+    :rtype: tuple[int, int, KeyedCounts | None]
     :raises _QueryStopped: when its caller stopped it, before it started or while it ran
     """
     setup = _SETUP
@@ -446,7 +498,10 @@ def query_job(context: JobContext, ticket: int, query: _Query) -> tuple[int, int
     if _cancelled(setup.board, ticket):
         raise _QueryStopped("the query was stopped before it started: its caller cancelled it or its timeout passed")
     if query.lookup is not None:
-        return _lookup_in_worker(context, *query.lookup), os.getpid()
+        if version is None:
+            raise ValueError("a copy lookup names the version it reads")
+        found, counts = _lookup_in_worker(context, query.lookup, version)
+        return found, os.getpid(), counts
     connection = _connected(context, setup.threads, query.prepare)
     done = threading.Event()
     watcher = threading.Thread(
@@ -468,7 +523,7 @@ def query_job(context: JobContext, ticket: int, query: _Query) -> tuple[int, int
         done.set()
         watcher.join()
         connection.close()
-    return rows, os.getpid()
+    return rows, os.getpid(), None
 
 
 class QueryAnswer:
@@ -480,12 +535,22 @@ class QueryAnswer:
     :ivar table: the rows
     :ivar version: the version the query read
     :ivar worker: the pid of the worker that answered
+    :ivar counts: what a lookup's keyed read cost (parts mapped, key values compared, rows taken), counted in its
+        worker; None for a query
     """
 
-    def __init__(self, table: pa.Table, version: str, worker: int, segment: MappedSegment | None) -> None:
+    def __init__(
+        self,
+        table: pa.Table,
+        version: str,
+        worker: int,
+        segment: MappedSegment | None,
+        counts: KeyedCounts | None = None,
+    ) -> None:
         self.table = table
         self.version = version
         self.worker = worker
+        self.counts = counts
         self._segment = segment
 
     def close(self) -> None:
@@ -711,6 +776,13 @@ class CopyQueries:
 
     :param store: the store the copy's versions are published in (``SharedCopyBackend.store``)
     :ptype store: SharedArrowStore
+    :param rules: each table's parts, by which :meth:`lookup` reads it by key: the copy's backend's
+        (``SharedCopyBackend.rules``). Required, so a pool made without them fails here, never at its first lookup.
+        A mapping is held as given (frozen); a function is asked at each lookup for the rules then. **The copy's rules
+        change over its life** (a per-run table crossing the tier floor is cut in tiers, ``SharedCopyBackend.
+        use_rules``): the backend replaces its rules whole, never mutates them, so a pod gives the function reading
+        them (``rules=lambda: backend.rules``) and each lookup takes the backend's current value, one object, whole
+    :ptype rules: Mapping[str, PartRule] | Callable[[], Mapping[str, PartRule]]
     :param workers: the worker processes; None for :func:`query_workers`
     :ptype workers: int | None
     :param prepare: run on each query's connection after its tables are views: a module-level function taking the
@@ -738,6 +810,7 @@ class CopyQueries:
         self,
         store: SharedArrowStore,
         *,
+        rules: Mapping[str, PartRule] | Callable[[], Mapping[str, PartRule]],
         workers: int | None = None,
         prepare: Callable[[Any], object] | None = None,
         declared: Mapping[str, Callable[[Any, Sequence[Any]], Any]] = EMPTY,
@@ -755,6 +828,10 @@ class CopyQueries:
         for name, function in declared.items():
             _picklable(f"the declared query {name!r}", function)
         self._store = store
+        #: the tables' rules (frozen), or the function asked for the copy's current ones at each lookup
+        self._rules: Mapping[str, PartRule] | Callable[[], Mapping[str, PartRule]] = (
+            rules if callable(rules) else frozen(rules)
+        )
         self._workers = count
         self._prepare = prepare
         self._declared = frozen(declared)
@@ -933,11 +1010,15 @@ class CopyQueries:
                     asked = True
                     worker = await self._taken(taking)
                     try:
+                        # a lookup maps the parts its keys name itself (the version leased here), never the
+                        # version's every file; a query reads the version mapped
+                        keyed = query.lookup is not None
                         answered = await self._pools[worker].run(
                             query_job,
                             ticket,
                             query,
-                            read=lease.version.name,
+                            lease.version.name if keyed else None,
+                            read=False if keyed else lease.version.name,
                             tables=tables,
                             result_pieces=_ANSWER_PIECE_BYTES,
                         )
@@ -978,11 +1059,13 @@ class CopyQueries:
                     before.add_done_callback(lambda _: _pass_on(baton))
         return self._mapped(answered.value, answered.segment, lease.version.name)
 
-    def _mapped(self, value: tuple[int, int], segment: MappedSegment | None, version: str) -> QueryAnswer:
+    def _mapped(
+        self, value: tuple[int, int, KeyedCounts | None], segment: MappedSegment | None, version: str
+    ) -> QueryAnswer:
         """the answer the worker wrote, its files' tables side by side (no buffer copied).
 
-        :param value: the job's rows and pid
-        :ptype value: tuple[int, int]
+        :param value: the job's rows, its pid, and what a lookup's read cost
+        :ptype value: tuple[int, int, KeyedCounts | None]
         :param segment: the answer's files, mapped
         :ptype segment: MappedSegment | None
         :param version: the version read
@@ -994,9 +1077,9 @@ class CopyQueries:
             raise RuntimeError("a copy query's worker wrote no answer")
         files = sorted(name for name in segment.tables if name.startswith(_ANSWER))
         table = pa.concat_tables([segment.tables[name] for name in files])
-        _, worker = value
+        _, worker, counts = value
         self._answered += 1
-        return QueryAnswer(table, version, worker, segment)
+        return QueryAnswer(table, version, worker, segment, counts)
 
     def _stop(self, ticket: int, asked: bool) -> None:
         """mark a query its caller stopped on the cancel board: its worker interrupts it, or refuses it at its start.
@@ -1127,27 +1210,44 @@ class CopyQueries:
         reader: bool = True,
         casts: Mapping[str, str] = EMPTY,
     ) -> QueryAnswer:
-        """the rows of ``table`` whose key ``keys`` names, by Arrow's hash kernels, in a query worker, however few the
-        keys.
+        """the rows of ``table`` whose key ``keys`` names, by the copy's keyed read, in a query worker, however few
+        the keys: its work is the keys', never the table's.
+
+        **The read.** ``key`` the table's whole key (any column order): each key's part named by the table's rule
+        (its scope's part, a packed scope's pack, a per-run table's tier, a table keyed without its scope column
+        through its locator) and only those parts mapped, each searched by binary search
+        (``shared_copy.keyed_version_rows``), about ``ceil(log2(part rows)) + 1`` probes a key a part. ``key`` a
+        leading slice of the table's key (the follower's prefix reads): every row whose key starts with an asked
+        prefix, each group found at both ends of its run in the parts that can hold it
+        (``shared_copy.keyed_version_prefix_rows``). Each row found once, a key or a prefix asked twice included
+        (distinct prefixes of one width are disjoint runs). :attr:`QueryAnswer.counts` says what the read cost.
+
+        **Why** (2026-12-03). The lookup hashed every row of the table (``arrow_keys.rows_found`` over the whole
+        version's table): 5 keys at 1,000,000 rows in 51 parts probed 1,000,000 rows and mapped every part, whatever
+        the keys. Now 5 keys in one scope map that scope's part alone and compare 234 key values (the binary
+        search's bound for 3 key columns over ~19,600 rows is 240); 5 keys in 5 scopes map those 5 parts and compare
+        231; 5 prefixes of the key's first two columns map 1 part and compare 332 for their 21 rows
+        (``test_copy_lookup_change_cost``, 2026-12-03, counted).
+        There is no hash path left: a table the keyed read cannot answer is refused, never read whole.
 
         Each key column is compared as the copy holds it, the asked keys cast to its type there; one the copy holds as
         text though its type is not (a ``NUMERIC``, a UUID, an instant: ``schema_backed.rail_text``) is compared by
         value when ``casts`` names its SQL type (``FollowedTable.key_cast``), the asked keys spelled in the worker as
-        the copy stores that column (:func:`_compared`; the copy's backend keeps it so, ``canonical`` and ``instants``):
-        a key spelled ``1.50`` finds the row a change wrote as ``1.5`` or ``1.50``.
+        the copy stores that column (``arrow_keys._compared``; the copy's backend keeps it so, ``canonical`` and
+        ``instants``): a key spelled ``1.50`` finds the row a change wrote as ``1.5`` or ``1.50``.
 
         Why no inline path (Pace, 2026-11-25): a lookup in the serving process lost to the worker's round trip at every
         key count and table size measured (``scripts/measure-copy-lookup-cutoff.py``, 2026-11-25, macOS arm64, CPU ms
         of the serving process, a table in 51 state parts): inline 18.5 / 24.9 / 55.4 at one key for 20k / 200k / 2M
-        rows, against a round trip of 8.6 / 9.2 / 11.3, flat in the keys (9.9 to 13.4 at 10k keys). Mapping the part
-        files and probing every row is the table's cost, not the lookup's; inline could win only over a small table
-        kept mapped between lookups, which is not built.
+        rows, against a round trip of 8.6 / 9.2 / 11.3, flat in the keys (9.9 to 13.4 at 10k keys). Those inline
+        numbers were the hash path's, mapping the part files and probing every row; the keyed read is the keys' cost,
+        but it is still CPU, which never runs in the serving process, so the lookup stays in a worker.
 
         :param table: the table
         :ptype table: str
         :param keys: the keys (``key``'s columns; others are not read)
         :ptype keys: pa.Table
-        :param key: the key's columns
+        :param key: the key's columns: the table's whole key, or a leading slice of it
         :ptype key: Sequence[str]
         :param version: the version read; None for the one current now
         :ptype version: str | None
@@ -1155,20 +1255,32 @@ class CopyQueries:
         :ptype timeout: float | None
         :param reader: as :meth:`run`
         :ptype reader: bool
-        :param casts: key column -> its SQL type, for the columns compared by value (:func:`_compared`); a column
-            not named is compared as the copy holds it
+        :param casts: key column -> its SQL type, for the columns compared by value (``arrow_keys._compared``); a
+            column not named is compared as the copy holds it
         :ptype casts: Mapping[str, str]
-        :return: the rows found, in their order in each part; the caller closes it
+        :return: the rows found, in their order in each part (a part's in key order, parts in name order); the caller
+            closes it
         :rtype: QueryAnswer
-        :raises LookupError: when nothing is published, the version named is gone, or it holds no such table
+        :raises LookupError: when nothing is published, the version named is gone, or it holds no such table in parts
+        :raises UnruledTableError: for a table the pool has no rule for (a ``LookupError``)
         :raises KeyError: for a key column ``keys`` lacks
+        :raises keyed_parts.MisshapenTableError: for a table not in the shape its rule names
+        :raises arrow_keys.PartNotInKeyOrderError: for a part that does not say it is in key order
+        :raises arrow_keys.KeyPrefixError: for ``key`` neither the table's key nor a leading slice of it
         """
         missing = sorted(set(key) - set(keys.column_names))
         if missing:
             raise KeyError(f"a lookup's keys lack its key columns: {missing}")
+        rule = (self._rules() if callable(self._rules) else self._rules).get(table)
+        if rule is None:
+            raise UnruledTableError(table)
         named = keys.select(list(key))
         compared = tuple((column, casts[column]) for column in key if column in casts)
-        query = _Query(sql=None, declared=None, binds=(), prepare=None, lookup=(table, tuple(key), compared))
+        # the whole key (in any order) is an exact read; anything else is read as a prefix, which refuses a column
+        # set that is no leading slice of the key (arrow_keys.KeyPrefixError)
+        prefix = sorted(key) != sorted(rule.key)
+        lookup = _Lookup(root=str(self._store.root), rule=rule, prefix=prefix, casts=compared)
+        query = _Query(sql=None, declared=None, binds=(), prepare=None, lookup=lookup)
         return await self._answer(query, {_KEYS: named}, version, timeout, reader, True)
 
     async def close(self) -> None:

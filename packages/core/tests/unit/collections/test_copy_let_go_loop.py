@@ -148,7 +148,9 @@ async def copy(tmp_path: Path) -> AsyncIterator[tuple[SharedArrowStore, SharedCo
     # the small scopes packed as the contract's shape names (decision 2b): a copy packs only when asked since
     # packing became opt-in (Pace, 2026-11-29), so this one asks
     backend = SharedCopyBackend(store, {"results": _SCHEMA}, {"results": _RULE}, pack_below=TEST_PACK_BELOW_BYTES)
-    queries = CopyQueries(store, workers=WORKERS, max_waiting=SCOPE_ANSWERS + BIG_ANSWERS + LOOKUPS)
+    queries = CopyQueries(
+        store, rules=lambda: backend.rules, workers=WORKERS, max_waiting=SCOPE_ANSWERS + BIG_ANSWERS + LOOKUPS
+    )
     try:
         yield store, backend, queries
     finally:

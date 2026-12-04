@@ -55,6 +55,7 @@ from threetears.core.collections.copy_key_work import INLINE_KEYS  # noqa: E402
 from packages.core.tests.copy_workers_support import COPY_WORKERS as _WORKERS  # noqa: E402
 from packages.core.tests.unit.collections import copy_query_jobs  # noqa: E402
 from threetears.core.process_workers import ProcessWorkers  # noqa: E402
+from threetears.core.collections.copy_parts import PartRule  # noqa: E402
 from threetears.core.collections.copy_follower import (  # noqa: E402
     FAILING_AFTER,
     WHOLE_READ_WHYS,
@@ -2273,7 +2274,8 @@ async def test_a_key_whose_row_is_of_a_held_scope_is_read_once_across_the_write(
     backend.initialize(_metadata())
     registry = CollectionRegistry()
     registry.follow_generation(_TABLE)
-    published = PublishedCopy(backend)
+    # the copy holds the table by the follower's key, as a pod's copy does (the DuckDB's primary key is wider)
+    published = PublishedCopy(backend, rules={_TABLE: PartRule(_TABLE, ("geo_id",))})
     follower = CopyFollower(
         registry,
         [FollowedTable(name=_TABLE, key=("geo_id",), columns=_COLUMNS, scope=("state", "state:"))],

@@ -32,7 +32,9 @@ from threetears.core.collections.copy_queries import (
     QueryWorkerDied,
     query_workers,
 )
+from threetears.core.collections.copy_parts import PartRule
 from threetears.core.shared_arrow import SharedArrowStore, read_version
+from threetears.core.testing.published_copy import publish_in_parts
 
 _STATES = pa.array(["AZ", "GA", "NC", "PA", "VA"], pa.string())
 
@@ -63,9 +65,14 @@ def _rows(count: int, seed: int) -> pa.Table:
     )
 
 
+#: the copy's rule for ``results``: a part a state, keyed by its three key columns, as the copy's backend cuts it
+_RULES = {"results": PartRule("results", ("state", "office_key", "candidate_id"), scope_column="state")}
+
+
 async def _publish(store: SharedArrowStore, version: str, rows: pa.Table) -> None:
+    """``rows`` published as the copy's backend holds them: cut by state, each part in key order and saying so."""
     located = pa.table({"office_key": rows["office_key"], "state": rows["state"]})
-    await asyncio.to_thread(store.publish, version, {"results": rows, f"{_LOCATED}results": located})
+    await asyncio.to_thread(publish_in_parts, store, version, {"results": rows, f"{_LOCATED}results": located}, _RULES)
 
 
 def _in_process(store: SharedArrowStore, version: str, sql: str, binds: list[Any], **tables: pa.Table) -> pa.Table:
@@ -105,14 +112,14 @@ async def store(tmp_path: Path) -> SharedArrowStore:
 
 @pytest.fixture
 async def queries(store: SharedArrowStore) -> AsyncIterator[CopyQueries]:
-    pool = CopyQueries(store, workers=2, prepare=copy_query_jobs.views, declared=_DECLARED)
+    pool = CopyQueries(store, rules=_RULES, workers=2, prepare=copy_query_jobs.views, declared=_DECLARED)
     yield pool
     await pool.close()
 
 
 @pytest.fixture
 async def one_worker(store: SharedArrowStore) -> AsyncIterator[CopyQueries]:
-    pool = CopyQueries(store, workers=1, max_waiting=2, declared=_DECLARED)
+    pool = CopyQueries(store, rules=_RULES, workers=1, max_waiting=2, declared=_DECLARED)
     yield pool
     await pool.close()
 
@@ -320,7 +327,7 @@ class TestADeadWorker:
     async def test_a_dead_worker_fails_its_own_query_alone(self, store: SharedArrowStore, tmp_path: Path) -> None:
         sql = "SELECT state, sum(votes) AS v FROM results WHERE state = ? GROUP BY state"
         gate = tmp_path / "gate"
-        queries = CopyQueries(store, workers=3, max_waiting=0, declared=_DECLARED)
+        queries = CopyQueries(store, rules=_RULES, workers=3, max_waiting=0, declared=_DECLARED)
         try:
             # two queries running in two workers, then the third worker dies under its own query
             started = [tmp_path / "a", tmp_path / "b"]
