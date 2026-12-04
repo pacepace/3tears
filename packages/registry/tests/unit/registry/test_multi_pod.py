@@ -580,7 +580,8 @@ class TestMultiPodFailover:
         """a pod that answered its handler failed may have run the tool: TOOL_FAILED, never sent to a sibling.
 
         Flips if the failure answer reads as a dead pod (TOOL_UNAVAILABLE), which the loop sends to the next pod
-        and the hub's scheduled calls retry, running a tool that may have done part of its work a second time.
+        and the hub's scheduled calls retry, running a tool that may have done part of its work a second time
+        (owner ruling 1: nothing is sent again for a failure answer).
         """
         catalog = ToolCatalog()
         entry = _make_catalog_entry(
@@ -611,8 +612,12 @@ class TestMultiPodFailover:
         assert "1a2b3c4d" in published.error and "may have run" in published.error
 
     @pytest.mark.asyncio
-    async def test_a_pod_that_answered_busy_fails_over(self) -> None:
-        """a pod that answered busy ran out of a resource it waits for, so the call goes to a sibling, as for a dead pod."""
+    async def test_a_busy_answer_reaches_the_caller_with_no_second_pod_asked(self) -> None:
+        """a pod that answered busy ran out of a resource it waits for, but earlier steps of the tool may have run:
+        the caller hears TOOL_NOT_READY at once and no sibling is asked (owner ruling 1: nothing is sent again).
+
+        Flips if busy reads as a dead pod (TOOL_UNAVAILABLE), which the loop sends to the next pod.
+        """
         catalog = ToolCatalog()
         entry = _make_catalog_entry(
             endpoints=[
@@ -637,9 +642,11 @@ class TestMultiPodFailover:
         await proxy.handle_call(msg)
         await asyncio.sleep(0)
 
-        assert nc.request_raw.await_count == 2
+        assert nc.request_raw.await_count == 1
         published = nc.publish_reply.call_args.kwargs["message"]
-        assert published.success is True
+        assert published.success is False
+        assert published.error_code == "TOOL_NOT_READY"
+        assert "5e6f7a8b" in published.error and "earlier steps of the tool may have" in published.error
 
     @pytest.mark.asyncio
     async def test_all_pods_dead_removes_entry(self) -> None:
