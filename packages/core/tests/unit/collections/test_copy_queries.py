@@ -22,6 +22,7 @@ import numpy as np
 import pyarrow as pa
 import pyarrow.compute as pc
 import pytest
+from prometheus_client import REGISTRY
 
 from packages.core.tests.unit.collections import copy_query_jobs
 from threetears.core.collections.copy_queries import (
@@ -451,6 +452,16 @@ class TestKeyedLookups:
             await queries.lookup("absent", _keys(count), _KEY)
         with pytest.raises(KeyError):
             await queries.lookup("results", _keys(count).select(["state"]), _KEY)
+
+    async def test_a_refused_lookup_is_counted_once_by_why(self, queries: CopyQueries) -> None:
+        """Flips if a lookup the worker refuses is not counted in ``copy_lookup_failures_total`` by its why, is counted
+        more than once, or a lookup refused before it reaches a worker (its keys lacking a key column) is counted."""
+        before = REGISTRY.get_sample_value("copy_lookup_failures_total", {"why": "lookup"}) or 0.0
+        with pytest.raises(LookupError, match="no table"):
+            await queries.lookup("absent", _keys(1), _KEY)
+        with pytest.raises(KeyError):
+            await queries.lookup("results", _keys(1).select(["state"]), _KEY)
+        assert (REGISTRY.get_sample_value("copy_lookup_failures_total", {"why": "lookup"}) or 0.0) - before == 1
 
     async def test_a_lookup_in_a_worker_crosses_as_arrow(self, queries: CopyQueries) -> None:
         await _worker_pid(queries)

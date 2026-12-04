@@ -91,6 +91,7 @@ from threetears.core.collections.epoch_change import (
 from threetears.core.process_workers import JobCost, ProcessWorkers
 from threetears.core.shared_arrow import JobContext, JobResult, MappedSegment
 from threetears.observe import get_logger
+from threetears.observe.metrics import counter
 
 __all__ = [
     "COUNT_COLUMN",
@@ -188,6 +189,57 @@ PASSING_REASONS: Final = frozenset({"record_missing", STOPPED_OWED, LOG_RESTORIN
 #: ``list_behind_log``: the log let go of records the list has not reached (the fold writes that span as a gap);
 #: ``incarnation``: the cut's position and the copy's are of different logs
 FINAL_REASONS: Final = frozenset({"no_list", "before_list", "thinned", "list_gap", "list_behind_log", "incarnation"})
+
+#: every answer the writer gives a named ask, by its first word (``recovering: <step>`` is ``recovering``): what
+#: :data:`_FILE_ASKS` labels; any other word is ``other``, so the label holds this set alone
+_ASK_ANSWERS: Final = _NEVER_REBUILT | {"recreated", "present", "pending", "superseded", "no_writer", "failed"}
+
+#: the reasons a table's range stopped short (:attr:`MovedTable.stopped_why`), as :data:`_WAITS` labels them; any other
+#: is ``other``
+_WAIT_REASONS: Final = PASSING_REASONS | {STOPPED_UNCONFIRMED, STOPPED_FILE_UNREAD}
+
+#: the reasons a table's keys are unknown (:attr:`MovedTable.why`'s first word), as :data:`_UNKNOWN` labels them: the
+#: list's final reasons (:data:`FINAL_REASONS`) and 3tears ``DeltaRangeKeys.why`` for a record in the range; any other
+#: is ``other``
+_UNKNOWN_REASONS: Final = FINAL_REASONS | {
+    "reset",
+    "no_file",
+    STOPPED_FILE_UNREAD,
+    "recreated_partial",
+    "unnamed_reach",
+}
+
+#: each table whose moved keys are unknown in a read, by table and reason (:data:`_UNKNOWN_REASONS`): the typed
+#: "cannot" with nothing behind it; the table cannot advance by its keys and nothing is written for it or in its place.
+#: Counted once a read (a set's one read, or a cut's own), where :func:`moved_keys` decides it
+_UNKNOWN = counter(
+    "moved_keys_unknown_total",
+    description="tables whose moved keys are unknown in a moved-keys read, by table and reason (no_list, before_list, "
+    "thinned, list_gap, list_behind_log, incarnation, reset, no_file, file_unread, recreated_partial, unnamed_reach); "
+    "the table cannot advance by its keys and nothing is written in its place",
+    label_names=("table", "reason"),
+)
+
+#: each delta file a walk could not read, asked for by name, by table and the writer's answer (:data:`_ASK_ANSWERS`):
+#: ``recreated`` is the repair; ``covered``, ``record_not_in_log``, ``keys_not_listed``, ``no_bracket`` and
+#: ``recovering`` make the table's keys unknown (``file_unread: <answer>``); every other is asked again next pass.
+#: Counted as each answer comes back, in the serving process
+_FILE_ASKS = counter(
+    "moved_keys_file_asks_total",
+    description="delta files a moved-keys walk could not read and asked the writer for by name, by table and the "
+    "writer's answer (recreated: rebuilt from L3 by key; covered, record_not_in_log, keys_not_listed, no_bracket, "
+    "recovering: never rebuilt, the table's keys unknown; any other: asked again next pass)",
+    label_names=("table", "answer"),
+)
+
+#: each table whose range stopped short of the copy's position this read, by table and reason (:data:`_WAIT_REASONS`):
+#: the cut advances as far as it got and the next pass reads on from there; nothing is unknown
+_WAITS = counter(
+    "moved_keys_waits_total",
+    description="tables whose moved-keys range stopped short of the copy's position, by table and reason "
+    "(unconfirmed, owed, file_unread, record_missing, log_restoring, list_not_started); the next pass reads on",
+    label_names=("table", "reason"),
+)
 
 #: the pieces the job's result is written in: *assumed* 16 MiB, as other worker jobs' results. A move's keys are a few
 #: thousand rows of a few columns; a night's catch-up across every table is more pieces, not a bigger one
@@ -1238,6 +1290,12 @@ async def moved_keys(
         why = walk.why
         if answer is not None and answer.partition(":")[0] in _NEVER_REBUILT:
             why = f"{STOPPED_FILE_UNREAD}: {answer}"
+        if why is not None:
+            reason = why.partition(":")[0]
+            _UNKNOWN.labels(table=source.table, reason=reason if reason in _UNKNOWN_REASONS else "other").inc()
+        elif walk.stopped_why is not None:
+            waited = walk.stopped_why if walk.stopped_why in _WAIT_REASONS else "other"
+            _WAITS.labels(table=source.table, reason=waited).inc()
         named = f"t{index}"
         cut_names = _cut_names(named, walk.cuts) if why is None and index >= 0 else ()
         # the cuts' tables laid end to end: the moved keys as the walk sorted them, no copy
@@ -1278,6 +1336,8 @@ async def _asked(asks: FileAsk, reads: Sequence[TableRead], walks: Sequence[Tabl
     ]
     answers = await asyncio.gather(*(asks.named_file(table, file, token) for table, file, token in unread))
     for (table, file, token), answer in zip(unread, answers, strict=True):
+        word = answer.partition(":")[0]
+        _FILE_ASKS.labels(table=table, answer=word if word in _ASK_ANSWERS else "other").inc()
         log.warning(
             "moved keys: a delta file in range could not be read; the writer was asked for it",
             extra={"extra_data": {"table": table, "file": file, "token": token, "answer": answer}},

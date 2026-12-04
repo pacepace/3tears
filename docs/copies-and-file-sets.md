@@ -295,6 +295,28 @@ No automatic repair exists today for a table whose keys are unknown: its cuts st
 it. A lost set position is the one thing rebuilt automatically. It is re-derived from the cuts' own listings (one
 `live.json` read per cut, no data file opened) and counted in `file_set_position_rederived_total`.
 
+Every failure and repair above is a Prometheus counter, so a dashboard can show it. Alerting is set up in Grafana;
+3tears adds no alert rules. Each counter is incremented where the outcome is decided, in the serving process. Labels
+take values from fixed sets only. A value outside its set is counted as `other`.
+
+| Counter | Labels | Counts |
+|---|---|---|
+| `file_set_cut_claims_total` | `outcome`: `advanced`, `current`, `unchanged`, `held_elsewhere`, `lost`, `failed` | Every claim of a cut. `lost`: the lease went mid-work. `failed`: the work raised, or listed something other than what it reported. A later pass tries the cut again |
+| `file_set_cut_passes_total` | `wrote`: `written`, `nothing_moved`, `cannot_advance`, `no_file` | Every pass of a claimed cut, by what it wrote |
+| `moved_keys_unknown_total` | `table`; `reason`: `no_list`, `before_list`, `thinned`, `list_gap`, `list_behind_log`, `incarnation`, `reset`, `no_file`, `file_unread`, `recreated_partial`, `unnamed_reach` | Tables whose moved keys are unknown, counted once per read (a set's one read, or a cut's own) |
+| `moved_keys_waits_total` | `table`; `reason`: `unconfirmed`, `owed`, `file_unread`, `record_missing`, `log_restoring`, `list_not_started` | Tables whose range stopped short. The next pass continues from where it stopped |
+| `moved_keys_file_asks_total` | `table`; `answer`: `recreated`, `present`, `pending`, `superseded`, `no_writer`, `failed`, `covered`, `record_not_in_log`, `keys_not_listed`, `no_bracket`, `recovering` | Unreadable delta files a pass requested by name, by the writer's answer |
+| `moved_rows_cannot_advance_total` | `table`; `reason`: `part_not_in_key_order`, `misshapen_table`, `unrecorded_rule`, `key_prefix`, `prefix_unsayable` | Tables with known keys that still cannot advance: the copy refused the keyed read, or a cleared prefix cannot be said in the file-set key |
+| `delta_file_recreated_partial_total` | `table`; `why`: `unbounded`, `past_log`, `owed_bracket` | Delta files the writer rebuilt marked partial. Each one is also a `recreated` in `delta_file_recreations_total` |
+| `shared_copy_parts_reordered_total` | `when`: `apply`, `settle`, `merge` | Copy parts repaired into key order, one part at a time |
+| `copy_lookup_failures_total` | `why`: `part_not_in_key_order`, `misshapen_table`, `unrecorded_rule`, `key_prefix`, `lookup` | Keyed lookups (`CopyQueries.lookup`) that raised in their worker |
+| `threetears_owed_file_holds_total` | `table`; `event`: `placed`, `confirmed`, `confirmed_absent`, `released` | Owed-file cleanup holds placed, confirmed by their owner, or released when their table is dropped |
+
+These sit beside the counters that already existed: `delta_file_recreations_total` (the writer's answers to
+recreate requests), `delta_list_rounds_total` (the list writer's rounds, `gap` among them),
+`delta_fold_fileless_resets_total`, and the copy follower's `copy_follower_delta_file_waits_total`,
+`copy_follower_delta_file_recreate_requests_total` and `copy_follower_full_requests_total`.
+
 ## How this page is kept true
 
 `packages/core/tests/unit/collections/test_orders_file_sets_sample.py` runs the sample. It checks that every Python

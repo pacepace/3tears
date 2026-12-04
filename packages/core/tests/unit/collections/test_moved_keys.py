@@ -26,6 +26,7 @@ from typing import Any, Final
 import numpy as np
 import pyarrow as pa
 import pytest
+from prometheus_client import REGISTRY
 from threetears.core.backends.broker_generation import named_copy_prefixes
 from threetears.core.backends.protocol import DurableStore, FileLoad, LoadFile, LoadResult
 from threetears.core.collections.delta_files import LoadDelta, TableDelta
@@ -953,6 +954,11 @@ async def test_a_file_that_cannot_be_read_is_asked_for_by_name_and_read_on_the_n
         _close(again)
 
 
+def _counted(name: str, **labels: str) -> float:
+    """the results table's sample of the moved keys' counter ``name`` with ``labels``, in this process so far."""
+    return REGISTRY.get_sample_value(name, {"table": RESULTS_TABLE, **labels}) or 0.0
+
+
 @pytest.mark.parametrize(
     ("answer", "never"),
     [
@@ -980,8 +986,15 @@ async def test_the_writers_answer_to_a_named_ask_decides_between_cannot_advance_
     start = log.add(RESULTS_TABLE, rows=[ChangedRow(ids=["x"])])
     log.commit(RESULTS_TABLE, written_file(root, results_commit([("VA", 1)]), "v1"))
     lost = log.commit(RESULTS_TABLE, f"{RESULTS_TABLE}/v2-lost.arrow")
+    asked_before = _counted("moved_keys_file_asks_total", answer=answer)
+    waits_before = _counted("moved_keys_waits_total", reason=STOPPED_FILE_UNREAD)
+    unknown_before = _counted("moved_keys_unknown_total", reason=STOPPED_FILE_UNREAD)
     moved = await _moved(pool, lists, log, root, [RESULTS], {RESULTS_TABLE: start}, asks=NamedAsks(answer))
     try:
+        # the ask counted once by the writer's answer; then once as keys unknown, or once as a wait asked again
+        assert _counted("moved_keys_file_asks_total", answer=answer) - asked_before == 1
+        assert _counted("moved_keys_waits_total", reason=STOPPED_FILE_UNREAD) - waits_before == (0 if never else 1)
+        assert _counted("moved_keys_unknown_total", reason=STOPPED_FILE_UNREAD) - unknown_before == (1 if never else 0)
         table = moved.tables[RESULTS_TABLE]
         assert table.asked == answer
         if never:
@@ -1010,8 +1023,10 @@ async def test_a_record_the_log_does_not_hold_yet_is_a_wait_at_the_last_listed_p
     held = log.commit(RESULTS_TABLE, written_file(root, results_commit([("VA", 2)]), "v2-held"))
     log.missing.add(int(held.rpartition(":")[2]))
     log.commit(RESULTS_TABLE, written_file(root, results_commit([("VA", 3)]), "v3"))
+    waits_before = _counted("moved_keys_waits_total", reason="record_missing")
     first = await _moved(pool, lists, log, root, [RESULTS], {RESULTS_TABLE: log.at(start)})
     try:
+        assert _counted("moved_keys_waits_total", reason="record_missing") - waits_before == 1
         table = first.tables[RESULTS_TABLE]
         assert table.verdict is KeysVerdict.KNOWN and table.why is None, "a passing reason made the keys unknown"
         assert table.stopped_by == held and table.stopped_why == "record_missing"

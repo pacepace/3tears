@@ -28,6 +28,7 @@ from typing import Any
 
 import pyarrow as pa  # type: ignore[import-untyped]
 import pytest
+from prometheus_client import REGISTRY
 
 from packages.core.tests.unit.collections.epoch_range_db import (
     EPOCHS,
@@ -474,12 +475,16 @@ async def test_an_owed_bracket_s_file_reads_the_change_s_rows_never_the_table_s_
     recreator = DeltaRecreator([table], db, _OwedLog(record, floor), root=tmp_path, notes=reader)
     db.sent.clear()
     db.rows_read = {VERSIONED: 0, EPOCHS: 0}
+    counted = {"table": VERSIONED, "why": "owed_bracket"}
+    partial_before = REGISTRY.get_sample_value("delta_file_recreated_partial_total", counted) or 0.0
 
     assert await recreator.confirm_owed(VERSIONED, record) == "recreated"
 
     assert db.rows_read[VERSIONED] == 5, db.rows_read
     read = read_delta_key_rows(tmp_path / owed, state_column=SCOPE, table=VERSIONED)
     assert read.confirmed and read.keys_only and read.recreated_partial is partial
+    partial_after = REGISTRY.get_sample_value("delta_file_recreated_partial_total", counted) or 0.0
+    assert partial_after - partial_before == (1 if partial else 0), "a partial owed file was not counted once"
     assert sorted(read.rows.column("candidate").to_pylist()) == ["ann", "bob", "cal", "dee", "eve"]
     for query, _args in db.data_reads(VERSIONED):
         assert _judged_keyed(tmp_path, query) == [], query

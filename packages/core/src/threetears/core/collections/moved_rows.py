@@ -80,10 +80,11 @@ from threetears.core.collections.shared_copy import (
     keyed_reads_job,
     recorded_rule,
 )
-from threetears.core.frozen_state import EMPTY
+from threetears.core.frozen_state import EMPTY, frozen
 from threetears.core.shared_arrow import JobContext, MappedSegment, SegmentTables, version_files
 from threetears.interfaces.errors import sendable_error
 from threetears.observe import get_logger
+from threetears.observe.metrics import counter
 
 from threetears.core.collections.moved_keys import (
     CLEARED_COLUMNS,
@@ -123,6 +124,31 @@ _ROW_NUMBER: Final = "_row"
 #: why a table cannot advance when a prefix its change cleared cannot be said exactly in the file-set table's key (the
 #: reason's head, as a refusal's error type heads its: ``UpdateCosts.cannot_advance`` counts by it)
 PREFIX_UNSAYABLE: Final = "prefix_unsayable"
+
+#: why a table whose keys are known cannot advance, as :data:`_CANNOT_ADVANCE` labels it: the first word of
+#: :attr:`CutTableRows.why`, a cleared prefix the file-set key cannot say (:data:`PREFIX_UNSAYABLE`) or the keyed read's
+#: refusal by its error's name (:func:`_refusal`); any other is ``other``, so the label holds this set alone
+_CANNOT_ADVANCE_REASONS: Final = frozen(
+    {
+        PREFIX_UNSAYABLE: PREFIX_UNSAYABLE,
+        "PartNotInKeyOrderError": "part_not_in_key_order",
+        "MisshapenTableError": "misshapen_table",
+        "_UnrecordedRuleError": "unrecorded_rule",
+        "KeyPrefixError": "key_prefix",
+    }
+)
+
+#: each table of a cut whose moved keys are known and that still cannot advance, by table and reason
+#: (:data:`_CANNOT_ADVANCE_REASONS`): the copy refused its keyed read, or a prefix its change cleared cannot be said in
+#: its file-set key. Nothing is written for it or in its place; the next pass reads the same keys again. Counted where
+#: :func:`_answer` decides it, in the serving process (a table whose keys are unknown is ``moved_keys_unknown_total``)
+_CANNOT_ADVANCE = counter(
+    "moved_rows_cannot_advance_total",
+    description="tables of a file-set cut whose moved keys are known and that cannot advance, by table and reason "
+    "(part_not_in_key_order, misshapen_table, unrecorded_rule, key_prefix: the copy refused the keyed read; "
+    "prefix_unsayable: a cleared prefix the file-set key cannot say); nothing is written in its place",
+    label_names=("table", "reason"),
+)
 #: the SQL type of a key column held as text that the copy stores as a canonical instant (3tears ``_compared``)
 _INSTANT_CAST: Final = "timestamptz"
 #: the empty prefix as the writer takes it: a table of no column (every row of the table cleared)
@@ -895,6 +921,8 @@ def _answer(
     upserts = deletes = None
     if stuck:
         if held.verdict is KeysVerdict.KNOWN:
+            reason = _CANNOT_ADVANCE_REASONS.get((why or "").partition(":")[0], "other")
+            _CANNOT_ADVANCE.labels(table=definition.table, reason=reason).inc()
             log.warning(
                 "file-set delta: a table cannot advance by its keys (the keyed read refused it, or a prefix its change "
                 "cleared cannot be said in its file-set key); nothing is written",

@@ -510,6 +510,11 @@ def _failures(why: str) -> float:
     return REGISTRY.get_sample_value("shared_copy_apply_failures_total", {"why": why}) or 0.0
 
 
+def _reordered_count(when: str) -> float:
+    """``shared_copy_parts_reordered_total`` for ``when`` in this process so far."""
+    return REGISTRY.get_sample_value("shared_copy_parts_reordered_total", {"when": when}) or 0.0
+
+
 def _room(store: SharedArrowStore) -> tuple[float | None, int]:
     """the room the copy's gauge says, and the store's room by its own tallies."""
     return (
@@ -1093,8 +1098,10 @@ class TestAPartWithoutItsOrderIsRepairedAlone:
             store.publish("old-1", {"results": Parts(SCHEMA, {"VA": unordered})}, base=current.name)
             # one held row of VA written again with other votes: replaced in its place
             change = unordered.slice(0, 1).set_column(3, "votes", pa.array([123_456], pa.int64()))
+            repaired_before = _reordered_count("apply")
             applied = await backend.apply([ChangePage(ROWS, "results", change)])
             assert (applied.reordered, applied.reordered_rows) == (1, unordered.num_rows)
+            assert _reordered_count("apply") - repaired_before == 1, "the part's repair was not counted once"
             assert applied.parts["results"] == {"VA": True}
             after = store.current
             assert after is not None

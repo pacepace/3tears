@@ -146,6 +146,15 @@ __all__ = [
 
 log = get_logger(__name__)
 
+#: each cut's pass, by what it wrote (:class:`Wrote`, by name): ``cannot_advance`` is the typed "cannot" with nothing
+#: behind it, the cut standing where its listing stands
+_PASSES = counter(
+    "file_set_cut_passes_total",
+    description="passes of a claimed file-set cut, by what they wrote (written, nothing_moved, cannot_advance: a "
+    "table cannot advance by its keys, nothing written; no_file: the cut needs its first full)",
+    label_names=("wrote",),
+)
+
 #: an update that read nothing: its counts are all zero
 _NOTHING_READ: Final = MovedKeys(tables=EMPTY, segment=None)
 #: a pass's costs before they are counted (and a cut with no file's, which reads nothing)
@@ -467,7 +476,9 @@ def _decided(cut: CutKey, rows: MovedRows) -> CutWrite:
 
 
 def _logged(answer: CutWrite) -> CutWrite:
-    """a pass that wrote nothing, said in the log with why."""
+    """a pass that wrote nothing, said in the log with why; every pass counted by what it wrote (each table that cannot
+    advance is counted where that is decided: ``moved_keys_unknown_total``, ``moved_rows_cannot_advance_total``)."""
+    _PASSES.labels(wrote=answer.wrote.name.lower()).inc()
     if answer.wrote is not Wrote.WRITTEN:
         log.info(
             "file-set cut: nothing written this pass",

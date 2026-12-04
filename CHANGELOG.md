@@ -6,6 +6,39 @@ packages (bumped in lock-step).
 
 ## Unreleased
 
+### core: a counter for every failure and repair of copies, delta files and file sets
+
+**New** (metrics only; no behaviour changes): every outcome below is a Prometheus counter, incremented in the
+serving process where the outcome is decided. Labels take values from fixed sets only; a value outside its set is
+counted as `other`. No alert rules ship with them (alerting is set up in Grafana).
+
+- `file_set_cut_claims_total{outcome}` (`cut_claims.CutClaims.claim`): `advanced`, `current`, `unchanged`,
+  `held_elsewhere`, `lost`, `failed`.
+- `file_set_cut_passes_total{wrote}` (`cut_updates`, every pass): `written`, `nothing_moved`, `cannot_advance`,
+  `no_file`.
+- `moved_keys_unknown_total{table, reason}` (`moved_keys.moved_keys`, once per read): `no_list`, `before_list`,
+  `thinned`, `list_gap`, `list_behind_log`, `incarnation`, `reset`, `no_file`, `file_unread`, `recreated_partial`,
+  `unnamed_reach`.
+- `moved_keys_waits_total{table, reason}`: `unconfirmed`, `owed`, `file_unread`, `record_missing`, `log_restoring`,
+  `list_not_started`.
+- `moved_keys_file_asks_total{table, answer}`: the writer's answer to a named ask for an unreadable file
+  (`recreated`, `present`, `pending`, `superseded`, `no_writer`, `failed`, `covered`, `record_not_in_log`,
+  `keys_not_listed`, `no_bracket`, `recovering`).
+- `moved_rows_cannot_advance_total{table, reason}` (`moved_rows`, a table with known keys):
+  `part_not_in_key_order`, `misshapen_table`, `unrecorded_rule`, `key_prefix`, `prefix_unsayable`.
+- `delta_file_recreated_partial_total{table, why}` (`delta_recreate.DeltaRecreator`): `unbounded`, `past_log`,
+  `owed_bracket`.
+- `shared_copy_parts_reordered_total{when}` (`SharedCopyBackend`, from the worker's own count): `apply`, `settle`,
+  `merge`.
+- `copy_lookup_failures_total{why}` (`CopyQueries.lookup`, an error raised in the worker): `part_not_in_key_order`,
+  `misshapen_table`, `unrecorded_rule`, `key_prefix`, `lookup`.
+- `threetears_owed_file_holds_total{table, event}` (`owed_holds`): `placed`, `confirmed`, `confirmed_absent`,
+  `released`.
+
+`docs/copies-and-file-sets.md` ("Recovery") lists them with what each counts.
+
+**Consumers:** nothing to do. A dashboard may read them.
+
 ### core: a cut's moved rows and a writer's drops read each table by the rule its version recorded
 
 **Changed**: `moved_rows.moved_rows` and `WriterDrops.name` read each copy table by the rule the version recorded for

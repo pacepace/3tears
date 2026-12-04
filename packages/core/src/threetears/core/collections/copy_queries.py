@@ -101,6 +101,7 @@ from threetears.core.shared_arrow import (
 )
 from threetears.core.utils.cpu_quota import bound_native_threads, effective_cpu_count
 from threetears.observe import contain, get_logger
+from threetears.observe.metrics import counter
 
 __all__ = [
     "CopyQueries",
@@ -114,6 +115,39 @@ __all__ = [
 ]
 
 log = get_logger(__name__)
+
+#: a keyed lookup's refusals, by the name of the error the worker raised (a ``MisshapenTableError`` crosses back as a
+#: ``RuntimeError`` spelled ``MisshapenTableError: ...``, so its text's first word is read too), as
+#: :data:`_LOOKUP_FAILURES` labels them; a plain ``LookupError`` (nothing published, the version gone, no such table in
+#: parts) is ``lookup``, and any other error ``other``, so the label holds this set alone
+_LOOKUP_REFUSALS: Final = frozen(
+    {
+        "PartNotInKeyOrderError": "part_not_in_key_order",
+        "MisshapenTableError": "misshapen_table",
+        "_UnrecordedRuleError": "unrecorded_rule",
+        "KeyPrefixError": "key_prefix",
+        "LookupError": "lookup",
+    }
+)
+
+#: keyed lookups (:meth:`CopyQueries.lookup`) that raised in their worker, by why (:data:`_LOOKUP_REFUSALS`): the
+#: copy's keyed read refused the table, never read another way. A lookup timed out or whose worker died is not one
+#: (:class:`QueryStatus` counts those)
+_LOOKUP_FAILURES = counter(
+    "copy_lookup_failures_total",
+    description="keyed lookups of the copy that raised in their worker, by why (part_not_in_key_order, "
+    "misshapen_table, unrecorded_rule, key_prefix, lookup: nothing published, the version gone or no such table in "
+    "parts; other); the table is never read another way",
+    label_names=("why",),
+)
+
+
+def _lookup_refusal(error: BaseException) -> str:
+    """what :data:`_LOOKUP_FAILURES` labels a lookup's error: its name, or for a ``RuntimeError`` its text's first
+    word, mapped by :data:`_LOOKUP_REFUSALS`."""
+    name = str(error).partition(":")[0] if type(error) is RuntimeError else type(error).__name__
+    return _LOOKUP_REFUSALS.get(name, "other")
+
 
 #: the CPUs the query workers leave to the rest of the pod, one each: the serving process (its event loop, its IO
 #: threads, the store's sweeps), the copy's apply worker (``shared_copy``: CPU-bound while a change applies, and
@@ -1025,8 +1059,10 @@ class CopyQueries:
                 "the copy query's worker died (killed, or out of memory) while it ran; the worker is replaced and "
                 "the query was not run again"
             ) from exc
-        except Exception:
+        except Exception as exc:
             self._failed += 1
+            if query.lookup is not None:
+                _LOOKUP_FAILURES.labels(why=_lookup_refusal(exc)).inc()
             raise
         finally:
             if not baton.done():
