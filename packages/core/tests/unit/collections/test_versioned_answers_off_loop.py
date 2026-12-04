@@ -817,7 +817,7 @@ class TestALargeAnswerStoredIsKeptOffTheLoop:
             assert answers.evict_from_cache_sync(key)
         evicted.set()
         given = await storing
-        assert gzip.decompress(given.body) == text.encode("utf-8")
+        assert await asyncio.to_thread(gzip.decompress, given.body) == text.encode("utf-8")
         assert answers.get_row_sync(key) is None, f"L1 still holds the answer {eviction} while it was written"
 
 

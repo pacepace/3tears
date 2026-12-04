@@ -525,15 +525,15 @@ async def test_a_back_fill_whose_parts_a_newer_full_swept_plans_again_and_ends_h
             truth = {table.name: _truth(table.name) for table in _TABLES}
             newest = _run_rows(truth["lsf"])
             newest = {run: newest[run] for run in _newest_runs(_LSF)}
-            seen = [world.held()]
+            seen = [await asyncio.to_thread(world.held)]
             # one step of the back fill from the old parts, then the newer full and the sweep of lsf's old parts
             await world.follower.catch_up()
-            seen.append(world.held())
+            seen.append(await asyncio.to_thread(world.held))
             assert "back filling" in world.follower.status().detail, "the back fill ended before the sweep"
             await asyncio.to_thread(_swept_lsf, _volume, order)
             for _ in range(200):
                 caught = await world.follower.catch_up()
-                seen.append(world.held())
+                seen.append(await asyncio.to_thread(world.held))
                 if world.caught_up(caught):
                     break
             assert swept.tables and set(swept.tables) == {"lsf"}, (
