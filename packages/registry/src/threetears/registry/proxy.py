@@ -48,7 +48,9 @@ from threetears.nats import (
     IncomingMessage,
     NatsClientError,
     PublishError,
+    RequestBusyError,
     RequestError,
+    RequestFailedError,
     RawMessageCallback,
     RequestTimeoutError,
     Subject,
@@ -1699,7 +1701,17 @@ class CallProxy:
             # surface anything else as TOOL_UNAVAILABLE so the agent gets a
             # well-typed response rather than a bare TOOL_TIMEOUT for a
             # connectivity blip.
-            if isinstance(exc, RequestError) and "timed out" not in str(exc):
+            #
+            # a pod whose call handler failed answers so (RequestFailedError). busy means nothing ran, so
+            # TOOL_UNAVAILABLE and the failover loop sends it to a sibling; anything else may have run
+            # the tool, so TOOL_FAILED, which the loop never sends again.
+            if isinstance(exc, RequestBusyError):
+                error_code = "TOOL_UNAVAILABLE"
+                error_msg = f"tool pod {pod_id} was too busy to run the call; nothing ran: {exc}"
+            elif isinstance(exc, RequestFailedError):
+                error_code = "TOOL_FAILED"
+                error_msg = f"tool pod {pod_id} failed while handling the call; it may have run the tool: {exc}"
+            elif isinstance(exc, RequestError) and "timed out" not in str(exc):
                 error_code = "TOOL_UNAVAILABLE"
                 error_msg = f"tool call transport failure after {effective_timeout}s: {exc}"
             else:
