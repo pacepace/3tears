@@ -366,7 +366,7 @@ async def test_a_start_loads_each_states_newest_runs_first_then_works_back_by_ti
         truth = {table.name: _truth(table.name) for table in _TABLES}
         whole = {table.name: _run_rows(truth[table.name]) for table in _PER_RUN}
         # (a) readers are let in (the start returned): every key's newest run of every state, whole; nothing older
-        first = world.held()
+        first = await asyncio.to_thread(world.held)
         assert first["places"].num_rows == truth["places"].num_rows
         for table in _PER_RUN:
             newest = _newest_runs(table)
@@ -384,7 +384,7 @@ async def test_a_start_loads_each_states_newest_runs_first_then_works_back_by_ti
         seen = [first]
         for _ in range(200):
             caught = await world.follower.catch_up()
-            seen.append(world.held())
+            seen.append(await asyncio.to_thread(world.held))
             if world.caught_up(caught):
                 break
         assert world.l3.statements == 0
@@ -595,9 +595,9 @@ async def test_a_back_fill_meeting_a_volume_error_on_a_part_s_lookup_keeps_its_p
     try:
         async with _World(_volume) as world:
             truth = {table.name: _truth(table.name) for table in _TABLES}
-            seen = [world.held()]
+            seen = [await asyncio.to_thread(world.held)]
             await world.follower.catch_up()
-            seen.append(world.held())
+            seen.append(await asyncio.to_thread(world.held))
             assert "back filling" in world.follower.status().detail, "the back fill ended before the sweep"
             gone, left = await asyncio.to_thread(_swept_one_state, _volume)
             unreachable = {str(_volume / file) for file in left}
@@ -618,7 +618,7 @@ async def test_a_back_fill_meeting_a_volume_error_on_a_part_s_lookup_keeps_its_p
                     except OSError as error:
                         failed.append(error)
                         break
-                    seen.append(world.held())
+                    seen.append(await asyncio.to_thread(world.held))
                     if world.caught_up(caught):
                         break
                 assert not set(swept.gone) - {gone}, (
@@ -628,7 +628,7 @@ async def test_a_back_fill_meeting_a_volume_error_on_a_part_s_lookup_keeps_its_p
             assert world.follower.status().failures == 1
             for _ in range(200):
                 caught = await world.follower.catch_up()
-                seen.append(world.held())
+                seen.append(await asyncio.to_thread(world.held))
                 if world.caught_up(caught):
                     break
             assert set(swept.gone) == {gone}, f"the healed back fill replanned other than the swept part: {swept.gone}"
@@ -699,7 +699,8 @@ async def _swept_unranged_and_caught_up(world: _World, volume: Path, *, pause: f
     the passes run."""
     await world.follower.catch_up()
     assert "back filling" in world.follower.status().detail, "the back fill ended before the sweep"
-    whole, held = _run_rows(_truth("lsf")), _run_rows(world.held()["lsf"])
+    now = await asyncio.to_thread(world.held)
+    whole, held = _run_rows(_truth("lsf")), _run_rows(now["lsf"])
     lost = {run for run, rows in whole.items() if held.get(run, 0) < rows}
     at = len(world.steps.rows)
     await asyncio.to_thread(_swept_lsf, volume, _OLDER_ORDER)
@@ -745,7 +746,7 @@ async def test_a_back_fill_meeting_a_swept_unranged_part_reads_only_the_missing_
         assert staged < whole, f"the swept states' parts hold {whole} rows: read whole"
         assert cutter.asks, "the writer was never asked to cut the part"
         assert world.l3.statements == 0
-        _ends_holding_the_full(world)
+        await asyncio.to_thread(_ends_holding_the_full, world)
 
 
 async def test_an_older_writer_is_asked_once_then_each_swept_state_loads_whole_and_nothing_is_missing(
@@ -761,7 +762,7 @@ async def test_an_older_writer_is_asked_once_then_each_swept_state_loads_whole_a
         assert len(cutter.asks) == 1, f"an older writer was asked {len(cutter.asks)} times"
         states = {state for state, _ in lost}
         assert _fallbacks("not_supported") - before == len(states)
-        _ends_holding_the_full(world)
+        await asyncio.to_thread(_ends_holding_the_full, world)
 
 
 async def test_a_failed_ask_to_cut_a_part_waits_a_doubling_wait_and_is_asked_once_per_wait(_volume: Path) -> None:
@@ -783,7 +784,7 @@ async def test_a_failed_ask_to_cut_a_part_waits_a_doubling_wait_and_is_asked_onc
                 assert gap >= first * 2**index * 0.9, f"{scope}: ask {index + 2} came {gap:.3f} s after the one before"
         assert len(cutter.asks) == 4 * len(states)
         assert passes > len(cutter.asks), f"{passes} passes ran; the asks follow the waits, not the passes"
-        _ends_holding_the_full(world)
+        await asyncio.to_thread(_ends_holding_the_full, world)
 
 
 # --- the hold for the writer's cut is bounded a state at a time (Pace: stale is acceptable, missing never, and nothing
@@ -896,7 +897,7 @@ async def test_a_writer_that_never_cuts_a_held_part_is_given_up_on_at_the_bound_
             if isinstance(cutter, _OldWriterRefuses):
                 assert set(cutter.refused) == {"_RefusedError"}, cutter.refused
             assert _held_gauge() == 0
-            _ends_holding_the_full(world)
+            await asyncio.to_thread(_ends_holding_the_full, world)
     finally:
         logger.removeHandler(gave_up)
 
@@ -925,7 +926,7 @@ async def test_the_hold_s_bound_is_a_state_s_own_and_a_state_cut_meanwhile_is_re
             if part.scope == states[0]
         )
         assert part.cut_by_run
-        _ends_holding_the_full(world)
+        await asyncio.to_thread(_ends_holding_the_full, world)
 
 
 class _EmptiedAtBound(_NeverCuts):
@@ -994,7 +995,7 @@ async def test_the_give_up_warning_says_what_happened_to_each_state_when_the_cur
             assert _fallbacks("gave_up") - before == len(states) - 1, "a state with no part loads nothing: no fallback"
             assert _held_gauge() == 0
             emptied = states[0].removeprefix("state:")
-            held = world.held()
+            held = await asyncio.to_thread(world.held)
             for table in _TABLES:
                 truth = _truth(table.name)
                 keep = pc.not_equal(truth["state"], emptied)

@@ -526,7 +526,7 @@ async def _late_during(work: Callable[[], Awaitable[Any]]) -> tuple[float, float
 @pytest.mark.loop_timing
 class TestTheLoopRunsWhileALargeAnswerIsStoredAndRead:
     async def test_storing_and_reading_a_large_answer_holds_the_loop_no_longer_than_any_python_thread(self) -> None:
-        text = _large_answer_text()
+        text = await asyncio.to_thread(_large_answer_text)
 
         def replica(bus: FakeNatsClient, *, l1: bool = False) -> VersionedAnswers:
             registry = CollectionRegistry()
@@ -561,7 +561,7 @@ class TestTheLoopRunsWhileALargeAnswerIsStoredAndRead:
                 )
                 floor, _, _ = await _late_while(_busy, took)
                 assert given.outcome is outcome
-                assert len(given.body) > 4_000_000 and gzip.decompress(given.body) == expected
+                assert len(given.body) > 4_000_000 and await asyncio.to_thread(gzip.decompress, given.body) == expected
                 taken[name] = (late, floor)
             return taken
 
@@ -615,13 +615,18 @@ class TestAWorkerLetsTheLoopRunBetweenSlices:
         storing, pauses[:] = list(pauses), []
         read = await reader.answer_with_outcome("v1", "q", compute, order=1)
         assert stored.outcome is AnswerOutcome.COMPUTED and read.outcome is AnswerOutcome.READ
-        assert gzip.decompress(stored.body) == gzip.decompress(read.body) == text.encode("utf-8")
+        stored_text, read_text = await asyncio.gather(
+            asyncio.to_thread(gzip.decompress, stored.body), asyncio.to_thread(gzip.decompress, read.body)
+        )
+        assert stored_text == read_text == text.encode("utf-8")
         return storing, list(pauses)
 
     async def test_a_large_answer_pauses_between_slices_when_stored_and_when_read(
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        storing, reading = await self._pauses_storing_then_reading(_large_answer_text(), monkeypatch)
+        storing, reading = await self._pauses_storing_then_reading(
+            await asyncio.to_thread(_large_answer_text), monkeypatch
+        )
         assert storing and reading, f"stored with {len(storing)} pauses, read with {len(reading)}"
         assert all(pause > 0 for pause in storing + reading), "a zero sleep hands the lock back to the worker"
 
@@ -686,12 +691,14 @@ class TestALargeAnswerReadFromL2IsDecodedAndKeptOffTheLoop:
         return seen
 
     async def test_a_large_answer_is_decoded_and_kept_on_worker_threads(self, threads: dict[str, list[int]]) -> None:
-        text = _large_answer_text()
+        text = await asyncio.to_thread(_large_answer_text)
         bus, compute = await _stored(text)
         reader = _l1_replica(bus)
         threads["decoded"].clear()
         given = await reader.answer_with_outcome("v1", "q", compute, order=1)
-        assert given.outcome is AnswerOutcome.READ and gzip.decompress(given.body) == text.encode("utf-8")
+        assert given.outcome is AnswerOutcome.READ and await asyncio.to_thread(
+            gzip.decompress, given.body
+        ) == text.encode("utf-8")
         assert threads["decoded"] and threads["kept"], f"decoded {threads['decoded']}, kept {threads['kept']}"
         loop = threading.get_ident()
         assert loop not in threads["decoded"], "the large answer's row was decoded on the event loop"
@@ -715,7 +722,7 @@ class TestAnEvictionDuringTheOffLoopWriteLeavesNoCopy:
 
     @pytest.mark.parametrize("eviction", ["retired here", "evicted by a peer's broadcast"])
     async def test_no_copy_is_left(self, eviction: str, monkeypatch: pytest.MonkeyPatch) -> None:
-        text = _large_answer_text()
+        text = await asyncio.to_thread(_large_answer_text)
         bus, compute = await _stored(text)
         reader = _l1_replica(bus)
         writing, evicted = threading.Event(), threading.Event()
@@ -741,7 +748,9 @@ class TestAnEvictionDuringTheOffLoopWriteLeavesNoCopy:
             assert reader.evict_from_cache_sync(key)
         evicted.set()
         given = await reading
-        assert given.outcome is AnswerOutcome.READ and gzip.decompress(given.body) == text.encode("utf-8")
+        assert given.outcome is AnswerOutcome.READ and await asyncio.to_thread(
+            gzip.decompress, given.body
+        ) == text.encode("utf-8")
         assert reader.get_row_sync(key) is None, f"L1 still holds the answer {eviction} while it was written"
 
 
@@ -764,14 +773,16 @@ class TestALargeAnswerStoredIsKeptOffTheLoop:
         return threads
 
     async def test_a_large_answer_stored_is_kept_on_a_worker_thread(self, kept: list[int]) -> None:
-        text = _large_answer_text()
+        text = await asyncio.to_thread(_large_answer_text)
 
         async def compute() -> str:
             return text
 
         answers = _l1_replica(FakeNatsClient())
         given = await answers.answer_with_outcome("v1", "q", compute, order=1)
-        assert given.outcome is AnswerOutcome.COMPUTED and gzip.decompress(given.body) == text.encode("utf-8")
+        assert given.outcome is AnswerOutcome.COMPUTED and await asyncio.to_thread(
+            gzip.decompress, given.body
+        ) == text.encode("utf-8")
         assert kept, "the stored answer was not kept in L1"
         assert threading.get_ident() not in kept, "the stored answer was written into L1 on the event loop"
         assert answers.get_row_sync(answers.key_of("v1", "q")) is not None
@@ -788,7 +799,7 @@ class TestALargeAnswerStoredIsKeptOffTheLoop:
     async def test_an_eviction_during_the_write_leaves_no_copy(
         self, eviction: str, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        text = _large_answer_text()
+        text = await asyncio.to_thread(_large_answer_text)
 
         async def compute() -> str:
             return text

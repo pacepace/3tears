@@ -208,9 +208,15 @@ def test_the_highest_term_wins_over_an_older_terms_newer_sequence(tmp_path: Path
 async def test_a_start_loads_every_part_and_reports_each_parts_version(tmp_path: Path) -> None:
     """Flips if a part's rows do not reach the copy, or a part's version is not reported (the follower would apply
     deltas a part already holds), or the table's mark is not its oldest version."""
-    va = write_full_part(tmp_path, _TABLE, "state:VA", _rows("VA", 3), "inc:7")
-    il = write_full_part(tmp_path, _TABLE, "state:IL", _rows("IL", 2), "inc:4")
-    publish_full_manifest(tmp_path, term=3, tables={_TABLE: FullTable(version="inc:6", parts=(va, il))})
+
+    def published() -> FullPart:
+        va = write_full_part(tmp_path, _TABLE, "state:VA", _rows("VA", 3), "inc:7")
+        il = write_full_part(tmp_path, _TABLE, "state:IL", _rows("IL", 2), "inc:4")
+        publish_full_manifest(tmp_path, term=3, tables={_TABLE: FullTable(version="inc:6", parts=(va, il))})
+        return va
+
+    # the writer's part files and manifest are written in a thread, off the loop the stall guard watches
+    va = await asyncio.to_thread(published)
     backend = _backend()
     staged = await _stage(tmp_path, backend)
     assert _held(backend) == sorted([("VA", i, 1) for i in range(3)] + [("IL", i, 1) for i in range(2)])
@@ -237,10 +243,15 @@ async def test_staging_some_states_replaces_only_their_rows_and_reports_only_the
     held = pa.concat_tables([_rows("VA", 5, votes=9), _rows("IL", 1, votes=9), _rows("OH", 2, votes=9)])
     backend.stage_rows(f"{STAGE_PREFIX}seed__rows", _TABLE, held, _KEY)
     backend.apply_staged([StagedChange(table=_TABLE, key=_KEY, rows=f"{STAGE_PREFIX}seed__rows")], mark=1)
-    va = write_full_part(tmp_path, _TABLE, "state:VA", _rows("VA", 3), "inc:7")
-    il = write_full_part(tmp_path, _TABLE, "state:IL", _rows("IL", 2), "inc:4")
-    oh = write_full_part(tmp_path, _TABLE, "state:OH", _rows("OH", 4), "inc:8")
-    publish_full_manifest(tmp_path, term=3, tables={_TABLE: FullTable(version="inc:6", parts=(va, il, oh))})
+
+    def published() -> None:
+        va = write_full_part(tmp_path, _TABLE, "state:VA", _rows("VA", 3), "inc:7")
+        il = write_full_part(tmp_path, _TABLE, "state:IL", _rows("IL", 2), "inc:4")
+        oh = write_full_part(tmp_path, _TABLE, "state:OH", _rows("OH", 4), "inc:8")
+        publish_full_manifest(tmp_path, term=3, tables={_TABLE: FullTable(version="inc:6", parts=(va, il, oh))})
+
+    # the writer's part files and manifest are written in a thread, off the loop the stall guard watches
+    await asyncio.to_thread(published)
     staged = await VolumeFulls(tmp_path, [_FOLLOWED]).stage(
         backend,
         stage_name=lambda name: f"{STAGE_PREFIX}{name}__full",
@@ -303,7 +314,8 @@ async def test_each_part_a_copy_loads_is_checked_and_counted_by_outcome_with_its
     by outcome (``volume_fulls_part_checks_total``) with its seconds (``volume_fulls_part_check_seconds``): ok for each
     part loaded, rows_differ, unreadable and missing for a part that fails the start."""
     ok = _part_checks("ok")
-    _full(tmp_path, 1, VA=3, IL=2)
+    # the writer's part files and manifest are written in a thread, off the loop the stall guard watches
+    await asyncio.to_thread(lambda: _full(tmp_path, 1, VA=3, IL=2))
     await _stage(tmp_path, _backend())
     assert _part_checks("ok") == (ok[0] + 2, ok[1] + 2)
     va = write_full_part(tmp_path, _TABLE, "state:VA", _rows("VA", 3), "inc:6")
@@ -346,15 +358,21 @@ async def test_a_delta_named_as_a_part_loads_its_rows_never_its_delete_markers(t
 async def test_a_reader_of_the_old_manifest_keeps_reading_its_parts_after_a_new_publish(tmp_path: Path) -> None:
     """Flips if a publish changes a file in place, or the writer's sweep deletes a part the previous manifest names:
     a copy that took the old manifest before the publish could not finish loading it."""
-    _full(tmp_path, 1, VA=3, IL=2)
-    old = current_full_manifest(tmp_path)
-    assert old is not None
-    # the writer folds VA: a new part for it, IL's part named again, then deletes what it may
-    il = next(p for p in old.tables[_TABLE].parts if p.scope == "state:IL")
-    va = write_full_part(tmp_path, _TABLE, "state:VA", _rows("VA", 4, votes=2), "inc:6")
-    publish_full_manifest(tmp_path, term=1, tables={_TABLE: FullTable(version="inc:6", parts=(va, il))})
-    for file in deletable_full_files(tmp_path):
-        (tmp_path / file).unlink()
+
+    def folded() -> Any:
+        _full(tmp_path, 1, VA=3, IL=2)
+        old = current_full_manifest(tmp_path)
+        assert old is not None
+        # the writer folds VA: a new part for it, IL's part named again, then deletes what it may
+        il = next(p for p in old.tables[_TABLE].parts if p.scope == "state:IL")
+        va = write_full_part(tmp_path, _TABLE, "state:VA", _rows("VA", 4, votes=2), "inc:6")
+        publish_full_manifest(tmp_path, term=1, tables={_TABLE: FullTable(version="inc:6", parts=(va, il))})
+        for file in deletable_full_files(tmp_path):
+            (tmp_path / file).unlink()
+        return old
+
+    # the writer's part files and manifest are written in a thread, off the loop the stall guard watches
+    old = await asyncio.to_thread(folded)
     # the reader that took the old manifest loads every part it names
     backend = _backend()
     staged = await VolumeFulls(tmp_path, [_FOLLOWED]).stage(backend, manifest=old)
@@ -370,14 +388,20 @@ async def test_a_reader_of_the_old_manifest_keeps_reading_its_parts_after_a_new_
 async def test_deletable_excludes_the_current_and_previous_manifests_files_and_a_reused_delta(tmp_path: Path) -> None:
     """Flips if the deletable list names a file the current or the previous manifest names, or a covered delta that a
     manifest names as a part, or leaves out a part or manifest neither names."""
-    first = _full(tmp_path, 1, VA=1)
-    second = _full(tmp_path, 1, VA=2)
-    reused = tmp_path / _TABLE / "w2.arrow"
-    reused.parent.mkdir(parents=True)
-    with reused.open("wb") as sink:
-        write_volume_file(sink, _rows("VA", 3))
-    part = FullPart(scope="state:VA", file=f"{_TABLE}/w2.arrow", version="inc:9", rows=3)
-    third = publish_full_manifest(tmp_path, term=1, tables={_TABLE: FullTable(version="inc:9", parts=(part,))})
+
+    def published() -> tuple[Any, Any, Any]:
+        first = _full(tmp_path, 1, VA=1)
+        second = _full(tmp_path, 1, VA=2)
+        reused = tmp_path / _TABLE / "w2.arrow"
+        reused.parent.mkdir(parents=True)
+        with reused.open("wb") as sink:
+            write_volume_file(sink, _rows("VA", 3))
+        part = FullPart(scope="state:VA", file=f"{_TABLE}/w2.arrow", version="inc:9", rows=3)
+        third = publish_full_manifest(tmp_path, term=1, tables={_TABLE: FullTable(version="inc:9", parts=(part,))})
+        return first, second, third
+
+    # the writer's part files and manifest are written in a thread, off the loop the stall guard watches
+    first, second, third = await asyncio.to_thread(published)
     assert third.previous == second.name
     deletable = set(deletable_full_files(tmp_path, covered_deltas=[f"{_TABLE}/w1.arrow", f"{_TABLE}/w2.arrow"]))
     assert deletable == {f".fulls/manifests/{first.name}", *first.files(), f"{_TABLE}/w1.arrow"}

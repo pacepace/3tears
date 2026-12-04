@@ -1004,33 +1004,43 @@ async def test_a_large_files_pass_builds_no_python_row_and_applies_it_exactly(_v
 
     world = _world()
     l3, log, lock, backend, follower = world
-    born = pa.table({"state": ["VA"] * _BIG_ROWS, "geo_id": list(range(_BIG_ROWS))})
-    l3.db.register("born", born)
-    l3.db.execute(f"INSERT INTO {_TABLE} SELECT state, geo_id, geo_id, 'first', ? FROM born", [_BORN])  # noqa: S608
-    l3.db.unregister("born")
-    log.commit([("VA", i) for i in range(_BIG_ROWS)])
+
+    def born() -> None:
+        rows = pa.table({"state": ["VA"] * _BIG_ROWS, "geo_id": list(range(_BIG_ROWS))})
+        l3.db.register("born", rows)
+        l3.db.execute(f"INSERT INTO {_TABLE} SELECT state, geo_id, geo_id, 'first', ? FROM born", [_BORN])  # noqa: S608
+        l3.db.unregister("born")
+        log.commit([("VA", i) for i in range(_BIG_ROWS)])
+
+    half = _BIG_ROWS // 2
+
+    def changed() -> None:
+        full = [_row("VA", i, i + 1, "second", _LATER) for i in range(half)]
+        votes = [_row("VA", i, i + 2, None, _LATER) for i in range(half, _BIG_ROWS)]
+        gone = [("VA", i) for i in range(0, _BIG_ROWS, 100)]
+        name = _save(
+            _volume,
+            "big",
+            ("rows", full, list(_NAMES)),
+            ("rows", votes, ["state", "geo_id", "votes"]),
+            ("deletes", gone, ()),
+        )
+        l3.db.execute(
+            f"UPDATE {_TABLE} SET votes = geo_id + 1, note = 'second', date_created = ? WHERE geo_id < ?",
+            [_LATER, half],
+        )  # noqa: S608
+        l3.db.execute(f"UPDATE {_TABLE} SET votes = geo_id + 2 WHERE geo_id >= ?", [half])  # noqa: S608
+        l3.db.execute(f"DELETE FROM {_TABLE} WHERE geo_id % 100 = 0")  # noqa: S608
+        log.commit([("VA", i) for i in range(_BIG_ROWS)], delta_file=name)
+
+    # the test's own setup, 20,000 rows of it, runs on a thread: its Python rows, delta file and L3 statements in one
+    # turn are the setup's, never the copy's, and on the loop they reach toward the loop-stall guard's limit
+    await asyncio.to_thread(born)
     await follower.warm()
     assert await follower.catch_up()
     l3.statements = 0
-    half = _BIG_ROWS // 2
-    full = [_row("VA", i, i + 1, "second", _LATER) for i in range(half)]
-    votes = [_row("VA", i, i + 2, None, _LATER) for i in range(half, _BIG_ROWS)]
-    gone = [("VA", i) for i in range(0, _BIG_ROWS, 100)]
-    name = _save(
-        _volume,
-        "big",
-        ("rows", full, list(_NAMES)),
-        ("rows", votes, ["state", "geo_id", "votes"]),
-        ("deletes", gone, ()),
-    )
-    l3.db.execute(
-        f"UPDATE {_TABLE} SET votes = geo_id + 1, note = 'second', date_created = ? WHERE geo_id < ?", [_LATER, half]
-    )  # noqa: S608
-    l3.db.execute(f"UPDATE {_TABLE} SET votes = geo_id + 2 WHERE geo_id >= ?", [half])  # noqa: S608
-    l3.db.execute(f"DELETE FROM {_TABLE} WHERE geo_id % 100 = 0")  # noqa: S608
-    log.commit([("VA", i) for i in range(_BIG_ROWS)], delta_file=name)
+    await asyncio.to_thread(changed)
     lock.commit("state:VA")
-    del full, votes, gone
     # the whole pass: the keys' hearing (one Arrow batch from the registry) with the stage
     tracemalloc.start()
     try:
@@ -1078,7 +1088,7 @@ async def test_a_large_files_pass_holds_no_turn_of_the_loop_long(_volume: Path) 
     as one Arrow batch, the follower keeps them so, and the merge runs on a thread."""
     world = _world()
     l3, log, lock, backend, follower = world
-    await asyncio.to_thread(_born, l3, log, [("VA", i) for i in range(_LOOP_ROWS)])
+    await asyncio.to_thread(lambda: _born(l3, log, [("VA", i) for i in range(_LOOP_ROWS)]))
     await follower.warm()
     assert await follower.catch_up()
 
@@ -1110,7 +1120,7 @@ async def test_a_large_pass_of_a_table_whose_scope_is_in_its_rows_stages_its_key
     world = _world(key=key, page_size=_LOOP_ROWS)
     l3, log, lock, backend, follower = world
     instant = "2026-11-03T21:45:00.000000+00:00"  # the key's instant as a delta file names it
-    await asyncio.to_thread(_born, l3, log, [(str(i), instant) for i in range(_LOOP_ROWS)])
+    await asyncio.to_thread(lambda: _born(l3, log, [(str(i), instant) for i in range(_LOOP_ROWS)]))
     await follower.warm()
     assert await follower.catch_up()
 
@@ -1185,7 +1195,7 @@ async def test_a_waited_for_commit_too_big_to_list_hears_its_keys_in_short_turns
     monkeypatch.setattr(copy_follower, "FILE_POLL_SECONDS", 0.01, raising=False)
     world = _world()
     l3, log, lock, backend, follower = world
-    await asyncio.to_thread(_born, l3, log, [("VA", i) for i in range(_LOOP_ROWS)])
+    await asyncio.to_thread(lambda: _born(l3, log, [("VA", i) for i in range(_LOOP_ROWS)]))
     await follower.warm()
     assert await follower.catch_up()
     l3.statements = 0

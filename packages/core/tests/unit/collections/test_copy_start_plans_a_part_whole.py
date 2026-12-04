@@ -8,6 +8,8 @@ be planned, so the table loaded whole at the start: every run of every state, no
 
 from __future__ import annotations
 
+import asyncio
+
 from pathlib import Path
 from typing import Any
 
@@ -107,8 +109,13 @@ async def test_one_part_that_cannot_be_planned_loads_whole_and_the_rest_newest_f
     """Flips if one part whose runs are not ranges of it makes the whole table's plan None (the table loads whole):
     the start plans the other part's runs, newest first with its older runs left to the back fill, the unplannable
     part as one newest range of all its rows, first; and the steps stage every row of both parts, none missing."""
-    planned = write_full_part(tmp_path, _TABLE.name, "state:AK", _rows("AK"), "inc:1", key=_KEY)
-    older = write_full_part(tmp_path, _TABLE.name, "state:AL", _rows("AL"), "inc:1", key=_OLDER_ORDER)
+    # the writer's part files are written in a thread, off the loop the stall guard watches
+    planned, older = await asyncio.to_thread(
+        lambda: (
+            write_full_part(tmp_path, _TABLE.name, "state:AK", _rows("AK"), "inc:1", key=_KEY),
+            write_full_part(tmp_path, _TABLE.name, "state:AL", _rows("AL"), "inc:1", key=_OLDER_ORDER),
+        )
+    )
     fulls = VolumeFulls(tmp_path, [_TABLE], poll_seconds=0.05)
     assert await fulls.part_plan(_TABLE, older, _part_runs) is None, "the older part's runs are not ranges of it"
 

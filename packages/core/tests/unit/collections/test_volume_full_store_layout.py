@@ -240,17 +240,25 @@ async def test_a_damaged_store_layout_part_fails_the_load(tmp_path: Path) -> Non
 async def test_a_sweep_never_takes_a_row_a_copy_serves(tmp_path: Path) -> None:
     """Flips if a served store-layout part still reads the volume's file (the writer's sweep would then take rows a
     copy serves), or the sweep lists a store-layout part a manifest in use names."""
-    first = (_new_part(tmp_path, "TX", [1, 2]), _new_part(tmp_path, "GA", [3]))
-    manifest = publish_full_manifest(tmp_path, term=1, tables={_TABLE: FullTable(version="inc:4", parts=first)})
-    shared = await SharedCopy([_FOLLOWED]).started()
-    try:
-        await _load(shared, tmp_path, manifest)
-        # two newer fulls, each a new TX part, GA's carried: the first TX part is named by neither in use
+
+    def written() -> tuple[tuple[FullPart, FullPart], Any]:
+        first = (_new_part(tmp_path, "TX", [1, 2]), _new_part(tmp_path, "GA", [3]))
+        return first, publish_full_manifest(tmp_path, term=1, tables={_TABLE: FullTable(version="inc:4", parts=first)})
+
+    def newer() -> tuple[FullPart, FullPart, list[str]]:
         second = _new_part(tmp_path, "TX", [1, 2, 4], "inc:5")
         publish_full_manifest(tmp_path, term=1, tables={_TABLE: FullTable(version="inc:5", parts=(second, first[1]))})
         third = _new_part(tmp_path, "TX", [1, 2, 4, 5], "inc:6")
         publish_full_manifest(tmp_path, term=1, tables={_TABLE: FullTable(version="inc:6", parts=(third, first[1]))})
-        swept = deletable_full_files(tmp_path)
+        return second, third, list(deletable_full_files(tmp_path))
+
+    # the writer's part files and manifests are written in a thread, off the loop the stall guard watches
+    first, manifest = await asyncio.to_thread(written)
+    shared = await SharedCopy([_FOLLOWED]).started()
+    try:
+        await _load(shared, tmp_path, manifest)
+        # two newer fulls, each a new TX part, GA's carried: the first TX part is named by neither in use
+        second, third, swept = await asyncio.to_thread(newer)
         assert first[0].file in swept
         assert not {second.file, third.file, first[1].file} & set(swept), "a part a manifest in use names is kept"
         for file in swept:

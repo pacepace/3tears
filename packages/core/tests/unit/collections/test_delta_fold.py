@@ -245,7 +245,9 @@ class _Writer:
         )
 
     async def commit(self, rows: Sequence[Mapping[str, Any]] = (), **kwargs: Any) -> str:
-        file = self.save(rows, **kwargs)
+        # the delta file (a commit's rows, 5,000 of them in several tests) is saved on a thread, off the loop the
+        # stall guard watches: the test's own writing, as the writer's process does it
+        file = await asyncio.to_thread(lambda: self.save(rows, **kwargs))
         self.tell(file)
         await self.folds.wait()
         return file

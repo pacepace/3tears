@@ -272,7 +272,7 @@ async def test_the_start_replays_no_key_its_states_part_already_holds(_volume: P
             if world.caught_up(await world.follower.catch_up()):
                 break
         staged = sum(world.passes.keys)
-        assert world.newer_held() == {"S0": _BIG_ROWS, "S1": _SMALL_ROWS}
+        assert await asyncio.to_thread(world.newer_held) == {"S0": _BIG_ROWS, "S1": _SMALL_ROWS}
         assert world.l3.statements == 0
         assert staged == _NEWER_KEYS, (
             f"catch-up staged {staged:,} keys over {len(world.passes.keys)} passes; only {_NEWER_KEYS:,} are newer "
@@ -287,10 +287,10 @@ async def test_a_pass_stages_at_most_its_bound_even_for_one_state_and_no_state_i
     the bound alone included (size bounds a pass, not state boundaries), or if a reader ever sees a state's commit
     partly applied between passes."""
     async with _World(_volume) as world:
-        seen = [world.newer_held()]
+        seen = [await asyncio.to_thread(world.newer_held)]
         for _ in range(100):
             caught = await world.follower.catch_up()
-            seen.append(world.newer_held())
+            seen.append(await asyncio.to_thread(world.newer_held))
             if world.caught_up(caught):
                 break
         whole = {"S0": (0, _BIG_ROWS), "S1": (0, _SMALL_ROWS)}

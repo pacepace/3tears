@@ -9,6 +9,7 @@ hashed about 36 times in one start.
 
 from __future__ import annotations
 
+import asyncio
 import dataclasses
 import hashlib
 import os
@@ -197,10 +198,13 @@ async def test_a_starts_plan_carries_each_parts_identity_to_every_step(
     """Flips if a start's plan (``VolumeFulls.part_plan``) does not carry the part as its job verified it to each step
     it stages (``VolumeFulls.stage_segment``), so the steps' reads hash every part again: over two states' parts and a
     step bound that cuts every part into several steps, the start hashes each part once."""
-    parts = [
-        write_full_part(tmp_path, _TABLE.name, f"state:{state}", _rows(state, "1"), "inc:1", key=_KEY)
-        for state in ("AK", "AL")
-    ]
+    # the writer's part files are written in a thread, off the loop the stall guard watches
+    parts = await asyncio.to_thread(
+        lambda: [
+            write_full_part(tmp_path, _TABLE.name, f"state:{state}", _rows(state, "1"), "inc:1", key=_KEY)
+            for state in ("AK", "AL")
+        ]
+    )
     fulls = VolumeFulls(tmp_path, [_TABLE], poll_seconds=0.05)
     hashed = _hashes(monkeypatch)
 
