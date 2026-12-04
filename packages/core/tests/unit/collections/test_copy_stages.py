@@ -512,6 +512,27 @@ class _Pointers:
         return [k for k in self.entries if k.startswith(prefix)]
 
 
+def _checkpoints(
+    shared: SharedCopy,
+    objects: _Objects,
+    pointers: _Pointers,
+    owner: str,
+    *,
+    derived: Sequence[FollowedTable] = (),
+) -> CopyCheckpoints:
+    """the checkpoints a replica of :data:`_FOLLOWED` (and ``derived``) writes, as ``owner``."""
+    return CopyCheckpoints(
+        name="votes",
+        tables=[_FOLLOWED, *derived],
+        backend=shared.copy,
+        store=objects,
+        pointers=pointers,
+        retire=objects.retire,
+        owner=owner,
+        part_rows=40,
+    )
+
+
 async def _replica(
     l3: _L3,
     log: _Log,
@@ -522,20 +543,15 @@ async def _replica(
     *,
     shared: SharedCopy | None = None,
     derived: Sequence[FollowedTable] = (),
+    checkpoints: CopyCheckpoints | None = None,
 ) -> tuple[SharedCopy, CopyFollower]:
+    """a replica following :data:`_FOLLOWED`, with ``checkpoints`` (:func:`_checkpoints`'s when None): a test that
+    writes checkpoints itself builds them and hands them in, the follower's own front door."""
     if shared is None:
         shared = await SharedCopy([_FOLLOWED]).started()
     tables = [_FOLLOWED]
-    checkpoints = CopyCheckpoints(
-        name="votes",
-        tables=[*tables, *derived],
-        backend=shared.copy,
-        store=objects,
-        pointers=pointers,
-        retire=objects.retire,
-        owner=owner,
-        part_rows=40,
-    )
+    if checkpoints is None:
+        checkpoints = _checkpoints(shared, objects, pointers, owner, derived=derived)
     registry = CollectionRegistry()
     registry.follow_generation(_TABLE)
     follower = CopyFollower(
@@ -700,11 +716,11 @@ async def test_a_table_kept_across_scopes_is_patched_by_the_keys_a_change_derive
     l3, log, lock, objects, pointers = _L3(), _Log(), _Seqlock(), _Objects(), _Pointers()
     l3.put([("VA", i, 1) for i in range(10)] + [("IL", i, 2) for i in range(5)] + [("OH", i, 3) for i in range(4)])
     log.commit(None)
+    shared = await _kept_totals()
+    checkpoints = _checkpoints(shared, objects, pointers, "a", derived=[_KEPT_TOTALS])
     shared, writer = await _replica(
-        l3, log, lock, objects, pointers, "a", shared=await _kept_totals(), derived=[_KEPT_TOTALS]
+        l3, log, lock, objects, pointers, "a", shared=shared, derived=[_KEPT_TOTALS], checkpoints=checkpoints
     )
-    checkpoints = writer._checkpoints  # noqa: SLF001 -- the test's own replica's
-    assert checkpoints is not None
     assert not await writer.start()  # no checkpoint: L3 read whole, then the whole settle
     assert await writer.catch_up()
     await writer.checkpointed()

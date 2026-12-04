@@ -44,10 +44,9 @@ def _main(argv: Sequence[str]) -> int:
         or (directory / f"{name}.json").read_bytes() != vectors_bytes(name)
     ]
     for name in stale:
-        print(
+        sys.stderr.write(
             f"{directory / f'{name}.json'} is not the installed 3tears' {name}.json: "
-            f"run `python -m threetears.core.testing.shared_vectors write {directory} {name}`",
-            file=sys.stderr,
+            f"run `python -m threetears.core.testing.shared_vectors write {directory} {name}`\n"
         )
     return 1 if stale else 0
 
