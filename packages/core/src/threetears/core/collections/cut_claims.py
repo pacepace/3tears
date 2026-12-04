@@ -31,7 +31,7 @@ opened), as one of two typed answers (:data:`CutStanding`):
 **What a position is, per source table** (:data:`CutPosition`): the writer's token ``{incarnation}:{N}`` and, once a
 delta has reached it, the table's place in 3tears' durable delta list at that token (``delta_list.DeltaListPosition``:
 the list position of the table's last record at or before the token), written as one text,
-``{incarnation}:{N}@{K}`` (``moved_keys.position_text``, read back by ``moved_keys.listed_at``). Why both: the cut's next delta is
+``{incarnation}:{N}@{K}`` (``delta_list.position_text``, read back by ``delta_list.listed_at``). Why both: the cut's next delta is
 read from the list by position (``delta_list.delta_file_ranges_at``: ``ceil(R / 128) + 1`` blocks for R records, by
 name), whatever its age; a token alone needs a one-time search of the list for its place
 (``delta_list.delta_list_position``, about ``log2(blocks)`` block reads). A full's position is the copy's token alone
@@ -65,7 +65,7 @@ from enum import StrEnum
 from typing import ClassVar, Final
 
 from threetears.core.collections.file_sets import FileSetPositions, FileSetWriter
-from threetears.core.collections.moved_keys import listed_at
+from threetears.core.collections.delta_list import listed_at
 from threetears.core.coordination import HeldLease, KVLease, LeaseUnavailable
 from threetears.core.frozen_state import frozen
 from threetears.observe import contain, get_logger
@@ -104,7 +104,7 @@ CUT_LEASE_PREFIX: Final = "file-set-cut"
 
 #: per source table, the writer position a cut's files reach: the token (``{incarnation}:{N}``, 3tears
 #: ``epoch_change``), and after a delta its place in the table's durable delta list (``{incarnation}:{N}@{K}``,
-#: ``moved_keys.position_text``)
+#: ``delta_list.position_text``)
 CutPosition = Mapping[str, str]
 
 

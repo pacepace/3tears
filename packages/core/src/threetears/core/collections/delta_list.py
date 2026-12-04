@@ -151,6 +151,8 @@ __all__ = [
     "delta_list_entry_at",
     "delta_list_gap",
     "delta_list_head_job",
+    "listed_at",
+    "position_text",
     "delta_list_position",
     "thin_delta_list_job",
 ]
@@ -1207,3 +1209,38 @@ def thin_delta_list_job(root: str, table: str, incarnation: str) -> tuple[int, i
         floor += 1
         removed += 1
     return removed, floor
+
+
+#: Why the two below live here and not in moved_keys, which uses them most: they are text only, and cut_claims
+#: reads a recorded position with them. moved_keys is Arrow's own (NumPy and pyarrow at its top), so importing
+#: from it made cut_claims fail to import in a core installed without the Arrow extras
+#: a position written with its list place: the token (whose count is digits after its last ``:``), ``@``, the place. A
+#: token alone never matches: nothing follows its count
+_LISTED: Final = re.compile(r"^(?P<token>.*:\d+)@(?P<place>\d+)$")
+
+
+def position_text(at: DeltaListPosition) -> str:
+    """a table's position as a cut records it: the token and its place in the table's durable delta list.
+
+    :param at: the position, as ``delta_list.delta_file_ranges_at`` answers where a reader stands
+    :ptype at: DeltaListPosition
+    :return: ``{incarnation}:{N}@{K}``
+    :rtype: str
+    """
+    return f"{at.token}@{at.position}"
+
+
+def listed_at(position: str) -> tuple[str, DeltaListPosition | None]:
+    """a recorded position's token, and its place in the durable delta list when it records one (a delta's); None
+    for a token alone (a full's, which reached the copy's token and no list place).
+
+    :param position: the recorded position
+    :ptype position: str
+    :return: the token, and the list position or None
+    :rtype: tuple[str, DeltaListPosition | None]
+    """
+    matched = _LISTED.match(position)
+    if matched is None:
+        return position, None
+    token = matched.group("token")
+    return token, DeltaListPosition(token=token, position=int(matched.group("place")))

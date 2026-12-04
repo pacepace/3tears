@@ -48,6 +48,24 @@ _ARROW_DISTRIBUTIONS = frozenset({"pyarrow", "numpy"})
 #: the modules that import pyarrow or NumPy at module top, each with its reason. Everything else in core and epoch
 #: imports without them.
 _ARROW_MODULES: dict[str, str] = {
+    "threetears.core.collections.moved_keys": (
+        "the first file-set stage: each delta file's keys read and filed by cut in Arrow and NumPy, in a worker as "
+        "shared Arrow"
+    ),
+    "threetears.core.collections.moved_rows": (
+        "the second file-set stage: the moved keys' rows taken from the copy's Arrow parts by key (arrow_keys, "
+        "shared_copy)"
+    ),
+    "threetears.core.collections.cut_updates": (
+        "the fourth file-set stage: the moved keys and rows written as a cut's file; built on moved_keys and "
+        "moved_rows, its segments Arrow tables"
+    ),
+    "threetears.core.collections.cut_update_costs": (
+        "a files update's cost meter: runs moved_keys' and shared_copy's Arrow jobs on its pool"
+    ),
+    "threetears.core.testing.change_costs": (
+        "test support: a file-set change's cost bounds, measured with an Arrow yardstick job on SharedArrowPool"
+    ),
     "threetears.core.change_note_fold": (
         "a restore's serving side: hands its note pages to a worker as Arrow tables (shared_arrow), never pickled"
     ),

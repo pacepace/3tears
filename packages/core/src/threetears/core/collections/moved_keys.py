@@ -59,7 +59,6 @@ list's jobs cost is kept on :attr:`MovedKeys.list_costs`.
 from __future__ import annotations
 
 import asyncio
-import re
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass, replace
 from enum import StrEnum
@@ -74,6 +73,8 @@ from threetears.core.arrow_keys import PREFIX_SCOPE, PREFIX_WIDTH, distinct_keys
 from threetears.core.collections.delta_files import DeltaFileUnreadableError, DeltaKeyRows, read_delta_key_rows
 from threetears.core.collections.delta_list import (
     DeltaListPosition,
+    listed_at,
+    position_text,
     DeltaListRange,
     delta_file_ranges_at,
     delta_list_position,
@@ -116,38 +117,6 @@ __all__ = [
 ]
 
 log = get_logger(__name__)
-
-
-#: a position written with its list place: the token (whose count is digits after its last ``:``), ``@``, the place. A
-#: token alone never matches: nothing follows its count
-_LISTED: Final = re.compile(r"^(?P<token>.*:\d+)@(?P<place>\d+)$")
-
-
-def position_text(at: DeltaListPosition) -> str:
-    """a table's position as a cut records it: the token and its place in the table's durable delta list.
-
-    :param at: the position, as ``delta_list.delta_file_ranges_at`` answers where a reader stands
-    :ptype at: DeltaListPosition
-    :return: ``{incarnation}:{N}@{K}``
-    :rtype: str
-    """
-    return f"{at.token}@{at.position}"
-
-
-def listed_at(position: str) -> tuple[str, DeltaListPosition | None]:
-    """a recorded position's token, and its place in the durable delta list when it records one (a delta's); None
-    for a token alone (a full's, which reached the copy's token and no list place).
-
-    :param position: the recorded position
-    :ptype position: str
-    :return: the token, and the list position or None
-    :rtype: tuple[str, DeltaListPosition | None]
-    """
-    matched = _LISTED.match(position)
-    if matched is None:
-        return position, None
-    token = matched.group("token")
-    return token, DeltaListPosition(token=token, position=int(matched.group("place")))
 
 
 #: the cut a delete marker naming no scope is filed under, for a table keyed without its scope (3tears
