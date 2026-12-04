@@ -6,6 +6,16 @@ packages (bumped in lock-step).
 
 ## Unreleased
 
+### docs: copies, delta files and file sets, for other teams
+
+**New** (docs and a sample only; no code changes): `docs/copies-and-file-sets.md` covers four tasks: publishing
+files from a table (`cut_updates.update_set`), reading a copy by key (`keyed_rows_job`, `keyed_prefix_rows_job`),
+following delta files from any position (`delta_list_position`, `delta_file_ranges_at`, `read_delta_key_rows`,
+`delta_range_keys`), and what recovery answers. Its runnable sample, `packages/core/examples/orders_file_sets.py`,
+is run by `test_orders_file_sets_sample.py`, which holds every snippet and output line on the page to it.
+
+**Consumers:** nothing to do.
+
 ### core: a copy's let-go count includes the rows a writer's copy-only drops removed
 
 **Changed** (the owner's ruling of 2026-12-03: "rows let go" means every row the copy let go, whichever mechanism did
