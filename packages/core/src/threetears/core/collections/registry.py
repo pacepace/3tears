@@ -1341,14 +1341,20 @@ class CollectionRegistry:
             if change.reason == RESET_REASON and change.delta_file_owed is not None and await self._owed_unread(change):
                 # its owner has not written its file yet: never a drop of the table (the catch-up waits on it)
                 pass
-            elif (
-                change.reason == RESET_REASON and change.delta_file is not None and await self._apply_file_reset(change)
-            ):
-                pass
             elif change.reason == RESET_REASON:
+                # a reset is the one whole-table change an operator makes: this process's own caches drop the table
+                # here, through the one drop, whether its record names a file or not. A file saying the clear is read
+                # first, so a cache taking files is told the clear and then the file's keys, never to reload
+                cleared = await self._reset_file_reach(change) if change.delta_file is not None else None
                 self.drop_table(
-                    change.table, reason=f"epoch {change.token} reset the table", why="reset", token=change.token
+                    change.table,
+                    reason=f"epoch {change.token} reset the table",
+                    why="reset",
+                    token=change.token,
+                    cleared_by_file=cleared is not None,
                 )
+                if cleared is not None:
+                    await self._apply_reset_file_keys(change, cleared)
             elif change.prefixes and change.delta_file is not None and change.delta_file_unconfirmed:
                 if not await self._apply_unconfirmed_prefixes(change):
                     # no copy here waits for files: this process's own caches drop the prefixes, as for a load naming
@@ -1508,12 +1514,11 @@ class CollectionRegistry:
         )
         return True
 
-    async def _apply_file_reset(self, change: EpochChange) -> bool:
-        """apply a reset's epoch from the delta file its record names (a writer from 0.97): the clear, the one empty
-        prefix, then the rows the reset's transaction wrote after it. This process's own caches of the table drop it
-        whole (its L1 rows and cached scans: what they hold of the old table, by name, no read); a derived cache that
-        takes files (``on_file_prefixes``, a copy) is told the clear and the epoch, then every key the file names; one
-        that takes none is told the reset as before (``on_table_reset``, or dropped).
+    async def _reset_file_reach(self, change: EpochChange) -> DeltaKeys | None:
+        """what a reset's delta file says (a writer from 0.97): the clear, the one empty prefix, then the rows the
+        reset's transaction wrote after it. :meth:`apply_epoch_change` drops the table here as for any reset
+        (:meth:`drop_table`), telling a derived cache that takes files (``on_file_prefixes``, a copy) the clear in place
+        of the reset, then :meth:`_apply_reset_file_keys` tells it every key the file names.
 
         Why (study of unknown keys, 2026-12-02, cause 2): a reset's record named no file, so every copy started the table
         again from a full and every reader following by key met "keys unknown" there. The file says the change exactly:
@@ -1521,10 +1526,10 @@ class CollectionRegistry:
 
         :param change: a reset's record naming its delta file
         :ptype change: EpochChange
-        :return: ``True`` once applied; ``False`` when the file cannot be had or does not say the clear, for the reset to
-            be applied as one naming no file (the table read again as on a first start): a lost reset file is one of the
+        :return: the file's reach; ``None`` when the file cannot be had or does not say the clear, for the reset to be
+            applied as one naming no file (the table read again as on a first start): a lost reset file is one of the
             allowed whole reloads, never a wait for a recreate (nothing recreates a clear)
-        :rtype: bool
+        :rtype: DeltaKeys | None
         :raises OSError: when the volume itself fails the read (an errno): the pass fails and is tried again
         """
         assert change.delta_file is not None  # noqa: S101 -- the caller's condition
@@ -1542,19 +1547,20 @@ class CollectionRegistry:
                     }
                 },
             )
-            return False
-        # counted as the reset it is (collection_whole_table_drops_total{why="reset"}): this process's own L1 and scans
-        WHOLE_TABLE_DROPS.count("reset", table=change.table)
-        self.drop_local_scans(change.table)
-        collection = self._collections.get(change.table)
-        rows = collection.drop_cached_table() if collection is not None else 0
-        for registration in tuple(self._derived_caches.get(change.table, ())):
-            if registration.on_file_prefixes is not None:
-                registration.on_file_prefixes([{}], change.token)
-            elif registration.on_table_reset is not None:
-                registration.on_table_reset(change.token)
-            else:
-                registration.on_table_dropped()
+            return None
+        return reach
+
+    async def _apply_reset_file_keys(self, change: EpochChange, reach: DeltaKeys) -> None:
+        """after a reset's drop (:meth:`drop_table`, the clear told to each cache taking files), every key its file
+        names, at the reset's epoch: the rows the reset's transaction wrote after the clear.
+
+        :param change: a reset's record naming its delta file
+        :ptype change: EpochChange
+        :param reach: what the file says (:meth:`_reset_file_reach`)
+        :ptype reach: DeltaKeys
+        :return: nothing
+        :rtype: None
+        """
         await self._tell_keys(change.table, change.token, reach)
         log.info(
             "a reset's epoch applied from its delta file: the table cleared, then its rows",
@@ -1563,12 +1569,10 @@ class CollectionRegistry:
                     "table": change.table,
                     "epoch": change.token,
                     "file": change.delta_file,
-                    "l1_rows": rows,
                     "keys": reach.keys.num_rows,
                 }
             },
         )
-        return True
 
     async def _apply_file_keys(self, change: EpochChange) -> bool:
         """apply a keys-unknown epoch's rows as its delta file names them, each as its row message would be, stamped
@@ -2011,7 +2015,15 @@ class CollectionRegistry:
             _tables_behind().set(len(self._behind))
             log.info("caught up on a table after being behind", extra={"extra_data": {"table": table_name}})
 
-    def drop_table(self, table_name: str, *, reason: str, why: str = "local", token: str | None = None) -> None:
+    def drop_table(
+        self,
+        table_name: str,
+        *,
+        reason: str,
+        why: str = "local",
+        token: str | None = None,
+        cleared_by_file: bool = False,
+    ) -> None:
         """drop everything this process holds of ``table_name``, because a write changed the whole table.
 
         For a write whose reach is the table itself: a truncate, a file load, an announced migration,
@@ -2036,6 +2048,10 @@ class CollectionRegistry:
         :param token: a reset's generation token, when the record that told it names one: what ``on_table_reset`` is
             given, so a copy loading the table from the delta-files volume waits for a full at or past it
         :ptype token: str | None
+        :param cleared_by_file: a reset whose delta file says the clear (:meth:`_reset_file_reach`): a derived cache
+            that takes files (``on_file_prefixes``, a copy) is told the clear, the one empty prefix, at ``token`` in
+            place of the reset, and its caller then tells it the file's keys; no copy reloads the table
+        :ptype cleared_by_file: bool
         :return: nothing
         :rtype: None
         """
@@ -2045,7 +2061,9 @@ class CollectionRegistry:
         rows = collection.drop_cached_table() if collection is not None else 0
         derived = tuple(self._derived_caches.get(table_name, ()))
         for registration in derived:
-            if why == "reset" and registration.on_table_reset is not None:
+            if cleared_by_file and token is not None and registration.on_file_prefixes is not None:
+                registration.on_file_prefixes([{}], token)
+            elif why == "reset" and registration.on_table_reset is not None:
                 registration.on_table_reset(token)
             else:
                 registration.on_table_dropped()

@@ -6,6 +6,21 @@ packages (bumped in lock-step).
 
 ## Unreleased
 
+### core: a reset naming its delta file is dropped through the registry's one drop; owed file names use uuid7
+
+**Changed:** a reader applying a reset whose record names its delta file drops the table here through
+`CollectionRegistry.drop_table(..., why="reset")`, as a reset naming no file does, never in a second place of its
+own. `drop_table` takes `cleared_by_file=False`: when true, a derived cache that takes files (`on_file_prefixes`, a
+copy) is told the clear (the one empty prefix) at the reset's epoch in place of the reset, and the registry then tells
+it the file's keys. What a reader ends with is unchanged: no row of the old table in L1, and its copy holds exactly the
+rows written after the clear. The writer of such a reset drops its own L1 once, before the advance, from the one drop
+site `_drop_and_advance` already had.
+
+An owed file's name (`owed_delta_file_name`) and a racing write's temporary name carry a uuid7's hex in place of a
+uuid4's: the same shape and length (`<table>/owed-<32 hex>.arrow`), and nothing orders by it.
+
+**Consumers:** none.
+
 ### core: a lost log's recovery reads nothing under a leftover file's copy-only drop
 
 **Fixed:** after a lost epoch log, the writer's recovery (decision 28) read every prefix a leftover delta file named

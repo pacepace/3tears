@@ -2882,7 +2882,8 @@ def write_table_file(root: Path, table_name: str, write_id: str, table: Any, *, 
     name = _delta_file_name(table_name, write_id)
     final = root / name
     final.parent.mkdir(parents=True, exist_ok=True)
-    own = f".{os.getpid()}.{uuid.uuid4().hex}" if racing else ""
+    # a uuid7, as every id in 3tears: unique per write (its random tail), and only this process ever opens the name
+    own = f".{os.getpid()}.{uuid.uuid7().hex}" if racing else ""
     partial = final.parent / f".{write_id}{own}{_PARTIAL_SUFFIX}"
     renamed = False
     try:

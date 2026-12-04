@@ -913,7 +913,8 @@ def _check_delta_file(delta_file: str | None) -> None:
 
 def owed_delta_file_name(table: str) -> str:
     """a fresh name for an owed delta file of ``table`` (module docstring), as a write's file is named
-    (``<table>/<write id>.arrow``): its write id ``owed-`` and a random hex, so two producers never name one file.
+    (``<table>/<write id>.arrow``): its write id ``owed-`` and a fresh uuid7's hex, so two producers never name one file
+    (the same 32 hex characters a uuid4 gave, so the name's shape and bound are unchanged).
 
     :param table: the table
     :ptype table: str
@@ -921,7 +922,7 @@ def owed_delta_file_name(table: str) -> str:
     :rtype: str
     :raises ValueError: when the name would be refused (a table name no record carries)
     """
-    name = f"{table}/owed-{uuid.uuid4().hex}.arrow"
+    name = f"{table}/owed-{uuid.uuid7().hex}.arrow"
     _check_delta_file(name)
     return name
 
