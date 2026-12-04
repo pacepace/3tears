@@ -43,6 +43,11 @@ now bounds a wait for a connection at 30 s (below). Two things follow for a cons
 - A wait that used to hang now raises `PoolAcquireTimeoutError`, a `TimeoutError`. A caller that answers a timed-out
   `acquire` with "pool busy" (the hub's broker doors) answers it the same; any other caller sees a `TimeoutError` where
   it used to wait without end. A pool that must wait without limit passes `acquire_timeout=None`, with its reason.
+- A release is bounded by the same limit. Nothing changes while the database answers. When a peer stops answering
+  while a statement is cancelled, the connection is terminated after 30 s instead of staying checked out for ever:
+  the caller's `async with` (or `pool.release`) raises asyncpg's `TimeoutError`, one ERROR line names the pool,
+  `threetears_pg_pool_connections_terminated_on_release_total{pool}` counts it, and the pool opens a fresh connection
+  on the next acquire.
 - The helper no longer calls `asyncpg.create_pool`; it builds `BoundedAcquirePool` itself. A unit test that patches
   `asyncpg.create_pool` to hand the helper a stand-in pool (the hub's `tests/unit/hub/test_startup_db_fail_fast.py`
   and `test_process_pools_start_through_the_retrying_start.py`, the gateway's `tests/unit/gateway/test_service.py`)
@@ -278,6 +283,18 @@ ERROR naming the pool, its size, the connections in use and the limit; and count
 25, 30 and 35 s: the whole range up to the 30 s limit and one past it, so a pool filling up shows before its waits run
 out (prometheus' default buckets stop at 10 s). A cancelled wait raises `CancelledError` and counts nothing; a `TimeoutError` from
 inside a wait under the pool's own limit (a connect's own bound) stays itself.
+
+**Fixed:** a release could hold its connection for ever. asyncpg spends a release's budget waiting for a cancelled
+statement's cancellation to be acknowledged and then on the reset, and takes that budget from the acquire's own
+`timeout`, which an acquire that named none left None: a statement cancelled on a peer that vanished without a TCP
+reset kept its connection checked out, and the pool looked full for ever. A wait that names no `timeout` now hands the
+pool's `acquire_timeout` to asyncpg as the acquire's timeout, so every release has that budget; when it runs out asyncpg
+terminates the connection, `BoundedAcquirePool.release` counts it in
+`threetears_pg_pool_connections_terminated_on_release_total{pool}` and logs one ERROR naming the pool, and asyncpg's
+`TimeoutError` reaches the caller as before. A caller's own `timeout=` stays its release's budget; a pool built with
+`acquire_timeout=None` keeps the unbounded release. (asyncpg 0.32.0 also ends a cancellation it cannot complete within
+the connection's `command_timeout` by terminating the connection, so a pool with a `command_timeout` was bounded on
+that path already; a pool without one, or a reset that never answers, was not.)
 
 A datasource driver answers it as it answered asyncpg's bare `TimeoutError`: a borrowed pool's (5 s,
 `BORROWED_POOL_ACQUIRE_TIMEOUT_SECONDS`) is `DriverPoolBusyError`, caused by it; the driver's own pool's is raised as
