@@ -39,6 +39,7 @@ from typing import Any, Final
 import asyncpg
 
 from threetears.core.config import DEFAULT_POOL_ACQUIRE_TIMEOUT_SECONDS
+from threetears.observe.failures import BusyNothingRanError
 from threetears.observe import get_logger
 from threetears.observe.metrics import counter, histogram
 
@@ -80,12 +81,14 @@ _ACQUIRE_WAIT_SECONDS = histogram(
 )
 
 
-class PoolAcquireTimeoutError(TimeoutError):
+class PoolAcquireTimeoutError(TimeoutError, BusyNothingRanError):
     """no connection of a platform pool came free within the wait's limit; nothing ran.
 
     A :class:`TimeoutError`, so a caller that answers a timed-out ``acquire`` with "pool busy" (the
     hub's broker doors; :class:`threetears.datasources.drivers.asyncpg_driver.AsyncpgDriver` on a
-    borrowed pool, which raises its ``DriverPoolBusyError`` from it) answers this the same.
+    borrowed pool, which raises its ``DriverPoolBusyError`` from it) answers this the same. A
+    :class:`~threetears.observe.failures.BusyNothingRanError`, so a request handler that fails with
+    it answers its caller "busy, nothing ran" (``threetears.nats.RequestBusyError``), not "something broke".
 
     :param pool_name: the pool's name (``create_pool_with_startup_timeout(pool_name=...)``)
     :ptype pool_name: str
