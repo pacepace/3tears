@@ -8,6 +8,17 @@ packages (bumped in lock-step).
 
 ## v0.96.6 -- 2026-12-03
 
+### evals: the job lease holder takes its clock from outside
+
+**Added:** `JobLeases(..., clock=..., sleep=...)`: every reckoning the holder makes of how old a lease is (the
+self-fence after a whole lease unrenewed, what is left of it for a renewal's store call, a shutdown's deadline, a late
+renewal's log line) reads `clock`, and every wait it makes (the renewal interval, a contended renewal's backoff, the
+bound on each store call) passes by `sleep`. They default to `time.monotonic` and `asyncio.sleep`, so a process that
+passes neither keeps time exactly as before. The lease tests now drive both, with the store's time, from one test
+clock: their 1-3 s leases ran on wall time and lapsed whenever a loaded CI runner stalled the process that long.
+
+**Consumers:** nothing to change.
+
 ### scrape: a listing's links are found in a worker process, off the event loop
 
 **Fixed:** `MultiDocumentDriver.render` in HTML mode parsed the listing and walked its links on the caller's event
