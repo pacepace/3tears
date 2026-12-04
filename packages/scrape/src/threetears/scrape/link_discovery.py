@@ -10,7 +10,7 @@ interpreter lock just as long, so the parse runs in a worker process
 (:class:`~threetears.core.process_workers.ProcessWorkers`), as the page finder's candidate check does
 (:mod:`threetears.scrape.page_structure`); the fetch stays on the loop.
 
-**What crosses.** In: the body's bytes and plain text values. Out: one Arrow IPC stream of :data:`LINK_SCHEMA`, as
+**What crosses.** In: the body's bytes and plain text values. Out: one Arrow IPC stream of ``url`` and ``label``, both text and never null, as
 bytes (a listing's links are a small table; :mod:`threetears.core.shared_arrow` is for tables too large for bytes).
 
 This module imports only what the parse needs, so the worker that imports it stays small: never the driver's HTTP
@@ -26,10 +26,10 @@ import pyarrow as pa
 import pyarrow.ipc as ipc
 from bs4 import BeautifulSoup
 
-__all__ = ["LINK_SCHEMA", "discover_links_labeled", "labeled_links_ipc", "links_table"]
+__all__ = ["discover_links_labeled", "labeled_links_ipc", "links_table"]
 
 #: one row a matched element: its link resolved against the base, and its visible text ("" when it has none)
-LINK_SCHEMA: Final = pa.schema(
+_LINK_SCHEMA: Final = pa.schema(
     [pa.field("url", pa.string(), nullable=False), pa.field("label", pa.string(), nullable=False)]
 )
 
@@ -92,7 +92,7 @@ def labeled_links_ipc(raw: bytes, encoding: str, base_url: str, link_selector: s
     :ptype link_selector: str
     :param attribute: the attribute of each match that holds its link
     :ptype attribute: str
-    :return: one Arrow IPC stream of :data:`LINK_SCHEMA`, the links in document order
+    :return: one Arrow IPC stream of ``url`` and ``label``, both text and never null, the links in document order
     :rtype: bytes
     """
     labeled = discover_links_labeled(
@@ -100,10 +100,10 @@ def labeled_links_ipc(raw: bytes, encoding: str, base_url: str, link_selector: s
     )
     table = pa.table(
         [pa.array([url for url, _ in labeled], pa.string()), pa.array([label for _, label in labeled], pa.string())],
-        schema=LINK_SCHEMA,
+        schema=_LINK_SCHEMA,
     )
     sink = pa.BufferOutputStream()
-    with ipc.new_stream(sink, LINK_SCHEMA) as writer:
+    with ipc.new_stream(sink, _LINK_SCHEMA) as writer:
         writer.write_table(table)
     stream: bytes = sink.getvalue().to_pybytes()
     return stream
@@ -114,11 +114,11 @@ def links_table(stream: bytes) -> pa.Table:
 
     :param stream: one Arrow IPC stream
     :ptype stream: bytes
-    :return: the links, :data:`LINK_SCHEMA`
+    :return: the links, ``url`` and ``label``, both text and never null
     :rtype: pa.Table
-    :raises ValueError: when the stream's schema is not :data:`LINK_SCHEMA`
+    :raises ValueError: when the stream's schema is not ``url`` and ``label``, both text and never null
     """
     table = ipc.open_stream(pa.py_buffer(stream)).read_all()
-    if not table.schema.equals(LINK_SCHEMA):
-        raise ValueError(f"a link stream of schema {table.schema}, not {LINK_SCHEMA}")
+    if not table.schema.equals(_LINK_SCHEMA):
+        raise ValueError(f"a link stream of schema {table.schema}, not {_LINK_SCHEMA}")
     return table

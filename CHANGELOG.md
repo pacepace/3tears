@@ -29,7 +29,7 @@ in, the links come back as one Arrow table (`url`, `label`, both strings), and t
 dies fails that listing with `MultiDocumentDriverError` code `discovery_failed`; the pool is replaced at the next.
 `discover_links` and `discover_links_labeled` are unchanged and still importable from
 `threetears.scrape.drivers.multi_document`: plain functions that run where they are called. The worker's half is the
-public module `threetears.scrape.link_discovery` (`LINK_SCHEMA`, `discover_links_labeled`, `labeled_links_ipc`,
+public module `threetears.scrape.link_discovery` (`discover_links_labeled`, `labeled_links_ipc`,
 `links_table`), and `MultiDocumentDriver(link_workers=...)` takes the pool the links are found in (default: the
 process's shared one).
 

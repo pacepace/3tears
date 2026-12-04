@@ -174,7 +174,7 @@ async def _discover_links_in_worker(
     """The listing's document URLs, found in the link worker (*workers*); the loop only waits.
 
     The body crosses as its bytes and the codec ``response.text`` would decode it with; the links come back as one
-    Arrow table (:data:`~threetears.scrape.link_discovery.LINK_SCHEMA`). No fallback to the loop: a worker that dies
+    Arrow table (columns ``url`` and ``label``). No fallback to the loop: a worker that dies
     fails this listing, and the pool is replaced at the next.
 
     :param response: the listing's response

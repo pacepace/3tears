@@ -1,7 +1,7 @@
 """MultiDocumentDriver's HTML link discovery runs in a worker process, never on the event loop.
 
 The walk itself (``discover_links_labeled``) is unchanged and pinned by ``test_driver_multi_document.py``; these tests
-pin where it runs, what crosses (the body's bytes in, one Arrow table of ``LINK_SCHEMA`` out), that the answer is the
+pin where it runs, what crosses (the body's bytes in, one Arrow table of ``url`` and ``label`` out), that the answer is the
 same as the walk run in place, and each failure path. Why a worker, with the measured numbers:
 :mod:`threetears.scrape.link_discovery`.
 """
@@ -17,7 +17,7 @@ import pyarrow as pa
 import pyarrow.ipc as ipc
 import pytest
 import threetears.scrape.link_discovery as link_discovery
-from threetears.scrape.link_discovery import LINK_SCHEMA, discover_links_labeled, labeled_links_ipc, links_table
+from threetears.scrape.link_discovery import discover_links_labeled, labeled_links_ipc, links_table
 from threetears.core.process_workers import ProcessWorkers
 from threetears.scrape.driver import RenderedPage, ScrapeDriver
 from threetears.scrape.drivers import multi_document
@@ -110,7 +110,9 @@ class TestTheWorkerJobAnswersAsTheWalk:
 
         table = links_table(stream)
 
-        assert table.schema.equals(LINK_SCHEMA)
+        assert table.schema.equals(
+            pa.schema([pa.field("url", pa.string(), nullable=False), pa.field("label", pa.string(), nullable=False)])
+        )
         assert list(zip(table.column("url").to_pylist(), table.column("label").to_pylist(), strict=True)) == (
             discover_links_labeled(html, base_url, selector, attribute=attribute)
         )
