@@ -18,8 +18,9 @@ the pod the CDN's copy expires on its own, as before.
 
 **Hub responder obligations:**
 
-1. Subscribe :meth:`threetears.nats.Subjects.hub_cache_index_moved` in a queue group; a body that does not
-   decode or breaks its bounds is answered ``INVALID_REQUEST``, as is a ``customer_id`` that is no existing
+1. Subscribe :meth:`threetears.nats.Subjects.hub_cache_index_moved` in a queue group and decode each body with
+   the tolerant reader, ``threetears.core.hub_readers.TolerantCacheIndexMovedRequest`` (a newer pod's added field
+   is ignored); a body that does not decode or breaks its bounds is answered ``INVALID_REQUEST``, as is a ``customer_id`` that is no existing
    customer's, and a non-empty ``scope`` while the hub purges only a pod's one global index.
 2. Verify ``identity_token`` as every forwarded-token subject does; a token that does not verify, or names
    anything but a tool pod, is answered ``IDENTITY_REFUSED``.

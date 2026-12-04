@@ -16,8 +16,9 @@ append naming the file; the pod, which may not write it, tells the hub when the 
 
 **Hub responder obligations:**
 
-1. Subscribe :meth:`threetears.nats.Subjects.hub_owed_file_written` in a queue group; a body that does not decode or
-   breaks its bounds is answered ``INVALID_REQUEST``.
+1. Subscribe :meth:`threetears.nats.Subjects.hub_owed_file_written` in a queue group and decode each body with the
+   tolerant reader, ``threetears.core.hub_readers.TolerantOwedFileWrittenRequest`` (a newer pod's added field is
+   ignored); a body that does not decode or breaks its bounds is answered ``INVALID_REQUEST``.
 2. Verify ``identity_token`` as every forwarded-token subject does; a token that does not verify, or names anything
    but a tool pod, is answered ``IDENTITY_REFUSED``.
 3. Take the schema from the VERIFIED pod alone, never from the request (it names none), and call

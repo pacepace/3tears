@@ -98,6 +98,30 @@ read `unrecognised`.
 
 **Consumers:** nothing to do. A malformed stored position now raises `PositionTextError` where it was read wrongly.
 
+### core: the hub reads owed-file and index-moved reports tolerantly
+
+**New:** `threetears.core.hub_readers`, the hub's readers of two tool pod -> hub reports whose contracts are in
+`threetears.nats`, which cannot depend on core's `TolerantWireModel`:
+
+- `class TolerantOwedFileWrittenRequest(OwedFileWrittenRequest, TolerantWireModel)` reads
+  `threetears.nats.owed_file_requests.OwedFileWrittenRequest`.
+- `class TolerantCacheIndexMovedRequest(CacheIndexMovedRequest, TolerantWireModel)` reads
+  `threetears.nats.cache_index_requests.CacheIndexMovedRequest`.
+
+Each is the contract's model (`model_config = ConfigDict(extra="ignore")`, every field, bound and check unchanged),
+so a field a newer pod adds is ignored instead of refusing the report, and an instance is still an
+`OwedFileWrittenRequest` / `CacheIndexMovedRequest`. The pod's senders (`report_owed_file_written`,
+`report_cache_index_moved`) keep the strict models. Both readers are on the tolerant-reader gate's inventory
+(`tests/enforcement/test_wire_models_are_tolerant_readers.py`).
+
+**Consumers (the hub):** decode each report with its reader, `TolerantOwedFileWrittenRequest.model_validate_json(raw)`
+in place of `OwedFileWrittenRequest.model_validate_json(raw)` and `TolerantCacheIndexMovedRequest.model_validate_json(raw)`
+in place of `CacheIndexMovedRequest.model_validate_json(raw)`, importing both from `threetears.core.hub_readers`. Type
+hints naming the contract's models stay. Until the hub does, the first field a later pod adds to either report is
+refused at a hub on this release.
+
+**Upgrade:** none. Nothing stored changes.
+
 ### core: a counter for every failure and repair of copies, delta files and file sets
 
 **New** (metrics only; no behaviour changes): every outcome below is a Prometheus counter, incremented in the
@@ -689,7 +713,9 @@ and answers an `OwedFileWrittenReply` (`removed` says whether this request remov
 - every schema whose tables `QuietCleanup` cleans declares `OWED_FILES_SCHEMA` beside `CLEANUP_PROGRESS_SCHEMA`, or
   passes `owed_files=None` when no owed file names its tables (the hub's own schema). Without it, cleanup fails on the
   missing table.
-- the hub answers `hub_owed_file_written`: it verifies the token as a tool pod's and calls
+- the hub answers `hub_owed_file_written`: it decodes the request with
+  `threetears.core.hub_readers.TolerantOwedFileWrittenRequest` (a later pod's added field is ignored, not refused),
+  verifies the token as a tool pod's and calls
   `confirm_owed_file(pool, <the verified pod's schema>, table, file=, s_min=)`. It calls `release_owed_files` when it
   drops a pod's table. Its lost-write recovery already inserts the rows (inside `announce_window`), into the owner's
   schema, so that schema must hold the table.
@@ -825,9 +851,18 @@ byte-equal. A consumer test that lists every group must add `item_scope_cases` a
 every report before this one meant.
 
 **Consumers:** the reports pod passes the report set and report whose index moved. The hub reads them to purge that
-report's cached index. The request is `extra="forbid"`, so the hub takes this line before pods send the fields.
+report's cached index, decoding the request with `threetears.core.hub_readers.TolerantCacheIndexMovedRequest` (see
+"core: the hub reads owed-file and index-moved reports tolerantly" above).
 
-**Upgrade:** none. Nothing stored changes.
+**Rollout (expand / contract; each piece upgrades on its own schedule).** A pod on this release always sends both
+fields, `""` included. A hub on 0.96.x decodes the request `extra="forbid"`, so it answers every index-moved report
+from such a pod `INVALID_REQUEST`, the global index's included: the pod gets `CacheIndexRequestRefusedError`, serves
+on, and viewers read the old index until the CDN copy's max age. Nothing breaks and nothing is lost, but nothing is
+purged early. So upgrade the hub first (expand: it reads the fields, and through the tolerant reader ignores any later
+field), then the pods in their own time. A hub on this release reads a 0.96.x pod's report, which carries neither
+field, as the global index. There is no contract step: the fields stay.
+
+**Upgrade:** nothing stored changes. Order the hub before the reports pod, as above, for no gap in early purges.
 
 ### core: a reset that names no file fails the writer's start; nothing is rebuilt from L3
 
