@@ -20,7 +20,6 @@ from pathlib import Path
 from typing import Any, cast
 
 import duckdb
-import pyarrow as pa
 import pytest
 
 from threetears.core.backends.broker_generation import CLEANUP_DELETE_FIELD, CLEANUP_FLOOR_FIELD, stamp_fields
@@ -32,7 +31,7 @@ from threetears.core.collections.schema_backed import INT_TYPE, STRING_TYPE, Col
 from threetears.core.collections.scope_epochs import WHOLE, EpochSnapshot, ScopeEpochs
 from threetears.core.ddl.row_epoch import cleanup_floor, epoch_wall_ms, row_versions
 from threetears.core.ddl.run_markers import RUN_MARKERS_TABLE, table_reset_marker_sql
-from threetears.core.keyed import ThreadedDuckDB
+from threetears.core.keyed import ThreadedDuckDB, delete_keyed, read_keyed_arrow
 from threetears.core.testing.l1_tables import TEST_L1_TABLE
 from threetears.enforcement.no_whole_reads.schema import SchemaCatalog, collect_schema
 from threetears.enforcement.no_whole_reads.sql import Reader, judge_sql
@@ -236,14 +235,13 @@ async def test_a_keys_older_versions_go_with_or_before_its_gone_marker_across_st
     by-key read of L3 between that statement and the next would answer the older version as live. The deletes go two
     stored keys a statement, the read answers every version newest first, and two keys' versions interleave so a
     statement's boundary falls inside a key."""
-    real_read = quiet_cleanup.read_keyed_arrow
 
-    async def newest_first(*args: Any, **kwargs: Any) -> list[pa.Table]:
-        held = await real_read(*args, **kwargs)
-        return [pa.concat_tables(held).sort_by([("epoch", "descending")])] if held else held
+    async def newest_first(*args: Any, **kwargs: Any) -> list[Any]:
+        # the few keys go in one read statement, so each table sorted is the whole answer newest first
+        return [table.sort_by([("epoch", "descending")]) for table in await read_keyed_arrow(*args, **kwargs)]
 
     monkeypatch.setattr(quiet_cleanup, "read_keyed_arrow", newest_first)
-    monkeypatch.setattr(quiet_cleanup, "delete_keyed", partial(quiet_cleanup.delete_keyed, batch=2))
+    monkeypatch.setattr(quiet_cleanup, "delete_keyed", partial(delete_keyed, batch=2))
     markers = {("o1", "a"): _at(40), ("o2", "a"): _at(31)}
     for epoch in (10, 20, 30):
         _result(world.conn, ("o1", "a"), "NC", _at(epoch))
