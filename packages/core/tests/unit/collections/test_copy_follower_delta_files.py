@@ -2568,3 +2568,29 @@ async def test_a_writer_given_no_beats_never_confirms_an_intent_the_hub_has_not_
     await asyncio.wait_for(_until(lambda: answers.count("pending") >= 2), timeout=5)
     assert writer_l3.statements == 0 and not read_delta_file_keys(_volume / file).confirmed
     follower.stop()
+
+
+async def test_two_commits_of_one_key_appended_out_of_row_epoch_order_leave_the_copy_holding_l3s_row(
+    _volume: Path,
+) -> None:
+    """Flips if a copy keeps a row L3 does not (diagnosis 2026-12-04, "same-row order"; reports
+    design-delta-save-overlaps-the-copy.md). L3 keeps the newest row epoch per key (ddl/row_epoch.py:3-4); the log
+    orders commits by when their record was appended, after COMMIT. Here w1 writes (VA, 1) at a lower row epoch and w2
+    at a higher one, so L3 holds w2's row; w2's record lands first and w1's lands after it (w1's advance failed or ran
+    out of the commit's time and the writer ledger's backstop made it again later: hub proxy.py _hand_over_unreached,
+    write_ledger.repair_pending). The copy applies w1's file last and holds w1's row, and nothing says it is behind."""
+    world = _world()
+    l3, log, lock, backend, follower = world
+    await _warmed(world)
+    every = list(_NAMES)
+    older, newer = _row("VA", 1, 11, "w1 at row epoch 12"), _row("VA", 1, 22, "w2 at row epoch 20")
+    first = _save(_volume, "w1", ("rows", [older], every))
+    second = _save(_volume, "w2", ("rows", [newer], every))
+    # L3: newest row epoch wins, whatever the commit or append order: w2's version is the one a read finds
+    l3.update(("VA", 1), votes=22, note="w2 at row epoch 20")
+    # the log: w2's record appended first, w1's after it
+    log.commit([("VA", 1)], delta_file=second)
+    log.commit([("VA", 1)], delta_file=first)
+    lock.commit("state:VA")
+    assert await follower.catch_up()
+    assert _instants(_copy(backend)) == _instants(l3.held()), "the copy holds a row L3 does not"
