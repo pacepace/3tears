@@ -6,6 +6,23 @@ packages (bumped in lock-step).
 
 ## Unreleased
 
+### core: a file set write says whether it wrote its record or found it already there
+
+When another replica finished exactly the same version between a caller's read of the live record and its own write,
+`FileSetWriter.write_full` / `write_version` / `write_first` answered that replica's record exactly as if this call had
+written it, so the caller counted a file it did not write as written (owner's ruling 2026-12-04). `FileSetVersion` gains
+`already_existed`: `True` when this call found the version's record (or its first view's record) already written and
+wrote none itself, on every such path (the early check, and the record's own write-once losing the race); `False`, the
+default, when this call wrote it. It describes the call, not the record: it is never stored (no `versions/<v>.json`,
+`firsts/<v>.json` or `live.json` changes by a byte), is not part of the record's equality, and a record read back
+(`record`, `record_at`) answers `False`. A write job's JSON answer carries it under `file_set_files.ALREADY_EXISTED_KEY`
+only when true.
+
+**Added:** `FileSetVersion.already_existed`; `file_set_files.ALREADY_EXISTED_KEY`.
+
+**Consumers:** nothing must change; a caller that ignores the field behaves as before. Reports: `BrowserFiles._land`
+should count a write answered with `already_existed` under `already_written`, not as written.
+
 ### core, epoch: a record the epoch log dropped is lost, never a wait
 
 The epoch log's walk (`EpochGenerationReader.changes_after`) answered `record_missing` both when the log moved under it

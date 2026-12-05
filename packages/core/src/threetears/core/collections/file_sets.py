@@ -63,6 +63,7 @@ from pathlib import Path
 from typing import Any, Final
 
 from threetears.core.collections.file_set_files import (
+    ALREADY_EXISTED_KEY,
     DATA_TIME_KEY,
     DELETED_COLUMN,
     FILE_SET_KINDS,
@@ -249,6 +250,11 @@ class FileSetVersion:
     :ivar costs: what the worker job that wrote it cost, measured in the worker (module docstring, "What the write
         cost"): one for a write's answer, a version already written answered as it stands included (its job read it);
         none for a record read back. Not part of the record: never in its equality
+    :ivar already_existed: whether this call found the record already written by another writer (another replica
+        finished exactly this version, or its first view, first) and wrote no record itself: True then, False when
+        this call wrote it (the default, and what a record read back answers). Why (owner's ruling 2026-12-04): a
+        found record was answered as if written, so a caller counted a file it did not write as written. It describes
+        the call, not the record: never stored (no record or ``live.json`` holds it) and never in its equality
     """
 
     version: int
@@ -258,6 +264,7 @@ class FileSetVersion:
     data_time: datetime | None = None
     positions: FileSetPositions = field(default_factory=FileSetPositions)
     costs: tuple[JobCost, ...] = field(default=(), compare=False)
+    already_existed: bool = field(default=False, compare=False)
 
     @classmethod
     def decode(cls, raw: str) -> FileSetVersion:
@@ -278,6 +285,7 @@ class FileSetVersion:
             live=body["live"],
             data_time=None if held is None else datetime.fromisoformat(held),
             positions=FileSetPositions.of(body),
+            already_existed=bool(body.get(ALREADY_EXISTED_KEY, False)),
         )
 
 
