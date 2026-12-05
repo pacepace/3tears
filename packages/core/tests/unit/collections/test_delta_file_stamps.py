@@ -50,7 +50,7 @@ from threetears.core.collections.schema_backed import (  # noqa: E402
     Column,
     TableSchema,
 )
-from threetears.core.ddl.row_epoch import EPOCH_COLUMN, row_versions  # noqa: E402
+from threetears.core.ddl.row_epoch import EPOCH_COLUMN, ROW_STAMPED, row_versions  # noqa: E402
 from threetears.core.testing.l1_tables import TEST_L1_TABLE  # noqa: E402
 
 from packages.core.tests.unit.collections.test_save_arrow import _collection, _Hub  # noqa: E402
@@ -383,3 +383,22 @@ def test_the_stamps_cost_no_byte_a_row_under_forty_a_prefix_and_a_few_hundred_a_
     assert _added(tmp_path, 2000, 1) <= one
     per_prefix = (_added(tmp_path, 2, 41) - one) / 40
     assert per_prefix < 40, per_prefix
+
+
+# -- a table whose epoch the database picks writes no delta file ------------------------------------------------------
+
+
+def test_a_stamped_in_place_table_opting_in_to_delta_files_is_refused_where_it_is_declared() -> None:
+    """Flips if a ``ROW_STAMPED`` table may opt in to delta files: its row's epoch is picked by the database at the
+    write (``GREATEST(epoch + 1, <stamp>)``), so a file written before the commit would carry another epoch than L3 ends
+    with, and a reader comparing row epochs would keep the wrong row (owner's ruling, 2026-12-05). Refused at the
+    declaration, saying why and what to declare instead; the same table without delta files, and a versioned table
+    with them, declare as before."""
+    columns = [Column("state", STRING_TYPE), Column("run_id", STRING_TYPE), Column("rows", INT_TYPE, nullable=True)]
+    declared = {"name": "stamped_runs", "primary_key": ("state", "run_id"), "l1_eviction": TEST_L1_TABLE}
+    with pytest.raises(ValueError, match="ROW_STAMPED") as refused:
+        TableSchema(columns=list(columns), row_epoch=ROW_STAMPED, delta_files=True, **declared)
+    said = str(refused.value)
+    assert "database" in said and "row_versions" in said
+    TableSchema(columns=list(columns), row_epoch=ROW_STAMPED, **declared)
+    TableSchema(columns=list(columns), row_epoch=row_versions("state"), delta_files=True, **declared)

@@ -2313,6 +2313,16 @@ class TableSchema:
         :raises ValueError: naming the table, the column or feature, and why
         """
         why = "a delta file is written before the commit and cannot know the database's answer"
+        if self.row_epoch is not None and not self.row_epoch.versions:
+            # 2026-12-05 (owner's ruling): a stamped table's row epoch is the database's pick at the write,
+            # GREATEST(epoch + 1, <stamp>), so the file's epoch would differ from the one L3 ends with, and a reader
+            # keeping the row with the newer row epoch would keep the wrong one. No table declared it when refused
+            raise ValueError(
+                f"TableSchema(name={self.name!r}): delta_files=True with row_epoch=ROW_STAMPED: the database picks a "
+                f"stamped row's epoch at the write (GREATEST(epoch + 1, <stamp>)), so the delta file would carry a "
+                f"different epoch than L3 ends with; {why}. Declare the table row_versions(<scope>) to keep delta "
+                f"files (the writer draws each version's epoch), or leave delta_files off"
+            )
         guards = [
             (self.cas_column is not None, f"cas_column={self.cas_column!r}", "a compare-and-swap fenced write"),
             (

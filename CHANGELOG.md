@@ -32,6 +32,16 @@ old one through a rolling upgrade (owner's ruling, 2026-12-05).
 
 **Consumers:** nothing to change; roll in any order.
 
+### core: a ROW_STAMPED table may not opt in to delta files
+
+`TableSchema(row_epoch=ROW_STAMPED, delta_files=True)` is now refused where it is declared. The database picks a
+stamped row's epoch at the write (`GREATEST(epoch + 1, <stamp>)`), so a delta file written before the commit would carry
+a different epoch than L3 ends with. Declare the table `row_versions(<scope>)` to keep delta files, or leave
+`delta_files` off. No table in 3tears declares the combination, and the owner's ruling (2026-12-05) records none
+elsewhere.
+
+**Consumers:** nothing to change.
+
 ### core: a failed load that replaced a prefix no longer leaves copies holding the prefix's old rows
 
 When a load replaced a prefix (cleared it, then wrote its rows) and failed part way, its clear had committed in L3, but
