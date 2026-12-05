@@ -242,10 +242,10 @@ _COPY_ONLY_METADATA: Final = b"threetears.delta.copy_only_prefixes"
 #: integers, one a prefix of :data:`_PREFIXES_METADATA` in the same order (the copy-only ones last, as there), each the
 #: row epoch of that clear. A run delete's (a load's replace among them) is its run markers' epoch, a reset's its reset
 #: marker's (``ddl/run_markers.py``): the stamp L3 holds for the clear, below which it hides a row. A copy-only clear
-#: sends no statement, so its stamp is drawn from the writer's clock as the file is saved, above every row of its commit.
-#: Absent from a file whose writer stamped not every clear (every file written before 2026-12-05; a recreated or
-#: confirmed file; an operator's ``TRUNCATE``, which L3 records no stamp for): a reader then orders its clears by the
-#: file, as before.
+#: sends no statement, so it takes its commit's highest row epoch (``s_max``; a load's row constant), covering exactly
+#: its commit's rows at or below it (owner's ruling, 2026-12-05). Absent from a file whose writer stamped not every
+#: clear (every file written before 2026-12-05; a recreated or confirmed file; an operator's ``TRUNCATE``, which L3
+#: records no stamp for): a reader then orders its clears by the file, as before.
 #:
 #: Why (the owner's ruling of 2026-12-04; design "readers keep the row with the newer row epoch", 2026-12-05): a reader
 #: comparing row epochs needs each clear's, or a late file's older row lands under a clear L3 already hid it with. The
@@ -586,8 +586,8 @@ class TableDelta:
         them: its file never claims stamps
     :ivar prefix_epochs: beside :attr:`prefixes`, one a prefix, the row epoch of its clear (a run marker's or a reset
         marker's), or None where none was named (:data:`_PREFIX_EPOCHS_METADATA`)
-    :ivar copy_prefix_epochs: beside :attr:`copy_prefixes`, one a prefix, the stamp drawn for the copy-only clears as the
-        file is saved (:meth:`stamp_copy_clears`), or None until then
+    :ivar copy_prefix_epochs: beside :attr:`copy_prefixes`, one a prefix, the copy-only clears' stamp, their commit's
+        highest row epoch, given as the file is saved (:meth:`stamp_copy_clears`), or None until then
     """
 
     name: str
@@ -626,11 +626,15 @@ class TableDelta:
         return all(rest[2] is not None for kind, _, *rest in chain.from_iterable(self.parts) if kind == "deletes")
 
     def stamp_copy_clears(self, epoch: int) -> None:
-        """stamp every copy-only clear (:attr:`copy_prefixes`) with ``epoch``, as the file is saved: drawn from the
-        writer's clock after every row of the commit, so it lies above each (owner's ruling, 2026-12-05: a copy-only
-        clear removes rows at or below its stamp). It sends no statement, so L3 holds no stamp for it to take.
+        """stamp every copy-only clear (:attr:`copy_prefixes`) with ``epoch``, as the file is saved: its commit's
+        highest row epoch (``s_max``; a load's row constant). It sends no statement, so L3 holds no stamp for it to
+        take. Why that number (owner's ruling, 2026-12-05, correcting the one of the same day that drew a new stamp
+        above it): a reader removes rows at or below a copy-only clear's stamp, so ``s_max`` covers exactly its
+        commit's rows, and every later writer already stays above it (the commit raises its scopes' ``last_epoch`` to
+        it, and the next writer's begin moves its clock past that). A stamp drawn after ``s_max`` is above
+        ``last_epoch``, where another process's writer could stamp a row at or below it.
 
-        :param epoch: the stamp
+        :param epoch: the stamp, the commit's highest row epoch
         :ptype epoch: int
         :return: nothing
         :rtype: None
@@ -768,7 +772,7 @@ class TableDelta:
                 raise ValueError(f"{self.name}: {dict(prefix)} is not a key prefix of {list(self.key)}")
             scopes = self.copy_prefix_scopes or (None,) * len(self.copy_prefixes)
             if (named, said) not in zip(self.copy_prefixes, scopes, strict=True):
-                # unstamped until the file is saved (stamp_copy_clears), above every row of the commit
+                # unstamped until the file is saved (stamp_copy_clears), with the commit's highest row epoch
                 epochs = self.copy_prefix_epochs or (None,) * len(self.copy_prefixes)
                 self.copy_prefixes = (*self.copy_prefixes, named)
                 self.copy_prefix_scopes = (*scopes, said)
@@ -1689,7 +1693,7 @@ def file_stamped(metadata: Mapping[bytes, bytes] | None) -> bool:
 def file_prefix_epochs(schema: Any) -> Any:
     """each key prefix a delta file clears' row epoch, one a prefix in the order :func:`file_prefixes` answers them (the
     copy-only clears last): a run delete's or a load's replace its run markers' epoch, a reset its reset marker's, a
-    copy-only clear the stamp drawn as the file was saved (:data:`_PREFIX_EPOCHS_METADATA`). None for a file that is not
+    copy-only clear its commit's highest row epoch (:data:`_PREFIX_EPOCHS_METADATA`). None for a file that is not
     stamped (:func:`file_stamped`): its clears are ordered by the file. Reads the metadata already decoded, no row.
 
     :param schema: the file's schema, its metadata with it

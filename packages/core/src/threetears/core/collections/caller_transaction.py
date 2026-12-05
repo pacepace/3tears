@@ -1745,7 +1745,9 @@ class CallerTransaction:
                 if len(enrolled) < _SETTLE_OFF_LOOP_ROWS
                 else await asyncio.to_thread(_copy_entries, enrolled, reaches, copy_only, resets)
             )
-        return await save_delta_files(owed, version=self._write_version)
+        # its highest row epoch stamps its copy-only clears (save_delta_files): known here, after _ready_to_commit
+        # touched its scopes with it, and no write of the transaction comes after
+        return await save_delta_files(owed, version=self._write_version, s_max=self._s_max)
 
     async def _settle_collecting(
         self, *, committed: bool, after: Sequence[Callable[[], Awaitable[None]]] = ()
@@ -2214,7 +2216,9 @@ def _owed_deltas(
     return {table: deltas[table] for table in (*counts, *reached, *sorted(resets))}
 
 
-async def save_delta_files(deltas: Mapping[str, TableDelta], *, version: int | None) -> dict[str, str]:
+async def save_delta_files(
+    deltas: Mapping[str, TableDelta], *, version: int | None, s_max: int | None = None
+) -> dict[str, str]:
     """save each table's delta file before the commit that wrote it, one write id for them all, in a worker process
     (:func:`~threetears.core.collections.delta_save.save_in_worker`).
 
@@ -2227,6 +2231,11 @@ async def save_delta_files(deltas: Mapping[str, TableDelta], *, version: int | N
         every file below a version, exactly); None names them in the older, unversioned form, which a recovery always
         reads (decision 53's expand step). Required, no default: a writer under a lease says its version at the call
     :ptype version: int | None
+    :param s_max: the write's highest row epoch: a transaction's ``s_max`` (the one its record names and its scopes'
+        ``last_epoch`` is raised to), a load's row constant. The stamp of every copy-only clear of a table whose writer
+        stamps (:meth:`~threetears.core.collections.delta_files.TableDelta.stamp_copy_clears`); None for a write that
+        stamped no row, whose copy-only clears then stay unstamped and whose file claims no stamps
+    :ptype s_max: int | None
     :return: table -> its file's name under the delta files' directory, as the commit's epoch record names it
     :rtype: dict[str, str]
     :raises DeltaFileRefusedError: when no delta files directory is configured
@@ -2241,11 +2250,15 @@ async def save_delta_files(deltas: Mapping[str, TableDelta], *, version: int | N
             f"(THREETEARS_DELTA_FILES_DIR); the write is refused rather than committed without its file"
         )
     for delta in deltas.values():
-        if delta.stamps and delta.copy_prefixes:
-            # a copy-only clear sends no statement, so L3 holds no stamp for it: drawn here, on the writer's clock after
-            # every row of its commit was stamped (the clock only rises in a process), so it lies above each (owner's
-            # ruling, 2026-12-05: a copy-only clear removes rows at or below its stamp). One draw a file, no statement
-            delta.stamp_copy_clears(next_epoch())
+        if delta.stamps and delta.copy_prefixes and s_max is not None:
+            # a copy-only clear sends no statement, so L3 holds no stamp for it: it takes its commit's highest row epoch
+            # (owner's ruling, 2026-12-05, correcting the one of the same day that drew a new stamp here). With "at or
+            # below" that covers exactly its own commit's rows, and every later writer already stays above it: the
+            # commit raises its scopes' last_epoch to s_max, and the next writer's begin moves its clock past that. A
+            # stamp drawn here lay above s_max, where another process's writer with a slower clock could stamp a row
+            # at or below it, and a reader would wrongly drop that row. No draw, no statement. With no s_max named the
+            # clears stay unstamped and the file claims no stamps (TableDelta.stamped): the file's order, as before
+            delta.stamp_copy_clears(s_max)
     write_id = uuid.uuid7().hex if version is None else versioned_write_id(version, uuid.uuid7().hex)
     # in flight from here until the commit settles (:data:`~threetears.core.collections.delta_files.OWN_DELTA_SAVES`): what the orphan sweep goes by
     names = OWN_DELTA_SAVES.saving(list(deltas), write_id)

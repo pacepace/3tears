@@ -47,8 +47,11 @@ the stamps yet; files read exactly as before.
   in between, so a transaction's epochs keep their order.
 - New schema metadata `threetears.delta.prefix_epochs`: a JSON list of integers, one a prefix of
   `threetears.delta.prefixes`, in the same order (copy-only clears last). A run delete's and a load's replace carry
-  their run markers' epoch, a reset its reset marker's; a copy-only clear, which sends no statement, a stamp drawn from
-  the writer's clock as the file is saved, above every row of its commit.
+  their run markers' epoch, a reset its reset marker's; a copy-only clear, which sends no statement, its commit's
+  highest row epoch (`s_max`, the value its record names and its scopes' `last_epoch` is raised to; for a load, the
+  load's row constant). A reader removes rows at or below that stamp, which covers exactly the commit's own rows, and
+  every later writer's clock is already past it (owner's ruling, 2026-12-05). A write that names no highest row epoch
+  leaves its copy-only clears unstamped, and its file is not marked stamped.
 - New schema metadata `threetears.delta.stamped = b"1"`: every marker and prefix in the file is stamped. Absent on every
   older file, on a file the writer recreated or confirmed from L3, on an operator's `TRUNCATE` reset, and on any table
   that is not versioned. Readers fall back to the file's order for those, for good.

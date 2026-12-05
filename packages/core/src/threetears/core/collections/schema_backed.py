@@ -4982,7 +4982,11 @@ class SchemaBackedCollection(BaseCollection[EntityT], Generic[EntityT]):
         if drops is not None:
             # applied after the request's rows, its own under them too: no statement, L3 keeps them
             table_delta.copy_clears(drops.copy_only_prefixes, scope=drops.copy_only_scope)
-        return await save_delta_files({self.table_name: table_delta}, version=write_version)
+        # the load's row constant is its highest row epoch: its copy-only clears take it as their stamp (owner's ruling,
+        # 2026-12-05), so they cover exactly the load's rows and every later writer stays above it
+        return await save_delta_files(
+            {self.table_name: table_delta}, version=write_version, s_max=constants.get(EPOCH_COLUMN)
+        )
 
     def _key_columns(self) -> tuple[str, ...]:
         key = self.schema.primary_key

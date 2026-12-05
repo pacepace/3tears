@@ -6,8 +6,8 @@ The contract this pins:
 - a delete marker of a table whose writer draws each write's epoch carries the epoch of the gone version L3 appended
   for it (the epoch ``mark_gone`` was sent), for every delete route that writes a marker;
 - every prefix a file clears carries its clear's row epoch (``threetears.delta.prefix_epochs``): a run delete's and a
-  load's replace its run markers', a reset its reset marker's, a copy-only drop a stamp drawn at the save above every
-  row of its commit; and the file says every marker and clear is stamped (``threetears.delta.stamped``);
+  load's replace its run markers', a reset its reset marker's, a copy-only drop its commit's highest row epoch (a
+  load's row constant); and the file says every marker and clear is stamped (``threetears.delta.stamped``);
 - the format stays 4 and a file of either kind reads exactly as before through today's reader: an unstamped file
   answers no stamps, and a stamped file applies as its unstamped twin does;
 - a file the writer recreated or confirmed from L3, or one with any delete or clear unstamped, never claims stamps;
@@ -28,6 +28,7 @@ pc = pytest.importorskip("pyarrow.compute")
 
 import numpy as np  # noqa: E402
 
+from threetears.core.backends.protocol import LoadFile  # noqa: E402
 from threetears.core.backends.sql import SqlL3Backend  # noqa: E402
 from threetears.core.collections.caller_transaction import CallerTransaction, save_delta_files  # noqa: E402
 from threetears.core.collections.delta_files import (  # noqa: E402
@@ -71,6 +72,12 @@ _STAMPED = TableSchema(
 
 #: the file's column marking a delete marker
 _DELETED = "_3tears_deleted"
+
+#: the stamped table's columns as its delta holds them
+_TYPES = {"office_key": pa.string(), "geo_id": pa.string(), "votes": pa.int64(), EPOCH_COLUMN: pa.int64()}
+_KEY = ("office_key", "geo_id")
+#: a stamp of today's clock (``wall_ms << 15``), 17 digits as every real one is: what a stamp costs in the metadata
+_AT = 1_796_457_600_000 << 15
 
 
 @pytest.fixture
@@ -222,45 +229,71 @@ async def test_a_load_s_replaced_prefixes_carry_their_run_markers_epoch(root: Pa
     assert file_stamped(table.schema.metadata)
 
 
-async def test_a_copy_only_drop_is_stamped_at_the_save_above_every_row_of_its_commit(root: Path) -> None:
-    """Flips if a copy-only drop (no L3 statement) carries no stamp, or one not above every row its commit wrote (the
-    owner's ruling of 2026-12-05: it removes rows at or below its stamp, its commit's own under it included)."""
+async def test_a_copy_only_drop_is_stamped_with_its_commit_s_highest_row_epoch(root: Path) -> None:
+    """Flips if a copy-only drop (no L3 statement) carries no stamp, or another than its commit's highest row epoch
+    (``s_max``): the one its commit's record names and its scopes' ``last_epoch`` is raised to, so the next writer's
+    clock is past it (owner's ruling of 2026-12-05, correcting the earlier one of that day that drew a stamp above it:
+    a reader removes rows at or below the stamp, which covers exactly the commit's own rows)."""
+    hub = _Hub(write_arrow=True)
 
     async def step(collection: Any, conn: Any) -> None:
         await collection.save_rows([{"office_key": "sn_NC1", "geo_id": "00001", "votes": 1}], conn=conn)
         CallerTransaction.join(conn, writer="test").record_copy_only_prefixes(collection, [{"office_key": "sn_NC1"}])
         await collection.save_rows([{"office_key": "sn_NC2", "geo_id": "00002", "votes": 2}], conn=conn)
 
-    table, _ = await _written(root, step)
+    table, _ = await _written(root, step, hub=hub)
     [stamp] = _stamps(table) or []
-    assert stamp > max(table.column(EPOCH_COLUMN).to_pylist())
+    assert stamp == max(table.column(EPOCH_COLUMN).to_pylist())
+    [commit] = _bodies(hub, "tx.commit")
+    assert stamp == commit["s_max"]
+    # the scopes the next writer's begin reads are raised to it, never below: its clock moves past the stamp
+    touched = [statement["params"][0] for statement in hub.statements() if "SET last_epoch" in statement["query"]]
+    assert touched and all(stamp <= last for last in touched)
     assert file_stamped(table.schema.metadata)
 
 
-async def test_a_load_s_copy_only_drop_is_stamped_above_the_load_s_rows(root: Path) -> None:
-    """Flips if a load's last request's file (its rows, then its copy-only drops) stamps the drops at or below the
-    epoch every row of the load carries (drawn once, before any request is sent)."""
+async def test_a_load_s_copy_only_drop_is_stamped_with_the_load_s_row_epoch(root: Path) -> None:
+    """Flips if a load's last request's file (its rows, then its copy-only drops) stamps the drops with another than the
+    epoch every row of the load carries (its row constant, drawn once before any request is sent: the load's highest
+    row epoch; owner's ruling of 2026-12-05, correcting the earlier one of that day that drew a stamp above it)."""
+    hub = _Hub(write_arrow=True)
     collection = _collection(_STAMPED)
-    rows_epoch = next_epoch()
-    delta = collection.table_delta()
-    given = pa.table({"office_key": ["sn_NC1", "sn_NC1"], "geo_id": ["00001", "00002"], "votes": [1, 2]})
-    delta.load([given], [2], {EPOCH_COLUMN: rows_epoch})
-    delta.copy_clears([{"office_key": "sn_NC1"}])
-    files = await save_delta_files({_STAMPED.name: delta}, version=None)
+    collection.l3_pool = hub.proxy()
+    before = next_epoch()
+    # one row: the test bus answers every load request one row loaded
+    given = pa.table({"office_key": ["sn_NC1"], "geo_id": ["00001"], "votes": [1]})
+    handed: list[dict[str, str]] = []
+    await collection.load_files(
+        [LoadFile(url="https://bucket/va.parquet", rows=1)],
+        columns=["office_key", "geo_id", "votes"],
+        prefixes=[{"office_key": "sn_NC1"}],
+        delta=LoadDelta(rows=[given], copy_only_prefixes=[{"office_key": "sn_NC1"}]),
+        on_commit=lambda files, _generations: handed.append(dict(files)),
+        write_version=17,
+    )
+    [files] = handed
     table = read_volume_file(root / files[_STAMPED.name])
     [stamp] = _stamps(table) or []
-    assert table.column(EPOCH_COLUMN).to_pylist() == [rows_epoch, rows_epoch]
-    assert stamp > rows_epoch
+    [rows_epoch] = set(table.column(EPOCH_COLUMN).to_pylist())
+    assert rows_epoch > before
+    assert stamp == rows_epoch
     assert file_stamped(table.schema.metadata)
+
+
+async def test_a_copy_only_drop_saved_with_no_row_epoch_named_leaves_the_file_unstamped(root: Path) -> None:
+    """Flips if a file whose copy-only drop has no commit row epoch to take (``s_max`` not named) claims stamps, or
+    draws one of its own: no drawn stamp is one every later writer is known to stay above, so the file claims none and a
+    reader orders its clears by the file, as for every file before stamps (owner's ruling of 2026-12-05)."""
+    delta = TableDelta(name="results", types=_TYPES, key=_KEY, stamps=True)
+    delta.rows([{"office_key": "sn_NC1", "geo_id": "00001", "votes": 1, EPOCH_COLUMN: _AT + 1}], list(_TYPES))
+    delta.copy_clears([{"office_key": "sn_NC1"}])
+    files = await save_delta_files({"results": delta}, version=None)
+    table = read_volume_file(root / files["results"])
+    assert not file_stamped(table.schema.metadata)
+    assert file_prefix_epochs(table.schema) is None
 
 
 # -- what claims no stamps -------------------------------------------------------------------------------------------
-
-#: the stamped table's columns as its delta holds them
-_TYPES = {"office_key": pa.string(), "geo_id": pa.string(), "votes": pa.int64(), EPOCH_COLUMN: pa.int64()}
-_KEY = ("office_key", "geo_id")
-#: a stamp of today's clock (``wall_ms << 15``), 17 digits as every real one is: what a stamp costs in the metadata
-_AT = 1_796_457_600_000 << 15
 
 
 def _delta(*, stamps: bool, epochs: bool, markers: int = 2, prefixes: int = 1) -> TableDelta:
