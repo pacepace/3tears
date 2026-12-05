@@ -212,6 +212,17 @@ class _Log:
             table, whole_table=True, rows=[], prefixes=[dict(prefix) for prefix in prefixes], delta_file=delta_file
         )
 
+    def failed_load(self, table: str, prefixes: Sequence[Mapping[str, str]], delta_file: str) -> str:
+        """the broker's record of a load request that failed after some rows committed: its file named unconfirmed on
+        the load's prefixes, naming no loading writer (the hub answered it)."""
+        return self._record(
+            table,
+            whole_table=True,
+            prefixes=[dict(prefix) for prefix in prefixes],
+            delta_file=delta_file,
+            delta_file_unconfirmed=True,
+        )
+
     def _record(self, table: str, **fields: Any) -> str:
         self.counts[table] += 1
         token = self._token(table, self.counts[table])
@@ -828,6 +839,99 @@ async def test_a_commit_too_big_to_list_whose_file_is_lost_goes_to_the_recovery_
     assert name in world.follower.status().waiting_for_file[_RESULTS]
     assert "recovering" in world.follower.status().waiting_for_file[_RESULTS]
     world.follower.stop()
+
+
+class _RowsL3(_L3):
+    """the writer's L3, counting beside its statements the rows they answered, and keeping each statement and its
+    parameters."""
+
+    def __init__(self, db: _Db) -> None:
+        super().__init__(db)
+        self.rows = 0
+        self.sent: list[tuple[str, tuple[Any, ...]]] = []
+
+    async def fetch(self, sql: str, *params: Any) -> list[dict[str, Any]]:
+        answered = await super().fetch(sql, *params)
+        if not sql.startswith("SELECT version()"):
+            self.rows += len(answered)
+            self.sent.append((sql, params))
+        return answered
+
+
+class _ConfirmedFolds:
+    """the writer's fold as the recreator tells it each confirmed file (``DeltaFolds.confirmed``)."""
+
+    def __init__(self) -> None:
+        self.told: list[tuple[str, str, str]] = []
+
+    def confirmed(self, table: str, *, file: str, epoch: str) -> None:
+        self.told.append((table, file, epoch))
+
+
+def _bulk(db: _Db, table: str, state: str, count: int, first: int = 0) -> None:
+    """``count`` rows of ``state`` put into L3 in one statement over Arrow arrays: no Python row a key."""
+    db.db.register(
+        "_bulk_rows",
+        pa.table(
+            {
+                "state": pa.array([state] * count, _TYPES["state"]),
+                "geo_id": pa.array(range(first, first + count), _TYPES["geo_id"]),
+                "votes": pa.array(range(count), _TYPES["votes"]),
+                "note": pa.array(["bulk"] * count, _TYPES["note"]),
+                "date_created": pa.array([_BORN] * count, _TYPES["date_created"]),
+            }
+        ),
+    )
+    try:
+        db.db.execute(
+            f"INSERT OR REPLACE INTO {table} ({', '.join(_NAMES)}) SELECT {', '.join(_NAMES)} FROM _bulk_rows"
+        )  # noqa: S608
+    finally:
+        db.db.unregister("_bulk_rows")
+
+
+def _failed_load(world: _World, volume: Path, *, landed: int) -> tuple[str, str]:
+    """a load request replacing IL that failed part way: its clear and its first ``landed`` rows committed to L3, the
+    rest never did; the broker's record names its file unconfirmed on IL. Its file, holding every row the request sent,
+    is kept on the volume and reads. Answers the file's name and the epoch."""
+    sent = [_row("IL", 100 + i, i, "loaded") for i in range(landed + 3)]
+    world.db.delete_state(_RESULTS, "IL")
+    world.db.insert(_RESULTS, sent[:landed])
+    delta = TableDelta(name=_RESULTS, types=_TYPES, key=_KEY)
+    delta.clears([{"state": "IL"}])
+    delta.rows(sent, list(_NAMES))
+    name = write_delta_file(volume, delta, "failed-load")
+    epoch = world.log.failed_load(_RESULTS, [{"state": "IL"}], name)
+    world.lock.commit("state:IL")
+    return name, epoch
+
+
+async def test_a_failed_loads_readable_file_that_cleared_a_prefix_is_confirmed_with_its_clear_reading_the_prefix_alone(
+    _volume: Path,
+) -> None:
+    """Flips if confirming a failed load request's readable unconfirmed file drops the prefix the load cleared (every
+    copy then keeps the prefix's old rows L3 deleted), or reads from L3 more than the rows under that prefix: a load
+    replacing IL that landed 5 of its 8 rows, on a table of a million rows, is confirmed as IL's clear and the 5 rows
+    L3 holds under IL, read by the prefix (``state = 'IL'``, a range of the primary key) in one statement, the 3 rows L3
+    never took absent, no key read apart."""
+    world = _world()
+    await _warmed(world)
+    await asyncio.to_thread(_bulk, world.db, _RESULTS, "VA", 1_000_000, 1_000)
+    name, epoch = _failed_load(world, _volume, landed=5)
+    writer_l3, folds = _RowsL3(world.db), _ConfirmedFolds()
+    recreator = DeltaRecreator(_tables(), writer_l3, world.log, recovery=world.recovery, folds=folds, page_size=1_000)
+
+    assert await recreator.recreate(_RESULTS, name, epoch) == "recreated"
+
+    assert (writer_l3.rows, writer_l3.statements) == (5, 1), writer_l3.sent
+    assert all("'IL'" in repr(params) for _, params in writer_l3.sent), writer_l3.sent
+    assert delta_files.read_delta_file_keys(_volume / name, table=_RESULTS).confirmed
+    confirmed = read_delta_file(_volume / name, table=_RESULTS)
+    assert confirmed.prefixes == ({"state": "IL"},), "a copy must drop what L3 no longer holds under the prefix"
+    assert sorted((change.row["state"], change.row["geo_id"], change.deleted) for change in confirmed.changes) == [
+        ("IL", 100 + i, False) for i in range(5)
+    ]
+    assert folds.told == [(_RESULTS, name, epoch)] and world.recovery.handed == []
 
 
 async def test_a_recreation_failing_after_every_copy_gave_up_is_retrieved_and_logged(
