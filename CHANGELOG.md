@@ -8,6 +8,13 @@ packages (bumped in lock-step).
 
 ## v0.96.6 -- 2026-12-03
 
+### core: a state's live probe seeks its run markers, so a rebuild on a full L3 stays under the read limit
+
+**Fixed:** `keyset_scope_values` judged each state's run markers by a join, which YugabyteDB ran as a batched anti join
+of 1,024 keys against every marker of the state (2026-12-05, real-size local L3, 50 states, 164 markers a state:
+6.5-9.3 s, past the hub's 5,000 ms); each probe now seeks them a kept key at a time (`newest_relation(...,
+seek_markers=True)`, `marker_seek`): 70-124 ms, the same states.
+
 ### core: a copy's reload of some states goes in groups bounded by rows
 
 **Fixed:** a copy that reloads some states of a table from the full (a covered or lost delta file, a refused prefix

@@ -564,10 +564,20 @@ async def _live_scopes(
     """the states of ``values`` a versioned table holds a live newest version of, in their order: a state holding only
     older versions, "gone" markers or rows under a newer run marker holds no row a read sees, so it is no state of the
     table. One statement a page of states, each state's probe its newest relation pinned to it (the pin pushed into
-    the relation's ``DISTINCT ON``, which walks the state's keys in order) stopping at its first live key.
+    the relation's ``DISTINCT ON``, which walks the state's keys in order), each key walked judged against the run
+    markers by one seek of their key (``seek_markers``, a ``LATERAL ... LIMIT 1``), so the probe stops at the state's
+    first live key in work as well as in rows.
 
     WHY apart from the walk: the walk's ``SELECT DISTINCT`` reads every version's state (YugabyteDB answers it from the
     bucket heads, a row a state); read through the newest relation, it would read the table whole.
+
+    WHY the markers sought and not joined (measured 2026-12-05, a real-size local L3 on YugabyteDB,
+    ``lsf_county_projections``, 50 states, 164 run markers a state, bound parameters): joined, each probe planned as a
+    batched nested loop anti join that takes 1,024 keys before it answers one and filters each against every marker of
+    the state, 167,936 pairs a probe, ~200 ms; the 50-state statement took 6.5-9.3 s, past the hub's 5,000 ms read
+    limit, so a writer starting on a full L3 could never rebuild its fulls. Sought, the same statement read the same
+    50 states in 70-124 ms, 150 storage requests. The root stays one ``SELECT``, which the hub's broker admits (its
+    parse refuses no ``LATERAL``; the empty-table probe, ``counts._newest_exists``, reads through it the same way).
 
     :param l3: the reader
     :ptype l3: Any
@@ -585,7 +595,7 @@ async def _live_scopes(
     :rtype: list[Any]
     """
     quoted = quote_identifier(scope_column)
-    relation = newest_relation(newest, table)
+    relation = newest_relation(newest, table, seek_markers=True)
     reads = _ArrowReads(l3, len(values), {scope_column: scope_type})
     live: set[Any] = set()
     for start in range(0, len(values), _MOST_LEADS_A_STATEMENT):
