@@ -3866,10 +3866,18 @@ class CopyFollower:
             contain(exc, log=log, what="a copy could not say it is done with a full; its next beat says so")
 
     async def _reload_from_volume(self, table: str, fulls: VolumeFulls, manifest: FullManifest | None) -> bool:
-        """reload ``table`` alone from ``manifest`` in its own change: its parts staged beside the copy and applied in
-        place of the table the reset replaced, its mark taken as the full's oldest version (the next pass walks the log
-        from there, applying each later epoch from its file), and what was heard of it while it waited judged against
-        the full: only the changes the full does not hold are kept, to be applied over it.
+        """reload ``table`` alone from ``manifest``: its parts staged beside the copy and applied in place of the table
+        the reset replaced, its mark taken as the full's oldest version (the next pass walks the log from there,
+        applying each later epoch from its file), and what was heard of it while it waited judged against the full:
+        only the changes the full does not hold are kept, to be applied over it.
+
+        **A reload of some states goes in groups**, not in one change: each group's parts hold at most
+        :data:`START_SEGMENT_ROWS` rows (a state larger alone is a group of its own), each state whole in one group.
+        Between groups the wait stands, narrowed to the states left, so a state not yet reloaded is served as the copy
+        held it (stale, never missing). Why (2026-12-05): 51 states, 5.7 M rows, as one change killed the 5 GiB apply
+        worker. The next group goes on only under the wait the last group's swap put: a message that swap's drain took
+        may replace it (a reset), and the groups left were staged from a full judged against the old wait. A replaced
+        wait is left for the next look to judge with its own full.
 
         **Staged outside the pass lock; only the swap holds it** (decision 52 of ``docs/design-pod-delta-files.md``). The
         parts are read off the volume and staged (:func:`_reload_stage`), and a backend that prepares a change
@@ -3997,7 +4005,7 @@ class CopyFollower:
                     self._say_short_of_full(table, found.reason)
                 return False
             swapped = False
-            standing: FullWait | None = None
+            standing: FullWait | None = None  # the wait the next group is judged against; None: no next group
             try:
                 if isinstance(self._backend, PreparesStaged):
                     await self._backend.prepare_staged(found.changes)
@@ -4011,8 +4019,12 @@ class CopyFollower:
                     elif states is None:
                         swapped, done = await self._swap_in_full(table, found, after)
                     else:
-                        swapped, done = await self._swap_in_states(table, found, after, states)
-                    standing = self._states[table].full_after
+                        swapped, done, put = await self._swap_in_states(table, found, after, states)
+                        # the next group goes on only under the wait this swap put: a message its drain took may have
+                        # replaced it (a reset, a keeping wait past the full), and the groups left are staged from a
+                        # full judged against the old one. That wait is left for the next look to judge with its own
+                        # full (the poke below)
+                        standing = put if self._states[table].full_after is put else None
             finally:
                 if not swapped:
                     # a stale full (reset again meanwhile), or a failed prepare or swap: its stages are never
@@ -4045,7 +4057,7 @@ class CopyFollower:
                 )
             if not swapped or standing is None:
                 break
-            # the next group is judged against the wait as the last left it, narrowed to the states left
+            # the next group is judged against the wait the last put, narrowed to the states left
             after = standing
         self._poked.set()
         return done
@@ -4435,7 +4447,7 @@ class CopyFollower:
 
     async def _swap_in_states(
         self, table: str, found: StagedFull, after: FullWait, states: frozenset[str]
-    ) -> tuple[bool, bool]:
+    ) -> tuple[bool, bool, FullWait | None]:
         """as the owner (under the pass lock), make the full's parts of ``states`` staged for ``table`` current, and
         leave every other state as the copy holds it (decision 54 (c)): the wait was for covered or lost delta files
         whose records named complete every state their commits wrote, so these parts hold all of their changes.
@@ -4460,19 +4472,21 @@ class CopyFollower:
         :ptype after: FullWait
         :param states: the states staged
         :ptype states: frozenset[str]
-        :return: whether the parts were applied, and whether the table no longer waits for a full
-        :rtype: tuple[bool, bool]
+        :return: whether the parts were applied, whether the table no longer waits for a full, and the wait this swap
+            put for the states left (None: none left, or nothing applied). The drain that ends the swap may replace it,
+            so the next group goes on only while it is the one standing (:meth:`_reload_from_volume`)
+        :rtype: tuple[bool, bool, FullWait | None]
         """
         await self._drained()
         if self._states[table].full_after is not after:
-            return self._stale_full(table, found)
+            return (*self._stale_full(table, found), None)
         followed = self._tables[table]
         versions = found.versions[table]
         snapshot = self._states[table].heard
         kept = await self._past_states(followed, snapshot, versions, after.incarnation)
         await self._drained()
         if self._states[table].full_after is not after:
-            return self._stale_full(table, found)
+            return (*self._stale_full(table, found), None)
         cleared = _cleared_past_states(followed, self._states[table].cleared, versions, after.incarnation)
         if cleared is None:
             log.warning(
@@ -4482,7 +4496,7 @@ class CopyFollower:
             )
             self._set_full_after(table, replace(after, scopes=None))
             self._say_short_of_full(table, "a prefix heard cleared names no state: the whole table's full is loaded")
-            return False, False
+            return False, False, None
         self._mark += 1
         mark = self._mark
         rows = await self._backend.apply_staged(found.changes, mark=mark)
@@ -4544,7 +4558,7 @@ class CopyFollower:
             for listener in tuple(self._listeners):
                 listener(label)
         await self._drained()
-        return True, self._states[table].full_after is None
+        return True, self._states[table].full_after is None, standing
 
     def _reloaded_nothing(self, table: str) -> None:
         """as the owner (under the pass lock), end ``table``'s wait for a full whose states are known and none

@@ -3933,6 +3933,56 @@ async def test_a_reload_whose_second_group_fails_keeps_waiting_and_resumes_with_
     world.follower.stop()
 
 
+async def test_a_reset_heard_while_a_reload_groups_swap_drains_stops_the_groups_and_keeps_waiting_for_its_full(
+    _volume: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Flips if a reload in groups takes the wait standing after a group's swap as the next group's wait: a reset heard
+    while the first group swaps is drained by that swap and replaces the wait, so the next group, staged from the full
+    before the reset, passed the swap's check against the reset's own wait and ended it. The copy then served that full
+    with nothing waiting for the reset's. Now the groups stop at a wait they did not set: no later group is staged, the
+    table waits for a full at or past the reset, and reloads from that one, equal to L3."""
+    monkeypatch.setattr(copy_follower, "START_SEGMENT_ROWS", 10)
+    states = _states_of(51)
+    world = _World(_volume, recreate=_covered)
+    await _started_with_states(world, {state: 2 for state in states})
+    staged = _staged_groups(monkeypatch)
+    real_apply = world.backend.apply_staged
+    told: list[str] = []
+    reset = _on_the_loop(lambda: told.append(_reset_now(world, _AFTER_RESET)))
+
+    def apply(changes: Any, **kwargs: Any) -> int:
+        rows = int(real_apply(changes, **kwargs))
+        if not told and any(change.rows is not None and is_reload_stage(change.rows) for change in changes):
+            reset()  # heard while the first group swaps: the swap's own drain takes it
+        return rows
+
+    monkeypatch.setattr(world.backend, "apply_staged", apply)
+    await _load_covered(world, {state: 3 for state in states}, 7)
+    await world.follower.catch_up()
+    for _ in range(500):
+        if told:
+            break
+        await asyncio.sleep(0.01)
+    assert told, "the first group never applied"
+    await asyncio.sleep(0.3)  # the old loop staged every later group in this time
+    assert len(staged) == 1, f"{len(staged) - 1} later group(s) were staged from the full before the reset"
+    assert _RESET in world.follower.status().waiting_for_full, "the reset's wait ended with no full past it"
+
+    publish_full_manifest(
+        _volume,
+        term=3,
+        tables={
+            _RESET: _entry(_volume, _RESET, _AFTER_RESET, told[0]),
+            _OTHER: _entry(_volume, _OTHER, world.l3.held(_OTHER), f"inc:{world.log.count[_OTHER]}"),
+        },
+    )
+    await _reloaded_within(world, 30)
+    assert await world.follower.catch_up()
+    assert world.same()
+    assert world.l3.statements[_RESET] == 0
+    world.follower.stop()
+
+
 async def test_a_reload_of_51_states_at_real_size_stages_no_change_past_the_start_segment_bound(
     _volume: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
