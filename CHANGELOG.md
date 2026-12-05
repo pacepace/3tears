@@ -8,6 +8,39 @@ packages (bumped in lock-step).
 
 ## v0.96.6 -- 2026-12-03
 
+### core: a copy's reload of some states goes in groups bounded by rows
+
+**Fixed:** a copy that reloads some states of a table from the full (a covered or lost delta file, a refused prefix
+record, a wait past its held cap) staged and applied them as one change. A reports pod back filling `lsf_projections`
+reloaded 51 states, 5.2-5.7 M rows, that way; its apply worker passed its 5 GiB and died twice (`ApplyWorkerDied`),
+and the pod ran out of memory. The states now go in groups: each group's parts hold at most `START_SEGMENT_ROWS`
+(250,000) rows, or one state when that state alone is larger; a state is never split. Measured on the same back fill
+(2026-12-05): 173 groups, the largest a single state of 648,720 rows; no worker died. Between groups the table keeps
+waiting for the states left: a state not yet reloaded is served as the copy held it, stale but never missing. A group
+that fails leaves the wait, and the next look reloads only the states left. A reset heard while a group swaps in stops
+the groups; the table waits for a full past the reset, as before. Each group logs its own INFO line with a new
+`states_left` field.
+
+**Added:** `volume_fulls.state_groups`; `FullWait.reloaded` and `FullWait.reloaded_floor`.
+
+**Consumers:** nothing to change. A reload of many states now lands state by state rather than all at once.
+
+### core: a prefix delete whose commit did not land tells no copy
+
+**Fixed:** a caller's transaction that deleted key prefixes of a table that opts in to delta files
+(`SchemaBackedCollection.delete_prefixes`) and then failed still sent its prefixes to every copy, as a record naming no
+file. Run 2 of 2026-12-05: a run-marker transaction timed out after 7 s and rolled back; the writer's own copy refused
+all 52 prefixes and reloaded 52 states, 5,185,587 rows, for 0 rows changed, and its apply worker died twice. Now the
+settle (`settle_prefixes`) reads what came of the commit. Did not land (the body raised, or the database refused the
+COMMIT with its own error): no copy is told, nothing advances, only this process's own cached rows under the prefixes
+drop, and a WARNING says so. In doubt on a pod, or with no generation source: the same; a pod's broker records the
+commit, naming its file, if it landed. In doubt on a direct pool, and a commit that landed: settled as before.
+
+**Added:** `caller_transaction.CommitOutcome` (`LANDED`, `NOT_LANDED`, `IN_DOUBT`), `naming_commit_outcome`,
+`named_commit_outcome`.
+
+**Consumers:** nothing to change. A failed run-marker transaction no longer makes the writer's copy reload its states.
+
 ### epoch: a standing set's found-by lookup is gathered in the cold read's own pass
 
 A `StandingRows` set with a `found_by` lookup built that lookup by a second walk over the finished set, and

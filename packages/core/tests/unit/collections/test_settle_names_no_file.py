@@ -7,7 +7,10 @@ The contract this pins (run 2 of 2026-12-05, 05:49:06Z: a load's run-marker tran
 
 - a transaction whose commit did not land (its body raised: a timeout, a 40001-style error) tells no derived cache
   (a copy) anything, asks no reload and advances nothing; only this process's own L1 under the prefixes is dropped;
+- a COMMIT the database itself refused (its own error, not a lost connection) did not land: the same;
 - a commit in doubt on a pod does the same: its broker records the commit, naming its file, if it landed;
+- a commit in doubt with no generation source does the same: there even a commit that landed names no epoch and
+  tells no copy, so in doubt misses nothing a landed one would have told;
 - a commit in doubt on a direct pool (this process records its own changes) is settled as before: its copies are told
   the prefixes and the table advances, so a commit that landed is never missed;
 - a commit that landed is settled as before, from its delta file;
@@ -21,7 +24,7 @@ from pathlib import Path
 from typing import Any
 
 import pytest
-from asyncpg.exceptions import SerializationError
+from asyncpg.exceptions import SerializationError, UniqueViolationError
 
 from threetears.core.collections import WRITE_GENERATION, CollectionRegistry
 from threetears.core.collections.caller_transaction import CallerTransaction
@@ -173,10 +176,12 @@ def _volume(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     return tmp_path
 
 
-def _collection(kind: type[Any], source: _PodSource) -> tuple[Any, list[Any]]:
-    """a collection of ``kind`` and everything its registry told the table's derived cache (a copy)."""
+def _collection(kind: type[Any], source: _PodSource | None) -> tuple[Any, list[Any]]:
+    """a collection of ``kind`` and everything its registry told the table's derived cache (a copy); ``source`` None:
+    the registry has no generation source."""
     registry = CollectionRegistry()
-    registry.set_generation_source(source)
+    if source is not None:
+        registry.set_generation_source(source)
     heard: list[Any] = []
     registry.register_derived_cache(
         kind.schema.name,
@@ -281,3 +286,38 @@ async def test_a_commit_in_doubt_on_a_direct_pool_is_still_heard_by_every_copy()
     assert heard == [("partition", prefix) for prefix in _AS_TEXT]
     [change] = source.changes
     assert change.prefixes == _AS_TEXT
+
+
+@pytest.mark.parametrize("source_kind", [_DirectSource, _PodSource], ids=["direct_pool", "pod"])
+async def test_a_commit_the_database_refused_tells_no_copy_and_drops_only_this_process_s_l1(
+    source_kind: type[_PodSource],
+) -> None:
+    """Flips if a COMMIT the database answered with its own error (here a deferred unique check, SQLSTATE 23505) is
+    settled as one that may have landed: the database refused it, so L3 holds nothing it wrote and no record of it is
+    written. No copy is told, nothing advances, even on a direct pool; only this process's own L1 under the prefixes
+    drops."""
+    source = source_kind()
+    collection, heard = _collection(_Marks, source)
+    refused = UniqueViolationError("duplicate key value violates unique constraint")
+    with pytest.raises(UniqueViolationError):
+        await _delete(collection, _Conn(on_commit=refused))
+    assert heard == [], f"a copy was told a commit the database refused: {heard}"
+    assert source.advanced == 0
+    assert not isinstance(source, _DirectSource) or source.changes == []
+    assert collection.dropped == [_AS_TEXT]
+
+
+@pytest.mark.parametrize("ended", ["landed", "in_doubt"])
+async def test_with_no_generation_source_a_commit_in_doubt_is_settled_as_a_landed_one_is(ended: str) -> None:
+    """Flips if, with no generation source, a commit in doubt and one that landed are settled differently: with no
+    source nothing here names an epoch, so a commit that landed tells no copy and drops only this process's own L1
+    under the prefixes (the copy hears it from the change log, if anything records one). A commit in doubt does the
+    same, so it misses nothing a landed commit would have told."""
+    collection, heard = _collection(_Marks, None)
+    if ended == "landed":
+        await _delete(collection, _Conn())
+    else:
+        with pytest.raises(ConnectionResetError):
+            await _delete(collection, _Conn(on_commit=ConnectionResetError("reply lost")))
+    assert heard == []
+    assert collection.dropped == [_AS_TEXT]

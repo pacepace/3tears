@@ -65,6 +65,7 @@ from contextlib import contextmanager
 from itertools import chain, repeat
 from contextvars import ContextVar, Token
 from dataclasses import dataclass
+from enum import StrEnum
 from types import MappingProxyType, TracebackType
 from typing import TYPE_CHECKING, Any, Final, Protocol
 
@@ -264,27 +265,32 @@ def shared_advance_for(table_name: str) -> SharedAdvance | None:
     return _SHARED.get().get(table_name)
 
 
-#: the commit being settled landed: L3 holds what it wrote, and its record names its delta files
-COMMIT_LANDED: Final = "landed"
-#: the commit being settled did not land, beyond doubt: its body raised (rolled back, no COMMIT sent), or the database
-#: refused its COMMIT with its own error. L3 holds nothing it wrote, and no record of it is ever written
-COMMIT_NOT_LANDED: Final = "not_landed"
-#: the commit being settled was sent and its outcome is unknown (a lost reply, a timeout, a cancel): it may have landed
-COMMIT_IN_DOUBT: Final = "in_doubt"
+class CommitOutcome(StrEnum):
+    """what came of the commit of a transaction being settled (:func:`naming_commit_outcome`). An enum, not text, so
+    the type checker refuses a misspelt outcome and each reader handles every member: an outcome read as "landed" by
+    a fall-through tells every copy, the path that reloaded 5.2 M rows for 0 rows changed (2026-12-05)."""
+
+    #: the commit landed: L3 holds what it wrote, and its record names its delta files
+    LANDED = "landed"
+    #: the commit did not land, beyond doubt: its body raised (rolled back, no COMMIT sent), or the database refused its
+    #: COMMIT with its own error. L3 holds nothing it wrote, and no record of it is ever written
+    NOT_LANDED = "not_landed"
+    #: the commit was sent and its outcome is unknown (a lost reply, a timeout, a cancel): it may have landed
+    IN_DOUBT = "in_doubt"
+
 
 #: what came of the commit of the transaction settling in this context (:func:`naming_commit_outcome`); ``None``
 #: outside a settle
-_COMMIT_OUTCOME: ContextVar[str | None] = ContextVar("threetears_commit_outcome", default=None)
+_COMMIT_OUTCOME: ContextVar[CommitOutcome | None] = ContextVar("threetears_commit_outcome", default=None)
 
 
 @contextmanager
-def naming_commit_outcome(outcome: str) -> Iterator[None]:
-    """name, while a caller's transaction is settled, what came of its commit (:data:`COMMIT_LANDED`,
-    :data:`COMMIT_NOT_LANDED`, :data:`COMMIT_IN_DOUBT`), so a collection that settles key prefixes can tell a commit
+def naming_commit_outcome(outcome: CommitOutcome) -> Iterator[None]:
+    """name, while a caller's transaction is settled, what came of its commit (:class:`CommitOutcome`), so a collection that settles key prefixes can tell a commit
     that changed L3 from one that cannot have (``SchemaBackedCollection.settle_prefixes``).
 
     :param outcome: what came of the commit
-    :ptype outcome: str
+    :ptype outcome: CommitOutcome
     :return: a context in which it is named
     :rtype: Iterator[None]
     """
@@ -295,16 +301,16 @@ def naming_commit_outcome(outcome: str) -> Iterator[None]:
         _COMMIT_OUTCOME.reset(token)
 
 
-def named_commit_outcome() -> str | None:
+def named_commit_outcome() -> CommitOutcome | None:
     """what came of the commit of the transaction settling in this context (:func:`naming_commit_outcome`).
 
-    :return: :data:`COMMIT_LANDED`, :data:`COMMIT_NOT_LANDED` or :data:`COMMIT_IN_DOUBT`; ``None`` outside a settle
-    :rtype: str | None
+    :return: what came of it; ``None`` outside a settle
+    :rtype: CommitOutcome | None
     """
     return _COMMIT_OUTCOME.get()
 
 
-def _commit_outcome(*, body_raised: bool, landed: bool, heard: bool) -> str:
+def _commit_outcome(*, body_raised: bool, landed: bool, heard: bool) -> CommitOutcome:
     """what came of a transaction's commit, from how it ended (:meth:`CallerTransaction._end`).
 
     :param body_raised: whether the body raised, so the transaction was rolled back and no COMMIT was sent
@@ -313,14 +319,15 @@ def _commit_outcome(*, body_raised: bool, landed: bool, heard: bool) -> str:
     :ptype landed: bool
     :param heard: whether the COMMIT may have landed: sent, and answered or never answered
     :ptype heard: bool
-    :return: :data:`COMMIT_LANDED`, :data:`COMMIT_NOT_LANDED` or :data:`COMMIT_IN_DOUBT`
-    :rtype: str
+    :return: what came of it
+    :rtype: CommitOutcome
     """
     if body_raised:
-        return COMMIT_NOT_LANDED
+        return CommitOutcome.NOT_LANDED
     if landed:
-        return COMMIT_LANDED
-    return COMMIT_IN_DOUBT if heard else COMMIT_NOT_LANDED
+        return CommitOutcome.LANDED
+    # a COMMIT that raised: in doubt unless the database answered it with its own error (outcome_known)
+    return CommitOutcome.IN_DOUBT if heard else CommitOutcome.NOT_LANDED
 
 
 #: from how many enrolled rows a settling transaction groups them and builds their change records on a worker thread,

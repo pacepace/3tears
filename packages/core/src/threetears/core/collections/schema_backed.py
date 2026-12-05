@@ -43,7 +43,7 @@ from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from decimal import ROUND_HALF_UP, Decimal, InvalidOperation
 from functools import wraps
-from typing import Annotated, Any, ClassVar, Final, Generic, Literal, TypeVar, overload
+from typing import Annotated, Any, ClassVar, Final, Generic, Literal, TypeVar, assert_never, overload
 from uuid import UUID
 
 import sqlalchemy as sa
@@ -126,9 +126,8 @@ from threetears.core.collections.base import BaseCollection, EntityT
 from threetears.core.tenancy import TENANCY_UNDECLARED, Tenancy
 from threetears.core.collections.generation import WRITE_GENERATION_UNDECLARED, WriteGenerationDeclaration
 from threetears.core.collections.caller_transaction import (
-    COMMIT_IN_DOUBT,
-    COMMIT_NOT_LANDED,
     CallerTransaction,
+    CommitOutcome,
     named_commit_outcome,
     save_delta_files,
 )
@@ -5306,23 +5305,33 @@ class SchemaBackedCollection(BaseCollection[EntityT], Generic[EntityT]):
             "key prefixes deleted", reach=WholeReach(prefixes=tuple(dict(prefix) for prefix in prefixes))
         )
 
-    def _settles_nothing_landed(self, outcome: str | None) -> bool:
+    def _settles_nothing_landed(self, outcome: CommitOutcome | None) -> bool:
         """whether a settle of key prefixes of a table that opts in to delta files tells no copy and advances nothing
         (:meth:`settle_prefixes`): its commit did not land, or it is in doubt and this process records no change
-        itself (a pod: its broker records the commit, naming its file, if it landed).
+        itself.
+
+        In doubt, two cases record no change here. A pod: its broker records the commit, naming its file, if it
+        landed. No generation source at all (or no registry): nothing here names an epoch, so even a commit that
+        landed tells no copy and only drops this process's own L1 under the prefixes
+        (:meth:`_advance_then_apply_file`, its branch with no token); a commit in doubt does the same, and misses
+        nothing a landed one would have told.
 
         :param outcome: what came of the commit (:func:`named_commit_outcome`); ``None`` outside a caller's settle
-        :ptype outcome: str | None
+        :ptype outcome: CommitOutcome | None
         :return: whether only this process's own L1 is dropped
         :rtype: bool
         """
-        if outcome == COMMIT_NOT_LANDED:
-            return True
-        if outcome != COMMIT_IN_DOUBT:
-            return False
-        registry = self.registry
-        source = None if registry is None else registry.generation_source
-        return source is None or not records_changes(source)
+        match outcome:
+            case None | CommitOutcome.LANDED:
+                return False
+            case CommitOutcome.NOT_LANDED:
+                return True
+            case CommitOutcome.IN_DOUBT:
+                registry = self.registry
+                source = None if registry is None else registry.generation_source
+                return source is None or not records_changes(source)
+            case _:
+                assert_never(outcome)
 
     async def reset_table(self, *, conn: Any) -> int:
         """reset this versioned table on a caller's transaction: ONE reset marker (the run-marker table's row under

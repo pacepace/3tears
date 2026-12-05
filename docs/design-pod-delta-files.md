@@ -275,6 +275,17 @@ the browser.
     (decision 51's exception, 2026-12-03). The confirm path is otherwise unchanged. Each of the process's capped holds of its own saves (orphans,
     files awaiting their record, records saying a load landed nothing, files of such loads held for the fold) logs at
     WARNING and counts (`delta_files_own_saves_let_go_total{held}`) every name it lets go past its bound.
+    **Amended 2026-12-05 (0.96.6): a prefix delete whose commit did not land tells no copy.** A caller's transaction
+    that deleted key prefixes of a table that opts in to delta files is settled by what came of its commit
+    (`CommitOutcome`). Did not land (its body raised, or the database refused the COMMIT with its own error): L3 holds
+    nothing it wrote and no record is written, so no copy is told, nothing advances, and only this process's own cached
+    rows under the prefixes are dropped. In doubt (a lost reply, a timeout): on a pod, or with no generation source, the
+    same; a pod's broker records the commit, naming its file, if it landed, and every copy applies it from that record;
+    with no source, even a commit that landed tells no copy. On a direct pool, which writes its own records, a commit in
+    doubt is settled as before: copies are told the prefixes and reload their states from the next full, so a change
+    that landed is never missed. **Why** (run 2 of 2026-12-05): a run-marker transaction timed out after 7 s and rolled
+    back; its settle sent the prefixes to every copy as a record naming no file, and the writer's own copy refused all
+    52 and reloaded 52 states, 5,185,587 rows, for 0 rows changed; its apply worker died twice.
 44. **A bulk load writes its intent before its first commit** (Pace, 2026-11-23). The hub writes the unconfirmed
     record, naming the file and the hub instance, before it commits any rows, and the confirmed record once the load
     finishes. A hub that crashes mid-load leaves the intent behind. The writer confirms it (decision 43) only once the
@@ -424,10 +435,11 @@ taken from the notes) is no longer needed once this lands, since nothing expires
     (decision 51's exception, 2026-12-03). **The fallback loads only the touched states** (Pace, 2026-11-25; 3tears
     `work/0950-covered-load`). On `covered`, or a lost file of a commit too big to list, the copy waits for a full
     holding the file's epoch and loads from it only the parts of the states the commit wrote, never the whole table and
-    never L3: the copy's rows of those states leave and the parts' rows go in, in one change staged beside the passes
-    on the reload lane, and every other state stays as the copy holds it. What it heard of those states while it waited
-    at an epoch the part holds is dropped; the rest applies from its files. The table's mark is not moved; the file
-    wait ends, so the held changes apply. **Only on states known complete.** A record named the scopes its writer
+    never L3: the copy's rows of those states leave and the parts' rows go in, staged beside the passes on the reload
+    lane, a group of states at a time (amended 2026-12-05, below), and every other state stays as the copy holds it.
+    What it heard of those states while it waited at an epoch the part holds is dropped; the rest applies from its
+    files. The table's mark is not moved; the file wait ends once every state its commit wrote is reloaded, so the held
+    changes apply. **Only on states known complete.** A record named the scopes its writer
     touched, which nothing tied to the rows written: a record naming a strict subset would leave a copy with the old
     rows of a state it missed. So a commit marks its record's states complete (`EVERY_STATE_NAMED`) only when it reads
     them off its own delta files' rows, every row and delete marker carrying its state (`TableSchema.
@@ -446,6 +458,17 @@ taken from the notes) is no longer needed once this lands, since nothing expires
     change wrote, so a covered or lost file of it, and a refused prefix record (decision 43), reloads from the full only
     the states its prefixes name. It reloads the whole table when a prefix does not name the table's state column or
     the table's key does not hold it. A wait whose states are known and are none ends with nothing reloaded.
+    **Amended 2026-12-05 (0.96.6): the states reload in groups, not in one change.** Each group's parts hold at most
+    `START_SEGMENT_ROWS` rows (250,000) by the manifest, or one state, whichever is larger: a state is never split
+    across groups. Between groups the wait stands, narrowed to the states left, so no pass takes the table, and a state
+    not yet reloaded keeps the rows the copy holds: stale, never missing. A file wait ends only once every state its
+    commit wrote is among those reloaded. A group that fails leaves the wait as it stands, and the next look reloads only
+    the states left. The next group goes on only while the wait standing is the one the last group's swap left: a
+    message heard during that swap (a reset) can replace it, and the groups left were staged from a full judged against
+    the old wait, so a replaced wait is left for the next look to judge with its own full. **Why:** a reports pod back
+    filling `lsf_projections` reloaded 51 states, 5.2-5.7 M rows, as one change; its apply worker passed its 5 GiB and
+    died twice (`ApplyWorkerDied`), and the pod ran out of memory. **Measured after the fix** (2026-12-05, the same
+    back fill): 173 groups, the largest a single state of 648,720 rows; no worker died. Do not merge the groups back.
 55. **AP marks are kept per state; a load is a bounded slice; one failed page never throws a load away** (Pace,
     2026-11-25: a load's time follows the rows it writes, not the point in the night; one slow or failed page never
     drops a whole load). **Before:** one mark per table; one `_PagesFailed` cancelled every state's task and the
@@ -490,6 +513,10 @@ taken from the notes) is no longer needed once this lands, since nothing expires
     to those whose epoch is below the prefix's delete epoch, and staged as deletes. **The log keeper's restores do not
     pass it:** a restored change carries the prefix epochs (`NotedChange.prefix_epochs`) but the record body the epoch
     source builds from it names none, so a restored run deleted reads as before.
+    **Amended 2026-12-05 (0.96.6): a refused prefix record is never made from a transaction that did not land.** A
+    caller's prefix delete whose commit did not land, or is in doubt on a pod, tells no copy anything (decision 43's
+    amendment of the same date), so no copy refuses a record for it or reloads its states. Only a direct pool's commit
+    in doubt still reaches copies as prefixes naming no file, and they reload those states as above.
 57. **A back fill that meets a swept state's unranged part asks the writer to cut that one part by run** (Pace,
     2026-12-03, 0.96.6). **Before:** a copy's start back fills a per-run table's older runs from the full's parts
     (`CopyFollower._back_fill`). When a newer full swept a part meanwhile, the replan (`_replan`) took the missing runs
