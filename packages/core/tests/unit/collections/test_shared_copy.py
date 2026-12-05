@@ -1842,3 +1842,136 @@ class TestTheRecordOfRecentDeletes:
         rule = PartRule("shares", ("state", "share"), scope_column="state")
         with pytest.raises(ValueError, match="share"):
             SharedCopyBackend(store, {"shares": floats}, {"shares": rule}, records=("shares",))
+
+
+class TestTheApplyWritesTheRecord:
+    """The record of recent deletes is written in the same change as its table's rows (2026-12-05): a record page
+    spells its keys as the copy holds the table's, product hooks never hear of the record table, a table the copy keeps
+    no record of writes nothing new, and the record's write costs its own few buckets alone."""
+
+    async def test_a_record_entry_spells_its_key_as_the_copy_holds_the_table_s_rows(self, tmp_path: Path) -> None:
+        """Flips if a record entry's one-spelling text key (a NUMERIC held as text) or instant key is held in another
+        spelling than the table's own row of that key, or a fill past an entry's depth is respelled."""
+        cases: tuple[tuple[dict[str, Any], str, str], ...] = (
+            ({"canonical": {"results": {"office_key": "numeric"}}}, "07.50", "7.5"),
+            (
+                {"instants": {"results": ("office_key",)}},
+                "2026-11-03T23:59:00Z",
+                "2026-11-03T23:59:00.000000+00:00",
+            ),
+        )
+        for at, (kept, raw, held) in enumerate(cases):
+            store = SharedArrowStore(tmp_path / f"spelled-{at}", max_bytes=1 << 28)
+            backend = await _backend(store, ("results", SCHEMA, BY_STATE), records=("results",), **kept)
+            try:
+                record = backend.record_table("results")
+                row = pa.table({"state": ["VA"], "office_key": [raw], "candidate_id": [1], "votes": [3]}, schema=SCHEMA)
+                entries = _cleared([("VA", raw, 1, 3), ("VA", None, None, 1)])
+                stamps = pa.array([_stamp(_MINUTE, 1), _stamp(_MINUTE, 2)], pa.int64())
+                page = backend.record_page("results", entries, stamps, pa.array([False, False]))
+                await backend.apply([ChangePage(ROWS, "results", row), ChangePage(ROWS, record, page)])
+                rows = _version_rows(store, "results", SCHEMA)
+                entries_held = _version_rows(store, record, backend.schemas[record])
+                assert rows.column("office_key").to_pylist() == [held]
+                assert sorted(entries_held.column("office_key").to_pylist()) == ["", held]
+            finally:
+                await backend.close()
+
+    async def test_product_hooks_hear_nothing_of_the_record_table(self, store: SharedArrowStore) -> None:
+        """Flips if a change carrying a record page tells the product's hooks of the record table in any field, or
+        names one of its minute buckets among the scopes the change touched."""
+        backend = await _backend(
+            store,
+            ("results", SCHEMA, BY_STATE),
+            (
+                copy_hooks.HEARD_TABLES,
+                copy_hooks.HEARD_TABLES_SCHEMA,
+                PartRule(copy_hooks.HEARD_TABLES, ("where", "name")),
+            ),
+            records=("results",),
+            hooks=copy_hooks.HeardTables(),
+            preload=(copy_hooks.__name__,),
+        )
+        try:
+            record = backend.record_table("results")
+            rows = _rows(200, 4)
+            await backend.apply([ChangePage(ROWS, "results", rows)])
+            gone = rows.filter(pc.equal(rows["state"], "VA")).slice(0, 2).select(_KEY)
+            entries = _cleared([(*key.values(), 3) for key in gone.to_pylist()])
+            page = backend.record_page("results", entries, _stamps(_MINUTE, 2), pa.array([False, False]))
+            applied = await backend.apply([ChangePage(KEYS, "results", gone), ChangePage(ROWS, record, page)])
+            assert applied.parts[record] == {str(_MINUTE): True}
+            heard = _version_rows(store, copy_hooks.HEARD_TABLES, copy_hooks.HEARD_TABLES_SCHEMA).to_pylist()
+            assert heard, "the hooks heard nothing"
+            assert not [row for row in heard if row["name"].startswith("__record__")], heard
+            assert sorted(row["name"] for row in heard if row["where"] == "touched") == ["VA"]
+            assert {row["name"] for row in heard if row["where"] == "rows"} == {"results"}
+        finally:
+            await backend.close()
+
+    async def test_a_change_with_two_stamped_deletes_writes_their_buckets_alone_and_costs_the_table_nothing(
+        self, tmp_path: Path
+    ) -> None:
+        """Flips if a five-row change with two stamped deletes writes more than two record parts, changes what it
+        writes of its table, or costs the table's own parts more work (``ordered``, ``matched``) than the same change
+        with no record; or if a backend keeping no record (``records=`` not naming the table) writes anything new."""
+        base = _rows(5_000, 5)
+        va = base.filter(pc.equal(base["state"], "VA"))
+        gone = va.slice(0, 2).select(_KEY)
+        upserts = pa.table(
+            {
+                "state": ["VA", "IL", "OH"],
+                "office_key": ["x1", "x2", "x3"],
+                "candidate_id": pa.array([1, 2, 3], pa.int64()),
+                "votes": pa.array([7, 8, 9], pa.int64()),
+            },
+            schema=SCHEMA,
+        )
+        change = [ChangePage(ROWS, "results", upserts), ChangePage(KEYS, "results", gone)]
+        stamps = pa.array([_stamp(_MINUTE, 5), _stamp(_MINUTE + 1, 5)], pa.int64())
+        entries = _cleared([(*key.values(), 3) for key in gone.to_pylist()])
+        outcomes: dict[str, Any] = {}
+        for name, records, pages in (
+            ("plain", (), "table"),
+            ("kept", ("results",), "both"),
+            ("record_alone", ("results",), "record"),
+        ):
+            store = SharedArrowStore(tmp_path / name, max_bytes=1 << 30)
+            backend = await _backend(store, ("results", SCHEMA, BY_STATE), records=records)
+            try:
+                await backend.apply([ChangePage(ROWS, "results", base)])
+                record = (
+                    []
+                    if not records
+                    else [
+                        ChangePage(
+                            ROWS,
+                            backend.record_table("results"),
+                            backend.record_page("results", entries, stamps, pa.array([False, False])),
+                        )
+                    ]
+                )
+                applied = await backend.apply({"table": change, "both": [*change, *record], "record": record}[pages])
+                current = store.current
+                assert current is not None
+                with read_version(store.root, current.name) as mapped:
+                    names = sorted(mapped.tables)
+                outcomes[name] = (applied, names, backend.records, backend.record_spec("results"))
+            finally:
+                await backend.close()
+        plain, plain_names, plain_records, plain_spec = outcomes["plain"]
+        kept, kept_names, _, _ = outcomes["kept"]
+        alone, _, _, _ = outcomes["record_alone"]
+        # a table the copy keeps no record of: no record table, no spec, nothing written beside its own parts
+        assert plain_records == frozenset() and plain_spec is None
+        assert not [name for name in plain_names if name.startswith("__record__")], plain_names
+        assert set(plain.parts) == {"results"}
+        # kept: the table's parts as without the record, the record's two buckets alone
+        assert kept.parts["results"] == plain.parts["results"]
+        assert kept.parts["__record__results"] == {str(_MINUTE): True, str(_MINUTE + 1): True}
+        assert set(kept.parts) == {"results", "__record__results"}
+        assert "__record__results" in kept_names
+        # the table's own work unchanged: the change with the record costs the change without it plus the record's
+        assert kept.ordered == plain.ordered + alone.ordered, (kept.ordered, plain.ordered, alone.ordered)
+        assert kept.matched == plain.matched + alone.matched, (kept.matched, plain.matched, alone.matched)
+        assert kept.rows == plain.rows + 2

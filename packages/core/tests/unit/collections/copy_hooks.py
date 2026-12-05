@@ -605,3 +605,39 @@ class HeardRows:
             pages=(ChangePage(ROWS, HEARD, heard), ChangePage(ROWS, HEARD_TOUCHED, touched)),
             whole=frozenset({HEARD, HEARD_TOUCHED}),
         )
+
+
+#: every table and scope a change told the hooks of (:class:`HeardTables`): where it was named, and the name
+HEARD_TABLES = "heard_tables"
+HEARD_TABLES_SCHEMA = pa.schema([pa.field("where", pa.string()), pa.field("name", pa.string())])
+
+
+@dataclass(frozen=True, slots=True)
+class HeardTables:
+    """derives :data:`HEARD_TABLES`, replaced whole by every change: each table the change named to the hooks in any
+    of :class:`AppliedTables`' fields, and each scope it named in ``touched``."""
+
+    def derive(self, applied: AppliedTables) -> DerivedPages:
+        """every name the change told the hooks.
+
+        :param applied: what the change did
+        :ptype applied: AppliedTables
+        :return: the table, whole
+        :rtype: DerivedPages
+        """
+        named = [
+            ("rows", applied.rows),
+            ("deleted", applied.deleted),
+            ("parts", applied.parts),
+            ("deleted_rows", applied.deleted_rows),
+            ("whole", applied.whole),
+            ("reloaded", applied.reloaded),
+            ("rules", applied.rules),
+            ("schemas", applied.schemas),
+            ("touched", applied.touched or ()),
+        ]
+        pairs = [(where, name) for where, names in named for name in sorted(names) if name != HEARD_TABLES]
+        heard = pa.table(
+            {"where": [where for where, _ in pairs], "name": [name for _, name in pairs]}, schema=HEARD_TABLES_SCHEMA
+        )
+        return DerivedPages(pages=(ChangePage(ROWS, HEARD_TABLES, heard),), whole=frozenset({HEARD_TABLES}))
