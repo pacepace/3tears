@@ -247,6 +247,7 @@ from threetears.observe.metrics import counter, gauge
 
 __all__ = [
     "DROPS",
+    "HIDDEN_PREFIXES",
     "INDEX_PREFIXES",
     "KEYED_PREFIX_TABLES",
     "KEYED_READ_TABLES",
@@ -386,6 +387,11 @@ INDEX_PREFIXES: Final = (_LOCATED_PREFIX, _PACKED_PREFIX)
 #: is in no product's table list, so the checkpoint and the start's whole settle of the derived tables never see it
 #: with no code of their own
 _RECORD_PREFIX: Final = "__record__"
+
+#: the prefixes of every table a version holds that is 3tears' own, not a product's: the index tables and the records
+#: of recent deletes. **Why** (2026-12-05): a product's SQL over the copy sees its own tables alone; a record table
+#: holds keys filled past a depth, not rows, so a query that read it as rows would read nonsense
+HIDDEN_PREFIXES: Final = (*INDEX_PREFIXES, _RECORD_PREFIX)
 
 #: a record table's own columns. Their prefix is the one ``arrow_keys`` reserves for 3tears' own columns beside a
 #: table's (``PREFIX_WIDTH``), so a table with a key column named ``bucket``, ``depth`` or ``stamp`` cannot clash: the

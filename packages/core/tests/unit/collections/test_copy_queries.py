@@ -205,6 +205,22 @@ class TestAQueryRunsInAWorker:
         with pytest.raises(KeyError):
             await queries.run_named("not declared")
 
+    async def test_a_record_of_recent_deletes_is_no_view(self, tmp_path: Path) -> None:
+        """a delta-file table's record of recent deletes (``SharedCopyBackend(records=)``) is 3tears' own, beside the
+        table like its locator: product SQL never sees it."""
+        store = SharedArrowStore(tmp_path / "shm-record", max_bytes=1 << 28)
+        rows = _rows(100, 3)
+        record = pa.table({"_3tears_bucket": pa.array([1], pa.int64()), "_3tears_stamp": pa.array([5], pa.int64())})
+        await asyncio.to_thread(publish_in_parts, store, "c-0", {"results": rows, "__record__results": record}, _RULES)
+        pool = CopyQueries(store, workers=1)
+        try:
+            answer = await pool.run("SELECT count(*) AS n FROM results")
+            assert (await _answer(answer)).column("n").to_pylist() == [100]
+            with pytest.raises(duckdb.CatalogException):
+                await pool.run('SELECT * FROM "__record__results"')
+        finally:
+            await pool.close()
+
     async def test_rows_go_as_a_table_never_as_binds(self, queries: CopyQueries) -> None:
         with pytest.raises(ValueError, match="hand rows as a table"):
             await queries.run("SELECT ?", [["a", "b"]])

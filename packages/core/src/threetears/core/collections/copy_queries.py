@@ -12,8 +12,8 @@ process; only its SQL, its scalar binds and the worker's pid cross pickled.
 **A query** is SQL with ``?`` binds (:meth:`CopyQueries.run`), or a declared query (:meth:`CopyQueries.run_named`: a
 module-level function, named at construction, pickled to the worker by name, given the connection and the binds,
 answering a ``pyarrow.Table`` or ``RecordBatchReader``). Either sees every table of its version as a view (the
-locator and packs index tables a split table keeps, :data:`~threetears.core.collections.shared_copy.INDEX_PREFIXES`,
-dropped), the
+locator and packs index tables a split table keeps and the records of recent deletes,
+:data:`~threetears.core.collections.shared_copy.HIDDEN_PREFIXES`, dropped), the
 tables it was handed (``tables=``: keys to join, say) under their own names, and what the copy's ``prepare`` hook made
 (a module-level function run on each query's connection: a product's views). Binds are scalars, at most
 :data:`_MAX_BINDS`: a list of keys is rows, and goes as a handed table.
@@ -83,7 +83,7 @@ import pyarrow.ipc as ipc
 
 from threetears.core.collections.keyed_parts import KeyedCounts
 from threetears.core.collections.shared_copy import (
-    INDEX_PREFIXES,
+    HIDDEN_PREFIXES,
     MARK_TABLE,
     keyed_refusal,
     keyed_version_prefix_rows,
@@ -375,7 +375,7 @@ def _connected(context: JobContext, threads: int, prepare: Callable[[Any], objec
     connection = version.connect(config={"threads": threads})
     try:
         for name in version.tables:
-            if name.startswith(INDEX_PREFIXES):
+            if name.startswith(HIDDEN_PREFIXES):
                 connection.execute(f'DROP VIEW "{name}"')
         for name, table in handed.items():
             connection.register(name, table)
