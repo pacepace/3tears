@@ -17,6 +17,7 @@ __all__ = [
     "KvError",
     "KvFullError",
     "KvReadRefusedError",
+    "KvRollupRefusedError",
     "KvStoreExhaustedError",
     "KvValueTooLargeError",
     "LockLossReason",
@@ -383,6 +384,31 @@ class KvFullError(KvError):
 
     the bucket holds what it holds until keys are deleted or expire, so room comes from fewer keys,
     shorter lifetimes, or a larger bound. a retry, a re-open or a reconnect changes none of that.
+
+    :ivar bucket: the fully-qualified bucket name
+    """
+
+    def __init__(self, message: str, *, bucket: str) -> None:
+        """build the error, carrying the bucket's name on the instance.
+
+        :param message: human-readable explanation, naming the server's own description
+        :ptype message: str
+        :param bucket: the fully-qualified bucket name
+        :ptype bucket: str
+        :return: nothing
+        :rtype: None
+        """
+        super().__init__(message)
+        self.bucket = bucket
+
+
+class KvRollupRefusedError(KvError):
+    """raised when a stream refuses a write carrying a rollup header (``Nats-Rollup``): the stream does not
+    permit rollups (``allow_rollup_hdrs`` off, or ``deny_purge`` on). The server answers "rollup not
+    permitted" and stores nothing.
+
+    the same write is refused every time until the stream's owner permits rollups, so the caller either
+    writes without the header or waits for the owner; a retry, a re-open or a reconnect changes nothing.
 
     :ivar bucket: the fully-qualified bucket name
     """

@@ -84,6 +84,7 @@ from threetears.nats.errors import (
     KvError,
     KvFullError,
     KvReadRefusedError,
+    KvRollupRefusedError,
     KvStoreExhaustedError,
     KvValueTooLargeError,
     NatsClientError,
@@ -3890,6 +3891,13 @@ _CHANGE_LOG_HISTORY: Final = 1_000_000_000
 #: the per-call deadline of a change log operation
 _CHANGE_LOG_OP_TIMEOUT_SECONDS: Final = 5.0
 
+#: the server's description of a write whose rollup header the stream does not permit. nats-server v2.12.6 answers
+#: it, as ``JSStreamRollupFailedErrF``, for a stream with ``allow_rollup_hdrs`` off or ``deny_purge`` on, and stores
+#: nothing (``stream.go:5837-5841`` single, ``jetstream_batching.go:320-324`` clustered). Matched by description, as
+#: :data:`_MAX_BYTES_EXCEEDED` is, because the code (10111) is the generic "rollup failed" one;
+#: ``test_change_log_rollup_live.py`` pins the code and the description against a real server.
+_ROLLUP_NOT_PERMITTED: Final = "rollup not permitted"
+
 
 class NatsChangeLog:
     """an append-only log of keyed records over one JetStream stream, whose sequence numbers each record.
@@ -4154,8 +4162,14 @@ class NatsChangeLog:
             raise KvBucketNotFoundError(f"change log {self._stream} vanished as it was {what}", bucket=self._bucket)
         return state
 
-    async def append(self, key: str, value: bytes, *, msg_id: str) -> int:
+    async def append(self, key: str, value: bytes, *, msg_id: str, supersedes: bool = False) -> int:
         """append one record under ``key``, and say the sequence the stream gave it.
+
+        With ``supersedes`` the publish carries ``Nats-Rollup: sub``: the server stores this record, then drops
+        every older record under ``key`` (and no other key's). It stores first and purges after
+        (nats-server v2.12.6 ``stream.go:6158-6199``), so a log at its bound refuses it like any append
+        (``memstore.go:224``, discard new): a rollup never frees a full log. When the oldest record of the whole
+        log is among those dropped, the log's ``first_seq`` moves to the next record it holds.
 
         :param key: the key
         :ptype key: str
@@ -4163,26 +4177,39 @@ class NatsChangeLog:
         :ptype value: bytes
         :param msg_id: the append's identity: an append retried with it inside the dedup window records once
         :ptype msg_id: str
+        :param supersedes: whether this record replaces every older record under ``key``; only the log's
+            owner permits it (:meth:`raise_bound` with ``rollups``)
+        :ptype supersedes: bool
         :return: the record's sequence
         :rtype: int
         :raises KvBucketNotFoundError: when the broker holds no such stream; nothing is created
         :raises KvFullError: when the log is at its bound
+        :raises KvRollupRefusedError: when ``supersedes`` and the log does not permit rollups; nothing is recorded
         :raises KvError: when the append failed otherwise, or its outcome is unknown
         """
         js = self._client.jetstream_context()
+        headers = {"Nats-Msg-Id": msg_id}
+        if supersedes:
+            headers[Header.ROLLUP] = "sub"
         try:
             ack = await publish_bounded(
                 js,
                 self._subject(key),
                 value,
                 timeout=_CHANGE_LOG_OP_TIMEOUT_SECONDS,
-                headers={"Nats-Msg-Id": msg_id},
+                headers=headers,
             )
         except NatsNoStreamResponseError as exc:
             raise KvBucketNotFoundError(
                 f"change log {self._stream} is absent; the append was not recorded", bucket=self._bucket
             ) from exc
         except APIError as exc:
+            if supersedes and _ROLLUP_NOT_PERMITTED in api_description(exc).lower():
+                rollup_refused = KvRollupRefusedError(
+                    f"change log {self._stream} refused a superseding append: {exc}", bucket=self._bucket
+                )
+                rollup_refused.server_error_code = api_err_code(exc)
+                raise rollup_refused from exc
             refusal = _refusal_for_its_room_or_size(exc)
             if refusal is not None:
                 raise refusal(f"change log {self._stream} refused an append: {exc}", bucket=self._bucket) from exc
@@ -4192,6 +4219,50 @@ class NatsChangeLog:
         except _BOUNDED_CALL_FAILURES as exc:
             raise KvError(f"change log {self._stream} append failed: {exc}") from exc
         return int(ack.seq)
+
+    async def raise_bound(self, max_bytes: int, *, rollups: bool) -> dict[str, tuple[Any, Any]]:
+        """the owner's in-place update of a live log: raise its bound to ``max_bytes``, and permit rollups.
+
+        Raises the stream's ``max_bytes`` when the live bound is lower, and never lowers it (an unbounded log is
+        left unbounded). With ``rollups`` turns ``allow_rollup_hdrs`` on, which JetStream accepts on a live stream;
+        it never turns it off. Every other setting is sent back exactly as the server reports it. Only the log's
+        owner calls it: a stream update is a management verb no pod is granted. Idempotent: a log already there is
+        not updated.
+
+        :param max_bytes: the bound the log should hold at least
+        :ptype max_bytes: int
+        :param rollups: whether to permit ``supersedes`` appends (:meth:`append`)
+        :ptype rollups: bool
+        :return: each setting changed, as ``{field: (before, after)}``; empty when nothing changed
+        :rtype: dict[str, tuple[Any, Any]]
+        :raises KvBucketNotFoundError: when the broker holds no such stream
+        :raises KvError: when the stream cannot be read or updated
+        """
+        js = self._client.jetstream_context()
+        try:
+            info = await self._call(lambda: js.stream_info(self._stream), "change log info")
+        except NatsNotFoundError as exc:
+            raise KvBucketNotFoundError(f"change log {self._stream} is absent", bucket=self._bucket) from exc
+        except _BOUNDED_CALL_FAILURES as exc:
+            raise KvError(f"change log {self._stream} could not be read: {exc}") from exc
+        held = info.config
+        changes: dict[str, tuple[Any, Any]] = {}
+        live_bound = held.max_bytes
+        # unset, zero and -1 all mean unbounded, which no bound raises
+        if live_bound is not None and 0 < live_bound < max_bytes:
+            changes["max_bytes"] = (live_bound, max_bytes)
+        if rollups and not held.allow_rollup_hdrs:
+            changes["allow_rollup_hdrs"] = (bool(held.allow_rollup_hdrs), True)
+        if not changes:
+            return changes
+        updated = dataclasses.replace(held, **{field: after for field, (_before, after) in changes.items()})
+        try:
+            await self._call(lambda: js.update_stream(updated), "change log update")
+        except APIError as exc:
+            raise KvError(f"change log {self._stream} could not be updated ({sorted(changes)}): {exc}") from exc
+        except _BOUNDED_CALL_FAILURES as exc:
+            raise KvError(f"change log {self._stream} could not be updated ({sorted(changes)}): {exc}") from exc
+        return changes
 
     def _entry(self, raw: Any) -> ChangeLogEntry:
         """the entry one nats-py stream message is.
