@@ -4556,7 +4556,7 @@ async def test_a_quiet_tables_full_of_a_lost_log_is_recovered_by_key_when_a_copy
     await folds.close()
 
 
-# --- a restored record reaches the writer through the quiet pass (design-change-log-stays-under-its-bound.md 16-17) --
+# --- a restored record reaches the writer through the quiet pass ---------------------------------------------------
 # A copy hearing a restored record reads nothing from L3: it waits for the writer's full at or past it
 # (FullWait(token=E, inclusive=True, incarnation=E's)), and asks once (full_owed, which runs the quiet pass).
 

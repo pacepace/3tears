@@ -1,6 +1,6 @@
 """A restored change log holds one keys-unknown record a table changed, never its keys; and only its newest reset.
 
-design-change-log-stays-under-its-bound.md sections 4 and 9 (owner 2026-12-05). A restore that named every version's
+Design: ``docs/design-change-log-stays-under-its-bound.md``, "How the log stays under its bound". A restore that named every version's
 key put 37.09 MiB of a 64 MiB log back at real size and the log later filled and froze a load. Now the keeper writes,
 per table, its newest reset since X (if any), its runs deleted since then, and ONE record of keys unknown whose
 ``noted_between`` brackets what was written since then: from the instant of X (or of that reset) to the restore's read.

@@ -327,8 +327,7 @@ class _ChangeLogFeed:
         :return: nothing
         :rtype: None
         """
-        # WHY the anchor too (design-change-log-stays-under-its-bound.md 3.5 case 6): heard as a load it would pause
-        # cleanup for quiet_after at every anchor, for no write at all
+        # WHY the anchor too: heard as a load it would pause cleanup for quiet_after at every anchor, for no write at all
         if record and all(
             isinstance(each, EpochChange) and (each.cleanup_floor is not None or each.table == LOG_ANCHOR_TABLE)
             for each in record

@@ -1,7 +1,7 @@
 """Integration test: a change log's superseding append and its owner's in-place bound, against a real server.
 
-Pins the server behaviour the "change log stays under its bound" design leans on (reports
-``.prawduct/artifacts/design-change-log-stays-under-its-bound.md`` section 3), each read in nats-server v2.12.6:
+Pins the server behaviour the "change log stays under its bound" design leans on (``docs/design-change-log-stays-under-its-bound.md``,
+"How the log stays under its bound"), each read in nats-server v2.12.6:
 
 - ``Nats-Rollup: sub`` keeps the new record and drops every older record of its subject only;
 - dropping the stream's oldest record moves ``first_seq`` to the next one held (``memstore.go:2004``);

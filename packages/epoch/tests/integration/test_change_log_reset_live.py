@@ -1,6 +1,6 @@
 """Integration test: on a real server, a full epoch change log still takes a reset, which frees its table's records.
 
-Design: reports ``.prawduct/artifacts/design-change-log-stays-under-its-bound.md`` sections 3.2-3.3. The server stores
+Design: ``docs/design-change-log-stays-under-its-bound.md``, "How the log stays under its bound". The server stores
 a rollup first and purges after, so a log at its bound would refuse the reset too; the source's reserve keeps room
 for it. Uses the session-scoped ``nats_container`` fixture; a checkout without docker skips cleanly.
 """

@@ -75,7 +75,7 @@ never by sequence (2026-11-24: that read's subject rides in its request body, wh
 checks and reports. It skips the log's anchors, and a sequence the log no longer holds (aged out, or removed by a
 reset's rollup: ``epoch_at`` answers None for it).
 
-**Anchors** (design-change-log-stays-under-its-bound.md 3.4). A reset record replaces its table's older records
+**Anchors** (docs/design-change-log-stays-under-its-bound.md, "How the log stays under its bound"). A reset record replaces its table's older records
 (``Nats-Rollup: sub``); where that table held the log's oldest record, the log's first sequence would jump forward and
 every follower of any other table whose mark is older would be judged ``aged_out`` (``changes_after``,
 ``quiet_after``): a false recovery. So the log's owner appends an anchor, a keys-unknown record of
@@ -944,8 +944,8 @@ class LogKeeper:
         await self.keep_window_marks(state)
         if self._keeps_log:
             await self._publish_floor(state)
-            # WHY here (design-change-log-stays-under-its-bound.md 5, "The fill check on a timer"): the fill gauge and
-            # its 75 % WARNING were set only when Prometheus scraped the hub; on the mark's timer they need no scrape.
+            # WHY here: the fill gauge and its 75 % WARNING were set only when Prometheus scraped the hub; on the mark's
+            # timer they need no scrape.
             # One STREAM.INFO a mark (30 s), the observation's own read
             await self._log.observe_change_log_fill()
         return True

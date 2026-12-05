@@ -2542,7 +2542,7 @@ class DeltaFolds:
         no file that is neither (a lost write's, a broker's) keeps today's reading: the full is never moved past it,
         and no recovery is owed for a restored record beside it (the guard below).
 
-        WHY (design-change-log-stays-under-its-bound.md 16-17): a copy hearing a restored record reads nothing from L3;
+        WHY: a copy hearing a restored record reads nothing from L3, so no pod pays bracket-sized L3 reads for one fault;
         it waits for the writer's full at or past it, and asks for it once (:meth:`full_owed`, which runs this pass).
         The writer never hears the log's records while it runs: this walk is how the record reaches it. It may vouch
         for the restored window from its delta files alone ONLY because every committed row of a delta-file table has

@@ -40,7 +40,7 @@ log = get_logger(__name__)
 #: holds is not subtracted (it once was, when a restore could fill most of the log): a restore is now a few KiB, and
 #: refusing it because writes landed meanwhile would only put every follower behind; a log truly full refuses the append.
 #: WHY 25 %: at real size a restore naming every version's key took 37.09 MiB of a 64 MiB log (420 records,
-#: ``lsf_projections`` 26.5 MiB; design-change-log-stays-under-its-bound.md 4) and the log later filled and froze a load.
+#: ``lsf_projections`` 26.5 MiB) and the log later filled and froze a load.
 #: A restore now writes one keys-unknown record a table changed (about 0.5 KiB with its framing), so that same window
 #: needs well under 1 MiB, and three quarters of the log stays for the writes meanwhile. Past it the keeper still cuts
 #: the restore at a later mark, or refuses it (log_keeper, "A restore too big for the log")

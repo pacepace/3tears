@@ -4011,7 +4011,7 @@ async def test_a_reload_of_51_states_at_real_size_stages_no_change_past_the_star
     world.follower.stop()
 
 
-# --- a restored change log's record: no pod pages its bracket (design-change-log-stays-under-its-bound.md 16) ----------
+# --- a restored change log's record: no pod pages its bracket -------------------------------------------------------
 #
 # After NATS loses the change log, the keeper puts it back with ONE keys-unknown record a table changed, marked
 # ``restored``, its bracket everything written since the restore's floor. A copy carried over to the restored log walks

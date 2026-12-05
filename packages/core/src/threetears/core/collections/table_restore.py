@@ -7,8 +7,8 @@ logical clock stamp, so "what changed since epoch X" is answered by the table it
 (position P at time T) vouches that every record appended after P carries stamps at or above X = (T - M) << 15
 (:func:`~threetears.core.ddl.row_epoch.restore_floor`).
 
-**One record a table, never its keys** (design-change-log-stays-under-its-bound.md 4 and 9, owner 2026-12-05). A
-restore that named every version's key put 37.09 MiB of a 64 MiB log back at real size. :class:`ChangedTableRecords`
+**One record a table, never its keys.** A restore that named every version's key put 37.09 MiB of a 64 MiB log back
+at real size. :class:`ChangedTableRecords`
 appends, per table changed since X, its newest reset, its runs deleted since then, and one record of keys unknown whose
 ``noted_between`` brackets what was written; a follower resolves the keys from the table's own epoch range
 (:func:`~threetears.core.collections.epoch_reads.epoch_keys_page`, through the indexes below). No version is read.
@@ -364,7 +364,7 @@ def _whole_tenant(table: RestoredTable) -> str | None:
 async def _newest_reset(pool: Any, table: RestoredTable, floor: int, ceiling: int | None = None) -> int | None:
     """the epoch of ``table``'s NEWEST reset marker at ``floor`` or later (to ``ceiling``, when named), read by the
     run-marker table's key ``(table_name, scope)`` backwards: one row. The newest, because a reset voids every version
-    and every older reset before it (design-change-log-stays-under-its-bound.md 3), so a restore reads the table's
+    and every older reset before it (each follower already reloads on it), so a restore reads the table's
     changes from it, never from an older one.
 
     :param pool: the keeper's L3 pool
@@ -507,7 +507,7 @@ def _instant(epoch: int) -> datetime:
 class ChangedTableRecords:
     """what a restore appends of each table changed since X: ONE keys-unknown record a table, never its keys.
 
-    Why (design-change-log-stays-under-its-bound.md 4 and 9, owner 2026-12-05): naming every version's key put 37.09 MiB
+    Why: naming every version's key put 37.09 MiB
     of a 64 MiB log back at real size (420 records; ``lsf_projections`` alone 26.5 MiB) and the log later filled and
     froze a load. One record a table bounds the restore's share by the number of tables, never by rows changed.
 

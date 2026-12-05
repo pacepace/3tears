@@ -1,8 +1,7 @@
 """Integration test: on a real server, the change log's anchor is its first record and a reset's rollup never moves
 the log's first sequence past a follower carried to its start.
 
-Design: reports ``.prawduct/artifacts/design-change-log-stays-under-its-bound.md`` 3.4, and the owner's ruling of
-2026-12-05 (option 1): the declaration creates the stream open only to the anchor's subject, appends the anchor, then
+Design: ``docs/design-change-log-stays-under-its-bound.md``, "How the log stays under its bound". The declaration creates the stream open only to the anchor's subject, appends the anchor, then
 opens it to every key, so no writer waiting for the log can land first. The keeper's L3 is the restore tests' stand-in
 pool (its marks and catalog); the log is a real JetStream stream at a small bound. Uses the session-scoped
 ``nats_container`` fixture; a checkout without docker skips cleanly.

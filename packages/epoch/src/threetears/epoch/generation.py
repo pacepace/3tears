@@ -228,7 +228,7 @@ _DEFAULT_EPOCH_CHANGE_RETENTION: Final = EpochChangeRetention()
 
 #: the room at the top of the log that only a reset may use. An ordinary append is refused once the log holds more
 #: than ``max_bytes`` less this, so a full log still takes a reset, which then frees its table's older records
-#: (design-change-log-stays-under-its-bound section 3.3). Why 4 MiB: a reset record is at most 455 bytes (measured,
+#: (NATS stores a rollup first and purges after, so a log at its bound refuses a reset too). Why 4 MiB: a reset record is at most 455 bytes (measured,
 #: every record of the live local log, 2026-12-05), so 4 MiB holds thousands of them; the rest is for appends other
 #: writers have in flight against an older fill, each at most 256 KiB (``_EPOCH_CHANGE_MAX_RECORD_BYTES`` in core's
 #: epoch_change.py): 16 of them. GUESS on 16 in flight: not measured. For scale, the restore that filled the local
@@ -271,7 +271,7 @@ def _anchor_record(database: str | None, s_min: int | None) -> tuple[str, bytes]
     """the change log's anchor: its key and its record, the one place their shape is made.
 
     A keys-unknown record of :data:`~threetears.core.collections.epoch_change.LOG_ANCHOR_TABLE` on ``_all``, a key
-    no reset names, so no rollup removes it (design-change-log-stays-under-its-bound.md 3.4). The log's declaration
+    no reset names, so no rollup removes it and the log's first sequence moves only by age. The log's declaration
     appends it first (:meth:`EpochGenerationSource.start_log`, :meth:`EpochGenerationSource.begin_restore`), and the
     keeper's later anchors go through :meth:`EpochGenerationSource.advance_with_change`, which builds them here too.
 
@@ -1146,8 +1146,7 @@ class EpochGenerationSource(_ChangeLogReading):
         """declare the log; a log the broker lost since is declared again, under a new incarnation.
 
         Only the keeper's declaration appends the anchor first: a writer that declares the log itself runs where no
-        keeper restores it, so no follower is ever carried to the log's start (design-change-log-stays-under-its-bound.md
-        3.4).
+        keeper restores it, so no follower is ever carried to the log's start.
 
         :param anchor_s_min: the anchor's ``s_min``
         :ptype anchor_s_min: int | None
@@ -1360,7 +1359,7 @@ class EpochGenerationSource(_ChangeLogReading):
             _note_untenanted(table_name)
         state = self._declared or await self._declare()
         # a reset voids every older record of its table (each follower already reloads on it), so it replaces them
-        # on the log and frees their room; nothing else does (design-change-log-stays-under-its-bound section 3.1)
+        # on the log and frees their room; nothing else does: any other record may be a follower's only news of a row
         supersedes = reason == "reset" and rows is None and not keys_unknown
         seq = 0
         for owner, body in bodies:

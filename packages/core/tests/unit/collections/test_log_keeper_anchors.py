@@ -1,12 +1,12 @@
 """The log keeper anchors the change log, raises its bound once an anchor is in, and sets the fill gauge on its timer.
 
-Order C3 of design-change-log-stays-under-its-bound.md (sections 3.4, 3.5, 5). A reset record will replace its table's
+Design: ``docs/design-change-log-stays-under-its-bound.md``, "How the log stays under its bound". A reset record replaces its table's
 older records (``Nats-Rollup: sub``); where that table held the log's oldest record the log's first sequence would jump
 forward and every quiet follower whose mark is older would be judged ``aged_out``: a false recovery. The keeper's anchor,
 a record on a key no reset names, written at declare, at restore (first) and every quiet-pass interval, keeps the first
 sequence moving only by age.
 
-The fake change log rolls up as the stream does (order C1a): a reset record appended with ``supersedes`` drops its
+The fake change log rolls up as the stream does: a reset record appended with ``supersedes`` drops its
 key's older records, and removing the first record moves ``first_seq`` to the next held (``memstore.go:2004``). The
 live check is ``packages/core/tests/integration/test_log_keeper_anchors_live.py``.
 """

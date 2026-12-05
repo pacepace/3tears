@@ -1,6 +1,6 @@
 """a reset replaces its table's older records on the change log, and a full log always has room for one.
 
-Design: reports ``.prawduct/artifacts/design-change-log-stays-under-its-bound.md`` section 3. A reset voids every older
+Design: ``docs/design-change-log-stays-under-its-bound.md``, "How the log stays under its bound". A reset voids every older
 record of its table (every follower reloads on it), so it is appended with ``Nats-Rollup: sub`` and frees them; nothing
 else rolls up. An ordinary append is refused once the log is inside the reset reserve, so a reset lands on a log that
 refuses every other write, and frees room. A log whose owner has not permitted rollups takes a reset plainly.
