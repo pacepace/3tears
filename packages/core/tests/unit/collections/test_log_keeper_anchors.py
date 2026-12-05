@@ -21,11 +21,12 @@ import pytest
 
 from threetears.core.collections.epoch_change import ChangedRow, EpochChange, quiet_pass_interval
 from threetears.core.collections.log_keeper import LogKeeper
+from threetears.core.exceptions import GenerationUnavailableError
 from threetears.core.collections.quiet_cleanup import LoadGate
 from threetears.core.ddl.row_epoch import restore_floor
 from threetears.core.testing.kv import FakeNatsClient
 from threetears.epoch import EPOCH_CHANGES_BUCKET, EpochChangeRetention, EpochGenerationSource
-from threetears.nats import set_default_namespace
+from threetears.nats import KvError, set_default_namespace
 
 from packages.core.tests.unit.collections.restore_pool import (
     RestorePool as _Pool,
@@ -277,3 +278,27 @@ async def test_the_load_gate_ignores_an_anchor() -> None:
     listeners[0](EpochChange(table=_TABLE, token="i:2", keys_unknown=True))
     assert gate.stirred, "a write is"
     gate.close()
+
+
+async def test_a_log_whose_opening_failed_holds_its_anchor_refuses_writes_and_the_next_pass_opens_it() -> None:
+    """Flips if a declaration whose opening failed leaves a log a writer can append to before it is opened, loses its
+    anchor, or stays unopened after the keeper's next pass (no timer: the pass declares it again)."""
+    bus = FakeNatsClient()
+    source = EpochGenerationSource(bus, restored_from_l3=True)
+    keeper = _keeper(_Pool("none", datetime.now(UTC), []), source)
+    log = bus.change_log(EPOCH_CHANGES_BUCKET)
+    log.refuse_open = KvError("the opening refused, as the real log raises it")
+
+    with pytest.raises(GenerationUnavailableError):
+        await keeper.run_pass()
+    first = await log.at(1)
+    assert first is not None and first.key == _ANCHOR_KEY, first
+    with pytest.raises(GenerationUnavailableError):
+        await source.advance_with_change(_TABLE, [ChangedRow(ids=["held"])])
+
+    log.refuse_open = None
+    done = await keeper.run_pass()
+    assert done.adopted is not None, done
+    token = await source.advance_with_change(_TABLE, [ChangedRow(ids=["after"])])
+    held = await log.records_after(f"_all.{_TABLE}.e", 0, int(token.rpartition(":")[2]))
+    assert [f"{done.adopted}:{entry.seq}" for entry in held] == [token], "only the write after the opening"

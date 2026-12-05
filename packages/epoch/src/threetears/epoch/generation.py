@@ -52,12 +52,14 @@ from typing import TYPE_CHECKING, Any, Final
 
 from threetears.core.collections.change_notes import RESTORE_BUDGET_RATIO, NotedChange
 from threetears.core.tenancy import (
+    ALL_TENANTS,
     PodTenants,
     epoch_change_filter,
     epoch_change_key,
 )
 from threetears.core.collections.epoch_change import (
     EPOCH_CHANGE_MAX_AGE,
+    LOG_ANCHOR_TABLE,
     ChangedRow,
     EpochChange,
     EpochQuiet,
@@ -283,6 +285,38 @@ def generation_kv_key(table_name: str, tenant: str | None = None) -> str:
     :rtype: str
     """
     return epoch_change_key(table_name, tenant)
+
+
+def _anchor_record(database: str | None, s_min: int | None) -> tuple[str, bytes]:
+    """the change log's anchor: its key and its record, the one place their shape is made.
+
+    A keys-unknown record of :data:`~threetears.core.collections.epoch_change.LOG_ANCHOR_TABLE` on ``_all``, a key
+    no reset names, so no rollup removes it (design-change-log-stays-under-its-bound.md 3.4). The log's declaration
+    appends it first (:meth:`EpochGenerationSource.start_log`, :meth:`EpochGenerationSource.begin_restore`), and the
+    keeper's later anchors go through :meth:`EpochGenerationSource.advance_with_change`, which builds them here too.
+
+    :param database: the database the source names on every record, or None
+    :ptype database: str | None
+    :param s_min: the lowest stamp it vouches for, so the cleanup floor stays defined while it is the oldest record
+    :ptype s_min: int | None
+    :return: ``(key, record)``
+    :rtype: tuple[str, bytes]
+    """
+    body = epoch_change_body(LOG_ANCHOR_TABLE, None, keys_unknown=True, database=database, s_min=s_min)
+    return generation_kv_key(LOG_ANCHOR_TABLE, ALL_TENANTS), body
+
+
+def _declares_anchor(change_log: object) -> bool:
+    """whether the log's ``declare`` takes the anchor it appends first: a 3tears-nats older than that opens the log to
+    every key at once, as before.
+
+    :param change_log: the bound log
+    :ptype change_log: object
+    :return: whether it does
+    :rtype: bool
+    """
+    declare = getattr(change_log, "declare", None)
+    return declare is not None and "anchor" in inspect.signature(declare).parameters
 
 
 def _token(incarnation: str, seq: int) -> str:
@@ -1100,14 +1134,18 @@ class EpochGenerationSource(_ChangeLogReading):
         self._restore_wait = restore_wait
         self._declared: ChangeLogState | None = None
 
-    async def start_log(self) -> str:
-        """declare the log where the broker holds none, for the keeper when its ring has never seen one.
+    async def start_log(self, *, anchor_s_min: int | None = None) -> str:
+        """declare the log where the broker holds none, for the keeper when its ring has never seen one. Given
+        ``anchor_s_min`` (the keeper always gives it) the log's anchor is its first record (:func:`_anchor_record`), and
+        a live log still open only to its anchor is opened.
 
+        :param anchor_s_min: the anchor's ``s_min``: X of the keeper's mark; ``None`` declares no anchor
+        :ptype anchor_s_min: int | None
         :return: the log's incarnation
         :rtype: str
         :raises GenerationUnavailableError: when it can be neither declared nor read
         """
-        return (await self._declare_now()).incarnation
+        return (await self._declare_now(anchor_s_min, anchored=anchor_s_min is not None)).incarnation
 
     async def _declare(self) -> ChangeLogState:
         """the log to append to: declared, or -- where the keeper owns a lost log -- waited for.
@@ -1135,17 +1173,31 @@ class EpochGenerationSource(_ChangeLogReading):
         )
         raise GenerationUnavailableError("the epoch change log is lost and waits for its restore from L3")
 
-    async def _declare_now(self) -> ChangeLogState:
+    async def _declare_now(self, anchor_s_min: int | None = None, *, anchored: bool = False) -> ChangeLogState:
         """declare the log; a log the broker lost since is declared again, under a new incarnation.
 
+        Only the keeper's declaration appends the anchor first: a writer that declares the log itself runs where no
+        keeper restores it, so no follower is ever carried to the log's start (design-change-log-stays-under-its-bound.md
+        3.4).
+
+        :param anchor_s_min: the anchor's ``s_min``
+        :ptype anchor_s_min: int | None
+        :param anchored: append the anchor first (the keeper's declaration)
+        :ptype anchored: bool
         :return: the log's state
         :rtype: ChangeLogState
         :raises GenerationUnavailableError: when it can be neither declared nor read
         """
         retention = self._change_retention
+        change_log = self._log()
+        anchor: dict[str, Any] = (
+            {"anchor": _anchor_record(self._database, anchor_s_min)}
+            if anchored and _declares_anchor(change_log)
+            else {}
+        )
         try:
-            state = await self._log().declare(
-                max_age=retention.max_age, max_bytes=retention.max_bytes, replicas=retention.replicas
+            state = await change_log.declare(
+                max_age=retention.max_age, max_bytes=retention.max_bytes, replicas=retention.replicas, **anchor
             )
         except KvError as exc:
             raise GenerationUnavailableError(f"the epoch change log could not be declared: {exc}") from exc
@@ -1295,7 +1347,10 @@ class EpochGenerationSource(_ChangeLogReading):
             rows = [row if row.tenant is not None else row.model_copy(update={"tenant": tenant}) for row in rows]
         # each tenant's rows under its own key; a rowless record under the write's tenant, else ``_all``
         bodies: list[tuple[str | None, bytes]]
-        if rows is None or not rows:
+        if table_name == LOG_ANCHOR_TABLE and rows is None:
+            # the keeper's anchor: its shape is made in one place
+            bodies = [(ALL_TENANTS, _anchor_record(self._database, s_min)[1])]
+        elif rows is None or not rows:
             bodies = [
                 (
                     tenant,
@@ -1473,7 +1528,7 @@ class EpochGenerationSource(_ChangeLogReading):
                 bucket=EPOCH_CHANGES_BUCKET,
             )
 
-    async def begin_restore(self, lost: str) -> str | None:
+    async def begin_restore(self, lost: str, *, anchor_s_min: int | None = None) -> str | None:
         """declare the log a restore of ``lost`` fills, before the notes are read, where the broker holds none.
 
         Declared at once so a write waiting for the log (``restored_from_l3``, up to ``restore_wait``) appends
@@ -1482,23 +1537,34 @@ class EpochGenerationSource(_ChangeLogReading):
         :meth:`finish_restore` labels it, and then walks every record from the log's start, the writes that
         landed meanwhile included.
 
+        The log's anchor is its first record, before any write waiting for it or any restored record
+        (:func:`_anchor_record`). Where a log is already there it is declared anyway, as nothing: a declare of a live
+        log changes nothing but to open one still open only to its anchor (a declare whose opening failed).
+
         :param lost: the lost log's incarnation
         :ptype lost: str
+        :param anchor_s_min: the anchor's ``s_min``: X of the lost log's oldest mark
+        :ptype anchor_s_min: int | None
         :return: the new log's incarnation; ``None`` when a log was already there
         :rtype: str | None
         :raises GenerationUnavailableError: when the log cannot be created or read
         """
-        if await self._state() is not None:
-            return None
         retention = self._change_retention
         restored = str(uuid7())
+        change_log = self._log()
+        anchored: dict[str, Any] = (
+            {"anchor": _anchor_record(self._database, anchor_s_min)} if _declares_anchor(change_log) else {}
+        )
+        if not anchored and await self._state() is not None:
+            return None
         try:
-            state = await self._log().declare(
+            state = await change_log.declare(
                 max_age=retention.max_age,
                 max_bytes=retention.max_bytes,
                 replicas=retention.replicas,
                 incarnation=restored,
                 restoring=lost,
+                **anchored,
             )
         except KvError as exc:
             raise GenerationUnavailableError(

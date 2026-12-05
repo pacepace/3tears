@@ -3971,8 +3971,18 @@ class NatsChangeLog:
         first_seq: int | None = None,
         continues: tuple[str, int | None] | None = None,
         restoring: str | None = None,
+        anchor: tuple[str, bytes] | None = None,
     ) -> ChangeLogState:
         """create the log when absent, and say what it holds; a live log is kept as it is.
+
+        With ``anchor`` (a key and its record) the log is created open only to that key's subject, the record is
+        appended, and only then is the log opened to every key: no other record can be the log's first, whoever was
+        waiting to append (a writer's publish to any other key meanwhile finds no stream and is refused as absent, and
+        a consumer filtered on any other key is refused). WHY (design-change-log-stays-under-its-bound.md 3.4, the
+        owner's ruling of 2026-12-05): a reset's rollup that removed a record landed before the anchor would move the
+        log's first sequence past a follower carried to the log's start. If opening fails after the record is in, the
+        log stays open only to that key (FACT: it holds the anchor, every other append is refused as absent): the next
+        ``declare`` with an anchor finds it so and finishes it, appending the record first if it is not there.
 
         :param max_age: how long a record is kept
         :ptype max_age: timedelta
@@ -3992,20 +4002,26 @@ class NatsChangeLog:
         :param restoring: for a restore not yet finished, the lost log's incarnation; it continues nothing
             until :meth:`label_restored`
         :ptype restoring: str | None
+        :param anchor: the log's first record, ``(key, value)``; ``None`` opens the log to every key at once
+        :ptype anchor: tuple[str, bytes] | None
         :return: what it holds
         :rtype: ChangeLogState
-        :raises KvError: when it can be neither created nor read
+        :raises KvError: when it can be neither created nor read, or (with ``anchor``) not opened
         """
-        live = await self.state()
-        if live is not None:
+        info = await self._stream_info()
+        if info is not None:
+            live = self._state_of(info)
+            if anchor is not None:
+                await self._open_after(anchor, live.incarnation, info)
             return live
         js = self._client.jetstream_context()
+        every_key = f"$KV.{self._bucket}.>"
 
         def config(count: int) -> StreamConfig:
             """the stream's configuration on ``count`` replicas."""
             return StreamConfig(
                 name=self._stream,
-                subjects=[f"$KV.{self._bucket}.>"],
+                subjects=[every_key if anchor is None else self._subject(anchor[0])],
                 storage=StorageType.MEMORY,
                 num_replicas=count,
                 max_age=max_age.total_seconds(),
@@ -4050,7 +4066,46 @@ class NatsChangeLog:
         state = await self.state()
         if state is None:
             raise KvBucketNotFoundError(f"change log {self._stream} vanished as it was created", bucket=self._bucket)
+        if anchor is not None:
+            await self._open_after(anchor, state.incarnation, await self._stream_info())
+            opened = await self.state()
+            if opened is None:
+                raise KvBucketNotFoundError(f"change log {self._stream} vanished as it was opened", bucket=self._bucket)
+            return opened
         return state
+
+    async def _open_after(self, anchor: tuple[str, bytes], incarnation: str, info: Any) -> None:
+        """open a log :meth:`declare` created open only to the anchor's subject: append the anchor where its key holds
+        no record, then open the log to every key. A log already open is left as it is (one read).
+
+        :param anchor: the anchor's key and record
+        :ptype anchor: tuple[str, bytes]
+        :param incarnation: the log's incarnation, naming the anchor's append (one record per log inside the dedup
+            window, however many declares finish it)
+        :ptype incarnation: str
+        :param info: the stream's info as just read; ``None`` when it vanished
+        :ptype info: Any
+        :return: None
+        :rtype: None
+        :raises KvError: when the log cannot be read, the anchor appended or the log opened
+        """
+        if info is None:
+            raise KvBucketNotFoundError(f"change log {self._stream} is absent", bucket=self._bucket)
+        js = self._client.jetstream_context()
+        every_key = f"$KV.{self._bucket}.>"
+        held = info.config
+        if every_key in (held.subjects or []):
+            return
+        key, value = anchor
+        if await self.last(key) is None:
+            await self.append(key, value, msg_id=f"anchor-{incarnation}")
+        opened = dataclasses.replace(held, subjects=[every_key])
+        try:
+            await self._call(lambda: js.update_stream(opened), "change log open")
+        except APIError as exc:
+            raise KvError(f"change log {self._stream} holds its anchor but could not be opened: {exc}") from exc
+        except _BOUNDED_CALL_FAILURES as exc:
+            raise KvError(f"change log {self._stream} holds its anchor but could not be opened: {exc}") from exc
 
     async def state(self) -> ChangeLogState | None:
         """what the log holds, or ``None`` when the broker holds no such stream.
@@ -4059,14 +4114,33 @@ class NatsChangeLog:
         :rtype: ChangeLogState | None
         :raises KvError: when the stream cannot be read
         """
+        info = await self._stream_info()
+        return None if info is None else self._state_of(info)
+
+    async def _stream_info(self) -> Any:
+        """the stream's info, or ``None`` when the broker holds no such stream: one ``STREAM.INFO``.
+
+        :return: the info
+        :rtype: Any
+        :raises KvError: when the stream cannot be read
+        """
         js = self._client.jetstream_context()
         try:
-            info = await self._call(lambda: js.stream_info(self._stream), "change log info")
+            return await self._call(lambda: js.stream_info(self._stream), "change log info")
         except NatsNotFoundError:
             # NOSILENT: an absent log is an answer, not a failure
             return None
         except _BOUNDED_CALL_FAILURES as exc:
             raise KvError(f"change log {self._stream} could not be read: {exc}") from exc
+
+    def _state_of(self, info: Any) -> ChangeLogState:
+        """what a stream's info says the log holds.
+
+        :param info: the info
+        :ptype info: Any
+        :return: the state
+        :rtype: ChangeLogState
+        """
         metadata = info.config.metadata or {}
         incarnation = metadata.get(CHANGE_LOG_INCARNATION_METADATA) or f"created-{info.created}"
         max_bytes = info.config.max_bytes

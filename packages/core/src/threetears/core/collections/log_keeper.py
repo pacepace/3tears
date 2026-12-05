@@ -301,18 +301,23 @@ class _ChangeLogKeeping(Protocol):
         """
         ...
 
-    async def start_log(self) -> str:
-        """declare a fresh log where the broker holds none.
+    async def start_log(self, *, anchor_s_min: int | None = None) -> str:
+        """declare a fresh log where the broker holds none, its anchor its first record.
 
+        :param anchor_s_min: the anchor's ``s_min``
+        :ptype anchor_s_min: int | None
         :return: the log's incarnation
         :rtype: str
         :raises GenerationUnavailableError: when the log can be neither read nor declared
         """
         ...
 
-    async def begin_restore(self, lost: str) -> str | None:
-        """declare the log a restore of ``lost`` fills, marked as being restored and continuing nothing yet.
+    async def begin_restore(self, lost: str, *, anchor_s_min: int | None = None) -> str | None:
+        """declare the log a restore of ``lost`` fills, marked as being restored and continuing nothing yet, its anchor
+        its first record.
 
+        :param anchor_s_min: the anchor's ``s_min``
+        :ptype anchor_s_min: int | None
         :param lost: the lost log's incarnation
         :ptype lost: str
         :return: the new log's incarnation; ``None`` when a log was already there
@@ -513,6 +518,18 @@ def _bytes(change: NotedChange) -> int:
     return _RECORD_ESTIMATE + len(change.table) + named + 64 * len(change.rows)
 
 
+def _declares_anchor(declare: object) -> bool:
+    """whether a source's declaration (``start_log``, ``begin_restore``) appends the log's anchor itself: an older
+    threetears-epoch does not, and the keeper appends it right after.
+
+    :param declare: the bound method
+    :ptype declare: object
+    :return: whether it does
+    :rtype: bool
+    """
+    return callable(declare) and "anchor_s_min" in inspect.signature(declare).parameters
+
+
 class LogKeeper:
     """the one keeper of the change log in a database: marks it, puts a lost one back from the tables, scrubs.
 
@@ -687,11 +704,17 @@ class LogKeeper:
                 return result
         if state is None:
             if known is None:
-                result.started = await self._log.start_log()
-                result.marked = await self._mark(read_at, force=True)
-                # the anchor next, the log's first record (module docstring, Anchors), after the mark so the mark keeps
-                # the empty log's position; it names X of that mark
-                result.anchor = await self._anchor(restore_floor(int(read_at.timestamp() * 1000)))
+                floor = restore_floor(int(read_at.timestamp() * 1000))
+                if _declares_anchor(self._log.start_log):
+                    # the declaration appends the anchor, the log's first record (module docstring, Anchors)
+                    result.started = await self._log.start_log(anchor_s_min=floor)
+                    result.anchor = self._declared_anchor(result.started)
+                    result.marked = await self._mark(read_at, force=True)
+                else:
+                    # an older source: the anchor right after the mark, which keeps the empty log's position
+                    result.started = await self._log.start_log()
+                    result.marked = await self._mark(read_at, force=True)
+                    result.anchor = await self._anchor(floor)
             else:
                 # the restore's worker exits when it ends (RestoreFolder): a restore is rare, the worker 193 MiB
                 async with RestoreFolder() as folder:
@@ -711,6 +734,10 @@ class LogKeeper:
             return result
         adopted = known != state.incarnation
         if adopted:
+            if self._keeps_log and known is None and _declares_anchor(self._log.start_log):
+                # with no mark yet, the log may be the one this keeper's start declared and failed to open: declaring
+                # it again opens it, and changes nothing of an open one (the next pass does it again while it fails)
+                await self._log.start_log(anchor_s_min=restore_floor(int(read_at.timestamp() * 1000)))
             self._adopt(known, state)
             result.adopted = state.incarnation
         result.marked = await self._mark(read_at, state, force=adopted)
@@ -748,6 +775,19 @@ class LogKeeper:
         self._anchored = (token.rpartition(":")[0], self._clock())
         self._anchor_failed_at = None
         return token
+
+    def _declared_anchor(self, incarnation: str) -> str:
+        """note the anchor a declaration appended: the log's first record, at sequence 1 (no log is declared from
+        another first sequence).
+
+        :param incarnation: the declared log
+        :ptype incarnation: str
+        :return: the anchor's token
+        :rtype: str
+        """
+        self._anchored = (incarnation, self._clock())
+        self._anchor_failed_at = None
+        return _token(incarnation, 1)
 
     async def _keep_anchored(self, state: ChangeLogState, s_min: int) -> str | None:
         """append an anchor when this process has none in the log ``state`` names, or its last is a quiet-pass interval
@@ -1100,16 +1140,27 @@ class LogKeeper:
         # the lost log's marks are read before the log is declared, so nothing stands between the declaration and its
         # anchor: one keyed read of marks that no longer change (no mark of a lost log is written)
         marks = await self._marks_of(lost)
+        # the anchor names X of the lost log's oldest mark, the lowest X the restore can read from, so the cleanup floor
+        # it gives while it is the oldest record is never above a restored record's own s_min
+        floor = _x(marks[0]) if marks else None
+        declares = _declares_anchor(self._log.begin_restore)
         if incarnation is None:
-            incarnation = await self._log.begin_restore(lost)
+            # the declaration appends the anchor, the restored log's first record (module docstring, Anchors)
+            incarnation = await (
+                self._log.begin_restore(lost, anchor_s_min=floor) if declares else self._log.begin_restore(lost)
+            )
             if incarnation is None:
                 return None
+        elif declares:
+            # a restore declared before and never labelled: its opening may have failed, and declaring it again opens it
+            await self._log.begin_restore(lost, anchor_s_min=floor)
         anchored = self._anchored
         if anchored is None or anchored[0] != incarnation:
-            # the restored log's first record (module docstring, Anchors), before any restored one. It names X of the
-            # lost log's oldest mark, the lowest X the restore can read from, so the cleanup floor it gives while it is
-            # the oldest record is never above a restored record's own s_min
-            await self._anchor(_x(marks[0]) if marks else None)
+            if declares:
+                self._declared_anchor(incarnation)
+            else:
+                # an older source: the anchor right after the declaration, before any restored record
+                await self._anchor(floor)
         folder.start()
         began = time.monotonic()
         tables = await restored_tables(self._pool)

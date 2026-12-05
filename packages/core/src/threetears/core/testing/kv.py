@@ -964,6 +964,10 @@ class FakeChangeLog:
         self._max_age: timedelta | None = None
         #: whether the log permits a superseding append (``allow_rollup_hdrs``); a declared log does not
         self._rollups = False
+        #: the one key a log declared with an anchor takes until it is opened to every key; None once open
+        self._open_to: str | None = None
+        #: a test sets it to fail the opening of a log declared with an anchor, after the anchor is in
+        self.refuse_open: Exception | None = None
         self._bytes = 0
         #: both read-only snapshots, replaced whole
         self._seen_ids: Mapping[str, int] = frozen()
@@ -1006,8 +1010,12 @@ class FakeChangeLog:
         first_seq: int | None = None,
         continues: tuple[str, int | None] | None = None,
         restoring: str | None = None,
+        anchor: tuple[str, bytes] | None = None,
     ) -> ChangeLogState:
         """create the log when absent, and say what it holds; a live log is kept as it is.
+
+        With ``anchor`` the log is created open only to the anchor's key, the anchor appended, then the log opened to
+        every key, as the real log does; a live log still open only to that key is finished the same way.
 
         :param max_age: how long a record is kept; recorded
         :ptype max_age: timedelta
@@ -1023,11 +1031,14 @@ class FakeChangeLog:
         :ptype continues: tuple[str, int | None] | None
         :param restoring: for a restore not yet finished, the lost log's incarnation
         :ptype restoring: str | None
+        :param anchor: the log's first record, ``(key, value)``; ``None`` opens it to every key at once
+        :ptype anchor: tuple[str, bytes] | None
         :return: what it holds
         :rtype: ChangeLogState
         """
         self._reachable()
         if not self._present:
+            self._open_to = None if anchor is None else anchor[0]
             self._present = True
             self._continues = continues
             self._restoring = restoring
@@ -1040,6 +1051,13 @@ class FakeChangeLog:
             self._bytes = 0
             self._seen_ids = frozen()
             self._next_seq = first_seq or 1
+        if anchor is not None and self._open_to is not None:
+            key, value = anchor
+            if await self.last(key) is None:
+                await self.append(key, value, msg_id=f"anchor-{self._incarnation}")
+            if self.refuse_open is not None:
+                raise self.refuse_open
+            self._open_to = None
         state = await self.state()
         assert state is not None
         return state
@@ -1162,6 +1180,9 @@ class FakeChangeLog:
             raise KvBucketNotFoundError(f"change log {self._bucket} is absent", bucket=self._bucket)
         if self.refuse_append is not None and (refusal := self.refuse_append(msg_id)) is not None:
             raise refusal
+        if self._open_to is not None and key != self._open_to:
+            # a log open only to its anchor's subject: the publish finds no stream, as the server answers it
+            raise KvBucketNotFoundError(f"change log {self._bucket} is absent", bucket=self._bucket)
         if msg_id in self._seen_ids:
             return self._seen_ids[msg_id]
         if supersedes and not self._rollups:

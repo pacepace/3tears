@@ -6,6 +6,18 @@ packages (bumped in lock-step).
 
 ## Unreleased
 
+### nats, epoch, core: the change log's anchor is its first record, before any writer can append
+
+**Fixed:** a writer waiting for a lost log's restore could append before the restored log's anchor; a later reset of
+that writer's table then rolled the record up and moved the log's first sequence past a follower carried to the log's
+start (``aged_out``, a false recovery). `NatsChangeLog.declare(..., anchor=(key, record))` now creates the stream open
+only to the anchor's subject, appends the anchor, then opens it to every key; meanwhile any other append is refused as
+absent (the writer's epoch is held, never published missing) and a reader sees no record of its table. If the opening
+fails after the anchor is in, the log stays open only to it, and the next declaration with an anchor opens it: the
+keeper's next pass. `EpochGenerationSource.start_log(anchor_s_min=...)` and `begin_restore(..., anchor_s_min=...)`
+declare it so, the anchor's shape made in one place; the keeper passes them, and beside an older epoch or nats appends
+its anchor right after the declaration, as before. A keeper's first mark of a log it declared is now at sequence 1.
+
 ### epoch: a reset frees its table's older records, and a full change log always takes one
 
 **Fixed:** a reset (a clear, a truncate, an upgrade's reset) stacked on its table's records, so a log filled by loads

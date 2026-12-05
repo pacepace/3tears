@@ -170,7 +170,7 @@ async def test_a_keeper_with_no_mark_knows_no_log_and_starts_a_fresh_one() -> No
 
     state = await source.log_state()
     assert state is not None and done.started == state.incarnation and state.continues is None, (done, state)
-    assert done.marked and [(mark["log_incarnation"], mark["seq"]) for mark in pool.marks] == [(state.incarnation, 0)]
+    assert done.marked and [(mark["log_incarnation"], mark["seq"]) for mark in pool.marks] == [(state.incarnation, 1)]
     assert _versioned_reads(pool) == []
     again = await keeper.run_pass()
     assert again.adopted is None and again.started is None, "the newest mark names the log it declared"
@@ -370,7 +370,7 @@ async def test_a_dropped_log_is_put_back_from_the_tables_with_no_ring() -> None:
     assert done.restored is not None and done.marked, done
     state = await source.log_state()
     assert state is not None and state.incarnation == done.restored, state
-    assert state.continues == started and state.covered_from == 0, state
+    assert state.continues == started and state.covered_from == 1, state
     records = [record for record in await _restored_records(source) if record.table == _TABLE]
     assert sorted(tuple(row.ids) for record in records for row in record.rows) == [("CA", "r1", "ann")]
     ring = [query for query, _ in pool.sent if "threetears_change_notes_" in query or "change_note_ring" in query]
