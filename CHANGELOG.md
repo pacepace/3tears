@@ -41,8 +41,9 @@ only to the anchor's subject, appends the anchor, then opens it to every key; me
 absent (the writer's epoch is held, never published missing) and a reader sees no record of its table. If the opening
 fails after the anchor is in, the log stays open only to it, and the next declaration with an anchor opens it: the
 keeper's next pass. `EpochGenerationSource.start_log(anchor_s_min=...)` and `begin_restore(..., anchor_s_min=...)`
-declare it so, the anchor's shape made in one place; the keeper passes them, and beside an older epoch or nats appends
-its anchor right after the declaration, as before. A keeper's first mark of a log it declared is now at sequence 1.
+declare it so, the anchor's shape made in one place; the keeper passes them. A writer waiting for a restored log
+waits until it is open (`ChangeLogState.open_to_writers`), not only declared. A keeper's first mark of a log it
+declared is now at sequence 1.
 
 ### core: a restored change log holds one record a table changed, never its keys
 
@@ -110,7 +111,7 @@ held epoch. A reset may use the reserve, lands, and frees its table's room.
 
 **Added:** `EpochGenerationSource.raise_bound(*, rollups)`, for the log's owner (the keeper): raises a live log's bound
 to the one the source declares (never lowering it) and with `rollups` permits superseding appends, through
-`NatsChangeLog.raise_bound`. Beside a 3tears-nats without that method it changes nothing and says so at WARNING.
+`NatsChangeLog.raise_bound`.
 
 **Consumers:** nothing to change. Rollups take effect once the keeper calls `raise_bound(rollups=True)`.
 
@@ -129,8 +130,8 @@ off. The default `supersedes=False` changes nothing.
 **Added for tests:** `FakeChangeLog` takes `supersedes` and `raise_bound` the same way, refusing where the server
 refuses.
 
-**Consumers:** nothing to change. A caller that passes `supersedes` or calls `raise_bound` checks for them first, so it
-runs beside a 3tears-nats without them.
+**Consumers:** nothing to change for a caller that passes neither; nats, epoch and core are released together, so
+epoch and core call these directly.
 
 ## v0.96.6 -- 2026-12-03
 

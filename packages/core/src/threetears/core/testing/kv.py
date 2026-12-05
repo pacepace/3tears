@@ -1083,6 +1083,7 @@ class FakeChangeLog:
             max_age=self._max_age,
             restoring=self._restoring,
             cleanup_floor=self._floor[1] if self._floor is not None and self._floor[0] == self._incarnation else None,
+            open_to_writers=self._open_to is None,
         )
 
     async def label_restored(self, *, continues: tuple[str, int | None]) -> ChangeLogState:

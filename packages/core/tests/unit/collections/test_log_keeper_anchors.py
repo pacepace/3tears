@@ -56,18 +56,6 @@ class _Clock:
         return self.now
 
 
-class _OlderSource:
-    """a source as an older threetears-epoch builds it: every member of the real one but ``raise_bound``."""
-
-    def __init__(self, source: EpochGenerationSource) -> None:
-        self._source = source
-
-    def __getattr__(self, name: str) -> Any:
-        if name == "raise_bound":
-            raise AttributeError(name)
-        return getattr(self._source, name)
-
-
 def _keeper(pool: _Pool, source: EpochGenerationSource, **kwargs: Any) -> LogKeeper:
     return LogKeeper(pool, schema=_RING, log=source, **kwargs)
 
@@ -225,17 +213,6 @@ async def test_the_bound_is_raised_with_rollups_only_after_an_anchor_once_per_le
     keeper.lease_claimed()
     await keeper.run_pass()
     assert source.raised == [(True, True), (True, True)], source.raised
-
-
-async def test_a_source_without_raise_bound_is_left_alone() -> None:
-    """Flips if a keeper over a source that offers no ``raise_bound`` (an older threetears-epoch) fails its pass."""
-    bus = FakeNatsClient()
-    source = _OlderSource(EpochGenerationSource(bus))
-    assert not hasattr(source, "raise_bound")
-    keeper = LogKeeper(_Pool("none", datetime.now(UTC), []), schema=_RING, log=source)
-    await keeper.run_pass()
-    done = await keeper.run_pass()
-    assert done.started is None and done.adopted is None, done
 
 
 async def test_the_fill_gauge_is_set_by_a_keeper_mark_with_no_scrape(caplog: pytest.LogCaptureFixture) -> None:

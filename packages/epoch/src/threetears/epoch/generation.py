@@ -41,7 +41,6 @@ Why on the record: :mod:`threetears.core.collections.epoch_change`'s module docs
 from __future__ import annotations
 
 import asyncio
-import inspect
 import time
 from collections.abc import AsyncGenerator, AsyncIterable, AsyncIterator, Awaitable, Callable, Mapping, Sequence
 from contextlib import aclosing
@@ -80,8 +79,13 @@ from threetears.core.exceptions import (
 )
 from threetears.nats.capabilities import ChangeLogBinder
 from threetears.nats.change_log import ChangeLogEntry, ChangeLogLike, ChangeLogState
-import threetears.nats.errors as _nats_errors
-from threetears.nats.errors import KvBucketNotFoundError, KvError, KvFullError, KvReadRefusedError
+from threetears.nats.errors import (
+    KvBucketNotFoundError,
+    KvError,
+    KvFullError,
+    KvReadRefusedError,
+    KvRollupRefusedError,
+)
 from threetears.observe import BuildOnce, get_logger
 from threetears.observe.metrics import counter, gauge
 from threetears.observe.resilience import retry_until_done
@@ -222,18 +226,6 @@ class EpochChangeRetention:
 _DEFAULT_EPOCH_CHANGE_RETENTION: Final = EpochChangeRetention()
 
 
-class _NoRollupRefusal(KvError):
-    """stands for ``KvRollupRefusedError`` beside a 3tears-nats without it; never raised.
-
-    Such a log's ``append`` takes no ``supersedes`` either, so no reset is ever published with the header there,
-    and nothing can be refused for it.
-    """
-
-
-#: the refusal of a superseding append on a log that does not permit rollups. Read by name because the 0.96.x
-#: patch line may pair this package with a 3tears-nats older than the error (added in 0.96.7).
-_ROLLUP_REFUSED: Final[type[KvError]] = getattr(_nats_errors, "KvRollupRefusedError", _NoRollupRefusal)
-
 #: the room at the top of the log that only a reset may use. An ordinary append is refused once the log holds more
 #: than ``max_bytes`` less this, so a full log still takes a reset, which then frees its table's older records
 #: (design-change-log-stays-under-its-bound section 3.3). Why 4 MiB: a reset record is at most 455 bytes (measured,
@@ -257,18 +249,6 @@ def _reset_reserve(max_bytes: int) -> int:
     :rtype: int
     """
     return min(_RESET_RESERVE_BYTES, max_bytes // _RESET_RESERVE_MAX_SHARE)
-
-
-def _appends_superseding(change_log: object) -> bool:
-    """whether ``change_log``'s ``append`` takes ``supersedes``: a 3tears-nats before 0.96.7 has none.
-
-    :param change_log: the bound log
-    :ptype change_log: object
-    :return: whether it takes it
-    :rtype: bool
-    """
-    append = getattr(change_log, "append", None)
-    return append is not None and "supersedes" in inspect.signature(append).parameters
 
 
 def generation_kv_key(table_name: str, tenant: str | None = None) -> str:
@@ -304,19 +284,6 @@ def _anchor_record(database: str | None, s_min: int | None) -> tuple[str, bytes]
     """
     body = epoch_change_body(LOG_ANCHOR_TABLE, None, keys_unknown=True, database=database, s_min=s_min)
     return generation_kv_key(LOG_ANCHOR_TABLE, ALL_TENANTS), body
-
-
-def _declares_anchor(change_log: object) -> bool:
-    """whether the log's ``declare`` takes the anchor it appends first: a 3tears-nats older than that opens the log to
-    every key at once, as before.
-
-    :param change_log: the bound log
-    :ptype change_log: object
-    :return: whether it does
-    :rtype: bool
-    """
-    declare = getattr(change_log, "declare", None)
-    return declare is not None and "anchor" in inspect.signature(declare).parameters
 
 
 def _token(incarnation: str, seq: int) -> str:
@@ -1160,7 +1127,9 @@ class EpochGenerationSource(_ChangeLogReading):
         deadline = time.monotonic() + self._restore_wait.total_seconds()
         while True:
             state = await self._state()
-            if state is not None:
+            # a restored log that holds only its anchor still refuses this write as absent: its declaration opens it
+            # to every key right after the anchor, so the write waits for that as for the log itself
+            if state is not None and state.open_to_writers:
                 self._declared = state
                 return state
             if time.monotonic() >= deadline:
@@ -1189,15 +1158,12 @@ class EpochGenerationSource(_ChangeLogReading):
         :raises GenerationUnavailableError: when it can be neither declared nor read
         """
         retention = self._change_retention
-        change_log = self._log()
-        anchor: dict[str, Any] = (
-            {"anchor": _anchor_record(self._database, anchor_s_min)}
-            if anchored and _declares_anchor(change_log)
-            else {}
-        )
         try:
-            state = await change_log.declare(
-                max_age=retention.max_age, max_bytes=retention.max_bytes, replicas=retention.replicas, **anchor
+            state = await self._log().declare(
+                max_age=retention.max_age,
+                max_bytes=retention.max_bytes,
+                replicas=retention.replicas,
+                anchor=_anchor_record(self._database, anchor_s_min) if anchored else None,
             )
         except KvError as exc:
             raise GenerationUnavailableError(f"the epoch change log could not be declared: {exc}") from exc
@@ -1478,11 +1444,10 @@ class EpochGenerationSource(_ChangeLogReading):
         try:
             if not supersedes:
                 await self._refuse_inside_reserve()
-            elif _appends_superseding(change_log):
-                append: Callable[..., Awaitable[int]] = change_log.append
+            else:
                 try:
-                    return await append(key, body, msg_id=msg_id, supersedes=True)
-                except _ROLLUP_REFUSED:
+                    return await change_log.append(key, body, msg_id=msg_id, supersedes=True)
+                except KvRollupRefusedError:
                     # NOSILENT: a log whose owner has not permitted rollups yet (mid-deploy) takes the reset plainly,
                     # as before; it then frees nothing
                     log.info(
@@ -1551,20 +1516,14 @@ class EpochGenerationSource(_ChangeLogReading):
         """
         retention = self._change_retention
         restored = str(uuid7())
-        change_log = self._log()
-        anchored: dict[str, Any] = (
-            {"anchor": _anchor_record(self._database, anchor_s_min)} if _declares_anchor(change_log) else {}
-        )
-        if not anchored and await self._state() is not None:
-            return None
         try:
-            state = await change_log.declare(
+            state = await self._log().declare(
                 max_age=retention.max_age,
                 max_bytes=retention.max_bytes,
                 replicas=retention.replicas,
                 incarnation=restored,
                 restoring=lost,
-                **anchored,
+                anchor=_anchor_record(self._database, anchor_s_min),
             )
         except KvError as exc:
             raise GenerationUnavailableError(
@@ -1745,8 +1704,7 @@ class EpochGenerationSource(_ChangeLogReading):
         live log as it is), and only an in-place update of the stream moves it. That update needs the bound this
         source was built with, which only the source holds, so the log's owner (the keeper) asks the source. The log
         raises the bound and never lowers it, and turns rollups on and never off
-        (:meth:`threetears.nats.NatsChangeLog.raise_bound`). A log bound through a 3tears-nats older than that method
-        is left as it is, said at WARNING. What changed is logged at INFO.
+        (:meth:`threetears.nats.NatsChangeLog.raise_bound`). What changed is logged at INFO.
 
         :param rollups: whether to permit superseding appends on the log
         :ptype rollups: bool
@@ -1754,19 +1712,8 @@ class EpochGenerationSource(_ChangeLogReading):
         :rtype: None
         :raises GenerationUnavailableError: when the log is absent or cannot be read or updated
         """
-        raise_log_bound: Callable[..., Awaitable[dict[str, tuple[Any, Any]]]] | None = getattr(
-            self._log(), "raise_bound", None
-        )
-        max_bytes = self._change_retention.max_bytes
-        if raise_log_bound is None:
-            log.warning(
-                "the epoch change log's client cannot update a live log in place, so its bound and rollups stay as "
-                "they are; a 3tears-nats with NatsChangeLog.raise_bound (0.96.7) updates them",
-                extra={"extra_data": {"max_bytes": max_bytes, "rollups": rollups}},
-            )
-            return
         try:
-            changes = await raise_log_bound(max_bytes, rollups=rollups)
+            changes = await self._log().raise_bound(self._change_retention.max_bytes, rollups=rollups)
         except KvError as exc:
             raise GenerationUnavailableError(f"the epoch change log's bound could not be raised: {exc}") from exc
         if changes:

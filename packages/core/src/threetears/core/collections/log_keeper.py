@@ -89,8 +89,8 @@ day, ~500 bytes each; no L3.
 
 **The bound raised, rollups on.** After each lease claim, once this process has an anchor in the log, the owner asks
 its source to raise the log's ``max_bytes`` to the bound the source declares (never lowering it) and to allow
-rollups (``EpochGenerationSource.raise_bound(rollups=True)``), where the source offers it: an older
-``threetears-epoch`` does not, and its log is left as it is. Never before the anchor, so a log with rollups on always holds one.
+rollups (``EpochGenerationSource.raise_bound(rollups=True)``). Never before the anchor, so a log with rollups on always
+holds one.
 
 **The fill, on the keeper's timer.** At each mark the owner calls its source's ``observe_change_log_fill``: one
 ``STREAM.INFO`` every 30 s sets ``threetears_epoch_changes_fill_ratio`` and its WARNING at 75 %, with no Prometheus
@@ -100,7 +100,6 @@ scrape needed.
 from __future__ import annotations
 
 import asyncio
-import inspect
 import time
 from collections.abc import AsyncIterable, Callable, Sequence
 from contextlib import AbstractAsyncContextManager
@@ -407,6 +406,25 @@ class _ChangeLogKeeping(Protocol):
         """
         ...
 
+    async def raise_bound(self, *, rollups: bool) -> None:
+        """raise the log's bound to the declared one (never lowering it); with ``rollups`` permit superseding appends.
+
+        :param rollups: whether to permit superseding appends
+        :ptype rollups: bool
+        :return: None
+        :rtype: None
+        :raises GenerationUnavailableError: when the log is absent or cannot be read or updated
+        """
+        ...
+
+    async def observe_change_log_fill(self) -> float | None:
+        """measure how full the log is and set the fill gauge.
+
+        :return: bytes held over ``max_bytes``; ``None`` when absent, unbounded or unreadable
+        :rtype: float | None
+        """
+        ...
+
 
 class _Pool(Protocol):
     """what the keeper needs of the L3 pool (an ``asyncpg.Pool`` is one)."""
@@ -522,18 +540,6 @@ def _bytes(change: NotedChange) -> int:
         return sum(len(body) for body in change.bodies) + _RECORD_ESTIMATE * len(change.bodies)
     named = sum(len(name) + len(value) for prefix in change.prefixes for name, value in prefix.items())
     return _RECORD_ESTIMATE + len(change.table) + named + 64 * len(change.rows)
-
-
-def _declares_anchor(declare: object) -> bool:
-    """whether a source's declaration (``start_log``, ``begin_restore``) appends the log's anchor itself: an older
-    threetears-epoch does not, and the keeper appends it right after.
-
-    :param declare: the bound method
-    :ptype declare: object
-    :return: whether it does
-    :rtype: bool
-    """
-    return callable(declare) and "anchor_s_min" in inspect.signature(declare).parameters
 
 
 class LogKeeper:
@@ -710,16 +716,10 @@ class LogKeeper:
         if state is None:
             if known is None:
                 floor = restore_floor(int(read_at.timestamp() * 1000))
-                if _declares_anchor(self._log.start_log):
-                    # the declaration appends the anchor, the log's first record (module docstring, Anchors)
-                    result.started = await self._log.start_log(anchor_s_min=floor)
-                    result.anchor = self._declared_anchor(result.started)
-                    result.marked = await self._mark(read_at, force=True)
-                else:
-                    # an older source: the anchor right after the mark, which keeps the empty log's position
-                    result.started = await self._log.start_log()
-                    result.marked = await self._mark(read_at, force=True)
-                    result.anchor = await self._anchor(floor)
+                # the declaration appends the anchor, the log's first record (module docstring, Anchors)
+                result.started = await self._log.start_log(anchor_s_min=floor)
+                result.anchor = self._declared_anchor(result.started)
+                result.marked = await self._mark(read_at, force=True)
             else:
                 result.restored = await self._restore(known)
                 if result.restored is not None:
@@ -736,7 +736,7 @@ class LogKeeper:
             return result
         adopted = known != state.incarnation
         if adopted:
-            if self._keeps_log and known is None and _declares_anchor(self._log.start_log):
+            if self._keeps_log and known is None:
                 # with no mark yet, the log may be the one this keeper's start declared and failed to open: declaring
                 # it again opens it, and changes nothing of an open one (the next pass does it again while it fails)
                 await self._log.start_log(anchor_s_min=restore_floor(int(read_at.timestamp() * 1000)))
@@ -768,12 +768,9 @@ class LogKeeper:
         :rtype: str
         :raises GenerationUnavailableError: when it could not be appended
         """
-        extra: dict[str, Any] = {}
-        # an older source's advance_with_change names no s_min: the anchor then names none (as epoch_change._takes)
-        method = self._log.advance_with_change
-        if s_min is not None and "s_min" in inspect.signature(method).parameters:
-            extra["s_min"] = s_min
-        token = await method(LOG_ANCHOR_TABLE, None, keys_unknown=True, tenant=ALL_TENANTS, **extra)
+        token = await self._log.advance_with_change(
+            LOG_ANCHOR_TABLE, None, keys_unknown=True, tenant=ALL_TENANTS, s_min=s_min
+        )
         self._anchored = (token.rpartition(":")[0], self._clock())
         self._anchor_failed_at = None
         return token
@@ -831,9 +828,8 @@ class LogKeeper:
 
     async def _raise_bound(self, state: ChangeLogState) -> None:
         """once per lease claim and per log, after this process's anchor is in it: ask the source to raise its log's
-        ``max_bytes`` to the bound it declares (never lowering it) and turn rollups on (module docstring). A source
-        without ``raise_bound`` (an older ``threetears-epoch``) is left alone: its log keeps its bound and takes no
-        rollups. A failed raise is said at ERROR and tried again after the next anchor.
+        ``max_bytes`` to the bound it declares (never lowering it) and turn rollups on (module docstring). A failed raise
+        is said at ERROR and tried again after the next anchor.
 
         :param state: the log, as this pass read it
         :ptype state: ChangeLogState
@@ -846,13 +842,8 @@ class LogKeeper:
         raised = self._raised
         if raised is not None and raised[0] == state.incarnation and (raised[2] or raised[1] == anchored[1]):
             return
-        raise_bound = getattr(self._log, "raise_bound", None)
-        if not callable(raise_bound):
-            # NOSILENT: an older source has no in-place raise; its log keeps its bound and takes no rollups
-            self._raised = (state.incarnation, anchored[1], True)
-            return
         try:
-            await raise_bound(rollups=True)
+            await self._log.raise_bound(rollups=True)
         # prawduct:allow prawduct/broad-except -- the raise is the log's own update; a failure must not stop the marks
         except Exception as exc:
             self._raised = (state.incarnation, anchored[1], False)
@@ -955,10 +946,8 @@ class LogKeeper:
             await self._publish_floor(state)
             # WHY here (design-change-log-stays-under-its-bound.md 5, "The fill check on a timer"): the fill gauge and
             # its 75 % WARNING were set only when Prometheus scraped the hub; on the mark's timer they need no scrape.
-            # One STREAM.INFO a mark (30 s), the observation's own read; a source without it (older epoch) skips it
-            observe = getattr(self._log, "observe_change_log_fill", None)
-            if callable(observe):
-                await observe()
+            # One STREAM.INFO a mark (30 s), the observation's own read
+            await self._log.observe_change_log_fill()
         return True
 
     async def _publish_floor(self, state: ChangeLogState) -> int | None:
@@ -1146,24 +1135,17 @@ class LogKeeper:
         # the anchor names X of the lost log's oldest mark, the lowest X the restore can read from, so the cleanup floor
         # it gives while it is the oldest record is never above a restored record's own s_min
         floor = _x(marks[0]) if marks else None
-        declares = _declares_anchor(self._log.begin_restore)
         if incarnation is None:
             # the declaration appends the anchor, the restored log's first record (module docstring, Anchors)
-            incarnation = await (
-                self._log.begin_restore(lost, anchor_s_min=floor) if declares else self._log.begin_restore(lost)
-            )
+            incarnation = await self._log.begin_restore(lost, anchor_s_min=floor)
             if incarnation is None:
                 return None
-        elif declares:
+        else:
             # a restore declared before and never labelled: its opening may have failed, and declaring it again opens it
             await self._log.begin_restore(lost, anchor_s_min=floor)
         anchored = self._anchored
         if anchored is None or anchored[0] != incarnation:
-            if declares:
-                self._declared_anchor(incarnation)
-            else:
-                # an older source: the anchor right after the declaration, before any restored record
-                await self._anchor(floor)
+            self._declared_anchor(incarnation)
         began = time.monotonic()
         # after the declaration: every write from here on is appended to the restoring log by its own writer, so the
         # restored records' bracket ends here

@@ -4158,6 +4158,7 @@ class NatsChangeLog:
             max_age=timedelta(seconds=float(info.config.max_age)) if info.config.max_age else None,
             restoring=str(restoring) if restoring else None,
             cleanup_floor=published_cleanup_floor(metadata.get(CHANGE_LOG_CLEANUP_FLOOR_METADATA), str(incarnation)),
+            open_to_writers=f"$KV.{self._bucket}.>" in (info.config.subjects or []),
         )
 
     async def label_restored(self, *, continues: tuple[str, int | None]) -> ChangeLogState:
