@@ -3576,6 +3576,79 @@ class _WriterOverTheLog:
         return "recovering"
 
 
+class _WriterOwnL3(_WriterOverTheLog):
+    """:class:`_WriterOverTheLog` reading its own L3: the same rows as the copy's, its statements counted apart."""
+
+    def over(self, world: _World) -> None:
+        self.l3 = _L3.__new__(_L3)
+        self.l3.db = world.l3.db
+        self.l3.statements = dict.fromkeys(world.l3.statements, 0)
+        self.recreator = DeltaRecreator(
+            [_followed(_RESET), _followed(_OTHER)], self.l3, world.log, recovery=self, root=world.volume
+        )
+
+
+@pytest.mark.parametrize("why", ["file_missing", "file_unreadable"])
+async def test_a_listed_failed_loads_lost_file_is_rebuilt_from_its_prefix_and_the_copy_ends_equal_with_no_full(
+    _volume: Path, monkeypatch: pytest.MonkeyPatch, why: str
+) -> None:
+    """Flips if a copy catching up from the list, meeting a failed load request's unconfirmed file missing or
+    unreadable (the route the list gives it since it waits as the log's walk does), ends anywhere but equal to L3 once
+    the writer has rebuilt that file from the load's prefix: a wait for a full, the writer's whole-table recovery, a
+    whole reload, or the copy reading L3 itself. The writer reads the load's prefix alone (IL), by the prefix."""
+    writer = _WriterOwnL3()
+    world = _World(_volume, recreate=writer)
+    writer.over(world)
+    await world.started()
+    answers = _from_list_answers(monkeypatch, world)
+    before = _reloads()
+    tokens = [_wrote(world, [("VA", 1, 111)])]
+    # the load replaced IL and failed part way: its clear and IL 7 committed, IL 8 never did
+    world.l3.db.execute(f"DELETE FROM {_RESET} WHERE state = 'IL'")  # noqa: S608
+    world.l3.put(_RESET, [("IL", 7, 7)])
+    world.writes += 1
+    delta = TableDelta(name=_RESET, types=_TYPES, key=_KEY)
+    delta.clears([{"state": "IL"}])
+    delta.rows([dict(zip(_NAMES, row, strict=True)) for row in (("IL", 7, 7), ("IL", 8, 8))], list(_NAMES))
+    unconfirmed = write_delta_file(_volume, delta, f"w{world.writes}")
+    world.log.count[_RESET] += 1
+    failed = f"inc:{world.log.count[_RESET]}"
+    world.log.records[(_RESET, failed)] = EpochChange(
+        table=_RESET,
+        token=failed,
+        whole_table=True,
+        prefixes=[{"state": "IL"}],
+        delta_file=unconfirmed,
+        delta_file_unconfirmed=True,
+    )
+    tokens.append(failed)
+    world.lock.commit("state:IL")
+    _list(world, tokens)
+    if why == "file_missing":
+        (_volume / unconfirmed).unlink()
+    else:
+        (_volume / unconfirmed).write_bytes(b"not a delta file")
+    # the copy's mark is past the log's front; the failed load's own record is still in the log
+    world.log.front[_RESET] = world.log.count[_RESET]
+    await world.follower.catch_up()
+    assert [(a.reason, a.recover) for a in answers] == [(None, False)], answers
+    for _ in range(500):
+        if _RESET not in world.follower.status().waiting_for_file:
+            break
+        await asyncio.sleep(0.01)
+    assert await world.follower.catch_up()
+    assert writer.asked == [(unconfirmed, failed, "recreated")], writer.asked
+    assert writer.recovered == [] and writer.fulls == []
+    assert world.same()
+    assert ("IL", 8, 8) not in world.copy(_RESET) and ("IL", 0, 20) not in world.copy(_RESET)
+    status = world.follower.status()
+    assert _RESET not in status.waiting_for_file and _RESET not in status.waiting_for_full
+    assert _counted(before) == {}, "a whole reload"
+    assert world.l3.statements[_RESET] == 0, "the copy read L3"
+    assert writer.l3.statements[_RESET] == 1, "the writer read more than the load's prefix, once"
+    world.follower.stop()
+
+
 async def test_a_listed_file_a_fold_took_after_its_keys_were_read_reloads_from_the_full_that_covers_it_with_no_rebuild(
     _volume: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

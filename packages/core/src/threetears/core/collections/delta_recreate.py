@@ -98,7 +98,11 @@ record lists none), reads those keys' rows from L3 by key, once (:func:`~threete
 L3 does not hold becoming a delete marker, and writes the file again under its name holding exactly that, marked
 confirmed (:attr:`~threetears.core.collections.delta_files.DeltaKeys.confirmed`); the copies then apply it, and the
 writer's fold is told it (:class:`_ConfirmedFolds`), so the fold holds the rows that did commit. A file already confirmed
-is answered ``present``; one lost or unreadable (its keys were only in it) goes to decision 28's recovery.
+is answered ``present``. One lost or unreadable before it was confirmed (its keys were only in it) is rebuilt from the
+part of the table its record names (owner's ruling of 2026-12-05): each of the load's prefixes cleared, then the rows L3
+holds under it, read by the prefix, written under its name marked confirmed, the fold told, answered ``recreated``: no
+recovery of the table, no full. Only a record naming no prefix (one no check lets through) goes to decision 28's
+recovery.
 
 **A load's intent record** (``EpochChange.unconfirmed_writer``, Pace's ruling of 2026-11-23). The hub names a load's
 file unconfirmed BEFORE its first commit, beside its own writer beat's key, so a crash after a commit leaves a record
@@ -918,7 +922,7 @@ class DeltaRecreator:
                 held = await self._intent_held(table, request, record.unconfirmed_writer)
                 if held is not None:
                     return held
-            return await self._confirm(table, request, root)
+            return await self._confirm(table, request, root, record)
         # every record of the commit naming this file (a commit split over several, changed_row_runs), whichever was
         # asked: checked and rebuilt from all of their keys, once (module docstring, "Exactly the commit's keys")
         run = await self._run_of(table.name, record)
@@ -1339,9 +1343,12 @@ class DeltaRecreator:
         walk = await self._changes.changes_after(table, request.epoch, now)
         return names_file_after(walk.changes, request.file, request.epoch)
 
-    async def _confirm(self, table: FollowedTable, request: _Request, root: Path) -> RecreateOutcome:
+    async def _confirm(
+        self, table: FollowedTable, request: _Request, root: Path, record: EpochChange
+    ) -> RecreateOutcome:
         """write a failed load request's file again from L3 (module docstring): its keys, read from the file, read from
-        L3 by key once; written under its name marked confirmed; the fold told.
+        L3 by key once; written under its name marked confirmed; the fold told. A file missing or unreadable is rebuilt
+        from the load's prefixes instead (:meth:`_confirm_lost`).
 
         :param table: the table
         :ptype table: FollowedTable
@@ -1349,16 +1356,18 @@ class DeltaRecreator:
         :ptype request: _Request
         :param root: the delta files' directory
         :ptype root: Path
+        :param record: the record naming the file unconfirmed
+        :ptype record: EpochChange
         :return: ``recreated`` once confirmed, ``present`` when it was already, ``recovering`` when the file is lost
+            and its record names no prefix (the last resort)
         :rtype: RecreateOutcome
         """
         try:
             held = await asyncio.to_thread(read_delta_file_keys, root / request.file, table=table.name)
         except FileNotFoundError:
-            # the request's keys were only in its file: decision 28's recovery reads what the leftover files name
-            return await self._recover(table, request, "unconfirmed_file_missing")
+            return await self._confirm_lost(table, request, root, record, "unconfirmed_file_missing")
         except DeltaFileUnreadableError as exc:
-            return await self._recover(table, request, f"unconfirmed_file_unreadable: {exc}")
+            return await self._confirm_lost(table, request, root, record, f"unconfirmed_file_unreadable: {exc}")
         if held.confirmed:
             return RecreateOutcome.PRESENT
         delta = TableDelta(name=table.name, types=rail_arrow_types(table.columns), key=tuple(table.key))
@@ -1376,6 +1385,64 @@ class DeltaRecreator:
                     "epoch": request.epoch,
                     "file": request.file,
                     "keys": keys,
+                    "entries": delta.entries,
+                }
+            },
+        )
+        if self._folds is not None:
+            self._folds.confirmed(table.name, file=request.file, epoch=request.epoch)
+        return RecreateOutcome.RECREATED
+
+    async def _confirm_lost(
+        self, table: FollowedTable, request: _Request, root: Path, record: EpochChange, why: str
+    ) -> RecreateOutcome:
+        """a failed load request's file lost (missing or unreadable) before it was confirmed: rebuilt from the part of
+        the table its record names, read from L3 by that part, written under its name marked confirmed, the fold told.
+
+        WHY (2026-12-05, owner's ruling "a failed load's missing file is rebuilt by its own part, not the whole table"):
+        the request's keys were only in its file, so this went to the whole-table recovery, which read every state of
+        the table from L3 (a load's record carries no scopes and no notes bracket) and published a full every waiting
+        copy reloaded: the whole table for one load's prefix, beside the commonest wait there is. The record names the
+        load's prefixes, so the file is rebuilt as a lost listed load's file is (:meth:`_delta_from_l3`): each prefix
+        cleared, then the rows L3 holds under it, read a page at a time by the prefix (the key's leading columns, a
+        range of the key's index). A load that failed part way may have cleared its prefix with only some rows landed;
+        what L3 holds under the prefix is then exactly what committed, and the clear makes a copy drop what L3 no longer
+        has. Answered ``recreated``, as a confirmed file: a waiting copy applies it as any load's, no full and no whole
+        reload. Not marked recreated: like the confirm from the file's keys, it is the request's reach as L3 holds it.
+
+        :param table: the table
+        :ptype table: FollowedTable
+        :param request: the copy's request
+        :ptype request: _Request
+        :param root: the delta files' directory
+        :ptype root: Path
+        :param record: the record naming the file unconfirmed
+        :ptype record: EpochChange
+        :param why: how the file was lost, for the log
+        :ptype why: str
+        :return: ``recreated``, or ``recovering`` for a record naming no prefix
+        :rtype: RecreateOutcome
+        """
+        if not record.prefixes:
+            # WHY (2026-12-05): the last resort, kept for exactly this case: a record naming no prefix leaves nothing to
+            # rebuild the file by, its keys having been only in the file. No checked record reaches here (an
+            # unconfirmed file is named only on a whole-table record of a load's prefixes, epoch_change's
+            # _check_unconfirmed; an owed one goes to _confirm_owed), so it guards an unchecked record alone
+            return await self._recover(table, request, why)
+        delta, _ = await self._delta_from_l3(table, (), record.prefixes, record.copy_prefixes or ())
+        written = await asyncio.to_thread(write_delta_file, root, delta, Path(request.file).stem, confirmed=True)
+        if written != request.file:
+            raise ValueError(f"{table.name}: the confirmed file was named {written!r}, not {request.file!r}")
+        log.warning(
+            "a failed load request's unconfirmed delta file was lost before it was confirmed: the writer rebuilt it "
+            "from L3 by the load's prefixes alone, marked confirmed; no recovery of the table and no full",
+            extra={
+                "extra_data": {
+                    "table": table.name,
+                    "epoch": request.epoch,
+                    "file": request.file,
+                    "why": why,
+                    "prefixes": len(delta.prefixes),
                     "entries": delta.entries,
                 }
             },
