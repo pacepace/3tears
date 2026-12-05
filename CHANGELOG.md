@@ -6,6 +6,15 @@ packages (bumped in lock-step).
 
 ## Unreleased
 
+### core: a copy waiting for a lost log's recovery keeps its incarnation when a file wait joins
+
+A copy whose table's epoch log was lost waits for the writer's recovered full under the new log. When a delta file the
+copy also waited for was then answered `recovering` or `covered`, the joined wait dropped the new log's incarnation. A
+file of the lost log past the copy's mark left a wait no full could meet: the table served its old rows for ever. A
+file of the new log let the full be taken, but no change heard under the lost log was judged held by it, so those were
+applied again over the full and the lost log's own file waits never ended. The joined wait now keeps the incarnation:
+a lost-log epoch is met by any full of the new log, and a new-log epoch still needs a full at or past it.
+
 ### core: confirming a failed load's file leaves its copy-only drops out
 
 A failed load request's unconfirmed file can carry its load's copy-only drops. The writer confirming it took them for
