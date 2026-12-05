@@ -66,7 +66,8 @@ level: it bundles, covers and counts toward the next full as its unmarked kind d
 
 **Built by merging, never by re-querying.** A bundle is its deltas _combined; a new full is the previous full with the
 deltas since _combined and _applied, all read off the volume and merged in memory here, in the worker process. No
-database is read.
+database is read. :func:`read_live_rows` answers the rows a reader holds after loading a cut's live chain by the same
+code path, for a check or a test (whole-cut work, in a worker process).
 
 **Names, written once, every version kept.** Under the delta files' root (:func:`~threetears.core.collections.
 delta_files.delta_files_root`), in ``.file-sets/<set>/<cut>/`` (a dot name, so no table's directory of the pods' delta
@@ -128,6 +129,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, Final, Literal
 
+from threetears.core.collections.delta_files import DeltaFileUnreadableError
 from threetears.core.shared_arrow import HandedTables, SegmentTables
 from threetears.core.utils.atomic_write import atomic_write_sync
 from threetears.observe import get_logger
@@ -158,6 +160,7 @@ __all__ = [
     "file_set_time",
     "read_live_positions",
     "read_live_record",
+    "read_live_rows",
     "read_record_at",
     "read_version_record",
     "write_file_set_first_job",
@@ -718,18 +721,29 @@ def _streams_in(path: Path) -> Iterator[tuple[str, int | None, Any]]:
     """a file's streams in order: each one's table, the width of the prefixes it clears (None for a rows stream; 0 for
     the empty prefix), and its rows. Blocking.
 
-    :raises ValueError: when a stream names no table, or says it clears in a word this module does not write
+    :raises FileNotFoundError: when the file is not there
+    :raises DeltaFileUnreadableError: (a ``ValueError``) when its bytes are not IPC streams, a stream names no table,
+        or one says it clears in a word this module does not write
     """
     _require_arrow()
     with pa.memory_map(str(path)) as source:
         whole = source.read_buffer()
     reader = pa.BufferReader(whole)
     while reader.tell() < whole.size:
-        rows = pa_ipc.open_stream(reader).read_all()
+        try:
+            rows = pa_ipc.open_stream(reader).read_all()
+        except pa.ArrowInvalid as error:
+            # Why typed (2026-12-05): a reader of the merged rows tells a file that is there but not this format
+            # apart from one that is missing (FileNotFoundError) and from a chain that does not connect (ValueError)
+            raise DeltaFileUnreadableError(f"{path}: not a file set file's IPC streams: {error}") from error
+        except OSError as error:
+            if error.errno is not None:
+                raise  # the volume's own error, not the file's bytes: raised as it is
+            raise DeltaFileUnreadableError(f"{path}: a stream cut short: {error}") from error
         metadata = rows.schema.metadata or {}
         named = metadata.get(_TABLE_METADATA.encode())
         if named is None:
-            raise ValueError(f"{path}: a stream names no table ({_TABLE_METADATA!r} in its schema)")
+            raise DeltaFileUnreadableError(f"{path}: a stream names no table ({_TABLE_METADATA!r} in its schema)")
         word = metadata.get(_CLEARS_METADATA.encode())
         if word is None:
             yield named.decode(), None, rows
@@ -738,7 +752,9 @@ def _streams_in(path: Path) -> Iterator[tuple[str, int | None, Any]]:
         elif word == _CLEARS_ALL.encode() and not rows.num_rows:
             yield named.decode(), 0, rows
         else:
-            raise ValueError(f"{path}: a stream of {named.decode()!r} clears as {word!r}, which no writer writes")
+            raise DeltaFileUnreadableError(
+                f"{path}: a stream of {named.decode()!r} clears as {word!r}, which no writer writes"
+            )
 
 
 def _read_file(path: Path) -> dict[str, Any]:
@@ -748,12 +764,15 @@ def _read_file(path: Path) -> dict[str, Any]:
     :ptype path: Path
     :return: table -> its rows, as written
     :rtype: dict[str, pyarrow.Table]
-    :raises ValueError: when a stream names no table, or is one of cleared prefixes (which no full holds)
+    :raises DeltaFileUnreadableError: (a ``ValueError``) when its bytes are not this format, a stream names no table,
+        or one is of cleared prefixes (which no full holds)
     """
     tables: dict[str, Any] = {}
     for name, clears, rows in _streams_in(path):
         if clears is not None:
-            raise ValueError(f"{path}: a full holds no cleared prefixes, and this one names some of {name!r}")
+            raise DeltaFileUnreadableError(
+                f"{path}: a full holds no cleared prefixes, and this one names some of {name!r}"
+            )
         tables[name] = rows
     return tables
 
@@ -1168,7 +1187,11 @@ def _combine_files(
 
 def _cover(entries: Sequence[Mapping[str, Any]], start: int, end: int) -> list[Mapping[str, Any]]:
     """the fewest delta files that take ``start`` to ``end``: at each version the one reaching furthest (a bundle over
-    its singles), marked or not."""
+    its singles), marked or not.
+
+    :raises ValueError: when the files do not connect ``start`` to ``end``: no file leaves a version on the way, or
+        one does not reach past where it leaves or reaches beyond ``end``
+    """
     leaving: dict[int, Mapping[str, Any]] = {}
     for entry in entries:
         if entry["kind"] in _LEVELS:
@@ -1178,10 +1201,54 @@ def _cover(entries: Sequence[Mapping[str, Any]], start: int, end: int) -> list[M
     steps = []
     at = start
     while at != end:
-        step = leaving[at]
+        step = leaving.get(at)
+        # Why a ValueError, not the bare KeyError (2026-12-05): the writer's own chain always connects, but a chain
+        # read back for a check may not, and the reader of the merged rows says so as the chain's fault
+        if step is None or not at < int(step["to"]) <= end:
+            raise ValueError(f"the live chain does not connect version {start} to {end}: no file takes {at} on")
         steps.append(step)
         at = int(step["to"])
     return steps
+
+
+def _checked_size(path: Path, entry: Mapping[str, Any]) -> None:
+    """refuse a file whose size is not the one its listing names (``bytes``): cut short or written over, so its
+    streams are not the ones listed. One ``stat``, no byte read. Blocking.
+
+    :raises FileNotFoundError: when the file is not there
+    :raises DeltaFileUnreadableError: when its size is not the listed one
+    """
+    size = path.stat().st_size
+    if size != int(entry["bytes"]):
+        raise DeltaFileUnreadableError(f"{path}: {size} bytes on the volume, {entry['bytes']} listed")
+
+
+def _merged_full(
+    directory: Path,
+    full: Mapping[str, Any],
+    steps: Sequence[Mapping[str, Any]],
+    rules: Mapping[str, Any],
+) -> dict[str, Any]:
+    """every declared table's rows after ``full`` with ``steps`` (delta files, oldest first, connected) folded and
+    applied: the full's rows, cast to the declared schema (a table the full lacks is empty), then the steps' folded
+    change (:func:`_combine_files`, :func:`_applied`), each table in the order a file holds it (:func:`_ordered`).
+    What a full rebuilt by merge holds, and what a reader holds after loading the full and its chain: one code path
+    for both (2026-12-05), so the check of a chain can never disagree with the fold. Blocking, CPU.
+
+    :raises FileNotFoundError: when a file is not there
+    :raises DeltaFileUnreadableError: when a file's size is not its listed one, or its bytes are not this format
+    :raises ValueError: when a delta names a table the set does not declare
+    """
+    for entry in (full, *steps):
+        _checked_size(directory / entry["name"], entry)
+    base = _read_file(directory / full["name"])
+    changes = _combine_files(directory, steps, rules)
+    rows = {}
+    for name, rule in rules.items():
+        held = base[name] if name in base else rule.full_schema.empty_table()
+        held = held.cast(rule.full_schema)
+        rows[name] = _ordered(_applied(held, changes[name], rule) if name in changes else held, rule)
+    return rows
 
 
 def write_file_set_version_job(
@@ -1298,13 +1365,7 @@ def write_file_set_version_job(
         chain.append(entry)
     since_full = sum(int(entry["bytes"]) for entry in chain if _LEVELS.get(entry["kind"]) == 0)
     if since_full >= full_share * int(full["bytes"]):
-        base = _read_file(directory / full["name"])
-        steps = _combine_files(directory, _cover(chain, int(full["to"]), version), rules)
-        rows = {}
-        for name, rule in rules.items():
-            held = base[name] if name in base else rule.full_schema.empty_table()
-            held = held.cast(rule.full_schema)
-            rows[name] = _ordered(_applied(held, steps[name], rule) if name in steps else held, rule)
+        rows = _merged_full(directory, full, _cover(chain, int(full["to"]), version), rules)
         entry = _positioned(_saved(directory, "full", version, version, rows), None, reached)
         written.append(entry)
         chain = [entry]
@@ -1406,6 +1467,56 @@ def read_live_record(root: Path, set_name: str, cut: str, *, with_times: bool = 
     if with_times:
         live[_TIMES] = body.get(_TIMES) or {"blocks": [], "open": []}
     return live
+
+
+def read_live_rows(root: Path, set_name: str, cut: str, plans: Sequence[TablePlan]) -> tuple[int, dict[str, Any]]:
+    """the rows a reader holds after loading the cut's live full and applying its live chain: ``live.json`` read, then
+    the full it names, then the fewest of its delta files that take the full to the live version (at each version
+    the file reaching furthest, a bundle over its singles, as a browser holding nothing plans it), folded and applied
+    as the module's "How rows merge" and "A cleared prefix" say. The same code path a full rebuilt by merge is
+    made by, so the answer is what that full would hold. Blocking.
+
+    **Whole-cut work, for an operator check or a test.** It reads the cut's full and decodes every row of it, then
+    merges: run it in a worker process (a :class:`~threetears.core.process_workers.ProcessWorkers` job), never in a
+    serving process, and never per change. It reads only what ``live.json`` names, by the set and cut (one JSON read,
+    then one read per file taken, each checked against its listed size first); it lists no directory and opens no
+    other version's record or file. The live version's first view is not read: it is a view's own tables, not the
+    set's.
+
+    :param root: the delta files' root
+    :ptype root: Path
+    :param set_name: the set
+    :ptype set_name: str
+    :param cut: the cut
+    :ptype cut: str
+    :param plans: every table's declaration, as the writer is given them
+        (:meth:`~threetears.core.collections.file_sets.FileSetSpec.plans`)
+    :ptype plans: Sequence[TablePlan]
+    :return: the live version, and table -> its rows: every declared table (empty when it holds none), its declared
+        columns and schema (metadata naming the table), in the order a file holds it (a sequence's by its order column
+        then key, a newest-value table's by key)
+    :rtype: tuple[int, dict[str, pyarrow.Table]]
+    :raises LookupError: when the cut has no ``live.json`` yet (no full written)
+    :raises FileNotFoundError: when a file the chain names is not there
+    :raises ~threetears.core.collections.delta_files.DeltaFileUnreadableError: when a file the chain names is there
+        but is not its listed size, or its bytes are not this format's
+    :raises ValueError: when the chain does not connect (it does not start with a full, or no file takes a version on
+        to the live one), a file names a table ``plans`` does not declare, or the set's name or the cut is not well
+        formed
+    """
+    _require_arrow()
+    directory = file_set_dir(root, set_name, cut)
+    body = _read_json(directory / _LIVE)
+    if body is None:
+        raise LookupError(f"file set {set_name}/{cut} has no live chain: no full is written yet")
+    live = body["live"]
+    version = int(live["version"])
+    files = list(live["files"])
+    if not files or files[0]["kind"] != "full":
+        raise ValueError(f"file set {set_name}/{cut}: the live chain does not start with a full")
+    full = files[0]
+    steps = _cover(files[1:], int(full["to"]), version)
+    return version, _merged_full(directory, full, steps, _rules(plans))
 
 
 def read_live_positions(root: Path, set_name: str, cut: str) -> FileSetPositions | None:

@@ -32,7 +32,8 @@ from threetears.core.collections.file_sets import (
     file_set_gzip_path,
     live_files,
 )
-from threetears.core.collections.file_set_files import file_set_dir, file_set_time
+from threetears.core.collections.delta_files import DeltaFileUnreadableError
+from threetears.core.collections.file_set_files import file_set_dir, file_set_time, read_live_rows
 from threetears.core.process_workers import JobCost, MemoryMeasure, ProcessWorkers, job_cost
 from threetears.core.shared_arrow import SharedArrowStore
 
@@ -1165,6 +1166,125 @@ async def test_a_resets_full_continues_the_time_blocks(writer: FileSetWriter, ro
     spanning = [block for block in times["blocks"] if int(block["from"]) <= 140 and int(block["to"]) >= 150]
     assert len(spanning) == 1
     await _lookup_matches_record_at(writer, root, spec, records)
+
+
+# -- the rows a reader holds after the live chain (read_live_rows) ---------------------------------------------------
+
+
+def _live_rows(root: Path, spec: FileSetSpec) -> tuple[int, dict[str, pa.Table]]:
+    return read_live_rows(root, spec.set_name, spec.cut, spec.plans())
+
+
+async def test_the_live_rows_of_a_full_alone_are_its_rows(writer: FileSetWriter, root: Path) -> None:
+    """a cut whose chain is its full alone answers the full's rows, every declared table, declared schema, the
+    full's own order; a table the full holds no row of is there, empty."""
+    spec = _spec("alone")
+    night = _Night(4)
+    record = await writer.write_full(spec, 3, {"counts": night.tables()["counts"]}, data_time=_at(3))
+    version, tables = _live_rows(root, spec)
+    assert version == 3
+    assert sorted(tables) == ["counts", "snaps"]
+    assert tables["snaps"].num_rows == 0
+    assert tables["snaps"].schema.equals(_SNAPS)
+    written = _read(root, spec, record.written[0])
+    assert tables["counts"].equals(written["counts"])
+    assert _held({"counts": tables["counts"]}) == {"counts": night.truth["counts"]}
+
+
+@pytest.mark.parametrize(("seed", "levels"), [(1, 1), (2, 2), (3, 2)])
+async def test_the_live_rows_are_the_truth_and_the_full_a_fold_writes(
+    writer: FileSetWriter, root: Path, seed: int, levels: int
+) -> None:
+    """full + deltas + bundles (updates, deletes, an old snapshot rewritten, both tables), read as a reader loads
+    them, are the night's truth; and exactly (rows and order) the full the writer folds the same night into, which is
+    in turn its own cut's live rows."""
+    chain = _spec("chain", fan_out=3, levels=levels, full_share=1e9)
+    night = _Night(seed)
+    records = await _night(writer, chain, night, 13)
+    assert {entry["kind"] for entry in records[-1].live["files"]} >= {"full", "b1", "d"}
+    version, tables = _live_rows(root, chain)
+    assert version == 13
+    assert _held(tables) == night.truth
+    folded = _spec("folded", full_share=1e-9)
+    again = _Night(seed)
+    refolded = await _night(writer, folded, again, 13)
+    (full,) = refolded[-1].live["files"]
+    assert full["kind"] == "full"
+    written = _read(root, folded, full)
+    for name in ("counts", "snaps"):
+        assert tables[name].equals(written[name]), name
+    folded_version, folded_tables = _live_rows(root, folded)
+    assert folded_version == 13
+    for name in ("counts", "snaps"):
+        assert folded_tables[name].equals(written[name]), name
+
+
+async def test_the_live_rows_take_a_delta_of_delete_markers_alone(writer: FileSetWriter, root: Path) -> None:
+    """a version that only deletes (its delta's rows stream is markers alone, the format's only keys-only change)
+    removes its keys; one that changes one table leaves the other as it was."""
+    spec = _spec("deletes", fan_out=10, full_share=1e9)
+    night = _Night(6)
+    await writer.write_full(spec, 0, night.tables(), data_time=_at(0))
+    gone = sorted(night.truth["counts"])[:5]
+    await writer.write_version(spec, 1, {}, {"counts": _keys_table(gone, "counts")}, data_time=_at(1))
+    for key in gone:
+        night.truth["counts"].pop(key)
+    _, tables = _live_rows(root, spec)
+    assert _held(tables) == night.truth
+
+
+async def test_the_live_rows_read_only_the_files_a_reader_takes(writer: FileSetWriter, root: Path) -> None:
+    """the singles a bundle covers are not read (gone, the answer is the same), and nothing outside the live chain
+    is (a stray file in a kind's directory changes nothing)."""
+    spec = _spec("cover", fan_out=3, full_share=1e9)
+    night = _Night(8)
+    records = await _night(writer, spec, night, 4)
+    live = records[-1].live["files"]
+    assert [entry["kind"] for entry in live] == ["full", "d", "d", "d", "b1", "d"]
+    for entry in live[1:4]:
+        (_files(root, spec) / entry["name"]).unlink()
+    (_files(root, spec) / "d" / "9-10.arrow").write_bytes(b"not a file set file")
+    assert _held(_live_rows(root, spec)[1]) == night.truth
+
+
+async def test_the_live_rows_refuse_each_broken_chain_by_its_own_type(writer: FileSetWriter, root: Path) -> None:
+    """no live chain: LookupError; a file named but not there: FileNotFoundError; one there but cut short or not this
+    format: DeltaFileUnreadableError; a chain that does not connect: a ValueError that is not one of those."""
+    spec = _spec("broken", fan_out=10, full_share=1e9)
+    with pytest.raises(LookupError, match="no live chain"):
+        _live_rows(root, spec)
+    night = _Night(9)
+    records = await _night(writer, spec, night, 3)
+    directory = _files(root, spec)
+    live_path = directory / "live.json"
+    held = live_path.read_bytes()
+    delta = directory / records[2].written[0]["name"]
+    data = delta.read_bytes()
+
+    delta.unlink()
+    with pytest.raises(FileNotFoundError):
+        _live_rows(root, spec)
+    delta.write_bytes(data[: len(data) // 2])
+    with pytest.raises(DeltaFileUnreadableError, match="listed"):
+        _live_rows(root, spec)
+    delta.write_bytes(b"\x07" * len(data))
+    with pytest.raises(DeltaFileUnreadableError, match="not a file set file"):
+        _live_rows(root, spec)
+    delta.write_bytes(data)
+    assert _held(_live_rows(root, spec)[1]) == night.truth
+
+    body = json.loads(held)
+    body["live"]["files"] = [entry for entry in body["live"]["files"] if entry["from"] != "1"]
+    live_path.write_text(json.dumps(body))
+    with pytest.raises(ValueError, match="does not connect version 0 to 3") as refused:
+        _live_rows(root, spec)
+    assert not isinstance(refused.value, DeltaFileUnreadableError)
+    body["live"]["files"] = body["live"]["files"][1:]
+    live_path.write_text(json.dumps(body))
+    with pytest.raises(ValueError, match="does not start with a full"):
+        _live_rows(root, spec)
+    live_path.write_bytes(held)
+    assert _held(_live_rows(root, spec)[1]) == night.truth
 
 
 def _wide(rows: int, seed: int, start: int = 0) -> pa.Table:
