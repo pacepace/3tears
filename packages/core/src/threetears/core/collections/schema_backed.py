@@ -5567,12 +5567,17 @@ class SchemaBackedCollection(BaseCollection[EntityT], Generic[EntityT]):
             if loop is not None
             else self._delete_keys_named(keys)
         )
-        # each key named is a delete marker in the table's delta file, whichever way it is enrolled below
-        transaction.record_deletes(self, named, scope=delta_scope)
         # a versioned table is never deleted from (its "gone" markers are appended below), nor a stamped one (its rows
         # marked gone in place), so never DELETE ... RETURNING
         versioned = self.schema.versioned
         marks = self.schema.stamps_epoch
+        # the delete's epoch, drawn before the delete is recorded so its file's markers carry the one stamp mark_gone
+        # appends in L3 (2026-12-05, design "readers keep the row with the newer row epoch", gap 1). The one draw the
+        # delete always made, moved up: no other stamp is drawn between here and the mark, so the order of the
+        # transaction's epochs is as before
+        stamp = self._epoch_stamp(conn, "delete_rows")[EPOCH_COLUMN] if marks and named else None
+        # each key named is a delete marker in the table's delta file, whichever way it is enrolled below
+        transaction.record_deletes(self, named, scope=delta_scope, epoch=stamp)
         marker_scope = self._marker_scope(delta_scope, scope) if versioned else None
         if self.invalidation_columns and named and isinstance(store, ReturningDeletingStore) and not marks:
             return await self._delete_rows_returning(store, named, transaction, conn=conn, max_rows=max_rows)
@@ -5604,7 +5609,7 @@ class SchemaBackedCollection(BaseCollection[EntityT], Generic[EntityT]):
         # every key leaves L1 in one write before the store's delete, not one write a key
         await self._evict_l1_many_off_loop(entity_keys)
         deleted = 0
-        if marks and named:
+        if stamp is not None:
             # a "gone" marker a key at the delete's epoch (versioned: appended; stamped: the row marked in place), never
             # a DELETE: a real delete leaves nothing for a restore to find (append-only L3, decision 2)
             if not isinstance(store, GoneMarkingStore):
@@ -5615,7 +5620,7 @@ class SchemaBackedCollection(BaseCollection[EntityT], Generic[EntityT]):
             deleted = await store.mark_gone(
                 self.table_name,
                 named,
-                epoch=self._epoch_stamp(conn, "delete_rows")[EPOCH_COLUMN],
+                epoch=stamp,
                 scope=marker_scope,
                 max_rows=max_rows or self.BULK_MAX_ROWS,
                 conn=conn,
@@ -5792,13 +5797,15 @@ class SchemaBackedCollection(BaseCollection[EntityT], Generic[EntityT]):
         # columns where the store takes them so (mark_gone_arrow), no Python object a key bound
         stamped = self.schema.stamps_epoch and not self.schema.versioned
         if stamped and isinstance(store, ArrowGoneMarkingStore) and not self.invalidation_columns:
+            # drawn before the delete is recorded, as delete_rows draws it: one stamp for L3 and the file's markers
+            stamp = self._epoch_stamp(conn, "delete_arrow")[EPOCH_COLUMN]
             transaction.enroll_all(enrollments)
-            transaction.record_deletes(self, named, scope=delta_scope)
+            transaction.record_deletes(self, named, scope=delta_scope, epoch=stamp)
             await self._evict_l1_many_off_loop(entity_keys)
             return await store.mark_gone_arrow(
                 self.table_name,
                 keys.select(key_columns),
-                epoch=self._epoch_stamp(conn, "delete_arrow")[EPOCH_COLUMN],
+                epoch=stamp,
                 max_rows=max_rows if max_rows is not None else self.BULK_MAX_ROWS,
                 conn=conn,
             )
@@ -5806,9 +5813,12 @@ class SchemaBackedCollection(BaseCollection[EntityT], Generic[EntityT]):
             store if isinstance(store, ArrowWritingStore) and not self.invalidation_columns and not stamped else None
         )
         sent = keys
+        marked: int | None = None
         if arrow_store is not None and self.schema.versioned:
-            # append-only: the keys become "gone" markers at the delete's epoch, appended (TableSchema.versioned)
-            sent = await self._gone_markers(keys, delta_scope, scope, conn)
+            # append-only: the keys become "gone" markers at the delete's epoch, appended (TableSchema.versioned); the
+            # same epoch the file's markers carry (recorded below), drawn where it always was
+            marked = self._epoch_stamp(conn, "delete_arrow")[EPOCH_COLUMN]
+            sent = await self._gone_markers(keys, delta_scope, scope, marked)
         plan = (
             arrow_store.arrow_write_plan(
                 self.table_name,
@@ -5825,7 +5835,7 @@ class SchemaBackedCollection(BaseCollection[EntityT], Generic[EntityT]):
             return await self.delete_rows(named, conn=conn, max_rows=max_rows, delta_scope=delta_scope, scope=scope)
         # enrolled before the delete, so a delete whose outcome is unknown is settled with the rest
         transaction.enroll_all(enrollments)
-        transaction.record_deletes(self, named, scope=delta_scope)
+        transaction.record_deletes(self, named, scope=delta_scope, epoch=marked)
         # every key leaves L1 in one write before the store's delete, not one write a key
         await self._evict_l1_many_off_loop(entity_keys)
         await arrow_store.write_arrow(
@@ -5837,7 +5847,7 @@ class SchemaBackedCollection(BaseCollection[EntityT], Generic[EntityT]):
         )
         return len(named)
 
-    async def _gone_markers(self, keys: Any, delta_scope: Any, scope: Any, conn: Any) -> Any:
+    async def _gone_markers(self, keys: Any, delta_scope: Any, scope: Any, stamp: int) -> Any:
         """a versioned table's "gone" markers of ``keys``, as Arrow: the key's columns, the scope (the keys' own
         column when they carry it, else the delete's ``delta_scope``), the delete's epoch and the flag, each constant
         laid out by Arrow with its declared type (:attr:`TableSchema.gone_marker_columns`).
@@ -5848,12 +5858,11 @@ class SchemaBackedCollection(BaseCollection[EntityT], Generic[EntityT]):
         :ptype delta_scope: Any
         :param scope: the delete's named scope, or None
         :ptype scope: Any
-        :param conn: the caller's connection, its transaction's write turn taken
-        :ptype conn: Any
+        :param stamp: the delete's epoch (:meth:`_epoch_stamp`), which its delta file's markers carry too
+        :ptype stamp: int
         :return: the markers
         :rtype: pyarrow.Table
         :raises ValueError: when the markers' scope cannot be named (:meth:`_marker_scope`)
-        :raises UnstampedWriteError: when the transaction took no write's turn
         """
         epoch = self.schema.row_epoch
         assert epoch is not None and epoch.scope is not None  # noqa: S101 -- a versioned table's
@@ -5863,7 +5872,7 @@ class SchemaBackedCollection(BaseCollection[EntityT], Generic[EntityT]):
             *((epoch.scope,) if carried and epoch.scope not in self.schema.pk_columns else ()),
         ]
         constants: dict[str, tuple[Any, Any]] = {
-            EPOCH_COLUMN: (self._epoch_stamp(conn, "delete_arrow")[EPOCH_COLUMN], pa.int64()),
+            EPOCH_COLUMN: (stamp, pa.int64()),
             GONE_COLUMN: (True, pa.bool_()),
         }
         if not carried:

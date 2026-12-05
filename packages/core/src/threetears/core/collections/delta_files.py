@@ -723,25 +723,37 @@ class TableDelta:
             self.parts = with_chunk(self.parts, (("arrow", rows, written),))
             self.entries += int(rows.num_rows)
 
-    def deletes(self, keys: Sequence[Sequence[Any]] | Any, *, scope: Any = None) -> None:
+    def deletes(self, keys: Sequence[Sequence[Any]] | Any, *, scope: Any = None, epoch: int | None = None) -> None:
         """add keys deleted, each its values in key order (or an Arrow table of the key columns, typed as the table's,
         which no key leaves), and, for a table whose key does not name a row's state, the state of them all: each
         marker carries it in :attr:`scope_column`, so the fold files the delete under that state's part (decision 27).
+
+        **The delete's epoch** (``epoch``): the stamp the delete's gone versions were appended at in L3, which each
+        marker carries in the table's ``epoch`` column. Why (2026-12-05, design "readers keep the row with the newer row
+        epoch", gap 1): a reader comparing row epochs turns a late older row of a deleted key away only by the delete's
+        stamp, and the marker is the only place a copy can learn it. The writer draws it before recording the delete
+        (``SchemaBackedCollection.delete_rows``), so the marker's and L3's are one stamp. None leaves it null, as every
+        marker was before (a table with no row epoch, a recreated file).
 
         :param keys: the keys
         :ptype keys: Sequence[Sequence[Any]] | pyarrow.Table
         :param scope: the keys' state, the value of :attr:`scope_column` in each of their rows; None for a table whose
             key names it
         :ptype scope: Any
+        :param epoch: the delete's row epoch, as L3 holds it on each gone version; None for none
+        :ptype epoch: int | None
         :return: nothing
         :rtype: None
         :raises DeltaFileRefusedError: when the table's markers carry a state and none is given: the marker would be
             filed under no state's part, and the deleted row would stay in the full
-        :raises ValueError: when a state is given for a table whose markers carry none
+        :raises ValueError: when a state is given for a table whose markers carry none, or an epoch for a table whose
+            rows carry none
         """
         if len(keys):
             check_delta_scope(self.name, self.scope_column, scope)
-            self.parts = with_chunk(self.parts, (("deletes", keys, (), scope),))
+            if epoch is not None and EPOCH_COLUMN not in self.types:
+                raise ValueError(f"{self.name}: a delete's epoch was named, and the table's rows carry no row epoch")
+            self.parts = with_chunk(self.parts, (("deletes", keys, (), scope, epoch),))
             self.entries += len(keys)
 
     def load(self, given: Sequence[Any], counts: Sequence[int], constants: Mapping[str, Any]) -> None:
@@ -786,7 +798,8 @@ class TableDelta:
             else:
                 # a marker of a table keyed without its state carries the state the delete named (decision 27)
                 state = {} if self.scope_column is None else {self.scope_column: rest[1]}
-                segments.append(("deleted", _marker_table(part, self.key, state, self.types)))
+                # and the delete's row epoch, when its writer named one (deletes: why)
+                segments.append(("deleted", _marker_table(part, self.key, state, self.types, epoch=rest[2])))
         return segments
 
     def table(
@@ -879,10 +892,16 @@ def _rows_table(rows: Sequence[Mapping[str, Any]], types: Mapping[str, Any], def
 
 
 def _marker_table(
-    keys: Sequence[Sequence[Any]] | Any, key: Sequence[str], state: Mapping[str, Any], types: Mapping[str, Any]
+    keys: Sequence[Sequence[Any]] | Any,
+    key: Sequence[str],
+    state: Mapping[str, Any],
+    types: Mapping[str, Any],
+    *,
+    epoch: int | None = None,
 ) -> Any:
     """delete markers as the table's columns: the key columns set, the state a table keyed without it carries
-    (decision 27), every other column null; a column at a time, never a row made.
+    (decision 27), the delete's row epoch when its writer named one (:meth:`TableDelta.deletes`), every other column
+    null; a column at a time, never a row made.
 
     :param keys: the keys deleted, each its values in key order; or an Arrow table of the key columns, taken as it is
     :ptype keys: Sequence[Sequence[Any]] | pyarrow.Table
@@ -892,13 +911,18 @@ def _marker_table(
     :ptype state: Mapping[str, Any]
     :param types: column name -> its Arrow type, in order
     :ptype types: Mapping[str, pyarrow.DataType]
+    :param epoch: the delete's row epoch, every marker's ``epoch``; None leaves the column null
+    :ptype epoch: int | None
     :return: the markers
     :rtype: pyarrow.Table
     """
     count = len(keys)
     columns = []
     for name, kind in types.items():
-        if name in key and isinstance(keys, pa.Table):
+        if name == EPOCH_COLUMN and epoch is not None:
+            # one stamp for every marker of the delete: laid out by Arrow, no Python value a marker
+            columns.append(pa.repeat(pa.scalar(epoch, kind), count))
+        elif name in key and isinstance(keys, pa.Table):
             columns.append(keys.column(name).combine_chunks().cast(kind))
         elif name in key:
             at = list(key).index(name)

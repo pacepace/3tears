@@ -862,7 +862,12 @@ class CallerTransaction:
             self._delta_of(collection).arrow(rows, written)
 
     def record_deletes(
-        self, collection: BaseCollection[Any], keys: Sequence[Sequence[Any]], *, scope: Any = None
+        self,
+        collection: BaseCollection[Any],
+        keys: Sequence[Sequence[Any]],
+        *,
+        scope: Any = None,
+        epoch: int | None = None,
     ) -> None:
         """record keys ``collection`` deleted in this transaction, each its values in key order, as its table's delete
         markers; nothing for a table that does not opt in. One key a key the delete enrolled.
@@ -874,12 +879,16 @@ class CallerTransaction:
         :param scope: for a table whose key does not name a row's state, the keys' state, which each marker carries
             (:meth:`~threetears.core.collections.delta_files.TableDelta.deletes`, decision 27); None otherwise
         :ptype scope: Any
+        :param epoch: the delete's row epoch, the stamp its gone versions are appended at in L3, which each marker
+            carries (:meth:`~threetears.core.collections.delta_files.TableDelta.deletes`); None for a table whose rows
+            carry none
+        :ptype epoch: int | None
         :return: nothing
         :rtype: None
         :raises DeltaFileRefusedError: when the table's markers carry a state and none is given
         """
         if collection.writes_delta_files:
-            self._delta_of(collection).deletes(keys, scope=scope)
+            self._delta_of(collection).deletes(keys, scope=scope, epoch=epoch)
 
     def record_prefixes(
         self, collection: BaseCollection[Any], prefixes: Sequence[Mapping[str, Any]], *, scope: Any = None
