@@ -12,7 +12,11 @@ The contract this pins (``volume_fulls.write_full_part``'s ``stored``, ``delta_f
 - a row marked gone, or a value the store's type cannot hold, fails the write;
 - the fold's file, its fingerprint and the schema check the fold makes by it stay the fold's columns;
 - a per-run table's pieces are taken as cut below the copy's tier floor;
-- an older consumer (no store schema) writes and loads as before.
+- an older consumer (no store schema) writes and loads as before;
+- a copy holding the row epoch (2026-12-05): the writer writes the store's epoch null (the fold's is not known exact)
+  and the copy still takes each piece as its bytes; a store file holding an epoch is converted, its epochs loaded
+  unknown; an older writer's piece with no epoch column loads into it, epochs unknown; an older copy holding no epoch
+  loads a piece that holds one, leaving it out.
 """
 
 from __future__ import annotations
@@ -174,7 +178,9 @@ def _copy(rules: dict[str, PartRule] | None = None, **kwargs: Any) -> SharedCopy
     )
 
 
-async def _load(shared: SharedCopy, root: Path, manifest: FullManifest) -> _Applied:
+async def _load(
+    shared: SharedCopy, root: Path, manifest: FullManifest, followed: FollowedTable | None = None
+) -> _Applied:
     applied = _Applied()
     logger = logging.getLogger(shared_copy.__name__)
     level = logger.level
@@ -186,7 +192,9 @@ async def _load(shared: SharedCopy, root: Path, manifest: FullManifest) -> _Appl
         async def apply_each(change: StagedChange) -> None:
             await copy.apply_staged([change])
 
-        staged = await VolumeFulls(root, [_FOLLOWED]).stage(copy, manifest=manifest, apply_each=apply_each)
+        staged = await VolumeFulls(root, [_FOLLOWED if followed is None else followed]).stage(
+            copy, manifest=manifest, apply_each=apply_each
+        )
         assert not isinstance(staged, volume_fulls.FullAbsent)
     finally:
         logger.removeHandler(applied)
@@ -408,3 +416,145 @@ async def test_a_small_per_run_tables_pieces_are_taken_as_cut_below_the_tier_flo
     assert all(tier_of(name) is not None for name in served)
     assert served == {piece.part: _body(tmp_path, piece.file) for piece in part.pieces}
     assert sum(applied.adopted) == len(part.pieces), applied.adopted
+
+
+# --- a copy holding the row epoch --------------------------------------------------------------------------------------
+
+_HELD = "held_epochs"
+_HELD_KEY = ("state", "geo_id")
+#: L3's columns of the table: the row epoch and the other bookkeeping columns among them (the fold's columns)
+_HELD_L3 = (
+    Column(name="state", column_type=STRING_TYPE),
+    Column(name="geo_id", column_type=BIGINT_TYPE),
+    Column(name="votes", column_type=BIGINT_TYPE),
+    *_BOOKKEEPING,
+)
+_HELD_FOLD = pa.schema(list(rail_arrow_types(_HELD_L3).items()))
+#: the copy's store holding the row epoch (the owner's ruling of 2026-12-05), and an older consumer's holding none
+_HELD_STORE = pa.schema(
+    [
+        pa.field("state", pa.string()),
+        pa.field("geo_id", pa.int64()),
+        pa.field("votes", pa.int64()),
+        pa.field("epoch", pa.int64()),
+    ]
+)
+_HELD_OLD_STORE = pa.schema([field for field in _HELD_STORE if field.name != "epoch"])
+#: the fold's epoch for every row: not known exact (a key's first, kept when a later file rewrote it, until 2026-12-05)
+_FOLD_EPOCH = 5
+
+
+def _held_columns(store: pa.Schema) -> tuple[Column, ...]:
+    """``store``'s columns as a schema declares them."""
+    return tuple(
+        Column(name=field.name, column_type=STRING_TYPE if field.type == pa.string() else BIGINT_TYPE, nullable=True)
+        for field in store
+    )
+
+
+def _held_followed(store: pa.Schema, l3: tuple[Column, ...] = _HELD_L3) -> FollowedTable:
+    """the table as a copy holding ``store``'s columns follows it, L3 holding ``l3``."""
+    return FollowedTable(
+        name=_HELD,
+        key=_HELD_KEY,
+        columns=_held_columns(store),
+        scope=("state", "state:"),
+        delta_files=True,
+        l3_kinds=tuple((column.name, column.column_type) for column in l3),
+    )
+
+
+def _held_rows(state: str, count: int = 6) -> Any:
+    """a state's rows as the fold holds them, in key order, each at the fold's epoch."""
+    rows = _bookkept(
+        {
+            "state": pa.array(np.full(count, state), pa.string()),
+            "geo_id": pa.array(np.arange(count, dtype=np.int64)),
+            "votes": pa.array(np.arange(count, dtype=np.int64) * 10),
+        },
+        count,
+    ).cast(_HELD_FOLD)
+    return rows.set_column(
+        rows.schema.get_field_index("epoch"), "epoch", pa.array(np.full(count, _FOLD_EPOCH), pa.int64())
+    )
+
+
+def _held_written(root: Path, state: str, store: pa.Schema) -> FullPart:
+    """a state's part as the fold writes it for a copy holding ``store``."""
+    folded = FoldedTable(
+        name=_HELD, key=_HELD_KEY, columns=tuple(_HELD_FOLD.names), scope=("state", "state:"), store=store
+    )
+    return write_full_part(
+        root, _HELD, f"state:{state}", _held_rows(state), "inc:4", key=_HELD_KEY, scope_column="state",
+        stored=folded.as_stored,
+    )
+
+
+async def _held_loaded(
+    root: Path, parts: tuple[FullPart, ...], store: pa.Schema, l3: tuple[Column, ...] = _HELD_L3
+) -> tuple[_Applied, list[Any]]:
+    """the parts loaded by a copy holding ``store`` (L3 holding ``l3``): what it adopted, and its rows in ``store``'s
+    columns."""
+    manifest = publish_full_manifest(root, term=1, tables={_HELD: FullTable(version="inc:4", parts=parts)})
+    followed = _held_followed(store, l3)
+    shared = await SharedCopy(
+        [followed], rules={_HELD: PartRule(_HELD, _HELD_KEY, scope_column="state")}, schemas={_HELD: store}
+    ).started()
+    try:
+        applied = await _load(shared, root, manifest, followed)
+        rows = await asyncio.to_thread(shared.rows, _HELD, store.names)
+    finally:
+        await shared.close()
+    return applied, rows
+
+
+async def test_a_store_holding_the_row_epoch_is_written_with_it_null_and_still_taken_as_its_bytes(
+    tmp_path: Path,
+) -> None:
+    """Flips if the writer copies the fold's row epoch into the store's piece (a copy would then hold an epoch not known
+    exact, and turn away a later file's row whose epoch lies between it and the true one), or if the copy holding the
+    epoch converts the writer's piece instead of taking its bytes. The fold's own file keeps its epochs."""
+    tx = await asyncio.to_thread(_held_written, tmp_path, "TX", _HELD_STORE)
+    piece = read_volume_file(tmp_path / tx.pieces[0].file)
+    assert tx.layout == PIECES_LAYOUT and piece.schema.equals(_HELD_STORE)
+    assert piece.column("epoch").null_count == piece.num_rows, "the fold's epoch written as if it were exact"
+    assert set(read_volume_file(tmp_path / tx.file).column("epoch").to_pylist()) == {_FOLD_EPOCH}
+    applied, rows = await _held_loaded(tmp_path, (tx,), _HELD_STORE)
+    assert sum(applied.adopted) == 1, applied.adopted
+    assert len(rows) == 6 and {row[3] for row in rows} == {None}
+
+
+async def test_a_store_file_holding_a_row_epoch_is_converted_and_its_epochs_loaded_unknown(tmp_path: Path) -> None:
+    """Flips if a copy holding the row epoch takes a full's file holding epochs as its bytes, serving them as exact: a
+    file in exactly the copy's columns whose epochs are the fold's (a fold with no store schema, of a table whose L3
+    columns are the copy's) is converted, each row's epoch loaded null, every other column as written."""
+    rows = _held_rows("TX").select(_HELD_STORE.names).cast(_HELD_STORE)
+    part = await asyncio.to_thread(
+        write_full_part, tmp_path, _HELD, "state:TX", rows, "inc:4", key=_HELD_KEY, scope_column="state"
+    )
+    assert part.layout == STORE_LAYOUT and read_volume_file(tmp_path / part.file).schema.equals(_HELD_STORE)
+    applied, held = await _held_loaded(tmp_path, (part,), _HELD_STORE, _held_columns(_HELD_STORE))
+    assert sum(applied.adopted) == 0, "a file holding the fold's epochs taken as its bytes"
+    assert held == [(row["state"], row["geo_id"], row["votes"], None) for row in rows.to_pylist()]
+
+
+@pytest.mark.parametrize(
+    ("written", "held"),
+    [(_HELD_OLD_STORE, _HELD_STORE), (_HELD_STORE, _HELD_OLD_STORE)],
+    ids=["an_older_writers_piece_into_a_copy_holding_the_epoch", "a_newer_writers_piece_into_an_older_copy"],
+)
+async def test_a_rolling_upgrade_loads_a_piece_with_one_column_more_or_less_than_the_copy_holds(
+    tmp_path: Path, written: pa.Schema, held: pa.Schema
+) -> None:
+    """Flips if a copy holding the row epoch cannot load a piece an older writer wrote with no epoch column (every full
+    on a volume before 2026-12-05), or loads it with any epoch but null; or if a copy holding none cannot load a newer
+    writer's piece holding one. Either is converted (its columns are not the copy's), never taken as its bytes."""
+    tx = await asyncio.to_thread(_held_written, tmp_path, "TX", written)
+    assert read_volume_file(tmp_path / tx.pieces[0].file).schema.equals(written)
+    applied, rows = await _held_loaded(tmp_path, (tx,), held)
+    assert sum(applied.adopted) == 0, applied.adopted
+    expected = [("TX", geo, geo * 10) for geo in range(6)]
+    if "epoch" in held.names:
+        assert rows == [(*row, None) for row in expected]
+    else:
+        assert rows == expected

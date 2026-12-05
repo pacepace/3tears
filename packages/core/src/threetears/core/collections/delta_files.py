@@ -127,6 +127,7 @@ except ImportError:  # NOSILENT: the snapshot extra is optional; a delta file re
     _PYARROW = False
 
 __all__ = [
+    "FULL_TABLE_METADATA",
     "ORDERED_METADATA",
     "DeltaChange",
     "DeltaFileRefusedError",
@@ -162,6 +163,7 @@ __all__ = [
     "one_batch",
     "packed_entity_keys",
     "part_rows_of",
+    "part_epochs_unknown",
     "read_delta_file_keys",
     "read_delta_key_rows",
     "read_delta_table",
@@ -316,6 +318,10 @@ _DELTA_FORMAT: Final = b"4"
 #: order as it loads, a part at a time. Here, beside the volume's file format, so a copy's apply worker reads it
 #: without the fulls' module (and its DuckDB)
 ORDERED_METADATA: Final = b"threetears.full.ordered"
+#: a full's part's schema metadata naming its table (``volume_fulls.write_full_part``: every full's file and every
+#: piece carries it, a delta file never): how a copy's apply worker tells a full's part from a delta file applied or
+#: named as a part (:func:`part_epochs_unknown`). Here, beside :data:`ORDERED_METADATA`, for the same reason
+FULL_TABLE_METADATA: Final = b"threetears.full.table"
 
 #: the mark that ends every file on the volume, after the sha256 of the IPC bytes before it (:func:`write_volume_file`)
 _CHECKSUM_MARK: Final = b"3tsha256"
@@ -2041,6 +2047,37 @@ def _checked_ipc(path: Path) -> tuple[Any, bytes]:
     if _volume_digest(body) != digest:
         raise DeltaFileUnreadableError(f"{path}: its bytes do not match its checksum: the file is damaged")
     return body, digest
+
+
+def part_epochs_unknown(rows: Any, epoch_type: Any) -> Any:
+    """a part file's rows as a copy holding the row epoch (``ddl/row_epoch.EPOCH_COLUMN``) loads them: a full's part
+    (:data:`FULL_TABLE_METADATA`) with every row's epoch null, a file with no epoch column given one, null; a delta
+    file's rows (applied as it is, or named as a part) as they are. Blocking: the copy's apply worker, or a thread.
+
+    **Why null** (2026-12-05, the owner's ruling that the copy keeps the row epoch): a full's rows are the fold's, and
+    the fold's epoch is not known exact. Until 2026-12-05 it kept a key's first epoch when a later file rewrote the
+    row (``HeldDeltaRows._changes``), and a part carries its held rows forward round after round, so a part written
+    today can still hold such an epoch. A copy loading it as exact would turn away a later file's row whose epoch lies
+    between the stale one and the true one. Null is "of an unknown version": the next file's row wins it by order, as
+    every copy applied before it held the epoch. Until a part says its epochs are exact (the fold's flag, not built),
+    every full's part loads so. A delta file's rows carry the epoch their writer stamped them with in L3: kept.
+
+    :param rows: the file's rows, its schema's metadata with them (``part_rows_of``, ``read_volume_file``)
+    :ptype rows: pyarrow.Table
+    :param epoch_type: the copy's type of the epoch column; None for a copy not holding it (the rows as they are)
+    :ptype epoch_type: pyarrow.DataType | None
+    :return: the rows
+    :rtype: pyarrow.Table
+    """
+    if epoch_type is None:
+        return rows
+    held = EPOCH_COLUMN in rows.column_names
+    if held and FULL_TABLE_METADATA not in (rows.schema.metadata or {}):
+        return rows
+    unknown = pa.nulls(rows.num_rows, epoch_type)
+    if held:
+        return rows.set_column(rows.schema.get_field_index(EPOCH_COLUMN), EPOCH_COLUMN, unknown)
+    return rows.append_column(EPOCH_COLUMN, unknown)
 
 
 def part_rows_of(body: Any) -> Any:

@@ -215,11 +215,13 @@ from threetears.core.collections.delta_files import (
     checked_volume_body,
     checked_volume_file,
     in_key_order,
+    part_epochs_unknown,
     part_rows_of,
     unverified_volume_body,
 )
 from threetears.core.collections.delta_keep import KeepNewestUnits
 from threetears.core.collections.keep_units import check_rule, held_units_of, held_units_schema
+from threetears.core.ddl.row_epoch import EPOCH_COLUMN
 from threetears.core.declared import whole_read
 from threetears.core.frozen_state import EMPTY, frozen
 from threetears.core.shared_arrow import (
@@ -4077,14 +4079,17 @@ def _apply_pages(
         if tables.unread(table) and not _all_taken(tables, table, pieces, adopting):
             continue  # its computed columns are in no piece it cannot take as is: read and settled, so computed
         scanned = _scanned(tables, table, pieces, adopting=True)
-        rest = _files_read(others)
+        rest = _files_read(others, tables.schemas[table])
         if _adds_apart(tables, table, scanned, files, _row_scopes(tables.rules[table], rest)):
             added[table] = (scanned, rest)
     settled = frozen(
         (
             table,
             _settled_table(
-                tables, table, added[table][1] if table in added else _files_read(table_pages), table in tables.whole
+                tables,
+                table,
+                added[table][1] if table in added else _files_read(table_pages, tables.schemas[table]),
+                table in tables.whole,
             ),
         )
         for table, table_pages in sorted(by_table.items())
@@ -4347,21 +4352,28 @@ def _part_read(
     )
 
 
-def _files_read(pages: Sequence[tuple[str, pa.Table]]) -> list[tuple[str, pa.Table]]:
+def _files_read(pages: Sequence[tuple[str, pa.Table]], schema: pa.Schema) -> list[tuple[str, pa.Table]]:
     """the pages with each page of part files read into a rows page a file, in the worker: a change that is not loaded
-    as it is (a state's reload beside a keys stage, a table whose rows are computed or respelled)."""
+    as it is (a state's reload beside a keys stage, a table whose rows are computed or respelled). A full's part's row
+    epochs are loaded unknown in a copy holding them (``delta_files.part_epochs_unknown``)."""
     if all(kind != PARTS for kind, _ in pages):
         return list(pages)
+    epoch = _epoch_type(schema)
     read: list[tuple[str, pa.Table]] = []
     for kind, page in pages:
         if kind != PARTS:
             read.append((kind, page))
             continue
         read.extend(
-            (ROWS, _part_read(file, rows, ranges=ranges, checked=checked))
+            (ROWS, part_epochs_unknown(_part_read(file, rows, ranges=ranges, checked=checked), epoch))
             for file, rows, ranges, checked, _part in _part_files(page)
         )
     return read
+
+
+def _epoch_type(schema: pa.Schema) -> pa.DataType | None:
+    """the type of the row epoch column (``ddl/row_epoch.EPOCH_COLUMN``) in a copy's table, None when it holds none."""
+    return schema.field(EPOCH_COLUMN).type if EPOCH_COLUMN in schema.names else None
 
 
 @dataclass(frozen=True, slots=True)
@@ -4401,8 +4413,9 @@ class _Scanned:
 
 def _in_columns(rows: pa.Table, schema: pa.Schema) -> pa.Table:
     """a part's rows as the table's columns: selected, and cast only where a type differs (none for the writer's
-    rail types, so no column is copied)."""
-    rows = rows.select(schema.names)
+    rail types, so no column is copied); a full's part's row epochs unknown in a copy holding them
+    (``delta_files.part_epochs_unknown``)."""
+    rows = part_epochs_unknown(rows, _epoch_type(schema)).select(schema.names)
     return rows if rows.schema.equals(schema) else rows.cast(schema)
 
 
@@ -4448,6 +4461,12 @@ def _store_part_file(
         or batch.num_rows != rows
         or not rows
     ):
+        return None
+    if EPOCH_COLUMN in schema.names and batch.column(schema.get_field_index(EPOCH_COLUMN)).null_count != rows:
+        # Why (2026-12-05): a full's row epochs are the fold's, not known exact, and a copy holding the epoch loads them
+        # unknown (delta_files.part_epochs_unknown); a file taken byte for byte would serve them as they are. The
+        # writer writes the store's epoch null (delta_fold._as_stored), so its files are still taken; a file holding
+        # any epoch is converted. The count is the batch's own, from the file's footer: no row read
         return None
     # its first row alone is read (the writer held every row to one scope value, and a piece to its run range)
     first = pa.Table.from_batches([batch.slice(0, 1)])

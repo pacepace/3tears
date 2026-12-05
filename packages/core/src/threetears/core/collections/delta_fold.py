@@ -206,7 +206,7 @@ from threetears.core.collections.delta_copy_beats import CopyPositionsReader
 from threetears.core.collections.copy_follower import typed_text
 from threetears.core.collections.copy_parts import PartRule
 from threetears.core.collections.shared_copy import AppliedTables, ColumnHooks
-from threetears.core.ddl.row_epoch import GONE_COLUMN
+from threetears.core.ddl.row_epoch import EPOCH_COLUMN, GONE_COLUMN
 from threetears.core.collections.delta_keep import DeltaKeepRule, KeepNewestUnits
 from threetears.core.collections.keep_units import check_rule, held_units_of, units_let_go
 from threetears.core.collections.delta_list import (
@@ -5435,7 +5435,8 @@ def column_hooks(name: str) -> ColumnHooks:
 def _as_stored(table: Folding, rows: Any) -> Any:
     """one state's rows (the fold's columns, in key order) as the consumer's copy holds them (:attr:`FoldedTable.store`):
     each store column taken from the rows and cast to its type, a whole column at a time (Arrow kernels), a computed one
-    computed by the copy's own hook over the state's rows whole (:attr:`FoldedTable.computed`). In the fold's worker.
+    computed by the copy's own hook over the state's rows whole (:attr:`FoldedTable.computed`), the row epoch null (not
+    known exact, 2026-12-05). In the fold's worker.
 
     **No row marked gone** reaches it, and none can: a full's rows are the fold's of the delta files and of the L3
     rebuild alone. A delta file's delete is a delete marker (``delta_files._DELETED_COLUMN``) the fold applies as a
@@ -5456,7 +5457,14 @@ def _as_stored(table: Folding, rows: Any) -> Any:
     computed = frozenset(hooks.computed.get(table.name, ())) if hooks is not None else frozenset()
     columns: list[Any] = []
     for field in store:
-        if field.name in rows.column_names:
+        if field.name == EPOCH_COLUMN:
+            # Why (2026-12-05): a copy holding the row epoch compares a file row with the held row by it (the owner's
+            # ruling that the copy keeps it), and the fold's epoch is not known exact: it kept a key's first epoch
+            # when a later file rewrote the row until 2026-12-05, and a part carries its rows forward. Written null,
+            # "of an unknown version", until a part can say its epochs are exact; the copy takes the piece as it is
+            # (shared_copy._store_part_file takes no store file holding an epoch). The fold's own file keeps its epochs
+            columns.append(pa.nulls(rows.num_rows, field.type))
+        elif field.name in rows.column_names:
             try:
                 columns.append(pc.cast(rows.column(field.name), field.type))
             except (pa.ArrowInvalid, pa.ArrowNotImplementedError) as exc:
