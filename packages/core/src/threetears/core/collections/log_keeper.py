@@ -48,9 +48,11 @@ against the restore budget (:data:`~threetears.core.collections.change_notes.RES
 fit, it puts back the newest part that does: the changes since a later mark (a binary search over the lost log's marks,
 each size one read), labelled from that mark's position. Followers older than it are behind; said at ERROR and counted
 (``threetears_change_notes_restore_truncated_total``). Only when not even the part after the newest mark fits is the
-restore refused (``threetears_change_notes_restores_refused_total``) and the new log taken as a fresh one. With no mark of
-the lost log at all nothing vouches for the tables: the label is ``None`` (every follower behind), said at ERROR and
-counted (``threetears_restore_unvouched_total``).
+restore refused (``threetears_change_notes_restores_refused_total``) and the new log taken as a fresh one, labelled as
+continuing the lost log from ``None``: the restore is over and vouches for nothing, so every follower of the lost log is
+behind (``record_lost``), and nothing reading the log's state takes it for a restore still under way. With no mark of
+the lost log at all nothing vouches for the tables either: the same label, said at ERROR and counted
+(``threetears_restore_unvouched_total``).
 
 **A keeper beside a log another keeper owns** (Pace 2026-11-16). One change log is shared by every database whose
 writers advance through it (the hub's platform database, identity-core's own), and one keeper, the hub's, owns its
@@ -1135,7 +1137,7 @@ class LogKeeper:
         :param incarnation: the restoring log to finish; ``None`` declares one
         :ptype incarnation: str | None
         :return: the new log's incarnation; ``None`` when a log was there and it was not this restore's, or the restore
-            was refused (the new log then marked, taken as a fresh one)
+            was refused (the new log then labelled as vouching for nothing, marked, and taken as a fresh one)
         :rtype: str | None
         :raises GenerationUnavailableError: when the log cannot be declared or written; the next pass redoes it
         """
@@ -1186,10 +1188,15 @@ class LogKeeper:
                 _RESTORES_REFUSED.inc()
                 log.error(
                     "the lost epoch change log was NOT restored: not even the tables' changes after its newest mark "
-                    "fit the log with headroom. Every follower of the lost log is behind (replaced) until it restarts; "
-                    "the new log is taken as a fresh one",
+                    "fit the log with headroom. Every follower of the lost log is behind (record_lost) until it "
+                    "restarts; the new log is taken as a fresh one",
                     extra={"extra_data": {"lost": lost, "restored": incarnation, "marks": len(marks)}},
                 )
+                # labelled as the unvouched restore is: unlabelled, the log would say ``restoring`` for its whole life,
+                # a restore still under way to every reader of its state, while this keeper's mark below stops it ever
+                # being redone. Labelled before the mark, so a failed label is redone by the next pass (its newest mark
+                # still names the lost log); it appends nothing, so a full log takes it
+                await self._log.finish_restore((), incarnation=incarnation, lost=lost, covered_from=None)
                 self._scrubbed = None
                 self._seen = None
                 # the new log is taken as a fresh one: marked now, so the next pass does not restore it again

@@ -16,6 +16,7 @@ from typing import Any
 import pytest
 
 from threetears.core.collections.epoch_change import RESET_REASON, ChangedRow, EpochChange
+from threetears.core.collections.generation import GenerationMarks
 from threetears.core.collections.log_keeper import LogKeeper
 from threetears.core.ddl.row_epoch import epoch_wall_ms, restore_floor
 from threetears.core.ddl.run_markers import RUN_MARKERS_TABLE, TABLE_RESET_SCOPE
@@ -241,3 +242,46 @@ async def test_a_small_restore_into_a_log_already_30_percent_full_is_restored_no
     assert state is not None and state.continues == lost and state.covered_from == 0, state
     assert state.bytes >= 0.3 * _SMALL_LOG, state
     assert len([record for record in records if record.table == _TABLE and record.keys_unknown]) == 1, records
+
+
+#: a log so small that one table's record of the restore passes its budget: the log is genuinely too full for any part
+_TOO_SMALL_LOG = 600
+
+
+async def test_a_refused_restore_labels_the_log_as_over_and_vouching_for_nothing() -> None:
+    """Flips if a restore refused because not even the newest mark's part fits the log leaves the log saying
+    ``restoring`` (a restore still under way, for the log's whole life), or labels it as vouching for anything, so a
+    follower of the lost log could be carried over to a log that holds none of the tables' changes."""
+    bus = FakeNatsClient()
+    source = EpochGenerationSource(bus, change_retention=EpochChangeRetention(max_bytes=_TOO_SMALL_LOG))
+    lost = await source.start_log()
+    bus.change_log(EPOCH_CHANGES_BUCKET).vanish()
+    now = datetime.now(UTC)
+    pool, floor = _marked(lost, now)
+    pool.scopes = [("state:CA", floor + 50)]
+    keeper = LogKeeper(pool, schema=_RING, log=source)
+
+    done = await keeper.run_pass()
+
+    assert done.restored is None, "the restore was refused"
+    state = await source.log_state()
+    assert state is not None and state.incarnation != lost, state
+    assert state.restoring is None, f"the refused restore still reads as under way: {state}"
+    assert state.continues == lost and state.covered_from is None, state
+    assert [record.table for record in await _restored_records(source)] == [_ANCHOR], "nothing of the tables appended"
+    assert await source.continues(state.incarnation) == (lost, None)
+    # a follower whose mark is under the lost log is never carried over to it: behind, never told it is current
+    follower = GenerationMarks()
+    follower.follow(_TABLE)
+    follower.adopt_generation(_TABLE, f"{lost}:0")
+    assert not follower.continue_under(_TABLE, lost, state.incarnation, state.covered_from)
+    assert follower.recorded(_TABLE) == f"{lost}:0"
+    carried = GenerationMarks()
+    carried.follow(_TABLE)
+    carried.adopt_generation(_TABLE, f"{lost}:0")
+    assert carried.continue_under(_TABLE, lost, state.incarnation, 0), "the same mark under a vouching label carries"
+    assert pool.marks[-1]["log_incarnation"] == state.incarnation, "the keeper took the new log as its own"
+    after = await keeper.run_pass()
+    assert after.restored is None and after.adopted is None and after.started is None, after
+    again = await source.log_state()
+    assert again is not None and again.restoring is None and again.continues == lost, again

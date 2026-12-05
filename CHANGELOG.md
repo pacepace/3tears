@@ -6,6 +6,13 @@ packages (bumped in lock-step).
 
 ## Unreleased
 
+### core: a refused restore labels the log as over and vouching for nothing
+
+**Fixed:** a restore refused because not even the tables' changes after the lost log's newest mark fit the log left the
+new log saying `restoring` for its whole life, a restore still under way to every reader of its state. The keeper now
+labels it as the unvouched restore is (continuing the lost log, `covered_from` None) before marking it, so every
+follower of the lost log is behind (`record_lost`, ends at a restart) and none is carried over to it.
+
 ### nats, epoch, core: the change log's anchor is its first record, before any writer can append
 
 **Fixed:** a writer waiting for a lost log's restore could append before the restored log's anchor; a later reset of
