@@ -13,6 +13,13 @@ cap) kept its wait when its epoch log was then replaced. Every full the writer p
 log, and the old wait's bar was never met by one: the table served its old rows for ever. The wait now moves to the
 writer's recovery under the log read now, for the whole table, keeping what it heard: any full of the new log ends it.
 
+### core: a list catch-up's wait for a failed load's file no longer holds its copy-only drops' states
+
+A copy catching up from the durable list that met a failed load request's unconfirmed file waited for it holding every
+prefix the file names, its copy-only drops included. A failed request's drops never apply, and the log's walk holds
+only the record's prefixes, so those states stayed held until the writer's confirm for nothing. The wait now leaves the
+drops out. A confirmed file's drops still apply from the list as before.
+
 ### core: a copy waiting for a lost log's recovery keeps its incarnation when a file wait joins
 
 A copy whose table's epoch log was lost waits for the writer's recovered full under the new log. When a delta file the
