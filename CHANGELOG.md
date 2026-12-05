@@ -6,6 +6,15 @@ packages (bumped in lock-step).
 
 ## Unreleased
 
+### core: a failed load's readable file is confirmed with the prefixes it cleared
+
+**Fixed:** when a load that replaced a prefix (cleared it, then wrote rows) failed part way and its loading writer was
+gone, the writer confirmed the unconfirmed file with only the file's keys, read from L3 by key, and no clear. The
+load's clear had committed in L3, and a copy applies a file's own clears only, so every copy kept the prefix's old rows
+L3 had deleted. The confirmed file now carries each prefix the file clears and the rows L3 holds under it, read by the
+prefix, and the file's other keys read by key as before. A load that cleared nothing is confirmed by its keys alone, as
+before. No wire change.
+
 ### core: a pod's write whose hub holds its epoch says so, and the pod's ledger takes none of its advances
 
 **Fixed:** on a pod (`BrokerGenerationSource`), a write the broker reported committed with its epoch advance failed

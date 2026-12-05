@@ -2361,6 +2361,55 @@ async def test_a_writer_given_no_beats_never_confirms_an_intent_the_hub_has_not_
     follower.stop()
 
 
+@pytest.mark.parametrize("landed", [True, False], ids=["some_rows_landed", "no_rows_landed"])
+async def test_a_failed_load_that_replaced_a_prefix_leaves_the_copy_equal_to_l3_once_its_readable_file_is_confirmed(
+    _volume: Path, monkeypatch: pytest.MonkeyPatch, landed: bool
+) -> None:
+    """Flips if a copy keeps rows L3 deleted once the writer confirms a failed load's readable file: the load replaced
+    VA (cleared it, then wrote rows), its clear and perhaps its leading rows committed, then its hub died. The copy
+    held VA's old rows; it waits on the unconfirmed file (``file_unconfirmed``), and once the hub's beat is gone the
+    writer confirms the file. The copy must then hold exactly what L3 holds: VA's old rows gone, the landed row present,
+    the row L3 never took absent; with nothing read from L3 by the copy, and the writer reading VA alone, by the prefix.
+    """
+    monkeypatch.setattr(copy_follower, "FILE_POLL_SECONDS", 0.01, raising=False)
+    beats, answers, folds = _Beats(_HUB), list[str](), _Confirmed()
+    world, writer_l3, _ = _intent_world(beats, answers, folds)
+    l3, log, lock, backend, follower = world
+    await _warmed(world)
+    old_va = [row for row in _copy(backend) if row[0] == "VA"]
+    assert old_va, "the copy holds VA's old rows"
+    sent = [_row("VA", 100, 1, "new", _LATER), _row("VA", 101, 2, "new", _LATER)]
+    delta = TableDelta(name=_TABLE, types=_TYPES, key=_KEY)
+    delta.clears([{"state": "VA"}])
+    delta.rows(sent, list(_NAMES))
+    file = write_delta_file(_volume, delta, "replaced")
+    await log.advance_with_change(
+        _TABLE, None, prefixes=[{"state": "VA"}], unconfirmed_delta_file=file, unconfirmed_writer=_HUB
+    )
+    # the load's first transaction committed its clear of VA (and, when some landed, its leading row); then the hub died
+    l3.delete_state("VA")
+    if landed:
+        l3.insert([sent[0]])
+    lock.commit("state:VA")
+    beats.kept = frozenset()
+
+    await follower.catch_up()
+    await asyncio.wait_for(_until(lambda: not follower.status().waiting_for_file), timeout=5)
+    assert await follower.catch_up()
+
+    assert answers[-1] == "recreated", answers
+    held = _copy(backend)
+    assert not [row for row in held if row in old_va], "the copy kept VA rows L3 deleted"
+    assert (("VA", 100) in [row[:2] for row in held]) is landed
+    assert ("VA", 101) not in [row[:2] for row in held], "a row L3 never took"
+    assert await _same_now(backend, l3), "the copy holds exactly what L3 holds"
+    assert l3.statements == 0, "the copy read L3"
+    assert writer_l3.statements == 1, "the writer read VA by the prefix, once, and no key apart"
+    assert read_delta_file_keys(_volume / file).confirmed
+    assert read_delta_file_keys(_volume / file).prefixes == ({"state": "VA"},), "the confirmed file says the clear"
+    follower.stop()
+
+
 # --- a stopped load known to have landed nothing (2026-12-03) -----------------------------------
 
 #: the hub's outcome of a load that stopped in its first file's first transaction: nothing committed, nothing in doubt
