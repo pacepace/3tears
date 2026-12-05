@@ -55,9 +55,13 @@ from threetears.core.collections.epoch_change import (  # noqa: E402
     ChangedRow,
     EpochChange,
     EpochWalk,
+    epoch_change_body,
     quiet_pass_interval,
     walk_by_count,
 )
+from threetears.core.collections.copy_full_wait import FullWait  # noqa: E402
+from threetears.core.collections.noted_change import NotedChange  # noqa: E402
+from threetears.core.tenancy import epoch_change_key  # noqa: E402
 from threetears.core.collections.noted_keys import NotedKeysCursor, NotedKeysPage  # noqa: E402
 from threetears.core.collections.schema_backed import (  # noqa: E402
     BIGINT_TYPE,
@@ -4467,6 +4471,278 @@ async def test_a_copy_started_after_the_log_aged_past_a_running_writers_full_is_
     assert registry.generation_marks.recorded("votes") is not None
     # and it answers: the full it loaded holds the table's rows
     assert _held(tmp_path, "votes") == _sorted(_VOTES_ROWS)
+    await folds.close()
+
+
+async def test_a_quiet_tables_full_of_a_lost_log_is_recovered_by_key_when_a_copy_asks_while_the_writer_runs(
+    tmp_path: Path, workers: ProcessWorkers, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Flips if a running writer leaves a quiet table's full of the lost log's incarnation as it is once NATS lost the
+    log and the keeper put it back under a new one: no commit of the table since, so no round renews it, and the quiet
+    pass a copy's ask runs left it alone. Every copy that cannot walk the new log from that full then waited without
+    bound. Arranged in the prod state: the writer started and stamped its fulls, the log vanished, the keeper declared
+    its restore, appended a restored record of votes (naming no delta file) and labelled it covering none of the lost
+    log (unvouched: every follower behind); nothing of votes or runs was committed after. A copy loading the full is behind and asks once (CopyFollower._ask_for_recovery, served by
+    DeltaFolds.full_owed). The contract: that ask's quiet pass owes each such table a recovery by key, the same rounds
+    run it, nothing unfolded means no L3 read at all, and a copy loading the recovered full is current at or past the
+    restored record."""
+    bus = FakeNatsClient()
+    source = EpochGenerationSource(bus)
+    await source.advance_with_change("votes", [ChangedRow(ids=["TX", "0"])])
+    await source.advance_with_change("runs", [ChangedRow(ids=["TX", "pres", "1"])])
+    l3, folds = _l3(), _folds(tmp_path, workers)
+    await folds.start(l3, source, changes=EpochGenerationReader(bus), version=12)
+    await folds.wait()
+    stamp = await _head(bus)
+    lost = stamp.rpartition(":")[0]
+    assert await _versions(tmp_path, "votes") == {stamp}
+    _no_whole_read(monkeypatch)
+    read_before = Counter(l3.statements)
+    # NATS loses the log; the keeper declares its restore, appends what the tables say changed, then labels it
+    # the keeper held no mark it could vouch from: labelled covering none of the lost log, every follower behind
+    bus.change_log(EPOCH_CHANGES_BUCKET).vanish()
+    restored = await source.begin_restore(lost)
+    assert restored is not None and restored != lost
+    await source.finish_restore(
+        [NotedChange(table="votes", rows=(ChangedRow(ids=["TX", "0"]),))],
+        incarnation=restored,
+        lost=lost,
+        covered_from=None,
+    )
+    record = await EpochGenerationReader(bus).read("votes")
+    assert record is not None and record.startswith(f"{restored}:")
+
+    reader = EpochGenerationReader(bus)
+
+    async def copy_from_full() -> CollectionRegistry:
+        manifest = current_full_manifest(tmp_path)
+        assert manifest is not None
+        registry = CollectionRegistry()
+        registry.follow_generation("votes")
+        registry.generation_marks.adopt_generation("votes", full_table_floor("votes", manifest.tables["votes"]))
+        await registry.catch_up_generation("votes", await reader.read("votes"), changes=reader)
+        return registry
+
+    assert (await copy_from_full()).behind_on("votes"), "a copy loading the lost log's full cannot walk the new log"
+    votes_before, runs_before = (
+        _recoveries("new_incarnation"),
+        REGISTRY.get_sample_value(
+            "delta_fold_recoveries_total", {"table": "runs", "why": "new_incarnation", "outcome": "recovered"}
+        )
+        or 0.0,
+    )
+    # the copy's one ask a wait, as the writer's recreate server answers it
+    assert await folds.full_owed("votes") is False, "the full holds the table: answered present"
+    await folds.wait()
+    assert _recoveries("new_incarnation") == votes_before + 1, "the ask's quiet pass owed votes a recovery by key"
+    assert (
+        REGISTRY.get_sample_value(
+            "delta_fold_recoveries_total", {"table": "runs", "why": "new_incarnation", "outcome": "recovered"}
+        )
+        or 0.0
+    ) == runs_before + 1, "every quiet table of the lost log in the same pass"
+    assert l3.statements == read_before, "nothing unfolded: no row read from L3"
+    for name in ("votes", "runs"):
+        versions = await _versions(tmp_path, name)
+        parsed = {split_generation_token(version) for version in versions}
+        assert {each[0] for each in parsed if each is not None} == {restored}, (name, versions)
+    record_seq = int(record.rpartition(":")[2])
+    assert all(int(version.rpartition(":")[2]) >= record_seq for version in await _versions(tmp_path, "votes")), (
+        "the recovered full is at or past the restored record"
+    )
+    registry = await copy_from_full()
+    assert not registry.behind_on("votes"), "a copy loading the recovered full is current: its wait ends"
+    assert _held(tmp_path, "votes") == _sorted(_VOTES_ROWS)
+    await folds.close()
+
+
+# --- a restored record reaches the writer through the quiet pass (design-change-log-stays-under-its-bound.md 16-17) --
+# A copy hearing a restored record reads nothing from L3: it waits for the writer's full at or past it
+# (FullWait(token=E, inclusive=True, incarnation=E's)), and asks once (full_owed, which runs the quiet pass).
+
+_BRACKET = (datetime(2026, 12, 5, 12, 0, tzinfo=UTC), datetime(2026, 12, 5, 12, 10, tzinfo=UTC))
+
+
+async def _fileless(bus: FakeNatsClient, table: str, *, restored: bool) -> str:
+    """append a keys-unknown record of ``table`` naming no file: a restore's (``restored``) or a lost write's."""
+    log = bus.change_log(EPOCH_CHANGES_BUCKET)
+    body = epoch_change_body(table, None, keys_unknown=True, noted_between=_BRACKET, restored=restored)
+    seq = await log.append(epoch_change_key(table, None), body, msg_id=f"{table}-{restored}-{time.monotonic_ns()}")
+    state = await log.state()
+    assert state is not None
+    return f"{state.incarnation}:{seq}"
+
+
+def _restored_wait(token: str) -> FullWait:
+    """what a copy hearing the restored record at ``token`` waits for (CopyFollower's restored wait)."""
+    return FullWait(why="lost epoch log", token=token, inclusive=True, incarnation=token.rpartition(":")[0])
+
+
+def _recovered(table: str, why: str) -> float:
+    labels = {"table": table, "why": why, "outcome": "recovered"}
+    return REGISTRY.get_sample_value("delta_fold_recoveries_total", labels) or 0.0
+
+
+async def _writer_after_a_lost_log(
+    tmp_path: Path, workers: ProcessWorkers, monkeypatch: pytest.MonkeyPatch
+) -> tuple[FakeNatsClient, _L3, DeltaFolds]:
+    """the prod state: the writer started and stamped both tables' fulls, then NATS lost the log and the keeper
+    declared its restore (a new incarnation, nothing appended yet); nothing of votes or runs committed since. Every
+    whole read of L3 fails the test from here on."""
+    bus = FakeNatsClient()
+    source = EpochGenerationSource(bus)
+    await source.advance_with_change("votes", [ChangedRow(ids=["TX", "0"])])
+    await source.advance_with_change("runs", [ChangedRow(ids=["TX", "pres", "1"])])
+    l3, folds = _l3(), _folds(tmp_path, workers)
+    await folds.start(l3, source, changes=EpochGenerationReader(bus), version=12)
+    await folds.wait()
+    lost = (await _head(bus)).rpartition(":")[0]
+    _no_whole_read(monkeypatch)
+    bus.change_log(EPOCH_CHANGES_BUCKET).vanish()
+    assert await source.begin_restore(lost) is not None
+    return bus, l3, folds
+
+
+async def _ask(folds: DeltaFolds, table: str) -> None:
+    """a waiting copy's one ask (CopyFollower._ask_for_recovery), as the writer's recreate server answers it."""
+    assert await folds.full_owed(table) is False
+    await folds.wait()
+
+
+async def test_a_restored_record_after_the_writer_recovered_moves_its_full_past_it_with_no_row_read(
+    tmp_path: Path, workers: ProcessWorkers, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Flips if a restored record appended after the writer already recovered the table under the restored log leaves
+    the full below it: the copy waiting for a full at or past it (its FullWait, judged by the real short_of) then waits
+    for the next write of the table. The copy's ask runs the quiet pass, which walks the table's records past its full,
+    finds the restored one and recovers by key: nothing unfolded, so no L3 read; every part at or past the record."""
+    bus, l3, folds = await _writer_after_a_lost_log(tmp_path, workers, monkeypatch)
+    await _ask(folds, "votes")  # the new-log recovery, before the restore appended anything of votes
+    below = await _versions(tmp_path, "votes")
+    reads = Counter(l3.statements)
+    restored = await _fileless(bus, "votes", restored=True)
+    wait = _restored_wait(restored)
+    assert wait.short_of("votes", current_full_manifest(tmp_path)) is not None, f"the full is below it: {below}"
+    before = _recovered("votes", "log_lost")
+    await _ask(folds, "votes")
+    assert wait.short_of("votes", current_full_manifest(tmp_path)) is None, await _versions(tmp_path, "votes")
+    assert _recovered("votes", "log_lost") == before + 1
+    assert l3.statements == reads, "nothing unfolded: no row read from L3"
+    assert _held(tmp_path, "votes") == _sorted(_VOTES_ROWS)
+    await folds.close()
+
+
+async def test_a_restored_record_before_the_writer_recovered_is_covered_by_its_one_recovery(
+    tmp_path: Path, workers: ProcessWorkers, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Flips if the restored record landing before the writer's new-log recovery leaves a full below it, or costs a
+    second recovery: the one recovery reads the table's newest epoch, the record's, and stamps every part there."""
+    bus, l3, folds = await _writer_after_a_lost_log(tmp_path, workers, monkeypatch)
+    restored = await _fileless(bus, "votes", restored=True)
+    reads = Counter(l3.statements)
+    renewed, walked = _recovered("votes", "new_incarnation"), _recovered("votes", "log_lost")
+    await _ask(folds, "votes")
+    assert _restored_wait(restored).short_of("votes", current_full_manifest(tmp_path)) is None
+    assert (_recovered("votes", "new_incarnation"), _recovered("votes", "log_lost")) == (renewed + 1, walked)
+    assert l3.statements == reads
+    await _ask(folds, "votes")  # asked again: nothing past the full, nothing owed
+    assert _recovered("votes", "log_lost") == walked
+    await folds.close()
+
+
+async def test_a_record_naming_no_file_that_no_restore_wrote_never_moves_the_full_past_it(
+    tmp_path: Path, workers: ProcessWorkers, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Flips if a lost write's keys-unknown record (no file, not restored) moves the writer's full past it: today's
+    reading, kept (its rows may be in no delta file, so the full would claim rows it never read). Beside a restored
+    record it holds the recovery back too, and is counted (delta_fold_restored_held_total)."""
+    bus, l3, folds = await _writer_after_a_lost_log(tmp_path, workers, monkeypatch)
+    await _ask(folds, "votes")
+    held = await _versions(tmp_path, "votes")
+    recoveries = _recovered("votes", "log_lost")
+    lost_write = await _fileless(bus, "votes", restored=False)
+    await _ask(folds, "votes")
+    assert await _versions(tmp_path, "votes") == held, "never past a lost write's record"
+    guarded = REGISTRY.get_sample_value("delta_fold_restored_held_total", {"table": "votes"}) or 0.0
+    restored = await _fileless(bus, "votes", restored=True)
+    await _ask(folds, "votes")
+    assert await _versions(tmp_path, "votes") == held, f"held below {lost_write} beside {restored}"
+    assert _recovered("votes", "log_lost") == recoveries
+    # counted at each pass that finds them (the ask's, and the one ending the refold round it asked)
+    assert (REGISTRY.get_sample_value("delta_fold_restored_held_total", {"table": "votes"}) or 0.0) > guarded
+    await folds.close()
+
+
+class _AppendsBeforeRead:
+    """the writer's generation source, which appends a lost write's fileless record of ``armed`` just before the
+    recovery reads that table's generation: a record landing after the quiet pass's walk."""
+
+    def __init__(self, source: EpochGenerationSource, bus: FakeNatsClient) -> None:
+        self.source, self.bus = source, bus
+        self.armed: str | None = None
+        self.appended: str | None = None
+
+    async def current(self, table_name: str) -> str:
+        return await self.source.current(table_name)
+
+    async def advance(self, table_name: str) -> str | None:
+        return await self.source.advance(table_name)
+
+    async def current_vouched(self, table_name: str) -> str:
+        if table_name == self.armed:
+            self.armed = None
+            self.appended = await _fileless(self.bus, table_name, restored=False)
+        return await self.source.current_vouched(table_name)
+
+
+async def test_a_record_naming_no_file_landing_after_the_pass_s_walk_holds_the_recovery_back(
+    tmp_path: Path, workers: ProcessWorkers, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Flips if a restored record's recovery vouches past a lost write's fileless record appended after the quiet
+    pass walked the table and before the recovery read its generation: the recovery walks again from the pass's
+    start to that generation, and is held back (counted), the full left where it was."""
+    bus = FakeNatsClient()
+    source = EpochGenerationSource(bus)
+    generations = _AppendsBeforeRead(source, bus)
+    await source.advance_with_change("votes", [ChangedRow(ids=["TX", "0"])])
+    await source.advance_with_change("runs", [ChangedRow(ids=["TX", "pres", "1"])])
+    l3, folds = _l3(), _folds(tmp_path, workers)
+    await folds.start(l3, generations, changes=EpochGenerationReader(bus), version=12)
+    await folds.wait()
+    lost = (await _head(bus)).rpartition(":")[0]
+    _no_whole_read(monkeypatch)
+    bus.change_log(EPOCH_CHANGES_BUCKET).vanish()
+    assert await source.begin_restore(lost) is not None
+    await _ask(folds, "votes")  # the new-log recovery, before the restore appended anything of votes
+    held = await _versions(tmp_path, "votes")
+    recoveries = _recovered("votes", "log_lost")
+    guarded = REGISTRY.get_sample_value("delta_fold_restored_held_total", {"table": "votes"}) or 0.0
+    await _fileless(bus, "votes", restored=True)
+    generations.armed = "votes"
+    await _ask(folds, "votes")
+    assert generations.appended is not None, "the recovery read its generation after the pass's walk"
+    assert await _versions(tmp_path, "votes") == held, f"never past {generations.appended}"
+    assert _recovered("votes", "log_lost") == recoveries
+    assert (REGISTRY.get_sample_value("delta_fold_restored_held_total", {"table": "votes"}) or 0.0) > guarded
+    await folds.close()
+
+
+async def test_many_tables_restored_at_once_each_recover_once_by_key_with_no_row_read(
+    tmp_path: Path, workers: ProcessWorkers, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Flips if a restore naming every folded table needs a copy's ask per table, reads any row from L3 when nothing
+    is unfolded, or recovers a table more than once. One ask's pass walks each table past its full (one keyed read of
+    the log each) and owes each one recovery; each lands at or past its restored record."""
+    bus, l3, folds = await _writer_after_a_lost_log(tmp_path, workers, monkeypatch)
+    await _ask(folds, "votes")
+    reads = Counter(l3.statements)
+    tokens = {name: await _fileless(bus, name, restored=True) for name in ("votes", "runs")}
+    before = {name: _recovered(name, "log_lost") for name in tokens}
+    await _ask(folds, "votes")  # one copy's ask, of one table
+    for name, token in tokens.items():
+        assert _restored_wait(token).short_of(name, current_full_manifest(tmp_path)) is None, name
+        assert _recovered(name, "log_lost") == before[name] + 1, name
+    assert l3.statements == reads, "nothing unfolded: 0 statements for every table"
     await folds.close()
 
 

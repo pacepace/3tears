@@ -46,6 +46,49 @@ table: one row a bucket), never from its versions, so the restore's L3 work and 
 restore's worker process is no longer spawned. `RESTORE_BUDGET_RATIO` is 0.25 (was 0.75), judged on the restore's
 own bytes: writes that landed in the restoring log meanwhile no longer refuse it (a truly full log refuses the append).
 
+### core: a writer moves its full past a restored change log's record
+
+**Fixed:** a copy that hears a restored record (`EpochChange.restored`) waits for the writer's full at or past it, but a
+running writer never read the log's records, so its full stayed below the record until the table's next write. The
+quiet pass a copy's ask runs (and every other pass) now walks a table's records past its full, that table only, one
+keyed read of the log. A restored record owes the table a recovery by key from its unfolded delta files (no L3 row when
+nothing is unfolded), which stamps every part at the table's newest epoch, so the copy's wait ends. A record naming no
+file that no restore wrote (a lost write's) still never moves the full; beside a restored record it holds the recovery
+back, said at WARNING and counted in the new `delta_fold_restored_held_total{table}`. The recovery a restored record owes walks
+the table's records again after its generation read (one keyed log read), so a fileless record landing after the
+pass's walk holds it back too.
+
+**Consumers:** nothing to change.
+
+### core: a running writer recovers a quiet table's full after its change log was replaced
+
+**Fixed:** after NATS lost the epoch change log, a running writer recovered a table's full only at its own start or
+at a commit of that table. A quiet table kept its lost log's full, and a copy that could not walk the new log waited
+for it without bound: its ask's quiet pass left the table alone. The quiet pass now owes such a table a recovery by
+key (`delta_fold_recoveries_total{why="new_incarnation"}`), run right after the pass: the keys of its unfolded delta
+files read from L3, none when nothing is unfolded. Never a whole read.
+
+**Consumers:** nothing to change.
+
+### core: no pod pages a restored change log's record
+
+**Fixed:** after NATS lost the change log, every pod paged each restored keys-unknown record's bracket from L3 (every
+version since the restore's floor) and a copy read each key again with no epoch: bracket-sized L3 work on every pod for
+one fault. A restored record now says so (`EpochChange.restored`, stored only when set; a reader built before it
+ignores it and pages as before). A plain cache drops the table once (`collection_whole_table_drops_total{why="restored"}`)
+and reads its rows by key when next asked; a copy of a table in delta files keeps serving, falls behind as `restored`,
+asks the writer once and reloads from its full at or past the record (`FullWait(token=<record>, inclusive=True)`), never
+meeting the record again. A lost write's unmarked bracket is paged as before; so is a restored one for a copy of a table
+not in delta files (dropping it would read it whole), and a delta-file copy not started from the volume reads the notes
+from its own point.
+
+### core: a copy behind on a table pages its change notes from the restore's margin before its point
+
+**Fixed:** `CollectionRegistry.resolve_behind_from_notes` bracketed from 60 s before the follower's point. A row is
+stamped when written, not committed: a transaction may run 5 minutes and its record land up to 4m55s after its commit,
+so its notes could fall before that bracket and the row was missed. The bracket now starts the restore's own margin M
+(10 minutes, `row_epoch.restore_floor`) before the point.
+
 ### epoch: a reset frees its table's older records, and a full change log always takes one
 
 **Fixed:** a reset (a clear, a truncate, an upgrade's reset) stacked on its table's records, so a log filled by loads

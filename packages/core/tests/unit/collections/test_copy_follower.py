@@ -2113,6 +2113,27 @@ async def test_a_table_the_log_lost_is_caught_up_from_its_notes_never_read_whole
     assert _whole_reads_counted(_TABLE, "cold_start") == cold
 
 
+async def test_a_row_stamped_before_the_copys_point_and_committed_after_it_is_caught_up_from_its_notes(
+    noted_world: Any,
+) -> None:
+    """Flips if the notes bracket a copy behind on a table resolves from starts only a clock skew (60 s) before its
+    point: a row is stamped when written, not committed, so a transaction stamped at t0 that commits at t0 + 100 s,
+    after a copy current at t0 + 80 s, has its note 80 s before that point. The bracket steps back the restore's margin
+    (``row_epoch.restore_floor``, 10 minutes), which covers the longest transaction and its record's lag."""
+    world, registry = noted_world
+    l3, log, lock, backend, follower = world
+    await _warmed(world, 100)
+    # t0: the row's stamp and note, 80 s before the copy's point (its warm, just now); its commit lands after the point
+    stamped = datetime.now(UTC) - timedelta(seconds=80)
+    l3.put([("VA", 5, 50)])
+    log.commit(None, keep=False)
+    registry.set_noted_keys_reader(_Notes([(stamped, ("VA", "5"))]))
+    lock.version += 1
+    assert await follower.catch_up()
+    assert _copy(backend) == l3.held(), "the row stamped before the copy's point was missed"
+    assert follower.status().behind == {}
+
+
 class _WholeNotes(_Notes):
     """notes naming a whole-table write in the bracket: a file load, a large copy, a reset."""
 
