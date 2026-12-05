@@ -109,6 +109,7 @@ from typing import Any, BinaryIO, Final, Literal
 
 from threetears.core.backends.arrow_reply import _rail_value
 from threetears.core.collections.epoch_change import key_text
+from threetears.core.ddl.row_epoch import EPOCH_COLUMN
 from threetears.core.frozen_state import frozen, with_chunk, with_entry
 from threetears.observe import get_logger
 
@@ -2622,6 +2623,13 @@ class HeldDeltaRows:
             sets = np.fromiter((name in columns for columns in delta.sets), dtype=bool, count=len(delta.sets))
             # a key not held takes the file's row whole; a held one the columns its write set
             from_file = ~held | sets[written]
+            if name == EPOCH_COLUMN and name in named:
+                # Why (2026-12-05): the row epoch is immutable on versioned tables, so no write's set names it, yet
+                # every write leaves a new version at its own epoch in L3. A held key kept its first epoch when a later
+                # file rewrote it, and a reader comparing epochs compared against a stale one. A row's epoch is taken
+                # from every applied row that carries one; a null (an older writer's row) keeps the held one
+                stamped = delta.rows.column(name).take(index).is_valid()
+                from_file = from_file | np.asarray(stamped.to_numpy(zero_copy_only=False), dtype=bool)
             if not from_file.any():
                 continue
             values = (

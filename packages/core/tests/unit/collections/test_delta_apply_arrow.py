@@ -124,6 +124,44 @@ def test_the_arrow_apply_is_apply_delta_row_key_by_key(
     assert got == {key: row for key, row in old.items() if row is not None}
 
 
+#: a table whose rows carry their L3 row epoch (``ddl/row_epoch.EPOCH_COLUMN``), as every reports delta-file table's do
+_STAMPED_TYPES = {"state": pa.string(), "geo_id": pa.int64(), "votes": pa.int64(), "epoch": pa.int64()}
+
+
+def _stamped_file(tmp_path: Path, write: str, rows: Sequence[tuple[str, int, int, int | None]], written: Any) -> Any:
+    delta = TableDelta(name="results", types=_STAMPED_TYPES, key=_KEY)
+    delta.rows([{"state": s, "geo_id": g, "votes": v, "epoch": e} for s, g, v, e in rows], written)
+    return read_delta_table(tmp_path / write_delta_file(tmp_path, delta, write))
+
+
+def _stamped_held(
+    rows: Sequence[tuple[str, int, int, int | None]], types: Mapping[str, Any] = _STAMPED_TYPES
+) -> HeldDeltaRows:
+    held = HeldDeltaRows(_KEY, [(s, str(g)) for s, g, _, _ in rows], types)
+    named = ("state", "geo_id", "votes", "epoch")
+    held.hold(
+        pa.Table.from_pylist(
+            [{name: value for name, value in zip(named, row, strict=True) if name in types} for row in rows],
+            schema=pa.schema(list(types.items())),
+        )
+    )
+    return held
+
+
+def _held_now(rows: HeldDeltaRows) -> list[dict[str, Any]]:
+    table, _ = rows.rows()
+    return table.to_pylist()
+
+
+def test_a_held_key_rewritten_by_a_partial_write_takes_the_new_rows_epoch(tmp_path: Path) -> None:
+    """Flips if a held key keeps its first row epoch when a later file rewrites it with a write that set some columns
+    only: ``epoch`` is immutable on versioned tables, so it is never in a write's set, yet every write leaves a new
+    version at its own epoch in L3 (reports design-delta-save-overlaps-the-copy.md, 2026-12-05, gap 3)."""
+    rows = _stamped_held([("VA", 1, 10, 5)])
+    rows.apply(_stamped_file(tmp_path, "w1", [("VA", 1, 11, 9)], ["state", "geo_id", "votes"]), np.array([0]))
+    assert _held_now(rows) == [{"state": "VA", "geo_id": 1, "votes": 11, "epoch": 9}]
+
+
 #: the real size the audit measured: a 200,000-row file of 15 text columns
 _ROWS = 200_000
 _WIDE = ("state", "geo_id", *(f"c{index:02d}" for index in range(13)))
