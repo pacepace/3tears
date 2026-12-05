@@ -850,17 +850,13 @@ class LogKeeper:
             contain(exc, log=log, what="the change log's bound was not raised, nor rollups turned on", level="error")
             return
         self._raised = (state.incarnation, anchored[1], True)
-        after = await self._log.log_state()
+        # no second read of the log for the bound after: the source's raise_bound logs each setting it changed, before
+        # and after, at INFO, and a failed read here would fail the pass after the raise had landed
         log.info(
             "the change log's keeper asked its source to raise the log's bound to the declared one (never lowering "
             "it) and to allow rollups",
             extra={
-                "extra_data": {
-                    "incarnation": state.incarnation,
-                    "max_bytes_before": state.max_bytes,
-                    "max_bytes_after": None if after is None else after.max_bytes,
-                    "rollups": True,
-                }
+                "extra_data": {"incarnation": state.incarnation, "max_bytes_before": state.max_bytes, "rollups": True}
             },
         )
 

@@ -270,7 +270,7 @@ SLOW_TABLE_DROPPED: Final = "schema_backed.table_dropped"
 #: the read a versioned table's ``(scope, epoch, key...)`` index serves by its ``(scope, epoch)`` lead: a follower's
 #: read of the keys a keys-unknown record (a restore's among them) names, a scope at a time; and the plan test proving
 #: it does (the index's own plan_test)
-_RESTORE_READ: Final = "packages/core/src/threetears/core/collections/epoch_reads.py::_range_page"
+_EPOCH_RANGE_READ: Final = "packages/core/src/threetears/core/collections/epoch_reads.py::_range_page"
 _RESTORE_PLAN_TEST: Final = (
     "packages/core/tests/integration/test_table_restore_plans_live.py::"
     "test_a_restore_reads_a_scope_through_the_scope_epoch_index"
@@ -279,7 +279,7 @@ _RESTORE_PLAN_TEST: Final = (
 #: the reads a stamped table's ``(bucket, epoch)`` index serves: a follower's read of the keys a keys-unknown record
 #: names, a bucket at a time, and a restore's probe of each bucket for a row stamped since X; and the plan test proving
 #: they do
-_STAMPED_RESTORE_READ: Final = (
+_STAMPED_EPOCH_READS: Final = (
     "packages/core/src/threetears/core/collections/epoch_reads.py::_range_page",
     "packages/core/src/threetears/core/collections/table_restore.py::ChangedTableRecords._probe",
 )
@@ -1891,7 +1891,7 @@ class TableSchema:
                 scope,
                 EPOCH_COLUMN,
                 *keyed,
-                purpose=(_RESTORE_READ, _CLEANUP_READ),
+                purpose=(_EPOCH_RANGE_READ, _CLEANUP_READ),
                 plan_test=_RESTORE_PLAN_TEST,
                 reason=(
                     "a follower reads the keys a keys-unknown record names from each scope's versions in its epoch "
@@ -1955,7 +1955,7 @@ class TableSchema:
             BUCKET_COLUMN,
             EPOCH_COLUMN,
             asc=BUCKET_COLUMN,
-            purpose=_STAMPED_RESTORE_READ,
+            purpose=_STAMPED_EPOCH_READS,
             plan_test=_STAMPED_RESTORE_PLAN_TEST,
             reason="a bucket's rows stamped since an epoch: a restore's probe of each bucket, a follower's key read",
         )

@@ -70,7 +70,7 @@ socks = ["httpx[socks]"]
 duckdb = ["duckdb>=1.1"]
 # The Arrow-specific modules without DuckDB: the change log's keeper (threetears.core.collections.log_keeper, which
 # imports quiet-time cleanup's Arrow work) and the shared-Arrow store, pool and jobs
-# (threetears.core.shared_arrow). The process that runs the change-note keeper (the hub) names it.
+# (threetears.core.shared_arrow). The process that runs the log keeper (the hub) names it.
 # WHY an extra, never a base dependency (Pace 2026-11-15): a process that only follows the epoch log, writes or reads
 # (the SDK's agents) imports no Arrow, and pyarrow + NumPy are ~150 MB it would carry for nothing. 26dabec04 made
 # pyarrow a base dependency because change_notes imported the restore's fold at module top; the keeper now lives in a

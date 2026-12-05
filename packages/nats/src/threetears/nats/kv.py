@@ -4321,13 +4321,10 @@ class NatsChangeLog:
         :raises KvBucketNotFoundError: when the broker holds no such stream
         :raises KvError: when the stream cannot be read or updated
         """
+        info = await self._stream_info()
+        if info is None:
+            raise KvBucketNotFoundError(f"change log {self._stream} is absent", bucket=self._bucket)
         js = self._client.jetstream_context()
-        try:
-            info = await self._call(lambda: js.stream_info(self._stream), "change log info")
-        except NatsNotFoundError as exc:
-            raise KvBucketNotFoundError(f"change log {self._stream} is absent", bucket=self._bucket) from exc
-        except _BOUNDED_CALL_FAILURES as exc:
-            raise KvError(f"change log {self._stream} could not be read: {exc}") from exc
         held = info.config
         changes: dict[str, tuple[Any, Any]] = {}
         live_bound = held.max_bytes
