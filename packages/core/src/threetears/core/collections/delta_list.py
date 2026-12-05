@@ -186,6 +186,7 @@ __all__ = [
     "delta_list_entry_at",
     "delta_list_gap",
     "delta_list_head_job",
+    "delta_list_listed",
     "listed_at",
     "position_text",
     "delta_list_position",
@@ -1315,6 +1316,70 @@ async def delta_file_ranges_at(
         with_job_costs(failed, costs)
         raise failed
     return tuple(read)
+
+
+#: the highest sequence a token can name: the bound :func:`delta_list_listed` reads the list to, so it stops only at the
+#: list's own end (a reach, a gap, a thinned block), never at a copy position
+_UNBOUNDED: Final = 2**63 - 1
+
+
+async def delta_list_listed(
+    root: Path, table: str, after: DeltaListPosition, *, workers: ProcessWorkers
+) -> DeltaListRange:
+    """one table's records after a list position, read from the durable list alone to the point the list vouches for:
+    its newest entry, or the writer's recorded reach past it (module docstring, "How far the walk reached"). Never the
+    log: the caller walks the log from :attr:`DeltaListRange.reached` itself, once it has judged that walk.
+
+    WHY (owner's ruling 2026-12-04, "the copy catches up from the saved files"): a copy whose mark the log's retention
+    passed reads the records it missed from the list, applies their files in the list's order (the log's order: the
+    appliers let the last file win, so order matters), then follows the log from where the list ends. Unlike
+    :func:`delta_file_ranges_at`, which numbers the log's tail into bare facts, this hands back only the list's own
+    entries, so the log's tail is walked as the normal walk walks it, its records whole.
+
+    Cost: ``ceil(R / 128) + 1`` list blocks for R entries, by name, in a worker, and the reach file by name where the
+    list ends; nothing else.
+
+    :param root: the delta files' root
+    :ptype root: Path
+    :param table: the table
+    :ptype table: str
+    :param after: the reader's position (:func:`delta_list_position`)
+    :ptype after: DeltaListPosition
+    :param workers: the worker processes the blocks are read in
+    :ptype workers: ProcessWorkers
+    :return: complete, every listed record after ``after`` in list order, :attr:`DeltaListRange.reached` the point the
+        list vouches for (the reader's own position when the list holds nothing past it); else incomplete with the
+        list's typed reason (``no_list``, ``list_not_started``, ``before_list``, ``thinned``, ``list_gap``,
+        ``incarnation``)
+    :rtype: DeltaListRange
+    :raises DeltaListMismatchError: when the list disagrees with the reader's position
+    """
+    ran: list[JobCost] = []
+    try:
+        low = split_generation_token(after.token)
+        if low is None:
+            return _incomplete(table, after, after.token, "incarnation", 0)
+        upto = f"{low[0]}:{_UNBOUNDED}"
+        read = await _costed(workers, ran, _read_list_job, str(root), table, low[0], after.token, after.position, upto)
+        status, entries, opened, _, gap_after, reached = read
+        costs = tuple(ran)
+        facts = [_fact(entry) for entry in entries]
+        if status == "list_gap":
+            missing = f"{low[0]}:{_seq(gap_after) + 1}" if gap_after is not None else None
+            return _incomplete(table, after, upto, "list_gap", opened, missing, facts, costs)
+        if status != "ok":
+            return _incomplete(table, after, upto, status, opened, costs=costs)
+        position = entries[-1][0] if entries else after.position
+        through = entries[-1][1] if entries else after.token
+        if reached is not None and _seq(reached) > _seq(through):
+            through = reached
+        span = DeltaFileRange(table=table, after=after.token, upto=through, outcome="complete", records=_records(facts))
+        return DeltaListRange(
+            span=span, reached=DeltaListPosition(token=through, position=position), blocks_read=opened, costs=costs
+        )
+    except Exception as error:
+        with_job_costs(error, ran)
+        raise
 
 
 def thin_delta_list_job(root: str, table: str, incarnation: str) -> tuple[int, int]:
