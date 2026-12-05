@@ -678,6 +678,34 @@ async def test_recreating_a_gone_file_the_current_full_covers_answers_covered_an
     assert world.writer_l3.statements == 1 and (_volume / later).is_file()
 
 
+async def test_a_copys_ask_for_a_covered_file_whose_record_left_the_log_answers_covered_and_rebuilds_nothing(
+    _volume: Path,
+) -> None:
+    """Flips if the writer, asked by a copy for a delta file whose epoch's record the log no longer holds, hands the
+    table to the recovery (a rebuild of the whole table from L3) when the current full covers the file by its name
+    (decision 54: a fold that deletes took it once its full held its change): the full already holds that change, so the
+    answer is ``covered`` with nothing read from L3 and nothing rebuilt. A file the full does not cover still goes to
+    the recovery, as no record names its keys."""
+    world = _world()
+    await _warmed(world)
+    covered = f"{_RESULTS}/{delta_files.versioned_write_id(3, 'gone')}.arrow"
+    later = f"{_RESULTS}/{delta_files.versioned_write_id(9, 'gone')}.arrow"
+    volume_fulls.publish_full_manifest(
+        _volume, term=9, tables={_RESULTS: volume_fulls.FullTable(version="inc:1", folded_below=9)}
+    )
+    world.db.insert(_RESULTS, [_row("VA", 1, 61, "second")])
+    epoch = world.log.commit(_RESULTS, [("VA", 1)], covered)
+    del world.log.records[(_RESULTS, epoch)]
+    assert await world.recreator.recreate(_RESULTS, covered, epoch) == "covered"
+    assert world.recovery.handed == [], "the whole table rebuilt from L3 for a change the full holds"
+    assert world.writer_l3.statements == 0 and not (_volume / covered).exists(), "no L3 read, nothing written"
+    world.db.insert(_RESULTS, [_row("VA", 2, 62, "third")])
+    epoch = world.log.commit(_RESULTS, [("VA", 2)], later)
+    del world.log.records[(_RESULTS, epoch)]
+    assert await world.recreator.recreate(_RESULTS, later, epoch) == "recovering", "not covered: the recovery"
+    assert world.recovery.handed == [(_RESULTS, epoch, later)]
+
+
 async def test_a_table_waiting_for_a_file_keeps_the_scopes_of_its_held_keys_at_the_epoch_the_copy_holds(
     _volume: Path,
 ) -> None:

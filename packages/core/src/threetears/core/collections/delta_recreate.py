@@ -83,7 +83,8 @@ it: ``record_not_in_log`` (no list, before it, a gap, thinned, not listed yet, o
 ``keys_not_listed`` (a whole-table or unconfirmed entry: the list keeps no prefix), ``no_bracket`` (an entry from a
 writer built before ``s_max``, no range reader wired, or a table that carries no row epoch). None starts a recovery of
 the table. A copy's ask past the log keeps decision 28's recovery: a copy applies a file as complete, and a partial file
-would leave it holding a deleted key.
+would leave it holding a deleted key. Unless the current full covers the file by its name (decision 54, a fold that
+deletes took it): that ask is answered ``covered`` and the copy reads the change from that full, with no recovery.
 
 **A commit too big to list its rows** (a keys-unknown record, decision 21) had its keys only in the file, so it cannot
 be recreated by key: the table is handed to decision 28's recovery (:class:`LostDeltaRecovery`), which reads the keys
@@ -788,7 +789,7 @@ class DeltaRecreator:
         :ptype file: str
         :param epoch: the epoch
         :ptype epoch: str
-        :return: ``recreated``, ``present`` or ``recovering``
+        :return: ``recreated``, ``present``, ``covered`` or ``recovering``
         :rtype: str
         :raises ValueError: when the request is refused: a table that does not opt in, or a record that does
             not name the file
@@ -888,6 +889,19 @@ class DeltaRecreator:
                 # the log no longer holds it: the durable list does, whatever its age (module docstring, "Past the
                 # log"); never a recovery of the table for a reader's ask
                 return await self._from_list(table, request, root)
+            if await asyncio.to_thread(_covered_by_full, root, table.name, request.file):
+                # WHY (2026-12-05): a file whose record has left the log is most often one a fold that deletes took once
+                # its full held the change (decision 54), and the copy reads that change from the current full. Handing
+                # the table to the recovery here rebuilt the whole table from L3 for a change the full already holds;
+                # the only whole rebuild kept is a true cold start. Coverage is by the file's name alone (its write's
+                # version below the full's folded_below), so no record is needed to answer it, and the one read is the
+                # current full's manifest
+                log.warning(
+                    "a copy asked for a delta file whose record has left the epoch log, and the current full covers it: "
+                    "answered covered, nothing read from L3 and no recovery started",
+                    extra={"extra_data": {"table": table.name, "epoch": request.epoch, "file": request.file}},
+                )
+                return RecreateOutcome.COVERED
             # no record names the epoch's file, or its keys: a copy waiting on it is never read around (decision 29),
             # so the table is recovered from L3 once and published as a full (decision 28), which the copies wait for
             return await self._recover(table, request, "record_missing")

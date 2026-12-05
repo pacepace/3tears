@@ -76,8 +76,10 @@ from threetears.core.collections.delta_files import (  # noqa: E402
     TableDelta,
     read_delta_file_keys,
     read_volume_file,
+    versioned_write_id,
     write_delta_file,
 )
+from threetears.core.collections.delta_recreate import DeltaRecreator  # noqa: E402
 from threetears.core.coordination.lease import KVLease  # noqa: E402
 from threetears.core.testing.calibrate import budget_problem  # noqa: E402
 from threetears.core.testing.kv import FakeNatsClient  # noqa: E402
@@ -3540,5 +3542,109 @@ async def test_a_listed_file_gone_after_its_keys_were_read_and_before_the_merge_
     assert world.same()
     assert not world.follower.status().waiting_for_file
     assert _counted(before) == {"lost_file": 1.0}, "more than one whole reload"
+    assert world.l3.statements[_RESET] == 0
+    world.follower.stop()
+
+
+class _WriterOverTheLog:
+    """the writer's own answer to a copy's ask (``DeltaRecreator``, over the copy's log, L3 and volume), each ask and
+    each hand-over of the table to the recovery (a rebuild of the whole table from L3, decision 28) recorded. Wired to
+    the world (:meth:`over`) once it is made, as the copy is made with it."""
+
+    def __init__(self) -> None:
+        self.asked: list[tuple[str, str, str]] = []
+        self.recovered: list[tuple[str, str, str]] = []
+        self.fulls: list[str] = []
+        self.recreator: DeltaRecreator | None = None
+
+    def over(self, world: _World) -> None:
+        self.recreator = DeltaRecreator(
+            [_followed(_RESET), _followed(_OTHER)], world.l3, world.log, recovery=self, root=world.volume
+        )
+
+    async def recover_table(self, table: str, *, epoch: str, file: str) -> None:
+        self.recovered.append((table, epoch, file))
+
+    async def __call__(self, table: str, file: str, epoch: str) -> str:
+        assert self.recreator is not None
+        answer = await self.recreator.recreate(table, file, epoch)
+        self.asked.append((file, epoch, answer))
+        return answer
+
+    async def full(self, table: str) -> str:
+        self.fulls.append(table)
+        return "recovering"
+
+
+async def test_a_listed_file_a_fold_took_after_its_keys_were_read_reloads_from_the_full_that_covers_it_with_no_rebuild(
+    _volume: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Flips if a listed file present when the catch-up from the list read its keys, then folded into a published full
+    and deleted by the fold (decision 54) before the copy's merge reads it, its record gone from the log, makes the
+    writer rebuild the table from L3 (the recovery) rather than answer ``covered``; or if the copy then does anything but
+    reload the table once from that full, each of its parts read once, reading nothing from L3, and end equal to L3."""
+    writer = _WriterOverTheLog()
+    world = _World(_volume, recreate=writer)
+    writer.over(world)
+    await world.started()
+    answers = _from_list_answers(monkeypatch, world)
+    read = _parts_read(monkeypatch, world)
+    before = _reloads()
+    held = world.copy(_RESET)
+
+    def versioned(rows: list[tuple[str, int, int]]) -> str:
+        # a commit whose file is named by its write's version (decision 53), so a full can cover it by its name
+        world.l3.put(_RESET, rows)
+        world.writes += 1
+        delta = TableDelta(name=_RESET, types=_TYPES, key=_KEY)
+        delta.rows([dict(zip(_NAMES, row, strict=True)) for row in rows], list(_NAMES))
+        file = write_delta_file(_volume, delta, versioned_write_id(world.writes, f"w{world.writes}"))
+        world.log.commit(_RESET, [(r[0], r[1]) for r in rows], delta_file=file)
+        world.lock.commit(*{f"state:{r[0]}" for r in rows})
+        return f"inc:{world.log.count[_RESET]}"
+
+    tokens = [versioned([("VA", 1, 111)]), versioned([("IL", 2, 222)]), versioned([("VA", 3, 333)])]
+    _list(world, tokens)
+    gone = world.log.records[(_RESET, tokens[1])].delta_file
+    assert gone is not None
+    real = world.registry.catch_up_from_list
+
+    async def then_folded(*args: Any, **kwargs: Any) -> ListCatchUp:
+        answer = await real(*args, **kwargs)
+        # the writer's fold publishes a full at the head holding every listed change, then deletes the file it covers
+        entry = _entry(_volume, _RESET, world.l3.held(_RESET), tokens[-1])
+        publish_full_manifest(
+            _volume,
+            term=2,
+            tables={
+                _RESET: dataclasses.replace(entry, folded_below=world.writes + 1),
+                _OTHER: _entry(_volume, _OTHER, world.l3.held(_OTHER), f"inc:{world.log.count[_OTHER]}"),
+            },
+        )
+        (_volume / gone).unlink()
+        return answer
+
+    monkeypatch.setattr(world.registry, "catch_up_from_list", then_folded)
+    world.log.age_out(_RESET)
+    await world.follower.catch_up()
+    assert [(a.reason, a.recover) for a in answers] == [(None, False)], answers
+    assert world.copy(_RESET) == held, "a file of the catch-up was applied while another of it was never merged"
+    # the copy's wait for the gone file asks the writer on its own poll
+    for _ in range(500):
+        if writer.asked:
+            break
+        await asyncio.sleep(0.01)
+    assert writer.asked == [(gone, tokens[1], "covered")], writer.asked
+    await world.reloaded(_RESET)
+    assert await world.follower.catch_up()
+    assert writer.asked == [(gone, tokens[1], "covered")], "asked more than once"
+    assert writer.recovered == [], "the writer rebuilt the table from L3 for a change its full holds"
+    assert writer.fulls == []
+    assert sorted(read, key=str) == ["state:IL", "state:VA"], "the full's parts not read once each"
+    # a covered file's wait for the full is counted with a lost file's (copy_follower's counted why)
+    assert _counted(before) == {"lost_file": 1.0}, "not one reload from the covering full"
+    assert world.same()
+    status = world.follower.status()
+    assert _RESET not in status.waiting_for_file and _RESET not in status.waiting_for_full
     assert world.l3.statements[_RESET] == 0
     world.follower.stop()

@@ -27,6 +27,11 @@ yet confirmed (unconfirmed, missing or unreadable: the writer writes it again), 
 blocks), then `ceil(R / 128) + 1` blocks and the R files for R records, then the log from the list's end; nothing from
 L3.
 
+The writer (`DeltaRecreator`), asked by a copy for a delta file whose epoch's record has left the log, answers `covered`
+when the current full covers that file by its name (decision 54: a fold that deletes took it once its full held the
+change), and the copy reloads from that full; it handed the table to the recovery, a rebuild of the whole table from L3,
+for a change the full already held. A file the full does not cover still goes to the recovery.
+
 **Added:** `delta_list.delta_list_listed` (the list read alone to where it vouches);
 `CollectionRegistry.catch_up_from_list` and its answer `registry.ListCatchUp`; `CollectionRegistry.apply_epoch_change`
 takes `reset_file`, a reset's file keys already read (optional; omitted, the file is read there as before).
