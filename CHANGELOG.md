@@ -6,6 +6,38 @@ packages (bumped in lock-step).
 
 ## Unreleased
 
+### core: a pod's write whose hub holds its epoch says so, and the pod's ledger takes none of its advances
+
+**Fixed:** on a pod (`BrokerGenerationSource`), a write the broker reported committed with its epoch advance failed
+(`generations_failed` on a success reply) now raises `CommittedEpochHeldError` with `entry=None`, not a plain
+`GenerationUnavailableError`: the hub's own ledger holds that advance and lands it, so a caller no longer reads a write
+that landed as one that failed (a load's delete failed every minute on exactly this). `advance_recording` no longer
+hands any broker-source failure to the pod's own writer ledger: a pod makes no advance, its retry ran outside the
+writer's context and could never land, and a pod runs no backstop, so each such write left an entry held, logged and
+counted for the life of the pod. A token already taken, or one the broker never named, raises as before.
+`CommittedEpochHeldError.entry` is `LostAdvance | None`. No wire change.
+
+### core: a committed write whose epoch is held says so; `announce_unheard_writes` takes a tenancy
+
+**Added:** `threetears.core.exceptions.CommittedEpochHeldError`, a `GenerationUnavailableError`, with `table` and
+`entry` (the write's own `WriteLedger` entry, `threetears.core.utils.write_ledger.LostAdvance`; `__cause__` is the
+advance's failure). `advance_recording` raises it when an advance failed with a `GenerationUnavailableError` after its
+write committed and was handed to the process's writer ledger, so `save_entity`, `delete`, `invalidate_cache(_many)`,
+`l2_cas_mutate`, `announce_flushed`, `bypassing_write` and a settling transaction raise it for that write alone. A
+failure the ledger did not take (a commit that did not land, `repair=False`, a change refused before advancing), any
+other failure type (a cancel, a transport error), a pod's broker-source failure, and an L2-first write's refused append
+(its append is its commit) raise what they always did. `WriteLedger.release(*entries)` stops holding entries without
+making them again, for a test leaving the process's ledger as it found it. `_LostAdvance` is now `LostAdvance`.
+`announce_unheard_writes(..., tenancy=)` takes a `Tenancy`, or a mapping of table name to `Tenancy`, for a table no
+class defined in the process declares: a provider table rewritten in an agent schema announced with `TENANT_BY_SCHEMA`
+goes on `s-<schema>.<table>.e`, not `_all`. A class's declaration always wins; `None` keeps today's behaviour.
+
+**Consumers:** the hub can tell a committed write with its epoch held by `except CommittedEpochHeldError` and its `entry`,
+instead of looking for any held ledger entry of the table, and its data upgrade can call `announce_unheard_writes(...,
+schema=..., tenancy=TENANT_BY_SCHEMA)` in place of its own `announce_rewritten_tables`; its test support can use
+`WriteLedger.release` in place of `_lost`. Every existing `except GenerationUnavailableError` still catches it; no
+change is required.
+
 ### core: a restore's record of a table says it is restored
 
 **Fixed:** the restore's one keys-unknown record a table did not name itself restored, so every pod still paged its

@@ -73,7 +73,11 @@ from typing import Any, Final, Protocol, runtime_checkable
 
 from threetears.core.backends.protocol import LoadAnswer, LoadOutcome
 from threetears.core.ddl.row_epoch import UntouchedScopesError
-from threetears.core.exceptions import GenerationNotCommittedError, GenerationUnavailableError
+from threetears.core.exceptions import (
+    CommittedEpochHeldError,
+    GenerationNotCommittedError,
+    GenerationUnavailableError,
+)
 from threetears.core.frozen_state import EMPTY, frozen
 from threetears.observe import BuildOnce, get_logger
 
@@ -1038,9 +1042,10 @@ def _take_committed_generation(table_name: str) -> str | None:
         the table's class switched on yet)
     :rtype: str | None
     :raises GenerationNotCommittedError: when the task's last commit landed nothing
-    :raises GenerationUnavailableError: when the broker reported it could not advance the table, or
-        named generations and none for it, or nothing this task committed wrote anything; or when
-        the commit's token was already handed to an advance
+    :raises CommittedEpochHeldError: when the broker reported the write committed and it could not advance the
+        table: the hub's ledger holds that advance
+    :raises GenerationUnavailableError: when the broker named generations and none for it, or nothing this task
+        committed wrote anything; or when the commit's token was already handed to an advance
     """
     held = _COMMITTED.get()
     if held is not None:
@@ -1056,7 +1061,16 @@ def _take_committed_generation(table_name: str) -> str | None:
             return token
         failure = held.failed.get(table_name)
         if failure is not None:
-            raise GenerationUnavailableError(failure)
+            # the reply was a success naming the table failed, which the hub stamps only on a commit that landed
+            # (proxy _GenerationReplyFields.stamp), and the hub's own advance_recording handed that failed advance to
+            # the HUB's ledger, whose backstop lands it. Said by the type, so a caller does not read a write that
+            # landed as one that failed and send it again (a load's delete failed every minute on exactly this, its
+            # rows long in L3). The pod holds nothing: it cannot write the epoch bucket, so no entry of its own
+            raise CommittedEpochHeldError(
+                f"{failure} (the write committed; the hub holds its epoch advance of {table_name!r} for retry)",
+                table=table_name,
+                entry=None,
+            )
         if held.not_committed is not None:
             raise GenerationNotCommittedError(
                 f"no write generation for {table_name!r}: {held.not_committed}, so nothing it wrote landed"
@@ -1196,7 +1210,8 @@ class BrokerGenerationSource:
             carried no generations field at all, because the broker advanced nothing
         :rtype: str | None
         :raises GenerationNotCommittedError: when the task's last commit landed nothing
-        :raises GenerationUnavailableError: when the broker reported it could not advance the
-            table, or named generations and none for it
+        :raises CommittedEpochHeldError: when the broker reported the write committed and it could not advance the
+            table: the hub's ledger holds that advance
+        :raises GenerationUnavailableError: when the broker named generations and none for it
         """
         return _take_committed_generation(table_name)

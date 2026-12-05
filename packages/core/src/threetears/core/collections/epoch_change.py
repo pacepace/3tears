@@ -138,10 +138,14 @@ from dataclasses import dataclass
 
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, model_validator
 
-from threetears.core.backends.broker_generation import cleanup_delete_floor
+from threetears.core.backends.broker_generation import BrokerGenerationSource, cleanup_delete_floor
 from threetears.core.backends.protocol import LoadOutcome
 from threetears.core.cache.base import stored_instant
-from threetears.core.exceptions import GenerationNotCommittedError, GenerationUnavailableError
+from threetears.core.exceptions import (
+    CommittedEpochHeldError,
+    GenerationNotCommittedError,
+    GenerationUnavailableError,
+)
 from threetears.core.utils.write_ledger import process_write_ledger
 
 if TYPE_CHECKING:
@@ -1125,8 +1129,9 @@ async def advance_recording(
     .lost_advance`) before the failure is raised: the process's backstop makes it again until it lands, and the ledger's
     watermark, which the backstop publishes, is held at its start meanwhile, so a writer that dies first is announced
     by recovery (:class:`~threetears.core.collections.lost_writes.WriteBackstop`). Not handed over: a commit that did
-    not land (:class:`~threetears.core.exceptions.GenerationNotCommittedError`), and a change refused before anything
-    was advanced (``ValueError``).
+    not land (:class:`~threetears.core.exceptions.GenerationNotCommittedError`), a change refused before anything
+    was advanced (``ValueError``), and any failure on a pod's :class:`~threetears.core.backends.broker_generation
+    .BrokerGenerationSource`: the pod makes no advance, so it has none to make again (below).
 
     :param source: the registry's generation source
     :ptype source: GenerationSource
@@ -1182,7 +1187,13 @@ async def advance_recording(
     :ptype run_deleted_at: Sequence[int] | None
     :return: the token the advance wrote, as :meth:`GenerationSource.advance`
     :rtype: str | None
-    :raises GenerationUnavailableError: when the advance, or the record of its change, failed
+    :raises CommittedEpochHeldError: when the advance, or the record of its change, failed with a
+        :class:`~threetears.core.exceptions.GenerationUnavailableError` and was handed to the process's ledger, on a
+        source that makes the advance itself; it carries the ledger's entry, and ``__cause__`` the failure. On a pod's
+        broker source, when the broker reported the write committed and its advance failed: the hub's ledger holds it,
+        and ``entry`` is ``None``
+    :raises GenerationUnavailableError: when the advance, or the record of its change, failed and was not handed
+        over (``repair=False``, or a commit that did not land), or a pod's broker source named no token for the table
     :raises ValueError: when ``keys_unknown`` is set with rows, before anything is advanced
     """
     check_change_form(rows, keys_unknown=keys_unknown)
@@ -1202,7 +1213,12 @@ async def advance_recording(
     # read here, in the writer's context: a retry from the ledger runs outside it and names the same floor
     cleaning = cleanup_floor if cleanup_floor is not None else cleanup_delete_floor()
     _check_cleanup_floor(cleaning)
-    if not repair:
+    # a pod's source makes no advance: it hands out the token the broker's hub wrote, read from the reply in the
+    # writer's own context. Its failure is the hub's report (the hub's own ledger holds that advance and lands it) or
+    # that no token is here for the table; a retry from the pod's ledger runs outside the writer's context, finds no
+    # reply there and fails the same way for ever, and a pod runs no backstop (WriteBackstop needs a direct L3 pool),
+    # so the entry was never even retried: held, logged and counted per failed write, for the life of the pod
+    if not repair or isinstance(source, BrokerGenerationSource):
         return await _advance_recording_once(
             source,
             table_name,
@@ -1251,7 +1267,16 @@ async def advance_recording(
         # nothing committed, or a change refused before anything was advanced: nothing to make again
         raise
     except (Exception, asyncio.CancelledError) as exc:
-        process_write_ledger().lost_advance(table_name, again, error=f"{type(exc).__name__}: {exc}")
+        held = process_write_ledger().lost_advance(table_name, again, error=f"{type(exc).__name__}: {exc}")
+        if isinstance(exc, GenerationUnavailableError):
+            # the write committed and this advance is now the ledger's: said by the type and carried, so the caller
+            # need not guess from the ledger, where an older entry of the table says nothing about this write. Any
+            # other failure (a cancel, a transport error) goes on as it is, for the handlers written for it
+            raise CommittedEpochHeldError(
+                f"{exc} (the write committed; its epoch advance of {table_name!r} is held for retry)",
+                table=table_name,
+                entry=held,
+            ) from exc
         raise
 
 
