@@ -79,6 +79,7 @@ from threetears.nats.diagnostics import kv_grant_remedy, kv_timeout_remedy
 from threetears.nats._stream_listing import stream_subjects
 from threetears.nats._publish import publish_bounded, run_bounded
 from threetears.nats.errors import (
+    ChangeLogUpdateRefusedError,
     KvBucketNotFoundError,
     KvConfigMismatch,
     KvError,
@@ -4099,12 +4100,20 @@ class NatsChangeLog:
         if await self.last(key) is None:
             await self.append(key, value, msg_id=f"anchor-{incarnation}")
         opened = dataclasses.replace(held, subjects=[every_key])
+        sent = time.monotonic()
         try:
             await self._call(lambda: js.update_stream(opened), "change log open")
         except APIError as exc:
             raise KvError(f"change log {self._stream} holds its anchor but could not be opened: {exc}") from exc
         except _BOUNDED_CALL_FAILURES as exc:
-            raise KvError(f"change log {self._stream} holds its anchor but could not be opened: {exc}") from exc
+            raise self._update_failed(
+                "its opening to every key",
+                "The log holds its anchor and stays closed to every writer: each append is refused as absent, so "
+                "every writer's epoch is held, never published. The keeper's next pass declares the log again and "
+                "retries the opening",
+                exc,
+                sent,
+            ) from exc
 
     async def state(self) -> ChangeLogState | None:
         """what the log holds, or ``None`` when the broker holds no such stream.
@@ -4330,13 +4339,51 @@ class NatsChangeLog:
         if not changes:
             return changes
         updated = dataclasses.replace(held, **{field: after for field, (_before, after) in changes.items()})
+        sent = time.monotonic()
         try:
             await self._call(lambda: js.update_stream(updated), "change log update")
         except APIError as exc:
             raise KvError(f"change log {self._stream} could not be updated ({sorted(changes)}): {exc}") from exc
         except _BOUNDED_CALL_FAILURES as exc:
-            raise KvError(f"change log {self._stream} could not be updated ({sorted(changes)}): {exc}") from exc
+            raise self._update_failed(
+                f"its update of {sorted(changes)}",
+                "The log keeps its bound and takes no rollups (a reset is appended plainly); the keeper tries the "
+                "update again after its next anchor",
+                exc,
+                sent,
+            ) from exc
         return changes
+
+    def _update_failed(self, what: str, state: str, exc: BaseException, sent: float) -> KvError:
+        """the error for an in-place update of the log's stream that went unanswered.
+
+        A permissions violation answers the refused request with nothing, exactly as an unreachable broker does; the
+        violation reaches only the connection's error callback, which records its subject
+        (:meth:`threetears.nats.NatsClient.publish_refused_since`). Where it names this stream's ``STREAM.UPDATE``
+        since the update was sent, the owner's grant is the cause, said as such; otherwise the update failed.
+
+        :param what: the update, for the message
+        :ptype what: str
+        :param state: the state the log is left in, and when it is tried again
+        :ptype state: str
+        :param exc: what the call raised
+        :ptype exc: BaseException
+        :param sent: the ``time.monotonic()`` reading the update was sent at
+        :ptype sent: float
+        :return: the error to raise
+        :rtype: KvError
+        """
+        subject = f"$JS.API.STREAM.UPDATE.{self._stream}"
+        refused = self._client.publish_refused_since(f"STREAM.UPDATE.{self._stream}", sent)
+        if refused is None:
+            return KvError(f"change log {self._stream}: {what} failed: {exc}. {state}.")
+        return ChangeLogUpdateRefusedError(
+            f"change log {self._stream}: the server refused {what} ({refused!r}): the log's owner (the process "
+            f"running its keeper, the hub) lacks stream update on the change-log stream. Grant it {subject}; a "
+            f"JsResource.kv(..., scope=None) grant carries it, with STREAM.CREATE and STREAM.INFO. {state}.",
+            bucket=self._bucket,
+            stream=self._stream,
+        )
 
     def _entry(self, raw: Any) -> ChangeLogEntry:
         """the entry one nats-py stream message is.

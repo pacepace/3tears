@@ -12,6 +12,7 @@ from __future__ import annotations
 from enum import StrEnum
 
 __all__ = [
+    "ChangeLogUpdateRefusedError",
     "KvBucketNotFoundError",
     "KvConfigMismatch",
     "KvError",
@@ -425,6 +426,34 @@ class KvRollupRefusedError(KvError):
         """
         super().__init__(message)
         self.bucket = bucket
+
+
+class ChangeLogUpdateRefusedError(KvError):
+    """raised when the change log's owner updates its stream in place (``$JS.API.STREAM.UPDATE.<stream>``) and nothing
+    answers: the shape a request the connection is not granted takes, since the server never answers one. The owner
+    opens a log declared with its anchor to every key, and raises its bound and turns rollups on, by that update
+    (:class:`threetears.nats.kv.NatsChangeLog`), so its grant must carry ``STREAM.UPDATE`` on the log's stream, not
+    only ``STREAM.CREATE``. The message names the stream, the subject to grant and the state the log is left in.
+
+    :ivar bucket: the fully-qualified bucket name
+    :ivar stream: the log's stream
+    """
+
+    def __init__(self, message: str, *, bucket: str, stream: str) -> None:
+        """build the error, carrying the bucket's and the stream's names on the instance.
+
+        :param message: human-readable explanation, naming what to grant and the log's state
+        :ptype message: str
+        :param bucket: the fully-qualified bucket name
+        :ptype bucket: str
+        :param stream: the log's stream
+        :ptype stream: str
+        :return: nothing
+        :rtype: None
+        """
+        super().__init__(message)
+        self.bucket = bucket
+        self.stream = stream
 
 
 class KvStoreExhaustedError(KvError):

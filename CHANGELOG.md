@@ -45,6 +45,11 @@ declare it so, the anchor's shape made in one place; the keeper passes them. A w
 waits until it is open (`ChangeLogState.open_to_writers`), not only declared. A keeper's first mark of a log it
 declared is now at sequence 1.
 
+**Consumers:** the change log's owner (the process running its keeper: the hub) needs
+`$JS.API.STREAM.UPDATE.KV_<ns>-epoch-changes` on the change-log stream, beside `STREAM.CREATE`; 3tears' own hub
+grant (`JsResource.kv(f"{ns}-epoch-changes", scope=None, writable=True)`) carries it. A refused update raises
+`ChangeLogUpdateRefusedError`, naming that subject and the state the log is left in.
+
 ### core: a restored change log holds one record a table changed, never its keys
 
 **Fixed:** a restore after NATS lost the change log named every version's key since its restore point: at real size
@@ -113,7 +118,10 @@ held epoch. A reset may use the reserve, lands, and frees its table's room.
 to the one the source declares (never lowering it) and with `rollups` permits superseding appends, through
 `NatsChangeLog.raise_bound`.
 
-**Consumers:** nothing to change. Rollups take effect once the keeper calls `raise_bound(rollups=True)`.
+**Consumers:** the change log's owner (the process running its keeper: the hub) needs
+`$JS.API.STREAM.UPDATE.KV_<ns>-epoch-changes` on the change-log stream, beside `STREAM.CREATE`; 3tears' own hub
+grant (`JsResource.kv(f"{ns}-epoch-changes", scope=None, writable=True)`) carries it. A refused update raises
+`ChangeLogUpdateRefusedError`, naming that subject and the state the log is left in. Rollups take effect once the keeper calls `raise_bound(rollups=True)`.
 
 ### nats: the change log can roll a key up, and its owner can raise its bound in place
 
@@ -130,8 +138,10 @@ off. The default `supersedes=False` changes nothing.
 **Added for tests:** `FakeChangeLog` takes `supersedes` and `raise_bound` the same way, refusing where the server
 refuses.
 
-**Consumers:** nothing to change for a caller that passes neither; nats, epoch and core are released together, so
-epoch and core call these directly.
+**Consumers:** the change log's owner (the process running its keeper: the hub) needs
+`$JS.API.STREAM.UPDATE.KV_<ns>-epoch-changes` on the change-log stream, beside `STREAM.CREATE`; 3tears' own hub
+grant (`JsResource.kv(f"{ns}-epoch-changes", scope=None, writable=True)`) carries it. A refused update raises
+`ChangeLogUpdateRefusedError`, naming that subject and the state the log is left in. A caller that neither passes `supersedes` nor calls `raise_bound` has nothing to change.
 
 ## v0.96.6 -- 2026-12-03
 
