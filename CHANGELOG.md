@@ -6,6 +6,25 @@ packages (bumped in lock-step).
 
 ## Unreleased
 
+### core: a copy behind a quiet table catches up from the delta list, not a recovered file
+
+A reader past a table's durable delta list walked the epoch log from the list's newest entry. For a table nothing wrote
+for longer than the log keeps (24 hours) that walk was `aged_out`, and the reader was answered `list_behind_log`, a
+whole recovered file because of age, though no record was lost (the 2026-12-02 dev incident; build plan T10, owner's
+ruling 2026-12-04, option A). The writer's list round now records, per table, how far its walk of the log reached
+(`<root>/<table>/records/<incarnation>/reached.json`, beside the list's blocks), in rounds where the log's head moved
+past what it recorded: one small file a table, all in one worker job; nothing on a quiet database. A reader
+(`delta_file_ranges_at`, `delta_list_position`) trusts the list to that point and walks the log only after it. The
+writer records no point across a span whose records may have left the log unheard (its generation reads `:0` and the
+log's front passed the list's end), and a range the log let go after the point is still `list_behind_log`. The
+writer's own walk starts at the point too, so a quiet table written again after a day no longer gets a gap entry.
+
+**Changed:** nothing public. `delta_list_rounds_total` gains the outcome `reached`.
+
+**Consumers:** nothing to change; roll in any order. A list from an older writer has no point and reads as before;
+an older reader never opens the point, and the list's blocks are written as before. A table quiet past the log's
+retention when the new writer starts gets no point until its next commit (nothing vouches for the span before it).
+
 ### conversations: ConversationsCollection declares the default its v002 migration gives message_count
 
 `ConversationsCollection` declared `message_count` without the `DEFAULT 0` v002 adds it with, so a tier-parity check

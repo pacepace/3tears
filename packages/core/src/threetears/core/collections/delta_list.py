@@ -107,6 +107,32 @@ naming its owed keys file. While the log is still being restored from the reader
 (:data:`~threetears.core.collections.epoch_change.LOG_RESTORING`), never unknown. A mark older than ``covered_from``,
 another log's restore, or a log that names no lineage is ``incarnation``, final. Nothing is written for the bridge: the
 label is the log's own, read when asked, so a list written before this (or by an older writer) is read the same way.
+
+**How far the walk reached** (build plan T10; owner's ruling 2026-12-04, option A). The list holds a table's records,
+and a reader past its newest entry walks the log from that entry. For a QUIET table that entry is old: once the log's
+retention (24 hours) passes it, while other tables' records move the log on, the walk is ``aged_out`` and the reader
+was answered ``list_behind_log``, a whole recovered file because of age, though no record of the table was lost (the
+2026-12-02 dev incident). So the writer's list round, each round the log's head moved past what it recorded, records per
+table the token its walk vouches the list holds every record through, and the list position of its newest entry at or
+before it: ``<root>/<table>/records/<incarnation>/reached.json``, beside the blocks, read and written by name (key:
+table and incarnation; one small file, never a listing). A reader whose range runs past the list's end trusts the list
+to that point and walks the log only after it. No clock decides anything: the point is a fact of the walk.
+
+When the writer may record it (``DeltaFolds._advance_list``): the log's state is read, then the table's newest record
+(``EpochLogNewest.newest_epochs``, state first, so a record at or before the state's head is seen as the newest or
+before it). The list holds every record through the head when it holds the table's newest record the log holds; or,
+when the log holds none of the table, when the log's front, read after that, has not passed the list's own end (no
+record after it can have left the log unheard). Anything else records nothing (the writer down past the log's
+retention: a record may have gone unheard), and its reader is answered as before. It is written after the round's
+entries, so the entries it counts are on the volume before it.
+
+How a reader trusts it: only when its list position is at or before the newest entry the same read saw (or the reader's
+own position): a point naming entries this reader cannot see yet (a block not visible to it yet) is not trusted, and the
+range is read as if there were none. A range past the point that the log no longer holds is a real loss, answered
+``list_behind_log`` as before, never stretched.
+
+Rolling upgrade: a list with no point (an older writer's) reads exactly as before; an older reader never opens the
+point (it reads blocks by number and ``floor.json``), so the blocks it reads are byte for byte as before.
 """
 
 from __future__ import annotations
@@ -166,6 +192,9 @@ _BLOCK: Final = 128
 _FORMAT: Final = 1
 _RECORDS: Final = "records"
 _FLOOR: Final = "floor.json"
+#: how far the writer's walk reached (module docstring, "How far the walk reached"): not a number, so never a block's
+#: name, and a reader built before it never opens it
+_REACHED: Final = "reached.json"
 _SUFFIX: Final = ".json"
 _TABLE_NAME: Final = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
 _SAFE_NAME: Final = re.compile(r"^[A-Za-z0-9_.-]+$")
@@ -428,6 +457,73 @@ def _floor(directory: Path) -> int:
         return 0
 
 
+def _read_reach(directory: Path, incarnation: str) -> tuple[str, int] | None:
+    """how far the writer's walk reached in this list (module docstring, "How far the walk reached"): (the token the
+    list holds every record through, the list position of its newest entry at or before it); None when no writer
+    recorded one (an older writer, or none yet), or it names another incarnation. Read by key: one small file, by name
+    (``<root>/<table>/records/<incarnation>/reached.json``). Blocking."""
+    try:
+        body = json.loads((directory / _REACHED).read_bytes())
+    except FileNotFoundError:  # NOSILENT: no point recorded: the list is read as before
+        return None
+    if body.get("format") != _FORMAT:
+        raise DeltaListMismatchError(f"{directory / _REACHED}: not a reach of format {_FORMAT}")
+    token, position = str(body["reached"]), int(body["position"])
+    parsed = split_generation_token(token)
+    if parsed is None or parsed[0] != incarnation or position < 0:
+        raise DeltaListMismatchError(f"{directory / _REACHED}: {token!r} at {position} is no reach of {incarnation}")
+    return token, position
+
+
+def _trusted_reach(reach: tuple[str, int] | None, seen: int) -> str | None:
+    """the point a reader may trust the list to: the recorded one, when its position is at or before ``seen`` (the
+    newest entry the reader's own read saw, or its own position); None otherwise. Why: the writer records the point
+    after the entries it counts, but a reader on another pod may still see an older block (the open block is replaced
+    whole, by rename), and a point naming entries it cannot see would make it skip them."""
+    if reach is None or reach[1] > seen:
+        return None
+    return reach[0]
+
+
+def _record_reach_job(root: str, reaches: Sequence[tuple[str, str, str, int]]) -> tuple[tuple[str, int], ...]:
+    """record how far the writer's walk reached in each table's list (module docstring, "How far the walk reached"),
+    one small file a table, replaced whole (temporary name, flushed, renamed); the worker's job, one a list round for
+    every table it names. Blocking.
+
+    :param root: the delta files' root
+    :ptype root: str
+    :param reaches: each table's (table, incarnation, token the list holds every record through, list position of its
+        newest entry at or before it)
+    :ptype reaches: Sequence[tuple[str, str, str, int]]
+    :return: each table's bytes written, in the order given
+    :rtype: tuple[tuple[str, int], ...]
+    :raises ValueError: when a table is not a plain name
+    """
+    written: list[tuple[str, int]] = []
+    for table, incarnation, token, position in reaches:
+        body = {"format": _FORMAT, "reached": token, "position": int(position)}
+        data = json.dumps(body, sort_keys=True, separators=(",", ":")).encode()
+        directory = _list_dir(Path(root), table, incarnation)
+        directory.mkdir(parents=True, exist_ok=True)
+        atomic_write_sync(directory / _REACHED, data, mode=0o644)
+        written.append((table, len(data)))
+    return tuple(written)
+
+
+def _reach_job(root: str, table: str, incarnation: str) -> tuple[str, int] | None:
+    """:func:`_read_reach` in a worker: the writer's read of its own point when it first holds a list. Blocking."""
+    return _read_reach(_list_dir(Path(root), table, incarnation), incarnation)
+
+
+def _head_and_reach_job(
+    root: str, table: str, incarnation: str
+) -> tuple[tuple[int, str, str | None, int] | None, tuple[str, int] | None]:
+    """the list's newest entry (:func:`delta_list_head_job`) and its recorded reach (:func:`_read_reach`), in one job.
+    By name: the head's existence checks and one block, then one small file. Blocking."""
+    head = delta_list_head_job(root, table, incarnation)
+    return head, _read_reach(_list_dir(Path(root), table, incarnation), incarnation)
+
+
 def append_delta_list_job(
     root: str, table: str, incarnation: str, starts_after: str, entries: Sequence[Sequence[Any]]
 ) -> tuple[int, int]:
@@ -538,9 +634,10 @@ def _starts_after(base: Path, table: str, incarnation: str, floor: int) -> str |
 
 def _read_list_job(
     root: str, table: str, incarnation: str, after_token: str, after_position: int, upto: str
-) -> tuple[str, tuple[_Entry, ...], int, bool, str | None]:
+) -> tuple[str, tuple[_Entry, ...], int, bool, str | None, str | None]:
     """the table's entries after ``after_position`` up to the first whose token is past ``upto``; the worker's job
-    (blocking). Opens block ``(after_position + 1) // 128``, and the next while the one read was full.
+    (blocking). Opens block ``(after_position + 1) // 128``, and the next while the one read was full; where the list
+    ends before ``upto``, also reads how far the writer's walk reached (:func:`_read_reach`, one small file by name).
 
     :param root: the delta files' root
     :ptype root: str
@@ -554,36 +651,46 @@ def _read_list_job(
     :ptype after_position: int
     :param upto: the reader's copy position, a token
     :ptype upto: str
-    :return: (status, entries, blocks opened, whether the list ended before ``upto``, the gap's ``gap_after``).
-        Status ``ok``, ``no_list``, ``list_not_started`` (:func:`_no_list`), ``before_list``, ``thinned`` or
+    :return: (status, entries, blocks opened, whether the list ended before ``upto``, the gap's ``gap_after``, and
+        where the list ended before ``upto`` the token the reader may trust it to (:func:`_trusted_reach`), else
+        None). Status ``ok``, ``no_list``, ``list_not_started`` (:func:`_no_list`), ``before_list``, ``thinned`` or
         ``list_gap``
-    :rtype: tuple[str, tuple, int, bool, str | None]
+    :rtype: tuple[str, tuple, int, bool, str | None, str | None]
     :raises DeltaListMismatchError: when the list's entries disagree with the reader's position
     """
     base = Path(root)
+    directory = _list_dir(base, table, incarnation)
     high, mine = _seq(upto), _seq(after_token)
     block = (after_position + 1) // _BLOCK
     found: list[_Entry] = []
     opened = 0
     first = True
+    # the newest list position this read saw (an entry, or the reader's own): a recorded point past it is not trusted
+    seen = after_position
+
+    def ended() -> tuple[str, tuple[_Entry, ...], int, bool, str | None, str | None]:
+        # key: (table, incarnation); one small file, read only where the list ends before the reader's copy position
+        return "ok", tuple(found), opened, True, None, _trusted_reach(_read_reach(directory, incarnation), seen)
+
     while True:
         held = _read_block(_block_path(base, table, incarnation, block), block)
         opened += 1
         if held is None:
             if not first:
-                return "ok", tuple(found), opened, True, None
-            directory = _list_dir(base, table, incarnation)
+                return ended()
             if block < _floor(directory):
-                return "thinned", (), opened + 1, False, None
+                return "thinned", (), opened + 1, False, None, None
             if block == 0:
-                return _no_list(base, table), (), opened + 1, False, None
+                return _no_list(base, table), (), opened + 1, False, None, None
             # the reader's position is past the list's newest block: the list has not reached it yet
-            return "ok", (), opened + 1, True, None
+            opened += 1
+            return ended()
         entries, start = held
         if first and block == 0 and after_position == 0:
             if start is None or mine < _seq(start):
-                return "before_list", (), opened, False, None
+                return "before_list", (), opened, False, None, None
         for entry in entries:
+            seen = max(seen, int(entry[0]))
             if entry[0] == after_position and _seq(entry[1]) > mine:
                 raise DeltaListMismatchError(
                     f"{table}: position {after_position} is the record at {entry[1]}, past the reader's {after_token}"
@@ -597,14 +704,14 @@ def _read_list_job(
                 )
             if entry[11] is not None:
                 if _seq(entry[11]) >= high:
-                    return "ok", tuple(found), opened, False, None
-                return "list_gap", tuple(found), opened, False, entry[11]
+                    return "ok", tuple(found), opened, False, None, None
+                return "list_gap", tuple(found), opened, False, entry[11], None
             if _seq(entry[1]) > high:
-                return "ok", tuple(found), opened, False, None
+                return "ok", tuple(found), opened, False, None, None
             found.append(entry)
         first = False
         if not entries or entries[-1][0] < _block_last(block):
-            return "ok", tuple(found), opened, True, None
+            return ended()
         block += 1
 
 
@@ -757,7 +864,8 @@ async def _position_at(
     if parsed is None:
         raise ValueError(f"not a generation token: {token!r}")
     incarnation, seq = parsed
-    head = await _costed(workers, costs, delta_list_head_job, str(root), table, incarnation)
+    # key: (table, incarnation); the newest block by name, then the recorded reach, one small file by name
+    head, reach = await _costed(workers, costs, _head_and_reach_job, str(root), table, incarnation)
     # the head job opens one block: the newest, or the floor's, tried and found absent
     opened = 1
     if head is None:
@@ -781,7 +889,15 @@ async def _position_at(
         if floor > 0 and position < floor * _BLOCK:
             return DeltaListAt(None, "thinned", opened, tuple(costs))
         return DeltaListAt(DeltaListPosition(token=token, position=position), blocks_read=opened, costs=tuple(costs))
-    walk = await reader.changes_after(table, head_token, token)
+    # past the list's newest entry: the list holds every record through the writer's recorded reach, when this read can
+    # see its newest entry (_trusted_reach: its position is the head's), so the log is walked only after it
+    reached = _trusted_reach(reach, head_position)
+    start = reached if reached is not None and _seq(reached) > _seq(head_token) else head_token
+    if seq <= _seq(start):
+        return DeltaListAt(
+            DeltaListPosition(token=token, position=head_position), blocks_read=opened, costs=tuple(costs)
+        )
+    walk = await reader.changes_after(table, start, token)
     if not walk.complete:
         reason = "list_behind_log" if walk.reason == "aged_out" else walk.reason
         return DeltaListAt(None, reason, opened, tuple(costs))
@@ -1090,7 +1206,7 @@ async def _range_read(
         span = DeltaFileRange(table=table, after=after.token, upto=upto, outcome="complete")
         return DeltaListRange(span=span, reached=after, blocks_read=0)
     read = await _costed(workers, ran, _read_list_job, str(root), table, low[0], after.token, after.position, upto)
-    status, entries, opened, ended, gap_after = read
+    status, entries, opened, ended, gap_after, reached = read
     costs = tuple(ran)
     if bridged and status in ("no_list", LIST_NOT_STARTED):
         # the writer has not started the restored log's list yet: what it has not reached comes from the log, by key,
@@ -1105,6 +1221,11 @@ async def _range_read(
     position = entries[-1][0] if entries else after.position
     if ended:
         start = entries[-1][1] if entries else after.token
+        if reached is not None and _seq(reached) > _seq(start):
+            # the writer's walk vouched the list holds every record of the table through ``reached`` (module
+            # docstring, "How far the walk reached"): no record lies between the list's end and it, so the log is
+            # walked only after it (a quiet table's walk from its old last entry was aged_out: list_behind_log)
+            start = reached
         if _seq(start) < high[1]:
             walk = await reader.changes_after(table, start, upto)
             if not walk.complete:
