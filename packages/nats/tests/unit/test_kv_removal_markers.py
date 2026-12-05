@@ -103,7 +103,9 @@ class TestARemovalWithAMarkerLifetime:
         assert js.published[0]["headers"]["Nats-Expected-Last-Subject-Sequence"] == "0"
 
     async def test_the_fallback_names_the_streams_own_refusal(self, caplog: pytest.LogCaptureFixture) -> None:
-        js = _Js(APIError(code=400, err_code=10115, description="rollup not permitted"))
+        # what nats-server v2.12.6 answers a rollup on a stream without allow_rollup_hdrs (JSStreamRollupFailedErrF),
+        # as packages/nats/tests/integration/test_change_log_rollup_live.py pins against a real server
+        js = _Js(APIError(code=500, err_code=10111, description="rollup not permitted"))
         kv = MagicMock()
         kv.delete = AsyncMock(return_value=True)
 
@@ -113,7 +115,7 @@ class TestARemovalWithAMarkerLifetime:
         refusal = next(
             record.getMessage() for record in caplog.records if "lapsing purge marker" in record.getMessage()
         )
-        assert "10115" in refusal and "rollup not permitted" in refusal
+        assert "10111" in refusal and "rollup not permitted" in refusal
         assert "allow_msg_ttl" not in refusal
 
     async def test_a_lifetime_under_a_second_is_refused(self) -> None:

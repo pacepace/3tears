@@ -41,6 +41,7 @@ Why on the record: :mod:`threetears.core.collections.epoch_change`'s module docs
 from __future__ import annotations
 
 import asyncio
+import inspect
 import time
 from collections.abc import AsyncGenerator, AsyncIterable, AsyncIterator, Awaitable, Callable, Mapping, Sequence
 from contextlib import aclosing
@@ -77,6 +78,7 @@ from threetears.core.exceptions import (
 )
 from threetears.nats.capabilities import ChangeLogBinder
 from threetears.nats.change_log import ChangeLogEntry, ChangeLogLike, ChangeLogState
+import threetears.nats.errors as _nats_errors
 from threetears.nats.errors import KvBucketNotFoundError, KvError, KvFullError, KvReadRefusedError
 from threetears.observe import BuildOnce, get_logger
 from threetears.observe.metrics import counter, gauge
@@ -216,6 +218,55 @@ class EpochChangeRetention:
 
 #: what a source keeps unless told otherwise.
 _DEFAULT_EPOCH_CHANGE_RETENTION: Final = EpochChangeRetention()
+
+
+class _NoRollupRefusal(KvError):
+    """stands for ``KvRollupRefusedError`` beside a 3tears-nats without it; never raised.
+
+    Such a log's ``append`` takes no ``supersedes`` either, so no reset is ever published with the header there,
+    and nothing can be refused for it.
+    """
+
+
+#: the refusal of a superseding append on a log that does not permit rollups. Read by name because the 0.96.x
+#: patch line may pair this package with a 3tears-nats older than the error (added in 0.96.7).
+_ROLLUP_REFUSED: Final[type[KvError]] = getattr(_nats_errors, "KvRollupRefusedError", _NoRollupRefusal)
+
+#: the room at the top of the log that only a reset may use. An ordinary append is refused once the log holds more
+#: than ``max_bytes`` less this, so a full log still takes a reset, which then frees its table's older records
+#: (design-change-log-stays-under-its-bound section 3.3). Why 4 MiB: a reset record is at most 455 bytes (measured,
+#: every record of the live local log, 2026-12-05), so 4 MiB holds thousands of them; the rest is for appends other
+#: writers have in flight against an older fill, each at most 256 KiB (``_EPOCH_CHANGE_MAX_RECORD_BYTES`` in core's
+#: epoch_change.py): 16 of them. GUESS on 16 in flight: not measured. For scale, the restore that filled the local
+#: 64 MiB log (2026-12-05) was 37.0 MiB, its largest record 261,521 bytes.
+_RESET_RESERVE_BYTES: Final = 4 * 1024 * 1024
+
+#: the reserve's share of a smaller log at most: 1/16, which is exactly 4 MiB of the 64 MiB default, so a log declared
+#: small (a test's few KiB) keeps fifteen sixteenths of itself for ordinary appends
+_RESET_RESERVE_MAX_SHARE: Final = 16
+
+
+def _reset_reserve(max_bytes: int) -> int:
+    """the room at the top of a log of ``max_bytes`` only a reset may use.
+
+    :param max_bytes: the log's bound
+    :ptype max_bytes: int
+    :return: the reserve in bytes
+    :rtype: int
+    """
+    return min(_RESET_RESERVE_BYTES, max_bytes // _RESET_RESERVE_MAX_SHARE)
+
+
+def _appends_superseding(change_log: object) -> bool:
+    """whether ``change_log``'s ``append`` takes ``supersedes``: a 3tears-nats before 0.96.7 has none.
+
+    :param change_log: the bound log
+    :ptype change_log: object
+    :return: whether it takes it
+    :rtype: bool
+    """
+    append = getattr(change_log, "append", None)
+    return append is not None and "supersedes" in inspect.signature(append).parameters
 
 
 def generation_kv_key(table_name: str, tenant: str | None = None) -> str:
@@ -1287,14 +1338,17 @@ class EpochGenerationSource(_ChangeLogReading):
         if any(owner is None for owner, _ in bodies):
             _note_untenanted(table_name)
         state = self._declared or await self._declare()
+        # a reset voids every older record of its table (each follower already reloads on it), so it replaces them
+        # on the log and frees their room; nothing else does (design-change-log-stays-under-its-bound section 3.1)
+        supersedes = reason == "reset" and rows is None and not keys_unknown
         seq = 0
         for owner, body in bodies:
             try:
-                seq = await self._append(table_name, body, owner)
+                seq = await self._append(table_name, body, owner, supersedes=supersedes)
             except KvBucketNotFoundError:
                 state = await self._declare()
                 try:
-                    seq = await self._append(table_name, body, owner)
+                    seq = await self._append(table_name, body, owner, supersedes=supersedes)
                 except KvBucketNotFoundError as exc:
                     raise GenerationUnavailableError(
                         f"the epoch change log vanished as {table_name!r} advanced"
@@ -1343,8 +1397,12 @@ class EpochGenerationSource(_ChangeLogReading):
             raise L2LostError(f"the epoch change log went; {table_name!r}'s write does not commit") from exc
         return _token(state.incarnation, seq)
 
-    async def _append(self, table_name: str, body: bytes, tenant: str | None) -> int:
+    async def _append(self, table_name: str, body: bytes, tenant: str | None, *, supersedes: bool = False) -> int:
         """append one epoch's body under the table's key for ``tenant``, and say its sequence.
+
+        An ordinary append is refused, as a full log refuses it, once the log holds more than its bound less the
+        reset reserve (:data:`_RESET_RESERVE_BYTES`). A superseding one (a reset) may use the reserve, and replaces
+        its key's older records; a log that does not permit that yet takes it as a plain append.
 
         :param table_name: the table
         :ptype table_name: str
@@ -1352,13 +1410,32 @@ class EpochGenerationSource(_ChangeLogReading):
         :ptype body: bytes
         :param tenant: the tenant token; ``None`` for ``_all``
         :ptype tenant: str | None
+        :param supersedes: whether the record replaces its key's older records (a reset)
+        :ptype supersedes: bool
         :return: the sequence
         :rtype: int
         :raises KvBucketNotFoundError: when the log is absent
         :raises GenerationUnavailableError: when the log refused it or could not be reached
         """
+        key = generation_kv_key(table_name, tenant)
+        msg_id = str(uuid7())
+        change_log = self._log()
         try:
-            return await self._log().append(generation_kv_key(table_name, tenant), body, msg_id=str(uuid7()))
+            if not supersedes:
+                await self._refuse_inside_reserve()
+            elif _appends_superseding(change_log):
+                append: Callable[..., Awaitable[int]] = change_log.append
+                try:
+                    return await append(key, body, msg_id=msg_id, supersedes=True)
+                except _ROLLUP_REFUSED:
+                    # NOSILENT: a log whose owner has not permitted rollups yet (mid-deploy) takes the reset plainly,
+                    # as before; it then frees nothing
+                    log.info(
+                        "the epoch change log does not permit rollups yet, so a reset is appended plainly and frees "
+                        "none of its table's older records",
+                        extra={"extra_data": {"table": table_name}},
+                    )
+            return await change_log.append(key, body, msg_id=msg_id)
         except KvBucketNotFoundError:
             raise
         except KvError as exc:
@@ -1370,6 +1447,31 @@ class EpochGenerationSource(_ChangeLogReading):
                 extra={"extra_data": {"table": table_name, "error": str(exc), "full": full}},
             )
             raise GenerationUnavailableError(f"the epoch of {table_name!r} could not be appended: {exc}") from exc
+
+    async def _refuse_inside_reserve(self) -> None:
+        """refuse an ordinary append, as a full log does, while the log holds more than its bound less the reserve.
+
+        Judged on the state this source last read (after its last append), so it adds no read while there is room.
+        Inside the reserve the state is read again before refusing: room freed since (by age, or a reset) lets the
+        append through.
+
+        :return: None
+        :rtype: None
+        :raises KvFullError: when the log is inside the reserve
+        """
+        seen = self._declared
+        if seen is None or not seen.max_bytes or seen.bytes <= seen.max_bytes - _reset_reserve(seen.max_bytes):
+            return
+        fresh = await self._state()
+        if fresh is not None:
+            self._declared = fresh
+            seen = fresh
+        if seen.max_bytes and seen.bytes > seen.max_bytes - _reset_reserve(seen.max_bytes):
+            raise KvFullError(
+                f"change log {EPOCH_CHANGES_BUCKET} refused an append: maximum bytes exceeded less the "
+                f"{_reset_reserve(seen.max_bytes)} bytes kept for resets ({seen.bytes} of {seen.max_bytes} held)",
+                bucket=EPOCH_CHANGES_BUCKET,
+            )
 
     async def begin_restore(self, lost: str) -> str | None:
         """declare the log a restore of ``lost`` fills, before the notes are read, where the broker holds none.
@@ -1567,6 +1669,43 @@ class EpochGenerationSource(_ChangeLogReading):
         if entry is None:
             return None
         return read_logged_epoch_change(entry.value, _token(state.incarnation, seq))
+
+    async def raise_bound(self, *, rollups: bool) -> None:
+        """raise a live log's bound to the one this source declares, and with ``rollups`` permit superseding appends.
+
+        Why here: a log declared before its bound was raised keeps the bound it was created with (``declare`` keeps a
+        live log as it is), and only an in-place update of the stream moves it. That update needs the bound this
+        source was built with, which only the source holds, so the log's owner (the keeper) asks the source. The log
+        raises the bound and never lowers it, and turns rollups on and never off
+        (:meth:`threetears.nats.NatsChangeLog.raise_bound`). A log bound through a 3tears-nats older than that method
+        is left as it is, said at WARNING. What changed is logged at INFO.
+
+        :param rollups: whether to permit superseding appends on the log
+        :ptype rollups: bool
+        :return: None
+        :rtype: None
+        :raises GenerationUnavailableError: when the log is absent or cannot be read or updated
+        """
+        raise_log_bound: Callable[..., Awaitable[dict[str, tuple[Any, Any]]]] | None = getattr(
+            self._log(), "raise_bound", None
+        )
+        max_bytes = self._change_retention.max_bytes
+        if raise_log_bound is None:
+            log.warning(
+                "the epoch change log's client cannot update a live log in place, so its bound and rollups stay as "
+                "they are; a 3tears-nats with NatsChangeLog.raise_bound (0.96.7) updates them",
+                extra={"extra_data": {"max_bytes": max_bytes, "rollups": rollups}},
+            )
+            return
+        try:
+            changes = await raise_log_bound(max_bytes, rollups=rollups)
+        except KvError as exc:
+            raise GenerationUnavailableError(f"the epoch change log's bound could not be raised: {exc}") from exc
+        if changes:
+            log.info(
+                "the epoch change log was updated in place",
+                extra={"extra_data": {field: list(change) for field, change in changes.items()}},
+            )
 
     async def label_cleanup_floor(self, floor: int) -> ChangeLogState:
         """publish the restore window's cleanup floor F in the log's state, for its current incarnation: what a pod's
