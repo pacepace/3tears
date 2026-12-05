@@ -1,11 +1,11 @@
 """A restored change log holds one keys-unknown record a table changed, never its keys; and only its newest reset.
 
-Design: ``docs/design-change-log-stays-under-its-bound.md``, "How the log stays under its bound". A restore that named every version's
-key put 37.09 MiB of a 64 MiB log back at real size and the log later filled and froze a load. Now the keeper writes,
-per table, its newest reset since X (if any), its runs deleted since then, and ONE record of keys unknown whose
-``noted_between`` brackets what was written since then: from the instant of X (or of that reset) to the restore's read.
-No ``scopes``, no file, no row key. Whether anything was written comes from the scope epochs table (``changed_scopes``),
-never from reading the versions, so the restore's L3 work is the same whatever the rows changed.
+Design: ``docs/design-change-log-stays-under-its-bound.md``, "How the log stays under its bound". A restore that named
+every version's key put 37.09 MiB of a 64 MiB log back at real size and the log later filled and froze a load. Now the
+keeper writes, per table, its newest reset since X (if any), its runs deleted since then, and ONE record of keys unknown
+whose ``noted_between`` brackets what was written since then: from the instant of X (or of that reset) to the restore's
+read. No ``scopes``, no file, no row key. Whether anything was written comes from the scope epochs table
+(``changed_scopes``), never from reading the versions, so the restore's L3 work is the same whatever the rows changed.
 """
 
 from __future__ import annotations

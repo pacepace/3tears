@@ -3978,11 +3978,12 @@ class NatsChangeLog:
 
         With ``anchor`` (a key and its record) the log is created open only to that key's subject, the record is
         appended, and only then is the log opened to every key: no other record can be the log's first, whoever was
-        waiting to append (a writer's publish to any other key meanwhile finds no stream and is refused as absent, and
-        a consumer filtered on any other key is refused). WHY: a reset's rollup that removed a record landed before the anchor would move the
-        log's first sequence past a follower carried to the log's start. If opening fails after the record is in, the
-        log stays open only to that key (FACT: it holds the anchor, every other append is refused as absent): the next
-        ``declare`` with an anchor finds it so and finishes it, appending the record first if it is not there.
+        waiting to append (a writer's publish to any other key meanwhile finds no stream and is refused as absent, and a
+        consumer filtered on any other key is refused). WHY: a reset's rollup that removed a record landed before the
+        anchor would move the log's first sequence past a follower carried to the log's start. If opening fails after
+        the record is in, the log stays open only to that key (FACT: it holds the anchor, every other append is refused
+        as absent): the next ``declare`` with an anchor finds it so and finishes it, appending the record first if it is
+        not there.
 
         :param max_age: how long a record is kept
         :ptype max_age: timedelta

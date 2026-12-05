@@ -119,9 +119,10 @@ to the one the source declares (never lowering it) and with `rollups` permits su
 `NatsChangeLog.raise_bound`.
 
 **Consumers:** the change log's owner (the process running its keeper: the hub) needs
-`$JS.API.STREAM.UPDATE.KV_<ns>-epoch-changes` on the change-log stream, beside `STREAM.CREATE`; 3tears' own hub
-grant (`JsResource.kv(f"{ns}-epoch-changes", scope=None, writable=True)`) carries it. A refused update raises
-`ChangeLogUpdateRefusedError`, naming that subject and the state the log is left in. Rollups take effect once the keeper calls `raise_bound(rollups=True)`.
+`$JS.API.STREAM.UPDATE.KV_<ns>-epoch-changes` on the change-log stream, beside `STREAM.CREATE`; 3tears' own hub grant
+(`JsResource.kv(f"{ns}-epoch-changes", scope=None, writable=True)`) carries it. A refused update raises
+`ChangeLogUpdateRefusedError`, naming that subject and the state the log is left in. Rollups take effect once the keeper
+calls `raise_bound(rollups=True)`.
 
 ### nats: the change log can roll a key up, and its owner can raise its bound in place
 
@@ -139,9 +140,10 @@ off. The default `supersedes=False` changes nothing.
 refuses.
 
 **Consumers:** the change log's owner (the process running its keeper: the hub) needs
-`$JS.API.STREAM.UPDATE.KV_<ns>-epoch-changes` on the change-log stream, beside `STREAM.CREATE`; 3tears' own hub
-grant (`JsResource.kv(f"{ns}-epoch-changes", scope=None, writable=True)`) carries it. A refused update raises
-`ChangeLogUpdateRefusedError`, naming that subject and the state the log is left in. A caller that neither passes `supersedes` nor calls `raise_bound` has nothing to change.
+`$JS.API.STREAM.UPDATE.KV_<ns>-epoch-changes` on the change-log stream, beside `STREAM.CREATE`; 3tears' own hub grant
+(`JsResource.kv(f"{ns}-epoch-changes", scope=None, writable=True)`) carries it. A refused update raises
+`ChangeLogUpdateRefusedError`, naming that subject and the state the log is left in. A caller that neither passes
+`supersedes` nor calls `raise_bound` has nothing to change.
 
 ## v0.96.6 -- 2026-12-03
 

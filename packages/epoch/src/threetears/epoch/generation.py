@@ -226,13 +226,13 @@ class EpochChangeRetention:
 _DEFAULT_EPOCH_CHANGE_RETENTION: Final = EpochChangeRetention()
 
 
-#: the room at the top of the log that only a reset may use. An ordinary append is refused once the log holds more
-#: than ``max_bytes`` less this, so a full log still takes a reset, which then frees its table's older records
-#: (NATS stores a rollup first and purges after, so a log at its bound refuses a reset too). Why 4 MiB: a reset record is at most 455 bytes (measured,
-#: every record of the live local log, 2026-12-05), so 4 MiB holds thousands of them; the rest is for appends other
-#: writers have in flight against an older fill, each at most 256 KiB (``_EPOCH_CHANGE_MAX_RECORD_BYTES`` in core's
-#: epoch_change.py): 16 of them. GUESS on 16 in flight: not measured. For scale, the restore that filled the local
-#: 64 MiB log (2026-12-05) was 37.0 MiB, its largest record 261,521 bytes.
+#: the room at the top of the log that only a reset may use. An ordinary append is refused once the log holds more than
+#: ``max_bytes`` less this, so a full log still takes a reset, which then frees its table's older records (NATS stores a
+#: rollup first and purges after, so a log at its bound refuses a reset too). Why 4 MiB: a reset record is at most 455
+#: bytes (measured, every record of the live local log, 2026-12-05), so 4 MiB holds thousands of them; the rest is for
+#: appends other writers have in flight against an older fill, each at most 256 KiB (``_EPOCH_CHANGE_MAX_RECORD_BYTES``
+#: in core's epoch_change.py): 16 of them. GUESS on 16 in flight: not measured. For scale, the restore that filled the
+#: local 64 MiB log (2026-12-05) was 37.0 MiB, its largest record 261,521 bytes.
 _RESET_RESERVE_BYTES: Final = 4 * 1024 * 1024
 
 #: the reserve's share of a smaller log at most: 1/16, which is exactly 4 MiB of the 64 MiB default, so a log declared

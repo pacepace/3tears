@@ -34,13 +34,13 @@ where the broker holds none, and takes the one it finds otherwise.
 keeper first declares a new log under a NEW incarnation, marked as being restored from the lost one and continuing
 nothing yet, so a write waiting for the log appends at once. Then it reads the tables' changes from the oldest mark of
 the lost log (the window's anchor: it vouches for every record the lost log held), appends them (one record a table
-changed, keys unknown, never its keys: :class:`~threetears.core.collections.table_restore.ChangedTableRecords`), and only
-then labels the log as continuing the lost one from that mark's position (``covered_from``). Until the label a follower
-of the lost log is behind (``replaced``), never carried over to a partial log. A restore interrupted before its label (a failed
-append, a lost lease, a crash) is found by the next pass, whose newest mark still names the lost log, and done again in
-full into the same log, under fresh append ids. Once labelled, a follower whose mark is at or past ``covered_from``
-carries it to the new log's start and walks every record in it; an older one is behind (``record_lost``) until it
-restarts. The keeper then marks the new log, and knows it.
+changed, keys unknown, never its keys: :class:`~threetears.core.collections.table_restore.ChangedTableRecords`), and
+only then labels the log as continuing the lost one from that mark's position (``covered_from``). Until the label a
+follower of the lost log is behind (``replaced``), never carried over to a partial log. A restore interrupted before its
+label (a failed append, a lost lease, a crash) is found by the next pass, whose newest mark still names the lost log,
+and done again in full into the same log, under fresh append ids. Once labelled, a follower whose mark is at or past
+``covered_from`` carries it to the new log's start and walks every record in it; an older one is behind
+(``record_lost``) until it restarts. The keeper then marks the new log, and knows it.
 
 **A restore too big for the log.** Before it appends anything, the keeper sizes the tables' changes from the anchor
 against the restore budget (:data:`~threetears.core.collections.change_notes.RESTORE_BUDGET_RATIO` of the log's
@@ -75,16 +75,16 @@ never by sequence (2026-11-24: that read's subject rides in its request body, wh
 checks and reports. It skips the log's anchors, and a sequence the log no longer holds (aged out, or removed by a
 reset's rollup: ``epoch_at`` answers None for it).
 
-**Anchors** (docs/design-change-log-stays-under-its-bound.md, "How the log stays under its bound"). A reset record replaces its table's older records
-(``Nats-Rollup: sub``); where that table held the log's oldest record, the log's first sequence would jump forward and
-every follower of any other table whose mark is older would be judged ``aged_out`` (``changes_after``,
-``quiet_after``): a false recovery. So the log's owner appends an anchor, a keys-unknown record of
+**Anchors** (docs/design-change-log-stays-under-its-bound.md, "How the log stays under its bound"). A reset record
+replaces its table's older records (``Nats-Rollup: sub``); where that table held the log's oldest record, the log's
+first sequence would jump forward and every follower of any other table whose mark is older would be judged ``aged_out``
+(``changes_after``, ``quiet_after``): a false recovery. So the log's owner appends an anchor, a keys-unknown record of
 :data:`~threetears.core.collections.epoch_change.LOG_ANCHOR_TABLE` on ``_all``, a key no reset ever names: when it
 declares the log, when it declares a lost log's restore (before any restored record), at a process's first pass as the
-log's keeper, and every quiet-pass interval (:func:`~threetears.core.collections.epoch_change.quiet_pass_interval`: 4 per
-retention, 6 h at 24 h). The first sequence then moves only by age, past an anchor at most one interval newer than the
-retention. An anchor names ``s_min`` = X of the keeper's newest mark (of a restore: of the lost log's oldest mark, the
-lowest X it could read from), so the cleanup floor F stays defined while an anchor is the oldest record. 4 records a
+log's keeper, and every quiet-pass interval (:func:`~threetears.core.collections.epoch_change.quiet_pass_interval`: 4
+per retention, 6 h at 24 h). The first sequence then moves only by age, past an anchor at most one interval newer than
+the retention. An anchor names ``s_min`` = X of the keeper's newest mark (of a restore: of the lost log's oldest mark,
+the lowest X it could read from), so the cleanup floor F stays defined while an anchor is the oldest record. 4 records a
 day, ~500 bytes each; no L3.
 
 **The bound raised, rollups on.** After each lease claim, once this process has an anchor in the log, the owner asks
@@ -828,8 +828,8 @@ class LogKeeper:
 
     async def _raise_bound(self, state: ChangeLogState) -> None:
         """once per lease claim and per log, after this process's anchor is in it: ask the source to raise its log's
-        ``max_bytes`` to the bound it declares (never lowering it) and turn rollups on (module docstring). A failed raise
-        is said at ERROR and tried again after the next anchor.
+        ``max_bytes`` to the bound it declares (never lowering it) and turn rollups on (module docstring). A failed
+        raise is said at ERROR and tried again after the next anchor.
 
         :param state: the log, as this pass read it
         :ptype state: ChangeLogState

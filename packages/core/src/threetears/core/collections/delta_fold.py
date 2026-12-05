@@ -1651,7 +1651,8 @@ class DeltaFolds:
             extra={"extra_data": {"table": table, "why": why, "detail": detail}},
         )
         held = self._recover.get(table)
-        # a recovery already owed for a restored record keeps its walk start: the recovery still vouches past that record
+        # a recovery already owed for a restored record keeps its walk start: the recovery still vouches past that
+        # record
         start = restored_from if restored_from is not None or held is None else held.restored_from
         self._recover = with_entry(self._recover, table, _OwedRecovery(why, start))
         self._recheck = True
@@ -2542,11 +2543,12 @@ class DeltaFolds:
         no file that is neither (a lost write's, a broker's) keeps today's reading: the full is never moved past it,
         and no recovery is owed for a restored record beside it (the guard below).
 
-        WHY: a copy hearing a restored record reads nothing from L3, so no pod pays bracket-sized L3 reads for one fault;
-        it waits for the writer's full at or past it, and asks for it once (:meth:`full_owed`, which runs this pass).
-        The writer never hears the log's records while it runs: this walk is how the record reaches it. It may vouch
-        for the restored window from its delta files alone ONLY because every committed row of a delta-file table has
-        its delta file saved before its commit (decision 11), or arrived by a reset; :meth:`_recover_table` says so too.
+        WHY: a copy hearing a restored record reads nothing from L3, so no pod pays bracket-sized L3 reads for one
+        fault; it waits for the writer's full at or past it, and asks for it once (:meth:`full_owed`, which runs this
+        pass). The writer never hears the log's records while it runs: this walk is how the record reaches it. It may
+        vouch for the restored window from its delta files alone ONLY because every committed row of a delta-file table
+        has its delta file saved before its commit (decision 11), or arrived by a reset; :meth:`_recover_table` says so
+        too.
 
         :param changes: the epoch log
         :ptype changes: EpochChangeReader
