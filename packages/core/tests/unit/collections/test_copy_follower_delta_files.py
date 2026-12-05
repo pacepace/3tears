@@ -123,6 +123,10 @@ _COLUMNS = (
 )
 _NAMES = tuple(column.name for column in _COLUMNS)
 _TYPES = rail_arrow_types(_COLUMNS)
+#: the table with its rows' L3 row epoch (``ddl/row_epoch.EPOCH_COLUMN``), held by the copy, as every reports
+#: delta-file table's rows carry it: what a copy compares a file row with its held row by (2026-12-05)
+_STAMPED_COLUMNS = (*_COLUMNS, Column(name="epoch", column_type=BIGINT_TYPE))
+_STAMPED_TYPES = rail_arrow_types(_STAMPED_COLUMNS)
 
 #: when the warm's rows were first inserted: the date_created an upsert of them keeps
 _BORN = datetime(2026, 11, 3, 21, 45, tzinfo=UTC)
@@ -148,7 +152,7 @@ def _volume(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     return tmp_path
 
 
-def _metadata() -> MetaData:
+def _metadata(*, stamped: bool = False) -> MetaData:
     metadata = MetaData()
     Table(
         _TABLE,
@@ -158,6 +162,7 @@ def _metadata() -> MetaData:
         SaColumn("votes", BigInteger),
         SaColumn("note", String(32)),
         SaColumn("date_created", DateTime(timezone=True)),
+        *([SaColumn("epoch", BigInteger)] if stamped else []),
         info={L1_EVICTION_INFO: TEST_L1_TABLE},
     )
     return metadata
@@ -171,13 +176,15 @@ def _dict_rows(result: Any) -> list[dict[str, Any]]:
 class _L3:
     """L3 as a DuckDB answering ``fetch``; counts every statement that reads the table."""
 
-    def __init__(self) -> None:
+    def __init__(self, *, stamped: bool = False) -> None:
         self.db = duckdb.connect(":memory:")
         _OPENED.append(self.db.close)
         self.db.execute("SET TimeZone = 'UTC'")
+        # stamped: each row's row epoch, the rows a test puts in at epoch 1 unless it sets one
+        epoch = "epoch BIGINT DEFAULT 1, " if stamped else ""
         self.db.execute(
             f"CREATE TABLE {_TABLE} (state VARCHAR, geo_id BIGINT, votes BIGINT, note VARCHAR, "
-            "date_created TIMESTAMPTZ, PRIMARY KEY (state, geo_id))"
+            f"date_created TIMESTAMPTZ, {epoch}PRIMARY KEY (state, geo_id))"
         )
         self.statements = 0
 
@@ -203,7 +210,7 @@ class _L3:
         self.db.register("_put", put)
         try:
             self.db.execute(
-                f"INSERT OR REPLACE INTO {_TABLE} SELECT {', '.join(_NAMES)} FROM _put "  # noqa: S608
+                f"INSERT OR REPLACE INTO {_TABLE} ({', '.join(_NAMES)}) SELECT {', '.join(_NAMES)} FROM _put "  # noqa: S608
                 "QUALIFY row_number() OVER (PARTITION BY state, geo_id ORDER BY at__ DESC) = 1"
             )
         finally:
@@ -372,11 +379,12 @@ def _world(
     fulls: Any = None,
     page_size: int = 50,
     workers: ProcessWorkers | None = None,
+    stamped: bool = False,
 ) -> tuple[_L3, _Log, _Scopes, DuckDBBackend, CopyFollower]:
-    l3, log, lock = _L3(), _Log(), _Scopes()
+    l3, log, lock = _L3(stamped=stamped), _Log(), _Scopes()
     backend = DuckDBBackend()
     _OPENED.append(backend.reset)
-    backend.initialize(_metadata())
+    backend.initialize(_metadata(stamped=stamped))
     registry = CollectionRegistry() if registry is None else registry
     registry.follow_generation(_TABLE)
     registry.set_noted_keys_reader(notes)
@@ -384,7 +392,15 @@ def _world(
     published = PublishedCopy(backend, rules={_TABLE: PartRule(_TABLE, key)})
     follower = CopyFollower(
         registry,
-        [FollowedTable(name=_TABLE, key=key, columns=_COLUMNS, scope=("state", "state:"), delta_files=delta_files)],
+        [
+            FollowedTable(
+                name=_TABLE,
+                key=key,
+                columns=_STAMPED_COLUMNS if stamped else _COLUMNS,
+                scope=("state", "state:"),
+                delta_files=delta_files,
+            )
+        ],
         published,
         l3,
         settled=lock.settled,
@@ -466,9 +482,9 @@ def _votes_plus_one(count: int) -> Any:
     )
 
 
-def _save(volume: Path, write: str, *parts: tuple[str, Any, Any]) -> str:
+def _save(volume: Path, write: str, *parts: tuple[str, Any, Any], types: Mapping[str, Any] = _TYPES) -> str:
     """save a commit's delta file, as the writer does before its commit; its name, as the record names it."""
-    delta = TableDelta(name=_TABLE, types=_TYPES, key=_KEY)
+    delta = TableDelta(name=_TABLE, types=types, key=_KEY)
     for kind, part, written in parts:
         if kind == "rows":
             delta.rows(part, written)
@@ -2579,15 +2595,17 @@ async def test_two_commits_of_one_key_appended_out_of_row_epoch_order_leave_the_
     at a higher one, so L3 holds w2's row; w2's record lands first and w1's lands after it (w1's advance failed or ran
     out of the commit's time and the writer ledger's backstop made it again later: hub proxy.py _hand_over_unreached,
     write_ledger.repair_pending). The copy applies w1's file last and holds w1's row, and nothing says it is behind."""
-    world = _world()
+    world = _world(stamped=True)
     l3, log, lock, backend, follower = world
     await _warmed(world)
-    every = list(_NAMES)
-    older, newer = _row("VA", 1, 11, "w1 at row epoch 12"), _row("VA", 1, 22, "w2 at row epoch 20")
-    first = _save(_volume, "w1", ("rows", [older], every))
-    second = _save(_volume, "w2", ("rows", [newer], every))
+    every = [*_NAMES, "epoch"]
+    # each file row carries its L3 row epoch, as every reports delta-file table's rows do: 12 for w1, 20 for w2
+    older = {**_row("VA", 1, 11, "w1 at row epoch 12"), "epoch": 12}
+    newer = {**_row("VA", 1, 22, "w2 at row epoch 20"), "epoch": 20}
+    first = _save(_volume, "w1", ("rows", [older], every), types=_STAMPED_TYPES)
+    second = _save(_volume, "w2", ("rows", [newer], every), types=_STAMPED_TYPES)
     # L3: newest row epoch wins, whatever the commit or append order: w2's version is the one a read finds
-    l3.update(("VA", 1), votes=22, note="w2 at row epoch 20")
+    l3.update(("VA", 1), votes=22, note="w2 at row epoch 20", epoch=20)
     # the log: w2's record appended first, w1's after it
     log.commit([("VA", 1)], delta_file=second)
     log.commit([("VA", 1)], delta_file=first)
