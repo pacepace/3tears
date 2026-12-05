@@ -1318,6 +1318,38 @@ class TestAChangeCostsItsOwnRowsAtAMillion:
             await backend.close()
 
     @pytest.mark.parametrize("rule", [_BY_ITEM, _ORDINARY], ids=["located", "with-its-scope"])
+    async def test_five_flagged_keys_compare_at_most_five_held_epochs(
+        self, store: SharedArrowStore, million_items: pa.Table, rule: PartRule
+    ) -> None:
+        """Flips if the newer-row compare (``apply(keep_newer=True)``) reads held rows beyond the epoch at each
+        replaced written row's place, searches again, or turns the older row's key away by deleting it. The five rows'
+        change at 1,000,000 rows, every held row at epoch 20, the first written row at 12: one turned away, the held
+        row kept, and the same bounds as the five rows' unflagged."""
+        schema = _ITEMS.append(pa.field("epoch", pa.int64()))
+        backend = await _backend(store, ("items", schema, rule))
+        try:
+            held_rows = million_items.append_column("epoch", pa.array(np.full(_MILLION, 20), pa.int64()))
+            await backend.apply([ChangePage(ROWS, "items", held_rows)], whole={"items"})
+            change = _five(rule).append_column("epoch", pa.array([12, 25, 20, 1, 1], pa.int64()))
+            applied = await backend.apply([ChangePage(ROWS, "items", change)], keep_newer=True)
+            width = len(rule.key)
+            # one gather and one compare a written row replacing a held row in its part: at most the change's rows
+            assert 0 < applied.compared <= change.num_rows, applied.compared
+            assert applied.turned_away == 1
+            assert 0 < applied.ordered <= 2 * change.num_rows * (_log(_PER) + 4) * width, applied.ordered
+            assert applied.matched <= 2 * change.num_rows * (_log(_PER) + 2) * width, applied.matched
+            assert (applied.matched > 0) == (rule.locator is not None), applied.matched
+            assert applied.stamped <= change.num_rows * len(schema), applied.stamped
+            current = store.current
+            assert current is not None
+            kept = keyed_version_rows(store.root, current.name, rule, change.slice(0, 1).select(list(rule.key)))
+            assert kept.rows["n"].to_pylist() == [million_items["n"][7].as_py()]
+            assert kept.rows["epoch"].to_pylist() == [20]
+            assert _version_rows(store, "items", schema).num_rows == _MILLION + (1 if rule.locator is not None else 2)
+        finally:
+            await backend.close()
+
+    @pytest.mark.parametrize("rule", [_BY_ITEM, _ORDINARY], ids=["located", "with-its-scope"])
     async def test_a_hundred_thousand_new_keys_compare_less_than_the_whole_copy_holds(
         self, store: SharedArrowStore, million_items: pa.Table, new_items: pa.Table, rule: PartRule
     ) -> None:
@@ -1389,5 +1421,192 @@ class TestATableKeptAcrossScopesCostsItsPartNotTheCopy:
             assert applied.parts == {"items": {"P17": True}, copy_hooks.COUNTS: {WHOLE_PART: True}}
             counts = _version_rows(store, copy_hooks.COUNTS, copy_hooks.COUNTS_SCHEMA)
             assert counts.num_rows == 357
+        finally:
+            await backend.close()
+
+
+#: items carrying the row epoch a writer stamped them with (null for a row with none)
+_EPOCHED = copy_hooks.HEARD_SCHEMA
+_BY_SCOPE = PartRule("items", ("scope", "item"), scope_column="scope")
+
+
+def _epoched(scope: str, items: Sequence[int], ns: Sequence[int], epochs: Sequence[int | None]) -> pa.Table:
+    return pa.table(
+        {
+            "scope": pa.array([scope] * len(items), pa.string()),
+            "item": pa.array(items, pa.int64()),
+            "n": pa.array(ns, pa.int64()),
+            "epoch": pa.array(epochs, pa.int64()),
+        },
+        schema=_EPOCHED,
+    )
+
+
+def _held_epoched() -> pa.Table:
+    """P00 items 0..9 at epoch 20 (item 8 with none), P01 items 100..104 at epoch 20; each item's ``n`` its own."""
+    p00 = _epoched("P00", list(range(10)), list(range(10)), [20] * 8 + [None, 20])
+    p01 = _epoched("P01", list(range(100, 105)), list(range(100, 105)), [20] * 5)
+    return pa.concat_tables([p00, p01])
+
+
+#: the change every case below writes into P00: item 1 at 12 under the held 20 (turned away when flagged); item 2 at
+#: 20 (equal: applies); item 3 at 25 (applies); item 8 at 5 over a held row with no epoch (applies); item 4 with no
+#: epoch (applies)
+_CHANGE = _epoched("P00", [1, 2, 3, 8, 4], [-1, -2, -3, -8, -4], [12, 20, 25, 5, None])
+
+
+async def _heard_backend(store: SharedArrowStore, rule: PartRule = _BY_SCOPE, schema: pa.Schema = _EPOCHED) -> Any:
+    return await _backend(
+        store,
+        ("items", schema, rule),
+        (copy_hooks.HEARD, copy_hooks.HEARD_SCHEMA, PartRule(copy_hooks.HEARD, ("scope", "item"))),
+        (copy_hooks.HEARD_TOUCHED, copy_hooks.HEARD_TOUCHED_SCHEMA, PartRule(copy_hooks.HEARD_TOUCHED, ("scope",))),
+        hooks=copy_hooks.HeardRows(),
+        preload=(copy_hooks.__name__,),
+    )
+
+
+def _by_item(rows: pa.Table) -> dict[tuple[str, int], tuple[int, int | None]]:
+    """each row's (n, epoch) by its (scope, item): a handful of rows, read in the test alone."""
+    return {
+        (scope, item): (n, epoch)
+        for scope, item, n, epoch in zip(
+            rows["scope"].to_pylist(),
+            rows["item"].to_pylist(),
+            rows["n"].to_pylist(),
+            rows["epoch"].to_pylist(),
+            strict=True,
+        )
+    }
+
+
+def _heard(store: SharedArrowStore) -> set[tuple[str, int]]:
+    rows = _version_rows(store, copy_hooks.HEARD, copy_hooks.HEARD_SCHEMA)
+    return set(zip(rows["scope"].to_pylist(), rows["item"].to_pylist(), strict=True))
+
+
+def _touched(store: SharedArrowStore) -> list[str]:
+    return sorted(_version_rows(store, copy_hooks.HEARD_TOUCHED, copy_hooks.HEARD_TOUCHED_SCHEMA)["scope"].to_pylist())
+
+
+def _expected_after(change: pa.Table, turned: Sequence[tuple[str, int]] = ()) -> dict[tuple[str, int], Any]:
+    expected = _by_item(_held_epoched())
+    for key, value in _by_item(change).items():
+        if key not in turned:
+            expected[key] = value
+    return expected
+
+
+class TestTheCopyKeepsTheNewerRow:
+    """Flagged (``apply(keep_newer=True)``, the copy follower's delta-file passes once wired), a written row whose
+    ``epoch`` is below the held row's of its key (both known) is turned away: the copy keeps the held row, and the
+    hooks never hear the row that did not land. Equal applies; a null on either side, or no ``epoch`` column, applies
+    as before. Unflagged, every change applies as it always did. The same rule holds on the keyed splice, on a held
+    part rewritten by its join (a part not saying it is in key order) and on a table cut afresh (its rule changed)."""
+
+    async def test_a_flagged_row_below_the_held_epoch_is_turned_away_and_unheard(self, store: SharedArrowStore) -> None:
+        """Flips if the older row lands, its key is deleted instead of kept, the hooks hear it, or an equal, newer or
+        epoch-less row is turned away."""
+        backend = await _heard_backend(store)
+        try:
+            await backend.apply([ChangePage(ROWS, "items", _held_epoched())], whole={"items"})
+            applied = await backend.apply([ChangePage(ROWS, "items", _CHANGE)], keep_newer=True)
+            assert (applied.compared, applied.turned_away) == (5, 1)
+            # the rows upserted: the four that landed, and the hooks' four heard rows and one touched scope
+            assert applied.rows == 4 + 4 + 1
+            assert _by_item(_version_rows(store, "items", _EPOCHED)) == _expected_after(_CHANGE, [("P00", 1)])
+            assert _heard(store) == {("P00", 2), ("P00", 3), ("P00", 8), ("P00", 4)}
+            assert _touched(store) == ["P00"]
+        finally:
+            await backend.close()
+
+    async def test_unflagged_the_older_row_applies_as_before(self, store: SharedArrowStore) -> None:
+        """Flips if the default compares anything: every caller but the follower's delta-file passes is unchanged."""
+        backend = await _heard_backend(store)
+        try:
+            await backend.apply([ChangePage(ROWS, "items", _held_epoched())], whole={"items"})
+            applied = await backend.apply([ChangePage(ROWS, "items", _CHANGE)])
+            assert (applied.compared, applied.turned_away) == (0, 0)
+            assert _by_item(_version_rows(store, "items", _EPOCHED)) == _expected_after(_CHANGE)
+            assert _heard(store) == {("P00", item) for item in (1, 2, 3, 8, 4)}
+        finally:
+            await backend.close()
+
+    async def test_a_table_without_epoch_applies_as_before_when_flagged(self, store: SharedArrowStore) -> None:
+        """Flips if a copy holding no ``epoch`` column compares or turns away anything."""
+        backend = await _heard_backend(store, schema=_ITEMS)
+        try:
+            await backend.apply([ChangePage(ROWS, "items", _held_epoched().drop_columns(["epoch"]))], whole={"items"})
+            applied = await backend.apply([ChangePage(ROWS, "items", _CHANGE.drop_columns(["epoch"]))], keep_newer=True)
+            assert (applied.compared, applied.turned_away) == (0, 0)
+            rows = _version_rows(store, "items", _ITEMS)
+            assert rows.filter(pc.equal(rows["item"], 1))["n"].to_pylist() == [-1]
+            assert _heard(store) == {("P00", item) for item in (1, 2, 3, 8, 4)}
+        finally:
+            await backend.close()
+
+    async def test_the_same_rule_on_a_held_part_rewritten_by_its_join(self, store: SharedArrowStore) -> None:
+        """Flips if the fallback for a part not saying it is in key order (``_part_rows``) lets the older row land,
+        deletes its key, or reports it to the hooks."""
+        backend = await _heard_backend(store)
+        try:
+            await backend.apply([ChangePage(ROWS, "items", _held_epoched())], whole={"items"})
+            current = store.current
+            assert current is not None
+            unordered = _unordered(_held(held_parts(store.root, current.name, "items")["P00"]), 3)
+            store.publish("old-1", {"items": Parts(_EPOCHED, {"P00": unordered})}, base=current.name)
+            applied = await backend.apply([ChangePage(ROWS, "items", _CHANGE)], keep_newer=True)
+            # the fallback's join hashes the held part whole (its rows, ``matched``); the splice searches by key
+            assert applied.matched == unordered.num_rows, "the change did not take the fallback path"
+            assert (applied.compared, applied.turned_away) == (5, 1)
+            assert _by_item(_version_rows(store, "items", _EPOCHED)) == _expected_after(_CHANGE, [("P00", 1)])
+            assert _heard(store) == {("P00", 2), ("P00", 3), ("P00", 8), ("P00", 4)}
+        finally:
+            await backend.close()
+
+    async def test_the_same_rule_on_a_table_cut_afresh(self, store: SharedArrowStore) -> None:
+        """Flips if a table re-cut to a new rule as the change lands (``afresh``) lets the older row land, deletes its
+        key, or reports it to the hooks."""
+        backend = await _heard_backend(store)
+        try:
+            await backend.apply([ChangePage(ROWS, "items", _held_epoched())], whole={"items"})
+            backend.use_rules({**backend.rules, "items": PartRule("items", ("scope", "item"))})
+            applied = await backend.apply([ChangePage(ROWS, "items", _CHANGE)], keep_newer=True)
+            assert applied.parts["items"].get(WHOLE_PART) is True, applied.parts
+            assert (applied.compared, applied.turned_away) == (5, 1)
+            assert _by_item(_version_rows(store, "items", _EPOCHED)) == _expected_after(_CHANGE, [("P00", 1)])
+            assert _heard(store) == {("P00", 2), ("P00", 3), ("P00", 8), ("P00", 4)}
+        finally:
+            await backend.close()
+
+    async def test_a_mixed_change_ends_exactly_right_and_the_hooks_hear_exactly_what_landed(
+        self, store: SharedArrowStore
+    ) -> None:
+        """Flips if a turned-away row's key is lost or rewritten, its part (P01, whose every written row is turned
+        away) is rewritten or reported touched, a new key or a delete beside them goes missing, or the hooks hear a
+        row that did not land."""
+        backend = await _heard_backend(store)
+        try:
+            await backend.apply([ChangePage(ROWS, "items", _held_epoched())], whole={"items"})
+            before = _files(store, "items")
+            change = pa.concat_tables(
+                [
+                    _epoched("P00", [1, 2, 50], [-1, -2, -50], [12, 25, 1]),
+                    _epoched("P01", [101], [-101], [10]),
+                    _epoched("P02", [200], [-200], [3]),
+                ]
+            )
+            deleted = _epoched("P00", [5], [0], [None]).select(["scope", "item"])
+            applied = await backend.apply(
+                [ChangePage(ROWS, "items", change), ChangePage(KEYS, "items", deleted)], keep_newer=True
+            )
+            assert (applied.compared, applied.turned_away) == (3, 2)
+            expected = _expected_after(change, [("P00", 1), ("P01", 101)])
+            del expected[("P00", 5)]
+            assert _by_item(_version_rows(store, "items", _EPOCHED)) == expected
+            assert "P01" not in applied.parts["items"], applied.parts
+            assert _files(store, "items")["P01"] == before["P01"]
+            assert _heard(store) == {("P00", 2), ("P00", 50), ("P02", 200)}
+            assert _touched(store) == ["P00", "P02"]
         finally:
             await backend.close()

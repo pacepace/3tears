@@ -6,6 +6,25 @@ packages (bumped in lock-step).
 
 ## Unreleased
 
+### core: the shared copy's apply can keep the newer row (flag, no caller yet)
+
+`SharedCopyBackend.apply(..., keep_newer=True)` turns away a written row whose `epoch` is below the held row's of its
+key, both known: the copy keeps the held row, and the hooks never hear the written row (it is left out of
+`AppliedTables.rows`, the scopes touched, the locator and the rows counted). Equal applies; a null on either side, or a
+table or part with no `epoch` column, applies as before. The compare runs in the apply worker: on the keyed splice it
+gathers the held epoch at each replaced row's place (one 8-byte value and one compare a written row, no extra search);
+on a part rewritten by its join (not saying it is in key order) and on a table cut afresh, among the held rows the join
+already found. Only when a row is turned away are the rows filtered and the part spliced again. The hooks' derived
+pages are never compared.
+
+The flag is off by default and no caller sets it yet, so every change applies exactly as before; the copy follower's
+delta-file passes will set it (reports `design-delta-save-overlaps-the-copy.md`, the fast path's order 3).
+
+**Not covered:** a key a located table's change moves to another scope's part (its held row in another part) applies
+as before, uncompared.
+
+**Added:** `Applied.compared` (written rows compared with their held row's epoch) and `Applied.turned_away`.
+
 ### core: readers keep the newer row against stamped deletes and clears, within one pass
 
 The shared apply (`HeldDeltaRows`, used by the copy's merge and by `fold_delta_tables`) now reads the stamps of a
