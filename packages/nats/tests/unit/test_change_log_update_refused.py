@@ -133,3 +133,17 @@ async def test_an_update_that_only_timed_out_is_an_ordinary_failure() -> None:
         await client.change_log(_LOG).raise_bound(4096, rollups=True)
     assert not isinstance(failed.value, ChangeLogUpdateRefusedError)
     assert "keeps its bound and takes no rollups" in str(failed.value)
+
+
+async def test_a_log_whose_stream_covers_only_its_anchor_is_not_open_to_writers() -> None:
+    """Flips if ``state`` says a log is open to writers while its stream takes only the anchor's subject (a write
+    waiting for the restore would then append, and be refused), or says a log opened to every key is still closed."""
+    anchored = _UpdateUnanswered(subjects=[f"$KV.{_BUCKET}.{_ANCHOR_KEY}"], max_bytes=4096)
+    client, anchored.on_error = await _client_over(anchored)
+    state = await client.change_log(_LOG).state()
+    assert state is not None and not state.open_to_writers, state
+
+    opened = _UpdateUnanswered(subjects=[f"$KV.{_BUCKET}.>"], max_bytes=4096)
+    client, opened.on_error = await _client_over(opened)
+    state = await client.change_log(_LOG).state()
+    assert state is not None and state.open_to_writers, state

@@ -13,6 +13,7 @@ live check is ``packages/core/tests/integration/test_log_keeper_anchors_live.py`
 
 from __future__ import annotations
 
+import asyncio
 import logging
 from datetime import UTC, datetime, timedelta
 from typing import Any
@@ -279,3 +280,30 @@ async def test_a_log_whose_opening_failed_holds_its_anchor_refuses_writes_and_th
     token = await source.advance_with_change(_TABLE, [ChangedRow(ids=["after"])])
     held = await log.records_after(f"_all.{_TABLE}.e", 0, int(token.rpartition(":")[2]))
     assert [f"{done.adopted}:{entry.seq}" for entry in held] == [token], "only the write after the opening"
+
+
+async def test_a_write_waiting_for_a_log_open_only_to_its_anchor_lands_once_the_keeper_opens_it() -> None:
+    """Flips if a writer waiting for the keeper takes a log that holds only its anchor as put back: the log is present
+    but still refuses every key but the anchor's, so such a write must keep waiting until the keeper's next pass opens
+    it, then land in the opened log."""
+    bus = FakeNatsClient()
+    source = EpochGenerationSource(bus, restored_from_l3=True, restore_wait=timedelta(seconds=5))
+    keeper = _keeper(_Pool("none", datetime.now(UTC), []), source)
+    log = bus.change_log(EPOCH_CHANGES_BUCKET)
+    log.refuse_open = KvError("the opening refused, as the real log raises it")
+    with pytest.raises(GenerationUnavailableError):
+        await keeper.run_pass()
+    state = await log.state()
+    assert state is not None and not state.open_to_writers, "the log is present, open only to its anchor"
+
+    async def open_it() -> str | None:
+        # the write is already waiting when the keeper's next pass opens the log
+        await asyncio.sleep(0.3)
+        log.refuse_open = None
+        return (await keeper.run_pass()).adopted
+
+    token, adopted = await asyncio.gather(source.advance_with_change(_TABLE, [ChangedRow(ids=["waited"])]), open_it())
+    assert adopted is not None
+    assert token.rpartition(":")[0] == adopted, "the write landed in the opened log"
+    held = await log.records_after(f"_all.{_TABLE}.e", 0, int(token.rpartition(":")[2]))
+    assert [f"{adopted}:{entry.seq}" for entry in held] == [token]
