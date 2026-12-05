@@ -3707,3 +3707,255 @@ async def test_a_wait_standing_when_the_log_is_lost_is_replaced_by_the_wait_for_
     assert world.same()
     assert world.l3.statements[_RESET] == 0
     world.follower.stop()
+
+
+# -- a reload of many states, a group at a time -------------------------------------------------------------------
+
+
+def _states_of(count: int) -> list[str]:
+    """``count`` states' names (``S00``, ``S01``, ...), as LSF tables hold 51."""
+    return [f"S{at:02d}" for at in range(count)]
+
+
+def _arrow_rows(sizes: dict[str, int], votes: int) -> Any:
+    """``sizes[state]`` rows of each state (geo_id 0.., every vote ``votes``), one Arrow table, built a state a time."""
+    states = sorted(sizes)
+    return pa.table(
+        {
+            "state": pa.array([state for state in states for _ in range(sizes[state])], pa.string()),
+            "geo_id": pa.concat_arrays([pa.array(range(sizes[state]), pa.int64()) for state in states]),
+            "votes": pa.array([votes] * sum(sizes.values()), pa.int64()),
+        }
+    )
+
+
+def _state_parts(world: _World, sizes: dict[str, int], votes: int, version: str) -> FullTable:
+    """the reset table's entry in a full: a part a state, its rows as :func:`_arrow_rows` builds them."""
+    parts = tuple(
+        write_full_part(world.volume, _RESET, f"state:{state}", _arrow_rows({state: rows}, votes), version)
+        for state, rows in sorted(sizes.items())
+    )
+    return FullTable(version=version, parts=parts)
+
+
+def _l3_holds(world: _World, rows: Any) -> None:
+    """L3's reset table replaced by ``rows`` (each key once), one statement over Arrow."""
+    world.l3.db.execute(f"DELETE FROM {_RESET}")  # noqa: S608
+    world.l3.db.register("_held", rows)
+    try:
+        world.l3.db.execute(f"INSERT INTO {_RESET} SELECT state, geo_id, votes FROM _held")  # noqa: S608
+    finally:
+        world.l3.db.unregister("_held")
+
+
+async def _started_with_states(world: _World, sizes: dict[str, int]) -> None:
+    """L3 and the writer's first full at inc:1: the reset table holds ``sizes`` rows a state, the others a few; the
+    copy starts from the full."""
+    small = [("VA", i, 10 + i) for i in range(4)]
+    for name in (_OTHER, _PLAIN):
+        world.l3.put(name, small)
+    world.lock.epochs.update({f"state:{state}": 1 for state in sizes})
+
+    def held_and_published() -> None:
+        # off the loop: the rows and parts written are the test's setup, not the copy's work
+        _l3_holds(world, _arrow_rows(sizes, 1))
+        publish_full_manifest(
+            world.volume,
+            term=1,
+            tables={
+                _RESET: _state_parts(world, sizes, 1, "inc:1"),
+                _OTHER: _entry(world.volume, _OTHER, small, "inc:1"),
+            },
+        )
+
+    await asyncio.to_thread(held_and_published)
+    await world.follower.start()
+    assert await world.follower.catch_up()
+    assert await asyncio.to_thread(world.same)
+    world.l3.statements = dict.fromkeys(world.l3.statements, 0)
+
+
+async def _load_covered(world: _World, sizes: dict[str, int], votes: int) -> str:
+    """a load of every state in ``sizes`` (its record's prefixes name each; ``sizes`` its new rows a state), its
+    delta file gone because the writer's next full covers it, and that full published (written off the loop); the
+    load's epoch."""
+    await asyncio.to_thread(_l3_holds, world, _arrow_rows(sizes, votes))
+    world.log.count[_RESET] += 1
+    token = f"{world.log.incarnation[_RESET]}:{world.log.count[_RESET]}"
+    world.log.records[(_RESET, token)] = EpochChange(
+        table=_RESET,
+        token=token,
+        whole_table=True,
+        prefixes=[{"state": state} for state in sorted(sizes)],
+        delta_file=f"{_RESET}/gone-load.arrow",
+    )
+    world.lock.commit(*(f"state:{state}" for state in sizes))
+    small = [("VA", i, 10 + i) for i in range(4)]
+    other = f"inc:{world.log.count[_OTHER]}"
+    await asyncio.to_thread(
+        lambda: publish_full_manifest(
+            world.volume,
+            term=2,
+            tables={
+                _RESET: _state_parts(world, sizes, votes, token),
+                _OTHER: _entry(world.volume, _OTHER, small, other),
+            },
+        )
+    )
+    return token
+
+
+def _staged_groups(monkeypatch: pytest.MonkeyPatch) -> list[tuple[frozenset[str], int]]:
+    """each reload of some states staged off the volume, in order: its states and the rows staged."""
+    staged: list[tuple[frozenset[str], int]] = []
+    real = VolumeFulls.stage
+
+    async def staging(self: VolumeFulls, *args: Any, **kwargs: Any) -> Any:
+        found = await real(self, *args, **kwargs)
+        states = kwargs.get("states")
+        if states is not None and isinstance(found, volume_fulls.StagedFull):
+            staged.append((frozenset(states), int(found.rows)))
+        return found
+
+    monkeypatch.setattr(VolumeFulls, "stage", staging)
+    return staged
+
+
+def _counts_by_state(world: _World) -> dict[str, int]:
+    """the copy's rows of the reset table, counted a state, as a reader sees them now (one query)."""
+    with world.backend.read_snapshot() as cursor:
+        return dict(cursor.execute(f"SELECT state, count(*) FROM {_RESET} GROUP BY state").fetchall())  # noqa: S608
+
+
+async def _reloaded_within(world: _World, seconds: float) -> None:
+    ends = time.monotonic() + seconds
+    while _RESET in world.follower.status().waiting_for_full or _RESET in world.follower.status().waiting_for_file:
+        assert time.monotonic() < ends, f"never reloaded: {world.follower.status().waiting_for_full}"
+        await asyncio.sleep(0.01)
+
+
+async def test_a_reload_of_51_states_stages_and_applies_them_in_groups_bounded_by_rows_and_never_leaves_one_missing(
+    _volume: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Flips if a copy reloading many states from the full stages them as one change past ``START_SEGMENT_ROWS``
+    (2026-12-05, run 3: 51 states, 5,706,290 rows in one change; its apply worker passed 5.0 GiB and died), reloads a
+    state twice, or lets a reader see a state missing between groups: each group's parts hold at most the bound (a state
+    larger alone is a group of its own), every state is reloaded once, each reader's view holds every state with all of
+    its old rows or all of its new ones, and the copy ends equal to L3 with no L3 read."""
+    monkeypatch.setattr(copy_follower, "START_SEGMENT_ROWS", 10)
+    states = _states_of(51)
+    old = {state: 2 for state in states} | {"S50": 30}
+    new = {state: 3 for state in states} | {"S50": 31}
+    world = _World(_volume, recreate=_covered)
+    await _started_with_states(world, old)
+    staged = _staged_groups(monkeypatch)
+    seen: list[dict[str, int]] = []
+    real_apply = world.backend.apply_staged
+
+    def apply(changes: Any, **kwargs: Any) -> int:
+        rows = int(real_apply(changes, **kwargs))
+        if any(change.rows is not None and is_reload_stage(change.rows) for change in changes):
+            seen.append(_counts_by_state(world))
+        return rows
+
+    monkeypatch.setattr(world.backend, "apply_staged", apply)
+    await _load_covered(world, new, 7)
+    await world.follower.catch_up()
+
+    await _reloaded_within(world, 30)
+    assert await world.follower.catch_up()
+
+    assert len(staged) > 1, "the states were reloaded as one change"
+    for group, rows in staged:
+        assert rows <= 10 or group == {"state:S50"}, f"a group past the bound: {sorted(group)} ({rows} rows)"
+    assert sorted(state for group, _ in staged for state in group) == [f"state:{state}" for state in states]
+    assert len(seen) == len(staged)
+    for view in seen:
+        assert sorted(view) == states, "a state went missing between groups"
+        assert all(view[state] in (old[state], new[state]) for state in states), "a state was served part reloaded"
+    assert any(view != new for view in seen[:-1]) and seen[-1] == new
+    assert world.same()
+    assert world.l3.statements[_RESET] == 0
+    world.follower.stop()
+
+
+async def test_a_reload_whose_second_group_fails_keeps_waiting_and_resumes_with_only_the_states_left(
+    _volume: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Flips if a group's failed apply ends the wait, changes the copy, or makes the next look reload a state an
+    earlier group already swapped in: the first group lands, the wait stands narrowed to the states left (the status
+    says so), the failed group's states keep the rows the copy held, and the next look reloads only the states left,
+    each once, ending equal to L3."""
+    monkeypatch.setattr(copy_follower, "START_SEGMENT_ROWS", 10)
+    states = _states_of(51)
+    old = {state: 2 for state in states}
+    new = {state: 3 for state in states}
+    # the next look waits the first of the shared retry waits (1 s) past the failure: the copy is seen as it left it
+    world = _World(_volume, recreate=_covered)
+    await _started_with_states(world, old)
+    staged = _staged_groups(monkeypatch)
+    real_apply = world.backend.apply_staged
+    applied: list[int] = []
+    failed: list[dict[str, int]] = []
+
+    def apply(changes: Any, **kwargs: Any) -> int:
+        if any(change.rows is not None and is_reload_stage(change.rows) for change in changes):
+            applied.append(len(applied))
+            if len(applied) == 2:
+                failed.append(_counts_by_state(world))
+                raise RuntimeError("the second group's apply failed")
+        return int(real_apply(changes, **kwargs))
+
+    monkeypatch.setattr(world.backend, "apply_staged", apply)
+    await _load_covered(world, new, 7)
+    await world.follower.catch_up()
+    for _ in range(1000):
+        if failed:
+            break
+        await asyncio.sleep(0.01)
+    assert failed, "the second group never applied"
+    first, second = staged[0][0], staged[1][0]
+    status = world.follower.status()
+    assert _RESET in status.waiting_for_full, "a failed group ended the wait"
+    assert set(status.full_reach[_RESET]) == {f"state:{state}" for state in states} - first
+    assert {state: count for state, count in _counts_by_state(world).items()} == failed[0]
+    assert all(failed[0][state[len("state:") :]] == 3 for state in first)
+    assert all(failed[0][state[len("state:") :]] == 2 for state in second)
+
+    await _reloaded_within(world, 30)
+    assert await world.follower.catch_up()
+
+    later = [group for group, _ in staged[2:]]
+    assert all(not group & first for group in later), "a state the first group swapped in was reloaded again"
+    assert sorted(state for group in (first, *later) for state in group) == [f"state:{state}" for state in states]
+    assert world.same()
+    assert world.l3.statements[_RESET] == 0
+    world.follower.stop()
+
+
+async def test_a_reload_of_51_states_at_real_size_stages_no_change_past_the_start_segment_bound(
+    _volume: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Flips if a reload of many states at real size stages more rows in one change than a start stages a step
+    (``START_SEGMENT_ROWS``, 250,000): the size that killed the apply worker (2026-12-05, run 3: 5,706,290 rows in
+    one change, 5.0 GiB private, ``ApplyWorkerDied``; 0.85 M rows had peaked at 1.8 GB, 1.5 M at 3.35 GB). Here 51
+    states of 12,000 rows each (612,000 rows), the bound left as it ships: every change stays within it, and the copy
+    ends equal to L3."""
+    states = _states_of(51)
+    sizes = {state: 12_000 for state in states}
+    world = _World(_volume, recreate=_covered)
+    await _started_with_states(world, sizes)
+    staged = _staged_groups(monkeypatch)
+    await _load_covered(world, sizes, 7)
+    await world.follower.catch_up()
+
+    await _reloaded_within(world, 90)
+    assert await world.follower.catch_up()
+
+    assert staged, "nothing was reloaded"
+    largest = max(rows for _, rows in staged)
+    assert largest <= copy_follower.START_SEGMENT_ROWS, f"one change staged {largest} rows"
+    assert sum(rows for _, rows in staged) == sum(sizes.values())
+    assert await asyncio.to_thread(world.same, _RESET)
+    assert world.l3.statements[_RESET] == 0
+    world.follower.stop()
