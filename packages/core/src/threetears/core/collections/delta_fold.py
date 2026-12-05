@@ -210,6 +210,9 @@ from threetears.core.ddl.row_epoch import GONE_COLUMN
 from threetears.core.collections.delta_keep import DeltaKeepRule, KeepNewestUnits
 from threetears.core.collections.keep_units import check_rule, held_units_of, units_let_go
 from threetears.core.collections.delta_list import (
+    _reach_job,
+    _record_reach_job,
+    _trusted_reach,
     append_delta_list_job,
     begin_delta_list_job,
     delta_list_entry,
@@ -1048,6 +1051,10 @@ class DeltaFolds:
         #: (incarnation, newest position, the token the list holds every record through). Learned from the volume by
         #: name at the first round; a read-only snapshot replaced whole by the owner
         self._lists: Mapping[str, tuple[str, int, str]] = MappingProxyType({})
+        #: each table's point as the volume holds it (``delta_list``, "How far the walk reached"): the token its list
+        #: holds every record through, by its newest entry or by the reach recorded beside it. A list round records a
+        #: reach only where :attr:`_lists`' token is past it. A read-only snapshot replaced whole by the owner
+        self._reached: Mapping[str, str] = MappingProxyType({})
 
     @property
     def unfolded(self) -> frozenset[str]:
@@ -2391,6 +2398,11 @@ class DeltaFolds:
         every quiet pass interval, beside the quiet pass. A walk the log can no longer complete because its records aged
         out before any round heard them is written as a gap entry, never skipped.
 
+        Then, where the log's head moved past what a table's list holds by its entries and its recorded reach, how far
+        the walk reached is recorded (``delta_list``, "How far the walk reached"; owner, 2026-12-04, option A): one
+        small file a table, all in one worker job (:meth:`_record_reaches`). A round whose head did not move reads no
+        table's newest record for it and writes nothing.
+
         :return: nothing
         :rtype: None
         """
@@ -2398,9 +2410,13 @@ class DeltaFolds:
         if changes is None or reader is None:
             return
         front: str | None = None
+        heard: Mapping[str, _Heard] = {}
         if isinstance(changes, EpochLogNewest):
             try:
                 state, _ = await changes.newest_epochs(())
+                if state is not None:
+                    front = f"{state.incarnation}:{max(state.first_seq - 1, 0)}"
+                    heard = await self._heard(changes, state.incarnation, state.last_seq)
             except GenerationUnavailableError as error:
                 # NOSILENT: logged and counted; the next round reads the log again
                 _LIST_ROUNDS.labels(outcome="unreadable").inc()
@@ -2409,11 +2425,9 @@ class DeltaFolds:
                     extra={"extra_data": {"error": str(error)}},
                 )
                 return
-            if state is not None:
-                front = f"{state.incarnation}:{max(state.first_seq - 1, 0)}"
         for name in sorted(self.tables):
             try:
-                await self._advance_list(name, reader.generations, changes, front)
+                await self._advance_list(name, reader.generations, changes, front, heard.get(name))
             except asyncio.CancelledError:
                 raise
             except GenerationUnavailableError as error:
@@ -2430,9 +2444,89 @@ class DeltaFolds:
                     log=log,
                     what="the writer's round adding to a table's delta list failed; walked again next round",
                 )
+        await self._record_reaches()
+
+    async def _heard(self, changes: EpochLogNewest, incarnation: str, head: int) -> Mapping[str, _Heard]:
+        """what the list round must read of the log to say how far each table's walk reaches (``delta_list``, "How far
+        the walk reached"): only for the tables whose list this writer does not already hold through the log's head
+        ``head``; none, and no read, when the head did not move (a quiet database). In this order, for :func:`_vouched`:
+        the log's state, then each such table's newest record (one ``newest_epochs`` call: state first, so a record at
+        or before its head is seen), then, only if one of them holds none, the log's state again for its front.
+
+        Cost: nothing on a round whose head did not move; else one state read and one by-key read of each table's
+        newest record (NATS, the table's subject), and one more state read when a table has none in the log.
+
+        :param changes: the epoch log
+        :ptype changes: EpochLogNewest
+        :param incarnation: the log's incarnation, as the round read it
+        :ptype incarnation: str
+        :param head: the log's newest sequence, as the round read it
+        :ptype head: int
+        :return: each table asked, onto what was heard of it; empty when none was asked or the log changed incarnation
+        :rtype: Mapping[str, _Heard]
+        :raises GenerationUnavailableError: when the log cannot be read
+        """
+        asked = tuple(
+            name for name in sorted(self.tables) if not _holds_through(self._lists.get(name), incarnation, head)
+        )
+        if not asked:
+            return {}
+        state, newest = await changes.newest_epochs(asked)
+        if state is None or state.incarnation != incarnation:
+            return {}
+        front_after: int | None = None
+        if any(newest.get(name, 0) == 0 for name in asked):
+            later, _ = await changes.newest_epochs(())
+            if later is not None and later.incarnation == incarnation:
+                front_after = later.first_seq
+        return {
+            name: _Heard(
+                incarnation=incarnation, head=state.last_seq, newest=newest.get(name, 0), front_after=front_after
+            )
+            for name in asked
+        }
+
+    async def _record_reaches(self) -> None:
+        """record how far each table's walk reached (``delta_list``, "How far the walk reached") where this writer's
+        list holds it past what the volume says: one worker job for every such table, one small file each, after the
+        round's entries are written. None on a round where no table's point moved (a quiet database writes nothing).
+        Never raises but on cancellation: a failure is logged and counted, and the next list round writes it again.
+
+        WHY (owner, 2026-12-04, option A): a reader past a quiet table's list walked the log from its old last entry,
+        which the log's retention let go, and was answered ``list_behind_log``: a whole recovered file because of age.
+
+        :return: nothing
+        :rtype: None
+        """
+        due = tuple(
+            (name, held[0], held[2], held[1])
+            for name, held in sorted(self._lists.items())
+            if name in self.tables and _past(held[2], self._reached.get(name))
+        )
+        if not due:
+            return
+        try:
+            written = await self._workers.run(_record_reach_job, str(self.root), due)
+        except asyncio.CancelledError:
+            raise
+        except Exception as error:  # prawduct:allow prawduct/broad-except -- a list round never fails a write: contained, counted, recorded again next round
+            _LIST_ROUNDS.labels(outcome="failed").inc()
+            contain(error, log=log, what="recording how far the writer's walk of the log reached failed; next round")
+            return
+        for name, size in written:
+            _LIST_BYTES.labels(table=name).inc(size)
+        _LIST_ROUNDS.labels(outcome="reached").inc()
+        reached = dict(self._reached)  # function-local: replaced whole below
+        reached.update((name, token) for name, _, token, _ in due)
+        self._reached = MappingProxyType(reached)
 
     async def _advance_list(
-        self, name: str, generations: GenerationSource, changes: EpochChangeReader, front: str | None
+        self,
+        name: str,
+        generations: GenerationSource,
+        changes: EpochChangeReader,
+        front: str | None,
+        heard: _Heard | None = None,
     ) -> None:
         """one table's part of :meth:`_advance_lists`.
 
@@ -2445,6 +2539,9 @@ class DeltaFolds:
         :param front: the token before the oldest record the log holds, where a list started now starts; None when the
             log cannot say (the list then starts at the table's generation)
         :ptype front: str | None
+        :param heard: what the round read of the log for the table's point (:meth:`_heard`); None when it read none
+            (the list already holds the log's head, or the log cannot say): the point then stays where it is
+        :ptype heard: _Heard | None
         :return: nothing
         :rtype: None
         :raises GenerationUnavailableError: when the generation or the log cannot be read
@@ -2455,15 +2552,27 @@ class DeltaFolds:
             return
         incarnation, newest = parsed
         held = self._lists.get(name)
+        started = held is not None and held[0] == incarnation
         starts_after = now
+        begun = False
         if held is None or held[0] != incarnation:
+            # key: (table, incarnation); the list's newest block by name, then (a list there) its recorded reach, one
+            # small file by name. Once per table and incarnation a writer holds, never a round
             head = await self._workers.run(delta_list_head_job, str(self.root), name, incarnation)
+            reach = None if head is None else await self._workers.run(_reach_job, str(self.root), name, incarnation)
             if head is None:
                 same = front is not None and front.rpartition(":")[0] == incarnation
                 starts_after = front if same and front is not None else now
                 held = (incarnation, 0, starts_after)
+                begun = True
+                self._reached = without_entry(self._reached, name)
             else:
-                held = (incarnation, head[0], head[1])
+                # the list holds every record through its newest entry, or through its recorded reach when that names
+                # the same newest entry (a reach naming a later one is not trusted: delta_list._trusted_reach)
+                trusted = _trusted_reach(reach, head[0])
+                through = trusted if trusted is not None and _past(trusted, head[1]) else head[1]
+                held = (incarnation, head[0], through)
+                self._reached = with_entry(self._reached, name, through)
         _, position, through = held
         entries: list[tuple[Any, ...]] = []
         if split_generation_token(through) is not None and newest > int(through.rpartition(":")[2]):
@@ -2495,17 +2604,24 @@ class DeltaFolds:
                 )
                 return
             through = now
-        if not entries and self._lists.get(name) is not None and self._lists[name][2] == through:
+        listed = through  # the list's end by its entries once this round's are written
+        # how far the walk vouches the list holds every record: past its end to the log's head, where it can say so
+        # (delta_list, "How far the walk reached"); recorded by _record_reaches after this round's entries are written
+        through = _vouched(through, heard)
+        if entries or not started:
+            files, size = await self._workers.run(
+                append_delta_list_job, str(self.root), name, incarnation, starts_after, tuple(entries)
+            )
+            if entries:
+                position = int(entries[-1][0])
+                _LIST_ENTRIES.labels(table=name).inc(len(entries))
+            _LIST_BYTES.labels(table=name).inc(size)
+            _LIST_ROUNDS.labels(outcome="written" if files else "current").inc()
+            if entries or begun:
+                # the volume now holds the list through these entries (or, begun now, through where it starts)
+                self._reached = with_entry(self._reached, name, listed)
+        else:
             _LIST_ROUNDS.labels(outcome="current").inc()
-            return
-        files, size = await self._workers.run(
-            append_delta_list_job, str(self.root), name, incarnation, starts_after, tuple(entries)
-        )
-        if entries:
-            position = int(entries[-1][0])
-            _LIST_ENTRIES.labels(table=name).inc(len(entries))
-        _LIST_BYTES.labels(table=name).inc(size)
-        _LIST_ROUNDS.labels(outcome="written" if files else "current").inc()
         self._lists = with_entry(self._lists, name, (incarnation, position, through))
 
     async def _thin_lists(self, gone: Collection[str]) -> None:
@@ -3716,6 +3832,72 @@ def _fileless_reset(changes: Sequence[EpochChange]) -> str | None:
         ),
         None,
     )
+
+
+@dataclass(frozen=True, slots=True)
+class _Heard:
+    """what a list round read of the epoch log for one table's point (:meth:`DeltaFolds._heard`), in this order: the
+    log's state, then the table's newest record, then (only when the log held none of the table) its state again.
+
+    :ivar incarnation: the log's incarnation
+    :ivar head: the log's newest sequence, read before the table's newest record
+    :ivar newest: the sequence of the table's newest record the log holds; 0 when it holds none
+    :ivar front_after: the log's oldest sequence, read after :attr:`newest`; None when not read (the log held a record
+        of the table) or the log changed incarnation meanwhile
+    """
+
+    incarnation: str
+    head: int
+    newest: int
+    front_after: int | None
+
+
+def _past(token: str | None, than: str | None) -> bool:
+    """whether ``token`` is strictly past ``than``, both of one incarnation; False when either is None or not a token,
+    or they are of two incarnations (never compared by count across them)."""
+    if token is None or than is None:
+        return False
+    mine, theirs = split_generation_token(token), split_generation_token(than)
+    return mine is not None and theirs is not None and mine[0] == theirs[0] and mine[1] > theirs[1]
+
+
+def _holds_through(held: tuple[str, int, str] | None, incarnation: str, head: int) -> bool:
+    """whether this writer's list of a table (:attr:`DeltaFolds._lists`) holds every record through ``head`` of the
+    log ``incarnation``: then a list round reads nothing more of the log for its point."""
+    if held is None or held[0] != incarnation:
+        return False
+    parsed = split_generation_token(held[2])
+    return parsed is not None and parsed[0] == incarnation and parsed[1] >= head
+
+
+def _vouched(through: str, heard: _Heard | None) -> str:
+    """how far a table's list holds every record, given that it holds every record through ``through`` (its walk
+    complete to there) and what the round read of the log (``delta_list``, "How far the walk reached"): the log's head
+    when the walk can vouch for the span up to it, else ``through`` as it is. Never a guess, never a clock:
+
+    - the log holds a record of the table: the list must hold it (``through`` at or past it). Nothing of the table lies
+      after it up to the head, read before it: a record at or before the head is seen as the newest or before it;
+    - the log holds none of the table: the log's front, read after that, must not have passed ``through``, so no record
+      after ``through`` can have left the log unheard (a writer down past the log's retention may have missed one: it
+      records nothing, and its reader is answered as before).
+
+    :param through: the token the list holds every record of the table through
+    :ptype through: str
+    :param heard: what the round read of the log; None when it read none
+    :ptype heard: _Heard | None
+    :return: the token the list holds every record through
+    :rtype: str
+    """
+    parsed = split_generation_token(through)
+    if heard is None or parsed is None or parsed[0] != heard.incarnation or heard.head <= parsed[1]:
+        return through
+    known = parsed[1]
+    if heard.newest > 0:
+        if known < heard.newest:
+            return through  # the walk did not reach the table's newest record: nothing vouched past it
+    elif heard.front_after is None or heard.front_after > known + 1:
+        return through  # the log let go of records after the list's end: one of the table's may have gone unheard
+    return f"{heard.incarnation}:{heard.head}"
 
 
 def _lacking(current: FullManifest | None, tables: Mapping[str, FoldedTable]) -> tuple[str, ...]:
