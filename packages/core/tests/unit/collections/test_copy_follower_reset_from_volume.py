@@ -46,6 +46,7 @@ from threetears.core.cache.duckdb import DuckDBBackend, StagedChange  # noqa: E4
 from threetears.core.cache.duckdb_binds import run_bound  # noqa: E402
 from threetears.core.collections import CollectionRegistry  # noqa: E402
 import threetears.core.collections.copy_follower as copy_follower  # noqa: E402
+import threetears.core.collections.copy_reads as copy_reads  # noqa: E402
 import threetears.core.collections.registry as registry_module  # noqa: E402
 from threetears.core.collections.delta_list import (  # noqa: E402
     append_delta_list_job,
@@ -3094,13 +3095,16 @@ def _from_list_answers(monkeypatch: pytest.MonkeyPatch, world: _World) -> list[L
     return answers
 
 
+@pytest.mark.parametrize("stamped", [False, True], ids=["no_epoch", "holding_the_row_epoch"])
 async def test_an_aged_out_copy_catches_up_from_the_list_with_no_whole_reload_and_no_part_of_the_full_read(
-    _volume: Path, monkeypatch: pytest.MonkeyPatch
+    _volume: Path, monkeypatch: pytest.MonkeyPatch, stamped: bool
 ) -> None:
     """Flips if a copy whose mark the log's retention passed, with the table's list holding every record since,
     waits for the writer's full, reloads the table whole (``collection_whole_reloads_total``), opens any part of the
-    full, reads L3, or does not end equal to L3 and following the log on from the list's end."""
-    world = _World(_volume)
+    full, reads L3, or does not end equal to L3 and following the log on from the list's end. A copy holding the row
+    epoch (2026-12-05) holds each listed file row's epoch, the last write's of a key, and its other rows' unknown (null,
+    as its start's full loaded them)."""
+    world = _World(_volume, stamped=stamped)
     await world.started()
     read = _parts_read(monkeypatch, world)
     before = _reloads()
@@ -3123,6 +3127,9 @@ async def test_an_aged_out_copy_catches_up_from_the_list_with_no_whole_reload_an
     assert await world.follower.catch_up()
     assert world.same()
     assert _counted(before) == {} and read == [] and world.l3.statements[_RESET] == 0
+    if stamped:
+        written = {("VA", 1): 1001, ("IL", 2): 1001, ("VA", 3): 1002, ("IL", 0): 1003, ("VA", 0): 1003, ("VA", 2): 1004}
+        assert world.epochs() == {**dict.fromkeys(world.epochs(), None), **written}
     world.follower.stop()
 
 
@@ -3862,4 +3869,69 @@ async def test_an_owed_listed_file_missing_at_its_read_or_unreadable_waits_as_th
     assert [(a.reason, a.recover) for a in answers[1:]] == [(None, False)]
     assert _counted(before) == {}, "a whole reload"
     assert world.l3.statements[_RESET] == 0
+    world.follower.stop()
+
+
+async def test_a_five_row_change_to_a_million_row_copy_holding_the_row_epoch_reads_five_held_rows_and_no_l3(
+    _volume: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Flips if a copy holding the row epoch reads more held rows than the change's keys to compare a file row with
+    the row it holds, or makes any L3 statement: 5 rows changed over 3 files on a table of 1,000,004 rows read 5 held
+    rows of the copy, by key, and their epochs are the files'. The epoch is one int64 column of the copy (8 bytes a
+    row in its store, 2026-12-05); the compare is made on rows the merge reads anyway (``HeldDeltaRows``)."""
+    world = _World(_volume, stamped=True)
+
+    def set_up() -> None:
+        # off the loop: a million rows put and written is seconds of CPU the loop-stall guard would see
+        big = [("VA", i, i) for i in range(1_000_000)]
+        small = [("IL", i, 20 + i) for i in range(4)]
+        world.l3.put(_RESET, big + small, 3)
+        for name in (_OTHER, _PLAIN):
+            world.l3.put(name, small)
+        publish_full_manifest(
+            _volume,
+            term=1,
+            tables={
+                _RESET: _entry(_volume, _RESET, big + small, "inc:1", 3),
+                _OTHER: _entry(_volume, _OTHER, small, "inc:1"),
+            },
+        )
+
+    await asyncio.to_thread(set_up)
+    await world.follower.start()
+    assert await world.follower.catch_up()
+    world.l3.statements = dict.fromkeys(world.l3.statements, 0)
+    held_read: list[int] = []
+    real = copy_reads.QueriedReads.rows_of_keys
+
+    async def counted(self: Any, table: FollowedTable, columns: Any, keys: Any, out: Any) -> Any:
+        rows = await real(self, table, columns, keys, out)
+        if table.name == _RESET:
+            held_read.append(rows.num_rows)
+        return rows
+
+    monkeypatch.setattr(copy_reads.QueriedReads, "rows_of_keys", counted)
+    world.write(_RESET, [("VA", 10, -1), ("VA", 20, -2)])
+    world.write(_RESET, [("IL", 1, -3)])
+    world.write(_RESET, [("VA", 999_999, -4), ("IL", 3, -5)])
+    assert await world.follower.catch_up()
+    assert sum(held_read) == 5, held_read
+    assert world.l3.statements[_RESET] == 0
+    with world.backend.read_snapshot() as cursor:
+        held = {
+            (state, geo): (votes, epoch)
+            for state, geo, votes, epoch in cursor.execute(
+                f"SELECT state, geo_id, votes, epoch FROM {_RESET} WHERE geo_id IN (1, 3, 10, 11, 20, 999999)"  # noqa: S608
+            ).fetchall()
+        }
+    assert held == {
+        ("IL", 1): (-3, 1002),
+        ("IL", 3): (-5, 1003),
+        ("VA", 1): (1, None),
+        ("VA", 3): (3, None),
+        ("VA", 10): (-1, 1001),
+        ("VA", 11): (11, None),
+        ("VA", 20): (-2, 1001),
+        ("VA", 999_999): (-4, 1003),
+    }
     world.follower.stop()
