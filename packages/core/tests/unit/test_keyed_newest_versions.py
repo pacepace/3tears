@@ -285,7 +285,8 @@ class TestPages:
     ) -> None:
         """Flips if a state's live probe judges the run markers by the join (``gone_run.table_name IS NULL``) in place
         of one seek of their key a kept row (``LEFT JOIN LATERAL ... LIMIT 1``, ``gone_hit.hit IS NULL``), or the page
-        of probes is not one SELECT binding one parameter a state. WHY: on YugabyteDB, with bound parameters, the join
+        of probes is not one SELECT binding one parameter a state, each pinned inside its ``DISTINCT ON`` (where the
+        no-whole-reads rule sees the key and the planner seeks the state). WHY: on YugabyteDB, with bound parameters, the join
         planned as a batched nested loop anti join filtering 1,024 keys against every marker of the state before it
         answered one; the 50-state statement took 6.5-9.3 s against the hub's 5,000 ms limit (real-size local L3,
         2026-12-05), so a writer starting on a full L3 never rebuilt its fulls."""
@@ -300,9 +301,9 @@ class TestPages:
         walked = ["CA", "NV", "OR", "TX"]
         assert sorted(params) == walked, params
         assert sql.lstrip().startswith('SELECT u."state" FROM ('), sql
-        assert sql.count("(SELECT s.") == len(walked), sql
+        assert sql.count('(SELECT n."state" FROM (SELECT DISTINCT ON (t."state", t."id") t.* FROM') == len(walked), sql
         for index in range(1, len(walked) + 1):
-            assert sql.count(f"= ${index} LIMIT 1)") == 1, sql
+            assert sql.count(f't."state" = ${index} AND (') == 1, sql
         assert f"${len(walked) + 1}" not in sql, sql
         assert sql.count("LEFT JOIN LATERAL (SELECT 1 AS hit FROM") == len(walked), sql
         assert sql.count("gone_hit.hit IS NULL") == len(walked), sql
