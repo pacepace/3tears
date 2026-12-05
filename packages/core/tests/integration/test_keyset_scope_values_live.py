@@ -7,7 +7,7 @@ bound parameters, that planned as a "YB Batched Nested Loop Anti Join", which ta
 and filters each against every run marker of the state. Measured 2026-12-05 on a real-size local L3
 (``lsf_county_projections``, 50 states, 164 markers a state): 167,936 pairs filtered a probe, ~200 ms a probe,
 6.5 s (custom plan) to 9.3 s (generic plan) for the 50-state statement, past the hub's 5,000 ms read limit. With the
-markers sought (``newest_relation(..., seek_markers=True)``, ``LEFT JOIN LATERAL ... LIMIT 1``) the same statement read
+markers sought (``keyset._sought_newest``, ``marker_seek``'s ``LEFT JOIN LATERAL ... LIMIT 1``) the same statement read
 the same 50 states in 70-124 ms, 150 storage requests. The unit tests (``tests/unit/test_keyed_newest_versions.py``, on
 DuckDB) pin the statement's shape and its answers; these prove the answers, the plan and the time on a real database.
 
@@ -23,7 +23,6 @@ from collections.abc import AsyncIterator, Iterator, Mapping
 from typing import Any
 
 import asyncpg
-import pyarrow as pa
 import pytest
 
 from threetears.core.collections.run_markers import RUN_MARKERS_SCHEMA
@@ -35,6 +34,8 @@ from threetears.core.testing.l1_tables import TEST_L1_TABLE
 from threetears.core.testing.plans import on_yugabyte
 
 pytestmark = pytest.mark.integration
+
+pa = pytest.importorskip("pyarrow")
 
 _NAME = "scope_values_live"
 

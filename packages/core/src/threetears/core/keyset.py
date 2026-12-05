@@ -74,14 +74,17 @@ from threetears.core.backends.protocol import L3Page
 from threetears.core.backends.read_bounds import bounded_read
 from threetears.core.keyed._filters import Fragment, live_only, narrowing, newest_of, newest_sent
 from threetears.core.sql_fragments import equality_conditions, quote_identifier
+from threetears.interfaces.keyed.filters import quoted_table
 from threetears.interfaces.keyed.keys import (
     NEWEST_KEPT,
     NEWEST_LIVE,
     NEWEST_VERSIONS,
     VersionedTable,
+    marker_seek,
     newest_relation,
     newest_settings,
     next_newest_keys,
+    reset_cut,
 )
 from threetears.interfaces.keyed.rows import DeclaredScope
 from threetears.observe import get_logger
@@ -565,8 +568,8 @@ async def _live_scopes(
     older versions, "gone" markers or rows under a newer run marker holds no row a read sees, so it is no state of the
     table. One statement a page of states, each state's probe its newest relation pinned to it (the pin pushed into
     the relation's ``DISTINCT ON``, which walks the state's keys in order), each key walked judged against the run
-    markers by one seek of their key (``seek_markers``, a ``LATERAL ... LIMIT 1``), so the probe stops at the state's
-    first live key in work as well as in rows.
+    markers by one seek of their key (:func:`_sought_newest`, a ``LATERAL ... LIMIT 1``), so the probe stops at the
+    state's first live key in work as well as in rows.
 
     WHY apart from the walk: the walk's ``SELECT DISTINCT`` reads every version's state (YugabyteDB answers it from the
     bucket heads, a row a state); read through the newest relation, it would read the table whole.
@@ -595,7 +598,7 @@ async def _live_scopes(
     :rtype: list[Any]
     """
     quoted = quote_identifier(scope_column)
-    relation = newest_relation(newest, table, seek_markers=True)
+    relation = _sought_newest(newest, table)
     reads = _ArrowReads(l3, len(values), {scope_column: scope_type})
     live: set[Any] = set()
     for start in range(0, len(values), _MOST_LEADS_A_STATEMENT):
@@ -612,6 +615,43 @@ async def _live_scopes(
         statement = f"SELECT u.{quoted} FROM ({' UNION ALL '.join(branches)}) AS u"
         live.update(await reads.values(statement, page, scope_column))
     return [value for value in values if value in live]
+
+
+def _sought_newest(table: VersionedTable, read_as: str) -> str:
+    """the ``SELECT`` answering each key's newest live version of a versioned table, as
+    :func:`~threetears.interfaces.keyed.keys.newest_relation` answers it with nothing ``within`` and no ``LIMIT``
+    (``DISTINCT ON (key...) ... ORDER BY key..., epoch DESC``, the reset floor judged inside before each key's newest
+    is chosen, then not gone and no newer run marker), its run markers judged by one seek of their key a kept row
+    (:func:`~threetears.interfaces.keyed.keys.marker_seek`, ``LEFT JOIN LATERAL ... LIMIT 1``) in place of the join,
+    as the empty-table probe composes them (``threetears.core.keyed.counts._newest_exists``). For a read that stops at
+    its first live key (:func:`_live_scopes`).
+
+    WHY written here from the public pieces and not a switch on ``newest_relation``: 0.96.6 is a patch release, and
+    core's bound on interfaces (``>=0.96.0,<0.97.0``) admits 0.96.5, which has no such switch; ``marker_seek``,
+    ``reset_cut`` and ``quoted_table`` are all in its public surface.
+
+    :param table: the declaration
+    :ptype table: VersionedTable
+    :param read_as: the table as the read names it (``schema.table`` or bare)
+    :ptype read_as: str
+    :return: the ``SELECT``, its columns the table's
+    :rtype: str
+    """
+    alias = "t"
+    key = ", ".join(f"{alias}.{quote_identifier(column)}" for column in table.key)
+    epoch = f"{alias}.{quote_identifier(table.epoch)}"
+    floor = reset_cut(table, alias, read_as)
+    where = f" WHERE {floor}" if floor is not None else ""
+    chosen = (
+        f"(SELECT DISTINCT ON ({key}) {alias}.* FROM {quoted_table(read_as)} AS {alias}{where} "
+        f"ORDER BY {key}, {epoch} DESC) AS n"
+    )
+    conditions = [f"NOT n.{quote_identifier(table.gone)}"]
+    sought = ""
+    if table.markers is not None:
+        sought = " " + marker_seek(table, "n", read_as)
+        conditions.append("gone_hit.hit IS NULL")
+    return f"SELECT n.* FROM {chosen}{sought} WHERE {' AND '.join(conditions)}"
 
 
 @dataclass(frozen=True)

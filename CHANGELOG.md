@@ -12,8 +12,8 @@ packages (bumped in lock-step).
 
 **Fixed:** `keyset_scope_values` judged each state's run markers by a join, which YugabyteDB ran as a batched anti join
 of 1,024 keys against every marker of the state (2026-12-05, real-size local L3, 50 states, 164 markers a state:
-6.5-9.3 s, past the hub's 5,000 ms); each probe now seeks them a kept key at a time (`newest_relation(...,
-seek_markers=True)`, `marker_seek`): 70-124 ms, the same states.
+6.5-9.3 s, past the hub's 5,000 ms); each probe now seeks them a kept key at a time (`marker_seek`, composed in core):
+70-124 ms, the same states. 3tears-core only; 3tears-interfaces is unchanged.
 
 ### core: a copy's reload of some states goes in groups bounded by rows
 
