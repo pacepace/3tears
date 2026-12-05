@@ -15,13 +15,16 @@ from __future__ import annotations
 import re
 from collections.abc import Callable
 from dataclasses import dataclass, replace
+from functools import partial
 from pathlib import Path
 from typing import Any, cast
 
 import duckdb
+import pyarrow as pa
 import pytest
 
 from threetears.core.backends.broker_generation import CLEANUP_DELETE_FIELD, CLEANUP_FLOOR_FIELD, stamp_fields
+from threetears.core.collections import quiet_cleanup
 from threetears.core.collections.cleanup_progress import CLEANUP_PROGRESS_TABLE
 from threetears.core.collections.owed_holds import OWED_FILES_TABLE
 from threetears.core.collections.quiet_cleanup import LoadGate, QuietCleanup, log_window_floor
@@ -224,6 +227,46 @@ async def test_whatever_order_versions_go_in_no_key_comes_back_and_all_go(
         # o2's newest live version never goes
         assert ("o2", "a", _at(40), False) in held
     assert world.rows("cl_results") == {("o2", "a", _at(40), False)}
+
+
+async def test_a_keys_older_versions_go_with_or_before_its_gone_marker_across_statements(
+    world: _World, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Flips if a delete statement removes a key's gone marker while an older version of that key is still held: a
+    by-key read of L3 between that statement and the next would answer the older version as live. The deletes go two
+    stored keys a statement, the read answers every version newest first, and two keys' versions interleave so a
+    statement's boundary falls inside a key."""
+    real_read = quiet_cleanup.read_keyed_arrow
+
+    async def newest_first(*args: Any, **kwargs: Any) -> list[pa.Table]:
+        held = await real_read(*args, **kwargs)
+        return [pa.concat_tables(held).sort_by([("epoch", "descending")])] if held else held
+
+    monkeypatch.setattr(quiet_cleanup, "read_keyed_arrow", newest_first)
+    monkeypatch.setattr(quiet_cleanup, "delete_keyed", partial(quiet_cleanup.delete_keyed, batch=2))
+    markers = {("o1", "a"): _at(40), ("o2", "a"): _at(31)}
+    for epoch in (10, 20, 30):
+        _result(world.conn, ("o1", "a"), "NC", _at(epoch))
+    _result(world.conn, ("o1", "a"), "NC", _at(40), gone=True)
+    for epoch in (11, 21):
+        _result(world.conn, ("o2", "a"), "NC", _at(epoch))
+    _result(world.conn, ("o2", "a"), "NC", _at(31), gone=True)
+    seen: list[set[tuple[Any, ...]]] = []
+
+    def held_after_each_delete(query: str) -> None:
+        if query.lstrip().upper().startswith("DELETE") and "cl_results" in query:
+            seen.append(world.rows("cl_results"))
+
+    world.spy.after = held_after_each_delete
+    swept = await world.cleanup(_at(100)).clean()
+    assert swept.finished and swept.removed == 7
+    assert world.rows("cl_results") == set()
+    # two stored keys a statement: the seven rows went in four statements
+    assert len(seen) == 4, seen
+    for held in seen:
+        for key, marker in markers.items():
+            if (*key, marker, True) not in held:
+                assert not [row for row in held if row[:2] == key and row[2] < marker], (key, held)
 
 
 # -- the window: never a version a restore could read ----------------------------------------------------------------
