@@ -4727,6 +4727,138 @@ async def test_a_record_naming_no_file_landing_after_the_pass_s_walk_holds_the_r
     await folds.close()
 
 
+class _WalkFailsOnce:
+    """the writer's epoch log reader, whose ``fail_at``-th walk of ``table``'s records fails as an unreadable log does
+    (``GenerationUnavailableError``); every other read answered by the real reader."""
+
+    def __init__(self, reader: EpochGenerationReader, table: str, fail_at: int) -> None:
+        self.reader, self.table, self.fail_at = reader, table, fail_at
+        self.walks = 0
+
+    async def change(self, table_name: str, token: str) -> EpochChange | None:
+        return await self.reader.change(table_name, token)
+
+    async def changes_after(self, table_name: str, after: str, upto: str) -> EpochWalk:
+        if table_name == self.table:
+            self.walks += 1
+            if self.walks == self.fail_at:
+                raise GenerationUnavailableError(f"the log could not be read for {table_name!r}")
+        return await self.reader.changes_after(table_name, after, upto)
+
+    async def newest_epochs(self, tables: Sequence[str]) -> Any:
+        return await self.reader.newest_epochs(tables)
+
+
+async def _no_wait(_seconds: float) -> None:
+    """a failed recheck's wait, ended at once."""
+
+
+async def test_a_restored_record_s_recovery_whose_second_walk_fails_walks_again_on_its_retry(
+    tmp_path: Path, workers: ProcessWorkers, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Flips if a restored record's recovery whose walk after its generation read fails (the log unreadable once)
+    loses the walk's start, so its retry vouches past a lost write's fileless record that landed after the pass's walk:
+    the full would claim rows no delta file holds. The retry walks again from the pass's start and is held back."""
+    bus = FakeNatsClient()
+    source = EpochGenerationSource(bus)
+    generations = _AppendsBeforeRead(source, bus)
+    await source.advance_with_change("votes", [ChangedRow(ids=["TX", "0"])])
+    await source.advance_with_change("runs", [ChangedRow(ids=["TX", "pres", "1"])])
+    l3 = _l3()
+    folds = _folds(tmp_path, workers, retry_sleep=_no_wait)
+    changes = _WalkFailsOnce(EpochGenerationReader(bus), "votes", fail_at=0)
+    await folds.start(l3, generations, changes=changes, version=12)
+    await folds.wait()
+    lost = (await _head(bus)).rpartition(":")[0]
+    _no_whole_read(monkeypatch)
+    bus.change_log(EPOCH_CHANGES_BUCKET).vanish()
+    assert await source.begin_restore(lost) is not None
+    await _ask(folds, "votes")  # the new-log recovery, before the restore appended anything of votes
+    held = await _versions(tmp_path, "votes")
+    recoveries = _recovered("votes", "log_lost")
+    guarded = REGISTRY.get_sample_value("delta_fold_restored_held_total", {"table": "votes"}) or 0.0
+    await _fileless(bus, "votes", restored=True)
+    generations.armed = "votes"
+    # the pass's walk is the next; the recovery's walk after its generation read, the one after it, fails once
+    changes.fail_at = changes.walks + 2
+    await _ask(folds, "votes")
+
+    def _held_back() -> float:
+        return REGISTRY.get_sample_value("delta_fold_restored_held_total", {"table": "votes"}) or 0.0
+
+    await _until(lambda: _held_back() > guarded or _recovered("votes", "log_lost") > recoveries, "the retry acted")
+    await folds.wait()
+    assert generations.appended is not None, "the recovery read its generation after the pass's walk"
+    assert changes.walks >= changes.fail_at + 1, "the failed walk was retried"
+    assert _recovered("votes", "log_lost") == recoveries, "the retry vouched past the lost write's record"
+    assert _held_back() > guarded, "the retry walked again and held the recovery back"
+    assert await _versions(tmp_path, "votes") == held, f"never past {generations.appended}"
+    await folds.close()
+
+
+class _ResetBeforeRead:
+    """the writer's generation source, which (once armed) has the table reset just as a restored record's recovery
+    reads its generation: the writer's own reset (``start_fresh``) told, and the read failing, so the recovery is left
+    owed and the reset's rebuild ends it."""
+
+    def __init__(self, source: EpochGenerationSource, folds: DeltaFolds) -> None:
+        self.source, self.folds = source, folds
+        self.armed: str | None = None
+        self.reset: str | None = None
+
+    async def current(self, table_name: str) -> str:
+        return await self.source.current(table_name)
+
+    async def advance(self, table_name: str) -> str | None:
+        return await self.source.advance(table_name)
+
+    async def current_vouched(self, table_name: str) -> str:
+        if table_name == self.armed:
+            self.armed = None
+            self.reset = await self.source.advance_with_change(table_name, None, reason=RESET_REASON)
+            self.folds.start_fresh(table_name, why="reset", at=self.reset)
+            raise GenerationUnavailableError(f"no generation of {table_name!r} yet")
+        return await self.source.current_vouched(table_name)
+
+
+async def test_a_restored_record_s_recovery_ended_by_a_reset_leaves_no_walk_start_for_a_later_recovery(
+    tmp_path: Path, workers: ProcessWorkers, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Flips if a restored record's owed recovery, ended by the table's reset before it ran, leaves its walk start
+    behind: a later recovery owed for another cause (the log's retention passing the full) then walks the log from that
+    stale start, finds a record naming no file past it and is dropped, the full kept on an aged-out floor."""
+    bus, l3, folds = await _writer_after_a_lost_log(tmp_path, workers, monkeypatch)
+    generations = _ResetBeforeRead(EpochGenerationSource(bus), folds)
+    await folds.close()
+    folds = _folds(tmp_path, workers)
+    await folds.start(l3, generations, changes=EpochGenerationReader(bus), version=13)
+    generations.folds = folds
+    await folds.wait()
+    await _ask(folds, "votes")  # the new-log recovery, before the restore appended anything of votes
+    await _fileless(bus, "votes", restored=True)
+    generations.armed = "votes"
+    await _ask(folds, "votes")
+    await folds.wait()
+    assert generations.reset is not None, "the restored record's recovery read its generation as the table was reset"
+    # past the reset's full: another table's record, then a lost write's record naming no file; the log's retention
+    # then passes the first, so the epoch after the full's floor is gone (aged out) and the lost write's is held
+    await EpochGenerationSource(bus).advance_with_change("runs", [ChangedRow(ids=["TX", "pres", "2"])])
+    lost_write = await _fileless(bus, "votes", restored=False)
+    log = bus.change_log(EPOCH_CHANGES_BUCKET)
+    state = await log.state()
+    assert state is not None
+    log.age_out(state.last_seq - 1)
+    recoveries = _recovered("votes", "log_lost")
+    guarded = REGISTRY.get_sample_value("delta_fold_restored_held_total", {"table": "votes"}) or 0.0
+    await _ask(folds, "votes")
+    await folds.wait()
+    assert (REGISTRY.get_sample_value("delta_fold_restored_held_total", {"table": "votes"}) or 0.0) == guarded, (
+        f"the aged-out recovery walked from a stale restored start and was held back at {lost_write}"
+    )
+    assert _recovered("votes", "log_lost") == recoveries + 1, "the aged-out table is recovered by key"
+    await folds.close()
+
+
 async def test_many_tables_restored_at_once_each_recover_once_by_key_with_no_row_read(
     tmp_path: Path, workers: ProcessWorkers, monkeypatch: pytest.MonkeyPatch
 ) -> None:

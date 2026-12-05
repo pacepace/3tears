@@ -480,6 +480,23 @@ _FreshWhy = Literal["reset", "schema_change"]
 #: its rows lost its delta file (decision 29: its keys were only in the file)
 _RecoveryWhy = Literal["log_lost", "new_incarnation", "file_lost"]
 
+
+@dataclass(frozen=True, slots=True)
+class _OwedRecovery:
+    """one table's owed recovery by key: why, and for one a restored record owed, where that pass's walk began.
+
+    One value, so every site that clears the recovery clears its walk start with it: a start left behind would make a
+    later, unrelated recovery of the table walk the log from it and be dropped over records it never owed.
+
+    :ivar why: why it is recovered
+    :ivar restored_from: where the walk that found the restored record began; the recovery walks again from there to
+        the generation it reads (``DeltaFolds._held_past``). None for any other recovery
+    """
+
+    why: _RecoveryWhy
+    restored_from: str | None = None
+
+
 #: the wait before a failed fold round is tried again, the same round from the volume with its files kept: doubled
 #: each failure in a row from the first, up to the second (seconds). The copy follower's own pass retry
 #: (:data:`~threetears.core.collections.retry_waits.RETRY_WAITS`, 1 s to 60 s): a fault that clears is folded within
@@ -1071,7 +1088,7 @@ class DeltaFolds:
         #: full of 14 reset tables in 20 minutes, pages of 4.5 s on YugabyteDB) to answer the empty table it is
         self._empty_at: Mapping[str, str] = MappingProxyType({})
         #: tables whose epoch log was lost, by why: recovered by key (decision 28) before any round folds them
-        self._recover: Mapping[str, _RecoveryWhy] = MappingProxyType({})
+        self._recover: Mapping[str, _OwedRecovery] = MappingProxyType({})
         #: each table's delta files lost (missing or unreadable) that decision 29 handed to a recovery, onto the epoch
         #: whose record named each: never read for the recovery's keys, deleted once it is published; the record's
         #: notes bracket or states name the keys instead (decision 31)
@@ -1111,9 +1128,6 @@ class DeltaFolds:
         #: the tables copies asked for since the last quiet pass (:meth:`full_owed`): that pass walks each one's records
         #: past its full's floor for a restored record (:meth:`_restored_past`). Read-only, replaced whole, the owner's
         self._quiet_asked: frozenset[str] = frozenset()
-        #: each table owed a recovery for a restored record (:meth:`_restored_past`), onto where its walk began: the
-        #: recovery walks again from there to the generation it reads (:meth:`_held_past`). Read-only, replaced whole
-        self._restored_from: Mapping[str, str] = MappingProxyType({})
         #: the quiet pass's interval, from the writer's start over a log that reads its newest epochs; None until then
         self._quiet_task: asyncio.Task[None] | None = None
         #: each table's states copies asked to be folded now (:meth:`fold_states`), for the next round: a read-only
@@ -1617,7 +1631,7 @@ class DeltaFolds:
         self._recheck = True
         self._marked = True
 
-    def _owe_recovery(self, table: str, why: _RecoveryWhy, *, detail: str) -> None:
+    def _owe_recovery(self, table: str, why: _RecoveryWhy, *, detail: str, restored_from: str | None = None) -> None:
         """mark ``table`` owed a recovery by key (decision 28) before any round folds it again: its epoch log was lost,
         so the order of its delta files left on the volume, and whether each one's commit landed, is unknown.
 
@@ -1635,7 +1649,10 @@ class DeltaFolds:
             "files name, read from L3 by key",
             extra={"extra_data": {"table": table, "why": why, "detail": detail}},
         )
-        self._recover = with_entry(self._recover, table, why)
+        held = self._recover.get(table)
+        # a recovery already owed for a restored record keeps its walk start: the recovery still vouches past that record
+        start = restored_from if restored_from is not None or held is None else held.restored_from
+        self._recover = with_entry(self._recover, table, _OwedRecovery(why, start))
         self._recheck = True
         self._marked = True
 
@@ -2571,11 +2588,11 @@ class DeltaFolds:
                     extra={"extra_data": {"table": name, "restored": restored[:5], "unmarked": unmarked[:5]}},
                 )
                 continue
-            self._restored_from = with_entry(self._restored_from, name, start)
             self._owe_recovery(
                 name,
                 "log_lost",
                 detail=f"restored records {restored[:5]} past the full's {start}: recovered by key, its parts past them",
+                restored_from=start,
             )
 
     async def _held_past(self, *, changes: EpochChangeReader | None, name: str, start: str, token: str) -> bool:
@@ -3413,7 +3430,8 @@ class DeltaFolds:
             return failed
         term = self._term
         assert term is not None  # noqa: S101 -- set by start() before any round looks
-        for name, why in sorted(self._recover.items()):
+        for name, owed in sorted(self._recover.items()):
+            why = owed.why
             if name in self._fresh:
                 continue  # owed a rebuild from L3 (a reset): it holds every change, and drops the recovery
             current = await asyncio.to_thread(current_full_manifest, self.root)
@@ -3430,7 +3448,7 @@ class DeltaFolds:
                 )
                 return failed
             try:
-                await self._recover_table(reader, name, why, term)
+                await self._recover_table(reader, name, owed, term)
             except BaseException as error:  # prawduct:allow prawduct/broad-except -- a recovery never fails a write: logged, counted, retried after the recheck's wait
                 self._recheck = True
                 if isinstance(error, asyncio.CancelledError):
@@ -3444,7 +3462,7 @@ class DeltaFolds:
                 )
         return failed
 
-    async def _recover_table(self, reader: _Reader, name: str, why: _RecoveryWhy, term: int) -> None:
+    async def _recover_table(self, reader: _Reader, name: str, owed: _OwedRecovery, term: int) -> None:
         """one table's recovery (decision 28): its generation read first, then the keys and prefixes its leftover delta
         files name (its own delta folder listed, the one listing of the volume), their rows read from L3 by key, written
         as one recovery delta, folded into the kept full and published in a worker process; the leftover files saved
@@ -3468,8 +3486,8 @@ class DeltaFolds:
         :ptype reader: _Reader
         :param name: the table
         :ptype name: str
-        :param why: why it is recovered
-        :ptype why: str
+        :param owed: why it is recovered, and a restored record's walk start
+        :ptype owed: _OwedRecovery
         :param term: the writer's term
         :ptype term: int
         :return: nothing
@@ -3477,6 +3495,7 @@ class DeltaFolds:
         :raises Exception: any failure of a read or a write; the caller logs, counts and retries it
         """
         table = self.tables[name]
+        why = owed.why
         # what was posted before the generation is read is judged covered by it; what comes after, not
         self._drain()
         asked = self._asked.get(name, 0)
@@ -3498,17 +3517,18 @@ class DeltaFolds:
                 extra={"extra_data": {"table": name, "why": why, "error": str(error)}},
             )
             return
-        start = self._restored_from.get(name)
-        if start is not None:
-            self._restored_from = without_entry(self._restored_from, name)
-            if (
-                why == "log_lost"
-                and not lost
-                and await self._held_past(changes=self._changes, name=name, start=start, token=token)
-            ):
-                # never vouched past a write the delta files may not hold: the recovery is dropped, the full kept
-                self._recover = without_entry(self._recover, name)
-                return
+        start = owed.restored_from
+        # the owed recovery, its walk start with it, stays until the walk below has answered and the recovery acted on
+        # it: a walk that raises leaves both, so the retry after the recheck's wait walks again
+        if (
+            start is not None
+            and why == "log_lost"
+            and not lost
+            and await self._held_past(changes=self._changes, name=name, start=start, token=token)
+        ):
+            # never vouched past a write the delta files may not hold: the recovery is dropped, the full kept
+            self._recover = without_entry(self._recover, name)
+            return
         leftovers, skipped = await asyncio.to_thread(_leftover_delta_files, self.root, name, known)
         # the recovery's own files beside the fulls: the keys reached, the notes' keys, the rows read; never held whole
         work = f"{_REBUILD_DIR}/{name}/{uuid.uuid7().hex}"
@@ -3585,7 +3605,10 @@ class DeltaFolds:
         if self._asked.get(name, 0) == asked:
             self._recover = without_entry(self._recover, name)
         else:
-            # asked again while it ran (decision 29): that file's epoch may be past the generation read; owed again
+            # asked again while it ran (decision 29): that file's epoch may be past the generation read; owed again,
+            # its restored record already vouched past by this recovery
+            if (held := self._recover.get(name)) is not None:
+                self._recover = with_entry(self._recover, name, replace(held, restored_from=None))
             self._recheck = True
             self._marked = True
         if lost:
