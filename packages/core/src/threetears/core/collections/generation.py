@@ -178,7 +178,11 @@ async def vouched_generation(source: GenerationSource, table_name: str) -> str:
 
 
 async def announce_unheard_writes(
-    source: GenerationSource, tables: Iterable[str], *, schema: str | None = None
+    source: GenerationSource,
+    tables: Iterable[str],
+    *,
+    schema: str | None = None,
+    tenancy: Tenancy | Mapping[str, Tenancy] | None = None,
 ) -> dict[str, str]:
     """advance each table once for writes that no collection made and no row broadcast names.
 
@@ -205,6 +209,12 @@ async def announce_unheard_writes(
     :param schema: the schema the writes ran in: an agent-schema table's record goes under it
         (:func:`advance_for_write`); ``None`` for a platform writer, which an agent-schema table refuses
     :ptype schema: str | None
+    :param tenancy: the tenancy a table no class defined here declares is keyed by: one for every such table, or one
+        by table name (a table the mapping does not name keeps today's fallback). A class's declaration always wins.
+        WHY: a writer that rewrites a table no imported class declares (a provider's table in an agent schema) knows
+        it is ``TENANT_BY_SCHEMA``; without it the record goes on ``_all``, where none of the table's pods read it.
+        ``None`` keys every table by its declaration, as before
+    :ptype tenancy: Tenancy | Mapping[str, Tenancy] | None
     :return: each table's token, as :meth:`GenerationSource.advance` returned it
     :rtype: dict[str, str]
     :raises GenerationUnavailableError: when any table could not be advanced, or its advance returned
@@ -215,7 +225,9 @@ async def announce_unheard_writes(
     for table in sorted(set(tables)):
         try:
             # a write nobody listed the rows of: its reach is the table, recorded as a reset (docstring)
-            token = await advance_for_write(source, table, None, schema=schema, reason=RESET_REASON)
+            token = await advance_for_write(
+                source, table, None, schema=schema, reason=RESET_REASON, tenancy=_announced_tenancy(table, tenancy)
+            )
         except GenerationUnavailableError as exc:
             failed[table] = str(exc)
             continue
@@ -231,6 +243,25 @@ async def announce_unheard_writes(
             f"they hold of these tables until each moves again: {failed}"
         )
     return tokens
+
+
+def _announced_tenancy(table: str, given: Tenancy | Mapping[str, Tenancy] | None) -> Tenancy | None:
+    """the tenancy :func:`announce_unheard_writes` keys ``table``'s record by: its class's declaration, else the one
+    given for it.
+
+    :param table: the table
+    :ptype table: str
+    :param given: the announcer's tenancy, for every table or by table
+    :ptype given: Tenancy | Mapping[str, Tenancy] | None
+    :return: the tenancy to key by; ``None`` for :func:`advance_for_write` to look the table up as it always does
+    :rtype: Tenancy | None
+    """
+    if given is None:
+        return None
+    declared = _declared_tenancy(table)
+    if declared is not None:
+        return declared
+    return given if isinstance(given, Tenancy) else given.get(table)
 
 
 #: the optional attribute a :class:`GenerationSource` sets to ``False`` when it can advance a table's
@@ -1127,13 +1158,27 @@ def tenancy_of_table(table_name: str) -> Tenancy:
         (:func:`~threetears.core.collections.undeclared_tables.report_undeclared_table`). NEXT RELEASE: refused.
     :rtype: Tenancy
     """
+    declared = _declared_tenancy(table_name)
+    if declared is not None:
+        return declared
+    report_undeclared_table(table_name, "tenancy")
+    return TENANCY_UNDECLARED
+
+
+def _declared_tenancy(table_name: str) -> Tenancy | None:
+    """the tenancy the first class defined here that names ``table_name`` declares, reporting nothing.
+
+    :param table_name: the table
+    :ptype table_name: str
+    :return: that declaration; ``None`` when no class defined here names the table with one
+    :rtype: Tenancy | None
+    """
     for cls in list(_TENANCY_CLASSES):
         if table_named_by_class(cls) == table_name:
             tenancy = getattr(cls, "tenancy", None)
             if isinstance(tenancy, Tenancy):
                 return tenancy
-    report_undeclared_table(table_name, "tenancy")
-    return TENANCY_UNDECLARED
+    return None
 
 
 async def advance_for_write(

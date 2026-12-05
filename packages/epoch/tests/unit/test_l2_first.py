@@ -40,9 +40,15 @@ from threetears.core.collections.l2_first import (
 )
 from threetears.core.config import DefaultCoreConfig
 from threetears.core.entities.base import BaseEntity
-from threetears.core.exceptions import GenerationUnavailableError, L2LostError, SchemaTenantUnknownError
+from threetears.core.exceptions import (
+    CommittedEpochHeldError,
+    GenerationUnavailableError,
+    L2LostError,
+    SchemaTenantUnknownError,
+)
 from threetears.core.tenancy import TENANT_BY_SCHEMA, schema_tenant, tenant_column, value_tenant
 from threetears.core.testing.kv import FakeNatsClient
+from threetears.core.utils.write_ledger import process_write_ledger
 from threetears.epoch import (
     EPOCH_CHANGES_BUCKET,
     EPOCH_CHANGES_FILL_WARN_RATIO,
@@ -736,3 +742,36 @@ class TestABacklogIsSavedManyRowsAtOnce:
 
         assert result.saved == 5
         assert sorted(fleet.feed_l3.rows) == [f"precinct-{n}" for n in range(5)]
+
+
+async def _held_landed() -> None:
+    return None
+
+
+class TestAnL2FirstWriteTheFullLogRefusedNeverSaysItsEpochIsHeld:
+    async def test_a_refused_l2_first_save_raises_plain_with_an_older_held_entry_of_the_table(self) -> None:
+        """Flips if an L2-first save the full change log refused reads as committed with its epoch held: its append
+        IS its commit, so nothing was written, and a caller taking it as saved loses the row. An older entry of the
+        same table held in the ledger must not change that."""
+        bus = FakeNatsClient()
+        pod = _Pod(bus, retention=EpochChangeRetention(max_bytes=3000))
+        await pod.source.start_log()
+        l3 = _L3()
+        results = _Results(pod.registry, l3)
+        ledger = process_write_ledger()
+        older = ledger.lost_advance(_TABLE, _held_landed, error="an older write's advance")
+        try:
+            refused: GenerationUnavailableError | None = None
+            for n in range(200):
+                try:
+                    await _save(results, f"precinct-{n:03d}", str(n))
+                except GenerationUnavailableError as exc:
+                    refused = exc
+                    break
+            assert refused is not None, "the change log never filled"
+            assert "maximum bytes" in str(refused)
+            assert not isinstance(refused, CommittedEpochHeldError)
+            assert f"precinct-{n:03d}" not in l3.rows
+            assert ledger.lost[-1] is older
+        finally:
+            ledger.release(older)

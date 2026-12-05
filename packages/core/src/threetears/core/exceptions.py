@@ -2,12 +2,16 @@
 
 from __future__ import annotations
 
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from threetears.nats.errors import KvError
 
+if TYPE_CHECKING:
+    from threetears.core.utils.write_ledger import LostAdvance
+
 __all__ = [
     "ChangeLogKeyRefusedError",
+    "CommittedEpochHeldError",
     "ConcurrentModificationError",
     "RestoreTooLargeError",
     "CorruptCacheEntry",
@@ -69,6 +73,37 @@ class ChangeLogKeyRefusedError(GenerationUnavailableError):
         self.table = table
         self.keys = keys
         self.tenants = tenants
+
+
+class CommittedEpochHeldError(GenerationUnavailableError):
+    """Raised when a write committed to L3 and its epoch advance failed, and the process's writer ledger now holds
+    that advance (:meth:`~threetears.core.utils.write_ledger.WriteLedger.lost_advance`) and retries it until it lands.
+
+    Raised for this write's own advance only, so a caller can tell from the exception itself that THIS write is in L3
+    and THIS write's epoch is held, without looking for another held entry of the table (an older one would say
+    nothing about this write). A failure the ledger did not take (the commit did not land, the change was refused
+    before anything advanced, a retry that is itself the ledger's) raises the error it always did. ``__cause__`` is
+    the advance's own failure.
+
+    :ivar table: the table
+    :ivar entry: this write's entry in the ledger; it leaves :attr:`WriteLedger.lost` once a retry lands it
+    """
+
+    def __init__(self, message: str, *, table: str, entry: LostAdvance) -> None:
+        """record the table and the held entry.
+
+        :param message: why the advance failed, and that it is held
+        :ptype message: str
+        :param table: the table
+        :ptype table: str
+        :param entry: this write's entry in the ledger
+        :ptype entry: LostAdvance
+        :return: nothing
+        :rtype: None
+        """
+        super().__init__(message)
+        self.table = table
+        self.entry = entry
 
 
 class RestoreTooLargeError(GenerationUnavailableError):
