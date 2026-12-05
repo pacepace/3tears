@@ -69,14 +69,37 @@ mark's X is too (``threetears_restore_margin_violations_total``). Each keeper ju
 one naming its database, or (an older writer's, naming none) one of a table of its schema. The log's owner reads the
 log by sequence; a keeper beside reads each of its schema's tables' records by the table's keys (``changes_after``),
 never by sequence (2026-11-24: that read's subject rides in its request body, where no grant can narrow it). It only
-checks and reports.
+checks and reports. It skips the log's anchors, and a sequence the log no longer holds (aged out, or removed by a
+reset's rollup: ``epoch_at`` answers None for it).
+
+**Anchors** (design-change-log-stays-under-its-bound.md 3.4). A reset record replaces its table's older records
+(``Nats-Rollup: sub``); where that table held the log's oldest record, the log's first sequence would jump forward and
+every follower of any other table whose mark is older would be judged ``aged_out`` (``changes_after``,
+``quiet_after``): a false recovery. So the log's owner appends an anchor, a keys-unknown record of
+:data:`~threetears.core.collections.epoch_change.LOG_ANCHOR_TABLE` on ``_all``, a key no reset ever names: when it
+declares the log, when it declares a lost log's restore (before any restored record), at a process's first pass as the
+log's keeper, and every quiet-pass interval (:func:`~threetears.core.collections.epoch_change.quiet_pass_interval`: 4 per
+retention, 6 h at 24 h). The first sequence then moves only by age, past an anchor at most one interval newer than the
+retention. An anchor names ``s_min`` = X of the keeper's newest mark (of a restore: of the lost log's oldest mark, the
+lowest X it could read from), so the cleanup floor F stays defined while an anchor is the oldest record. 4 records a
+day, ~500 bytes each; no L3.
+
+**The bound raised, rollups on.** After each lease claim, once this process has an anchor in the log, the owner asks
+its source to raise the log's ``max_bytes`` to the bound the source declares (never lowering it) and to allow
+rollups (``EpochGenerationSource.raise_bound(rollups=True)``), where the source offers it: an older
+``threetears-epoch`` does not, and its log is left as it is. Never before the anchor, so a log with rollups on always holds one.
+
+**The fill, on the keeper's timer.** At each mark the owner calls its source's ``observe_change_log_fill``: one
+``STREAM.INFO`` every 30 s sets ``threetears_epoch_changes_fill_ratio`` and its WARNING at 75 %, with no Prometheus
+scrape needed.
 """
 
 from __future__ import annotations
 
 import asyncio
+import inspect
 import time
-from collections.abc import AsyncIterable, Sequence
+from collections.abc import AsyncIterable, Callable, Sequence
 from contextlib import AbstractAsyncContextManager
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta
@@ -88,7 +111,13 @@ from threetears.observe.metrics import counter, gauge
 
 from threetears.core.change_note_fold import RestoreFolder
 from threetears.core.collections.change_notes import RESTORE_BUDGET_RATIO, NotedChange
-from threetears.core.collections.epoch_change import EpochChange, EpochWalk
+from threetears.core.collections.epoch_change import (
+    LOG_ANCHOR_TABLE,
+    ChangedRow,
+    EpochChange,
+    EpochWalk,
+    quiet_pass_interval,
+)
 from threetears.core.collections.quiet_cleanup import held_window_floor
 from threetears.core.collections.table_restore import RestoredTable, StampedTable, TableChanges, restored_tables
 from threetears.core.coordination.lease import KVLease, LeaseUnavailable
@@ -100,7 +129,9 @@ from threetears.core.ddl.row_epoch import epoch_wall_ms, restore_floor
 from threetears.core.ddl.session import ConnectionSession
 from threetears.core.declared import whole_read
 from threetears.core.keyed import Fragment, Sort, delete_before, keyset_page, keyset_rows
+from threetears.core.exceptions import GenerationUnavailableError
 from threetears.core.sql_fragments import quote_identifier
+from threetears.core.tenancy import ALL_TENANTS
 
 if TYPE_CHECKING:
     from threetears.core.coordination.lease import HeldLease
@@ -338,6 +369,33 @@ class _ChangeLogKeeping(Protocol):
         """
         ...
 
+    async def advance_with_change(
+        self,
+        table_name: str,
+        rows: Sequence[ChangedRow] | None,
+        *,
+        keys_unknown: bool = False,
+        tenant: str | None = None,
+        s_min: int | None = None,
+    ) -> str:
+        """append one record: the keeper appends its anchors with it (keys unknown, on ``_all``).
+
+        :param table_name: the table
+        :ptype table_name: str
+        :param rows: the rows; ``None`` for an anchor
+        :ptype rows: Sequence[ChangedRow] | None
+        :param keys_unknown: the record names no rows
+        :ptype keys_unknown: bool
+        :param tenant: the key's tenant token
+        :ptype tenant: str | None
+        :param s_min: the lowest stamp the record vouches for
+        :ptype s_min: int | None
+        :return: the token appended
+        :rtype: str
+        :raises GenerationUnavailableError: when the record could not be appended
+        """
+        ...
+
 
 class _Pool(Protocol):
     """what the keeper needs of the L3 pool (an ``asyncpg.Pool`` is one)."""
@@ -393,6 +451,7 @@ class KeeperPass:
     :ivar adopted: the incarnation of a log the keeper found that it did not know
     :ivar put_back: the incarnation of a restored log this keeper, beside the log's owner, put its own changes back into
     :ivar marked: the pass wrote a mark
+    :ivar anchor: the token of the anchor the pass appended (module docstring, Anchors); None when none was due
     :ivar scrub: what the scrub found
     """
 
@@ -401,6 +460,7 @@ class KeeperPass:
     adopted: str | None = None
     put_back: str | None = None
     marked: bool = False
+    anchor: str | None = None
     scrub: ScrubPass = field(default_factory=ScrubPass)
 
 
@@ -473,6 +533,7 @@ class LogKeeper:
         scrub_every: timedelta = _SCRUB_EVERY,
         scrub_batch: int = _SCRUB_BATCH,
         keeps_log: bool = True,
+        clock: Callable[[], float] = time.monotonic,
     ) -> None:
         """capture what the keeper works between; no I/O.
 
@@ -492,6 +553,8 @@ class LogKeeper:
         :param keeps_log: this keeper owns the change log: it declares it where it knows none and puts a lost one back.
             ``False`` for a keeper in a second database beside a log another keeper owns (module docstring)
         :ptype keeps_log: bool
+        :param clock: the monotonic clock the anchors' interval is timed by (a test drives it)
+        :ptype clock: Callable[[], float]
         :return: nothing
         :rtype: None
         :raises ValueError: when an interval is not positive or the batch is under one; when the log names a database
@@ -535,6 +598,22 @@ class LogKeeper:
         #: a keeper beside: the restored log it put its changes back into before the owner labelled it, the lost log,
         #: and the mark it put back from, so the label's covered_from is checked against it once it is written
         self._unchecked: tuple[str, str, int | None] | None = None
+        self._clock = clock
+        #: the anchor this process last appended: the log's incarnation, and when (by ``clock``); None before its first
+        self._anchored: tuple[str, float] | None = None
+        #: the bound raise this process last tried: the log's incarnation, the anchor it followed (its time), whether it
+        #: landed. None while one is owed: at the start and after each lease claim (:meth:`lease_claimed`)
+        self._raised: tuple[str, float, bool] | None = None
+        #: when (by ``clock``) the last due anchor failed to append; the next try waits one mark interval
+        self._anchor_failed_at: float | None = None
+
+    def lease_claimed(self) -> None:
+        """this process just took the keeper's lease: the log's bound raise is owed again, once an anchor is in.
+
+        :return: nothing
+        :rtype: None
+        """
+        self._raised = None
 
     async def install(self, policy: DdlLockPolicy | None = None) -> None:
         """create the marks table where missing, under the database's DDL lock, every index of it usable: one a failed
@@ -610,6 +689,9 @@ class LogKeeper:
             if known is None:
                 result.started = await self._log.start_log()
                 result.marked = await self._mark(read_at, force=True)
+                # the anchor next, the log's first record (module docstring, Anchors), after the mark so the mark keeps
+                # the empty log's position; it names X of that mark
+                result.anchor = await self._anchor(restore_floor(int(read_at.timestamp() * 1000)))
             else:
                 # the restore's worker exits when it ends (RestoreFolder): a restore is rare, the worker 193 MiB
                 async with RestoreFolder() as folder:
@@ -632,12 +714,122 @@ class LogKeeper:
             self._adopt(known, state)
             result.adopted = state.incarnation
         result.marked = await self._mark(read_at, state, force=adopted)
+        if self._keeps_log:
+            # the newest mark is the one just written, or (not marked this pass, so not adopted) the one read above
+            mark_at = read_at if result.marked or newest is None else newest.at
+            result.anchor = await self._keep_anchored(state, restore_floor(int(mark_at.timestamp() * 1000)))
+            await self._raise_bound(state)
         now = time.monotonic()
         if self._scrubbed_at is None or now - self._scrubbed_at >= self._scrub_every.total_seconds():
             self._scrubbed_at = now
             result.scrub = await self._scrub(state)
         _KEEPER_LAST_PASS.set(time.time())
         return result
+
+    async def _anchor(self, s_min: int | None) -> str:
+        """append one anchor: a keys-unknown record of :data:`LOG_ANCHOR_TABLE` on ``_all`` (module docstring, Anchors).
+
+        The tenant is named (``_all``) rather than left to the table's declared tenancy: no class declares this table,
+        and a lookup would report it as an undeclared one.
+
+        :param s_min: X of the mark it follows, so the cleanup floor stays defined while it is the oldest record;
+            ``None`` names none
+        :ptype s_min: int | None
+        :return: the anchor's token
+        :rtype: str
+        :raises GenerationUnavailableError: when it could not be appended
+        """
+        extra: dict[str, Any] = {}
+        # an older source's advance_with_change names no s_min: the anchor then names none (as epoch_change._takes)
+        method = self._log.advance_with_change
+        if s_min is not None and "s_min" in inspect.signature(method).parameters:
+            extra["s_min"] = s_min
+        token = await method(LOG_ANCHOR_TABLE, None, keys_unknown=True, tenant=ALL_TENANTS, **extra)
+        self._anchored = (token.rpartition(":")[0], self._clock())
+        self._anchor_failed_at = None
+        return token
+
+    async def _keep_anchored(self, state: ChangeLogState, s_min: int) -> str | None:
+        """append an anchor when this process has none in the log ``state`` names, or its last is a quiet-pass interval
+        old (:func:`~threetears.core.collections.epoch_change.quiet_pass_interval`: the log's ``max_age`` over 4).
+
+        A failed append (a full log among the causes) is said at ERROR and tried again a mark interval later; the pass
+        goes on, so the keeper still marks and scrubs.
+
+        :param state: the log, as this pass read it
+        :ptype state: ChangeLogState
+        :param s_min: X of the keeper's newest mark
+        :ptype s_min: int
+        :return: the anchor's token, or None when none was due or it failed
+        :rtype: str | None
+        """
+        now = self._clock()
+        anchored = self._anchored
+        if (
+            anchored is not None
+            and anchored[0] == state.incarnation
+            and now - anchored[1] < quiet_pass_interval(state).total_seconds()
+        ):
+            return None
+        failed = self._anchor_failed_at
+        if failed is not None and now - failed < self._mark_every.total_seconds():
+            return None
+        try:
+            return await self._anchor(s_min)
+        except GenerationUnavailableError as exc:
+            self._anchor_failed_at = now
+            contain(
+                exc,
+                log=log,
+                what="the change log's anchor was not appended; a reset may then move the log's first sequence past "
+                "a quiet follower's mark. Tried again at the next mark",
+                level="error",
+            )
+            return None
+
+    async def _raise_bound(self, state: ChangeLogState) -> None:
+        """once per lease claim and per log, after this process's anchor is in it: ask the source to raise its log's
+        ``max_bytes`` to the bound it declares (never lowering it) and turn rollups on (module docstring). A source
+        without ``raise_bound`` (an older ``threetears-epoch``) is left alone: its log keeps its bound and takes no
+        rollups. A failed raise is said at ERROR and tried again after the next anchor.
+
+        :param state: the log, as this pass read it
+        :ptype state: ChangeLogState
+        :return: nothing
+        :rtype: None
+        """
+        anchored = self._anchored
+        if anchored is None or anchored[0] != state.incarnation:
+            return  # never before an anchor: a log with rollups on always holds one
+        raised = self._raised
+        if raised is not None and raised[0] == state.incarnation and (raised[2] or raised[1] == anchored[1]):
+            return
+        raise_bound = getattr(self._log, "raise_bound", None)
+        if not callable(raise_bound):
+            # NOSILENT: an older source has no in-place raise; its log keeps its bound and takes no rollups
+            self._raised = (state.incarnation, anchored[1], True)
+            return
+        try:
+            await raise_bound(rollups=True)
+        # prawduct:allow prawduct/broad-except -- the raise is the log's own update; a failure must not stop the marks
+        except Exception as exc:
+            self._raised = (state.incarnation, anchored[1], False)
+            contain(exc, log=log, what="the change log's bound was not raised, nor rollups turned on", level="error")
+            return
+        self._raised = (state.incarnation, anchored[1], True)
+        after = await self._log.log_state()
+        log.info(
+            "the change log's keeper asked its source to raise the log's bound to the declared one (never lowering "
+            "it) and to allow rollups",
+            extra={
+                "extra_data": {
+                    "incarnation": state.incarnation,
+                    "max_bytes_before": state.max_bytes,
+                    "max_bytes_after": None if after is None else after.max_bytes,
+                    "rollups": True,
+                }
+            },
+        )
 
     async def _now(self) -> datetime:
         """the database's clock.
@@ -719,6 +911,12 @@ class LogKeeper:
         await self.keep_window_marks(state)
         if self._keeps_log:
             await self._publish_floor(state)
+            # WHY here (design-change-log-stays-under-its-bound.md 5, "The fill check on a timer"): the fill gauge and
+            # its 75 % WARNING were set only when Prometheus scraped the hub; on the mark's timer they need no scrape.
+            # One STREAM.INFO a mark (30 s), the observation's own read; a source without it (older epoch) skips it
+            observe = getattr(self._log, "observe_change_log_fill", None)
+            if callable(observe):
+                await observe()
         return True
 
     async def _publish_floor(self, state: ChangeLogState) -> int | None:
@@ -899,14 +1097,22 @@ class LogKeeper:
         :rtype: str | None
         :raises GenerationUnavailableError: when the log cannot be declared or written; the next pass redoes it
         """
+        # the lost log's marks are read before the log is declared, so nothing stands between the declaration and its
+        # anchor: one keyed read of marks that no longer change (no mark of a lost log is written)
+        marks = await self._marks_of(lost)
         if incarnation is None:
             incarnation = await self._log.begin_restore(lost)
             if incarnation is None:
                 return None
+        anchored = self._anchored
+        if anchored is None or anchored[0] != incarnation:
+            # the restored log's first record (module docstring, Anchors), before any restored one. It names X of the
+            # lost log's oldest mark, the lowest X the restore can read from, so the cleanup floor it gives while it is
+            # the oldest record is never above a restored record's own s_min
+            await self._anchor(_x(marks[0]) if marks else None)
         folder.start()
         began = time.monotonic()
         tables = await restored_tables(self._pool)
-        marks = await self._marks_of(lost)
         chosen: _Mark | None = None
         label: int | None = None
         appended = 0
@@ -1104,6 +1310,9 @@ class LogKeeper:
             # (identity-core's), whose tables are in that database; read here, each of theirs would be judged against
             # this database's tables. A record naming its database is this keeper's exactly when it names this one;
             # only an older writer's, naming none, is judged by its table being of this keeper's schema
+            # the log's anchors are the keeper's own, of no table a restore reads back (module docstring, Anchors):
+            # skipped, as a sequence the log no longer holds is (epoch_at answers None for it)
+            read = [record for record in read if record.table != LOG_ANCHOR_TABLE]
             records = [
                 record
                 for record in read
@@ -1116,7 +1325,7 @@ class LogKeeper:
             # pod's grant never names it (threetears.nats.subject_permissions) and every such read was refused and
             # waited out its 5 s deadline. A keeper beside judges only its own tables, so it reads only theirs
             records = await self._own_epochs_between(sorted(schema_tables), incarnation, start, end)
-            # the range's other records, counted, never read: every sequence after the log's first is held
+            # the range's other records, counted, never read (a sequence a reset's rollup removed counts among them)
             others = max(0, end - start - len(records))
         result = ScrubPass(checked=len(records), position=_token(incarnation, end), others=others)
         result.margin_violations = await self._check_margins(incarnation, records)
@@ -1261,6 +1470,8 @@ async def run_log_keeper(held: HeldLease, keeper: LogKeeper, *, every: timedelta
     :return: nothing, once the lease is lost
     :rtype: None
     """
+    # each claim owes the log's bound raise again (LogKeeper._raise_bound), once the keeper's anchor is in it
+    keeper.lease_claimed()
     while held.lost_reason is None:
         try:
             await keeper.run_pass()
