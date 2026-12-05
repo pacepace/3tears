@@ -18,6 +18,7 @@ import pytest
 from threetears.core import frozen_state
 from threetears.core.collections.epoch_change import ChangedRow
 from threetears.core.collections.registry import CacheInvalidationMessage, CollectionRegistry
+from threetears.core.testing.calibrate import best_seconds_interleaved, budget_problem
 from threetears.core.testing.keyed_statements import bound_values
 from threetears.core.testing.kv import FakeNatsClient
 from threetears.epoch import (
@@ -1047,3 +1048,198 @@ async def test_a_set_that_declares_no_found_by_column_builds_no_lookup(monkeypat
         rows.rows.on_row(_TABLE, _changed(added))
         await rows.settled()
         assert len(changed) == maps, f"maps changed at a followed insert for {standing.found_by}"
+
+
+def _packed_order(key: tuple[Any, ...], kinds: tuple[str, ...]) -> int:
+    """the oracle: the one int the cold build sorted a key of UUIDs and integers by before UUID keys of any width had a
+    shape of their own (each part in its own fixed width, an integer offset to be non-negative), copied here as it was."""
+    widths = {"uuid": (128, 0), "bigint": (64, 2**63), "integer": (64, 2**63)}
+    value = 0
+    for part, kind in zip(key, kinds, strict=True):
+        width, offset = widths[kind]
+        value = value << width | ((part.int if kind == "uuid" else part) + offset)
+    return value
+
+
+def _uuid_table(key: tuple[str, ...], size: int) -> tuple[list[dict[str, Any]], list[tuple[Any, ...]]]:
+    """``size`` rows keyed by ``key``'s UUIDs (edges among them), and their keys in the oracle's order."""
+    kinds = ("uuid",) * len(key)
+    pick = random.Random(f"uuid-width-{len(key)}-{size}")
+    cold_rows = [{column: _value("uuid", pick) for column in key} | {"v": n} for n in range(size)]
+    held_keys = {tuple(row[column] for column in key) for row in cold_rows}
+    expected = sorted(held_keys, key=lambda each: _packed_order(each, kinds))
+    assert expected == sorted(held_keys), "the oracle orders as the UUIDs do"
+    return cold_rows, expected
+
+
+@pytest.mark.parametrize("width", [1, 2, 3, 4])
+async def test_a_key_of_uuids_of_any_width_is_held_in_the_order_the_packed_loop_gave(width: int) -> None:
+    """Flips if a key of UUIDs only, of any width, is held in another order than the one int the packed loop made of
+    its parts gave (and so than the UUIDs' own order): the shape that makes one int a key without a loop over its
+    parts must order exactly as the loop did, edges among the values (0, 2**128 - 1, small ints)."""
+    kinds = ("uuid",) * width
+    key = tuple(f"k{n}" for n in range(width))
+    standing = Standing(table="t", key=key, key_types=kinds, held=("v",), member=lambda row: True)
+    for size in (0, 1, 64, 4_097, 9_000):
+        # the table and the order it is held against are made off the loop: setup, not a turn of the set's
+        cold_rows, expected = await asyncio.to_thread(_uuid_table, key, size)
+        rows = _held_from(standing, cold_rows)
+        assert await rows.keys() == expected, f"{width} UUIDs at {size} rows"
+
+
+def _found_standing(case: str) -> Standing:
+    """a set found by two columns, in one of the shapes its lookups are gathered in: a found column inside the key and
+    one outside it, UUIDs, signed integers and text."""
+    shapes: dict[str, tuple[tuple[str, ...], tuple[str, ...], tuple[str, ...], tuple[str, ...]]] = {
+        # key types, held columns, found-by columns, found-by types
+        "two uuids, found by a key uuid and a held text": (("uuid", "uuid"), ("o",), ("k1", "o"), ("uuid", "text")),
+        "bigint and uuid, found by a key bigint and a held bigint": (
+            ("bigint", "uuid"),
+            ("n",),
+            ("k0", "n"),
+            ("bigint", "bigint"),
+        ),
+        "text and integer, found by a key integer and a held uuid": (
+            ("text", "integer"),
+            ("u",),
+            ("k1", "u"),
+            ("integer", "uuid"),
+        ),
+        "one uuid, found by a held uuid and a held integer": (("uuid",), ("u", "i"), ("u", "i"), ("uuid", "integer")),
+    }
+    key_types, held, found_by, found_by_types = shapes[case]
+    return Standing(
+        table="t",
+        key=tuple(f"k{n}" for n in range(len(key_types))),
+        key_types=key_types,
+        held=(*held, "keep"),
+        member=lambda row: bool(row["keep"]),
+        found_by=found_by,
+        found_by_types=found_by_types,
+    )
+
+
+def _found_rows(standing: Standing, size: int, pick: random.Random) -> list[dict[str, Any]]:
+    """up to ``size`` rows of ``standing``, each key read once: each found value drawn from a dozen values so many rows
+    share one, each other key part drawn afresh (edges among them); a held found value NULL now and then, and a row in
+    seven not standing."""
+    pools = {
+        column: [_value(kind, pick) for _ in range(12)]
+        for column, kind in zip(standing.found_by, standing.found_by_types, strict=True)
+    }
+    rows: dict[tuple[Any, ...], dict[str, Any]] = {}
+    for n in range(size):
+        row: dict[str, Any] = {
+            column: pick.choice(pools[column]) if column in pools else _value(kind, pick)
+            for column, kind in zip(standing.key, standing.key_types, strict=True)
+        }
+        for column in standing.held:
+            if column in pools:
+                row[column] = None if pick.random() < 0.1 else pick.choice(pools[column])
+        row["keep"] = n % 7 != 3
+        rows.setdefault(standing.key_of(row), row)
+    return list(rows.values())
+
+
+async def _found_as_walked(rows: StandingRows, standing: Standing, values: Mapping[str, list[Any]]) -> None:
+    """every found-by answer of ``rows`` for each of ``values`` equals a walk of what it holds, and each held row with
+    a value is found by it once."""
+    held = await rows.held()
+    for column in standing.found_by:
+        distinct = list(dict.fromkeys(values[column]))
+        for value in distinct:
+            assert await rows.found_by(column, value) == _walked(held, column, value), f"{column} = {value!r}"
+        found = [key for value in distinct for key in await rows.found_by(column, value)]
+        assert sorted(found) == sorted(key for key, row in held.items() if row[column] is not None), column
+
+
+@pytest.mark.parametrize(
+    "case",
+    [
+        "two uuids, found by a key uuid and a held text",
+        "bigint and uuid, found by a key bigint and a held bigint",
+        "text and integer, found by a key integer and a held uuid",
+        "one uuid, found by a held uuid and a held integer",
+    ],
+)
+async def test_the_lookups_gathered_in_the_cold_pass_answer_as_a_walk_of_the_held_rows(case: str) -> None:
+    """Flips if a found-by lookup the cold read gathers in its own pass (each entry's sort key made from the key's own)
+    answers any value otherwise than a walk of the held rows: a found column inside the key or outside it, UUIDs,
+    negative integers and text, a NULL value, rows that do not stand; and with a key read twice (the last row held,
+    its value the one found), at sizes either side of a build step."""
+    standing = _found_standing(case)
+    pick = random.Random(case)
+    for size in (1, 64, 4_097, 9_000):
+        cold_rows = _found_rows(standing, size, pick)
+        values = {column: [row[column] for row in cold_rows if row[column] is not None] for column in standing.found_by}
+        await _found_as_walked(_held_from(standing, cold_rows), standing, values)
+        # a tenth of the keys read again later with other found values: the later row is the one held and found
+        again = [
+            dict(
+                row, **{column: pick.choice(values[column]) for column in standing.found_by if column in standing.held}
+            )
+            for row in cold_rows[: size // 10 + 1]
+        ]
+        await _found_as_walked(_held_from(standing, cold_rows + again), standing, values)
+
+
+async def test_a_found_value_of_another_type_is_refused_as_the_walk_refused_it() -> None:
+    """Flips if the cold read refuses a found-by value of another type than declared otherwise than a walk of the held
+    rows in key order did: the first such value in key order named (whatever order the rows were read in), and none
+    refused that is not held (a row that does not stand, or one read again with a value of its type)."""
+    customer, low, high = uuid4(), UUID(int=1), UUID(int=2)
+    standing = _owned()
+
+    def row(agent: UUID, owner: Any, *, deleted: bool = False) -> dict[str, Any]:  # noqa: ANN401
+        return {"customer_id": customer, "id": agent, "is_deleted": deleted, "owner": owner}
+
+    two_wrong = _held_from(standing, [row(high, 8), row(low, 7)])
+    with pytest.raises(ValueError, match="found-by column 'owner' holds 7, not a str"):
+        await two_wrong.count()
+    read_again = _held_from(standing, [row(low, 7), row(high, "bob"), row(low, "ann")])
+    assert await read_again.found_by("owner", "ann") == [(customer, low)]
+    assert await read_again.found_by("owner", "bob") == [(customer, high)]
+    not_standing = _held_from(standing, [row(low, 7, deleted=True), row(high, "bob")])
+    assert await not_standing.found_by("owner", "bob") == [(customer, high)]
+    assert await not_standing.found_by("id", low) == []
+
+
+#: the held rows of the speed test below: about the hub's active agents (two UUIDs a key, found by id) at real size
+_SPEED_ROWS = 17_143
+
+
+# times against the host's quiet (best_seconds_interleaved): run apart, never beside other work (tests/timing_suite.py)
+@pytest.mark.loop_timing
+async def test_the_cold_build_with_a_found_by_lookup_costs_little_more_than_without() -> None:
+    """Flips if the cold build of 17,143 rows keyed by two UUIDs, found by one of them, costs past 2.4 times the same
+    build with no lookup declared (each best of 7, the two run turn about). The lookup was a second walk of the
+    finished map, each entry's three UUIDs sorted by a loop over its parts.
+
+    This test on the testament pool's exclusive loop_timing runner, five runs each, 2026-12-04: with the second walk
+    2.7-2.9x (24.8-26.3 ms against 9.1-9.4 ms); with the lookup gathered in the cold pass and three UUIDs one
+    expression, 1.8-2.1x (17.9-18.3 ms against 8.6-8.8 ms; one run 36.6 against 20.1). CPU on an Apple M4 at load 7,
+    11 interleaved runs each: 3.65x best and 3.06x median before (67.6 ms against 18.5 ms best), 1.96x and 2.09x after
+    (41.6 ms against 21.2 ms). What is left of the lookup is its entries (about 6 ms on the M4) and its own sorted
+    build (about 10 ms), each as large as the held map's own, so the factor sits between the two."""
+    pick = random.Random(_SPEED_ROWS)
+    cold_rows = [
+        {"customer_id": UUID(int=pick.getrandbits(128)), "id": UUID(int=pick.getrandbits(128)), "is_deleted": False}
+        for _ in range(_SPEED_ROWS)
+    ]
+    found = Standing(
+        table=_TABLE,
+        key=("customer_id", "id"),
+        key_types=("uuid", "uuid"),
+        held=("is_deleted",),
+        member=lambda row: not row["is_deleted"],
+        found_by=("id",),
+        found_by_types=("uuid",),
+    )
+
+    async def build(standing: Standing) -> None:
+        assert await _held_from(standing, cold_rows).count() == _SPEED_ROWS
+
+    baseline, took = await best_seconds_interleaved(lambda: build(_standing()), lambda: build(found), runs=7)
+    print(f"cold build of {_SPEED_ROWS} rows: {took * 1000:.1f} ms found by id, {baseline * 1000:.1f} ms without")
+    problem = budget_problem("the cold build with a found-by lookup", took, baseline, factor=2.4)
+    assert problem is None, problem

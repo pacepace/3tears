@@ -8,6 +8,16 @@ packages (bumped in lock-step).
 
 ## v0.96.6 -- 2026-12-03
 
+### epoch: a standing set's found-by lookup is gathered in the cold read's own pass
+
+A `StandingRows` set with a `found_by` lookup built that lookup by a second walk over the finished set, and
+sorted a lookup key of three UUIDs through the general per-part loop. The lookup's entries and sort keys are
+now gathered in the same pass that builds the set, and a key made only of UUIDs sorts as one integer at any
+width. Measured at 17,143 rows keyed by two UUIDs with a lookup by one of them (Apple M4): the three-UUID sort
+key 11.1 ms to 3.0 ms; the cold build with the lookup 67.6 ms to 41.6 ms; without a lookup unchanged. What a
+find answers, the order held, and what is refused are unchanged: a cold read that returns a key twice, or a
+value of another type than declared, takes the walk as before.
+
 ### evals: the job lease holder takes its clock from outside
 
 **Added:** `JobLeases(..., clock=..., sleep=...)`: every reckoning the holder makes of how old a lease is (the
