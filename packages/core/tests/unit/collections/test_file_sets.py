@@ -33,7 +33,7 @@ from threetears.core.collections.file_sets import (
     live_files,
 )
 from threetears.core.collections.delta_files import DeltaFileUnreadableError
-from threetears.core.collections.file_set_files import file_set_dir, file_set_time, read_live_rows
+from threetears.core.collections.file_set_files import file_set_dir, file_set_time, read_live_merged
 from threetears.core.process_workers import JobCost, MemoryMeasure, ProcessWorkers, job_cost
 from threetears.core.shared_arrow import SharedArrowStore
 
@@ -1168,11 +1168,11 @@ async def test_a_resets_full_continues_the_time_blocks(writer: FileSetWriter, ro
     await _lookup_matches_record_at(writer, root, spec, records)
 
 
-# -- the rows a reader holds after the live chain (read_live_rows) ---------------------------------------------------
+# -- the rows a reader holds after the live chain (read_live_merged) ---------------------------------------------------
 
 
 def _live_rows(root: Path, spec: FileSetSpec) -> tuple[int, dict[str, pa.Table]]:
-    return read_live_rows(root, spec.set_name, spec.cut, spec.plans())
+    return read_live_merged(root, spec.set_name, spec.cut, spec.plans())
 
 
 async def test_the_live_rows_of_a_full_alone_are_its_rows(writer: FileSetWriter, root: Path) -> None:

@@ -66,7 +66,7 @@ level: it bundles, covers and counts toward the next full as its unmarked kind d
 
 **Built by merging, never by re-querying.** A bundle is its deltas _combined; a new full is the previous full with the
 deltas since _combined and _applied, all read off the volume and merged in memory here, in the worker process. No
-database is read. :func:`read_live_rows` answers the rows a reader holds after loading a cut's live chain by the same
+database is read. :func:`read_live_merged` answers the rows a reader holds after loading a cut's live chain by the same
 code path, for a check or a test (whole-cut work, in a worker process).
 
 **Names, written once, every version kept.** Under the delta files' root (:func:`~threetears.core.collections.
@@ -160,7 +160,7 @@ __all__ = [
     "file_set_time",
     "read_live_positions",
     "read_live_record",
-    "read_live_rows",
+    "read_live_merged",
     "read_record_at",
     "read_version_record",
     "write_file_set_first_job",
@@ -1469,7 +1469,7 @@ def read_live_record(root: Path, set_name: str, cut: str, *, with_times: bool = 
     return live
 
 
-def read_live_rows(root: Path, set_name: str, cut: str, plans: Sequence[TablePlan]) -> tuple[int, dict[str, Any]]:
+def read_live_merged(root: Path, set_name: str, cut: str, plans: Sequence[TablePlan]) -> tuple[int, dict[str, Any]]:
     """the rows a reader holds after loading the cut's live full and applying its live chain: ``live.json`` read, then
     the full it names, then the fewest of its delta files that take the full to the live version (at each version
     the file reaching furthest, a bundle over its singles, as a browser holding nothing plans it), folded and applied

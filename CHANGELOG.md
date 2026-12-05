@@ -8,7 +8,7 @@ packages (bumped in lock-step).
 
 ### core: the rows a reader holds after a file set's live chain, read in Python
 
-`file_set_files.read_live_rows(root, set_name, cut, plans)` answers `(version, {table: pyarrow.Table})`: the live
+`file_set_files.read_live_merged(root, set_name, cut, plans)` answers `(version, {table: pyarrow.Table})`: the live
 version and every declared table's rows after loading the cut's live full and applying the fewest of its delta files
 that reach the live version, as a browser plans them (clears, deletes and upserts in the format's order). It is the
 same code path a full rebuilt by merge is made by, so its answer is that full's rows, in that full's order. It reads
@@ -17,13 +17,13 @@ named file that is not there, `delta_files.DeltaFileUnreadableError` for one cut
 this format, and `ValueError` for a chain that does not connect. Whole-cut work: run it in a worker process, for a
 check or a test, never in a serving process or per change.
 
-**Added:** `file_set_files.read_live_rows`.
+**Added:** `file_set_files.read_live_merged`.
 
 **Changed:** a file set file whose bytes are not this format now raises `DeltaFileUnreadableError` (a `ValueError`, as
 before) wherever it is read, the writer's bundles and rebuilt fulls included; the writer also refuses a chain file
 whose size is not its listed one before merging it.
 
-**Consumers:** nothing to change. The reports replay's end-of-proof check can call `read_live_rows` (with its
+**Consumers:** nothing to change. The reports replay's end-of-proof check can call `read_live_merged` (with its
 `FileSetSpec.plans()`) in place of its own merge.
 
 ### core, epoch: a record the epoch log dropped is lost, never a wait

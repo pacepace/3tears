@@ -36,7 +36,7 @@ from threetears.core.collections.file_sets import (
     FileSetWriter,
     live_files,
 )
-from threetears.core.collections.file_set_files import file_set_dir, read_live_rows
+from threetears.core.collections.file_set_files import file_set_dir, read_live_merged
 from threetears.core.process_workers import ProcessWorkers
 from threetears.core.shared_arrow import SharedArrowStore
 from threetears.core.testing.shared_vectors import VECTORS_FORMATS, load_vectors, vectors_bytes
@@ -513,13 +513,13 @@ async def test_clears_fold_through_two_bundle_levels_and_mark_each(writer: FileS
 async def test_the_live_rows_after_clears_are_the_truth_and_the_folded_full(
     writer: FileSetWriter, root: Path, index: int
 ) -> None:
-    """``read_live_rows`` over each case's live chain (prefix clears of every width, the empty prefix, deletes and
+    """``read_live_merged`` over each case's live chain (prefix clears of every width, the empty prefix, deletes and
     upserts under a cleared prefix, through bundles of one and two levels) is the case's truth, and exactly the full
     the writer folds the same versions into."""
     case = _CASES[index]
     await _write_case(writer, case, "chain")
     spec = _spec(case, "chain")
-    version, tables = read_live_rows(root, "chain", "whole", spec.plans())
+    version, tables = read_live_merged(root, "chain", "whole", spec.plans())
     assert version == len(case["versions"])
     keys = {name: tuple(table["key"]) for name, table in case["tables"].items()}
     held = {name: {_key_of(row, keys[name]): row for row in rows.to_pylist()} for name, rows in tables.items()}
