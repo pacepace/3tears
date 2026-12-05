@@ -17,11 +17,14 @@ and the flags as numpy ``bool`` bytes. Each ``*_job`` is the worker's entry; its
 from __future__ import annotations
 
 from collections import Counter
-from collections.abc import Collection, Sequence
+from collections.abc import Collection, Mapping, Sequence
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Final
 
 from threetears.core.collections.delta_files import (
+    RECORD_COPY_ONLY,
+    RECORD_STAMP,
     DeltaFileUnreadableError,
     HeldDeltaRows,
     joined_key_texts,
@@ -30,7 +33,8 @@ from threetears.core.collections.delta_files import (
     read_delta_table_checked,
 )
 from threetears.core.collections.generation import split_generation_token
-from threetears.core.ddl.row_epoch import EPOCH_COLUMN
+from threetears.core.ddl.row_epoch import EPOCH_COLUMN, epoch_wall_ms
+from threetears.core.frozen_state import EMPTY
 from threetears.core.utils.cpu_quota import bound_native_threads
 
 try:
@@ -40,11 +44,16 @@ try:
     import pyarrow.ipc as pa_ipc
 
     # Arrow's own key kernels: a module of the Arrow extra, so imported with it
-    from threetears.core.arrow_keys import distinct_keys, key_codes
+    from threetears.core.arrow_keys import PREFIX_WIDTH, canonical_texts, distinct_keys, key_codes, stored_instants
 except ImportError:  # NOSILENT: the snapshot extra is optional; a copy follower says so when built
     pa = None
 
 __all__ = [
+    "RECORD_BUCKET",
+    "RECORD_DEPTH",
+    "RecordSpec",
+    "record_fill",
+    "record_rows",
     "as_is_answer",
     "as_is_job",
     "HEARD_INLINE_TEXT_KEYS",
@@ -1106,7 +1115,10 @@ def _merged_of(
     whys: Sequence[tuple[str, str]],
     root: str | None,
     excluded: Any = None,
-) -> tuple[tuple[str, str, str, str] | None, Any, Any, Any, tuple[tuple[str, int, tuple[str, ...]], ...], int, Any]:
+    record: RecordSpec | None = None,
+) -> tuple[
+    tuple[str, str, str, str] | None, Any, Any, Any, tuple[tuple[str, int, tuple[str, ...]], ...], int, Any, Any
+]:
     """a pass's rows of one table that opts in to delta files: the rows the copy holds, each epoch's file read off the
     volume in turn (the one before let go first) and applied to the keys heard at it
     (:class:`~threetears.core.collections.delta_files.HeldDeltaRows`), as L3 merged them. A key one of whose epochs
@@ -1117,6 +1129,11 @@ def _merged_of(
     a writer's copy-only clear, flagged from the files the merge reads anyway, so the copy stages it as a drop
     (``shared_copy.DROPS``) and its apply counts the held row as let go. A key a later file writes again is not
     flagged; nor is one read from L3 or applied as it is.
+
+    **The record of recent deletes** (``record``, 2026-12-05): for a table the copy keeps one of, the stamped key
+    deletes and prefix clears the merge applied (``HeldDeltaRows.recorded``: a delete it turned away, and any of an
+    unstamped file, is not among them) are made the record's rows here, in this worker, each key spelled as the copy
+    holds the table's (:func:`record_rows`); the copy stages them in the same change as the table's rows.
 
     :param table: the table
     :ptype table: str
@@ -1136,12 +1153,16 @@ def _merged_of(
     :ptype whys: Sequence[tuple[str, str]]
     :param root: the delta files' directory; None when no volume is mounted
     :ptype root: str | None
+    :param record: the table's record of recent deletes (``shared_copy.SharedCopyBackend.record_spec``); None keeps
+        none
+    :ptype record: RecordSpec | None
     :return: what the table waits for instead (the file, its epoch, why, and the error) or None; the rows that exist
         after the change and each one's key's position, ascending; per key, whether it is read from L3 instead; the
         keys so read by why (their count and the files named); how many changes were applied; per key, whether a
-        copy-only drop removed it (None on a wait)
+        copy-only drop removed it (None on a wait); the record's rows (None for none kept, or on a wait)
     :rtype: tuple[tuple[str, str, str, str] | None, pyarrow.Table | None, numpy.ndarray | None,
-        numpy.ndarray | None, tuple[tuple[str, int, tuple[str, ...]], ...], int, numpy.ndarray | None]
+        numpy.ndarray | None, tuple[tuple[str, int, tuple[str, ...]], ...], int, numpy.ndarray | None,
+        pyarrow.Table | None]
     """
     order, positions, bounds, no_epoch = plan
     count = keys.num_rows
@@ -1165,7 +1186,13 @@ def _merged_of(
     for at, epoch in enumerate(order):
         if epoch in why_of:
             fell(why_of[epoch], positions[int(bounds[at]) : int(bounds[at + 1])])
-    rows = HeldDeltaRows(key, keys, dict(zip(held.schema.names, held.schema.types, strict=True)), instants=instants)
+    rows = HeldDeltaRows(
+        key,
+        keys,
+        dict(zip(held.schema.names, held.schema.types, strict=True)),
+        instants=instants,
+        record=record is not None,
+    )
     rows.hold(held)
     # function-local: by file, the keys its changes were applied to (a commit of several records names one file: its
     # changes of a key are applied once, at its first record)
@@ -1183,19 +1210,19 @@ def _merged_of(
         if file is None or file[0] != name:
             file = None  # the file before is let go first: one file's Arrow held at a time
             if root is None:
-                return (name, epoch, "file_missing", ""), None, None, None, (), 0, None
+                return (name, epoch, "file_missing", ""), None, None, None, (), 0, None, None
             try:
                 file = (name, read_delta_table(Path(root) / name, table=table))
             except FileNotFoundError:
                 # NOSILENT: answered as the wait it is; the serving process counts it and logs it at WARNING
-                return (name, epoch, "file_missing", ""), None, None, None, (), 0, None
+                return (name, epoch, "file_missing", ""), None, None, None, (), 0, None, None
             except DeltaFileUnreadableError as exc:
                 # NOSILENT: answered as the wait it is, with the error; the serving process logs it at WARNING
-                return (name, epoch, "file_unreadable", str(exc)), None, None, None, (), 0, None
+                return (name, epoch, "file_unreadable", str(exc)), None, None, None, (), 0, None, None
         # the record named the key at this epoch and its file holds no change of it, nor clears a prefix of it: never
         # guessed, and never read from L3 (decision 29): the writer is asked to recreate it from the record
         if len(rows.apply(file[1], mine)):
-            return (name, epoch, "key_not_in_file", ""), None, None, None, (), 0, None
+            return (name, epoch, "key_not_in_file", ""), None, None, None, (), 0, None, None
         done[mine] = True
     file = None
     merged, at_of = rows.rows()
@@ -1205,7 +1232,17 @@ def _merged_of(
     fell_back = tuple((why, keys_read, tuple(sorted(files))) for why, (keys_read, files) in sorted(fallbacks.items()))
     # a key read from L3 or applied as it is was never merged here: its flag is the files' word on no key of it
     dropped = rows.dropped() & ~from_l3 & ~skipped
-    return None, merged, np.asarray(at_of, dtype=np.int64), from_l3, fell_back, rows.applied, dropped
+    kept = None
+    if record is not None:
+        entries = rows.recorded()
+        if entries.num_rows:
+            kept = record_rows(
+                record,
+                entries.select([*key, PREFIX_WIDTH]),
+                entries.column(RECORD_STAMP),
+                entries.column(RECORD_COPY_ONLY),
+            )
+    return None, merged, np.asarray(at_of, dtype=np.int64), from_l3, fell_back, rows.applied, dropped, kept
 
 
 def as_is_of(
@@ -1334,8 +1371,16 @@ def merged_job(
     whys: tuple[tuple[str, str], ...],
     root: str | None,
     excluded: bytes = b"",
+    record: RecordSpec | None = None,
 ) -> tuple[
-    tuple[str, str, str, str] | None, bytes, bytes, bytes, tuple[tuple[str, int, tuple[str, ...]], ...], int, bytes
+    tuple[str, str, str, str] | None,
+    bytes,
+    bytes,
+    bytes,
+    tuple[tuple[str, int, tuple[str, ...]], ...],
+    int,
+    bytes,
+    bytes,
 ]:
     """:func:`_merged_of`: the worker's job. The files are read here, off the volume, as the merge needs them; the keys
     ``excluded`` flags (:func:`as_is_job`'s) are neither merged nor answered.
@@ -1358,13 +1403,18 @@ def merged_job(
     :ptype whys: tuple[tuple[str, str], ...]
     :param root: the delta files' directory; None for none
     :ptype root: str | None
+    :param excluded: per key, whether a file applied as it is holds it, bool bytes; empty for none
+    :ptype excluded: bytes
+    :param record: the table's record of recent deletes; None keeps none
+    :ptype record: RecordSpec | None
     :return: the wait or None; the rows, IPC; their positions, int64 bytes; the keys read from L3, bool bytes; the
-        fallbacks; the changes applied; the keys a copy-only drop removed, bool bytes (each empty on a wait)
+        fallbacks; the changes applied; the keys a copy-only drop removed, bool bytes; the record's rows, IPC, empty
+        for none (each empty on a wait)
     :rtype: tuple[tuple[str, str, str, str] | None, bytes, bytes, bytes,
-        tuple[tuple[str, int, tuple[str, ...]], ...], int, bytes]
+        tuple[tuple[str, int, tuple[str, ...]], ...], int, bytes, bytes]
     """
     _one_cpu()
-    wait, rows, at, from_l3, fell_back, applied, dropped = _merged_of(
+    wait, rows, at, from_l3, fell_back, applied, dropped, kept = _merged_of(
         table,
         key,
         instants,
@@ -1375,10 +1425,12 @@ def merged_job(
         whys,
         root,
         _unflags(excluded),
+        record,
     )
     if wait is not None:
-        return wait, b"", b"", b"", (), 0, b""
-    return None, ipc_bytes(rows), at.tobytes(), _flags(from_l3), fell_back, applied, _flags(dropped)
+        return wait, b"", b"", b"", (), 0, b"", b""
+    recorded = b"" if kept is None else ipc_bytes(kept)
+    return None, ipc_bytes(rows), at.tobytes(), _flags(from_l3), fell_back, applied, _flags(dropped), recorded
 
 
 def merged_answer(
@@ -1390,8 +1442,11 @@ def merged_answer(
         tuple[tuple[str, int, tuple[str, ...]], ...],
         int,
         bytes,
+        bytes,
     ],
-) -> tuple[tuple[str, str, str, str] | None, Any, Any, Any, tuple[tuple[str, int, tuple[str, ...]], ...], int, Any]:
+) -> tuple[
+    tuple[str, str, str, str] | None, Any, Any, Any, tuple[tuple[str, int, tuple[str, ...]], ...], int, Any, Any
+]:
     """:func:`merged_job`'s answer read back.
 
     :param answer: the answer
@@ -1399,10 +1454,11 @@ def merged_answer(
     :return: as :func:`_merged_of`
     :rtype: tuple
     """
-    wait, rows, at, from_l3, fell_back, applied, dropped = answer
+    wait, rows, at, from_l3, fell_back, applied, dropped, recorded = answer
     if wait is not None:
-        return wait, None, None, None, (), 0, None
-    return None, from_ipc(rows), _positions(at), _bools(from_l3), fell_back, applied, _bools(dropped)
+        return wait, None, None, None, (), 0, None, None
+    kept = from_ipc(recorded) if recorded else None
+    return None, from_ipc(rows), _positions(at), _bools(from_l3), fell_back, applied, _bools(dropped), kept
 
 
 def stage_cut(key: Sequence[str], keys: Any, pairs: Any, staged: Any, left_out: Any) -> tuple[Any, Any, Any]:
@@ -1961,3 +2017,164 @@ def heard_scopes_job(prefix: str, column: bytes) -> tuple[str, ...]:
     """
     _one_cpu()
     return heard_scopes_of(prefix, from_ipc(column).column(0))
+
+
+# -- a copy's record of recent deletes and clears (2026-12-05) ----------------------------------------
+#
+# Its rows are built here, in the worker a merge runs in (merged_job), from the deletes and clears the merge applied;
+# shared_copy declares the record tables and imports these, so the worker imports nothing of the copy's backend.
+
+#: a record table's own columns. Their prefix is the one ``arrow_keys`` reserves for 3tears' own columns beside a
+#: table's (``PREFIX_WIDTH``), so a table with a key column named ``bucket``, ``depth`` or ``stamp`` cannot clash: the
+#: entry's wall minute (``epoch_wall_ms(stamp) // 60000``, int64), how many of the key's leading columns it names (0
+#: for a reset, the key's width for a delete), its epoch, and whether it is a writer's copy-only drop
+RECORD_BUCKET: Final = "_3tears_bucket"
+RECORD_DEPTH: Final = "_3tears_depth"
+
+#: the epochs a wall minute spans, read off the encoding ``epoch_wall_ms`` names (its wall part above the logical
+#: bits), so the record's bucket is computed in Arrow as one division with the encoding stated once:
+#: ``(stamp >> bits) // 60000 == stamp // (60000 << bits)`` for an epoch, never negative
+_EPOCHS_A_MINUTE: Final = 60_000 * ((1 << 62) // epoch_wall_ms(1 << 62))
+
+
+def record_fill(table: str, typed: pa.Field) -> pa.Scalar:
+    """the fixed value a record entry holds in key column ``typed`` past its depth: the type's zero ("" for text, 0
+    for an integer, False for a boolean, the epoch's first instant for a timestamp: the types a delta-file table's key
+    is held as, ``schema_backed.rail_arrow_types``).
+
+    **Why fill, not null** (2026-12-05, chosen while building): every part the copy writes refuses a null in a key
+    column, and keyed reads of a table holding one are refused. The depth is in the record's key, so a filled column
+    never makes an entry equal to a deeper one, and a probe is filled the same way.
+
+    :raises ValueError: for a type with no fixed value to fill with
+    """
+    kind = typed.type
+    if pa.types.is_string(kind) or pa.types.is_large_string(kind):
+        return pa.scalar("", kind)
+    if pa.types.is_integer(kind) or pa.types.is_timestamp(kind):
+        return pa.scalar(0, kind)
+    if pa.types.is_boolean(kind):
+        return pa.scalar(False, kind)
+    raise ValueError(
+        f"{table}: its key column {typed.name!r} is {kind}, a type the record of recent deletes has no fixed value to "
+        "fill past an entry's depth with (text, integers, booleans and timestamps have one)"
+    )
+
+
+@dataclass(frozen=True, slots=True)
+class RecordSpec:
+    """what a worker builds a table's record rows by (:func:`record_rows`), picklable: the record's columns and the
+    table's key, and the key columns the copy holds in one spelling (``instants=``, ``canonical=``), so an entry's key
+    is spelled as the copy holds the table's rows.
+
+    :ivar table: the table the record is of
+    :ivar name: its record table (``shared_copy.SharedCopyBackend.record_table``)
+    :ivar schema: the record's columns
+    :ivar key: the table's key columns
+    :ivar instants: its key columns holding an instant as text
+    :ivar canonical: its key columns held as text in one spelling, and their SQL types
+    """
+
+    table: str
+    name: str
+    schema: pa.Schema
+    key: tuple[str, ...]
+    instants: frozenset[str] = frozenset()
+    canonical: tuple[tuple[str, str], ...] = ()
+
+
+def record_rows(spec: RecordSpec, prefixes: pa.Table, stamps: pa.Array, copy_only: pa.Array) -> pa.Table:
+    """a table's record rows for these entries (``shared_copy.SharedCopyBackend.record_page``), each key once: where two
+    entries share a minute bucket, a depth and a key, the one with the newest stamp (a copy-only one at an equal
+    stamp, which reaches its stamp itself). For the worker a merge runs in (``copy_key_work.merged_job``).
+
+    :param spec: the record (``shared_copy.SharedCopyBackend.record_spec``)
+    :ptype spec: RecordSpec
+    :param prefixes: the keys and prefixes, as ``arrow_keys.prefix_table_schema`` holds them, one a row
+    :ptype prefixes: pa.Table
+    :param stamps: each entry's epoch, never null
+    :ptype stamps: pa.Array
+    :param copy_only: whether each entry is a writer's copy-only drop, never null
+    :ptype copy_only: pa.Array
+    :return: the record's rows
+    :rtype: pa.Table
+    :raises ValueError: for entries :func:`_record_page` refuses
+    """
+    return _record_page(spec.schema, spec.key, prefixes, stamps, copy_only, spec.instants, dict(spec.canonical))
+
+
+def _record_page(
+    schema: pa.Schema,
+    key: Sequence[str],
+    prefixes: pa.Table,
+    stamps: pa.Array,
+    copy_only: pa.Array,
+    instants: Collection[str] = frozenset(),
+    canonical: Mapping[str, str] = EMPTY,
+) -> pa.Table:
+    """a record's rows for these entries (``shared_copy.SharedCopyBackend.record_page``), in Arrow: no Python object a row.
+
+    **The key's spelling** (2026-12-05): the copy keeps a table's instant and one-spelling text key columns respelled
+    as each change is applied (``_respelled``), so an entry's named values are respelled here the same way, before the
+    fill. The record table itself is never registered for that respelling: its fill past an entry's depth ("" in a
+    text column) is no instant and no number, and is never respelled.
+
+    :raises ValueError: for entries of other lengths, a null stamp, depth or flag, a negative stamp, a depth outside
+        the key, or a null in a column an entry's depth names
+    """
+    count = prefixes.num_rows
+    if len(stamps) != count or len(copy_only) != count:
+        raise ValueError(
+            f"a record's entries, stamps and flags are one a row: {count}, {len(stamps)}, {len(copy_only)}"
+        )
+    # each column one array, so the columns line up row for row however their chunks were cut
+    prefixes = prefixes.combine_chunks()
+    depth = pc.cast(_one_array(prefixes.column(PREFIX_WIDTH)), pa.int32())
+    stamp = pc.cast(_one_array(stamps), pa.int64())
+    flag = pc.cast(_one_array(copy_only), pa.bool_())
+    if depth.null_count or stamp.null_count or flag.null_count:
+        raise ValueError("a record entry's depth, stamp and copy-only flag are never null")
+    if count and (pc.min(stamp).as_py() < 0 or pc.min(depth).as_py() < 0 or pc.max(depth).as_py() > len(key)):
+        raise ValueError(f"a record entry's stamp is an epoch and its depth names 0 to {len(key)} key columns")
+    columns = []
+    for at, column in enumerate(key):
+        typed = schema.field(column)
+        values = pc.cast(_one_array(prefixes.column(column)), typed.type)
+        if column in instants:
+            values = stored_instants(values)
+        elif column in canonical:
+            values = _one_array(canonical_texts(values, canonical[column]))
+        named = pc.greater(depth, at)
+        if pc.any(pc.and_(named, pc.is_null(values))).as_py():
+            raise ValueError(f"a record entry names {column!r} by its depth and holds a null there")
+        columns.append(pc.if_else(named, values, record_fill(column, typed)))
+    # an epoch is never negative, so its wall minute is one integer division (:data:`_EPOCHS_A_MINUTE`)
+    bucket = pc.divide(stamp, pa.scalar(_EPOCHS_A_MINUTE, pa.int64()))
+    page = pa.Table.from_arrays([bucket, depth, *columns, stamp, flag], schema=schema)
+    if count < 2:
+        return page
+    # each record key once, its newest entry: a pass may apply a key's delete in two files, or one prefix's clear
+    # twice, inside one minute. A sort and a first a group, Arrow's kernels alone
+    named = [RECORD_BUCKET, RECORD_DEPTH, *key]
+    newest = page.sort_by(
+        [(column, "ascending") for column in named] + [(RECORD_STAMP, "descending"), (RECORD_COPY_ONLY, "descending")]
+    )
+    once = newest.group_by(named, use_threads=False).aggregate([(RECORD_STAMP, "first"), (RECORD_COPY_ONLY, "first")])
+    if once.num_rows == count:
+        return page
+    once = once.rename_columns(
+        [
+            RECORD_STAMP
+            if name == f"{RECORD_STAMP}_first"
+            else RECORD_COPY_ONLY
+            if name == f"{RECORD_COPY_ONLY}_first"
+            else name
+            for name in once.column_names
+        ]
+    )
+    return once.select(schema.names).cast(schema)
+
+
+def _one_array(values: pa.Array | pa.ChunkedArray) -> pa.Array:
+    """``values`` as one array (a combined table's column is one chunk, so this copies nothing then)."""
+    return values.combine_chunks() if isinstance(values, pa.ChunkedArray) else values

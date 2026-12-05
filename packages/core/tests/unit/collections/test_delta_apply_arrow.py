@@ -34,6 +34,17 @@ from threetears.core.collections.delta_files import (  # noqa: E402
     under_prefix,
     write_delta_file,
 )
+from threetears.core.arrow_keys import PREFIX_WIDTH  # noqa: E402
+from threetears.core.collections.copy_key_work import (  # noqa: E402
+    RecordSpec,
+    epoch_plan_job,
+    from_ipc,
+    ipc_bytes,
+    merged_answer,
+    merged_job,
+    record_rows,
+)
+from threetears.core.ddl.row_epoch import epoch_wall_ms  # noqa: E402
 from threetears.core.testing.delta_files import apply_delta_key, apply_delta_row, read_delta_file
 
 _KEY = ("state", "geo_id")
@@ -480,6 +491,166 @@ def test_unstamped_deletes_and_clears_and_epoch_less_held_rows_keep_the_order_of
     )
     assert _held_now(no_column) == [{"state": "VA", "geo_id": 2, "votes": 3}]
     assert (no_column.compared, no_column.turned_away) == (0, 0)
+
+
+# -- the record of recent deletes: what a pass applied (2026-12-05) ---------------------------------------------------
+
+#: stamps in two wall minutes, as a writer draws them: an epoch's wall part above its logical bits
+_MINUTE_A = 29_400_000
+_MINUTE_B = _MINUTE_A + 3
+_PER_MINUTE = 60_000 * ((1 << 62) // epoch_wall_ms(1 << 62))
+
+#: the record of the stamped table (``SharedCopyBackend(records=)``'s columns): bucket, depth, its key, stamp, flag
+_RECORD = RecordSpec(
+    table="results",
+    name="__record__results",
+    schema=pa.schema(
+        [
+            pa.field("_3tears_bucket", pa.int64(), nullable=False),
+            pa.field("_3tears_depth", pa.int32(), nullable=False),
+            pa.field("state", pa.string(), nullable=False),
+            pa.field("geo_id", pa.int64(), nullable=False),
+            pa.field("_3tears_stamp", pa.int64(), nullable=False),
+            pa.field("_3tears_copy_only", pa.bool_(), nullable=False),
+        ]
+    ),
+    key=_KEY,
+)
+
+
+def _at(minute: int, logical: int) -> int:
+    """an epoch in wall minute ``minute``."""
+    return minute * _PER_MINUTE + logical
+
+
+def _recording(rows: Sequence[tuple[str, int, int, int | None]]) -> HeldDeltaRows:
+    """:func:`_stamped_held`, keeping the stamped deletes and clears the pass applies for the record."""
+    held = HeldDeltaRows(_KEY, [(s, str(g)) for s, g, _, _ in rows], _STAMPED_TYPES, record=True)
+    held.hold(
+        pa.Table.from_pylist(
+            [dict(zip(_STAMPED_TYPES, row, strict=True)) for row in rows],
+            schema=pa.schema(list(_STAMPED_TYPES.items())),
+        )
+    )
+    return held
+
+
+def _record_of(rows: HeldDeltaRows) -> list[tuple[Any, ...]]:
+    """the record rows the pass's kept entries make, as the merge's worker makes them, in key order."""
+    entries = rows.recorded()
+    if not entries.num_rows:
+        return []
+    page = record_rows(
+        _RECORD, entries.select([*_KEY, PREFIX_WIDTH]), entries["_3tears_stamp"], entries["_3tears_copy_only"]
+    )
+    return sorted(tuple(row.values()) for row in page.to_pylist())
+
+
+def test_a_stamped_delete_applied_in_a_pass_is_recorded_in_its_minute_with_its_stamp(tmp_path: Path) -> None:
+    """Flips if a stamped key delete the pass applied is not handed back for the record, lands in another minute
+    bucket, names its key at another depth or spelling, or carries another stamp; or if a delete of a file that claims
+    no stamps is recorded (its fallback stays the files' order, and it vouches for no epoch)."""
+    rows = _recording([("VA", 1, 5, 5), ("VA", 2, 5, 5), ("IL", 3, 5, 5)])
+    stamp = _at(_MINUTE_A, 41)
+    _everyone(
+        rows,
+        3,
+        _file_of(tmp_path, "w1", deletes=[(("VA", 1), stamp)]),
+        _file_of(tmp_path, "u1", stamps=False, deletes=[(("VA", 2), _at(_MINUTE_A, 42))]),
+    )
+    assert _votes(rows) == {("IL", 3): (5, 5)}
+    assert epoch_wall_ms(stamp) // 60_000 == _MINUTE_A
+    assert _record_of(rows) == [(_MINUTE_A, 2, "VA", 1, stamp, False)]
+
+
+def test_stamped_clears_copy_only_clears_and_a_reset_are_recorded_at_their_depth(tmp_path: Path) -> None:
+    """Flips if a stamped prefix clear, a stamped copy-only clear or a stamped reset the pass applied is not recorded
+    as one entry at its depth (the prefix's width; 0 for a reset, its key filled past it), with its stamp and the
+    copy-only flag right; or if a file read twice in one pass is recorded twice."""
+    rows = _recording([("VA", 1, 5, 5), ("IL", 2, 5, 5), ("OH", 3, 5, 5)])
+    clear, dropped, reset = _at(_MINUTE_A, 7), _at(_MINUTE_A, 9), _at(_MINUTE_B, 2)
+    cleared = _file_of(tmp_path, "w1", clears=[({"state": "VA"}, clear)])
+    drop = _file_of(tmp_path, "w2", rows=[("OH", 9, 1, dropped)], copy_clears=[{"state": "IL"}], copy_stamp=dropped)
+    delta = TableDelta(name="results", types=_STAMPED_TYPES, key=_KEY, stamps=True)
+    delta.clears_table(epoch=reset)
+    emptied = read_delta_table(tmp_path / write_delta_file(tmp_path, delta, "w3"))
+    _everyone(rows, 3, cleared, drop, cleared, emptied)
+    assert _votes(rows) == {}
+    assert _record_of(rows) == [
+        (_MINUTE_A, 1, "IL", 0, dropped, True),
+        (_MINUTE_A, 1, "VA", 0, clear, False),
+        (_MINUTE_B, 0, "", 0, reset, False),
+    ]
+
+
+def test_a_delete_the_merge_turned_away_is_not_recorded(tmp_path: Path) -> None:
+    """Flips if an older delete of a newer held row, which the merge turned away (L3's row is newer), is recorded: it
+    never applied, and a record of it would turn away a row L3 holds."""
+    rows = _recording([("VA", 1, 20, _at(_MINUTE_B, 5))])
+    _everyone(rows, 1, _file_of(tmp_path, "w1", deletes=[(("VA", 1), _at(_MINUTE_A, 5))]))
+    assert _votes(rows) == {("VA", 1): (20, _at(_MINUTE_B, 5))}
+    assert rows.turned_away == 1
+    assert _record_of(rows) == []
+
+
+def test_a_pass_not_keeping_a_record_keeps_nothing(tmp_path: Path) -> None:
+    """Flips if a pass made without ``record`` keeps any entry: a table the copy keeps no record of does no more work
+    than before."""
+    rows = _stamped_held([("VA", 1, 5, 5), ("VA", 2, 5, 5)])
+    _everyone(
+        rows,
+        2,
+        _file_of(tmp_path, "w1", deletes=[(("VA", 1), _at(_MINUTE_A, 1))]),
+        _file_of(tmp_path, "w2", clears=[({"state": "VA"}, _at(_MINUTE_A, 2))]),
+    )
+    assert rows.recorded().num_rows == 0
+
+
+def test_the_merge_job_hands_back_the_record_rows_of_what_it_applied(tmp_path: Path) -> None:
+    """Flips if the copy's merge job (``copy_key_work.merged_job``, the worker's) does not hand back the record rows of
+    the stamped deletes it applied, or hands back any for an unstamped file's delete or a pass given no record: the
+    rows a follower stages in the same change as the table's."""
+    stamp = _at(_MINUTE_A, 3)
+    stamped = write_delta_file(tmp_path, _delta_of(deletes=[(("VA", 1), stamp)]), "w1")
+    unstamped = write_delta_file(tmp_path, _delta_of(stamps=False, deletes=[(("VA", 2), _at(_MINUTE_A, 4))]), "w2")
+    keys = pa.table({"state": ["VA", "VA"], "geo_id": ["1", "2"]})
+    held = pa.Table.from_pylist(
+        [{"state": "VA", "geo_id": 1, "votes": 5, "epoch": 5}, {"state": "VA", "geo_id": 2, "votes": 5, "epoch": 5}],
+        schema=pa.schema(list(_STAMPED_TYPES.items())),
+    )
+    pairs = pa.table({"__epoch": ["a:1", "a:2"], "__at": pa.array([0, 1], pa.int64())})
+    plan = epoch_plan_job(ipc_bytes(pairs), 2)
+
+    def merged(record: RecordSpec | None) -> Any:
+        return merged_answer(
+            merged_job(
+                "results",
+                _KEY,
+                frozenset(),
+                ipc_bytes(keys),
+                ipc_bytes(held),
+                plan,
+                (("a:1", stamped), ("a:2", unstamped)),
+                (),
+                str(tmp_path),
+                b"",
+                record,
+            )
+        )
+
+    wait, rows, _, _, _, applied, _, kept = merged(_RECORD)
+    assert wait is None and rows.num_rows == 0 and applied == 2
+    assert [tuple(row.values()) for row in kept.to_pylist()] == [(_MINUTE_A, 2, "VA", 1, stamp, False)]
+    assert from_ipc(ipc_bytes(kept)).schema == _RECORD.schema
+    assert merged(None)[7] is None
+
+
+def _delta_of(*, stamps: bool = True, deletes: Sequence[tuple[tuple[str, int], int]] = ()) -> Any:
+    """a stamped table's delta of deletes alone (:func:`_file_of`'s, unwritten)."""
+    delta = TableDelta(name="results", types=_STAMPED_TYPES, key=_KEY, stamps=stamps)
+    for key, epoch in deletes:
+        delta.deletes([key], epoch=epoch)
+    return delta
 
 
 #: the real size the audit measured: a 200,000-row file of 15 text columns

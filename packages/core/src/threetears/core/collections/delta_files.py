@@ -140,6 +140,8 @@ __all__ = [
     "HeldDeltaRows",
     "LoadDelta",
     "OWN_DELTA_SAVES",
+    "RECORD_COPY_ONLY",
+    "RECORD_STAMP",
     "TableDelta",
     "CHECKED_FILE_TYPE",
     "CheckedFile",
@@ -2737,6 +2739,11 @@ def _key_texts(columns: Sequence[Any]) -> Any:
 #: a key no delete or clear of the pass has stamped (:class:`HeldDeltaRows`): the least int64, below every row epoch
 _NO_FLOOR: Final = -(2**63)
 
+#: the columns :meth:`HeldDeltaRows.recorded` holds beside an entry's key and width: its stamp and whether it is a
+#: writer's copy-only drop, named as the copy's record names them (``shared_copy``'s record table)
+RECORD_STAMP: Final = "_3tears_stamp"
+RECORD_COPY_ONLY: Final = "_3tears_copy_only"
+
 
 class HeldDeltaRows:
     """some keys' rows as Arrow, each held or not, with delta files' changes applied in order exactly as
@@ -2785,7 +2792,13 @@ class HeldDeltaRows:
     """
 
     def __init__(
-        self, key: Sequence[str], keys: Any, types: Mapping[str, Any], *, instants: Collection[str] = ()
+        self,
+        key: Sequence[str],
+        keys: Any,
+        types: Mapping[str, Any],
+        *,
+        instants: Collection[str] = (),
+        record: bool = False,
     ) -> None:
         """the keys, none held yet.
 
@@ -2799,6 +2812,9 @@ class HeldDeltaRows:
         :param instants: the key columns of a ``timestamptz`` column: the keys and the rows' keys are matched by each
             instant's canonical text (:func:`key_text_table`), whichever spelling each holds
         :ptype instants: Collection[str]
+        :param record: keep the stamped deletes and clears this pass applies (:meth:`recorded`), for the copy's record
+            of recent deletes; False keeps nothing and does no more work than before
+        :ptype record: bool
         """
         self.key = tuple(key)
         self._instants = frozenset(instants)
@@ -2833,6 +2849,14 @@ class HeldDeltaRows:
         #: below its stamp). Why one a key of this instance (2026-12-05): the instance already holds a value a column a
         #: key, so the memory grows with the keys the pass changes or clears, never with the part
         self._floor = np.full(self._count if self._stamped else 0, _NO_FLOOR, dtype=np.int64)
+        #: whether the stamped deletes and clears this pass applies are kept (:meth:`recorded`): only on rows holding
+        #: the row epoch, as only they are compared by stamp
+        self._record = record and self._stamped
+        #: the entries kept so far, one Arrow table a file's clears or a change's deletes (:meth:`recorded`): replaced
+        #: whole, a few a file the pass reads
+        self._entries: tuple[Any, ...] = ()
+        #: the writes whose clears are kept already: a file read again in the same pass is kept once
+        self._cleared_writes: frozenset[str] = frozenset()
 
     def positions_of(self, rows: Any) -> Any:
         """each row's key's position among the keys; -1 for a key not among them (:meth:`_positions`)."""
@@ -2967,6 +2991,8 @@ class HeldDeltaRows:
             for nth in range(int(rank.max()) + 1):
                 this = rank == nth
                 self._changes(delta, keys[this], rows[this], before)
+        if stamps and self._record and floors is not None and delta.write not in self._cleared_writes:
+            self._keep_clears(delta)
         if stamps:
             # remembered for the later files of this pass only after this file's own changes: within a file the
             # written order holds, so its own clears and deletes never turn its own rows away
@@ -3122,6 +3148,8 @@ class HeldDeltaRows:
             before[keys] = False
             if not len(keys):
                 return
+            if self._record and delta.stamped and deleted.any():
+                self._keep_deletes(delta, rows[deleted])
         written = np.asarray(delta.written.take(index).to_numpy(zero_copy_only=False), dtype=np.int64)
         held = self._held[keys]
         named = set(delta.rows.column_names)
@@ -3146,6 +3174,73 @@ class HeldDeltaRows:
             self._columns = with_entry(self._columns, name, self._placed(self._columns[name], keys, values))
         self._held[keys] = ~deleted
         self.applied += len(keys)
+
+    def _entry(self, keys: Any, width: Any, stamps: Any, copy_only: Any) -> Any:
+        """one batch of record entries: the key columns typed as the rows hold them, the width, the stamps, the
+        flags (:meth:`recorded`'s columns)."""
+        columns = [self._typed(keys.column(name), name) for name in self.key]
+        fields = [pa.field(name, self._types[name]) for name in self.key]
+        schema = pa.schema(
+            [*fields, pa.field(PREFIX_WIDTH, pa.int32()), (RECORD_STAMP, pa.int64()), (RECORD_COPY_ONLY, pa.bool_())]
+        )
+        return pa.Table.from_arrays([*columns, width, stamps, copy_only], schema=schema)
+
+    def _keep_clears(self, delta: DeltaTable) -> None:
+        """keep a stamped file's clears for :meth:`recorded`, each with its stamp and whether it is a copy-only drop:
+        every prefix the file clears, once a write (a clear is applied whole, whichever keys reach it)."""
+        prefixes = delta.prefixes.combine_chunks()
+        stamps = pc.cast(delta.prefix_epochs, pa.int64())
+        flags = np.zeros(prefixes.num_rows, dtype=bool)
+        if delta.copy_only:
+            flags[list(delta.copy_only)] = True
+        known = pc.is_valid(stamps)
+        entry = self._entry(
+            prefixes.select(list(self.key)), prefixes.column(PREFIX_WIDTH), stamps, pa.array(flags, pa.bool_())
+        ).filter(known)
+        self._cleared_writes = self._cleared_writes | {delta.write}
+        if entry.num_rows:
+            self._entries = (*self._entries, entry)
+
+    def _keep_deletes(self, delta: DeltaTable, rows: Any) -> None:
+        """keep the delete markers of a stamped file this pass applied (``rows``: their row indexes in the file, none
+        turned away) for :meth:`recorded`, each at its epoch; a marker with no epoch is not kept."""
+        if EPOCH_COLUMN not in delta.rows.column_names:
+            return
+        index = pa.array(rows)
+        epochs = pc.cast(delta.rows.column(EPOCH_COLUMN).take(index), pa.int64())
+        known = pc.is_valid(epochs)
+        count = len(rows)
+        entry = self._entry(
+            delta.rows.select(list(self.key)).take(index),
+            pa.array(np.full(count, len(self.key), dtype=np.int32)),
+            epochs,
+            pa.array(np.zeros(count, dtype=bool)),
+        ).filter(known)
+        if entry.num_rows:
+            self._entries = (*self._entries, entry)
+
+    def recorded(self) -> Any:
+        """the stamped key deletes and prefix clears (copy-only clears and resets among them) this pass applied, for
+        the copy's record of recent deletes: one row an entry, the key's columns typed as the rows hold them (null
+        past an entry's width), then ``arrow_keys.PREFIX_WIDTH`` (the key's width for a delete, 0 for a reset), then
+        :data:`RECORD_STAMP` and :data:`RECORD_COPY_ONLY`. A delete turned away, and any of a file that claims no
+        stamps, is not among them. Empty unless made with ``record``.
+
+        **Why** (2026-12-05): a copy compares a late upsert with the deletes and clears it applied in this pass alone;
+        the record of recent deletes keeps them across passes, so the merge hands them back as it applied them, in
+        the worker where it runs, never a Python object an entry.
+
+        :return: the entries, in the order applied
+        :rtype: pyarrow.Table
+        """
+        if self._entries:
+            return pa.concat_tables(self._entries)
+        return self._entry(
+            pa.table({name: pa.nulls(0, self._types[name]) for name in self.key}),
+            pa.array([], pa.int32()),
+            pa.array([], pa.int64()),
+            pa.array([], pa.bool_()),
+        )
 
     def dropped(self) -> Any:
         """per key, whether a writer's copy-only drop (:attr:`DeltaTable.copy_prefixes`) left it not held: the last file
