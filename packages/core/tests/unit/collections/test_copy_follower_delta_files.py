@@ -2661,3 +2661,96 @@ async def test_two_commits_of_one_key_appended_out_of_row_epoch_order_leave_the_
     lock.commit("state:VA")
     assert await follower.catch_up()
     assert _instants(_copy(backend)) == _instants(l3.held()), "the copy holds a row L3 does not"
+
+
+def _held_epochs(backend: DuckDBBackend) -> dict[tuple[str, int], int | None]:
+    """each key the copy holds and the row epoch it holds it at (a stamped world's)."""
+    with backend.read_snapshot() as cursor:
+        held = cursor.execute(f"SELECT state, geo_id, epoch FROM {_TABLE}").fetchall()  # noqa: S608
+    return {(state, geo): epoch for state, geo, epoch in held}
+
+
+def _l3_epochs(l3: _L3) -> dict[tuple[str, int], int | None]:
+    """each key L3 holds and its row epoch (a stamped world's)."""
+    held = l3.db.execute(f"SELECT state, geo_id, epoch FROM {_TABLE}").fetchall()  # noqa: S608
+    return {(state, geo): epoch for state, geo, epoch in held}
+
+
+async def test_a_copy_holding_the_row_epoch_holds_l3s_epoch_for_every_row_it_reads_from_l3(_volume: Path) -> None:
+    """Flips if a copy holding the row epoch (the owner's ruling of 2026-12-05) leaves it out of a read from L3, or
+    holds any value but L3's: the first warm's read of the table, a keys-only file's keys read by key (a key that
+    moved and one named that did not), and a record naming no file (an older writer's) read by key. The epoch is a copy
+    column like any other, selected by the keyed read (``_KeyedRead.types``)."""
+    world = _world(stamped=True)
+    l3, log, lock, backend, follower = world
+    rows = [_row("VA", i, 10 + i) for i in range(5)] + [_row("IL", i, 20 + i) for i in range(5)]
+    l3.insert(rows)
+    # each row at its own epoch, so a copy holding another row's (or none) is told apart
+    l3.db.execute(f"UPDATE {_TABLE} SET epoch = 100 + geo_id + CASE WHEN state = 'IL' THEN 10 ELSE 0 END")  # noqa: S608
+    log.commit([(row["state"], row["geo_id"]) for row in rows])
+    await follower.warm()
+    assert await follower.catch_up()
+    assert _held_epochs(backend) == _l3_epochs(l3), "the warm's read"
+    l3.statements = 0
+    before = {why: _fallbacks(why) for why in ("keys_only_file", "no_file_named")}
+    # a keys-only file (lost-write recovery's): VA 1 moved at epoch 31, IL 2 named and unchanged
+    l3.update(("VA", 1), votes=99, epoch=31)
+    keys = [("VA", 1), ("IL", 2)]
+    name = await _keys_only(_volume, keys)
+    log.count += 1
+    token = f"inc:{log.count}"
+    log.records[token] = EpochChange(
+        table=_TABLE,
+        token=token,
+        rows=[ChangedRow(ids=[state, str(geo)]) for state, geo in keys],
+        delta_file=name,
+        delta_file_keys_only=True,
+    )
+    # a record naming no file (an older writer's): VA 3 moved at epoch 41
+    l3.update(("VA", 3), votes=77, epoch=41)
+    log.commit([("VA", 3)])
+    lock.commit("state:VA", "state:IL")
+
+    assert await follower.catch_up()
+
+    assert await _same_now(backend, l3)
+    assert _held_epochs(backend) == _l3_epochs(l3)
+    assert _held_epochs(backend)[("VA", 1)] == 31 and _held_epochs(backend)[("VA", 3)] == 41
+    assert {why: _fallbacks(why) - before[why] for why in before} == {"keys_only_file": 2, "no_file_named": 1}
+    follower.stop()
+
+
+async def test_a_copy_holding_the_row_epoch_takes_each_applied_file_rows_epoch_through_its_merge(_volume: Path) -> None:
+    """Flips if a copy holding the row epoch keeps a held key's first epoch when a later file rewrites its row, holds
+    any epoch but the file's for a key a file inserted, or moves the epoch of a key no file names: end to end through
+    the copy's merge, with no L3 statement. The files' rows carry their epoch but no write's set names it (immutable on
+    a versioned table, as every reports delta-file table is), so the merge takes it from the applied row whatever the
+    set (``HeldDeltaRows._changes``, 2026-12-05)."""
+    world = _world(stamped=True)
+    l3, log, lock, backend, follower = world
+    await _warmed(world)
+    assert set(_held_epochs(backend).values()) == {1}, "the warm's rows, at L3's epoch 1"
+    updated = {**_row("VA", 1, 50, "second"), "epoch": 20}
+    inserted = {**_row("VA", 500, 7, "new", _LATER), "epoch": 21}
+    first = _save(_volume, "w1", ("rows", [updated, inserted], list(_NAMES)), types=_STAMPED_TYPES)
+    l3.update(("VA", 1), votes=50, note="second", epoch=20)
+    l3.insert([inserted])
+    l3.update(("VA", 500), epoch=21)
+    log.commit([("VA", 1), ("VA", 500)], delta_file=first)
+    # a later write of votes alone: its set names neither the note nor the epoch
+    again = {**_row("VA", 1, 60, None), "epoch": 25}
+    second = _save(_volume, "w2", ("rows", [again], ["state", "geo_id", "votes"]), types=_STAMPED_TYPES)
+    l3.update(("VA", 1), votes=60, epoch=25)
+    log.commit([("VA", 1)], delta_file=second)
+    lock.commit("state:VA")
+
+    assert await follower.catch_up()
+
+    assert await _same_now(backend, l3)
+    assert _held_epochs(backend) == _l3_epochs(l3)
+    assert {key: epoch for key, epoch in _held_epochs(backend).items() if epoch != 1} == {
+        ("VA", 1): 25,
+        ("VA", 500): 21,
+    }
+    assert l3.statements == 0
+    follower.stop()
