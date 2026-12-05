@@ -43,6 +43,7 @@ from threetears.core.collections.shared_copy import (
     held_parts,
     keyed_version_rows,
 )
+from threetears.core.ddl.row_epoch import epoch_wall_ms
 from threetears.core.shared_arrow import JobContext, Parts, SharedArrowStore, read_version
 
 _STATES = pa.array(["AZ", "GA", "NC", "PA", "VA"], pa.string())
@@ -1704,3 +1705,140 @@ class TestTheCopyKeepsTheNewerRow:
             assert _touched(store) == ["P00", "P02"]
         finally:
             await backend.close()
+
+
+#: the wall minutes the record tests' entries are stamped in
+_MINUTE = 29_480_000
+
+
+def _stamp(minute: int, at: int) -> int:
+    """an epoch stamped ``at`` ms into wall minute ``minute``: the wall part above the logical bits, read back by
+    ``row_epoch.epoch_wall_ms``, and a logical part of 3."""
+    stamp = ((minute * 60_000 + at) << 15) + 3
+    assert epoch_wall_ms(stamp) == minute * 60_000 + at
+    return stamp
+
+
+def _cleared(entries: Sequence[tuple[str | None, str | None, int | None, int]]) -> pa.Table:
+    """``results``' keys and prefixes as a delta file names them (``arrow_keys.prefix_table_schema``): each entry's
+    named columns, a null past its width."""
+    columns = list(zip(*entries, strict=True))
+    fields = [SCHEMA.field(column) for column in _KEY]
+    return pa.Table.from_arrays(
+        [pa.array(values, field.type) for values, field in zip(columns[:3], fields, strict=True)]
+        + [pa.array(columns[3], pa.int32())],
+        schema=arrow_keys.prefix_table_schema(fields),
+    )
+
+
+def _full_keys(state: str, count: int, start: int = 0) -> pa.Table:
+    """``count`` full keys of one state, as a delta file names them: every column named, width 3."""
+    return pa.table(
+        {
+            "state": pa.array([state] * count, pa.string()),
+            "office_key": pa.array(["G"] * count, pa.string()),
+            "candidate_id": pa.array(np.arange(start, start + count), pa.int64()),
+            arrow_keys.PREFIX_WIDTH: pa.array(np.full(count, 3), pa.int32()),
+        },
+        schema=arrow_keys.prefix_table_schema([SCHEMA.field(column) for column in _KEY]),
+    )
+
+
+def _stamps(minute: int, count: int) -> pa.Array:
+    return pa.array([_stamp(minute, at) for at in range(count)], pa.int64())
+
+
+class TestTheRecordOfRecentDeletes:
+    """A delta-file table's record of recent deletes (``SharedCopyBackend(records=)``, chosen 2026-12-05): a table of
+    its own beside the table, keyed by its minute bucket, the entry's depth and the table's key, every key column not
+    null and filled past the depth, cut a part a bucket. Declared here; written and read by later steps."""
+
+    async def test_a_reset_a_prefix_and_a_full_key_of_the_same_values_are_three_rows_in_key_order(
+        self, store: SharedArrowStore
+    ) -> None:
+        """Flips if a prefix or a reset is refused for a null in its key, two of the three entries collapse into one
+        row, the part is not in key order, or a probe filled the same way does not find its entry by key."""
+        backend = await _backend(store, ("results", SCHEMA, BY_STATE), records=("results",))
+        try:
+            record = backend.record_table("results")
+            rule = backend.rules[record]
+            schema = backend.schemas[record]
+            assert record not in ("results",) and rule.scope_column == rule.key[0] and rule.locator is None
+            # every key column of the record is declared not null: depth says what an entry names, never a null
+            assert all(not schema.field(column).nullable for column in rule.key)
+            entries = _cleared([("VA", "7", 11, 3), (None, None, None, 0), ("VA", None, None, 1)])
+            stamps = pa.array([_stamp(_MINUTE, 30), _stamp(_MINUTE, 10), _stamp(_MINUTE, 20)], pa.int64())
+            page = backend.record_page("results", entries, stamps, pa.array([False, False, True]))
+            await backend.apply([ChangePage(ROWS, record, page)])
+            held = _version_rows(store, record, schema)
+            assert [tuple(row.values()) for row in held.to_pylist()] == [
+                (_MINUTE, 0, "", "", 0, _stamp(_MINUTE, 10), False),
+                (_MINUTE, 1, "VA", "", 0, _stamp(_MINUTE, 20), True),
+                (_MINUTE, 3, "VA", "7", 11, _stamp(_MINUTE, 30), False),
+            ]
+            assert held.column(0).to_pylist() == [
+                epoch_wall_ms(stamp) // 60_000 for stamp in held.column(5).to_pylist()
+            ]
+            current = store.current
+            assert current is not None
+            (path,) = held_parts(store.root, current.name, record).values()
+            assert arrow_keys.states_key_order(_held(path).schema, rule.key)
+            # a probe at each depth, filled as the page fills, finds that entry alone by key
+            found = keyed_version_rows(store.root, current.name, rule, page.select(list(rule.key)).slice(1, 1))
+            assert found.rows.column(1).to_pylist() == [0]
+        finally:
+            await backend.close()
+
+    async def test_a_five_entry_change_across_two_buckets_writes_those_two_buckets_alone(
+        self, store: SharedArrowStore
+    ) -> None:
+        """Flips if a record change writes a bucket it does not land in, or compares more than its own entries' few
+        key values: 20 buckets of 1,000 entries each, then five entries in two of them."""
+        backend = await _backend(store, ("results", SCHEMA, BY_STATE), records=("results",))
+        try:
+            record = backend.record_table("results")
+            held = [
+                backend.record_page(
+                    "results",
+                    _full_keys(f"S{at:02d}", 1_000),
+                    _stamps(_MINUTE + at, 1_000),
+                    pa.array(np.zeros(1_000, bool)),
+                )
+                for at in range(20)
+            ]
+            await backend.apply([ChangePage(ROWS, record, page) for page in held])
+            before = _files(store, record)
+            assert sorted(before) == [str(_MINUTE + at) for at in range(20)]
+            change = pa.concat_tables(
+                [
+                    backend.record_page(
+                        "results", _full_keys("S03", 3, start=5_000), _stamps(_MINUTE + 3, 3), pa.array([False] * 3)
+                    ),
+                    backend.record_page(
+                        "results", _full_keys("S11", 2, start=5_000), _stamps(_MINUTE + 11, 2), pa.array([True] * 2)
+                    ),
+                ]
+            )
+            applied = await backend.apply([ChangePage(ROWS, record, change)])
+            assert applied.parts == {record: {str(_MINUTE + 3): True, str(_MINUTE + 11): True}}
+            after = _files(store, record)
+            assert after.keys() == before.keys()
+            assert all(after[part] == before[part] for part in after if part not in applied.parts[record])
+            width = len(backend.rules[record].key)
+            assert 0 < applied.ordered <= 2 * change.num_rows * (_log(1_000) + 4) * width, applied.ordered
+            assert applied.matched <= 2 * change.num_rows * (_log(1_000) + 2) * width, applied.matched
+            assert _version_rows(store, record, backend.schemas[record]).num_rows == 20_005
+        finally:
+            await backend.close()
+
+    async def test_a_record_of_a_table_keyed_by_a_type_with_no_fixed_fill_is_refused(
+        self, store: SharedArrowStore
+    ) -> None:
+        """Flips if a record is declared for a table whose key holds a type the record has no fixed value to fill past
+        a depth with (a float), rather than refused as the backend is made."""
+        floats = pa.schema(
+            [pa.field("state", pa.string()), pa.field("share", pa.float64()), pa.field("votes", pa.int64())]
+        )
+        rule = PartRule("shares", ("state", "share"), scope_column="state")
+        with pytest.raises(ValueError, match="share"):
+            SharedCopyBackend(store, {"shares": floats}, {"shares": rule}, records=("shares",))

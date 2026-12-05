@@ -48,7 +48,8 @@ from threetears.core.collections.copy_follower import CopyFollower, FollowedTabl
 from threetears.core.collections.epoch_change import ChangedRow, EpochChange, EpochWalk, walk_by_count  # noqa: E402
 from threetears.core.collections.schema_backed import BIGINT_TYPE, STRING_TYPE, Column  # noqa: E402
 from threetears.core.collections.copy_parts import PartRule  # noqa: E402
-from threetears.core.collections.shared_copy import MARK_TABLE, ROWS, ChangePage  # noqa: E402
+from threetears.core.collections.shared_copy import MARK_TABLE, ROWS, ChangePage, held_parts  # noqa: E402
+from threetears.core.arrow_keys import PREFIX_WIDTH, prefix_table_schema  # noqa: E402
 from threetears.core.testing.published_copy import SharedCopy  # noqa: E402
 from packages.core.tests.copy_workers_support import COPY_WORKERS  # noqa: E402
 from packages.core.tests.unit.collections import copy_hooks, copy_query_jobs  # noqa: E402
@@ -860,6 +861,58 @@ async def test_the_whole_settle_job_runs_once_at_a_start_not_wholly_from_a_check
     assert not second.copy.backend.whole_settle_due
     assert await again.catch_up()
     assert all(how != "whole" for _state, _votes, how in second.rows(copy_hooks.VOTE_TOTALS))
+
+
+def _record_parts(shared: SharedCopy, record: str) -> dict[str, int]:
+    """each part of the record table the current version holds, and its file's inode."""
+    current = shared.store.current
+    assert current is not None
+    return {part: os.stat(path).st_ino for part, path in held_parts(shared.store.root, current.name, record).items()}
+
+
+async def test_a_record_table_is_out_of_the_checkpoint_and_untouched_by_the_starts_whole_settle() -> None:
+    """Flips if the record of recent deletes the backend declares beside a table (``SharedCopyBackend(records=)``)
+    is written into a checkpoint, or rewritten, read or dropped by the start's whole settle of the derived tables:
+    the product never names it, so neither sees it."""
+    l3, log, lock, objects, pointers = _L3(), _Log(), _Seqlock(), _Objects(), _Pointers()
+    l3.put([("VA", i, 1) for i in range(10)] + [("IL", i, 2) for i in range(5)])
+    log.commit(None)
+    totals = (copy_hooks.VOTE_TOTALS_SCHEMA, PartRule(copy_hooks.VOTE_TOTALS, ("state",)))
+    shared = await SharedCopy(
+        [_FOLLOWED],
+        derived={copy_hooks.VOTE_TOTALS: totals},
+        hooks=copy_hooks.VoteTotals(),
+        preload=(copy_hooks.__name__,),
+        records=(_TABLE,),
+    ).started()
+    checkpoints = _checkpoints(shared, objects, pointers, "a")
+    shared, follower = await _replica(l3, log, lock, objects, pointers, "a", shared=shared, checkpoints=checkpoints)
+    backend = shared.copy.backend
+    assert not await follower.start()  # no checkpoint: L3 read whole, the whole settle due
+    assert backend.whole_settle_due
+    record = backend.record_table(_TABLE)
+    entries = pa.table(
+        {
+            "state": pa.array(["VA", "IL", None], pa.string()),
+            "geo_id": pa.array([3, None, None], pa.int64()),
+            PREFIX_WIDTH: pa.array([2, 1, 0], pa.int32()),
+        },
+        schema=prefix_table_schema([pa.field("state", pa.string()), pa.field("geo_id", pa.int64())]),
+    )
+    minute = 29_480_000
+    stamps = pa.array([((minute * 60_000 + at) << 15) + 1 for at in range(3)], pa.int64())
+    await backend.apply([ChangePage(ROWS, record, backend.record_page(_TABLE, entries, stamps, pa.array([False] * 3)))])
+    held, parts = shared.rows(record), _record_parts(shared, record)
+    assert len(held) == 3 and list(parts) == [str(minute)]
+    assert await follower.catch_up()  # the whole settle
+    assert not backend.whole_settle_due
+    assert shared.rows(copy_hooks.VOTE_TOTALS) == [("IL", 10, "whole"), ("VA", 10, "whole")]
+    assert shared.rows(record) == held
+    assert _record_parts(shared, record) == parts
+    written = await checkpoints.write(follower.current)
+    assert written is not None
+    assert set(written.tables) == {_TABLE}
+    assert not any(record in name for name in objects.objects)
 
 
 async def test_a_listener_is_told_once_the_whole_settle_after_a_start_ends_with_no_change_after_it() -> None:

@@ -149,6 +149,7 @@ import pyarrow.ipc as ipc
 from threetears.core.arrow_keys import (
     CANONICAL_CASTS,
     KEY_ORDER_MARK,
+    PREFIX_WIDTH,
     KeyPrefixError,
     MergedOrder,
     NullKeyError,
@@ -221,7 +222,7 @@ from threetears.core.collections.delta_files import (
 )
 from threetears.core.collections.delta_keep import KeepNewestUnits
 from threetears.core.collections.keep_units import check_rule, held_units_of, held_units_schema
-from threetears.core.ddl.row_epoch import EPOCH_COLUMN
+from threetears.core.ddl.row_epoch import EPOCH_COLUMN, epoch_wall_ms
 from threetears.core.declared import whole_read
 from threetears.core.frozen_state import EMPTY, frozen
 from threetears.core.shared_arrow import (
@@ -377,6 +378,28 @@ _PACKED_PREFIX: Final = "__packed__"
 
 #: the prefixes of the tables a version holds beside the copy's own (a locator, a packs index): no query sees them
 INDEX_PREFIXES: Final = (_LOCATED_PREFIX, _PACKED_PREFIX)
+
+#: a delta-file table's record of recent deletes is held beside it as this prefix and its name
+#: (:meth:`SharedCopyBackend.record_table`), declared by the backend itself (``records=``), never by a product.
+#: **Why** (2026-12-05, the record of recent deletes): a copy must judge a row older than a delete or clear it already
+#: applied, so it keeps each table's deletes and clears of the last minutes by key. Declared by the backend, the record
+#: is in no product's table list, so the checkpoint and the start's whole settle of the derived tables never see it
+#: with no code of their own
+_RECORD_PREFIX: Final = "__record__"
+
+#: a record table's own columns. Their prefix is the one ``arrow_keys`` reserves for 3tears' own columns beside a
+#: table's (``PREFIX_WIDTH``), so a table with a key column named ``bucket``, ``depth`` or ``stamp`` cannot clash: the
+#: entry's wall minute (``epoch_wall_ms(stamp) // 60000``, int64), how many of the key's leading columns it names (0
+#: for a reset, the key's width for a delete), its epoch, and whether it is a writer's copy-only drop
+_RECORD_BUCKET: Final = "_3tears_bucket"
+_RECORD_DEPTH: Final = "_3tears_depth"
+_RECORD_STAMP: Final = "_3tears_stamp"
+_RECORD_COPY_ONLY: Final = "_3tears_copy_only"
+
+#: the epochs a wall minute spans, read off the encoding ``epoch_wall_ms`` names (its wall part above the logical
+#: bits), so the record's bucket is computed in Arrow as one division with the encoding stated once:
+#: ``(stamp >> bits) // 60000 == stamp // (60000 << bits)`` for an epoch, never negative
+_EPOCHS_A_MINUTE: Final = 60_000 * ((1 << 62) // epoch_wall_ms(1 << 62))
 
 #: the name a keyed read's asked keys are handed to its worker under (:func:`keyed_rows_job`), and the names of its
 #: answer's tables in the job's result: the rows found, then the absent keys
@@ -1069,7 +1092,8 @@ class ApplyPlan:
     :ivar pack_below: a split table's scope value under this many bytes is packed (the copy's ``pack_below``,
         :class:`SharedCopyBackend`, when it asks for packs); 0 packs none
     :ivar pack_target: a pack is filled to this many bytes (``copy_parts.PACK_TARGET_BYTES``)
-    :ivar unpacked: tables cut without packs (a per-scope reload's staging: its parts swap in by scope)
+    :ivar unpacked: tables cut without packs: a per-scope reload's staging (its parts swap in by scope), and every
+        record table (:meth:`SharedCopyBackend.record_table`), whose buckets are let go whole by scope
     :ivar canonical: each table and its key columns held as text in one spelling, with their SQL types
         (``arrow_keys.canonical_texts``)
     :ivar run_times: where the runs' times the merges see are held (:class:`RunTimes`); None for none
@@ -1168,6 +1192,8 @@ class _MergePlan:
     pack_target: int = PACK_TARGET_BYTES
     max_files: int = _MAX_VERSION_FILES
     run_times: RunTimes | None = None
+    #: tables never packed (:attr:`ApplyPlan.unpacked`): the packing pass leaves their parts as they are
+    unpacked: frozenset[str] = frozenset()
 
 
 @dataclass(frozen=True, slots=True)
@@ -1183,6 +1209,8 @@ class _LetGoPlan:
     let_go: tuple[tuple[str, str], ...]
     pack_below: int = 0
     pack_target: int = PACK_TARGET_BYTES
+    #: tables never packed (:attr:`ApplyPlan.unpacked`)
+    unpacked: frozenset[str] = frozenset()
 
 
 @dataclass(frozen=True, slots=True)
@@ -5858,6 +5886,7 @@ def _let_go_job(context: JobContext, plan: _LetGoPlan) -> _Outcome:
         canonical=frozen((table, frozen(columns)) for table, columns in plan.canonical),
         pack_below=plan.pack_below,
         pack_target=plan.pack_target,
+        unpacked=plan.unpacked,
     )
     with context.result.writing() as step:
         result = _Result(step, [], files, tables.rules)
@@ -6589,7 +6618,7 @@ def _pack_job(context: JobContext, plan: _MergePlan, files: Mapping[str, Any]) -
     rules = frozen(plan.rules)
     best: tuple[int, str, tuple[str, ...]] | None = None
     for table, rule in sorted(rules.items()):
-        if not rule.split:
+        if not rule.split or table in plan.unpacked:
             continue
         sizes = frozen((part, files[file_name(table, part)].nbytes) for part in _parts_of(files, table))
         now, after, small = _packing_due(sizes, below, plan.pack_target)
@@ -6608,6 +6637,7 @@ def _pack_job(context: JobContext, plan: _MergePlan, files: Mapping[str, Any]) -
         merges=plan.policy,
         pack_below=below,
         pack_target=plan.pack_target,
+        unpacked=plan.unpacked,
         times=_run_times(files, plan.run_times) if rule.run_column is not None else None,
         run_times=plan.run_times,
     )
@@ -6768,9 +6798,14 @@ class SharedCopyBackend:
         key in the apply worker, in the change's own publish, and derives it from the copy at a whole settle. Its rows
         are then let go by the rule alone (a writer's copy-only drops): a hook letting them go is refused
     :ptype keeps: Mapping[str, KeepNewestUnits]
+    :param records: the delta-file tables that keep a record of recent deletes: the backend adds each one's record
+        table (:meth:`record_table`), its columns and its rule, a part a minute bucket, never packed, so a bucket is let
+        go whole by scope reading none of its rows. Products never name a record table; none by default
+    :ptype records: Collection[str]
     :raises ValueError: for a rule of a table with no schema, a schema missing a rule's column, an instant or canonical
-        column that is not a text key column of its table, a canonical type with no one spelling, or a computed column
-        that is not a non-key column of a table the copy holds
+        column that is not a text key column of its table, a canonical type with no one spelling, a computed column
+        that is not a non-key column of a table the copy holds, or a record of a table the copy does not hold, of one
+        keyed by a type with no fixed value to fill past a depth, or of one whose names clash with the record's
     """
 
     def __init__(
@@ -6792,11 +6827,19 @@ class SharedCopyBackend:
         declared: PartDeclaration | None = None,
         columns: ColumnHooks | None = None,
         keeps: Mapping[str, KeepNewestUnits] = EMPTY,
+        records: Collection[str] = (),
     ) -> None:
         if pack_below < 0 or pack_target <= 0 or max_files <= 0:
             raise ValueError(f"pack bounds and a file bound are positive: {pack_below}, {pack_target}, {max_files}")
-        self._schemas = frozen(schemas)
-        self._rules = _checked(self._schemas, rules)
+        declared_records = _declared_records(schemas, rules, records)
+        #: each record table's rule (:meth:`record_table`): kept through :meth:`use_rules`, whose rules a product gives
+        self._record_rules: Mapping[str, PartRule] = frozen(
+            (name, rule) for name, (_, rule) in sorted(declared_records.items())
+        )
+        #: the tables never packed: every record table, whose buckets are let go whole by scope
+        self._unpacked = frozenset(declared_records)
+        self._schemas = frozen({**schemas, **{name: schema for name, (schema, _) in declared_records.items()}})
+        self._rules = _checked(self._schemas, {**rules, **self._record_rules})
         self._instants = _instant_keys(self._schemas, self._rules, instants)
         self._canonical = _canonical_keys(self._schemas, self._rules, canonical)
         self._pack_below = pack_below
@@ -6885,6 +6928,41 @@ class SharedCopyBackend:
         """
         return self._rules
 
+    def record_table(self, table: str) -> str:
+        """the record table the copy keeps ``table``'s recent deletes and clears in (``records=``): held beside it in
+        each version, keyed by minute bucket, depth and ``table``'s key, a part a bucket, never packed.
+
+        :param table: a table the copy keeps a record of
+        :ptype table: str
+        :return: its record table's name
+        :rtype: str
+        :raises ValueError: for a table the copy keeps no record of
+        """
+        name = _record_name(table)
+        if name not in self._record_rules:
+            raise ValueError(f"the copy keeps no record of {table!r}: name it in records=")
+        return name
+
+    def record_page(self, table: str, prefixes: pa.Table, stamps: pa.Array, copy_only: pa.Array) -> pa.Table:
+        """the rows of ``table``'s record (:meth:`record_table`) naming these deletes and clears, in Arrow: each
+        entry's minute bucket from its stamp, its depth, its key columns filled past the depth with the type's fixed
+        value (:func:`_record_fill`), its stamp and its copy-only flag. Any order: the apply puts them in key order.
+
+        :param prefixes: the keys and prefixes, as ``arrow_keys.prefix_table_schema`` holds them (a full key's width
+            is the key's), one a row
+        :ptype prefixes: pa.Table
+        :param stamps: each entry's epoch, never null
+        :ptype stamps: pa.Array
+        :param copy_only: whether each entry is a writer's copy-only drop, never null
+        :ptype copy_only: pa.Array
+        :return: the record's rows
+        :rtype: pa.Table
+        :raises ValueError: for a table the copy keeps no record of, or entries :func:`_record_page` refuses
+        """
+        name = self.record_table(table)
+        key = self._record_rules[name].key[2:]
+        return _record_page(self._schemas[name], key, prefixes, stamps, copy_only)
+
     @property
     def derives_whole(self) -> bool:
         """whether the hooks derive from the whole copy at once (:class:`WholeHooks`): a whole settle may be deferred
@@ -6915,7 +6993,7 @@ class SharedCopyBackend:
         :rtype: None
         :raises ValueError: as the constructor's
         """
-        self._rules = _checked(self._schemas, rules)
+        self._rules = _checked(self._schemas, {**rules, **self._record_rules})
 
     @property
     def store(self) -> SharedArrowStore:
@@ -6952,6 +7030,7 @@ class SharedCopyBackend:
             reloads=reloads,
             pack_below=self._pack_below,
             pack_target=self._pack_target,
+            unpacked=self._unpacked,
             canonical=self._canonical,
             run_times=self._run_times,
             columns=self._columns,
@@ -7325,6 +7404,7 @@ class SharedCopyBackend:
             let_go=tuple((table, str(files[name])) for table, name in let_go),
             pack_below=self._pack_below,
             pack_target=self._pack_target,
+            unpacked=self._unpacked,
         )
         try:
             done = await self._pool.run(
@@ -7653,6 +7733,7 @@ class SharedCopyBackend:
                 pack_target=self._pack_target,
                 max_files=self._max_files,
                 run_times=self._run_times,
+                unpacked=self._unpacked,
             )
             done = await self._pool.run(
                 _merge_job,
@@ -7846,6 +7927,118 @@ def _check_computed(schemas: Mapping[str, pa.Schema], rules: Mapping[str, PartRu
     )
     if wrong:
         raise ValueError(f"computed columns must be non-key columns of tables the copy holds: {wrong}")
+
+
+def _record_name(table: str) -> str:
+    """the name of ``table``'s record of recent deletes (:data:`_RECORD_PREFIX`)."""
+    return f"{_RECORD_PREFIX}{table}"
+
+
+def _record_fill(table: str, typed: pa.Field) -> pa.Scalar:
+    """the fixed value a record entry holds in key column ``typed`` past its depth: the type's zero ("" for text, 0
+    for an integer, False for a boolean, the epoch's first instant for a timestamp: the types a delta-file table's key
+    is held as, ``schema_backed.rail_arrow_types``).
+
+    **Why fill, not null** (2026-12-05, chosen while building): every part the copy writes refuses a null in a key
+    column, and keyed reads of a table holding one are refused. The depth is in the record's key, so a filled column
+    never makes an entry equal to a deeper one, and a probe is filled the same way.
+
+    :raises ValueError: for a type with no fixed value to fill with
+    """
+    kind = typed.type
+    if pa.types.is_string(kind) or pa.types.is_large_string(kind):
+        return pa.scalar("", kind)
+    if pa.types.is_integer(kind) or pa.types.is_timestamp(kind):
+        return pa.scalar(0, kind)
+    if pa.types.is_boolean(kind):
+        return pa.scalar(False, kind)
+    raise ValueError(
+        f"{table}: its key column {typed.name!r} is {kind}, a type the record of recent deletes has no fixed value to "
+        "fill past an entry's depth with (text, integers, booleans and timestamps have one)"
+    )
+
+
+def _record_schema(table: str, schema: pa.Schema, key: Sequence[str]) -> pa.Schema:
+    """``table``'s record's columns, every one not null: bucket, depth, the key's columns as ``schema`` types them,
+    stamp, copy-only flag."""
+    fields = [schema.field(column) for column in key]
+    for typed in fields:
+        _record_fill(table, typed)
+    return pa.schema(
+        [
+            pa.field(_RECORD_BUCKET, pa.int64(), nullable=False),
+            pa.field(_RECORD_DEPTH, pa.int32(), nullable=False),
+            *(typed.with_nullable(False) for typed in fields),
+            pa.field(_RECORD_STAMP, pa.int64(), nullable=False),
+            pa.field(_RECORD_COPY_ONLY, pa.bool_(), nullable=False),
+        ]
+    )
+
+
+def _declared_records(
+    schemas: Mapping[str, pa.Schema], rules: Mapping[str, PartRule], records: Collection[str]
+) -> Mapping[str, tuple[pa.Schema, PartRule]]:
+    """each record table the backend adds (``records=``), its columns and its rule: a part a minute bucket, its scope
+    in its key, no locator (a bucket let go whole leaves no locator entry behind)."""
+    named = sorted(table for table in schemas if table.startswith(_RECORD_PREFIX))
+    if named:
+        raise ValueError(f"tables named as a record table, which the backend declares itself: {named}")
+    unknown = sorted(set(records) - (set(schemas) & set(rules)))
+    if unknown:
+        raise ValueError(f"a record of tables the copy does not hold: {unknown}")
+    own = {_RECORD_BUCKET, _RECORD_DEPTH, _RECORD_STAMP, _RECORD_COPY_ONLY}
+    declared: dict[str, tuple[pa.Schema, PartRule]] = {}  # function-local: a few tables, read-only once returned
+    for table in sorted(records):
+        key = rules[table].key
+        clash = sorted(own & set(key))
+        if clash:
+            raise ValueError(f"{table}: its key columns {clash} clash with its record's own columns")
+        name = _record_name(table)
+        declared[name] = (
+            _record_schema(table, schemas[table], key),
+            PartRule(name, (_RECORD_BUCKET, _RECORD_DEPTH, *key), scope_column=_RECORD_BUCKET),
+        )
+    return frozen(declared)
+
+
+def _record_page(
+    schema: pa.Schema, key: Sequence[str], prefixes: pa.Table, stamps: pa.Array, copy_only: pa.Array
+) -> pa.Table:
+    """a record's rows for these entries (:meth:`SharedCopyBackend.record_page`), in Arrow: no Python object a row.
+
+    :raises ValueError: for entries of other lengths, a null stamp, depth or flag, a negative stamp, a depth outside
+        the key, or a null in a column an entry's depth names
+    """
+    count = prefixes.num_rows
+    if len(stamps) != count or len(copy_only) != count:
+        raise ValueError(
+            f"a record's entries, stamps and flags are one a row: {count}, {len(stamps)}, {len(copy_only)}"
+        )
+    # each column one array, so the columns line up row for row however their chunks were cut
+    prefixes = prefixes.combine_chunks()
+    depth = pc.cast(_one_array(prefixes.column(PREFIX_WIDTH)), pa.int32())
+    stamp = pc.cast(_one_array(stamps), pa.int64())
+    flag = pc.cast(_one_array(copy_only), pa.bool_())
+    if depth.null_count or stamp.null_count or flag.null_count:
+        raise ValueError("a record entry's depth, stamp and copy-only flag are never null")
+    if count and (pc.min(stamp).as_py() < 0 or pc.min(depth).as_py() < 0 or pc.max(depth).as_py() > len(key)):
+        raise ValueError(f"a record entry's stamp is an epoch and its depth names 0 to {len(key)} key columns")
+    columns = []
+    for at, column in enumerate(key):
+        typed = schema.field(column)
+        values = pc.cast(_one_array(prefixes.column(column)), typed.type)
+        named = pc.greater(depth, at)
+        if pc.any(pc.and_(named, pc.is_null(values))).as_py():
+            raise ValueError(f"a record entry names {column!r} by its depth and holds a null there")
+        columns.append(pc.if_else(named, values, _record_fill(column, typed)))
+    # an epoch is never negative, so its wall minute is one integer division (:data:`_EPOCHS_A_MINUTE`)
+    bucket = pc.divide(stamp, pa.scalar(_EPOCHS_A_MINUTE, pa.int64()))
+    return pa.Table.from_arrays([bucket, depth, *columns, stamp, flag], schema=schema)
+
+
+def _one_array(values: pa.Array | pa.ChunkedArray) -> pa.Array:
+    """``values`` as one array (a combined table's column is one chunk, so this copies nothing then)."""
+    return values.combine_chunks() if isinstance(values, pa.ChunkedArray) else values
 
 
 def _checked(schemas: Mapping[str, pa.Schema], rules: Mapping[str, PartRule]) -> Mapping[str, PartRule]:
