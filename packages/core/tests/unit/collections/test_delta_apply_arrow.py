@@ -34,7 +34,7 @@ from threetears.core.collections.delta_files import (  # noqa: E402
     under_prefix,
     write_delta_file,
 )
-from threetears.core.testing.delta_files import apply_delta_row, read_delta_file
+from threetears.core.testing.delta_files import apply_delta_key, apply_delta_row, read_delta_file
 
 _KEY = ("state", "geo_id")
 _NAMES = ("state", "geo_id", "votes", "note", "kind")
@@ -247,6 +247,101 @@ def _file_of(
         if copy_stamp is not None:
             delta.stamp_copy_clears(copy_stamp)
     return read_delta_table(tmp_path / write_delta_file(tmp_path, delta, write))
+
+
+#: row epochs and stamps from a small range, so ties and every order between a row, a delete and a clear occur
+_epoch = st.integers(0, 6)
+#: a change of a key: its state and geo, whether a delete, whether a partial upsert, its votes, a row's epoch (or
+#: none: an older writer's row) and a delete marker's epoch (a stamping writer names every one; the file's ``stamps``
+#: says whether it claims them)
+_stamped_change = st.tuples(
+    st.sampled_from(_STATES),
+    st.integers(0, 3),
+    st.booleans(),
+    st.booleans(),
+    st.integers(0, 99),
+    st.one_of(_epoch, _epoch, _epoch, st.none()),
+    _epoch,
+)
+_stamped_prefix = st.one_of(
+    st.sampled_from(_STATES).map(lambda state: {"state": state}),
+    st.tuples(st.sampled_from(_STATES), st.integers(0, 3)).map(lambda pair: {"state": pair[0], "geo_id": pair[1]}),
+)
+_stamped_file_parts = st.tuples(
+    st.booleans(),
+    st.lists(st.tuples(_stamped_prefix, _epoch), max_size=2),
+    st.lists(_stamped_change, min_size=2, max_size=10),
+    st.one_of(st.none(), st.tuples(_stamped_prefix, _epoch)),
+)
+
+
+@settings(max_examples=200, deadline=None, suppress_health_check=[HealthCheck.function_scoped_fixture])
+@given(
+    held=st.dictionaries(
+        st.tuples(st.sampled_from(_STATES), st.integers(0, 3)),
+        st.tuples(st.integers(0, 9), st.one_of(_epoch, _epoch, _epoch, st.none())),
+        min_size=4,
+    ),
+    files=st.lists(_stamped_file_parts, min_size=2, max_size=4),
+    reach=st.lists(st.booleans(), min_size=8, max_size=8),
+)
+def test_the_arrow_apply_keeps_the_newer_row_exactly_as_apply_delta_key(
+    tmp_path: Path, held: dict[tuple[str, int], tuple[int, int | None]], files: list[Any], reach: list[bool]
+) -> None:
+    """Flips if the Arrow apply of rows holding the row epoch differs from the reference ``apply_delta_key`` on any key,
+    for files in one pass that are stamped or not, rows and deletes with or without an epoch, full and partial
+    upserts, a key's several changes in a file, clears and copy-only clears with stamps, held rows with or without an
+    epoch, and keys some files do not reach; or if a key a file neither changes nor clears is not answered as such."""
+    keys = [(state, str(geo)) for state in _STATES for geo in range(4)]
+    rows = HeldDeltaRows(_KEY, keys, _STAMPED_TYPES)
+    rows.hold(
+        pa.Table.from_pylist(
+            [{"state": s, "geo_id": g, "votes": v, "epoch": e} for (s, g), (v, e) in held.items()],
+            schema=pa.schema(list(_STAMPED_TYPES.items())),
+        )
+    )
+    old: dict[tuple[str, ...], dict[str, Any] | None] = {
+        (s, str(g)): {"state": s, "geo_id": g, "votes": v, "epoch": e} for (s, g), (v, e) in held.items()
+    }
+    floors: dict[tuple[str, ...], int | None] = {}
+    positions = [at for at, inside in enumerate(reach) if inside]
+    for index, (stamps, cleared, changes, copy_clear) in enumerate(files):
+        delta = TableDelta(name="results", types=_STAMPED_TYPES, key=_KEY, stamps=stamps)
+        for prefix, stamp in cleared:
+            delta.clears([prefix], epoch=stamp)
+        for state, geo, deleted, partial, votes, epoch, marked in changes:
+            if deleted:
+                delta.deletes([(state, geo)], epoch=marked)
+            else:
+                row = {"state": state, "geo_id": geo, "votes": votes, "epoch": epoch}
+                delta.rows([row], ["state", "geo_id"] if partial else ["state", "geo_id", "votes"])
+        if copy_clear is not None:
+            delta.copy_clears([copy_clear[0]])
+            delta.stamp_copy_clears(copy_clear[1])
+        name = write_delta_file(tmp_path, delta, f"w{index}")
+        python = read_delta_file(tmp_path / name)
+        missing = rows.apply(read_delta_table(tmp_path / name), np.array(positions, dtype=np.int64))
+        stamps_of = python.prefix_epochs or (None,) * len(python.prefixes)
+        expected_missing = []
+        for at in positions:
+            key = keys[at]
+            named = dict(zip(_KEY, key, strict=True))
+            mine = [change for change in python.changes if (str(change.row["state"]), str(change.row["geo_id"])) == key]
+            reaching = [
+                (stamp, place in python.copy_only)
+                for place, (prefix, stamp) in enumerate(zip(python.prefixes, stamps_of, strict=True))
+                if under_prefix(named, [prefix])
+            ]
+            if not mine and not reaching:
+                expected_missing.append(at)
+                continue
+            old[key], floors[key] = apply_delta_key(
+                old.get(key), floors.get(key), mine, reaching, stamped=python.stamped, epochs=True
+            )
+        assert sorted(missing.tolist()) == expected_missing
+    table, at = rows.rows()
+    got = {keys[position]: row for position, row in zip(at.tolist(), table.to_pylist(), strict=True)}
+    assert got == {key: row for key, row in old.items() if row is not None}
 
 
 def _everyone(rows: HeldDeltaRows, count: int, *files: Any) -> list[int]:
