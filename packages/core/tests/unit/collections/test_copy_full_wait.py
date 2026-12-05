@@ -91,3 +91,25 @@ def test_a_lost_log_ends_every_wait_for_a_full_of_the_log_it_lost(why: ReloadWhy
     assert not wait.ended_by_lost_log("inc:7")
     assert not wait.ended_by_lost_log(None)
     assert not FullWait(why=why, token=None, inclusive=False).ended_by_lost_log("lost-again:1")
+
+
+@pytest.mark.parametrize("why", sorted(_JOINED))
+def test_a_wait_part_reloaded_in_groups_keeps_the_groups_swapped_in_only_when_what_joins_keeps_what_was_heard(
+    why: ReloadWhy,
+) -> None:
+    """Flips if a wait whose first groups of states already landed (``reloaded``, their oldest version) loses them when a
+    reason that keeps what was heard joins it (a file wait spanning those groups and the states left would then never
+    end by the swap), or keeps them when a reason that forgets joins (that wait ends every file wait itself)."""
+    standing = FullWait(
+        why="file_covered",
+        token="inc:5",
+        inclusive=True,
+        scopes=frozenset({"state:IL"}),
+        reloaded=frozenset({"state:VA"}),
+        reloaded_floor="inc:5",
+    )
+    joined = merged_wait(standing, _alone(why, 7), keep=_JOINED[why])
+    if _JOINED[why]:
+        assert joined.reloaded == {"state:VA"} and joined.reloaded_floor == "inc:5"
+    else:
+        assert joined.reloaded == frozenset() and joined.reloaded_floor is None

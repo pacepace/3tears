@@ -160,6 +160,7 @@ __all__ = [
     "read_full_part",
     "row_digests",
     "rows_fingerprint",
+    "state_groups",
     "state_rows",
     "write_full_part",
 ]
@@ -1333,6 +1334,49 @@ def full_table_floor(table: str, entry: FullTable) -> str:
     :raises ValueError: when a version is not a generation token, or two are of different incarnations
     """
     return _versions_floor(table, [entry.version, *(part.version for part in entry.parts)])
+
+
+def state_groups(entry: FullTable, states: Collection[str], most_rows: int) -> tuple[frozenset[str], ...]:
+    """``states`` of a table cut into groups whose parts in ``entry`` hold at most ``most_rows`` rows between them, by
+    the rows the manifest says each part holds (nothing read off the volume): a reload of some states stages and applies
+    one group at a time (``CopyFollower._reload_from_volume``), each state whole in one group. A state whose parts alone
+    hold more than ``most_rows`` is a group of its own; a state with no part (no rows at the table's version) joins
+    any group. In the states' order, so the same ask cuts the same groups.
+
+    Why (2026-12-05, a reports pod back filling lsf_projections from a real warehouse, run 3): a copy past its held cap
+    reloaded 51 states, 5,706,290 rows, as one change; its apply worker passed 5.0 GiB of private memory and died, was
+    given the change again and died again (``ApplyWorkerDied``), and the pod ran out of memory. The same reload of
+    0.85 M rows had peaked at 1.8 GB private, of 1.5 M rows at 3.35 GB (1.5-1.8 KB a row of the change), while a
+    start stages at most ``START_SEGMENT_ROWS`` a step. Run 2 died the same way reloading 52 states, 5,185,587 rows.
+
+    :param entry: the table's entry in the full the states are reloaded from
+    :ptype entry: FullTable
+    :param states: the states, as scopes
+    :ptype states: Collection[str]
+    :param most_rows: the most rows a group's parts hold, but for a state larger alone
+    :ptype most_rows: int
+    :return: the groups, in order; none for no state
+    :rtype: tuple[frozenset[str], ...]
+    """
+    wanted = frozenset(states)
+    # one entry a state, function-local: the rows its parts hold (never a row's object)
+    sizes: dict[str, int] = dict.fromkeys(wanted, 0)
+    for part in entry.parts:
+        if part.scope in wanted:
+            sizes[part.scope] += int(part.rows)
+    groups: list[frozenset[str]] = []
+    group: list[str] = []
+    rows = 0
+    for state in sorted(wanted):
+        size = sizes[state]
+        if group and rows + size > most_rows:
+            groups.append(frozenset(group))
+            group, rows = [], 0
+        group.append(state)
+        rows += size
+    if group:
+        groups.append(frozenset(group))
+    return tuple(groups)
 
 
 @dataclass(frozen=True, slots=True)
