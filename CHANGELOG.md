@@ -6,6 +6,42 @@ packages (bumped in lock-step).
 
 ## Unreleased
 
+### core: readers keep the newer row against stamped deletes and clears, within one pass
+
+The shared apply (`HeldDeltaRows`, used by the copy's merge and by `fold_delta_tables`) now reads the stamps of a
+stamped file's deletes and clears when the rows hold an `epoch` column, as L3 hides a version only under a marker
+strictly newer than it:
+
+- A delete marker at D removes the held row only when D is at or above its epoch; an older one is turned away.
+- A prefix clear or reset at C removes the held rows under it below C; a row at exactly C stays. A copy-only clear at C
+  (its commit's highest row epoch) removes the rows at or below C.
+- Within one apply pass (one copy merge pass, one fold), a later file's upsert of a key is turned away below the newest
+  delete or clear stamp the pass applied to it (at or below, for a copy-only clear). Within one file the written order
+  still holds: a file's own clears and deletes never turn its own rows away.
+- A file that claims no stamps (every file written before them, a recreated or confirmed one, an operator's
+  `TRUNCATE` reset), or a held row with no epoch, applies in file order exactly as before, and is not remembered.
+- The fold no longer drops the deltas before a reset (and the part) when the reset is stamped and a delta before it in
+  the log holds a row, delete or clear at or above the reset's stamp (the reset's record reached the log late): it
+  folds the part and every delta, and the reset's clear removes what is older than it. A reset newer than everything
+  before it is folded from its own file alone, as before.
+
+**Not yet:** the stamps are remembered within one pass only. A late upsert of a key whose delete a copy applied in an
+earlier pass still brings the key back, until the record of recent deletes and clears is built (reports
+`design-delta-save-overlaps-the-copy.md`, build order step 8). The fold's part carries no epochs it vouches for, so a
+part row newer than a reset is still dropped when every delta before the reset is older than it (step 10).
+
+**Added:** `HeldDeltaRows.turned_away` (file rows and markers turned away, and held rows a stamped clear left);
+`HeldDeltaRows.compared` now also counts markers and held rows under a stamped clear. `DeltaTable.prefix_epochs`,
+`DeltaTable.copy_only`, `DeltaTable.stamped`. In `threetears.core.testing.delta_files`: `apply_delta_key`, the tests'
+per-key reference of these rules.
+
+Cost: vectorised compares over rows already in hand; no read, no L3 statement. A fold of 3 rows, a delete and a clear of
+a 3-row prefix into a million-row part merges 7 keys and compares 6 rows (`test_delta_fold_merge`), as many keys as
+before the stamps.
+
+**Consumers:** nothing to change; roll in any order. A copy or fold whose rows hold no `epoch` column (reports' copy
+drops it today) behaves as before.
+
 ### core: a copy may hold the row epoch; a full's epochs load unknown
 
 A copy keeps the row with the newer row epoch only when it holds the epoch (the owner's ruling of 2026-12-05: the copy
@@ -39,8 +75,8 @@ copy's columns and its store schema (nullable) for each versioned delta-file tab
 ### core: delta files carry the row epochs of their deletes and clears (format addition, version stays 4)
 
 A delta file of a versioned table (`row_versions`) now records the row epoch of every delete and clear it holds, so a
-later reader can keep the row with the newer row epoch, as L3 does, even when files arrive out of order. No reader uses
-the stamps yet; files read exactly as before.
+later reader can keep the row with the newer row epoch, as L3 does, even when files arrive out of order. Readers use the
+stamps from this release's later entry ("readers keep the newer row against stamped deletes and clears").
 
 - A delete marker carries its delete's epoch in the table's `epoch` column (null before): the same stamp `mark_gone`
   appends the gone version at in L3. The delete draws its epoch before recording the delete; no other stamp is drawn
@@ -117,7 +153,8 @@ compares row epochs when the rows hold an `epoch` column: an upsert whose epoch 
 the file is turned away; an equal one applies (the same version). A null on either side, or a table, part or file
 holding no `epoch` column, applies in file order as before. Every applied row's `epoch` is now taken from the file
 row, whatever the write's set of columns (it is immutable on versioned tables, so no write names it, and a held key
-kept its first epoch). Delete markers, prefix clears and resets keep the file order: they carry no stamp yet. A copy
+kept its first epoch). Delete markers, prefix clears and resets kept the file order here; their stamps are read from
+this release's later entry. A copy
 whose columns hold `epoch` no longer applies a whole file as it is (`copy_key_work.as_is_of`): it merges it, since only
 the merge compares the file row with the held row. Owner's ruling 2026-12-04; reports
 `design-delta-save-overlaps-the-copy.md`, build order steps 4 and 5. Cost: the compare uses the rows already read by
