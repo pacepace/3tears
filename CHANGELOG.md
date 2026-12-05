@@ -23,7 +23,8 @@ delta-file passes will set it (reports `design-delta-save-overlaps-the-copy.md`,
 **Not covered:** a key a located table's change moves to another scope's part (its held row in another part) applies
 as before, uncompared.
 
-**Added:** `Applied.compared` (written rows compared with their held row's epoch) and `Applied.turned_away`.
+**Added:** `Applied.compared` (written rows compared with their held row's epoch) and `Applied.turned_away`;
+`ApplyPlan.keep_newer`, which `apply_job` reads (off by default: a plan built without it applies as before).
 
 ### core: readers keep the newer row against stamped deletes and clears, within one pass
 
