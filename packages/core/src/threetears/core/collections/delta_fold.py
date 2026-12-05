@@ -1111,6 +1111,9 @@ class DeltaFolds:
         #: the tables copies asked for since the last quiet pass (:meth:`full_owed`): that pass walks each one's records
         #: past its full's floor for a restored record (:meth:`_restored_past`). Read-only, replaced whole, the owner's
         self._quiet_asked: frozenset[str] = frozenset()
+        #: each table owed a recovery for a restored record (:meth:`_restored_past`), onto where its walk began: the
+        #: recovery walks again from there to the generation it reads (:meth:`_held_past`). Read-only, replaced whole
+        self._restored_from: Mapping[str, str] = MappingProxyType({})
         #: the quiet pass's interval, from the writer's start over a log that reads its newest epochs; None until then
         self._quiet_task: asyncio.Task[None] | None = None
         #: each table's states copies asked to be folded now (:meth:`fold_states`), for the next round: a read-only
@@ -1472,6 +1475,11 @@ class DeltaFolds:
                 self._owe_fresh(name, "reset", detail=f"reset records {resets[:5]} since {held[0]}:{low}")
                 continue
             unnamed = [change.token for change in walk.changes if change.delta_file is None]
+            # THE RULE THIS RELIES ON (as _recover_table's): the recovery owed here vouches past every record naming no
+            # file, from the delta files the full does not cover alone, ONLY because every committed row of a
+            # delta-file table has its delta file saved before its commit (decision 11), or arrived by a reset (owed a
+            # fresh start above). Pinned by test_delta_fold.py::
+            # test_a_lost_log_is_recovered_from_the_leftover_files_keys_read_from_l3_by_key
             if not walk.complete or unnamed:
                 self._owe_recovery(
                     name, "log_lost", detail=f"first missing {walk.first_missing}, records naming no file {unnamed[:5]}"
@@ -2563,11 +2571,46 @@ class DeltaFolds:
                     extra={"extra_data": {"table": name, "restored": restored[:5], "unmarked": unmarked[:5]}},
                 )
                 continue
+            self._restored_from = with_entry(self._restored_from, name, start)
             self._owe_recovery(
                 name,
                 "log_lost",
                 detail=f"restored records {restored[:5]} past the full's {start}: recovered by key, its parts past them",
             )
+
+    async def _held_past(self, *, changes: EpochChangeReader | None, name: str, start: str, token: str) -> bool:
+        """walk ``name``'s records from ``start`` to ``token`` once more, after a restored record's recovery read its
+        generation: whether a record naming no file that no restore wrote is now inside the span it would vouch for
+        (:meth:`_restored_past`'s guard, for a record appended after that pass's walk). Said and counted as there.
+
+        Cost: one keyed read of the log for each recovery a restored record owed, its records from the pass's start to
+        the generation read; none for any other recovery.
+
+        :param changes: the epoch log
+        :ptype changes: EpochChangeReader | None
+        :param name: the table
+        :ptype name: str
+        :param start: where the pass's walk began
+        :ptype start: str
+        :param token: the generation the recovery read
+        :ptype token: str
+        :return: whether the recovery is held back
+        :rtype: bool
+        :raises GenerationUnavailableError: when the log cannot be read; the caller logs, counts and retries it
+        """
+        if changes is None:
+            return False
+        walk = await changes.changes_after(name, start, token)
+        unmarked = [change.token for change in walk.changes if change.delta_file is None and not change.restored]
+        if not unmarked:
+            return False
+        _RESTORED_HELD.labels(table=name).inc()
+        log.warning(
+            "a restored record's table also has records naming no delta file that no restore wrote: its full is not "
+            "recovered past them, so copies waiting on the restored record keep serving stale rows",
+            extra={"extra_data": {"table": name, "from": start, "generation": token, "unmarked": unmarked[:5]}},
+        )
+        return True
 
     def _refold_stale(self, stale: Sequence[tuple[str, tuple[str, ...]]]) -> None:
         """ask the next round to fold each stale state (:func:`_stale_scopes`) whatever its share of its part, as a
@@ -3415,7 +3458,9 @@ class DeltaFolds:
         holds ONLY because every committed row of a delta-file table has its delta file saved before its commit
         (decision 11), or arrived by a reset (the table then starts fresh). A write of such a table that reaches no delta
         file breaks it: :meth:`_restored_past` refuses to owe a recovery past a record naming no file that no restore
-        wrote, and counts it (``delta_fold_restored_held_total``). The file-before-commit half is pinned by
+        wrote, and counts it (``delta_fold_restored_held_total``); a recovery it owed walks again after its generation
+        read (:meth:`_held_past`), so a record appended after the pass's walk holds it back too. A recovery with a lost
+        file also owed proceeds, as before. The file-before-commit half is pinned by
         ``test_delta_fold.py::test_a_lost_log_is_recovered_from_the_leftover_files_keys_read_from_l3_by_key`` (files
         of commits the fold was never told, read back by key).
 
@@ -3453,6 +3498,17 @@ class DeltaFolds:
                 extra={"extra_data": {"table": name, "why": why, "error": str(error)}},
             )
             return
+        start = self._restored_from.get(name)
+        if start is not None:
+            self._restored_from = without_entry(self._restored_from, name)
+            if (
+                why == "log_lost"
+                and not lost
+                and await self._held_past(changes=self._changes, name=name, start=start, token=token)
+            ):
+                # never vouched past a write the delta files may not hold: the recovery is dropped, the full kept
+                self._recover = without_entry(self._recover, name)
+                return
         leftovers, skipped = await asyncio.to_thread(_leftover_delta_files, self.root, name, known)
         # the recovery's own files beside the fulls: the keys reached, the notes' keys, the rows read; never held whole
         work = f"{_REBUILD_DIR}/{name}/{uuid.uuid7().hex}"

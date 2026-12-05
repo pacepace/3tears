@@ -4673,6 +4673,60 @@ async def test_a_record_naming_no_file_that_no_restore_wrote_never_moves_the_ful
     await folds.close()
 
 
+class _AppendsBeforeRead:
+    """the writer's generation source, which appends a lost write's fileless record of ``armed`` just before the
+    recovery reads that table's generation: a record landing after the quiet pass's walk."""
+
+    def __init__(self, source: EpochGenerationSource, bus: FakeNatsClient) -> None:
+        self.source, self.bus = source, bus
+        self.armed: str | None = None
+        self.appended: str | None = None
+
+    async def current(self, table_name: str) -> str:
+        return await self.source.current(table_name)
+
+    async def advance(self, table_name: str) -> str | None:
+        return await self.source.advance(table_name)
+
+    async def current_vouched(self, table_name: str) -> str:
+        if table_name == self.armed:
+            self.armed = None
+            self.appended = await _fileless(self.bus, table_name, restored=False)
+        return await self.source.current_vouched(table_name)
+
+
+async def test_a_record_naming_no_file_landing_after_the_pass_s_walk_holds_the_recovery_back(
+    tmp_path: Path, workers: ProcessWorkers, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Flips if a restored record's recovery vouches past a lost write's fileless record appended after the quiet
+    pass walked the table and before the recovery read its generation: the recovery walks again from the pass's
+    start to that generation, and is held back (counted), the full left where it was."""
+    bus = FakeNatsClient()
+    source = EpochGenerationSource(bus)
+    generations = _AppendsBeforeRead(source, bus)
+    await source.advance_with_change("votes", [ChangedRow(ids=["TX", "0"])])
+    await source.advance_with_change("runs", [ChangedRow(ids=["TX", "pres", "1"])])
+    l3, folds = _l3(), _folds(tmp_path, workers)
+    await folds.start(l3, generations, changes=EpochGenerationReader(bus), version=12)
+    await folds.wait()
+    lost = (await _head(bus)).rpartition(":")[0]
+    _no_whole_read(monkeypatch)
+    bus.change_log(EPOCH_CHANGES_BUCKET).vanish()
+    assert await source.begin_restore(lost) is not None
+    await _ask(folds, "votes")  # the new-log recovery, before the restore appended anything of votes
+    held = await _versions(tmp_path, "votes")
+    recoveries = _recovered("votes", "log_lost")
+    guarded = REGISTRY.get_sample_value("delta_fold_restored_held_total", {"table": "votes"}) or 0.0
+    await _fileless(bus, "votes", restored=True)
+    generations.armed = "votes"
+    await _ask(folds, "votes")
+    assert generations.appended is not None, "the recovery read its generation after the pass's walk"
+    assert await _versions(tmp_path, "votes") == held, f"never past {generations.appended}"
+    assert _recovered("votes", "log_lost") == recoveries
+    assert (REGISTRY.get_sample_value("delta_fold_restored_held_total", {"table": "votes"}) or 0.0) > guarded
+    await folds.close()
+
+
 async def test_many_tables_restored_at_once_each_recover_once_by_key_with_no_row_read(
     tmp_path: Path, workers: ProcessWorkers, monkeypatch: pytest.MonkeyPatch
 ) -> None:

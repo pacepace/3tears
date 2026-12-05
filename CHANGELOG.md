@@ -14,7 +14,9 @@ quiet pass a copy's ask runs (and every other pass) now walks a table's records 
 keyed read of the log. A restored record owes the table a recovery by key from its unfolded delta files (no L3 row when
 nothing is unfolded), which stamps every part at the table's newest epoch, so the copy's wait ends. A record naming no
 file that no restore wrote (a lost write's) still never moves the full; beside a restored record it holds the recovery
-back, said at WARNING and counted in the new `delta_fold_restored_held_total{table}`.
+back, said at WARNING and counted in the new `delta_fold_restored_held_total{table}`. The recovery a restored record owes walks
+the table's records again after its generation read (one keyed log read), so a fileless record landing after the
+pass's walk holds it back too.
 
 **Consumers:** nothing to change.
 
