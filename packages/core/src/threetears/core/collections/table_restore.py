@@ -640,42 +640,48 @@ class ChangedTableRecords:
         written = False
         for bucket in range(table.buckets):
             # the bucket's rows, a gone row (a delete) among them: one range of the (bucket, epoch) index
-            found = await self._probe(table.relation, {table.bucket: bucket}, EPOCH_COLUMN, since, with_gone=True)
+            found = await self._probe(table, bucket, since)
             written = written or found
         for bucket in range(table.buckets if table.moved_columns else 0):
-            # the bucket's moves: one range of the moves table's key (table_name, scope, epoch)
-            by = {"table_name": table.table, "scope": str(bucket)}
-            found = await self._probe(moves_relation(table), by, "epoch", since)
-            written = written or found
+            # the bucket's moves: one range of the moves table's key (table_name, scope, epoch), one row at most
+            self.buckets += 1
+            moves = await keyset_page(
+                self._pool,
+                moves_relation(table),
+                columns=("epoch",),
+                by={"table_name": table.table, "scope": str(bucket)},
+                order=[Sort("epoch", cast="bigint")],
+                limit=1,
+                where=[Fragment('t."epoch" >= $1', (since,))],
+            )
+            written = written or bool(moves.rows)
         return written
 
-    async def _probe(
-        self, relation: str, by: dict[str, Any], epoch: str, since: int, *, with_gone: bool = False
-    ) -> bool:
-        """whether the range ``by`` names holds a row stamped at ``since`` or later: one statement, one row at most.
+    async def _probe(self, table: StampedTable, bucket: int, since: int) -> bool:
+        """whether ``bucket`` of the stamped ``table`` holds a row stamped at ``since`` or later, a gone row (a delete)
+        among them: one range of the table's (bucket, epoch) index, one row at most.
 
-        :param relation: the table, ``schema.table``
-        :ptype relation: str
-        :param by: the bound key prefix
-        :ptype by: dict[str, Any]
-        :param epoch: the epoch column the range is ordered by
-        :ptype epoch: str
+        It takes the table's own record, not a run-time relation and columns, so the read is the index range it is
+        to anyone reading it: the record's relation, one pin of its bucket column, the epoch bounded from below.
+
+        :param table: the table
+        :ptype table: StampedTable
+        :param bucket: the bucket
+        :ptype bucket: int
         :param since: the lowest epoch
         :ptype since: int
-        :param with_gone: read the table as stored (a stamped table's gone rows too)
-        :ptype with_gone: bool
         :return: whether one is
         :rtype: bool
         """
         self.buckets += 1
         found = await keyset_page(
             self._pool,
-            relation,
-            columns=(epoch,),
-            by=by,
-            order=[Sort(epoch, cast="bigint")],
+            table.relation,
+            columns=(EPOCH_COLUMN,),
+            by={table.bucket: bucket},
+            order=[Sort(EPOCH_COLUMN, cast="bigint")],
             limit=1,
-            where=[Fragment(f't."{epoch}" >= $1', (since,))],
-            with_gone=with_gone,
+            where=[Fragment('t."epoch" >= $1', (since,))],
+            with_gone=True,
         )
         return bool(found.rows)

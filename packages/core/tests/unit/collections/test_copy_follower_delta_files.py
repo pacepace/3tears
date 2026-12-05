@@ -2724,7 +2724,8 @@ async def test_a_delta_file_copy_not_started_from_the_volume_reads_a_restored_re
     world = _world(notes=notes)
     await _warmed(world)
     l3, _log, _lock, backend, follower = world
-    point = follower._current_at[_TABLE]  # noqa: SLF001 -- the copy's own point is what this pins
+    point = follower.current_at(_TABLE)
+    assert point is not None
     _restored_record(world)
     assert await follower.catch_up()
     assert len(notes.brackets) == 1

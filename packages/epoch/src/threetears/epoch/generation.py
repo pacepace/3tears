@@ -70,6 +70,7 @@ from threetears.core.collections.epoch_change import (
     read_logged_epoch_change,
 )
 from threetears.core.collections.generation import split_generation_token, tenancy_of_table
+from threetears.core.collections.l2_degrade import degrade_l2
 from threetears.core.frozen_state import EMPTY, with_entry, without_entry
 from threetears.core.exceptions import (
     ChangeLogKeyRefusedError,
@@ -1446,13 +1447,15 @@ class EpochGenerationSource(_ChangeLogReading):
             else:
                 try:
                     return await change_log.append(key, body, msg_id=msg_id, supersedes=True)
-                except KvRollupRefusedError:
-                    # NOSILENT: a log whose owner has not permitted rollups yet (mid-deploy) takes the reset plainly,
-                    # as before; it then frees nothing
-                    log.info(
-                        "the epoch change log does not permit rollups yet, so a reset is appended plainly and frees "
-                        "none of its table's older records",
-                        extra={"extra_data": {"table": table_name}},
+                except KvRollupRefusedError as exc:
+                    # a log whose owner has not permitted rollups yet (mid-deploy) takes the reset plainly, as before;
+                    # it then frees nothing. Counted and logged as an L2 refusal, so a log left without rollups shows
+                    degrade_l2(
+                        exc,
+                        table=table_name,
+                        op="rollup",
+                        what="the epoch change log does not permit rollups yet, so a reset is appended plainly and "
+                        "frees none of its table's older records",
                     )
             return await change_log.append(key, body, msg_id=msg_id)
         except KvBucketNotFoundError:

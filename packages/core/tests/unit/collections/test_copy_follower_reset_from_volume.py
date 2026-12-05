@@ -4145,7 +4145,7 @@ async def test_a_copy_waiting_for_a_lost_log_raises_its_bar_to_a_restored_record
     # the hole stays at the missing record; a later walk, once it is read again, meets the restored one
     world.log.records[(_RESET, lost)] = EpochChange(table=_RESET, token=lost, rows=[ChangedRow(ids=["VA", "1"])])
     await world.follower.catch_up()
-    after = world.follower._states[_RESET].full_after  # noqa: SLF001 -- the wait's bar is what this pins
+    after = world.follower.full_wait(_RESET)
     assert after is not None and after.token == at and after.inclusive
     _recovered(world, lost, ("state:VA",))
     await asyncio.sleep(0.05)
