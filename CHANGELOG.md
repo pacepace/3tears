@@ -6,6 +6,18 @@ packages (bumped in lock-step).
 
 ## Unreleased
 
+### core: a failed load that replaced a prefix no longer leaves copies holding the prefix's old rows
+
+When a load replaced a prefix (cleared it, then wrote its rows) and failed part way, its clear had committed in L3, but
+the writer confirmed the load's readable file from its keys alone, read by key, and wrote no clear. A copy applies a
+file's own clears only, so every copy waiting on that file kept the prefix's old rows that L3 had deleted, and nothing
+would ever remove them. The writer now keeps each prefix the file clears and writes the rows L3 holds under it, read a
+page at a time by the prefix; the file's keys under no clear are read by key as before, and a load that only upserted
+is confirmed by its keys as before. Cost: a load of 5 landed rows under one prefix on a million-row table reads those 5
+rows, in one statement.
+
+**Consumers:** nothing to change; roll in any order.
+
 ### core: a failed load's lost file is rebuilt from its own prefix, not the whole table
 
 When a failed load request's unconfirmed delta file was missing or unreadable as the writer went to confirm it, the
