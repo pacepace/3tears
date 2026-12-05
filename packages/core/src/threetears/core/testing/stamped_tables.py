@@ -33,6 +33,7 @@ from threetears.core.ddl.row_epoch import (
     GONE_COLUMN,
     RESTORE_BUCKETS,
     bucket_epoch_index_name,
+    epoch_wall_ms,
     next_epoch,
 )
 from threetears.core.ddl.tenant_moves import TENANT_MOVES_TABLE
@@ -358,7 +359,10 @@ async def assert_restore_reads_every_bucket(schemas: Sequence[Any]) -> None:
     assert sorted(table.table for table in tables) == sorted(_bare(schema.name) for schema in schemas)
     assert all(isinstance(table, StampedTable) and table.buckets == RESTORE_BUCKETS for table in tables)
     floor = next_epoch()
-    changes = ChangedTableRecords(pool, tables, floor, datetime.now(UTC), None)
+    # the restore's read time is the floor's own instant: nothing here writes after it, and no second clock read makes
+    # the helper's answer depend on when it ran
+    read_at = datetime.fromtimestamp(epoch_wall_ms(floor) / 1000, UTC)
+    changes = ChangedTableRecords(pool, tables, floor, read_at, None)
     assert [change async for change in changes] == []
     moving = [table for table in tables if isinstance(table, StampedTable) and table.moved_columns]
     assert changes.buckets == RESTORE_BUCKETS * (len(tables) + len(moving))
