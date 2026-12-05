@@ -125,7 +125,13 @@ from threetears.core.eviction import Declared
 from threetears.core.collections.base import BaseCollection, EntityT
 from threetears.core.tenancy import TENANCY_UNDECLARED, Tenancy
 from threetears.core.collections.generation import WRITE_GENERATION_UNDECLARED, WriteGenerationDeclaration
-from threetears.core.collections.caller_transaction import CallerTransaction, save_delta_files
+from threetears.core.collections.caller_transaction import (
+    COMMIT_IN_DOUBT,
+    COMMIT_NOT_LANDED,
+    CallerTransaction,
+    named_commit_outcome,
+    save_delta_files,
+)
 from threetears.core.backends.broker_generation import (
     collecting_advanced_generations,
     collecting_load_answers,
@@ -5254,6 +5260,20 @@ class SchemaBackedCollection(BaseCollection[EntityT], Generic[EntityT]):
         """settle the caches of the key prefixes a caller's transaction deleted (:meth:`delete_prefixes`), once it has
         ended: as :meth:`load_files` settles a load's prefixes (:meth:`_drop_and_advance`).
 
+        A table that opts in to delta files whose transaction's commit cannot have landed (rolled back, refused) or,
+        on a pod, may have landed (its outcome unknown) names no file here: only this process's own L1 under the
+        prefixes is dropped. Nothing is told to the registry or any copy, and nothing is advanced. A commit that did not
+        land changed no row of L3 and has no record; one in doubt on a pod is recorded by its broker, naming its file,
+        if it landed (the commit carried the file), and every copy, this process's included, applies it from that
+        record. Why (run 2 of 2026-12-05, 05:49:06Z): a load's run-marker transaction timed out on
+        ``l3.tx.delete_prefixes`` after 7 s and was rolled back; its settle named no file, so the prefixes went to
+        :meth:`CollectionRegistry.drop_partitions`, the writer's own copy refused all 52 as a record naming no file,
+        and reloaded 52 states, 5,185,587 rows, from the next full for 0 rows changed; its apply worker died twice.
+        A commit in doubt on a direct pool keeps the path below: this process writes its records, and a record naming
+        the file unconfirmed is not enough, as the writer's confirm (``DeltaRecreator``) re-reads a file's keys from
+        L3 and never its cleared prefixes; so its copies reload the prefixes' states from the next full, never missing
+        a change that landed.
+
         :param prefixes: each prefix, the key's leading columns and their values as text
         :ptype prefixes: Sequence[Mapping[str, str]]
         :return: nothing
@@ -5261,9 +5281,48 @@ class SchemaBackedCollection(BaseCollection[EntityT], Generic[EntityT]):
         :raises GenerationUnavailableError: when the table's write generation had to advance and could not; this
             process's caches were dropped
         """
+        outcome = named_commit_outcome()
+        if self.writes_delta_files and self._settles_nothing_landed(outcome):
+            # this process's own cached scans and rows alone, as a commit naming its file with no generation here does
+            # (_advance_then_apply_file): a read-through, never a copy told to read the prefixes from L3
+            if self.registry is not None:
+                self.registry.drop_local_scans(self.table_name)
+            dropped = await self.drop_cached_prefixes(prefixes)
+            log.warning(
+                "a caller's transaction that deleted key prefixes of a table that opts in to delta files did not "
+                "land, or its outcome is the broker's to record: only this process's own cached rows under them "
+                "were dropped; no copy is told and nothing is advanced",
+                extra={
+                    "extra_data": {
+                        "table": self.table_name,
+                        "outcome": outcome,
+                        "prefixes": len(prefixes),
+                        "l1_rows": dropped,
+                    }
+                },
+            )
+            return
         await self._drop_and_advance(
             "key prefixes deleted", reach=WholeReach(prefixes=tuple(dict(prefix) for prefix in prefixes))
         )
+
+    def _settles_nothing_landed(self, outcome: str | None) -> bool:
+        """whether a settle of key prefixes of a table that opts in to delta files tells no copy and advances nothing
+        (:meth:`settle_prefixes`): its commit did not land, or it is in doubt and this process records no change
+        itself (a pod: its broker records the commit, naming its file, if it landed).
+
+        :param outcome: what came of the commit (:func:`named_commit_outcome`); ``None`` outside a caller's settle
+        :ptype outcome: str | None
+        :return: whether only this process's own L1 is dropped
+        :rtype: bool
+        """
+        if outcome == COMMIT_NOT_LANDED:
+            return True
+        if outcome != COMMIT_IN_DOUBT:
+            return False
+        registry = self.registry
+        source = None if registry is None else registry.generation_source
+        return source is None or not records_changes(source)
 
     async def reset_table(self, *, conn: Any) -> int:
         """reset this versioned table on a caller's transaction: ONE reset marker (the run-marker table's row under
