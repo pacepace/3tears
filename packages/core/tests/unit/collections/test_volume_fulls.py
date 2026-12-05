@@ -53,6 +53,7 @@ from threetears.core.collections.volume_fulls import (  # noqa: E402
     current_full_manifest,
     deletable_full_files,
     publish_full_manifest,
+    state_groups,
     write_full_part,
 )
 
@@ -747,3 +748,30 @@ async def test_a_column_added_in_place_makes_the_writer_start_fresh_once_and_the
         held = sorted(cursor.execute(f"SELECT state, geo_id, votes, source FROM {_TABLE}").fetchall())
     assert held == [("VA", g, 1, f"s{g}") for g in range(3)]
     assert copy_l3.statements == 0
+
+
+def test_states_are_cut_into_groups_by_their_parts_rows_each_state_whole_and_a_larger_one_alone() -> None:
+    """Flips if a reload's states are cut into groups whose parts hold more rows than the bound (a state larger alone
+    excepted, a group of its own), a state is split or left out, or the cut is not the same for the same ask: the rows
+    are the manifest's, nothing read (2026-12-05: 51 states, 5,706,290 rows reloaded as one change killed the apply
+    worker)."""
+    rows = {"state:AK": 4, "state:AL": 4, "state:AR": 3, "state:AZ": 25, "state:CA": 6, "state:CO": 0}
+    parts = tuple(
+        FullPart(scope=scope, file=f"{scope}.arrow", version="inc:2", rows=count)
+        for scope, count in rows.items()
+        if count
+    )
+    # a state cut in two pieces of one part each counts both
+    parts = (*parts, FullPart(scope="state:CA", file="ca-2.arrow", version="inc:2", rows=3))
+    entry = FullTable(version="inc:2", parts=parts)
+
+    groups = state_groups(entry, frozenset(rows) | {"state:CT"}, 10)
+
+    assert groups == (
+        frozenset({"state:AK", "state:AL"}),
+        frozenset({"state:AR"}),
+        frozenset({"state:AZ"}),
+        frozenset({"state:CA", "state:CO", "state:CT"}),
+    )
+    assert groups == state_groups(entry, frozenset(rows) | {"state:CT"}, 10)
+    assert state_groups(entry, frozenset(), 10) == ()

@@ -88,7 +88,7 @@ from threetears.core.testing.published_copy import SharedCopy  # noqa: E402
 from threetears.core.exceptions import GenerationUnavailableError  # noqa: E402
 from threetears.core.collections.generation import split_generation_token  # noqa: E402
 from threetears.core.keyed import ThreadedDuckDB, read_keyed_arrow  # noqa: E402
-from threetears.core.process_workers import ProcessWorkers  # noqa: E402
+from threetears.core.process_workers import ProcessWorkers, require_plain  # noqa: E402
 from threetears.core.testing.l1_tables import TEST_L1_TABLE  # noqa: E402
 from threetears.core.collections import CollectionRegistry  # noqa: E402
 from threetears.epoch import (  # noqa: E402
@@ -1474,14 +1474,25 @@ async def test_a_kept_rebuild_read_is_read_again_once_its_table_is_asked_for_aft
 
 
 class _RebuildsHere:
-    """the fold's worker processes, but each rebuild round run here, on the caller's thread (a seam the fold takes): a
-    test's fault on a volume lookup then reaches inside the rebuild's worker job."""
+    """the fold's worker processes, but each rebuild round run here, in this process (a seam the fold takes): a
+    test's fault on a volume lookup then reaches inside the rebuild's worker job.
+
+    The round runs on a thread, so the loop only waits for it as it waits for a worker. WHY (2026-12-04): run on the
+    loop's own thread, a round's fingerprint and file writes held the loop 0.431 s in one turn (the stall guard's
+    limit on that runner was 0.328 s), on brooks-14th-mbp and on brooks-nas.
+    """
 
     def __init__(self, inner: ProcessWorkers) -> None:
         self.inner = inner
 
     async def run(self, job: Any, *args: Any, inline: bool = False) -> Any:
-        return await self.inner.run(job, *args, inline=inline or job is delta_fold.rebuild_round)
+        if job is not delta_fold.rebuild_round:
+            return await self.inner.run(job, *args, inline=inline)
+        # the pool's own checks of a job's arguments and answer, kept
+        require_plain(args, what="the arguments of rebuild_round")
+        answer = await asyncio.to_thread(job, *args)
+        require_plain(answer, what="the answer of rebuild_round")
+        return answer
 
     async def close(self, *, wait: bool = True) -> None:
         await self.inner.close(wait=wait)

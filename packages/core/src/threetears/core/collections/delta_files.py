@@ -26,7 +26,7 @@ each key once, the file says so (:data:`ORDERED_METADATA`): the fold names such 
 and a copy loads that part as it is, never sorting it. A file written zstd and in the order written (before 0.96.2)
 still reads, applies and loads: Arrow's reader decodes either, and order is never assumed without the metadata. Why
 (cobalt prod 2026-12-01): a reused delta was the one part of a full still zstd and unordered, decoded and sorted at
-every start, and every copy decoded every nightly change; Pace: "I don't care at all about EFS space in this regard".
+every start, and every copy decoded every nightly change; Pace ruled EFS space no concern here.
 
 **Which columns each write set** (decision 19). L3 merges an upsert of a row it already holds: the ``DO UPDATE``
 sets only the columns its statement names (:func:`~threetears.core.backends.schema_sql.upsert_set_columns`), so a

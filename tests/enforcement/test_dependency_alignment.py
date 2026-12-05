@@ -435,6 +435,10 @@ _RECORDED_AS_FOUND: tuple[tuple[str, tuple[str, ...]], ...] = (
             "camoufox",
             "playwright",
             "soupsieve",
+            # owner's ruling 2026-12-04, the argued exception the 2026-10-17 ruling asks for: link discovery's
+            # answer crosses back from its worker process as Arrow (scrape.link_discovery); DIPP and identity,
+            # the only direct installers of this package, already lock pyarrow
+            "pyarrow",
         ),
     ),
 )

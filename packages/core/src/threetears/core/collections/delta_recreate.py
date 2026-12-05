@@ -71,8 +71,8 @@ while the named beat is kept (:class:`~threetears.core.collections.lost_writes.W
 deleted it) the file is confirmed from L3 as above. Never by elapsed time. A writer given no beats to read never
 confirms an intent the hub has not superseded (logged).
 
-**No full at all** (Pace's ruling of 2026-11-24: "We have a mechanism to recover bad files; it should also detect no
-files"). A copy starting from the volume whose current full lacks a table (none published: a new or emptied volume)
+**No full at all** (Pace's ruling of 2026-11-24: the mechanism that recovers bad files also detects missing ones). A
+copy starting from the volume whose current full lacks a table (none published: a new or emptied volume)
 asks the writer for that table's full through the same request, ``{"table": ..., "want": "full"}``
 (:meth:`DeltaRecreateRequester.full`). The writer answers through its fold (:class:`_MissingFulls`,
 :meth:`~threetears.core.collections.delta_fold.DeltaFolds.full_owed`): ``present`` when the full holds it, else

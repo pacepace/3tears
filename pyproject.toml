@@ -333,6 +333,12 @@ ignore = ["N818", "N811"]
 # module is the one owner of that name. paired entry in tests/enforcement/_underscore_exemptions.txt.
 "packages/core/src/threetears/core/utils/_asyncpg_internals.py" = ["SLF001"]
 
+# concurrent.futures has no public view of an executor's worker processes, and its kill_workers shuts the executor
+# down without waiting as well: a shared Arrow pool whose worker died kills the rest (ProcessPoolExecutor._processes)
+# before its one waiting shutdown, so the wait joins only dead processes. this module is the one owner of that name.
+# paired entry in tests/enforcement/_underscore_exemptions.txt.
+"packages/core/src/threetears/core/_process_pool_internals.py" = ["SLF001"]
+
 # Python has no public way to read another thread's current frame; the loop-stall guard's watcher samples the loop
 # thread's stack through ``sys._current_frames``. this module is the one owner of that name. paired entry in
 # tests/enforcement/_underscore_exemptions.txt.
@@ -810,6 +816,10 @@ module = [
     "packages.geo.tests.unit.test_collection",
     "packages.geo.tests.unit.test_features",
     "packages.geo.tests.integration.test_tile_three_tier",
+    # scrape: a listing's links found in a worker process and answered as one Arrow table (Arrow IPC across)
+    "threetears.scrape.link_discovery",
+    "threetears.scrape.drivers.multi_document",
+    "packages.scrape.tests.test_link_discovery_worker",
 ]
 disable_error_code = ["import-untyped"]
 

@@ -1,6 +1,6 @@
 """A full's part the writer writes as a copy's store holds one part (``volume_fulls.STORE_LAYOUT``) is served by the
-copy as the writer's own bytes: no row decoded, checked, cut, cast or written again (Pace, 2026-12-02: "don't we need
-the writer to write in a format that is easy to read?").
+copy as the writer's own bytes: no row decoded, checked, cut, cast or written again (Pace, 2026-12-02: the writer
+writes in a format that is easy to read).
 
 The contract this pins (``volume_fulls.write_full_part``, ``shared_copy._loaded_as_is``):
 

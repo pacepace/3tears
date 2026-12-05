@@ -8,6 +8,70 @@ packages (bumped in lock-step).
 
 ## v0.96.6 -- 2026-12-03
 
+### epoch: a standing set's found-by lookup is gathered in the cold read's own pass
+
+A `StandingRows` set with a `found_by` lookup built that lookup by a second walk over the finished set, and
+sorted a lookup key of three UUIDs through the general per-part loop. The lookup's entries and sort keys are
+now gathered in the same pass that builds the set, and a key made only of UUIDs sorts as one integer at any
+width. Measured at 17,143 rows keyed by two UUIDs with a lookup by one of them (Apple M4): the three-UUID sort
+key 11.1 ms to 3.0 ms; the cold build with the lookup 67.6 ms to 41.6 ms; without a lookup unchanged. What a
+find answers, the order held, and what is refused are unchanged: a cold read that returns a key twice, or a
+value of another type than declared, takes the walk as before.
+
+### evals: the job lease holder takes its clock from outside
+
+**Added:** `JobLeases(..., clock=..., sleep=...)`: every reckoning the holder makes of how old a lease is (the
+self-fence after a whole lease unrenewed, what is left of it for a renewal's store call, a shutdown's deadline, a late
+renewal's log line) reads `clock`, and every wait it makes (the renewal interval, a contended renewal's backoff, the
+bound on each store call) passes by `sleep`. They default to `time.monotonic` and `asyncio.sleep`, so a process that
+passes neither keeps time exactly as before. The lease tests now drive both, with the store's time, from one test
+clock: their 1-3 s leases ran on wall time and lapsed whenever a loaded CI runner stalled the process that long.
+
+**Consumers:** nothing to change.
+
+### scrape: a listing's links are found in a worker process, off the event loop
+
+**Fixed:** `MultiDocumentDriver.render` in HTML mode parsed the listing and walked its links on the caller's event
+loop. A two-link listing held a slow pool runner's loop 0.284 s (the parser's first use in the process), past the
+loop-stall guard's 0.250 s; a 20,000-link listing (1.2 MB) held it 0.43 s. The walk now runs in a worker process
+(`threetears.core.process_workers.ProcessWorkers`, as the page finder's candidate check does): the body's bytes go
+in, the links come back as one Arrow table (`url`, `label`, both strings), and the loop only waits. A worker that
+dies fails that listing with `MultiDocumentDriverError` code `discovery_failed`; the pool is replaced at the next.
+`discover_links` and `discover_links_labeled` are unchanged and still importable from
+`threetears.scrape.drivers.multi_document`: plain functions that run where they are called. The worker's half is the
+public module `threetears.scrape.link_discovery` (`discover_links_labeled`, `labeled_links_ipc`,
+`links_table`), and `MultiDocumentDriver(link_workers=...)` takes the pool the links are found in (default: the
+process's shared one).
+
+**Consumers:** nothing to change. `3tears-scrape` now depends on `pyarrow>=17` directly; DIPP and identity, the
+two direct installers, already lock it. A caller that runs `discover_links_labeled` from async code holds its own
+loop for the parse; run it in a worker process the same way.
+
+### core: the use-the-helper source check reads pins spread from a shared constant
+
+**Fixed:** `threetears.core.testing.rewrites.assert_source_says` read only pins written out in a call's `by=` (and
+`start=`, `values=`), so a read applying a rule written once and spread in (`by={"id": agent_uuid,
+**AGENT_CREDENTIAL_RULE}`) failed the check though its statement was right. A `**NAME` or `**module.NAME` spread is now
+read by its value in the call's module (the same import the check already makes for a paged call's columns and sort),
+merged in Python's order (the last value written for a key wins), and each spread pin held to the manifest by value:
+the literal of the same type (`False` is not `0`), `AnyOf(<the literals>, cast=None)` for a literal set. A spread it
+cannot read that way (a call, a dict display, a local or parameter, a name not in the module, a value that is not a
+mapping of column names) fails the check with a message naming the spread and why.
+
+**Consumers:** nothing to change; a repo's generated `test_helper_rewrites_same_results` now holds such reads.
+
+### core: a described statement's parameter types as one array of OIDs
+
+**Added:** `DescribedStatement.parameter_type_ids`: the type OID the database's Describe reported for each parameter,
+in order, as one `array('I')`, copied from asyncpg's own decoded list with nothing built per parameter (0.10 to 0.16 ms
+at asyncpg's 32,767-parameter ceiling, against 7.4 to 10.7 ms for `parameter_types`).
+
+**Changed:** `DescribedStatement.parameter_types` is built when read, no longer at describe time, so describing a
+statement builds no `asyncpg.types.Type`. Same value as before.
+
+**Consumers:** a caller that needs only the OIDs (the hub's `json_positions`) reads `parameter_type_ids`; nothing
+else to change.
+
 ### What a consumer must do at 0.96.6: take it, and move a test that stands in for `asyncpg.create_pool`
 
 Seven names a consumer calls changed inside; none changed its signature, so a 0.96.5 caller runs as it is:
@@ -640,6 +704,27 @@ at most `workers` jobs across both. New diagnostics `replacing` and `waited_for_
 `threetears_shared_arrow_worker_starts_begun`, `_ready`, `_failed`, `threetears_shared_arrow_worker_start_seconds` and
 `threetears_shared_arrow_jobs_waited_for_start` (0 for a worker past its bound), each by `pool`. Hosts need do nothing.
 
+### core: a shared Arrow generation whose idle worker died is reaped whole
+
+**Fixed:** the reaping of a `SharedArrowPool` generation one of whose idle workers died could wait for ever, and
+`close()` with it, the old generation's other worker left running. An idle worker waits for a job holding the
+executor's call queue's read lock; when the dead one held it, the survivor never reads its shutdown sentinel, and the
+executor terminates the survivors only when it hears the death before the shutdown (it hears a forked worker's death
+from the fork server, the pool from the worker's lifeline, which can come first). 3 and 7 of 10 such reapings hung with
+the fork server held meanwhile (2026-12-04). The reaping now kills the broken generation's live workers before its
+waiting shutdown, so the wait joins only dead processes; the executor fails every job of a broken pool anyway, so no
+caller sees a difference. A generation retired whole (replaced or closed) keeps its polite shutdown. Hosts need do
+nothing.
+
+**Fixed:** `close()` right after an idle worker died could still wait for ever: the pool heard the worker's end once
+the close had begun and took it for one of the close's own exits, so nothing was killed and the close's polite
+shutdown joined the survivor (3 of 10 closes in a script; 7 of 10 in a test that holds the order, 2026-12-04). A
+worker that exits as asked now says goodbye on its lifeline first (from `atexit`, which the fork server's child runs
+on its own exit and never on a kill, a signal or `os._exit`); an end with no goodbye is a death whenever it comes,
+before or during a retirement or close, and the pool's watch then marks the generation dead and kills its other
+workers itself, which releases a shutdown already waiting. A healthy close stays polite: every worker says goodbye and
+exits by itself. Hosts need do nothing.
+
 ### core: a bulk upsert and a versioned table's gone markers go through the hub's Arrow write door
 
 **Changed:** `SqlL3Backend.upsert_many` (every `save_rows` upsert, and `save_arrow` where its own Arrow plan declines)
@@ -1159,7 +1244,7 @@ always sent, and is abandoned as before. Lanes only (the default lane's record i
 
 **Fixed:** per-row Python work in the serving process for every committed write. Measured on a 12-run LSF load of
 722,000 rows (reports evidence-2026-12-01-lsf-load): 1.44M `BaseCollection._fence_key` calls (11.0 s) and 707,699
-`CollectionRegistry._apply_row_message` calls (9.4 s). Pace, 2026-12-01: "batch at a time for everyone".
+`CollectionRegistry._apply_row_message` calls (9.4 s). Pace, 2026-12-01: batch at a time, for every caller.
 
 - A many-key L1 eviction (a write's `save_arrow` eviction, every `CallerTransaction` settle) makes no key's fence text
   while no read is in flight: the fence only counts the change then, so the text was never used. With a read in flight
@@ -1187,7 +1272,7 @@ one new scope (`test_a_kept_stage_past_the_pass_bound_never_holds_back_a_change_
 
 **Added:** `test_copy_start_budget` (a `loop_timing` test): the real follower over the shared copy starts from a full
 on the volume at election-night size plus every delta a night holds between folds, and fails past 120 s from its
-start to current, scaled by the host's factor (Pace, 2026-12-01: "2m is good"). Fold timing is unchanged.
+start to current, scaled by the host's factor (Pace, 2026-12-01: two minutes is the bar). Fold timing is unchanged.
 
 - The scale: `lsf_projections` 9.0M rows over 51 states and `results` 4.4M rows (13.4M; the 0.96.1 start that night
   held 11.2M), plus half that again in deltas by the fold's half rule (a state folds once its changes reach half its
@@ -1216,8 +1301,8 @@ report answered empty (cobalt prod, 09:23-09:43 2026-12-01). Pace's standing rul
 
 **Fixed:** a running copy's whole change of a table it holds (a reload from the writer's full) wrote every new part
 into its result while the version it replaces held every old one, so the copy's shared memory doubled during the
-publish (2 x 2.5-3 GB at LSF size; cobalt prod, 2026-12-01). Pace, 2026-12-01: "yes as long as the state data isn't
-partial".
+publish (2 x 2.5-3 GB at LSF size; cobalt prod, 2026-12-01). Pace, 2026-12-01: approved, provided no state's data
+is ever served partial.
 
 - `SharedCopyBackend` lands such a change a part file at a time (`_land_by_state`): one apply job and one publish
   each, on the version current then, the store settled (the superseded version retired, its replaced parts removed)

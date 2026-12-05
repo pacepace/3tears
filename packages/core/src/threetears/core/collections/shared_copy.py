@@ -2912,7 +2912,7 @@ def _loaded_as_is(
     zstd part decoded), its key order checked, cut into its parts by slices (a tier a run range, small scopes packed as
     a whole change packs them), each written into the result, mapped back, and let go before the next part.
 
-    **Why** (0.96.2, Pace 2026-12-01: "build it your way"): a full's part is final rows, each key once, in key order
+    **Why** (0.96.2, approach approved by Pace 2026-12-01): a full's part is final rows, each key once, in key order
     (``volume_fulls.write_full_part``); settling, re-ordering and sorting them redid the writer's work, each a private
     copy (a whole change held three copies of the table at once in 0.96.1: 3.72 GB of a 1.10 GB, 9.0M-row table). Here
     the worker holds about a part privately (``test_volume_full_load``: 9,000,000 rows of lsf_projections' shape).
@@ -4585,8 +4585,8 @@ class SharedCopyBackend:
         runs = self._declared.runs
         named = {page.table for page in pages if page.kind in (ROWS, PARTS)} | set(whole)
         # a start's pieces the writer cut in tiers (a part file naming a tier): the table is held in tiers whatever its
-        # size, so its pieces are taken as cut (Pace, 2026-12-02: "let the pod accept the writer's cut for small tables
-        # too"); a table whose files name no tier keeps the floor's rule
+        # size, so its pieces are taken as cut (Pace, 2026-12-02: the pod accepts the writer's cut for small tables
+        # too); a table whose files name no tier keeps the floor's rule
         pieced = frozenset(
             page.table
             for page in pages
@@ -4773,8 +4773,8 @@ class SharedCopyBackend:
         left of the change -- its other pages, the hooks, the mark, the table's leftover parts dropped -- applies after
         (:attr:`ApplyPlan.landed`).
 
-        **Why** (Pace, 2026-12-01: "yes as long as the state data isn't partial"): a whole change wrote every new part
-        into its result while the version it replaces held every old one, so a whole-table republish held two whole
+        **Why** (Pace, 2026-12-01: approved, provided no state is ever served partial): a whole change wrote every new
+        part into its result while the version it replaces held every old one, so a whole-table republish held two whole
         copies of the table in shared memory (2 x 2.5-3 GB at LSF size). A part at a time it holds the copy and one
         part's states (``test_whole_republish_holds_one_state_beside_the_copy``). A reader meanwhile may find some
         states new and some old, never a state partly either: each publish switches a part file's states whole, their

@@ -33,10 +33,10 @@ rebuilds from :meth:`StandingRows.held` when it moved.
 from __future__ import annotations
 
 import asyncio
-from itertools import islice, takewhile
+from itertools import islice, repeat, takewhile
 from collections.abc import Awaitable, Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass
-from operator import itemgetter
+from operator import attrgetter, itemgetter
 from typing import Any, Final
 from uuid import UUID
 
@@ -71,12 +71,20 @@ _PART_TYPE: Final[Mapping[str, type]] = {"uuid": UUID, "text": str, "bigint": in
 #: its values non-negative
 _PACKED: Final[Mapping[str, tuple[int, int]]] = {"uuid": (128, 0), "bigint": (64, 2**63), "integer": (64, 2**63)}
 
+#: a UUID's 128-bit int, read in C
+_UUID_INT: Final = attrgetter("int")
+
 
 def _sort_key(kinds: tuple[str, ...]) -> Callable[[tuple[Any, ...]], Any]:
     """what a cold-read row's key is sorted by when the held map is built: one ``int`` when every key column is a UUID
     or an integer (each part in its own fixed width, so the ints order as the keys do), else a tuple with each UUID as
     its ``int``. A UUID compares by a Python call, its ``int`` (and one int against another) in C: 100,000 keys of two
     UUIDs sorted in 394 ms by the UUIDs, 122 ms by tuples of their ints, 24 ms as one int each (2026-12-03).
+
+    A key of UUIDs only, of any width, is one expression a row (the ints shifted and or-ed, or for four parts and more
+    their 16 big-endian bytes each joined in C): the same int the packed loop below makes, without its Python loop over
+    the parts. A found-by lookup on a UUID column of a two-UUID key sorts three UUIDs: 17,143 of them took 9-15 ms by
+    that loop where two UUIDs' one expression took 1.3 ms (Apple M4, best of 7, 2026-12-04).
 
     :param kinds: each part's SQL type, in order (a held key's :attr:`Standing.key_types`; a found-by entry's column
         type, then the key's)
@@ -89,6 +97,11 @@ def _sort_key(kinds: tuple[str, ...]) -> Callable[[tuple[Any, ...]], Any]:
         made = lambda key: key[0].int  # noqa: E731 -- the common shapes, one expression a row
     elif kinds == ("uuid", "uuid"):
         made = lambda key: key[0].int << 128 | key[1].int  # noqa: E731
+    elif kinds == ("uuid", "uuid", "uuid"):
+        made = lambda key: (key[0].int << 128 | key[1].int) << 128 | key[2].int  # noqa: E731
+    elif kinds and all(kind == "uuid" for kind in kinds):
+        # 0.6 us a three-UUID key where the shifts above take 0.18 us and the packed loop 0.4 us, so only past three
+        made = lambda key: int.from_bytes(b"".join(map(int.to_bytes, map(_UUID_INT, key), repeat(16))))  # noqa: E731
     elif "text" in kinds:
         uuids = tuple(kind == "uuid" for kind in kinds)
         made = lambda key: tuple(part.int if uuid else part for part, uuid in zip(key, uuids, strict=True))  # noqa: E731
@@ -101,6 +114,34 @@ def _sort_key(kinds: tuple[str, ...]) -> Callable[[tuple[Any, ...]], Any]:
                 value = value << width | ((part.int if uuid else part) + offset)
             return value
 
+    return made
+
+
+def _found_sort_key(kind: str, key_types: tuple[str, ...]) -> Callable[[Any, Any, tuple[Any, ...]], Any]:
+    """what a found-by entry ``(value, *key)`` is sorted by, made from what the cold read's pass has at hand: the value,
+    the key's own sort key (:func:`_sort_key` of :attr:`Standing.key_types`) and the entry. Always the very sort key
+    :func:`_sort_key` of ``(kind, *key_types)`` makes of the entry; when the key packs into one int (no text part) and
+    the value does too, it is the value's packed int shifted past the key's and or-ed with the key's int already made,
+    so no part of the key is read again.
+
+    :param kind: the found-by column's SQL type
+    :ptype kind: str
+    :param key_types: the key's SQL types, in order
+    :ptype key_types: tuple[str, ...]
+    :return: an entry's sort key, from (value, key's sort key, entry)
+    :rtype: Callable[[Any, Any, tuple[Any, ...]], Any]
+    """
+    made: Callable[[Any, Any, tuple[Any, ...]], Any]
+    if "text" not in key_types and kind in _PACKED:
+        width = sum(_PACKED[part][0] for part in key_types)
+        offset = _PACKED[kind][1]
+        if kind == "uuid":
+            made = lambda value, at, _entry: value.int << width | at  # noqa: E731 -- one expression a row
+        else:
+            made = lambda value, at, _entry: (value + offset) << width | at  # noqa: E731
+    else:
+        of_entry = _sort_key((kind, *key_types))
+        made = lambda _value, _at, entry: of_entry(entry)  # noqa: E731
     return made
 
 
@@ -274,6 +315,27 @@ def _refound(
             made = made.unset((old, *key))
         if new is not None:
             made = made.set((_found_value(table, column, part, new), *key), None)
+    return made
+
+
+async def _lookup_steps(entries: list[tuple[Any, ...]], order: list[Any]) -> SortedMap[tuple[Any, ...], None]:
+    """one found-by lookup of ``entries``, each ``(value, *key)`` with its sort key at its place in ``order``, built a
+    bounded step at a time (:func:`~threetears.core.frozen_state.sorted_map_steps`), the loop let run between steps.
+    The lists are the build's, emptied by it.
+
+    :param entries: the entries
+    :ptype entries: list[tuple[Any, ...]]
+    :param order: each entry's sort key, at its place
+    :ptype order: list[Any]
+    :return: the lookup, each entry's value None
+    :rtype: SortedMap[tuple[Any, ...], None]
+    """
+    made: SortedMap[tuple[Any, ...], None] = sorted_map()
+    for step in sorted_map_steps(entries, [None] * len(entries), order):
+        if step is not None:
+            made = step
+        else:
+            await asyncio.sleep(0)
     return made
 
 
@@ -632,6 +694,20 @@ class StandingRows:
         keys: list[tuple[Any, ...]] = []
         values: list[dict[str, Any]] = []
         order: list[Any] = []
+        # each found-by lookup's entries, (value, *key), and their sort keys, gathered in this same pass from the row,
+        # its key and the key's sort key already at hand: a second walk of the finished map for them (each row read
+        # again, its entry's key sorted from its parts) cost 21-34 ms of an 80-130 ms cold build at 17,143 two-UUID
+        # rows found by id (Apple M4, best of 7, 2026-12-04; the numbers this pass gives are at the speed test,
+        # test_the_cold_build_with_a_found_by_lookup_costs_little_more_than_without). A value of another type than
+        # declared stops the gathering, and the lookups are then made by that walk (below), which refuses it
+        gathered: tuple[
+            tuple[str, Any, Callable[[Any, Any, tuple[Any, ...]], Any], list[tuple[Any, ...]], list[Any]], ...
+        ]
+        gathered = tuple(
+            (column, _PART_TYPE[kind], _found_sort_key(kind, standing.key_types), [], [])
+            for column, kind in zip(standing.found_by, standing.found_by_types, strict=True)
+        )
+        gathering = bool(gathered)
         pending = iter(rows)
         while chunk := list(islice(pending, SORTED_MAP_STEP)):
             for row in chunk:
@@ -639,8 +715,20 @@ class StandingRows:
                     key = key_of(row)
                     keys.append(key)
                     values.append(dict(row))
-                    order.append(sort_key(key))
+                    at = sort_key(key)
+                    order.append(at)
+                    if gathering:
+                        for column, part, entry_sort, entries, entry_order in gathered:
+                            value = row[column]
+                            if value is not None:
+                                if isinstance(value, part):
+                                    entry = (value, *key)
+                                    entries.append(entry)
+                                    entry_order.append(entry_sort(value, at, entry))
+                                else:
+                                    gathering = False
             await asyncio.sleep(0)
+        read = len(keys)
         # the cold read replaces the whole set: what is held is never read here, so a change heard while the build
         # yields is not written back over (the last step is the finished map; an empty read is the empty map)
         built: SortedMap[tuple[Any, ...], dict[str, Any]] = sorted_map()
@@ -649,11 +737,20 @@ class StandingRows:
                 built = made
             else:
                 await asyncio.sleep(0)
-        # each found-by lookup built from the finished map, in steps too, before either is held: a row's value of
-        # another type raises here and nothing is replaced
+        # each found-by lookup built in steps too, before either is held. From the pass's entries when every key was
+        # read once and every value is of its type; else (a key read twice, whose last row alone is held, or a value of
+        # another type) by a walk of the finished map: it holds only the rows kept, and raises for the first value of
+        # another type in key order, and nothing is replaced
         found = []
-        for column, kind in zip(standing.found_by, standing.found_by_types, strict=True):
-            found.append(await self._lookup_built(built, column, kind))
+        if gathering and len(built) == read:
+            for _column, _part, _entry_sort, entries, entry_order in gathered:
+                found.append(await _lookup_steps(entries, entry_order))
+        else:
+            for _column, _part, _entry_sort, entries, entry_order in gathered:
+                entries.clear()
+                entry_order.clear()
+            for column, kind in zip(standing.found_by, standing.found_by_types, strict=True):
+                found.append(await self._lookup_built(built, column, kind))
         self._held = built
         self._found = tuple(found)
         self._missed = frozenset()
@@ -666,7 +763,8 @@ class StandingRows:
     async def _lookup_built(
         self, built: SortedMap[tuple[Any, ...], dict[str, Any]], column: str, kind: str
     ) -> SortedMap[tuple[Any, ...], None]:
-        """one found-by column's lookup of the held rows ``built``, a bounded step at a time (as the held map is).
+        """one found-by column's lookup of the held rows ``built``, a bounded step at a time (as the held map is): by
+        a walk of every held row, made only when the cold read's own pass could not gather it (``_load``'s why).
 
         :param built: the held rows, by key
         :ptype built: SortedMap[tuple[Any, ...], dict[str, Any]]
@@ -690,13 +788,7 @@ class StandingRows:
                     entries.append(entry)
                     order.append(sort_key(entry))
             await asyncio.sleep(0)
-        made: SortedMap[tuple[Any, ...], None] = sorted_map()
-        for step in sorted_map_steps(entries, [None] * len(entries), order):
-            if step is not None:
-                made = step
-            else:
-                await asyncio.sleep(0)
-        return made
+        return await _lookup_steps(entries, order)
 
     async def _apply(self, key: tuple[Any, ...]) -> None:
         """read one row by its whole key and hold it, or let it go, as it now stands.

@@ -26,13 +26,12 @@ from __future__ import annotations
 import asyncio
 import logging
 import os
-import resource
 import shutil
 import signal
 import subprocess
 import threading
 import time
-from collections.abc import Callable, Iterator, Sequence
+from collections.abc import Callable, Sequence
 from functools import partial
 from pathlib import Path
 from types import SimpleNamespace
@@ -411,15 +410,6 @@ class _MemoryGuard:
                 f"{self.phases.now!r}; children killed, temp removed, run aborted\n".encode(),
             )
             os._exit(3)
-
-
-@pytest.fixture(autouse=True)
-def _files_open() -> Iterator[None]:
-    soft, hard = resource.getrlimit(resource.RLIMIT_NOFILE)
-    want = hard if hard != resource.RLIM_INFINITY else max(soft, 65_536)
-    resource.setrlimit(resource.RLIMIT_NOFILE, (want, hard))
-    yield
-    resource.setrlimit(resource.RLIMIT_NOFILE, (soft, hard))
 
 
 def _held(store: Any) -> dict[str, int]:

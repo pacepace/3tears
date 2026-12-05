@@ -211,6 +211,7 @@ from threetears.core.collections.volume_fulls import (
     StatesNotSplitError,
     VolumeFulls,
     current_full_manifest,
+    state_groups,
     take_segment,
     FINGERPRINT_CHECK_SECONDS,
     FINGERPRINT_FORMAT,
@@ -508,13 +509,13 @@ KEPT_STAGE_ROWS: Final = 1_000_000
 #: serving process peaked at 10.0 GB, two workers at 7.6 and 6.3 GB, and the pod hit its 24 GiB limit. A load commits
 #: some 175,000 rows (replay run 20), so a follower keeping up stays one pass a change. Why the slices (start on 0.96.3,
 #: 2026-12-02): taken whole, one state's 740k keys were one pass, and the copy worker reached 1.19-1.76 GB against its
-#: 1 GiB (:data:`_COPY_PRIVATE_BYTES`); the owner's rule: "we loaded in segments based on size not on states"
+#: 1 GiB (:data:`_COPY_PRIVATE_BYTES`); the owner's rule: loads are cut by size, not by state
 PASS_STAGE_KEYS: Final = 250_000
 
 #: the most rows of a per-run table (:attr:`FollowedTable.runs`) one step of a start from the volume stages and
 #: applies: the newest runs before readers are let in, then the older runs newest to oldest while the copy serves
-#: (:meth:`CopyFollower._back_fill`); a run larger than it alone is cut. Why (Pace, 2026-12-02: "we load the newest
-#: first and work back", "we can't do a full load", "we loaded in segments based on size not on states"): a start
+#: (:meth:`CopyFollower._back_fill`); a run larger than it alone is cut. Why (Pace, 2026-12-02: load the newest
+#: first and work back, never a full load, in segments by size rather than by state): a start
 #: loaded every table whole before it served (lsf_projections 9,040,089 rows on cobalt prod, 2026-12-01). Sized as
 #: :data:`PASS_STAGE_KEYS` is, for the same copy worker and its 1 GiB (:data:`_COPY_PRIVATE_BYTES`)
 START_SEGMENT_ROWS: Final = 250_000
@@ -2071,6 +2072,26 @@ def _held_by_full(epoch: str | None, floor: tuple[str, int] | None, after: FullW
     :rtype: bool
     """
     return held_by_full(epoch, floor, after.incarnation)
+
+
+def _older_version(held: str | None, new: str) -> str | None:
+    """the older of two versions of a table's parts (generation tokens): what a reload's groups swapped in so far
+    hold at least (:attr:`FullWait.reloaded_floor`). None when ``held`` is unknown, or the two cannot be compared (not
+    tokens, or of two incarnations): no file wait is then judged held by the groups (:func:`_held_by_full`).
+
+    :param held: the oldest version of the groups swapped in before; None when not known
+    :ptype held: str | None
+    :param new: the version the group swapped in now holds its states at (its oldest)
+    :ptype new: str
+    :return: the older, or None
+    :rtype: str | None
+    """
+    if held is None:
+        return None
+    have, now = split_generation_token(held), split_generation_token(new)
+    if have is None or now is None or have[0] != now[0]:
+        return None
+    return held if have[1] <= now[1] else new
 
 
 def _reload_states(table: FollowedTable, scopes: frozenset[str] | None) -> frozenset[str] | None:
@@ -3915,92 +3936,117 @@ class CopyFollower:
             self._poked.set()
             return done
         one = VolumeFulls(fulls.root, [fulls.tables[table]], poll_seconds=fulls.poll_seconds)
-        # outside the lock: the parts read off the volume and staged, and the backend's heavy work done
-        try:
+        # a reload of some states is staged and applied a group at a time, each group's parts holding at most
+        # START_SEGMENT_ROWS rows by the manifest (a state larger alone is a group of its own), each state whole in one
+        # group: a state not yet reloaded keeps what the copy holds, stale but never missing, and the wait, narrowed to
+        # the states left after each group, stands until the last lands (_swap_in_states). A group that fails leaves the
+        # wait as it stands, so the next look reloads only the states left. Why (2026-12-05, run 3 of a reports pod back
+        # filling lsf_projections from a real warehouse): past its held cap a copy reloaded 51 states, 5,706,290 rows, as
+        # one change; its apply worker passed 5.0 GiB of private memory and died twice (ApplyWorkerDied), and the pod ran
+        # out of memory. The same reload had peaked at 1.8 GB private at 0.85 M rows and 3.35 GB at 1.5 M (1.5-1.8 KB a
+        # row of the change), so a group of START_SEGMENT_ROWS holds some 0.4-0.5 GB. A state over the bound is still
+        # one change of its own size: cutting it by run is not done here (a state applied in pieces would be served
+        # partly reloaded)
+        groups: tuple[frozenset[str] | None, ...] = (states,)
+        if entry is None and states is not None and manifest is not None and table in manifest.tables:
+            groups = state_groups(manifest.tables[table], states, START_SEGMENT_ROWS)
+        done = False
+        for states in groups:
+            # outside the lock: the parts read off the volume and staged, and the backend's heavy work done
             try:
-                # a table staged whole is staged as the recovery it is: its apply empties the table under that
-                # declaration (DuckDBBackend.apply_staged), the one this reload's call is declared under (looked)
-                found = await one.stage(
-                    self._backend,
-                    manifest=manifest,
-                    stage_name=_reload_stage,
-                    states=states,
-                    reads=self._copy,
-                    whole_kind="recovery",
-                )
-            except StatesNotSplitError as exc:
-                # NOSILENT: a full whose parts are not split by state is loaded whole, as before, said in the log
-                log.warning(
-                    "a copy's table waiting for a covered or lost delta file is reloaded whole: its full is not split "
-                    "by state",
-                    extra={"extra_data": {"table": table, "states": len(states or ()), "why": str(exc)}},
-                )
+                try:
+                    # a table staged whole is staged as the recovery it is: its apply empties the table under
+                    # that declaration (DuckDBBackend.apply_staged), the one this reload's call is declared under
+                    # (looked)
+                    found = await one.stage(
+                        self._backend,
+                        manifest=manifest,
+                        stage_name=_reload_stage,
+                        states=states,
+                        reads=self._copy,
+                        whole_kind="recovery",
+                    )
+                except StatesNotSplitError as exc:
+                    # NOSILENT: a full whose parts are not split by state is loaded whole, as before, said in the
+                    # log
+                    log.warning(
+                        "a copy's table waiting for a covered or lost delta file is reloaded whole: its full is not "
+                        "split by state",
+                        extra={"extra_data": {"table": table, "states": len(states or ()), "why": str(exc)}},
+                    )
+                    async with self._lock:
+                        await self._drained()
+                        waiting = self._states[table].full_after
+                        if waiting is not after:
+                            return waiting is None
+                        after = replace(after, scopes=None)
+                        self._set_full_after(table, after)
+                    states = moved = None
+                    found = await one.stage(
+                        self._backend, manifest=manifest, stage_name=_reload_stage, whole_kind="recovery"
+                    )
+            except FileNotFoundError as exc:
+                # NOSILENT: a newer full swept a part this one names; said in the status, looked for again
                 async with self._lock:
-                    await self._drained()
-                    waiting = self._states[table].full_after
-                    if waiting is not after:
-                        return waiting is None
-                    after = replace(after, scopes=None)
-                    self._set_full_after(table, after)
-                states = moved = None
-                found = await one.stage(
-                    self._backend, manifest=manifest, stage_name=_reload_stage, whole_kind="recovery"
+                    self._say_short_of_full(
+                        table, f"a part of the current full is not on the volume ({exc.filename}); looking again"
+                    )
+                return False
+            if isinstance(found, FullAbsent):
+                async with self._lock:
+                    self._say_short_of_full(table, found.reason)
+                return False
+            swapped = False
+            standing: FullWait | None = None
+            try:
+                if isinstance(self._backend, PreparesStaged):
+                    await self._backend.prepare_staged(found.changes)
+                async with self._lock:
+                    if entry is not None:
+                        # a lost log's recovery: the table's mark and every state's version are the full's, as a
+                        # whole reload's, whether every part was loaded or only those the copy did not hold
+                        swapped, done = await self._swap_in_full(table, found, after, entry=entry, states=moved)
+                        if swapped:
+                            self._count_recovered(table, entry, moved, after)
+                    elif states is None:
+                        swapped, done = await self._swap_in_full(table, found, after)
+                    else:
+                        swapped, done = await self._swap_in_states(table, found, after, states)
+                    standing = self._states[table].full_after
+            finally:
+                if not swapped:
+                    # a stale full (reset again meanwhile), or a failed prepare or swap: its stages are never
+                    # applied, the keys a reload of some states staged as well as its rows
+                    await asyncio.to_thread(
+                        self._backend.drop_stage,
+                        *(stage for change in found.changes for stage in (change.rows, change.keys) if stage),
+                    )
+            if swapped and table in self._backfill:
+                # the reload loaded the table (or these states) whole from a newer full: nothing of it is left to back
+                # fill
+                plan = self._backfill[table]
+                rest = (
+                    plan.slice(0, 0)
+                    if states is None
+                    else plan.filter(
+                        pc.invert(pc.is_in(plan.column("scope"), value_set=pa.array(sorted(states), pa.string())))
+                    )
                 )
-        except FileNotFoundError as exc:
-            # NOSILENT: a newer full swept a part this one names; said in the status, looked for again
-            async with self._lock:
-                self._say_short_of_full(
-                    table, f"a part of the current full is not on the volume ({exc.filename}); looking again"
+                others = [(name, held) for name, held in self._backfill.items() if name != table]
+                self._backfill = frozen([*others, (table, rest)] if rest.num_rows else others)
+            if swapped:
+                # and nothing of it is left waiting for the writer to cut a part (decision 57)
+                self._set_range_waits(
+                    frozen(
+                        (key, lost)
+                        for key, lost in self._range_waits.items()
+                        if key[0] != table or (states is not None and key[1] not in states)
+                    )
                 )
-            return False
-        if isinstance(found, FullAbsent):
-            async with self._lock:
-                self._say_short_of_full(table, found.reason)
-            return False
-        swapped = False
-        try:
-            if isinstance(self._backend, PreparesStaged):
-                await self._backend.prepare_staged(found.changes)
-            async with self._lock:
-                if entry is not None:
-                    # a lost log's recovery: the table's mark and every state's version are the full's, as a whole
-                    # reload's, whether every part was loaded or only those the copy did not hold
-                    swapped, done = await self._swap_in_full(table, found, after, entry=entry, states=moved)
-                    if swapped:
-                        self._count_recovered(table, entry, moved, after)
-                elif states is None:
-                    swapped, done = await self._swap_in_full(table, found, after)
-                else:
-                    swapped, done = await self._swap_in_states(table, found, after, states)
-        finally:
-            if not swapped:
-                # a stale full (reset again meanwhile), or a failed prepare or swap: its stages are never applied,
-                # the keys a reload of some states staged as well as its rows
-                await asyncio.to_thread(
-                    self._backend.drop_stage,
-                    *(stage for change in found.changes for stage in (change.rows, change.keys) if stage),
-                )
-        if swapped and table in self._backfill:
-            # the reload loaded the table (or these states) whole from a newer full: nothing of it is left to back fill
-            plan = self._backfill[table]
-            rest = (
-                plan.slice(0, 0)
-                if states is None
-                else plan.filter(
-                    pc.invert(pc.is_in(plan.column("scope"), value_set=pa.array(sorted(states), pa.string())))
-                )
-            )
-            others = [(name, held) for name, held in self._backfill.items() if name != table]
-            self._backfill = frozen([*others, (table, rest)] if rest.num_rows else others)
-        if swapped:
-            # and nothing of it is left waiting for the writer to cut a part (decision 57)
-            self._set_range_waits(
-                frozen(
-                    (key, lost)
-                    for key, lost in self._range_waits.items()
-                    if key[0] != table or (states is not None and key[1] not in states)
-                )
-            )
+            if not swapped or standing is None:
+                break
+            # the next group is judged against the wait as the last left it, narrowed to the states left
+            after = standing
         self._poked.set()
         return done
 
@@ -4400,6 +4446,12 @@ class CopyFollower:
         cover end (:meth:`_file_read`), so the next pass applies the rest. A prefix heard cleared whose state cannot be
         told sends the table waiting for the whole table's full instead (nothing applied).
 
+        ``states`` may be one group of the states the wait reloads (:meth:`_reload_from_volume`): while states are left,
+        the wait stands, narrowed to them (its :attr:`FullWait.scopes`), with the states swapped in so far and their
+        parts' oldest version (:attr:`FullWait.reloaded`, :attr:`FullWait.reloaded_floor`), so no pass takes the table
+        and the next group (or, past a failure, the next look) reloads only the states left. A file wait ends once every
+        state its commit wrote is among those swapped in under the wait, at a version holding its epoch.
+
         :param table: the table
         :ptype table: str
         :param found: the states staged (:meth:`VolumeFulls.stage` with ``states``)
@@ -4442,19 +4494,35 @@ class CopyFollower:
         self._drift_rows_written(table, frozenset(states))
         label = self._status.stamp
         self._stamp(mark, label, self._current_marks)
-        # one record: what was heard, less what the parts hold, the prefixes heard cleared past them, and no full
+        # the states swapped in under this wait so far, and the oldest version of their parts
+        reloaded = after.reloaded | states
+        oldest = found.marks[table] if not after.reloaded else _older_version(after.reloaded_floor, found.marks[table])
+        left = (_reload_states(followed, after.scopes) or frozenset()) - states
+        # the wait stands, narrowed to the states left, until the last group lands; else no full is waited for
+        standing = (
+            replace(
+                after,
+                scopes=(after.scopes or frozenset()) - states,
+                reloaded=reloaded,
+                reloaded_floor=oldest,
+            )
+            if left
+            else None
+        )
+        # one record: what was heard, less what the parts hold, the prefixes heard cleared past them, and the wait
         state = self._states[table]
         since = state.heard[len(snapshot) :]
         heard = (kept, *since) if kept.num_rows else since
-        self._put(table, replace(state, cleared=cleared, full_after=None).heard_now(heard))
-        self._say_full_reach(table, None)
-        floor = split_generation_token(found.marks[table])
+        self._put(table, replace(state, cleared=cleared, full_after=standing).heard_now(heard))
+        self._say_full_reach(table, standing)
+        floor = split_generation_token(oldest) if oldest is not None else None
         for name, wait in tuple(state.file_waits.items()):
             # a wait ends only when the parts hold its epoch and it named every state its commit wrote among them
             reach = _reload_states(followed, _complete_states(followed, wait))
-            if reach is not None and reach <= states and _held_by_full(wait.epoch, floor, after):
+            if reach is not None and reach <= reloaded and _held_by_full(wait.epoch, floor, after):
                 self._file_read(table, name, why=f"the full's parts of its states hold epoch {wait.epoch}")
-        self._say_waiting_for_full(table, None)
+        if standing is None:
+            self._say_waiting_for_full(table, None)
         self._rows_since_mark += rows
         self._status.applied += 1
         log.info(
@@ -4465,6 +4533,7 @@ class CopyFollower:
                     "why": after.why,
                     "manifest": found.manifest,
                     "states": len(states),
+                    "states_left": len(left),
                     "rows": found.rows,
                     "mark": found.marks[table],
                     "heard_while_waiting": kept.num_rows,

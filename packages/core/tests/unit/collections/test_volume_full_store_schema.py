@@ -1,7 +1,7 @@
 """The writer writes each state's part in exactly the columns the copy holds (``delta_fold.FoldedTable.store``): the
 L3 bookkeeping columns left out, NUMERIC text cast to the copy's decimal, the copy's own computed columns computed by
 the very hook the copy runs (``FoldedTable.computed``). The copy then takes each such file as its part, byte for byte
-(Pace, 2026-12-02: "the writer writes exactly the columns the pod holds"). Why: the reports wiring test saw
+(Pace, 2026-12-02: the writer writes the very columns the pod holds). Why: the reports wiring test saw
 ``parts_adopted`` 0 for every table, the fold's file never equalling the copy's schema.
 
 The contract this pins (``volume_fulls.write_full_part``'s ``stored``, ``delta_fold._as_stored``,

@@ -3,8 +3,8 @@
 Measured (reports evidence-2026-12-01-lsf-load, a 12-run LSF load of 722,000 rows, cProfile of the serving process):
 1.44 M ``BaseCollection._fence_key`` calls (11.0 s; a key's fence text made twice a row, by the save's eviction and the
 settle's, whether or not any read was in flight) and 707,699 ``CollectionRegistry._apply_row_message`` calls (9.4 s; the
-writer's own registry applying each key its commits' delta files name, one row message a key). Pace, 2026-12-01: "batch
-at a time for everyone".
+writer's own registry applying each key its commits' delta files name, one row message a key). Pace, 2026-12-01: batch
+at a time, for every caller.
 
 Each test writes or applies 100,000 keys and counts the per-row work through public seams: a key value's text
 (``key_text``, which a fence text makes a value at a time), a table's scan drop (which a row message makes a row), an L2
