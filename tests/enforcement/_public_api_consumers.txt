@@ -645,3 +645,4 @@ packages/core/src/threetears/core/hub_readers.py:TolerantOwedFileWrittenRequest 
 packages/core/src/threetears/core/hub_readers.py:TolerantCacheIndexMovedRequest  # bluelabsio/14-eng-ai-bot: faces/index_moved_responder.py IndexMovedResponder.answer decodes each tool pod's report with it (S11)
 packages/core/src/threetears/core/few_values.py:few_values  # bluelabsio/14-eng-ai-bot-agent-reports: src/aibots_reports/pod/storage.py CollectionTableStore._newest_reset_markers reads the newest marker of each table asked
 packages/core/src/threetears/core/few_values.py:few_rows  # bluelabsio/14-eng-ai-bot-agent-reports: src/aibots_reports/pod/lsf.py _check_examples reads up to five examples of a failed check
+packages/core/src/threetears/core/collections/file_set_files.py:read_live_merged  # bluelabsio/14-eng-ai-bot-agent-reports: the replay's end-of-proof check reads each cut's merged live rows through it, in a worker process
