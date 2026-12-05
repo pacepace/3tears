@@ -210,8 +210,9 @@ def bucket_statements(table: StampingTable, *, yugabyte: bool) -> tuple[str, ...
     return (
         f"ALTER TABLE {quoted} ADD COLUMN IF NOT EXISTS {BUCKET_COLUMN} smallint "
         f"GENERATED ALWAYS AS ({expression}) STORED NOT NULL",
-        "-- purpose: threetears.core.collections.table_restore::_bucket_rows\n"
-        "-- reason: a lost change log is rebuilt from each bucket's rows stamped since the keeper's mark\n"
+        "-- purpose: threetears.core.collections.epoch_reads::_range_page; "
+        "threetears.core.collections.table_restore::_TableSummaries._probe\n"
+        "-- reason: a bucket's rows stamped since an epoch: a restore's probe of each bucket, a follower's key read\n"
         f"CREATE INDEX IF NOT EXISTS {index} ON {quoted} ({BUCKET_COLUMN} ASC, {EPOCH_COLUMN})"
         f"{split}",
         f"COMMENT ON INDEX {commented} IS '{declaration}'",

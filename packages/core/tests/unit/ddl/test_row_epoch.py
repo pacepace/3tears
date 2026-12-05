@@ -120,14 +120,14 @@ def test_a_versioned_table_is_stored_by_its_key_then_the_epoch() -> None:
         True,
         None,
     )
-    # its (scope, epoch, key...) index: a restore of a lost change log reads its (scope, epoch) lead (append-only
-    # chunk 5), cleanup pages a scope by the whole of it (chunk 6); one declaration naming both reads
+    # its (scope, epoch, key...) index: a follower reads a keys-unknown record's keys (a restore's) by its (scope,
+    # epoch) lead, cleanup pages a scope by the whole of it; one declaration naming both reads
     [index] = schema.indexes
     assert (index.name, tuple(index.columns)) == (
         "ve_results_scope_epoch",
         ("join_state_code", EPOCH_COLUMN, "office_key", "candidate"),
     )
-    assert "packages/core/src/threetears/core/collections/table_restore.py::_scope_versions" in index.purpose
+    assert "packages/core/src/threetears/core/collections/epoch_reads.py::_range_page" in index.purpose
     assert "packages/core/src/threetears/core/collections/quiet_cleanup.py::QuietCleanup._candidates" in index.purpose
     # never in an upsert's SET: it is part of the stored key
     assert EPOCH_COLUMN not in [column.name for column in schema.mutable_columns()]
@@ -137,11 +137,12 @@ def test_a_stamped_table_keeps_its_key_and_sets_the_epoch_on_each_write() -> Non
     schema = _stamped()
     assert schema.stored_key == schema.pk_columns == ("run_id",)
     assert EPOCH_COLUMN in [column.name for column in schema.mutable_columns()]
-    # its (bucket, epoch) index, which a restore of a lost change log reads it by, a bucket at a time; the bucket is the
-    # L3 table's stored column, never one of the schema's
+    # its (bucket, epoch) index, which a restore probes and a follower reads a keys-unknown record's keys by, a bucket
+    # at a time; the bucket is the L3 table's stored column, never one of the schema's
     [index] = schema.indexes
     assert (index.name, tuple(index.columns)) == ("runs_bucket_epoch", ("epoch_bucket", EPOCH_COLUMN))
-    assert "packages/core/src/threetears/core/collections/table_restore.py::_bucket_rows" in str(index.purpose)
+    assert "packages/core/src/threetears/core/collections/epoch_reads.py::_range_page" in index.purpose
+    assert "packages/core/src/threetears/core/collections/table_restore.py::_TableSummaries._probe" in index.purpose
     assert schema.get_column("epoch_bucket") is None
 
 

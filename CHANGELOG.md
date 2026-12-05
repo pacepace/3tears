@@ -6,6 +6,17 @@ packages (bumped in lock-step).
 
 ## Unreleased
 
+### core: the per-version restore and its Arrow fold are retired
+
+**Removed:** `table_restore.TableChanges` (and `_scope_versions`, `_bucket_rows`, `_bucket_moves`, their fold columns)
+and `threetears.core.change_note_fold` / `change_note_fold_job` (`RestoreFolder`, its worker): the restore writes one
+keys-unknown record a table (`_TableSummaries`) and nothing called them. The `(scope, epoch)` and `(bucket, epoch)`
+indexes stay: their purposes now name the reads that use them, `epoch_reads._range_page` (a follower resolving a
+keys-unknown record) and `_TableSummaries._probe`. `core.testing.stamped_tables.assert_restore_reads_every_bucket`
+keeps its surface and now holds the restore's bucket probes to one keyed statement a bucket. Tests that proved a shipped
+behaviour through the old stream (invalidation columns, resets, gone rows, tenant moves, the indexes' plans) now prove
+it through the restore's record and the epoch-range read.
+
 ### core: a refused restore labels the log as over and vouching for nothing
 
 **Fixed:** a restore refused because not even the tables' changes after the lost log's newest mark fit the log left the

@@ -18,8 +18,8 @@ YugabyteDB are the integration pass's (``test_table_restore_plans_live``).
 
 from __future__ import annotations
 
-import json
 from collections.abc import Iterator
+from datetime import UTC, datetime
 from typing import Any, cast
 from unittest.mock import MagicMock
 
@@ -28,11 +28,11 @@ import pyarrow as pa
 import pytest
 
 from threetears.core.backends import schema_sql
-from threetears.core.change_note_fold import RestoreFolder
 from threetears.core.backends.protocol import L3Reader
 from threetears.core.backends.sql import SqlL3Backend
 from threetears.core.collections.schema_backed import BIGINT_TYPE, BOOL_TYPE, STRING_TYPE, Column, TableSchema
-from threetears.core.collections.table_restore import StampedTable, TableChanges
+from threetears.core.collections.epoch_reads import range_rows
+from threetears.core.collections.table_restore import StampedTable, _TableSummaries
 from threetears.core.ddl.row_epoch import (
     BUCKET_COLUMN,
     EPOCH_COLUMN,
@@ -162,8 +162,8 @@ def db() -> Iterator[duckdb.DuckDBPyConnection]:
 
 class _L3:
     """an L3 reader answering from DuckDB: it names no dialect, so every helper takes it for L3, as the rail's proxy
-    or an asyncpg pool; it keeps every statement it was sent. ``copy_from_query`` answers a read as PostgreSQL's
-    ``COPY ... CSV`` writes it (each forced column quoted, a NULL an empty field), so the restore's bucket read runs."""
+    or an asyncpg pool; it keeps every statement it was sent. The catalog's read of a table's key types (PostgreSQL's
+    ``pg_attribute``, which DuckDB lacks) answers none, so the epoch-range read orders each key as text."""
 
     def __init__(self, conn: duckdb.DuckDBPyConnection) -> None:
         self._conn = conn
@@ -172,20 +172,13 @@ class _L3:
 
     async def fetch(self, query: str, *params: Any) -> list[dict[str, Any]]:
         self.statements.append(query)
+        if "to_regclass" in query:
+            return []
         return await self._inner.fetch(query, *params)
 
     async def execute(self, query: str, *params: Any) -> str:
         self.statements.append(query)
         return await self._inner.execute(query, *params)
-
-    async def copy_from_query(self, query: str, *params: Any, output: Any, format: str, force_quote: Any = ()) -> str:  # noqa: A002 -- asyncpg's own name
-        assert format == "csv"
-        self.statements.append(query)
-        rows = self._conn.execute(query, list(params)).fetchall()
-        for row in rows:
-            fields = ['"' + str(value).replace('"', '""') + '"' if value is not None else "" for value in row]
-            await output((",".join(fields) + "\n").encode())
-        return f"COPY {len(rows)}"
 
 
 def _read(rows: Any) -> dict[tuple[str, str], int]:
@@ -234,7 +227,8 @@ def test_a_stamped_table_declares_its_gone_flag_and_needs_no_live_check() -> Non
 async def test_a_delete_marks_the_row_gone_in_place_and_the_restore_hears_it(db: duckdb.DuckDBPyConnection) -> None:
     """Flips if a stamped table's delete is a DELETE (the row is no longer there for a restore), or is not one
     UPDATE a batch setting the flag and raising the epoch past both the row's and the delete's stamp, or if the
-    restore's bucket read of epoch >= X misses the gone row."""
+    restore's bucket probe of epoch >= X, or the epoch-range read its keys-unknown record is resolved by, misses the
+    gone row."""
     reader = _L3(db)
     store = _store()
     # a delete stamped below the row's own epoch: the row's epoch still rises (GREATEST(epoch + 1, stamp))
@@ -253,7 +247,8 @@ async def test_a_delete_marks_the_row_gone_in_place_and_the_restore_hears_it(db:
     # no read sees them now
     assert await read_by(reader, _TABLE, by={"state": "NV"}, columns=["run_id"]) == []
 
-    # the restore reads every bucket's rows stamped since X = 101: both deletes come back, each by its key
+    # the restore probes every bucket's rows stamped since X = 101 and hears the table changed; the epoch-range read
+    # its keys-unknown record is resolved by brings both deletes back, each by its key
     table = StampedTable(
         schema="main",
         table=_TABLE,
@@ -264,22 +259,22 @@ async def test_a_delete_marks_the_row_gone_in_place_and_the_restore_hears_it(db:
         tenancy=Tenancy("undeclared"),
     )
     sent = len(reader.statements)
-    folder = RestoreFolder()
-    folder.start()
-    try:
-        changes = [change async for change in TableChanges(reader, [table], 101, folder, None)]
-    finally:
-        await folder.close()
-        await folder.closed()
-    restored = sorted(
-        (change.table, change.tenant, tuple(row["ids"]))
-        for change in changes
-        for body in change.bodies
-        for row in json.loads(body)["rows"]
-    )
-    assert restored == [(_TABLE, None, ("CA", "r1")), (_TABLE, None, ("NV", "r1"))], changes
+    changes = [change async for change in _TableSummaries(reader, [table], 101, datetime.now(UTC), None)]
+    assert [(change.table, change.tenant) for change in changes] == [(_TABLE, None)], changes
     # one read a bucket, and none names a live guard: they are the reads that see gone rows
     reads = reader.statements[sent:]
+    assert len(reads) == RESTORE_BUCKETS, reads
+    assert all(f'"{GONE_COLUMN}"' not in read for read in reads), reads
+    sent = len(reader.statements)
+    restored = sorted(
+        [
+            (_TABLE, row.tenant, row.keys)
+            async for rows in range_rows(reader, table, 101, 1 << 62, page=10)
+            for row in rows
+        ]
+    )
+    assert restored == [(_TABLE, None, ("CA", "r1")), (_TABLE, None, ("NV", "r1"))], restored
+    reads = [read for read in reader.statements[sent:] if f'"{_TABLE}"' in read]
     assert len(reads) == RESTORE_BUCKETS, reads
     assert all(f'"{GONE_COLUMN}"' not in read for read in reads), reads
 

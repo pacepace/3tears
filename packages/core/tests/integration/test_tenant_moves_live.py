@@ -23,7 +23,6 @@ import asyncpg
 import pytest
 
 from threetears.core.backends.sql import SqlL3Backend
-from threetears.core.change_note_fold import RestoreFolder
 from threetears.core.collections.asyncpg_init import init_connection
 from threetears.core.collections.run_markers import RUN_MARKERS_SCHEMA
 from threetears.core.collections.schema_backed import (
@@ -33,7 +32,8 @@ from threetears.core.collections.schema_backed import (
     TableSchema,
     stamped_values,
 )
-from threetears.core.collections.table_restore import TableChanges, restored_tables
+from threetears.core.collections.epoch_reads import range_rows
+from threetears.core.collections.table_restore import _TableSummaries, restored_tables
 from threetears.core.collections.tenant_moves import TENANT_MOVES_SCHEMA, clear_moves
 from threetears.core.ddl.epoch_catalog import refuse_moveable_without_moves
 from threetears.core.ddl.row_epoch import EPOCH_COLUMN, ROW_STAMPED, next_epoch
@@ -131,7 +131,8 @@ async def test_an_upsert_that_moves_a_row_appends_each_move_and_a_restore_hears_
     held: _Held,
 ) -> None:
     """Flips if the moving upsert's one statement does not run, writes the row without appending its move, appends one
-    for a write that did not move it, or if a restore from X hears a row moved A to B to C for C and B alone."""
+    for a write that did not move it, or if a restore from X hears a row moved A to B to C for C and B alone (its one
+    keys-unknown record of the table resolved by the epoch range from X, as a follower resolves it)."""
     floor = next_epoch()
     assert await held.store.upsert(_TABLE, _row("w1", "ca")) == 1
     assert await held.store.upsert(_TABLE, _row("w1", "ca")) == 1, "a write that does not move the row"
@@ -144,15 +145,12 @@ async def test_an_upsert_that_moves_a_row_appends_each_move_and_a_restore_hears_
     ]
 
     tables = [table for table in await restored_tables(held.pool) if table.schema == held.schema]
-    folder = RestoreFolder()
-    folder.start()
-    try:
-        changes = [change async for change in TableChanges(held.pool, tables, floor, folder, None)]
-    finally:
-        await folder.close()
-        await folder.closed()
-    heard = sorted({change.tenant for change in changes if change.table == _TABLE}, key=str)
-    assert heard == sorted([value_tenant("ca"), value_tenant("cb"), value_tenant("cc")], key=str), changes
+    changes = [change async for change in _TableSummaries(held.pool, tables, floor, datetime.now(UTC), None)]
+    assert [change.table for change in changes if not change.whole_table] == [_TABLE], changes
+    [table] = [table for table in tables if table.table == _TABLE]
+    rows = [row async for page in range_rows(held.pool, table, floor, 1 << 62, page=100) for row in page]
+    heard = sorted({row.tenant for row in rows}, key=str)
+    assert heard == sorted([value_tenant("ca"), value_tenant("cb"), value_tenant("cc")], key=str), rows
 
 
 async def test_a_keyed_update_and_a_bulk_upsert_append_their_moves_in_the_same_statement(held: _Held) -> None:

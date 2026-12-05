@@ -712,9 +712,6 @@ module = [
     "threetears.core.shared_arrow",
     # and its tally of the files its directories hold, one Arrow batch a directory
     "threetears.core.held_files",
-    # and a restore's keyed notes folded in a worker process (Arrow's CSV reader and compute)
-    "threetears.core.change_note_fold",
-    "threetears.core.change_note_fold_job",
     # and Arrow rows matched by a key in Arrow's hash kernels (never Acero)
     "threetears.core.arrow_keys",
     # and quiet-time cleanup's work-out of what a page of versions supersedes (Arrow's group-by and join)

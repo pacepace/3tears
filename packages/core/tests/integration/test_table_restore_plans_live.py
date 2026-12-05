@@ -1,14 +1,16 @@
-"""Integration: a restore from the tables reads each scope through its (scope, epoch) index, and finds its scopes through
-the scope epochs table's last_epoch index; never a whole read of either.
+"""Integration: a restore from the tables finds its scopes through the scope epochs table's last_epoch index, and the
+keys its keys-unknown record names are read back a scope at a time through the (scope, epoch) index; never a whole read
+of either.
 
-A stamped table (``ROW_STAMPED``) is read a bucket at a time through its ``(bucket, epoch)`` index: 16 statements, each
-planned through it, and on YugabyteDB the index split a tablet a bucket.
+A stamped table (``ROW_STAMPED``) is probed by the restore, and read back, a bucket at a time through its ``(bucket,
+epoch)`` index: 16 statements each, each planned through it, and on YugabyteDB the index split a tablet a bucket.
 
 The plan tests the three indexes name (``TableSchema(row_epoch=row_versions(...))``'s ``<table>_scope_epoch``, and
 ``scope_epochs_schema``'s ``<name>_last_epoch``). A versioned table and its scope epochs table are seeded past where the
 planner would rather scan (56 states of versions, most of them older than X; thousands of race scopes beside the
-states), and the restore's own stream (:class:`~threetears.core.collections.table_restore.TableChanges`) runs against
-them: every statement it sends is planned, counted and timed.
+states), and the restore's own stream (:class:`~threetears.core.collections.table_restore._TableSummaries`) and the
+epoch-range read a follower resolves its records by (:func:`~threetears.core.collections.epoch_reads.range_rows`) run
+against them: every statement each sends is planned, counted and timed.
 
 Against the session ``db_container``; set ``THREETEARS_TEST_POSTGRES_URL`` to a YugabyteDB URL to run them there.
 """
@@ -17,6 +19,7 @@ from __future__ import annotations
 
 import time
 import uuid
+from datetime import UTC, datetime
 from collections.abc import AsyncIterator
 from dataclasses import dataclass, field
 from typing import Any
@@ -24,11 +27,11 @@ from typing import Any
 import asyncpg
 import pytest
 
-from threetears.core.change_note_fold import RestoreFolder
 from threetears.core.collections.run_markers import RUN_MARKERS_SCHEMA
 from threetears.core.collections.schema_backed import BIGINT_TYPE, STRING_TYPE, Column, TableSchema
 from threetears.core.collections.scope_epochs import scope_epochs_schema
-from threetears.core.collections.table_restore import StampedTable, TableChanges, VersionedTable, restored_tables
+from threetears.core.collections.epoch_reads import range_rows
+from threetears.core.collections.table_restore import StampedTable, VersionedTable, _TableSummaries, restored_tables
 from threetears.core.ddl.row_epoch import (
     BUCKET_COLUMN,
     RESTORE_BUCKETS,
@@ -54,6 +57,8 @@ _RACES = 3000
 _CHANGED = 10
 #: of each changed state's versions, how many are stamped at X or later
 _RECENT = 200
+#: the most rows one statement of the read back takes: above a scope's or a bucket's rows since X, so each is one page
+_PAGE = 1000
 
 _RESULTS = TableSchema(
     name=_TABLE,
@@ -95,7 +100,7 @@ class _Seeded:
 
 @dataclass
 class _Recorder:
-    """the restore's pool over one connection: every statement recorded with its arguments, then run."""
+    """a reader's pool over one connection: every statement recorded with its arguments, then run."""
 
     conn: asyncpg.Connection
     sent: list[tuple[str, str, tuple[Any, ...]]] = field(default_factory=list)
@@ -107,14 +112,6 @@ class _Recorder:
         began = time.perf_counter()
         try:
             return await self.conn.fetch(query, *args)
-        finally:
-            self.seconds += time.perf_counter() - began
-
-    async def copy_from_query(self, query: str, *args: Any, **options: Any) -> Any:
-        self.sent.append(("copy", query, args))
-        began = time.perf_counter()
-        try:
-            return await self.conn.copy_from_query(query, *args, **options)
         finally:
             self.seconds += time.perf_counter() - began
 
@@ -191,8 +188,9 @@ async def seeded(db_container: str) -> AsyncIterator[_Seeded]:
         await conn.close()
 
 
-async def _restored(seeded: _Seeded) -> tuple[_Recorder, int, float, int]:
-    """the restore's stream run whole: its recorder, the keyed rows its records name, its seconds, its changes."""
+async def _restored(seeded: _Seeded) -> tuple[_Recorder, _Recorder, int, float, int]:
+    """the restore's stream run whole, then the read back of what it names: each one's recorder, the rows read back,
+    the seconds, the restore's changes."""
     tables = [
         table
         for table in await restored_tables(seeded.conn)
@@ -202,22 +200,25 @@ async def _restored(seeded: _Seeded) -> tuple[_Recorder, int, float, int]:
     return await _streamed(seeded, tables)
 
 
-async def _streamed(seeded: _Seeded, tables: Any) -> tuple[_Recorder, int, float, int]:
-    """the restore's stream of ``tables`` run whole: its recorder, the keyed rows its records name, its seconds, its
-    changes."""
-    recorder = _Recorder(seeded.conn)
+async def _streamed(seeded: _Seeded, tables: Any) -> tuple[_Recorder, _Recorder, int, float, int]:
+    """the restore's stream of ``tables`` run whole (one keys-unknown record a table), then each table's rows since X
+    read back as a follower resolves that record: the restore's recorder, the read back's, the rows read back, the
+    seconds of both, the restore's changes."""
+    restore = _Recorder(seeded.conn)
+    read_back = _Recorder(seeded.conn)
     rows = 0
-    changes = 0
-    async with RestoreFolder() as folder:
-        folder.start()
-        # the worker's spawn is the restore's fixed cost, not its reads: timed apart
-        await folder.fold(b"", final=True, form=(b"",) * 6, chunk_rows=1, max_bytes=1 << 20)
-        began = time.perf_counter()
-        async for change in TableChanges(recorder, tables, seeded.floor, folder, None):
-            changes += 1
-            rows += sum(body.count(b'"ids":') for body in change.bodies)
-        took = time.perf_counter() - began
-    return recorder, rows, took, changes
+    began = time.perf_counter()
+    changes = len([change async for change in _TableSummaries(restore, tables, seeded.floor, datetime.now(UTC), None)])
+    for table in tables:
+        async for page in range_rows(read_back, table, seeded.floor, 1 << 62, page=_PAGE):
+            rows += len(page)
+    took = time.perf_counter() - began
+    return restore, read_back, rows, took, changes
+
+
+def _relation(table: str) -> str:
+    """how a keyed read names ``table`` in its statement, so another table's read naming it in a parameter is apart."""
+    return f'"{table}" AS t'
 
 
 async def _plans(seeded: _Seeded, recorder: _Recorder, kind: str, relation: str) -> list[StatementPlan]:
@@ -229,25 +230,28 @@ async def _plans(seeded: _Seeded, recorder: _Recorder, kind: str, relation: str)
 
 
 async def test_a_restore_reads_a_scope_through_the_scope_epoch_index(seeded: _Seeded) -> None:
-    """Flips if a restore's read of one scope's versions since X stops planning through the (scope, epoch) index, reads
-    any scope no stamped write touched since X, or misses a version stamped at X or later."""
-    recorder, rows, took, changes = await _restored(seeded)
-    copies = [query for sent, query, _ in recorder.sent if sent == "copy"]
-    assert len(copies) == _CHANGED, "one statement a scope a stamped write touched since X"
+    """Flips if the read back of one scope's versions since X (what a restore's keys-unknown record names) stops
+    planning through the (scope, epoch) index, reads any scope no stamped write touched since X, or misses a version
+    stamped at X or later; or if the restore itself reads a version."""
+    restore, read_back, rows, took, changes = await _restored(seeded)
+    assert not [query for _, query, _ in restore.sent if _relation(_TABLE) in query], "the restore reads no version"
+    reads = [query for sent, query, _ in read_back.sent if sent == "fetch" and _relation(_TABLE) in query]
+    assert len(reads) == _CHANGED, "one statement a scope a stamped write touched since X"
     assert rows == _CHANGED * _RECENT, "every version stamped at X or later, gone markers included"
-    plans = await _plans(seeded, recorder, "copy", _TABLE)
+    plans = await _plans(seeded, read_back, "fetch", _relation(_TABLE))
     index = scope_epoch_index_name(_TABLE)
     assert plans and all(plan_uses_index(plan, index) for plan in plans), [plan.plan for plan in plans]
     print(  # noqa: T201 -- the measure the brief asks for, read in the run's output
-        f"restore from the tables: {len(recorder.sent)} statements ({len(copies)} scope reads), {rows} rows, "
-        f"{changes} changes, {took * 1000:.1f} ms, of it the database {recorder.seconds * 1000:.1f} ms"
+        f"restore from the tables: {len(restore.sent)} statements, {changes} changes; read back: {len(reads)} scope "
+        f"reads, {rows} rows; {took * 1000:.1f} ms, of it the database "
+        f"{(restore.seconds + read_back.seconds) * 1000:.1f} ms"
     )
 
 
 async def test_a_restore_finds_its_scopes_through_the_last_epoch_index(seeded: _Seeded) -> None:
     """Flips if a restore's read of the scopes a stamped write touched since X stops planning through the scope epochs
     table's last_epoch index (a read of every scope's row for the few that changed)."""
-    recorder, _rows, _took, _changes = await _restored(seeded)
+    recorder, _read_back, _rows, _took, _changes = await _restored(seeded)
     plans = await _plans(seeded, recorder, "fetch", _EPOCHS)
     assert plans and all(plan_uses_index(plan, f"{_EPOCHS}_last_epoch") for plan in plans), [p.plan for p in plans]
     markers = await _plans(seeded, recorder, "fetch", "threetears_run_markers")
@@ -255,25 +259,28 @@ async def test_a_restore_finds_its_scopes_through_the_last_epoch_index(seeded: _
 
 
 async def test_a_restore_reads_a_stamped_table_a_bucket_at_a_time_on_its_own_tablet(seeded: _Seeded) -> None:
-    """Flips if a restore's read of a stamped table stops being 16 statements, one a bucket, each planned through the
-    (bucket, epoch) index; misses a row stamped at X or later; or, on YugabyteDB, the index's 16 buckets stop landing
-    on 16 tablets of their own (range-sharded, split at every bucket)."""
+    """Flips if a restore's probe of a stamped table, or the read back of its rows since X, stops being 16 statements,
+    one a bucket, each planned through the (bucket, epoch) index; the read back misses a row stamped at X or later; or,
+    on YugabyteDB, the index's 16 buckets stop landing on 16 tablets of their own (range-sharded, split at every
+    bucket)."""
     tables = [
         table
         for table in await restored_tables(seeded.conn)
         if table.schema == seeded.schema and isinstance(table, StampedTable)
     ]
     assert [table.table for table in tables] == [_STAMPED_TABLE], tables
-    recorder, rows, took, changes = await _streamed(seeded, tables)
-    copies = [args for sent, query, args in recorder.sent if sent == "copy" and _STAMPED_TABLE in query]
-    assert len(copies) == RESTORE_BUCKETS == 16, "one statement a bucket"
-    assert sorted(args[0] for args in copies) == list(range(RESTORE_BUCKETS)), copies
+    restore, read_back, rows, took, changes = await _streamed(seeded, tables)
+    relation = _relation(_STAMPED_TABLE)
+    index = bucket_epoch_index_name(_STAMPED_TABLE)
+    for recorder in (restore, read_back):
+        copies = [args for sent, query, args in recorder.sent if sent == "fetch" and relation in query]
+        assert len(copies) == RESTORE_BUCKETS == 16, "one statement a bucket"
+        assert sorted(args[0] for args in copies) == list(range(RESTORE_BUCKETS)), copies
+        plans = await _plans(seeded, recorder, "fetch", relation)
+        assert len(plans) == 16 and all(plan_uses_index(plan, index) for plan in plans), [plan.plan for plan in plans]
     assert rows == _STAMPED_RECENT, "every row stamped at X or later"
     held = await seeded.conn.fetchval(f"SELECT count(DISTINCT {BUCKET_COLUMN}) FROM {_STAMPED_TABLE}")  # noqa: S608
     assert held == RESTORE_BUCKETS, "the key's hash spreads the rows over every bucket"
-    plans = await _plans(seeded, recorder, "copy", _STAMPED_TABLE)
-    index = bucket_epoch_index_name(_STAMPED_TABLE)
-    assert len(plans) == 16 and all(plan_uses_index(plan, index) for plan in plans), [plan.plan for plan in plans]
     tablets = "not YugabyteDB"
     if seeded.yugabyte:
         properties = await seeded.conn.fetchrow(
@@ -291,7 +298,8 @@ async def test_a_restore_reads_a_stamped_table_a_bucket_at_a_time_on_its_own_tab
         assert len(bounds) == RESTORE_BUCKETS, bounds
         tablets = f"{properties['num_tablets']} tablets, range-sharded, bounds {[row[0] for row in bounds]}"
     print(  # noqa: T201 -- the measure the brief asks for, read in the run's output
-        f"stamped restore: {len(copies)} bucket reads, {rows} rows, {changes} changes, {took * 1000:.1f} ms, of it the "
-        f"database {recorder.seconds * 1000:.1f} ms; index {index}: {tablets}; plans: "
+        f"stamped restore: {len(copies)} bucket probes and reads back each, {rows} rows, {changes} changes, "
+        f"{took * 1000:.1f} ms, of it the database {(restore.seconds + read_back.seconds) * 1000:.1f} ms; index "
+        f"{index}: {tablets}; plans: "
         f"{[(plan.plan.get('Node Type'), plan.plan.get('Index Name'), plan.rows_scanned) for plan in plans]}"
     )

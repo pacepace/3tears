@@ -259,16 +259,22 @@ _NO_REPLY: Final = object()
 SLOW_PARTITIONS_DROPPED: Final = "schema_backed.partitions_dropped"
 SLOW_TABLE_DROPPED: Final = "schema_backed.table_dropped"
 
-#: the restore read a versioned table's ``(scope, epoch, key...)`` index serves by its ``(scope, epoch)`` lead, and the
-#: plan test proving it does (the index's own plan_test)
-_RESTORE_READ: Final = "packages/core/src/threetears/core/collections/table_restore.py::_scope_versions"
+#: the read a versioned table's ``(scope, epoch, key...)`` index serves by its ``(scope, epoch)`` lead: a follower's
+#: read of the keys a keys-unknown record (a restore's among them) names, a scope at a time; and the plan test proving
+#: it does (the index's own plan_test)
+_RESTORE_READ: Final = "packages/core/src/threetears/core/collections/epoch_reads.py::_range_page"
 _RESTORE_PLAN_TEST: Final = (
     "packages/core/tests/integration/test_table_restore_plans_live.py::"
     "test_a_restore_reads_a_scope_through_the_scope_epoch_index"
 )
 
-#: the restore read a stamped table's ``(bucket, epoch)`` index serves, and the plan test proving it does
-_STAMPED_RESTORE_READ: Final = "packages/core/src/threetears/core/collections/table_restore.py::_bucket_rows"
+#: the reads a stamped table's ``(bucket, epoch)`` index serves: a follower's read of the keys a keys-unknown record
+#: names, a bucket at a time, and a restore's probe of each bucket for a row stamped since X; and the plan test proving
+#: they do
+_STAMPED_RESTORE_READ: Final = (
+    "packages/core/src/threetears/core/collections/epoch_reads.py::_range_page",
+    "packages/core/src/threetears/core/collections/table_restore.py::_TableSummaries._probe",
+)
 _STAMPED_RESTORE_PLAN_TEST: Final = (
     "packages/core/tests/integration/test_table_restore_plans_live.py::"
     "test_a_restore_reads_a_stamped_table_a_bucket_at_a_time_on_its_own_tablet"
@@ -1864,8 +1870,9 @@ class TableSchema:
         if not any(index.name == name for index in self.indexes):
             # ONE index serves both reads (no second index a write keeps up). WHY the scope leads, hashed on
             # YugabyteDB (its default for a first column): the epochs rise, so an index led by them sends every insert
-            # to the last tablet; led by the scope, the rising end spreads across scopes, and a restore reads one
-            # scope's versions since X as one range of the (scope, epoch) lead (design-append-only-l3.md, decision 3).
+            # to the last tablet; led by the scope, the rising end spreads across scopes, and a follower reads one
+            # scope's versions in an epoch range (the keys a keys-unknown record names) as one range of the (scope,
+            # epoch) lead (design-append-only-l3.md, decision 3).
             # WHY the key after the epoch: cleanup pages a scope's versions in (epoch, key) order, and one write
             # statement stamps all its rows alike (a load from files, tens of thousands in one scope), so only the key
             # orders a page inside one epoch without sorting the whole of it. The plan tests: the restore's
@@ -1879,8 +1886,8 @@ class TableSchema:
                 purpose=(_RESTORE_READ, _CLEANUP_READ),
                 plan_test=_RESTORE_PLAN_TEST,
                 reason=(
-                    "a lost change log is rebuilt from each scope's versions since the keeper's mark, and cleanup pages "
-                    "a scope's versions by (epoch, key), the key ordering one write's many rows"
+                    "a follower reads the keys a keys-unknown record names from each scope's versions in its epoch "
+                    "range, and cleanup pages a scope's versions by (epoch, key), the key ordering one write's many rows"
                 ),
             )
             object.__setattr__(self, "indexes", (*self.indexes, versions_index))
@@ -1934,7 +1941,7 @@ class TableSchema:
             return
         # WHY the bucket leads, range-sharded on YugabyteDB (``asc``) and split a tablet a bucket (create_statements):
         # the epochs rise, so an index led by them sends every write to the last tablet; led by the bucket, the rising
-        # end is spread over RESTORE_BUCKETS tablets, and a restore reads one bucket's rows since X as one range
+        # end is spread over RESTORE_BUCKETS tablets, and a read of one bucket's rows since X is one range
         restore = Index(
             name,
             BUCKET_COLUMN,
@@ -1942,7 +1949,7 @@ class TableSchema:
             asc=BUCKET_COLUMN,
             purpose=_STAMPED_RESTORE_READ,
             plan_test=_STAMPED_RESTORE_PLAN_TEST,
-            reason="a lost change log is rebuilt from each bucket's rows stamped since the keeper's mark",
+            reason="a bucket's rows stamped since an epoch: a restore's probe of each bucket, a follower's key read",
         )
         object.__setattr__(self, "indexes", (*self.indexes, restore))
 

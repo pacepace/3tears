@@ -48,16 +48,12 @@ _ARROW_DISTRIBUTIONS = frozenset({"pyarrow", "numpy"})
 #: the modules that import pyarrow or NumPy at module top, each with its reason. Everything else in core and epoch
 #: imports without them.
 _ARROW_MODULES: dict[str, str] = {
-    "threetears.core.change_note_fold": (
-        "a restore's serving side: hands its note pages to a worker as Arrow tables (shared_arrow), never pickled"
-    ),
-    "threetears.core.change_note_fold_job": "a restore's worker side: parses the notes' CSV and folds them in Arrow",
     "threetears.core.collections.quiet_cleanup": (
         "quiet-time cleanup of versioned tables: works out what a page of versions supersedes in Arrow; run by the "
         "process that owns the tables' writes, which installs the arrow extra"
     ),
     "threetears.core.collections.log_keeper": (
-        "the change log's keeper: its restore folds through change_note_fold; run by the hub and identity-core alone"
+        "the change log's keeper: its window floor is quiet_cleanup's (Arrow); run by the hub and identity-core alone"
     ),
     "threetears.core.arrow_keys": (
         "Arrow rows matched by a key in Arrow's hash kernels (never Acero): Arrow tables in, NumPy row numbers out"

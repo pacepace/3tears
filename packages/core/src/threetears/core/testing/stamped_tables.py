@@ -11,7 +11,7 @@ writes no double of its own for them:
   :class:`MigrationStore`);
 - **a write** carries a fresh epoch risen past the stored one, and a delete is a gone mark (over
   :class:`RecordingPool`, :func:`stamps_in`);
-- **a restore** finds the table from the catalog's comments and reads its 16 buckets, one keyed statement a bucket
+- **a restore** finds the table from the catalog's comments and probes its 16 buckets, one keyed statement a bucket
   (:func:`assert_restore_reads_every_bucket`).
 
 Every double here is function-local state of one test; nothing is shared across tests.
@@ -22,10 +22,10 @@ from __future__ import annotations
 import json
 from collections.abc import AsyncIterator, Callable, Sequence
 from contextlib import asynccontextmanager
+from datetime import UTC, datetime
 from typing import Any
-from unittest.mock import MagicMock
 
-from threetears.core.collections.table_restore import StampedTable, TableChanges, restored_tables
+from threetears.core.collections.table_restore import StampedTable, _TableSummaries, restored_tables
 from threetears.core.data.migrations.stamp_tables import StampingTable, bucket_statements, stamping_table_of
 from threetears.core.ddl.tenant_moves import TENANT_MOVES_TABLE
 from threetears.core.ddl.row_epoch import (
@@ -288,14 +288,14 @@ def assert_migration_stamps(store: MigrationStore, frozen: Sequence[StampingTabl
 
 class _Catalog:
     """the keeper's pool: the catalog's restore declarations (each table's, as its declaration comments its index), and
-    a ``COPY`` a statement that answers no rows."""
+    every other read a statement that answers no rows."""
 
     def __init__(self, schemas: Sequence[Any]) -> None:
         self.schemas = schemas
         self.sent: list[tuple[str, tuple[Any, ...]]] = []
 
     async def fetch(self, query: str, *args: Any) -> list[dict[str, Any]]:
-        """keep a read and answer the catalog's restore declarations, one row a table.
+        """keep a read: the catalog's read answers the restore declarations, one row a table; any other none.
 
         :param query: the statement
         :ptype query: str
@@ -305,6 +305,9 @@ class _Catalog:
         :rtype: list[dict[str, Any]]
         """
         self.sent.append((query, args))
+        if "pg_description" not in query:
+            # a bucket's probe (or its moves'): nothing stamped since X
+            return []
         rows = []
         for schema in self.schemas:
             [comment] = [each for each in schema.create_statements(yugabyte=False) if each.startswith("COMMENT ON")]
@@ -318,21 +321,6 @@ class _Catalog:
                 }
             )
         return rows
-
-    async def copy_from_query(self, query: str, *args: Any, output: Any, **_: Any) -> str:
-        """keep a ``COPY``; it answers no rows.
-
-        :param query: the statement
-        :ptype query: str
-        :param args: its parameters
-        :ptype args: Any
-        :param output: where asyncpg would write the rows; nothing is written
-        :ptype output: Any
-        :return: ``COPY 0``
-        :rtype: str
-        """
-        self.sent.append((query, args))
-        return "COPY 0"
 
     @asynccontextmanager
     async def acquire(self) -> AsyncIterator[_Catalog]:
@@ -354,10 +342,10 @@ class _Catalog:
 
 
 async def assert_restore_reads_every_bucket(schemas: Sequence[Any]) -> None:
-    """a restore of a lost change log finds each of ``schemas`` from the catalog's comments alone and reads each one's
+    """a restore of a lost change log finds each of ``schemas`` from the catalog's comments alone and probes each one's
     16 buckets since X, one keyed statement a bucket binding ``(bucket, X)``: one range of its ``(bucket, epoch)``
-    index. A table whose rows a write may move (``TableSchema.moveable``) has its moves since X read too, a bucket at a
-    time, from the moves table by its key ``(table_name, scope = the bucket, epoch >= X)``
+    index. A table whose rows a write may move (``TableSchema.moveable``) has its moves since X probed too, a bucket at
+    a time, from the moves table by its key ``(table_name, scope = the bucket, epoch >= X)``
     (:mod:`~threetears.core.ddl.tenant_moves`).
 
     :param schemas: the stamped tables' declarations
@@ -370,7 +358,7 @@ async def assert_restore_reads_every_bucket(schemas: Sequence[Any]) -> None:
     assert sorted(table.table for table in tables) == sorted(_bare(schema.name) for schema in schemas)
     assert all(isinstance(table, StampedTable) and table.buckets == RESTORE_BUCKETS for table in tables)
     floor = next_epoch()
-    changes = TableChanges(pool, tables, floor, MagicMock(), None)
+    changes = _TableSummaries(pool, tables, floor, datetime.now(UTC), None)
     assert [change async for change in changes] == []
     moving = [table for table in tables if isinstance(table, StampedTable) and table.moved_columns]
     assert changes.buckets == RESTORE_BUCKETS * (len(tables) + len(moving))

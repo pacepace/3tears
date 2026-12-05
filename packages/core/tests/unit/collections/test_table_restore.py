@@ -79,11 +79,11 @@ from packages.core.tests.unit.collections.restore_pool import (
     unknown_records as _unknown_records,
 )
 
-#: the restore read the (scope, epoch) index names as its purpose
-_READ = "packages/core/src/threetears/core/collections/table_restore.py::_scope_versions"
+#: the read the (scope, epoch) index names as its purpose: a follower's read of a keys-unknown record's keys
+_READ = "packages/core/src/threetears/core/collections/epoch_reads.py::_range_page"
 
-#: the restore read the (bucket, epoch) index names as its purpose
-_STAMPED_READ = "packages/core/src/threetears/core/collections/table_restore.py::_bucket_rows"
+#: the restore read the (bucket, epoch) index names as its purpose: its probe of each bucket
+_STAMPED_READ = "packages/core/src/threetears/core/collections/table_restore.py::_TableSummaries._probe"
 
 
 @pytest.fixture(autouse=True)

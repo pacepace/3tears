@@ -1052,8 +1052,8 @@ def _restored_records(changes: Sequence[NotedChange], database: str | None) -> l
                 for run in changed_row_runs(change.table, change.rows)
             ]
         elif change.bodies:
-            # folded and written in the keeper's worker process (threetears.core.change_note_fold), each within the
-            # record bound: appended as they are, never decoded here
+            # built by the keeper before the append (a restore's one record a table, core.collections.table_restore),
+            # each within the record bound: appended as they are, never decoded here
             bodies = list(change.bodies)
         else:
             continue

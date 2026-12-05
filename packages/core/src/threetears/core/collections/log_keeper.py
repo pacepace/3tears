@@ -6,8 +6,8 @@ catch-up path. What it cannot survive alone is NATS losing it. Since the change-
 change record: a lost log is rebuilt from the versions and stamped rows written since a mark of it
 (:mod:`threetears.core.collections.table_restore`). This module keeps what that needs, and nothing of the ring.
 
-**Why a module of its own, needing the ``arrow`` extra** (Pace 2026-11-15: pyarrow stays optional in core). A restore
-folds what it reads as Arrow in a worker process (:mod:`threetears.core.change_note_fold`), so this module imports
+**Why a module of its own, needing the ``arrow`` extra** (Pace 2026-11-15: pyarrow stays optional in core). The keeper
+reads its window's floor from quiet-time cleanup (:mod:`threetears.core.collections.quiet_cleanup`), which imports
 pyarrow and NumPy at module top; only the process that runs the keeper (the hub, identity-core) installs
 ``3tears[arrow]``.
 

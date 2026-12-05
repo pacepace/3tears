@@ -23,7 +23,7 @@ from __future__ import annotations
 from contextlib import asynccontextmanager
 from typing import Any
 from collections.abc import AsyncIterator
-from unittest.mock import MagicMock
+from datetime import UTC, datetime
 from uuid import UUID, uuid4, uuid7
 
 from sqlalchemy import MetaData
@@ -51,7 +51,8 @@ from threetears.core.cache.sqlite import SQLiteBackend
 from threetears.core.collections import CacheInvalidationMessage, CollectionRegistry
 from threetears.core.collections.base import NO_L2
 from threetears.core.collections.epoch_change import ChangedRow, EpochChange
-from threetears.core.collections.table_restore import StampedTable, TableChanges, restored_tables
+from threetears.core.collections.epoch_reads import range_rows
+from threetears.core.collections.table_restore import StampedTable, _TableSummaries, key_term, restored_tables
 from threetears.core.config import DefaultCoreConfig
 from threetears.core.ddl.row_epoch import next_epoch
 from threetears.core.ddl.tenant_moves import TENANT_MOVES_TABLE
@@ -265,22 +266,20 @@ async def test_a_live_rescope_drops_the_stale_permissions_and_answers_from_the_n
 
 class _Catalog:
     """the keeper's L3: the catalog's restore declaration for ``namespaces``, as its DDL comments its restore index,
-    and a ``COPY`` a statement that answers no rows (the reads' shapes are what is asked of here)."""
+    and every other read a statement that answers no rows (the reads' shapes are what is asked of here)."""
 
     def __init__(self) -> None:
         self.sent: list[tuple[str, tuple[Any, ...]]] = []
 
     async def fetch(self, query: str, *args: Any) -> list[dict[str, Any]]:
         self.sent.append((query, args))
+        if "pg_description" not in query:
+            return []
         [comment] = [
             each for each in NamespaceCollection.schema.create_statements(yugabyte=False) if each.startswith("COMMENT")
         ]
         declared = comment.split(" IS '", 1)[1][:-1].replace("''", "'")
         return [{"table_schema": "platform", "table_name": "namespaces", "declared": declared, "run_markers": False}]
-
-    async def copy_from_query(self, query: str, *args: Any, output: Any, **_: Any) -> str:
-        self.sent.append((query, args))
-        return "COPY 0"
 
     @asynccontextmanager
     async def acquire(self) -> AsyncIterator[_Catalog]:
@@ -292,11 +291,11 @@ class _Catalog:
 
 
 async def _restored_rows(before: dict[str, Any], after: dict[str, Any]) -> list[ChangedRow]:
-    """the rows a restore of a lost log puts back for a namespace that moved since X, as its reads name them: the
-    bucket's read names the row's key and invalidation columns as the row holds them now; a moveable table's moves read
-    (the moves table, by its key) names it again, each moved column as the move left it, as the rescope's own statement
-    appended it. Each read's shape is checked against the SQL the restore sends, so the rows are the ones the database
-    would answer.
+    """the rows a follower reads back for a namespace that moved since X, resolving a restore's keys-unknown record of
+    the table (the epoch range from X): the bucket's read names the row's key and invalidation columns as the row holds
+    them now; a moveable table's moves read (the moves table, by its key) names it again, each moved column as the move
+    left it, as the rescope's own statement appended it. Each read's shape is checked against the SQL those reads send,
+    so the rows are the ones the database would answer.
 
     :param before: the row before the move
     :ptype before: dict[str, Any]
@@ -309,10 +308,12 @@ async def _restored_rows(before: dict[str, Any], after: dict[str, Any]) -> list[
     [table] = await restored_tables(pool)
     assert isinstance(table, StampedTable), table
     floor = next_epoch()
-    assert [change async for change in TableChanges(pool, [table], floor, MagicMock(), None)] == []
+    assert [change async for change in _TableSummaries(pool, [table], floor, datetime.now(UTC), None)] == []
+    pool.sent.clear()
+    assert [rows async for rows in range_rows(pool, table, floor, 1 << 62, page=10)] == []
     reads = [query for query, _ in pool.sent if '"namespaces" AS t ' in query]
-    keys = "ARRAY[" + ", ".join(f't."{column}"::text' for column in table.keys) + "]"
-    assert reads and all(keys in query for query in reads), reads[:2]
+    keys = [key_term(table, column) for column in table.keys]
+    assert reads and all(key in query for query in reads for key in keys), reads[:2]
     rows = [
         ChangedRow(
             ids=[str(after[column]) for column in table.keys],
