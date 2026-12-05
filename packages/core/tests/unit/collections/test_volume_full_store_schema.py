@@ -444,7 +444,7 @@ _HELD_OLD_STORE = pa.schema([field for field in _HELD_STORE if field.name != "ep
 _FOLD_EPOCH = 5
 
 
-def _held_columns(store: pa.Schema) -> tuple[Column, ...]:
+def _held_columns(store: Any) -> tuple[Column, ...]:
     """``store``'s columns as a schema declares them."""
     return tuple(
         Column(name=field.name, column_type=STRING_TYPE if field.type == pa.string() else BIGINT_TYPE, nullable=True)
@@ -452,7 +452,7 @@ def _held_columns(store: pa.Schema) -> tuple[Column, ...]:
     )
 
 
-def _held_followed(store: pa.Schema, l3: tuple[Column, ...] = _HELD_L3) -> FollowedTable:
+def _held_followed(store: Any, l3: tuple[Column, ...] = _HELD_L3) -> FollowedTable:
     """the table as a copy holding ``store``'s columns follows it, L3 holding ``l3``."""
     return FollowedTable(
         name=_HELD,
@@ -479,19 +479,25 @@ def _held_rows(state: str, count: int = 6) -> Any:
     )
 
 
-def _held_written(root: Path, state: str, store: pa.Schema) -> FullPart:
+def _held_written(root: Path, state: str, store: Any) -> FullPart:
     """a state's part as the fold writes it for a copy holding ``store``."""
     folded = FoldedTable(
         name=_HELD, key=_HELD_KEY, columns=tuple(_HELD_FOLD.names), scope=("state", "state:"), store=store
     )
     return write_full_part(
-        root, _HELD, f"state:{state}", _held_rows(state), "inc:4", key=_HELD_KEY, scope_column="state",
+        root,
+        _HELD,
+        f"state:{state}",
+        _held_rows(state),
+        "inc:4",
+        key=_HELD_KEY,
+        scope_column="state",
         stored=folded.as_stored,
     )
 
 
 async def _held_loaded(
-    root: Path, parts: tuple[FullPart, ...], store: pa.Schema, l3: tuple[Column, ...] = _HELD_L3
+    root: Path, parts: tuple[FullPart, ...], store: Any, l3: tuple[Column, ...] = _HELD_L3
 ) -> tuple[_Applied, list[Any]]:
     """the parts loaded by a copy holding ``store`` (L3 holding ``l3``): what it adopted, and its rows in ``store``'s
     columns."""
@@ -544,7 +550,7 @@ async def test_a_store_file_holding_a_row_epoch_is_converted_and_its_epochs_load
     ids=["an_older_writers_piece_into_a_copy_holding_the_epoch", "a_newer_writers_piece_into_an_older_copy"],
 )
 async def test_a_rolling_upgrade_loads_a_piece_with_one_column_more_or_less_than_the_copy_holds(
-    tmp_path: Path, written: pa.Schema, held: pa.Schema
+    tmp_path: Path, written: Any, held: Any
 ) -> None:
     """Flips if a copy holding the row epoch cannot load a piece an older writer wrote with no epoch column (every full
     on a volume before 2026-12-05), or loads it with any epoch but null; or if a copy holding none cannot load a newer

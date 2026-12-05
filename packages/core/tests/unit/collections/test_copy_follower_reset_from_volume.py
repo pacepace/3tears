@@ -365,9 +365,7 @@ def _entry(
     """the table's entry in a full: a part a state, each at ``version``; with ``epoch``, each part in a fold's columns
     carrying it as every row's row epoch."""
     parts = tuple(
-        write_full_part(
-            volume, table, f"state:{state}", _part_rows([r for r in rows if r[0] == state], epoch), version
-        )
+        write_full_part(volume, table, f"state:{state}", _part_rows([r for r in rows if r[0] == state], epoch), version)
         for state in sorted({r[0] for r in rows})
     )
     return FullTable(version=version, parts=parts)
