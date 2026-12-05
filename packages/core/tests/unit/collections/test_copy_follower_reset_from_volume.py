@@ -3648,3 +3648,74 @@ async def test_a_listed_file_a_fold_took_after_its_keys_were_read_reloads_from_t
     assert _RESET not in status.waiting_for_file and _RESET not in status.waiting_for_full
     assert world.l3.statements[_RESET] == 0
     world.follower.stop()
+
+
+@pytest.mark.parametrize("why", ["file_missing", "file_unreadable"])
+async def test_an_owed_listed_file_missing_at_its_read_or_unreadable_waits_as_the_walk_does_applying_nothing(
+    _volume: Path, monkeypatch: pytest.MonkeyPatch, why: str
+) -> None:
+    """Flips if a listed reset whose file its table's owner owes, on the volume at the existence check and then gone
+    when its keys are read (``file_missing``) or there and unreadable (``file_unreadable``), sends the copy to wait for
+    a full (a recovery) rather than the wait the log's walk gives an owed file it cannot read (``owed_file``: the owner
+    writes it, marked confirmed); or if anything of the list is applied, the table reloaded whole, or L3 read; or if,
+    once the owner has written the file, the copy does not catch up from the list to equal L3."""
+    world = _World(_volume)
+    await world.started()
+    answers = _from_list_answers(monkeypatch, world)
+    before = _reloads()
+    held = world.copy(_RESET)
+    tokens = [_wrote(world, [("VA", 1, 111)])]
+    owed = owed_delta_file_name(_RESET)
+    world.l3.reset(_RESET, [])
+    world.log.count[_RESET] += 1
+    reset = f"inc:{world.log.count[_RESET]}"
+    world.log.records[(_RESET, reset)] = EpochChange(
+        table=_RESET,
+        token=reset,
+        whole_table=True,
+        reason=RESET_REASON,
+        delta_file=owed,
+        delta_file_unconfirmed=True,
+        delta_file_owed="cleared",
+    )
+    world.lock.commit("state:VA", "state:IL")
+    tokens.append(reset)
+    tokens.append(_wrote(world, [("OH", 2, 60)]))
+    _list(world, tokens)
+    if why == "file_unreadable":
+        (_volume / owed).parent.mkdir(parents=True, exist_ok=True)
+        (_volume / owed).write_bytes(b"not a delta file")
+    else:
+        # on the volume at the existence check; gone once, as its keys are read
+        (_volume / owed).parent.mkdir(parents=True, exist_ok=True)
+        (_volume / owed).write_bytes(b"there at the check")
+        real_keys = read_delta_file_keys
+        gone_once: list[bool] = []
+
+        def deleted_before_its_read(path: Path, **kwargs: Any) -> Any:
+            if path == _volume / owed and not gone_once:
+                gone_once.append(True)
+                path.unlink()
+            return real_keys(path, **kwargs)
+
+        monkeypatch.setattr(registry_module, "read_delta_file_keys", deleted_before_its_read)
+    world.log.age_out(_RESET)
+    caught_up = await world.follower.catch_up()
+    status = world.follower.status()
+    assert [(a.reason, a.recover, a.files) for a in answers] == [(OWED_FILE_WAIT, False, ())], answers
+    assert not caught_up
+    assert status.behind.get(_RESET) == OWED_FILE_WAIT, status.behind
+    assert _RESET not in status.waiting_for_full, status.waiting_for_full
+    assert world.copy(_RESET) == held, "a file was applied while one the list names is owed"
+    assert _counted(before) == {}, "a whole reload"
+    # the owner writes the clear it owes, marked confirmed
+    cleared = TableDelta(name=_RESET, types=_TYPES, key=_KEY)
+    cleared.clears_table()
+    write_delta_file(_volume, cleared, owed.rpartition("/")[2].removesuffix(".arrow"), confirmed=True)
+    assert await world.follower.catch_up()
+    assert world.copy(_RESET) == [("OH", 2, 60)]
+    assert world.same()
+    assert [(a.reason, a.recover) for a in answers[1:]] == [(None, False)]
+    assert _counted(before) == {}, "a whole reload"
+    assert world.l3.statements[_RESET] == 0
+    world.follower.stop()

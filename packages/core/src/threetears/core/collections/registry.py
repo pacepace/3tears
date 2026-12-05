@@ -1430,7 +1430,8 @@ class CollectionRegistry:
         for the writer's full, as before). Then every file is checked on the volume by name, and every file's keys are
         read: a record naming no file, a file not on the volume or unreadable (at the check or at its read), a reset
         whose file does not say the clear, a whole-table file that clears nothing, are each a recovery, typed, with
-        nothing applied; an owed file not yet written is a wait (:data:`OWED_FILE_WAIT`), with nothing applied. A
+        nothing applied; an owed file not yet written (not on the volume, or gone or unreadable at its read) is a wait
+        (:data:`OWED_FILE_WAIT`), with nothing applied. A
         failed load request's file (named unconfirmed) missing or unreadable is neither: the writer writes it again,
         so it is told to the copy at its place as a file to wait for, as the walk tells it.
 
@@ -1533,6 +1534,13 @@ class CollectionRegistry:
                 if not record.confirmed and record.owed is None:
                     reaches[record.token] = reach
                     continue
+                if record.owed is not None:
+                    # WHY (2026-12-05): an owed file on the volume at the check and gone at its read, or there and
+                    # unreadable, is not written yet as far as anyone can tell: the log's walk waits on it
+                    # (_owed_written reads either as not written, OWED_FILE_WAIT) and its owner writes it, marked
+                    # confirmed. The list refused it as a recovery from the writer's full; it now waits as the walk
+                    # does, with nothing applied, as an owed file missing at the check does
+                    return self._from_list_refused(table_name, OWED_FILE_WAIT, blocks)
                 return self._from_list_refused(table_name, reach, blocks)
             if record.whole_table and record.reset and {} not in reach.prefixes:
                 return self._from_list_refused(table_name, "reset_names_no_clear", blocks)
