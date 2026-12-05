@@ -189,6 +189,7 @@ from threetears.core.collections.delta_files import (
     DeltaRetention,
     build_file_table,
     delta_file_version,
+    file_prefix_epochs,
     file_prefixes,
     versioned_write_id,
     fold_delta_tables,
@@ -5992,6 +5993,43 @@ def _clears_table(prefixes: Any) -> bool:
     return bool(pc.any(pc.equal(prefixes.column(PREFIX_WIDTH), 0)).as_py())
 
 
+def _reset_is_newest(table: Folding, deltas: Sequence[DeltaTable], at: int) -> bool:
+    """whether the fold may drop every delta before the reset at ``at`` and the part (``_fold_state``'s ``cleared_at``):
+    always for a table whose rows hold no row epoch, or a reset that claims no stamps (the files' order, as before);
+    else only when the reset's stamp is above every row epoch, delete marker's epoch and clear's stamp each delta
+    before it holds. Strictly above: L3's reset marker hides only rows below it, so a row at exactly its stamp stays.
+
+    Reads the deltas already in hand (one min-max of each one's ``epoch`` column), no file and no part: their rows
+    are what this fold changes.
+
+    :param table: the table
+    :ptype table: Folding
+    :param deltas: the deltas, in log order
+    :ptype deltas: Sequence[DeltaTable]
+    :param at: the reset's index among them
+    :ptype at: int
+    :return: whether the cut is sound
+    :rtype: bool
+    """
+    reset = deltas[at]
+    if EPOCH_COLUMN not in table.columns or not reset.stamped:
+        return True
+    widths = np.asarray(reset.prefixes.column(PREFIX_WIDTH).to_numpy(zero_copy_only=False))
+    stamps = np.asarray(reset.prefix_epochs.to_numpy(zero_copy_only=False), dtype=np.int64)
+    bar = int(stamps[widths == 0].max())
+    for delta in deltas[:at]:
+        epochs = delta.rows.column(EPOCH_COLUMN)
+        if not delta.stamped:
+            # a marker of an unstamped file holds no stamp it vouches for: its upserts' epochs alone
+            epochs = epochs.filter(pc.invert(pc.fill_null(delta.deleted, False)))
+        newest = pc.max(epochs).as_py()
+        if newest is not None and newest >= bar:
+            return False
+        if delta.stamped and len(delta.prefix_epochs) and pc.max(delta.prefix_epochs).as_py() >= bar:
+            return False
+    return True
+
+
 def _held_rows(path: Path, columns: Sequence[str]) -> Any:
     """a part's rows: its table's columns, a delta file named as the part read without its delete markers.
 
@@ -6055,6 +6093,7 @@ def _fold_state(
             last = mine.filter(pc.invert(pc.fill_null(mine.column(_DELETED_COLUMN), False)))
         # as applied: a row under a copy-only clear (after the file's rows) left out, so its clears apply first exactly
         mine, _left_out = _applied_rows(mine.replace_schema_metadata(delta.schema.metadata))
+        prefixes = file_prefixes(delta.schema)
         deltas.append(
             DeltaTable(
                 table=table.name,
@@ -6064,7 +6103,10 @@ def _fold_state(
                 deleted=mine.column(_DELETED_COLUMN),
                 written=mine.column(_WRITTEN_COLUMN),
                 sets=tuple(frozenset(named) for named in json.loads(delta.schema.metadata[_WRITTEN_METADATA])),
-                prefixes=file_prefixes(delta.schema),
+                prefixes=prefixes,
+                # each clear's stamp and which are copy-only, read off the metadata already decoded
+                prefix_epochs=file_prefix_epochs(delta.schema),
+                copy_only=tuple(_copy_only_positions(delta.schema.metadata, prefixes.num_rows)),
             )
         )
     # a delta clearing the whole table (a reset's file, the one empty prefix) leaves nothing of the part or of the deltas
@@ -6074,6 +6116,12 @@ def _fold_state(
         (index for index in range(len(deltas) - 1, -1, -1) if _clears_table(deltas[index].prefixes)),
         None,
     )
+    if cleared_at is not None and not _reset_is_newest(table, deltas, cleared_at):
+        # Why (2026-12-05, build-order step 6): a reset's record can reach the log late, after a delta whose rows are
+        # newer than its stamp; L3's reset marker hides only rows older than itself, so cutting that delta lost rows
+        # L3 holds. Then nothing is cut: the part and every delta are folded, and the reset's stamped clear removes
+        # what is older than it (HeldDeltaRows). Rare: only a reset appended out of order pays the part's read
+        cleared_at = None
     part_read = part
     if cleared_at is not None:
         deltas = deltas[cleared_at:]

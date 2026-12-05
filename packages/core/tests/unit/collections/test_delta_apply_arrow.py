@@ -206,13 +206,185 @@ def test_with_no_row_epoch_on_either_side_the_later_file_wins_as_before(tmp_path
 
 
 def test_a_delete_keeps_the_order_of_the_files_whatever_the_held_rows_epoch(tmp_path: Path) -> None:
-    """Flips if a delete marker is held to the row epoch rule before its stamps are built: a marker carries none yet
-    (reports design, build order 1 and 6), so a delete applies in file order, as before."""
+    """Flips if a delete marker of a file that claims no stamps is held to the row epoch rule: such a marker carries
+    no epoch it vouches for (every file written before the stamps, a recreated or confirmed one), so it applies in file
+    order, as before (the stamped markers' rule: the tests below, 2026-12-05)."""
     rows = _stamped_held([("VA", 1, 20, 20)])
     delta = TableDelta(name="results", types=_STAMPED_TYPES, key=_KEY)
     delta.deletes([("VA", 1)])
     rows.apply(read_delta_table(tmp_path / write_delta_file(tmp_path, delta, "w1")), np.array([0]))
     assert _held_now(rows) == []
+
+
+# -- the stamps of deletes and clears (build-order step 6, 2026-12-05) -------------------------------------------------
+
+
+def _file_of(
+    tmp_path: Path,
+    write: str,
+    *,
+    stamps: bool = True,
+    clears: Sequence[tuple[Mapping[str, Any], int | None]] = (),
+    deletes: Sequence[tuple[tuple[str, int], int | None]] = (),
+    rows: Sequence[tuple[str, int, int, int | None]] = (),
+    copy_clears: Sequence[Mapping[str, Any]] = (),
+    copy_stamp: int | None = None,
+) -> Any:
+    """a file of a table holding the row epoch, as its writer saved it: its clears (each with its stamp) first, its
+    rows, its deletes (each with its epoch), and its copy-only clears stamped with ``copy_stamp``. A writer that does
+    not stamp (``stamps=False``: an older writer's, a recreated or confirmed file's) claims none."""
+    delta = TableDelta(name="results", types=_STAMPED_TYPES, key=_KEY, stamps=stamps)
+    for prefix, stamp in clears:
+        delta.clears([prefix], epoch=stamp)
+    if rows:
+        delta.rows(
+            [{"state": s, "geo_id": g, "votes": v, "epoch": e} for s, g, v, e in rows], ["state", "geo_id", "votes"]
+        )
+    for key, epoch in deletes:
+        delta.deletes([key], epoch=epoch)
+    if copy_clears:
+        delta.copy_clears(copy_clears)
+        if copy_stamp is not None:
+            delta.stamp_copy_clears(copy_stamp)
+    return read_delta_table(tmp_path / write_delta_file(tmp_path, delta, write))
+
+
+def _everyone(rows: HeldDeltaRows, count: int, *files: Any) -> list[int]:
+    """apply each file in turn to all ``count`` keys (a fold's reach, one pass); each file's missing keys."""
+    return [len(rows.apply(delta, np.arange(count, dtype=np.int64))) for delta in files]
+
+
+def _votes(rows: HeldDeltaRows) -> dict[tuple[str, int], tuple[int, int | None]]:
+    return {(row["state"], row["geo_id"]): (row["votes"], row["epoch"]) for row in _held_now(rows)}
+
+
+def test_a_late_older_delete_does_not_remove_a_newer_held_row(tmp_path: Path) -> None:
+    """Flips if a stamped delete marker older than the held row removes it: L3 holds the newest version of a key, and
+    a gone version at 12 is older than the row written at 20, so the row is live there (2026-12-05, step 6). A delete
+    turned away is still the file's word on the key, never a key the file lacks."""
+    rows = _stamped_held([("VA", 1, 20, 20)])
+    missing = _everyone(rows, 1, _file_of(tmp_path, "w1", deletes=[(("VA", 1), 12)]))
+    assert missing == [0]
+    assert _votes(rows) == {("VA", 1): (20, 20)}
+    assert (rows.compared, rows.turned_away, rows.applied) == (1, 1, 0)
+
+
+def test_a_newer_delete_removes_an_older_held_row_and_one_at_its_epoch(tmp_path: Path) -> None:
+    """Flips if a stamped delete at or above the held row's epoch leaves it: newer deletes remove, as every file did
+    before; equal applies by the file's order, as an equal upsert does."""
+    rows = _stamped_held([("VA", 1, 12, 12), ("VA", 2, 20, 20)])
+    _everyone(rows, 2, _file_of(tmp_path, "w1", deletes=[(("VA", 1), 20), (("VA", 2), 20)]))
+    assert _votes(rows) == {}
+    assert (rows.compared, rows.turned_away, rows.applied) == (2, 0, 2)
+
+
+def test_in_one_pass_a_late_upsert_older_than_a_delete_of_its_key_stays_deleted(tmp_path: Path) -> None:
+    """Flips if, in one pass, a key deleted at 20 comes back with a late upsert stamped 12 (L3's gone version at 20 is
+    newer, so the key is gone there), or an upsert at 25 after it does not apply. Held or not before the pass, alike.
+    Only within one pass: the 20-minute record that remembers a delete between passes is build-order step 8."""
+    rows = _stamped_held([("VA", 1, 5, 5), ("VA", 2, 5, 5)])
+    deleted = _file_of(tmp_path, "w1", deletes=[(("VA", 1), 20), (("VA", 2), 20)])
+    late = _file_of(tmp_path, "w2", rows=[("VA", 1, 12, 12), ("VA", 2, 12, 12)])
+    _everyone(rows, 2, deleted, late)
+    assert _votes(rows) == {}
+    assert rows.turned_away == 2
+    newer = _file_of(tmp_path, "w3", rows=[("VA", 1, 25, 25)])
+    _everyone(rows, 2, newer)
+    assert _votes(rows) == {("VA", 1): (25, 25)}
+
+
+def test_a_key_not_held_deleted_then_upserted_late_in_one_pass_stays_deleted(tmp_path: Path) -> None:
+    """Flips if the in-pass memory of a delete holds only for keys the pass held: a key the pass first meets as a
+    delete at 20 and then as a late upsert at 12 is gone in L3 all the same."""
+    rows = HeldDeltaRows(_KEY, [("VA", "1")], _STAMPED_TYPES)
+    _everyone(
+        rows,
+        1,
+        _file_of(tmp_path, "w1", deletes=[(("VA", 1), 20)]),
+        _file_of(tmp_path, "w2", rows=[("VA", 1, 12, 12)]),
+    )
+    assert _votes(rows) == {}
+    assert rows.turned_away == 1
+
+
+def test_a_late_older_clear_leaves_newer_held_rows_under_its_prefix_and_removes_older_ones(tmp_path: Path) -> None:
+    """Flips if a stamped prefix clear at 20 removes a held row at or above 20 (L3's run marker hides only rows
+    strictly older than itself: a row at exactly its stamp stays), or leaves an older one; or touches a row outside
+    its prefix. A held row the clear leaves is no key the file lacks."""
+    rows = _stamped_held([("VA", 1, 25, 25), ("VA", 2, 20, 20), ("VA", 3, 12, 12), ("IL", 1, 5, 5)])
+    missing = _everyone(rows, 4, _file_of(tmp_path, "w1", clears=[({"state": "VA"}, 20)]))
+    assert missing == [1]  # IL 1 alone: neither changed nor cleared
+    assert _votes(rows) == {("VA", 1): (25, 25), ("VA", 2): (20, 20), ("IL", 1): (5, 5)}
+    assert rows.turned_away == 2
+
+
+def test_in_one_pass_a_late_row_under_a_newer_clear_is_turned_away_and_one_at_or_above_its_stamp_applies(
+    tmp_path: Path,
+) -> None:
+    """Flips if, in one pass, a row stamped 12 under a prefix cleared at 20 lands (L3 hides it under the run marker),
+    or a row at exactly 20 or at 25 is turned away ("clears first, then rows"). A file's own rows under its own clear
+    keep the order written."""
+    rows = _stamped_held([("VA", 1, 5, 5), ("VA", 2, 5, 5), ("VA", 3, 5, 5), ("VA", 4, 5, 5)])
+    cleared = _file_of(tmp_path, "w1", clears=[({"state": "VA"}, 20)], rows=[("VA", 4, 9, 9)])
+    late = _file_of(tmp_path, "w2", rows=[("VA", 1, 12, 12), ("VA", 2, 20, 20), ("VA", 3, 25, 25)])
+    _everyone(rows, 4, cleared, late)
+    assert _votes(rows) == {("VA", 2): (20, 20), ("VA", 3): (25, 25), ("VA", 4): (9, 9)}
+    assert rows.turned_away == 1
+
+
+def test_a_copy_only_clear_removes_held_rows_at_or_below_its_stamp_and_leaves_rows_above_it(tmp_path: Path) -> None:
+    """Flips if a copy-only clear stamped 20 (its commit's highest row epoch) leaves a held row at or below 20 or
+    removes one above it (owner's ruling 2026-12-05: at or below); or if, later in the pass, a row at or below 20 under
+    it lands or one above it is turned away."""
+    rows = _stamped_held([("VA", 1, 19, 19), ("VA", 2, 20, 20), ("VA", 3, 21, 21), ("VA", 4, 5, 5), ("VA", 5, 5, 5)])
+    dropped = _file_of(tmp_path, "w1", rows=[("IL", 1, 1, 20)], copy_clears=[{"state": "VA"}], copy_stamp=20)
+    assert dropped.copy_prefixes is not None
+    late = _file_of(tmp_path, "w2", rows=[("VA", 4, 20, 20), ("VA", 5, 21, 21)])
+    _everyone(rows, 5, dropped)
+    assert _votes(rows) == {("VA", 3): (21, 21)}
+    _everyone(rows, 5, late)
+    assert _votes(rows) == {("VA", 3): (21, 21), ("VA", 5): (21, 21)}
+
+
+def test_unstamped_deletes_and_clears_and_epoch_less_held_rows_keep_the_order_of_the_files(tmp_path: Path) -> None:
+    """Flips if a delete or a clear of a file that claims no stamps (an older writer's, a recreated or confirmed
+    file's), or one met by a held row with no row epoch (a null, or a copy holding no ``epoch`` column), is held to the
+    stamp rule rather than applied in the files' order as before; or if an unstamped delete or clear is remembered
+    against a later row of the pass (the fallback stays for good, owner's ruling 2026-12-05)."""
+    # an unstamped delete and clear remove newer held rows, as before
+    rows = _stamped_held([("VA", 1, 20, 20), ("VA", 2, 25, 25), ("VA", 3, 5, 5)])
+    _everyone(
+        rows,
+        3,
+        _file_of(tmp_path, "u1", stamps=False, deletes=[(("VA", 1), 12)]),
+        _file_of(tmp_path, "u2", stamps=False, clears=[({"state": "VA", "geo_id": 2}, 20)]),
+    )
+    assert _votes(rows) == {("VA", 3): (5, 5)}
+    # and are not remembered: a later older row of the pass applies
+    _everyone(rows, 3, _file_of(tmp_path, "u3", rows=[("VA", 1, 3, 3), ("VA", 2, 3, 3)]))
+    assert _votes(rows) == {("VA", 1): (3, 3), ("VA", 2): (3, 3), ("VA", 3): (5, 5)}
+    assert rows.turned_away == 0
+    # a stamped delete and clear meeting held rows with no epoch apply by order
+    nulls = _stamped_held([("VA", 1, 20, None), ("VA", 2, 25, None)])
+    _everyone(
+        nulls,
+        2,
+        _file_of(tmp_path, "s1", deletes=[(("VA", 1), 12)]),
+        _file_of(tmp_path, "s2", clears=[({"state": "VA", "geo_id": 2}, 20)]),
+    )
+    assert _votes(nulls) == {}
+    # a copy holding no epoch column: stamped deletes and clears apply by order, and nothing is remembered
+    plain = {"state": pa.string(), "geo_id": pa.int64(), "votes": pa.int64()}
+    no_column = _stamped_held([("VA", 1, 20, None), ("VA", 2, 25, None)], plain)
+    _everyone(
+        no_column,
+        2,
+        _file_of(tmp_path, "n1", deletes=[(("VA", 1), 12)]),
+        _file_of(tmp_path, "n2", clears=[({"state": "VA", "geo_id": 2}, 30)]),
+        _file_of(tmp_path, "n3", rows=[("VA", 2, 3, 3)]),
+    )
+    assert _held_now(no_column) == [{"state": "VA", "geo_id": 2, "votes": 3}]
+    assert (no_column.compared, no_column.turned_away) == (0, 0)
 
 
 #: the real size the audit measured: a 200,000-row file of 15 text columns

@@ -2663,6 +2663,33 @@ async def test_two_commits_of_one_key_appended_out_of_row_epoch_order_leave_the_
     assert _instants(_copy(backend)) == _instants(l3.held()), "the copy holds a row L3 does not"
 
 
+async def test_a_late_upsert_older_than_a_delete_of_its_key_in_one_pass_leaves_the_copy_without_the_key(
+    _volume: Path,
+) -> None:
+    """Flips if the copy's merge brings back a key deleted at row epoch 20 when, in the same pass, a late record's file
+    upserts it at 12 (L3's gone version at 20 is the key's newest, so L3 holds no row). The copy's twin of the
+    HeldDeltaRows rule (2026-12-05, build-order step 6). Only within one pass: a late upsert in a later pass needs the
+    record of recent deletes (step 8)."""
+    world = _world(stamped=True)
+    l3, log, lock, backend, follower = world
+    await _warmed(world)
+    deleted = TableDelta(name=_TABLE, types=_STAMPED_TYPES, key=_KEY, stamps=True)
+    deleted.deletes([("VA", 1)], epoch=20)
+    second = write_delta_file(_volume, deleted, "w2")
+    late = {**_row("VA", 1, 11, "w1 at row epoch 12"), "epoch": 12}
+    first = _save(_volume, "w1", ("rows", [late], [*_NAMES, "epoch"]), types=_STAMPED_TYPES)
+    l3.delete(("VA", 1))
+    # the log: the delete's record first, the late upsert's after it
+    log.commit([("VA", 1)], delta_file=second)
+    log.commit([("VA", 1)], delta_file=first)
+    lock.commit("state:VA")
+    assert await follower.catch_up()
+    assert ("VA", 1) not in [row[:2] for row in _copy(backend)]
+    assert await _same_now(backend, l3)
+    assert l3.statements == 0
+    follower.stop()
+
+
 def _held_epochs(backend: DuckDBBackend) -> dict[tuple[str, int], int | None]:
     """each key the copy holds and the row epoch it holds it at (a stamped world's)."""
     with backend.read_snapshot() as cursor:

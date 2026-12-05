@@ -31,6 +31,9 @@ from threetears.core.collections.delta_files import (  # noqa: E402
     under_prefix,
     write_delta_file,
 )
+from threetears.core.collections.delta_files import read_volume_file  # noqa: E402
+from threetears.core.collections.delta_fold import Folding, _fold_state  # noqa: E402
+from threetears.core.collections.volume_fulls import FullPart, write_full_part  # noqa: E402
 from threetears.core.testing.delta_files import apply_delta_row, read_delta_file  # noqa: E402
 
 _KEY = ("state", "geo_id")
@@ -205,6 +208,98 @@ def test_two_upserts_of_one_key_folded_out_of_row_epoch_order_fold_to_the_newer_
     deltas = [_stamped_delta(tmp_path, "w2", [("VA", 1, 22, 20)]), _stamped_delta(tmp_path, "w1", [("VA", 1, 11, 12)])]
     folded = fold_delta_tables(_KEY, held, deltas, _STAMPED_TYPES)
     assert folded.to_pylist() == [{"state": "VA", "geo_id": 1, "votes": 22, "epoch": 20}]
+
+
+def _stamped_file(
+    tmp_path: Path,
+    write: str,
+    *,
+    reset: int | None = None,
+    clears: Sequence[tuple[Mapping[str, Any], int]] = (),
+    rows: Sequence[tuple[str, int, int, int]] = (),
+    deletes: Sequence[tuple[tuple[str, int], int]] = (),
+) -> str:
+    """a stamped writer's file (its reset's or clears' stamps, its deletes' epochs), saved; its name."""
+    delta = TableDelta(name="results", types=_STAMPED_TYPES, key=_KEY, stamps=True)
+    if reset is not None:
+        delta.clears_table(epoch=reset)
+    for prefix, stamp in clears:
+        delta.clears([prefix], epoch=stamp)
+    if rows:
+        delta.rows([{"state": s, "geo_id": g, "votes": v, "epoch": e} for s, g, v, e in rows], list(_STAMPED_TYPES))
+    for key, epoch in deletes:
+        delta.deletes([key], epoch=epoch)
+    return write_delta_file(tmp_path, delta, write)
+
+
+def test_a_late_upsert_older_than_a_delete_folded_in_one_fold_stays_deleted(tmp_path: Path) -> None:
+    """Flips if the fold brings back a key deleted at 20 with a later file's upsert stamped 12: the fold's twin of the
+    copy's in-pass rule (L3's gone version at 20 is the key's newest; 2026-12-05, build-order step 6)."""
+    held = pa.Table.from_pylist([{"state": "VA", "geo_id": 1, "votes": 10, "epoch": 5}], schema=_STAMPED_SCHEMA)
+    deltas = [
+        read_delta_table(tmp_path / _stamped_file(tmp_path, "w2", deletes=[(("VA", 1), 20)])),
+        read_delta_table(tmp_path / _stamped_file(tmp_path, "w1", rows=[("VA", 1, 11, 12)])),
+    ]
+    assert fold_delta_tables(_KEY, held, deltas, _STAMPED_TYPES).to_pylist() == []
+
+
+_FOLDING = Folding(
+    name="results",
+    key=_KEY,
+    columns=tuple(_STAMPED_TYPES),
+    scope_column=None,
+    scope_prefix=None,
+    keep=None,
+    instants=frozenset(),
+)
+
+
+def _folded_part(tmp_path: Path, part: Any, files: Sequence[str]) -> list[tuple[int, int, int]]:
+    """one fold of the table's deltas ``files`` (in log order) over ``part``; the part's rows, (geo, votes, epoch)."""
+    shares = [("results", None, file, f"inc:{at + 2}", 1) for at, file in enumerate(files)]
+    new, _ = _fold_state(tmp_path, _FOLDING, None, part, shares)
+    rows = read_volume_file(tmp_path / new.file).to_pylist()
+    return sorted((row["geo_id"], row["votes"], row["epoch"]) for row in rows)
+
+
+def test_a_reset_older_by_stamp_than_a_delta_before_it_in_the_log_keeps_that_delta_s_newer_rows(tmp_path: Path) -> None:
+    """Flips if the fold's reset shortcut (``cleared_at``: every delta before the last reset dropped, the part never
+    read) drops a row L3 keeps: here the reset is stamped 20 and a delta before it in the log holds a row at 25, so the
+    reset's record was appended late. L3's reset marker hides only rows older than 20. The shortcut is sound only when
+    the reset's stamp is above every row, delete and clear of each delta before it; otherwise every delta and the part
+    are folded and the reset's clear filters them by epoch: the part's row at 26 and the delta's at 25 stay, the rows
+    below 20 go (2026-12-05)."""
+    part = write_full_part(
+        tmp_path,
+        "results",
+        None,
+        pa.Table.from_pylist(
+            [
+                {"state": "VA", "geo_id": 1, "votes": 1, "epoch": 26},
+                {"state": "VA", "geo_id": 9, "votes": 9, "epoch": 3},
+            ],
+            schema=_STAMPED_SCHEMA,
+        ),
+        "inc:1",
+        key=_KEY,
+    )
+    before = _stamped_file(tmp_path, "d1", rows=[("VA", 2, 2, 25), ("VA", 4, 4, 8)])
+    reset = _stamped_file(tmp_path, "r1", reset=20, rows=[("VA", 3, 3, 21)])
+    assert _folded_part(tmp_path, part, [before, reset]) == [(1, 1, 26), (2, 2, 25), (3, 3, 21)]
+
+
+def test_a_reset_newer_by_stamp_than_every_delta_before_it_is_folded_from_its_own_file_alone(tmp_path: Path) -> None:
+    """Flips if a reset whose stamp is above every row, delete and clear of each delta before it in the log stops being
+    folded from its own rows alone (the part read, the deltas before it applied): the shortcut stays for it (study of
+    unknown keys, 2026-12-02, cause 2). The part here names a file that is not there: reading it would raise."""
+    missing = FullPart(scope=None, file="results/not-there.arrow", version="inc:1", rows=5)
+    before = _stamped_file(tmp_path, "d1", rows=[("VA", 2, 2, 25)], deletes=[(("VA", 7), 29)])
+    reset = _stamped_file(tmp_path, "r1", reset=30, rows=[("VA", 3, 3, 31)])
+    assert _folded_part(tmp_path, missing, [before, reset]) == [(3, 3, 31)]
+    # a delete before it stamped above the reset: no longer sound, so the part is read (here: it is not there)
+    newer_delete = _stamped_file(tmp_path, "d2", rows=[("VA", 2, 2, 25)], deletes=[(("VA", 7), 35)])
+    with pytest.raises(FileNotFoundError):
+        _folded_part(tmp_path, missing, [newer_delete, reset])
 
 
 #: a night-size part: a million rows of one state
