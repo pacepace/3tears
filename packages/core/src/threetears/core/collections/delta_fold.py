@@ -2383,7 +2383,7 @@ class DeltaFolds:
 
     async def _advance_quiet(self) -> None:
         """move each quiet table's full to the epoch log's head, and owe a recovery for each whose full the log's
-        retention passed (decision 28's, by key). Never raises but on cancellation: a failure is logged and counted,
+        retention passed or is of another incarnation than the log's (decision 28's, by key). Never raises but on cancellation: a failure is logged and counted,
         and the next round or quiet pass tries again.
 
         WHY (Pace, 2026-11-28, option A): a full's version is where a copy loading it walks the log from. A table
@@ -2426,7 +2426,7 @@ class DeltaFolds:
         judged = tuple(name for name in judged if name not in self._fresh and name not in self._recover)
         busy = tuple(name for name in judged if self._unfolded_or_in_flight(name))
         try:
-            outcome, manifest, moved, aged, stale = await self._workers.run(
+            outcome, manifest, moved, aged, stale, renewed = await self._workers.run(
                 quiet_round,
                 str(self.root),
                 term,
@@ -2457,6 +2457,14 @@ class DeltaFolds:
         for name in aged:
             self._owe_recovery(
                 name, "log_lost", detail="the log's retention passed the full's floor: aged out, so recovered by key"
+            )
+        for name in renewed:
+            # owed here, run by the same rounds loop right after this pass (_owe_recovery sets the recheck): by key
+            # from the table's unfolded delta files, as the writer's start recovers it (_relearn), never read whole
+            self._owe_recovery(
+                name,
+                "new_incarnation",
+                detail=f"a quiet table's full is of another incarnation than the log's ({state.incarnation})",
             )
         self._refold_stale(stale)
         if moved:
@@ -5097,10 +5105,11 @@ def recovery_round(
 
 def _quiet_entry(
     entry: FullTable, incarnation: str, first_seq: int, last_seq: int, newest: int
-) -> FullTable | Literal["aged_out"] | None:
+) -> FullTable | Literal["aged_out", "renewed"] | None:
     """a table's entry moved to the log's head when the log vouches nothing of it changed since its oldest version;
-    ``"aged_out"`` when the log's retention passed that version (nobody can say); None when it stays as it is (an
-    epoch of it after its floor, folded as usual; the head no further; another incarnation, the start's recovery).
+    ``"aged_out"`` when the log's retention passed that version (nobody can say); ``"renewed"`` when the full is of
+    another incarnation than the log (the log was replaced: recovered by key, as the writer's start does); None when it
+    stays as it is (an epoch of it after its floor, folded as usual; the head no further).
 
     :param entry: the table's entry in the current full
     :ptype entry: FullTable
@@ -5112,9 +5121,16 @@ def _quiet_entry(
     :ptype last_seq: int
     :param newest: the sequence of the table's newest epoch, ``0`` for none
     :ptype newest: int
-    :return: the moved entry, ``"aged_out"``, or None
+    :return: the moved entry, ``"aged_out"``, ``"renewed"``, or None
     :rtype: FullTable | str | None
     """
+    held = split_generation_token(entry.version)
+    if held is not None and held[0] != incarnation:
+        # WHY: a running writer recovered a full of another incarnation only at its start (_relearn) or at a commit
+        # of the table (a round's renewed). A quiet table, no commit since the log was replaced, kept its old
+        # incarnation's full while the writer ran, and a copy that could not walk the new log waited for it without
+        # bound: its ask runs this pass (DeltaFolds.full_owed), which left the table as it was
+        return "renewed"
     seqs: list[int] = []
     for version in (entry.version, *(part.version for part in entry.parts)):
         parsed = split_generation_token(version)
@@ -5205,23 +5221,24 @@ def quiet_round(
         state those files reach is never asked (its part cannot be marked past them, :func:`_current_parts`), the
         others are; none asked when their states cannot be read
     :ptype outside: tuple
-    :return: ``(outcome, manifest, moved, aged, stale)``: ``"advanced"``, ``"quiet"``, ``"refold"``, ``"stale"`` or
-        ``"no_full"``;
+    :return: ``(outcome, manifest, moved, aged, stale, renewed)``: ``"advanced"``, ``"quiet"``, ``"refold"``,
+        ``"stale"`` or ``"no_full"``;
         the manifest published (or the current one); the tables moved; the tables whose full the log aged past; each
         table not moved whose parts are in the older half of the log's window, with those parts' states
-        (:func:`_stale_scopes`)
+        (:func:`_stale_scopes`); the tables whose full is of another incarnation than the log's (owed a recovery by key)
     :rtype: tuple
     """
     base = Path(root)
     current = current_full_manifest(base)
     if current is None:
-        return ("no_full", "", (), (), ())
+        return ("no_full", "", (), (), (), ())
     if current.term > term:
-        return ("stale", current.name, (), (), ())
+        return ("stale", current.name, (), (), (), ())
     incarnation, first_seq, last_seq = log_state
     tables_now = dict(current.tables)
     moved: list[str] = []
     aged: list[str] = []
+    renewed: list[str] = []
     stale: list[tuple[str, tuple[str, ...]]] = []
     open_of = {plain[0]: (Folding.of(plain), files) for plain, files in outside}
     for name, seq in newest:
@@ -5231,6 +5248,8 @@ def quiet_round(
         judged = _quiet_entry(entry, incarnation, first_seq, last_seq, seq)
         if judged == "aged_out":
             aged.append(name)
+        elif judged == "renewed":
+            renewed.append(name)
         elif judged is not None and name not in busy:
             tables_now[name] = judged
             moved.append(name)
@@ -5243,14 +5262,14 @@ def quiet_round(
                 stale.append((name, scopes))
     if stale:
         # one manifest for the burst: the pass after the fold's round moves every table, these included
-        return ("refold", current.name, (), tuple(aged), tuple(stale))
+        return ("refold", current.name, (), tuple(aged), tuple(stale), tuple(renewed))
     if not moved:
-        return ("quiet", current.name, (), tuple(aged), ())
+        return ("quiet", current.name, (), tuple(aged), (), tuple(renewed))
     try:
         published = publish_full_manifest(base, term=term, tables=tables_now)
     except StaleTermError:
         later = current_full_manifest(base)
-        return ("stale", later.name if later is not None else "", (), tuple(aged), ())
+        return ("stale", later.name if later is not None else "", (), tuple(aged), (), tuple(renewed))
     for doomed in deletable_full_files(base, pinned=pinned):
         if not doomed.startswith(f"{_FULLS_MANIFESTS}/"):
             continue  # a part stays until a fold, rebuild or recovery publishes past it
@@ -5261,7 +5280,7 @@ def quiet_round(
                 "an old full manifest could not be deleted",
                 extra={"extra_data": {"file": doomed, "error": repr(error)}},
             )
-    return ("advanced", published.name, tuple(moved), tuple(aged), ())
+    return ("advanced", published.name, tuple(moved), tuple(aged), (), tuple(renewed))
 
 
 def _parts_of_rows(root: Path, table: Folding, rows: Any, token: str) -> tuple[FullPart, ...]:

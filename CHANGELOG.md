@@ -6,6 +6,16 @@ packages (bumped in lock-step).
 
 ## Unreleased
 
+### core: a running writer recovers a quiet table's full after its change log was replaced
+
+**Fixed:** after NATS lost the epoch change log, a running writer recovered a table's full only at its own start or
+at a commit of that table. A quiet table kept its lost log's full, and a copy that could not walk the new log waited
+for it without bound: its ask's quiet pass left the table alone. The quiet pass now owes such a table a recovery by
+key (`delta_fold_recoveries_total{why="new_incarnation"}`), run right after the pass: the keys of its unfolded delta
+files read from L3, none when nothing is unfolded. Never a whole read.
+
+**Consumers:** nothing to change.
+
 ### epoch: a reset frees its table's older records, and a full change log always takes one
 
 **Fixed:** a reset (a clear, a truncate, an upgrade's reset) stacked on its table's records, so a log filled by loads
