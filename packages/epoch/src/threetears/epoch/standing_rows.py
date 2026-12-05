@@ -140,8 +140,8 @@ def _found_sort_key(kind: str, key_types: tuple[str, ...]) -> Callable[[Any, Any
         else:
             made = lambda value, at, _entry: (value + offset) << width | at  # noqa: E731
     else:
-        whole = _sort_key((kind, *key_types))
-        made = lambda _value, _at, entry: whole(entry)  # noqa: E731
+        of_entry = _sort_key((kind, *key_types))
+        made = lambda _value, _at, entry: of_entry(entry)  # noqa: E731
     return made
 
 
