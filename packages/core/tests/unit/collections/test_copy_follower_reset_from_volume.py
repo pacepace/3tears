@@ -3460,3 +3460,85 @@ async def test_a_listed_file_gone_between_its_check_and_its_read_applies_nothing
     assert _counted(before) == {"lost_log": 1.0}, "not the recovery a file missing at the check makes"
     assert world.l3.statements[_RESET] == 0
     world.follower.stop()
+
+
+class _RecoversAnAgedRecord:
+    """the writer's side as a copy asks it for a file whose epoch's record the log no longer holds: it recovers the
+    table (``DeltaRecreator._recover``, decision 28) and answers ``recovering``; each ask recorded."""
+
+    def __init__(self) -> None:
+        self.asked: list[tuple[str, str]] = []
+        self.fulls: list[str] = []
+
+    async def __call__(self, table: str, file: str, epoch: str) -> str:
+        self.asked.append((file, epoch))
+        return "recovering"
+
+    async def full(self, table: str) -> str:
+        self.fulls.append(table)
+        return "recovering"
+
+
+async def test_a_listed_file_gone_after_its_keys_were_read_and_before_the_merge_waits_for_the_full_keeping_nothing_current(
+    _volume: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Flips if a listed file present when the catch-up from the list read its keys, then deleted before the copy's
+    merge reads its rows (a fold that deletes, in between), leaves any row of the catch-up applied (the files before
+    or after it), labels the table current while its rows were never merged, hangs on the file once the writer has
+    answered, or ends anywhere but the copy's typed wait for that file (``file_missing``) turned, on the writer's
+    answer, into the wait for its full, keeping what was heard and applying it over the full: ending equal to L3 with
+    one whole reload and nothing read from L3."""
+    writer = _RecoversAnAgedRecord()
+    world = _World(_volume, recreate=writer)
+    await world.started()
+    answers = _from_list_answers(monkeypatch, world)
+    before = _reloads()
+    labels = {"table": _RESET, "why": "file_missing"}
+    waits = REGISTRY.get_sample_value("copy_follower_delta_file_waits_total", labels) or 0.0
+    held = world.copy(_RESET)
+    tokens = [_wrote(world, [("VA", 1, 111)]), _wrote(world, [("IL", 2, 222)]), _wrote(world, [("VA", 3, 333)])]
+    _list(world, tokens)
+    gone = world.log.records[(_RESET, tokens[1])].delta_file
+    assert gone is not None
+    real = world.registry.catch_up_from_list
+
+    async def then_deleted(*args: Any, **kwargs: Any) -> ListCatchUp:
+        answer = await real(*args, **kwargs)
+        (_volume / gone).unlink()
+        return answer
+
+    monkeypatch.setattr(world.registry, "catch_up_from_list", then_deleted)
+    world.log.age_out(_RESET)
+    await world.follower.catch_up()
+    # the list caught the registry up; the merge found the file gone and the copy waits for it, applying nothing
+    assert [(a.reason, a.recover) for a in answers] == [(None, False)], answers
+    assert world.copy(_RESET) == held, "a file of the catch-up was applied while another of it was never merged"
+    stamp = world.follower.status().stamp
+    assert isinstance(stamp, PartialStamp) and {"state:VA", "state:IL"} <= stamp.held, stamp
+    for _ in range(500):
+        if _RESET in world.follower.status().waiting_for_full:
+            break
+        await asyncio.sleep(0.01)
+    status = world.follower.status()
+    assert writer.asked == [(gone, tokens[1])], writer.asked
+    assert (REGISTRY.get_sample_value("copy_follower_delta_file_waits_total", labels) or 0.0) - waits == 1
+    assert status.waiting_for_full[_RESET].startswith("file_lost"), status.waiting_for_full
+    assert world.copy(_RESET) == held
+    assert _counted(before) == {"lost_file": 1.0}, "not one whole reload"
+    # the writer's recovered full, at the head: the copy reloads from it and applies over it what it kept
+    publish_full_manifest(
+        _volume,
+        term=2,
+        tables={
+            _RESET: _entry(_volume, _RESET, world.l3.held(_RESET), tokens[-1]),
+            _OTHER: _entry(_volume, _OTHER, world.l3.held(_OTHER), f"inc:{world.log.count[_OTHER]}"),
+        },
+    )
+    await world.reloaded(_RESET)
+    world.write(_RESET, [("IL", 3, 444)])
+    assert await world.follower.catch_up()
+    assert world.same()
+    assert not world.follower.status().waiting_for_file
+    assert _counted(before) == {"lost_file": 1.0}, "more than one whole reload"
+    assert world.l3.statements[_RESET] == 0
+    world.follower.stop()
