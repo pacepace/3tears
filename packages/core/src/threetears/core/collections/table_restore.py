@@ -67,14 +67,21 @@ from __future__ import annotations
 import json
 from collections.abc import AsyncIterator, Sequence
 from dataclasses import dataclass
+from datetime import UTC, datetime, timedelta
 from itertools import groupby
 from operator import itemgetter
 from typing import TYPE_CHECKING, Any, Final
 
 from threetears.core.collections.noted_change import NotedChange
-from threetears.core.collections.epoch_change import RESET_REASON, keyed_record_form
+from threetears.core.collections.epoch_change import RESET_REASON, epoch_change_body, keyed_record_form
 from threetears.core.collections.scope_epochs import changed_scopes
-from threetears.core.ddl.row_epoch import EPOCH_COLUMN, RESTORE_DECLARATION_MARK, invalidation_columns_of
+from threetears.core.ddl.row_epoch import (
+    _CLOCK_SKEW_MS,
+    EPOCH_COLUMN,
+    RESTORE_DECLARATION_MARK,
+    epoch_wall_ms,
+    invalidation_columns_of,
+)
 from threetears.core.ddl.run_markers import RUN_MARKERS_TABLE, TABLE_RESET_SCOPE
 from threetears.core.ddl.tenant_moves import key_text_sql
 from threetears.core.keyed import AnyOf, Fragment, Selected, Sort, copy_keyed, keyset_page, keyset_rows
@@ -507,9 +514,71 @@ async def _bucket_moves(pool: Any, table: StampedTable, bucket: int, floor: int)
     )
 
 
+def _whole_tenant(table: RestoredTable) -> str | None:
+    """the tenant a change of all of ``table`` is heard under: its schema's, or ``_all`` (``None``) for a column tenancy
+    (every tenant's) and an undeclared one.
+
+    :param table: the table
+    :ptype table: RestoredTable
+    :return: the tenant token
+    :rtype: str | None
+    """
+    return schema_tenant(table.schema) if table.tenancy.kind == "schema" else None
+
+
+async def _newest_reset(pool: Any, table: RestoredTable, floor: int, ceiling: int | None = None) -> int | None:
+    """the epoch of ``table``'s NEWEST reset marker at ``floor`` or later (to ``ceiling``, when named), read by the
+    run-marker table's key ``(table_name, scope)`` backwards: one row. The newest, because a reset voids every version
+    and every older reset before it (design-change-log-stays-under-its-bound.md 3), so a restore reads the table's
+    changes from it, never from an older one.
+
+    :param pool: the keeper's L3 pool
+    :ptype pool: Any
+    :param table: the table
+    :ptype table: RestoredTable
+    :param floor: the lowest epoch read
+    :ptype floor: int
+    :param ceiling: the highest epoch read; ``None`` for every one from ``floor`` on (a restore's)
+    :ptype ceiling: int | None
+    :return: the epoch, or ``None`` when the range holds no reset
+    :rtype: int | None
+    """
+    if not table.run_markers:
+        return None
+    bounds = [Fragment('t."epoch" >= $1', (floor,))]
+    if ceiling is not None:
+        bounds.append(Fragment('t."epoch" <= $1', (ceiling,)))
+    # a reset's prefix is always empty (table_reset_marker_sql), so the key's range backwards is newest first
+    found = await keyset_page(
+        pool,
+        f"{table.schema}.{RUN_MARKERS_TABLE}",
+        columns=("prefix", "epoch"),
+        by={"table_name": table.table, "scope": TABLE_RESET_SCOPE},
+        order=[Sort("prefix", descending=True), Sort("epoch", cast="bigint", descending=True)],
+        limit=1,
+        where=bounds,
+    )
+    return int(found.rows[0]["epoch"]) if found.rows else None
+
+
+def _reset_change(table: RestoredTable, floor: int) -> NotedChange:
+    """``table`` reset: ONE whole-table change, a reset, under the table's tenant.
+
+    :param table: the table
+    :ptype table: RestoredTable
+    :param floor: X, named as the change's ``s_min``
+    :ptype floor: int
+    :return: the change
+    :rtype: NotedChange
+    """
+    return NotedChange(
+        table=table.table, tenant=_whole_tenant(table), whole_table=True, reason=RESET_REASON, s_min=floor
+    )
+
+
 async def table_resets(pool: Any, table: RestoredTable, floor: int, ceiling: int | None = None) -> list[NotedChange]:
-    """``table`` reset (emptied by a ``TRUNCATE``) at ``floor`` or later (to ``ceiling``, when named): its reset markers
-    (:func:`~threetears.core.ddl.run_markers.table_reset_marker_sql`), read by the run-marker table's key
+    """``table`` reset (emptied by a ``TRUNCATE``) at ``floor`` or later (to ``ceiling``, when named): its newest reset
+    marker (:func:`~threetears.core.ddl.run_markers.table_reset_marker_sql`), read by the run-marker table's key
     ``(table_name, scope)``, as ONE whole-table change, a reset, under the table's tenant (``_all`` for a column
     tenancy, whose every tenant it clears).
 
@@ -524,25 +593,9 @@ async def table_resets(pool: Any, table: RestoredTable, floor: int, ceiling: int
     :return: the change, or none
     :rtype: list[NotedChange]
     """
-    if not table.run_markers:
+    if await _newest_reset(pool, table, floor, ceiling) is None:
         return []
-    bounds = [Fragment('t."epoch" >= $1', (floor,))]
-    if ceiling is not None:
-        bounds.append(Fragment('t."epoch" <= $1', (ceiling,)))
-    # one reset in the range clears the table whole, so one row answers: the first of the key's range
-    found = await keyset_page(
-        pool,
-        f"{table.schema}.{RUN_MARKERS_TABLE}",
-        columns=("prefix", "epoch"),
-        by={"table_name": table.table, "scope": TABLE_RESET_SCOPE},
-        order=[Sort("prefix"), Sort("epoch", cast="bigint")],
-        limit=1,
-        where=bounds,
-    )
-    if not found.rows:
-        return []
-    tenant = schema_tenant(table.schema) if table.tenancy.kind == "schema" else None
-    return [NotedChange(table=table.table, tenant=tenant, whole_table=True, reason=RESET_REASON, s_min=floor)]
+    return [_reset_change(table, floor)]
 
 
 async def run_marker_changes(
@@ -740,3 +793,183 @@ class TableChanges:
                 yield NotedChange(table=name, tenant=tenant, bodies=tuple(body for *_, body in held), s_min=self._floor)
             if final:
                 return
+
+
+def _instant(epoch: int) -> datetime:
+    """the wall instant an epoch was stamped at, to the millisecond (a bracket's end, as ``noted_between`` names it).
+
+    :param epoch: the epoch
+    :ptype epoch: int
+    :return: the instant, UTC
+    :rtype: datetime
+    """
+    return datetime.fromtimestamp(epoch_wall_ms(epoch) / 1000, UTC)
+
+
+class _TableSummaries:
+    """what a restore appends of each table changed since X: ONE keys-unknown record a table, never its keys.
+
+    Why (design-change-log-stays-under-its-bound.md 4 and 9, owner 2026-12-05): naming every version's key put 37.09 MiB
+    of a 64 MiB log back at real size (420 records; ``lsf_projections`` alone 26.5 MiB) and the log later filled and
+    froze a load. One record a table bounds the restore's share by the number of tables, never by rows changed.
+
+    Per table, in this order: its NEWEST reset since X (the whole table, a reset), its runs deleted since then (their
+    prefixes, a reach no key list names), then, when anything was written since then, one record of keys unknown under
+    the table's tenant whose ``noted_between`` brackets it: from the instant of X (or of that reset) to the restore's
+    read time. A follower resolves the keys from the table's own epoch range (``epoch_keys_page``). No ``scopes``, no
+    file, no row key. Whether anything was written is read, never counted: a versioned table's changed scopes from its
+    scope epochs table's ``last_epoch`` index (:func:`changed_scopes`, a row a changed scope), a stamped table's every
+    bucket probed for one row stamped since (and every bucket's moves). No version is read.
+
+    :ivar tables: the tables a change was streamed of
+    :ivar scopes: the changed-scope reads made (one statement each)
+    :ivar buckets: the bucket probes made (one statement each, at most one row)
+    """
+
+    def __init__(
+        self, pool: Any, tables: Sequence[RestoredTable], floor: int, read_at: datetime, database: str | None
+    ) -> None:
+        """capture what the stream reads; no I/O.
+
+        :param pool: the keeper's L3 pool
+        :ptype pool: Any
+        :param tables: the versioned and stamped tables
+        :ptype tables: Sequence[RestoredTable]
+        :param floor: X
+        :ptype floor: int
+        :param read_at: the database's clock once the restoring log takes writes: every write after it is appended
+            there by its writer
+        :ptype read_at: datetime
+        :param database: the database the records name
+        :ptype database: str | None
+        """
+        self._pool = pool
+        self._tables = tuple(tables)
+        self._floor = floor
+        # S past the read: a writer's clock may run that far ahead of the database's, so a lost write stamped just
+        # before the loss is inside the bracket (_CLOCK_SKEW_MS, the margin X already holds below)
+        self._until = read_at + timedelta(milliseconds=_CLOCK_SKEW_MS)
+        self._database = database
+        self.tables = 0
+        self.scopes = 0
+        self.buckets = 0
+
+    def __aiter__(self) -> AsyncIterator[NotedChange]:
+        return self._stream()
+
+    def _unknown(self, table: RestoredTable, since: int) -> NotedChange:
+        """the one keys-unknown record of ``table`` written since ``since``.
+
+        :param table: the table
+        :ptype table: RestoredTable
+        :param since: X, or the table's newest reset since X
+        :ptype since: int
+        :return: the change, its one body prebuilt
+        :rtype: NotedChange
+        """
+        noted = (min(_instant(since), self._until), self._until)
+        body = epoch_change_body(
+            table.table, None, keys_unknown=True, noted_between=noted, database=self._database, s_min=self._floor
+        )
+        return NotedChange(table=table.table, tenant=_whole_tenant(table), bodies=(body,), s_min=self._floor)
+
+    async def _stream(self) -> AsyncIterator[NotedChange]:
+        # function-local: the scopes each epochs table names changed since X, read once even when tables share it
+        changed: dict[tuple[str, str], list[str]] = {}
+        for table in self._tables:
+            reset = await _newest_reset(self._pool, table, self._floor)
+            since = self._floor if reset is None else reset
+            if reset is not None:
+                yield _reset_change(table, self._floor)
+            if isinstance(table, StampedTable):
+                written = await self._stamped_written(table, since)
+            else:
+                values = await self._changed_values(table, since, changed)
+                for change in await run_marker_changes(self._pool, table, values, since):
+                    yield change
+                written = bool(values)
+            if written:
+                yield self._unknown(table, since)
+            if written or reset is not None:
+                self.tables += 1
+
+    async def _changed_values(
+        self, table: VersionedTable, since: int, changed: dict[tuple[str, str], list[str]]
+    ) -> list[str]:
+        """the scope values of ``table`` a stamped write touched at ``since`` or later.
+
+        :param table: the table
+        :ptype table: VersionedTable
+        :param since: X, or the table's newest reset
+        :ptype since: int
+        :param changed: the scopes read since X, by epochs table (this stream's own)
+        :ptype changed: dict[tuple[str, str], list[str]]
+        :return: the values
+        :rtype: list[str]
+        """
+        named = (table.schema, table.epochs)
+        if since != self._floor:
+            self.scopes += 1
+            scopes = await changed_scopes(self._pool, table.schema, table.epochs, since)
+        else:
+            if named not in changed:
+                self.scopes += 1
+                changed[named] = await changed_scopes(self._pool, table.schema, table.epochs, since)
+            scopes = changed[named]
+        prefix = table.scope_prefix
+        return [scope[len(prefix) :] for scope in scopes if scope.startswith(prefix)]
+
+    async def _stamped_written(self, table: StampedTable, since: int) -> bool:
+        """whether any row of the stamped ``table`` was stamped (or moved) at ``since`` or later: every bucket's range
+        probed, one row each, and every bucket's moves for a table a write moves. A fixed count a table (its buckets,
+        twice for a moveable one), whatever was written, so the restore's statements never vary with the rows.
+
+        :param table: the table
+        :ptype table: StampedTable
+        :param since: X, or the table's newest reset
+        :ptype since: int
+        :return: whether one was
+        :rtype: bool
+        """
+        written = False
+        for bucket in range(table.buckets):
+            # the bucket's rows, a gone row (a delete) among them: one range of the (bucket, epoch) index
+            found = await self._probe(table.relation, {table.bucket: bucket}, EPOCH_COLUMN, since, with_gone=True)
+            written = written or found
+        for bucket in range(table.buckets if table.moved_columns else 0):
+            # the bucket's moves: one range of the moves table's key (table_name, scope, epoch)
+            by = {"table_name": table.table, "scope": str(bucket)}
+            found = await self._probe(moves_relation(table), by, "epoch", since)
+            written = written or found
+        return written
+
+    async def _probe(
+        self, relation: str, by: dict[str, Any], epoch: str, since: int, *, with_gone: bool = False
+    ) -> bool:
+        """whether the range ``by`` names holds a row stamped at ``since`` or later: one statement, one row at most.
+
+        :param relation: the table, ``schema.table``
+        :ptype relation: str
+        :param by: the bound key prefix
+        :ptype by: dict[str, Any]
+        :param epoch: the epoch column the range is ordered by
+        :ptype epoch: str
+        :param since: the lowest epoch
+        :ptype since: int
+        :param with_gone: read the table as stored (a stamped table's gone rows too)
+        :ptype with_gone: bool
+        :return: whether one is
+        :rtype: bool
+        """
+        self.buckets += 1
+        found = await keyset_page(
+            self._pool,
+            relation,
+            columns=(epoch,),
+            by=by,
+            order=[Sort(epoch, cast="bigint")],
+            limit=1,
+            where=[Fragment(f't."{epoch}" >= $1', (since,))],
+            with_gone=with_gone,
+        )
+        return bool(found.rows)

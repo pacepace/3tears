@@ -33,9 +33,10 @@ where the broker holds none, and takes the one it finds otherwise.
 **Putting a lost log back.** When the log is absent and the keeper's newest mark names one, that log was lost. The
 keeper first declares a new log under a NEW incarnation, marked as being restored from the lost one and continuing
 nothing yet, so a write waiting for the log appends at once. Then it reads the tables' changes from the oldest mark of
-the lost log (the window's anchor: it vouches for every record the lost log held), appends them, and only then labels
-the log as continuing the lost one from that mark's position (``covered_from``). Until the label a follower of the lost
-log is behind (``replaced``), never carried over to a partial log. A restore interrupted before its label (a failed
+the lost log (the window's anchor: it vouches for every record the lost log held), appends them (one record a table
+changed, keys unknown, never its keys: :class:`~threetears.core.collections.table_restore._TableSummaries`), and only
+then labels the log as continuing the lost one from that mark's position (``covered_from``). Until the label a follower
+of the lost log is behind (``replaced``), never carried over to a partial log. A restore interrupted before its label (a failed
 append, a lost lease, a crash) is found by the next pass, whose newest mark still names the lost log, and done again in
 full into the same log, under fresh append ids. Once labelled, a follower whose mark is at or past ``covered_from``
 carries it to the new log's start and walks every record in it; an older one is behind (``record_lost``) until it
@@ -43,7 +44,7 @@ restarts. The keeper then marks the new log, and knows it.
 
 **A restore too big for the log.** Before it appends anything, the keeper sizes the tables' changes from the anchor
 against the restore budget (:data:`~threetears.core.collections.change_notes.RESTORE_BUDGET_RATIO` of the log's
-``max_bytes``, what it already holds included), read in the restore's worker and summed, never held. When they do not
+``max_bytes``, the restore's own bytes; a log truly full refuses the append itself), read as the restore reads them and summed, never held. When they do not
 fit, it puts back the newest part that does: the changes since a later mark (a binary search over the lost log's marks,
 each size one read), labelled from that mark's position. Followers older than it are behind; said at ERROR and counted
 (``threetears_change_notes_restore_truncated_total``). Only when not even the part after the newest mark fits is the
@@ -109,7 +110,6 @@ from threetears.nats.change_log import ChangeLogState
 from threetears.observe import contain, get_logger
 from threetears.observe.metrics import counter, gauge
 
-from threetears.core.change_note_fold import RestoreFolder
 from threetears.core.collections.change_notes import RESTORE_BUDGET_RATIO, NotedChange
 from threetears.core.collections.epoch_change import (
     LOG_ANCHOR_TABLE,
@@ -119,7 +119,12 @@ from threetears.core.collections.epoch_change import (
     quiet_pass_interval,
 )
 from threetears.core.collections.quiet_cleanup import held_window_floor
-from threetears.core.collections.table_restore import RestoredTable, StampedTable, TableChanges, restored_tables
+from threetears.core.collections.table_restore import (
+    RestoredTable,
+    StampedTable,
+    _TableSummaries,
+    restored_tables,
+)
 from threetears.core.coordination.lease import KVLease, LeaseUnavailable
 from threetears.core.ddl.ddl_lock import DdlLockPolicy, database_ddl_lock
 from threetears.core.ddl.epoch_catalog import refuse_moveable_without_moves, refuse_row_triggers
@@ -680,8 +685,7 @@ class LogKeeper:
             self._check_label(state)
             if known is not None and state.incarnation != known and known in (state.restoring, state.continues):
                 # a restore of the log this keeper last took: the owner put back its own database's tables only
-                async with RestoreFolder() as folder:
-                    result.put_back = await self._put_back(state, known, folder)
+                result.put_back = await self._put_back(state, known)
                 result.marked = await self._mark(await self._now(), force=True)
                 _KEEPER_LAST_PASS.set(time.time())
                 return result
@@ -693,9 +697,7 @@ class LogKeeper:
                 # the empty log's position; it names X of that mark
                 result.anchor = await self._anchor(restore_floor(int(read_at.timestamp() * 1000)))
             else:
-                # the restore's worker exits when it ends (RestoreFolder): a restore is rare, the worker 193 MiB
-                async with RestoreFolder() as folder:
-                    result.restored = await self._restore(known, folder)
+                result.restored = await self._restore(known)
                 if result.restored is not None:
                     result.marked = await self._mark(await self._now(), force=True)
             _KEEPER_LAST_PASS.set(time.time())
@@ -703,8 +705,7 @@ class LogKeeper:
         if self._keeps_log and state.restoring is not None and state.restoring == known and state.continues is None:
             # a restore of the keeper's lost log was declared and never labelled (a failed append, a lost lease, a
             # crash): it is finished, or done again, before anything else
-            async with RestoreFolder() as folder:
-                result.restored = await self._restore(known, folder, incarnation=state.incarnation)
+            result.restored = await self._restore(known, incarnation=state.incarnation)
             if result.restored is not None:
                 result.marked = await self._mark(await self._now(), force=True)
             _KEEPER_LAST_PASS.set(time.time())
@@ -1023,26 +1024,27 @@ class LogKeeper:
             for row in await self.marks_past(incarnation, None)
         ]
 
-    async def _size(self, tables: Sequence[RestoredTable], mark: _Mark, folder: RestoreFolder) -> int:
-        """the bytes the tables' changes since ``mark``'s X take in the log, by a generous estimate: read and folded in
-        the restore's worker as the restore reads them, summed a change at a time, never held.
+    async def _size(self, tables: Sequence[RestoredTable], mark: _Mark, read_at: datetime) -> int:
+        """the bytes the tables' changes since ``mark``'s X take in the log, by a generous estimate: one record a table
+        changed (or reset) at most, read as the restore reads them (:class:`~threetears.core.collections.table_restore.
+        _TableSummaries`), never a version.
 
         :param tables: the versioned and stamped tables
         :ptype tables: Sequence[RestoredTable]
         :param mark: the mark
         :ptype mark: _Mark
-        :param folder: the restore's worker
-        :ptype folder: RestoreFolder
+        :param read_at: the restore's read time, its records' bracket end
+        :ptype read_at: datetime
         :return: the estimate
         :rtype: int
         """
         total = 0
-        async for change in TableChanges(self._pool, tables, _x(mark), folder, self._database):
+        async for change in _TableSummaries(self._pool, tables, _x(mark), read_at, self._database):
             total += _bytes(change)
         return total
 
     async def _fitting(
-        self, tables: Sequence[RestoredTable], marks: Sequence[_Mark], budget: float | None, folder: RestoreFolder
+        self, tables: Sequence[RestoredTable], marks: Sequence[_Mark], budget: float | None, read_at: datetime
     ) -> _Mark | None:
         """the oldest mark whose changes since its X fit ``budget``: the oldest (the window's anchor, vouching for every
         record the lost log held) when they do, else a binary search over the later ones, each size one read (each is a
@@ -1054,32 +1056,34 @@ class LogKeeper:
         :ptype marks: Sequence[_Mark]
         :param budget: the bytes the restore may take; ``None`` unbounded
         :ptype budget: float | None
-        :param folder: the restore's worker
-        :ptype folder: RestoreFolder
+        :param read_at: the restore's read time
+        :ptype read_at: datetime
         :return: the mark; ``None`` when not even the newest one's part fits
         :rtype: _Mark | None
         """
-        if budget is None or not tables or await self._size(tables, marks[0], folder) <= budget:
+        if budget is None or not tables or await self._size(tables, marks[0], read_at) <= budget:
             return marks[0]
         low, high = 1, len(marks)
         while low < high:
             middle = (low + high) // 2
-            if await self._size(tables, marks[middle], folder) <= budget:
+            if await self._size(tables, marks[middle], read_at) <= budget:
                 high = middle
             else:
                 low = middle + 1
         return None if low == len(marks) else marks[low]
 
     async def _budget(self) -> float | None:
-        """the bytes a restore may still append: :data:`RESTORE_BUDGET_RATIO` of the log's bound, what it holds less.
+        """the bytes a restore may append: :data:`RESTORE_BUDGET_RATIO` of the log's bound, judged on the restore's own
+        bytes. What the log already holds is not subtracted: a restore is one small record a table changed, so refusing
+        it because writes landed meanwhile would only put every follower behind; a log truly full refuses the append.
 
         :return: the budget; ``None`` when the log is unbounded or absent
         :rtype: float | None
         """
         state = await self._log.log_state()
-        return None if state is None or not state.max_bytes else state.max_bytes * RESTORE_BUDGET_RATIO - state.bytes
+        return None if state is None or not state.max_bytes else state.max_bytes * RESTORE_BUDGET_RATIO
 
-    async def _restore(self, lost: str, folder: RestoreFolder, *, incarnation: str | None = None) -> str | None:
+    async def _restore(self, lost: str, *, incarnation: str | None = None) -> str | None:
         """put the lost log back from the tables' changes since its oldest mark, or the newest part that fits.
 
         In order: declare the new log first (so writers waiting for it append at once), then size and read the tables,
@@ -1088,8 +1092,6 @@ class LogKeeper:
 
         :param lost: the lost log's incarnation (the keeper's newest mark names it)
         :ptype lost: str
-        :param folder: the restore's worker, spawned here once the restore is this keeper's
-        :ptype folder: RestoreFolder
         :param incarnation: the restoring log to finish; ``None`` declares one
         :ptype incarnation: str | None
         :return: the new log's incarnation; ``None`` when a log was there and it was not this restore's, or the restore
@@ -1110,13 +1112,15 @@ class LogKeeper:
             # lost log's oldest mark, the lowest X the restore can read from, so the cleanup floor it gives while it is
             # the oldest record is never above a restored record's own s_min
             await self._anchor(_x(marks[0]) if marks else None)
-        folder.start()
         began = time.monotonic()
+        # after the declaration: every write from here on is appended to the restoring log by its own writer, so the
+        # restored records' bracket ends here
+        read_at = await self._now()
         tables = await restored_tables(self._pool)
         chosen: _Mark | None = None
         label: int | None = None
         appended = 0
-        changes: TableChanges | None = None
+        changes: _TableSummaries | None = None
         if not marks:
             _RESTORE_UNVOUCHED.inc()
             log.error(
@@ -1126,7 +1130,7 @@ class LogKeeper:
             )
             appended = await self._log.finish_restore((), incarnation=incarnation, lost=lost, covered_from=None)
         else:
-            chosen = await self._fitting(tables, marks, await self._budget(), folder)
+            chosen = await self._fitting(tables, marks, await self._budget(), read_at)
             if chosen is None:
                 _RESTORES_REFUSED.inc()
                 log.error(
@@ -1141,7 +1145,7 @@ class LogKeeper:
                 await self._mark(await self._now(), force=True)
                 return None
             label = chosen.seq
-            changes = TableChanges(self._pool, tables, _x(chosen), folder, self._database)
+            changes = _TableSummaries(self._pool, tables, _x(chosen), read_at, self._database)
             appended = await self._log.finish_restore(changes, incarnation=incarnation, lost=lost, covered_from=label)
             if chosen is not marks[0]:
                 _RESTORES_TRUNCATED.inc()
@@ -1174,8 +1178,8 @@ class LogKeeper:
                     "stamped_tables": sum(isinstance(table, StampedTable) for table in tables),
                     "versions_from_epoch": None if chosen is None else _x(chosen),
                     "tables": 0 if changes is None else changes.tables,
-                    "scope_reads": 0 if changes is None else changes.scopes,
-                    "bucket_reads": 0 if changes is None else changes.buckets,
+                    "changed_scope_reads": 0 if changes is None else changes.scopes,
+                    "bucket_probes": 0 if changes is None else changes.buckets,
                     "records": appended,
                     "seconds": round(time.monotonic() - began, 3),
                 }
@@ -1183,7 +1187,7 @@ class LogKeeper:
         )
         return incarnation
 
-    async def _put_back(self, state: ChangeLogState, lost: str, folder: RestoreFolder) -> str:
+    async def _put_back(self, state: ChangeLogState, lost: str) -> str:
         """a keeper beside the log's owner: append its own tables' changes into the restore of ``lost``.
 
         The owner declared the restore and labels it from its own database's tables (module docstring); this keeper puts
@@ -1195,19 +1199,18 @@ class LogKeeper:
         :ptype state: ChangeLogState
         :param lost: the lost log's incarnation, the one this keeper's newest mark names
         :ptype lost: str
-        :param folder: the restore's worker
-        :ptype folder: RestoreFolder
         :return: the restored log's incarnation
         :rtype: str
         :raises GenerationUnavailableError: when the log cannot be written; the next pass puts back again
         """
         incarnation = state.incarnation
-        folder.start()
         began = time.monotonic()
+        # the restore is declared, so every write from here on is in the log: the put-back records' bracket ends here
+        read_at = await self._now()
         tables = await restored_tables(self._pool)
         marks = await self._marks_of(lost)
-        budget = None if not state.max_bytes else state.max_bytes * RESTORE_BUDGET_RATIO - state.bytes
-        chosen = await self._fitting(tables, marks, budget, folder) if marks and tables else None
+        budget = None if not state.max_bytes else state.max_bytes * RESTORE_BUDGET_RATIO
+        chosen = await self._fitting(tables, marks, budget, read_at) if marks and tables else None
         appended = 0
         if tables and chosen is None:
             _PUT_BACK_SHORT.labels(reason="too_large").inc()
@@ -1218,7 +1221,7 @@ class LogKeeper:
                 extra={"extra_data": {"lost": lost, "restored": incarnation, "marks": len(marks), "budget": budget}},
             )
         elif chosen is not None:
-            changes = TableChanges(self._pool, tables, _x(chosen), folder, self._database)
+            changes = _TableSummaries(self._pool, tables, _x(chosen), read_at, self._database)
             appended = await self._log.put_back(changes, incarnation=incarnation, lost=lost)
         _PUT_BACKS.inc()
         log.warning(

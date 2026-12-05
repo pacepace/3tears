@@ -55,7 +55,7 @@ from threetears.core.config import DefaultCoreConfig
 from threetears.core.ddl.tenant_moves import TENANT_MOVES_TABLE, moved_epoch_column, moved_from_column
 from threetears.core.entities.base import BaseEntity
 from threetears.core.eviction import Declared, Policy
-from threetears.core.tenancy import TENANT_BY_SCHEMA, tenant_column, value_tenant
+from threetears.core.tenancy import TENANT_BY_SCHEMA, schema_tenant, tenant_column, value_tenant
 from threetears.core.testing.kv import FakeNatsClient
 from threetears.enforcement.no_whole_reads.schema import collect_schema
 from threetears.enforcement.no_whole_reads.sql import Reader, judge_sql
@@ -66,6 +66,7 @@ from packages.core.tests.unit.collections.restore_pool import (
     declaration as _declaration,
     EPOCHS as _EPOCHS,
     lost_log as _lost_log,
+    paged_keys as _paged_keys,
     restored_records as _restored_records,
     RestorePool as _Pool,
     RESULTS as _RESULTS,
@@ -75,6 +76,7 @@ from packages.core.tests.unit.collections.restore_pool import (
     SCOPE as _SCOPE,
     STAMPED_TABLE as _STAMPED_TABLE,
     TABLE as _TABLE,
+    unknown_records as _unknown_records,
 )
 
 #: the restore read the (scope, epoch) index names as its purpose
@@ -97,12 +99,16 @@ def _versioned_reads(pool: _Pool) -> list[tuple[str, tuple[Any, ...]]]:
     return [(query, args) for query, args in pool.sent if f'"{_TABLE}"' in query]
 
 
-async def test_a_lost_log_is_rebuilt_from_the_versions_since_x_every_change_heard_by_key(tmp_path: Path) -> None:
+async def test_a_lost_log_is_rebuilt_from_the_versions_since_x_every_change_heard_through_its_bracket(
+    tmp_path: Path,
+) -> None:
     """Flips if a restore puts a versioned table's changes back from anything but its own versions (the ring holds no
-    note: it carries none), misses a keyed version, a gone marker or a run marker stamped at
-    X or later, reads a scope no stamped write touched since X, names no ``s_min`` on a record, or reads the table by
-    anything but its scope and the epoch floor (the statement spy, and the no-whole-reads rule's judgement)."""
-    _bus, source, lost = await _lost_log()
+    note: it carries none), writes it anything but one keys-unknown record under its tenant whose bracket a follower
+    pages back to every keyed version and gone marker stamped at X or later, misses a run marker stamped at X or later,
+    reads a version itself, reads a scope no stamped write touched since X, names no ``s_min`` on a record, or the
+    bracket's page reads the table by anything but its scope and the epoch range (the statement spy, and the
+    no-whole-reads rule's judgement)."""
+    bus, source, lost = await _lost_log()
     now = datetime.now(UTC)
     mark_at = now - timedelta(minutes=1)
     floor = restore_floor(int(mark_at.timestamp() * 1000))
@@ -130,19 +136,23 @@ async def test_a_lost_log_is_rebuilt_from_the_versions_since_x_every_change_hear
     assert state is not None and state.continues == lost, state
     assert state.covered_from == 0, "the lost log's oldest mark vouches for every record after it"
     records = [record for record in await _restored_records(source) if record.table == _TABLE]
-    keyed = sorted(tuple(row.ids) for record in records for row in record.rows)
-    assert keyed == [("CA", "r1", "ann"), ("CA", "r1", "bob")], "every version and gone marker since X, by key"
+    assert _versioned_reads(pool) == [], "the restore reads no version: the scope epochs say the table changed"
+    [(tenant, unknown)] = await _unknown_records(bus, source, _TABLE)
+    assert tenant == schema_tenant(_SCHEMA), "under the table's tenant"
+    assert unknown.scopes is None and unknown.delta_file is None and not unknown.rows, unknown
+    keyed = await _paged_keys(pool, _TABLE, tenant, unknown)
+    assert keyed == [("CA", "r1", "ann"), ("CA", "r1", "bob")], (
+        "every version and gone marker since X, from the bracket"
+    )
     [whole] = [record for record in records if record.whole_table]
     assert whole.prefixes == [{_SCOPE: "CA", "run_id": "run7"}], "the run deleted since X, as its prefix"
     assert {record.s_min for record in records} == {floor}, "every rebuilt record names the restore's floor"
 
     reads = _versioned_reads(pool)
-    assert len(reads) == 2 and reads[0] == reads[1], (
-        "one statement for the one scope touched since X: sized, then put back"
-    )
+    assert len(reads) == 1, "the bracket's page: one statement for the one scope touched since X"
     (query, args) = reads[0]
     assert f't."{_SCOPE}" = $1' in query and 't."epoch" >= $2' in query, query
-    assert args == ("CA", floor), args
+    assert args[0] == "CA" and args[1] <= floor, args
     statement = re.sub(r"\$\d+", "$1", query.replace('"rpt".', "").replace("rpt.", ""))
     (tmp_path / "src").mkdir()
     ddl = "\n".join(
@@ -276,10 +286,11 @@ def test_a_versioned_table_declares_its_scope_epoch_index_and_its_restore_declar
 
 async def test_a_lost_log_is_rebuilt_from_a_stamped_table_s_rows_since_x_a_bucket_at_a_time(tmp_path: Path) -> None:
     """Flips if a restore does not put a stamped table's in-place changes back from its own rows (the ring holds no
-    note: it carries none), misses a row stamped at X or later in any bucket, reads one
-    stamped before X, names no ``s_min`` on a record, or reads the table by anything but one statement a bucket, each
-    binding its bucket and the epoch floor (the statement spy, and the no-whole-reads rule's judgement)."""
-    _bus, source, lost = await _lost_log()
+    note: it carries none) as one keys-unknown record under its tenant whose bracket a follower pages back to every row
+    stamped at X or later in any bucket and none stamped before X, names no ``s_min`` on a record, or reads the table
+    by anything but one statement a bucket, each binding its bucket and the epoch floor (the statement spy, and the
+    no-whole-reads rule's judgement)."""
+    bus, source, lost = await _lost_log()
     now = datetime.now(UTC)
     mark_at = now - timedelta(minutes=1)
     floor = restore_floor(int(mark_at.timestamp() * 1000))
@@ -298,11 +309,14 @@ async def test_a_lost_log_is_rebuilt_from_a_stamped_table_s_rows_since_x_a_bucke
     state = await source.log_state()
     assert state is not None and state.continues == lost and state.covered_from == 0, state
     records = [record for record in await _restored_records(source) if record.table == _STAMPED_TABLE]
-    keyed = sorted(tuple(row.ids) for record in records for row in record.rows)
+    restore_sent = list(pool.sent)
+    [(tenant, unknown)] = await _unknown_records(bus, source, _STAMPED_TABLE)
+    assert tenant == schema_tenant(_SCHEMA), "under the table's tenant"
+    keyed = await _paged_keys(pool, _STAMPED_TABLE, tenant, unknown)
     assert keyed == [(f"S{bucket:02d}", "new") for bucket in range(RESTORE_BUCKETS)], "every in-place change since X"
     assert records and {record.s_min for record in records} == {floor}, "every rebuilt record names the restore's floor"
 
-    reads = [(query, args) for query, args in pool.sent if f'"{_STAMPED_TABLE}"' in query]
+    reads = [(query, args) for query, args in restore_sent if f'"{_STAMPED_TABLE}"' in query]
     assert len(reads) == 2 * RESTORE_BUCKETS == 32, "one statement a bucket: sized, then put back"
     assert reads[:RESTORE_BUCKETS] == reads[RESTORE_BUCKETS:]
     assert sorted(args for _, args in reads[:RESTORE_BUCKETS]) == [(bucket, floor) for bucket in range(RESTORE_BUCKETS)]
@@ -371,8 +385,9 @@ async def test_a_dropped_log_is_put_back_from_the_tables_with_no_ring() -> None:
     state = await source.log_state()
     assert state is not None and state.incarnation == done.restored, state
     assert state.continues == started and state.covered_from == 0, state
-    records = [record for record in await _restored_records(source) if record.table == _TABLE]
-    assert sorted(tuple(row.ids) for record in records for row in record.rows) == [("CA", "r1", "ann")]
+    [(tenant, unknown)] = await _unknown_records(bus, source, _TABLE)
+    assert tenant == schema_tenant(_SCHEMA), "under the table's tenant"
+    assert await _paged_keys(pool, _TABLE, tenant, unknown) == [("CA", "r1", "ann")]
     ring = [query for query, _ in pool.sent if "threetears_change_notes_" in query or "change_note_ring" in query]
     assert ring == [], ring
     assert pool.marks[-1]["log_incarnation"] == done.restored, "the keeper took the restored log as its own"
@@ -424,7 +439,9 @@ async def test_a_keeper_beside_puts_its_own_tables_back_into_the_owner_s_restore
     state = await owner.log_state()
     assert state is not None and state.continues is None, "a keeper beside labels nothing: the owner does"
     records = [record for record in await _restored_records(owner) if record.table == _TABLE]
-    assert sorted(tuple(row.ids) for record in records for row in record.rows) == [("CA", "r1", "ann")]
+    [(tenant, unknown)] = await _unknown_records(bus, owner, _TABLE)
+    assert tenant == schema_tenant(_SCHEMA), "under the table's tenant"
+    assert await _paged_keys(pool, _TABLE, tenant, unknown) == [("CA", "r1", "ann")]
     assert {record.database for record in records} == {_RING}, "its records name its own database"
     assert pool.marks[-1]["log_incarnation"] == restored
     await owner.finish_restore((), incarnation=restored, lost=lost, covered_from=0)
@@ -450,10 +467,11 @@ _MOVING = TableSchema(
 )
 
 
-async def test_a_restore_reads_back_each_moved_row_for_the_tenant_it_left() -> None:
-    """Flips if a restore of a lost log reads a moveable stamped table's rows back only for their current tenant (the
-    tenant a row left since X keeps it), reads the moves other than by the moves table's key a bucket (the table, the
-    bucket, the epoch from X), or reads a row whose move is older than X back for the tenant it left long ago."""
+async def test_a_restore_s_bracket_reads_back_each_moved_row_for_the_tenant_it_left() -> None:
+    """Flips if the record a restore of a lost log writes of a moveable stamped table pages back its rows only for their
+    current tenant (the tenant a row left since X keeps it), the restore reads the moves other than by the moves table's
+    key a bucket (the table, the bucket, the epoch from X), or the bracket reads a row whose move is older than X back
+    for the tenant it left long ago."""
     bus, source, lost = await _lost_log()
     now = datetime.now(UTC)
     mark_at = now - timedelta(minutes=1)
@@ -467,37 +485,60 @@ async def test_a_restore_reads_back_each_moved_row_for_the_tenant_it_left() -> N
         ("never-moved", 7, floor + 30, _JOINED, None, None),
     ]
 
-    async def copy_from_query(query: str, *args: Any, output: Any, **_: Any) -> str:
-        pool.sent.append((query, args))
+    restored_fetch = pool.fetch
+
+    async def fetch(query: str, *args: Any) -> list[Any]:
         moves = TENANT_MOVES_TABLE in query
+        if not moves and f'"{_MOVING_TABLE}"' not in query:
+            return await restored_fetch(query, *args)
+        pool.sent.append((query, args))
+        bounds = [arg for arg in args if isinstance(arg, int) and arg > 1 << 40]
+        low, high = bounds[0], bounds[1] if len(bounds) > 1 else None
         # a bucket read binds the bucket; a moves read the table, then the bucket as its scope's text
         bucket = int(args[1]) if moves else next(arg for arg in args if isinstance(arg, int) and arg < RESTORE_BUCKETS)
+        # a follower's page binds the tenant it asks for, last
+        asked = args[-1] if isinstance(args[-1], str) and args[-1] not in (_MOVING_TABLE, str(bucket)) else None
+        found: list[dict[str, Any]] = []
         for key, held, epoch, tenant, left, moved_at in rows:
+            at: int | None = epoch
             named: str | None = tenant
             if moves:
                 # the moves table holds a row a move, at the move's epoch
-                if held != bucket or moved_at is None or moved_at < floor:
-                    continue
-                named = left
-            elif held != bucket or epoch < floor:
+                at, named = moved_at, left
+            if held != bucket or at is None or at < low or (high is not None and at > high) or named is None:
                 continue
-            held_by = None if named is None else value_tenant(named)
-            fields = (json.dumps(_MOVING_TABLE), json.dumps(held_by), json.dumps([key]))
-            await output((",".join('"' + field.replace('"', '""') + '"' for field in fields) + ",\n").encode())
-        return "COPY"
+            token = value_tenant(named)
+            if asked is not None and token != asked:
+                continue
+            if moves:
+                found.append(
+                    {
+                        "epoch": at,
+                        "keys": json.dumps([key]),
+                        "_tenant": token,
+                        "columns": json.dumps({"customer_id": named}),
+                    }
+                )
+            else:
+                found.append({"epoch": at, "id": key, "_key_text_0": key, "_tenant": token, "_column_text_0": named})
+        return sorted(found, key=lambda row: (row["epoch"], str(row.get("id", row.get("keys")))))
 
-    pool.copy_from_query = copy_from_query  # type: ignore[method-assign]
+    pool.fetch = fetch  # type: ignore[method-assign]
     keeper = _keeper(pool, source)
 
     done = await keeper.run_pass()
 
     assert done.restored is not None
-    records = [record for record in await _restored_records(source) if record.table == _MOVING_TABLE]
-    # each record's tenant is the key it went under: the log's entries, by their sequence (the token's last part)
-    entries = await bus.change_log(EPOCH_CHANGES_BUCKET).records_after(f"*.{_MOVING_TABLE}.e", 0, 1000)
-    tenants = {entry.seq: entry.key.split(".", 1)[0] for entry in entries}
+    restore_sent = list(pool.sent)
+    # the one record goes under _all, a column tenancy's every tenant: each tenant's follower pages its own rows
+    [(tenant, unknown)] = await _unknown_records(bus, source, _MOVING_TABLE)
+    assert tenant == "_all", tenant
     heard = sorted(
-        (tenants[int(record.token.rpartition(":")[2])], row.ids[0]) for record in records for row in record.rows
+        [
+            (asked, keys[0])
+            for asked in (value_tenant(_JOINED), value_tenant(_LEFT))
+            for keys in await _paged_keys(pool, _MOVING_TABLE, asked, unknown)
+        ]
     )
     assert heard == sorted(
         [
@@ -507,8 +548,8 @@ async def test_a_restore_reads_back_each_moved_row_for_the_tenant_it_left() -> N
             (value_tenant(_JOINED), "never-moved"),
         ]
     ), heard
-    moves = [(query, args) for query, args in pool.sent if TENANT_MOVES_TABLE in query]
-    plain = [query for query, _ in pool.sent if f'"{_MOVING_TABLE}"' in query]
+    moves = [(query, args) for query, args in restore_sent if TENANT_MOVES_TABLE in query]
+    plain = [query for query, _ in restore_sent if f'"{_MOVING_TABLE}"' in query]
     # the keeper reads the tables once to size the restore and once to restore: a moves read beside each bucket read
     assert plain and len(moves) == len(plain) and len(moves) % RESTORE_BUCKETS == 0, "one moves read a bucket"
     for query, args in moves:
