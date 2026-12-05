@@ -25,7 +25,6 @@ from unittest.mock import MagicMock
 
 import pytest
 import sqlalchemy as sa
-
 from threetears.core.backends.sql import SqlL3Backend
 from threetears.core.collections.epoch_change import ChangedRow
 from threetears.core.collections.generation import advance_for_write
@@ -42,6 +41,7 @@ from threetears.core.collections.schema_backed import (
     stamped_values,
 )
 from threetears.core.collections.scope_epochs import scope_epochs_schema
+from threetears.core.config import DefaultCoreConfig
 from threetears.core.ddl.row_epoch import (
     BUCKET_COLUMN,
     EPOCH_COLUMN,
@@ -51,7 +51,6 @@ from threetears.core.ddl.row_epoch import (
     cleanup_floor,
     restore_floor,
 )
-from threetears.core.config import DefaultCoreConfig
 from threetears.core.ddl.tenant_moves import TENANT_MOVES_TABLE, moved_epoch_column, moved_from_column
 from threetears.core.entities.base import BaseEntity
 from threetears.core.eviction import Declared, Policy
@@ -63,19 +62,45 @@ from threetears.epoch import EPOCH_CHANGES_BUCKET, EpochGenerationReader, EpochG
 from threetears.nats import set_default_namespace
 
 from packages.core.tests.unit.collections.restore_pool import (
-    declaration as _declaration,
     EPOCHS as _EPOCHS,
-    lost_log as _lost_log,
-    paged_keys as _paged_keys,
-    restored_records as _restored_records,
-    RestorePool as _Pool,
+)
+from packages.core.tests.unit.collections.restore_pool import (
     RESULTS as _RESULTS,
+)
+from packages.core.tests.unit.collections.restore_pool import (
     RING as _RING,
+)
+from packages.core.tests.unit.collections.restore_pool import (
     RUNS as _RUNS,
+)
+from packages.core.tests.unit.collections.restore_pool import (
     SCHEMA as _SCHEMA,
+)
+from packages.core.tests.unit.collections.restore_pool import (
     SCOPE as _SCOPE,
+)
+from packages.core.tests.unit.collections.restore_pool import (
     STAMPED_TABLE as _STAMPED_TABLE,
+)
+from packages.core.tests.unit.collections.restore_pool import (
     TABLE as _TABLE,
+)
+from packages.core.tests.unit.collections.restore_pool import (
+    RestorePool as _Pool,
+)
+from packages.core.tests.unit.collections.restore_pool import (
+    declaration as _declaration,
+)
+from packages.core.tests.unit.collections.restore_pool import (
+    lost_log as _lost_log,
+)
+from packages.core.tests.unit.collections.restore_pool import (
+    paged_keys as _paged_keys,
+)
+from packages.core.tests.unit.collections.restore_pool import (
+    restored_records as _restored_records,
+)
+from packages.core.tests.unit.collections.restore_pool import (
     unknown_records as _unknown_records,
 )
 
@@ -83,7 +108,7 @@ from packages.core.tests.unit.collections.restore_pool import (
 _READ = "packages/core/src/threetears/core/collections/epoch_reads.py::_range_page"
 
 #: the restore read the (bucket, epoch) index names as its purpose: its probe of each bucket
-_STAMPED_READ = "packages/core/src/threetears/core/collections/table_restore.py::_TableSummaries._probe"
+_STAMPED_READ = "packages/core/src/threetears/core/collections/table_restore.py::ChangedTableRecords._probe"
 
 
 @pytest.fixture(autouse=True)

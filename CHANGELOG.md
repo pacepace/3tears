@@ -9,17 +9,18 @@ packages (bumped in lock-step).
 ### core: a restore's record of a table says it is restored
 
 **Fixed:** the restore's one keys-unknown record a table did not name itself restored, so every pod still paged its
-bracket from L3 and copies read each key again. `_TableSummaries` now writes it with `restored=True`; the anchor, a
+bracket from L3 and copies read each key again. `ChangedTableRecords` now writes it with `restored=True`; the anchor, a
 reset and a run marker the restore writes stay their plain form. `epoch_change.keyed_record_form` is removed: the
 restore's worker that assembled records from it is gone and nothing else called it.
 
 ### core: the per-version restore and its Arrow fold are retired
 
-**Removed:** `table_restore.TableChanges` (and `_scope_versions`, `_bucket_rows`, `_bucket_moves`, their fold columns)
-and `threetears.core.change_note_fold` / `change_note_fold_job` (`RestoreFolder`, its worker): the restore writes one
-keys-unknown record a table (`_TableSummaries`) and nothing called them. The `(scope, epoch)` and `(bucket, epoch)`
+**Changed:** `table_restore.TableChanges` is replaced by `table_restore.ChangedTableRecords`, which yields one
+keys-unknown record a changed table instead of one record a version. **Removed:** `_scope_versions`, `_bucket_rows`,
+`_bucket_moves`, their fold columns, and `threetears.core.change_note_fold` / `change_note_fold_job` (`RestoreFolder`,
+its worker): nothing called them. The `(scope, epoch)` and `(bucket, epoch)`
 indexes stay: their purposes now name the reads that use them, `epoch_reads._range_page` (a follower resolving a
-keys-unknown record) and `_TableSummaries._probe`. `core.testing.stamped_tables.assert_restore_reads_every_bucket`
+keys-unknown record) and `ChangedTableRecords._probe`. `core.testing.stamped_tables.assert_restore_reads_every_bucket`
 keeps its surface and now holds the restore's bucket probes to one keyed statement a bucket. Tests that proved a shipped
 behaviour through the old stream (invalidation columns, resets, gone rows, tenant moves, the indexes' plans) now prove
 it through the restore's record and the epoch-range read.

@@ -25,9 +25,8 @@ from contextlib import asynccontextmanager
 from datetime import UTC, datetime
 from typing import Any
 
-from threetears.core.collections.table_restore import StampedTable, _TableSummaries, restored_tables
+from threetears.core.collections.table_restore import ChangedTableRecords, StampedTable, restored_tables
 from threetears.core.data.migrations.stamp_tables import StampingTable, bucket_statements, stamping_table_of
-from threetears.core.ddl.tenant_moves import TENANT_MOVES_TABLE
 from threetears.core.ddl.row_epoch import (
     BUCKET_COLUMN,
     EPOCH_COLUMN,
@@ -36,6 +35,7 @@ from threetears.core.ddl.row_epoch import (
     bucket_epoch_index_name,
     next_epoch,
 )
+from threetears.core.ddl.tenant_moves import TENANT_MOVES_TABLE
 
 __all__ = [
     "MigrationStore",
@@ -358,7 +358,7 @@ async def assert_restore_reads_every_bucket(schemas: Sequence[Any]) -> None:
     assert sorted(table.table for table in tables) == sorted(_bare(schema.name) for schema in schemas)
     assert all(isinstance(table, StampedTable) and table.buckets == RESTORE_BUCKETS for table in tables)
     floor = next_epoch()
-    changes = _TableSummaries(pool, tables, floor, datetime.now(UTC), None)
+    changes = ChangedTableRecords(pool, tables, floor, datetime.now(UTC), None)
     assert [change async for change in changes] == []
     moving = [table for table in tables if isinstance(table, StampedTable) and table.moved_columns]
     assert changes.buckets == RESTORE_BUCKETS * (len(tables) + len(moving))

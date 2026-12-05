@@ -8,7 +8,7 @@ logical clock stamp, so "what changed since epoch X" is answered by the table it
 (:func:`~threetears.core.ddl.row_epoch.restore_floor`).
 
 **One record a table, never its keys** (design-change-log-stays-under-its-bound.md 4 and 9, owner 2026-12-05). A
-restore that named every version's key put 37.09 MiB of a 64 MiB log back at real size. :class:`_TableSummaries`
+restore that named every version's key put 37.09 MiB of a 64 MiB log back at real size. :class:`ChangedTableRecords`
 appends, per table changed since X, its newest reset, its runs deleted since then, and one record of keys unknown whose
 ``noted_between`` brackets what was written; a follower resolves the keys from the table's own epoch range
 (:func:`~threetears.core.collections.epoch_reads.epoch_keys_page`, through the indexes below). No version is read.
@@ -50,8 +50,8 @@ from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from typing import Any, Final
 
-from threetears.core.collections.noted_change import NotedChange
 from threetears.core.collections.epoch_change import RESET_REASON, epoch_change_body
+from threetears.core.collections.noted_change import NotedChange
 from threetears.core.collections.scope_epochs import changed_scopes
 from threetears.core.ddl.row_epoch import (
     _CLOCK_SKEW_MS,
@@ -68,6 +68,7 @@ from threetears.core.tenancy import Tenancy, column_tenant_sql, schema_tenant, v
 from threetears.observe import get_logger
 
 __all__ = [
+    "ChangedTableRecords",
     "RestoredTable",
     "StampedTable",
     "VersionedTable",
@@ -503,7 +504,7 @@ def _instant(epoch: int) -> datetime:
     return datetime.fromtimestamp(epoch_wall_ms(epoch) / 1000, UTC)
 
 
-class _TableSummaries:
+class ChangedTableRecords:
     """what a restore appends of each table changed since X: ONE keys-unknown record a table, never its keys.
 
     Why (design-change-log-stays-under-its-bound.md 4 and 9, owner 2026-12-05): naming every version's key put 37.09 MiB

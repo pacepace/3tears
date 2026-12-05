@@ -13,9 +13,8 @@ from typing import Any
 from unittest.mock import MagicMock
 
 import pyarrow as pa
-from sqlalchemy import MetaData
 import pytest
-
+from sqlalchemy import MetaData
 from threetears.core.backends.protocol import ArrowWritePlan, LoadFile
 from threetears.core.backends.sql import SqlL3Backend
 from threetears.core.collections.caller_transaction import CallerTransaction
@@ -33,12 +32,12 @@ from threetears.core.collections.schema_backed import (
 )
 from threetears.core.config import DefaultCoreConfig
 from threetears.core.ddl.row_epoch import (
-    AppendOnlyWriteError,
-    bucket_epoch_index_name,
     EPOCH_COLUMN,
     ROW_STAMPED,
+    AppendOnlyWriteError,
     RowEpoch,
     UnstampedWriteError,
+    bucket_epoch_index_name,
     next_epoch,
     row_versions,
 )
@@ -142,7 +141,7 @@ def test_a_stamped_table_keeps_its_key_and_sets_the_epoch_on_each_write() -> Non
     [index] = schema.indexes
     assert (index.name, tuple(index.columns)) == ("runs_bucket_epoch", ("epoch_bucket", EPOCH_COLUMN))
     assert "packages/core/src/threetears/core/collections/epoch_reads.py::_range_page" in index.purpose
-    assert "packages/core/src/threetears/core/collections/table_restore.py::_TableSummaries._probe" in index.purpose
+    assert "packages/core/src/threetears/core/collections/table_restore.py::ChangedTableRecords._probe" in index.purpose
     assert schema.get_column("epoch_bucket") is None
 
 

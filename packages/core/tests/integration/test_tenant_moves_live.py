@@ -21,9 +21,9 @@ from typing import Any
 
 import asyncpg
 import pytest
-
 from threetears.core.backends.sql import SqlL3Backend
 from threetears.core.collections.asyncpg_init import init_connection
+from threetears.core.collections.epoch_reads import range_rows
 from threetears.core.collections.run_markers import RUN_MARKERS_SCHEMA
 from threetears.core.collections.schema_backed import (
     DATETIMETZ_TYPE,
@@ -32,8 +32,7 @@ from threetears.core.collections.schema_backed import (
     TableSchema,
     stamped_values,
 )
-from threetears.core.collections.epoch_reads import range_rows
-from threetears.core.collections.table_restore import _TableSummaries, restored_tables
+from threetears.core.collections.table_restore import ChangedTableRecords, restored_tables
 from threetears.core.collections.tenant_moves import TENANT_MOVES_SCHEMA, clear_moves
 from threetears.core.ddl.epoch_catalog import refuse_moveable_without_moves
 from threetears.core.ddl.row_epoch import EPOCH_COLUMN, ROW_STAMPED, next_epoch
@@ -145,7 +144,7 @@ async def test_an_upsert_that_moves_a_row_appends_each_move_and_a_restore_hears_
     ]
 
     tables = [table for table in await restored_tables(held.pool) if table.schema == held.schema]
-    changes = [change async for change in _TableSummaries(held.pool, tables, floor, datetime.now(UTC), None)]
+    changes = [change async for change in ChangedTableRecords(held.pool, tables, floor, datetime.now(UTC), None)]
     assert [change.table for change in changes if not change.whole_table] == [_TABLE], changes
     [table] = [table for table in tables if table.table == _TABLE]
     rows = [row async for page in range_rows(held.pool, table, floor, 1 << 62, page=100) for row in page]

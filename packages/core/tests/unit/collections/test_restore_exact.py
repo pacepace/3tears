@@ -28,14 +28,13 @@ from datetime import UTC, datetime, timedelta
 from typing import Any, Final
 
 import duckdb
-
 from threetears.core.backends.sql import SqlL3Backend
 from threetears.core.collections.epoch_change import RESET_REASON
 from threetears.core.collections.epoch_reads import epoch_keys_page, epoch_range, range_rows
 from threetears.core.collections.lost_writes import announce_window
 from threetears.core.collections.noted_change import NotedChange
 from threetears.core.collections.schema_backed import STRING_TYPE, Column, TableSchema
-from threetears.core.collections.table_restore import _TableSummaries, restored_tables
+from threetears.core.collections.table_restore import ChangedTableRecords, restored_tables
 from threetears.core.ddl.row_epoch import ROW_STAMPED, row_versions
 from threetears.core.ddl.run_markers import RUN_MARKERS_TABLE
 from threetears.core.ddl.tenant_moves import TENANT_MOVES_TABLE
@@ -228,7 +227,7 @@ class _Conn:
 async def _restored(db: _Db, floor: int) -> list[NotedChange]:
     """what a restore from X = ``floor`` appends: each table's resets, deleted runs and one keys-unknown record."""
     tables = await restored_tables(db)
-    return [change async for change in _TableSummaries(db, tables, floor, datetime.now(UTC), None)]
+    return [change async for change in ChangedTableRecords(db, tables, floor, datetime.now(UTC), None)]
 
 
 async def _records(

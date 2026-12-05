@@ -20,14 +20,13 @@ never heard the live broadcast.
 
 from __future__ import annotations
 
-from contextlib import asynccontextmanager
-from typing import Any
 from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
 from datetime import UTC, datetime
+from typing import Any
 from uuid import UUID, uuid4, uuid7
 
 from sqlalchemy import MetaData
-
 from threetears.agent.acl import (
     CallerAccessCache,
     CallerKey,
@@ -52,7 +51,7 @@ from threetears.core.collections import CacheInvalidationMessage, CollectionRegi
 from threetears.core.collections.base import NO_L2
 from threetears.core.collections.epoch_change import ChangedRow, EpochChange
 from threetears.core.collections.epoch_reads import range_rows
-from threetears.core.collections.table_restore import StampedTable, _TableSummaries, key_term, restored_tables
+from threetears.core.collections.table_restore import ChangedTableRecords, StampedTable, key_term, restored_tables
 from threetears.core.config import DefaultCoreConfig
 from threetears.core.ddl.row_epoch import next_epoch
 from threetears.core.ddl.tenant_moves import TENANT_MOVES_TABLE
@@ -308,7 +307,7 @@ async def _restored_rows(before: dict[str, Any], after: dict[str, Any]) -> list[
     [table] = await restored_tables(pool)
     assert isinstance(table, StampedTable), table
     floor = next_epoch()
-    assert [change async for change in _TableSummaries(pool, [table], floor, datetime.now(UTC), None)] == []
+    assert [change async for change in ChangedTableRecords(pool, [table], floor, datetime.now(UTC), None)] == []
     pool.sent.clear()
     assert [rows async for rows in range_rows(pool, table, floor, 1 << 62, page=10)] == []
     reads = [query for query, _ in pool.sent if '"namespaces" AS t ' in query]

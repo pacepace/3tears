@@ -27,14 +27,13 @@ from datetime import UTC, datetime, timedelta
 from typing import Any, Final, cast
 
 import duckdb
-
 from threetears.core.collections.cleanup_progress import CLEANUP_PROGRESS_TABLE
 from threetears.core.collections.epoch_reads import epoch_keys_page, epoch_range, range_rows
 from threetears.core.collections.noted_change import NotedChange
 from threetears.core.collections.quiet_cleanup import LoadGate, QuietCleanup
 from threetears.core.collections.schema_backed import STRING_TYPE, Column, TableSchema
 from threetears.core.collections.scope_epochs import WHOLE, EpochSnapshot, ScopeEpochs
-from threetears.core.collections.table_restore import _TableSummaries, restored_tables
+from threetears.core.collections.table_restore import ChangedTableRecords, restored_tables
 from threetears.core.ddl.row_epoch import RESTORE_BUCKETS, ROW_STAMPED
 from threetears.core.ddl.run_markers import RUN_MARKERS_TABLE
 from threetears.core.ddl.tenant_moves import moved_assignments
@@ -171,7 +170,7 @@ class _Db:
 async def _summarised(db: _Db, floor: int) -> list[NotedChange]:
     """what a restore from X = ``floor`` appends: one keys-unknown record a table changed (a move is a change)."""
     tables = await restored_tables(db)
-    return [change async for change in _TableSummaries(db, tables, floor, datetime.now(UTC), None)]
+    return [change async for change in ChangedTableRecords(db, tables, floor, datetime.now(UTC), None)]
 
 
 async def _restored(db: _Db, floor: int) -> list[tuple[str | None, tuple[str, ...], dict[str, Any] | None]]:

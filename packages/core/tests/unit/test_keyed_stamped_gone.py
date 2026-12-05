@@ -26,13 +26,13 @@ from unittest.mock import MagicMock
 import duckdb
 import pyarrow as pa
 import pytest
-
 from threetears.core.backends import schema_sql
 from threetears.core.backends.protocol import L3Reader
 from threetears.core.backends.sql import SqlL3Backend
-from threetears.core.collections.schema_backed import BIGINT_TYPE, BOOL_TYPE, STRING_TYPE, Column, TableSchema
+from threetears.core.collections.complete_copy import read_l3_rows
 from threetears.core.collections.epoch_reads import range_rows
-from threetears.core.collections.table_restore import StampedTable, _TableSummaries
+from threetears.core.collections.schema_backed import BIGINT_TYPE, BOOL_TYPE, STRING_TYPE, Column, TableSchema
+from threetears.core.collections.table_restore import ChangedTableRecords, StampedTable
 from threetears.core.ddl.row_epoch import (
     BUCKET_COLUMN,
     EPOCH_COLUMN,
@@ -48,6 +48,8 @@ from threetears.core.keyed import (
     Fragment,
     Joined,
     KeyBatch,
+    Match,
+    Nearest,
     Sort,
     Sum,
     ThreadedDuckDB,
@@ -61,17 +63,16 @@ from threetears.core.keyed import (
     holds_any,
     keyset_page,
     keyset_rows,
-    Nearest,
     newest_read,
     read_by,
     read_by_joined,
+    read_keyed,
+    read_keyed_arrow,
     read_link_chain,
     read_live_rows,
     read_nearest,
     read_past_marks,
     read_reached,
-    read_keyed,
-    read_keyed_arrow,
     read_row,
     read_step,
     read_step_arrow,
@@ -80,12 +81,10 @@ from threetears.core.keyed import (
     semi,
     update_from,
     update_keyed,
-    Match,
 )
-from threetears.interfaces.keyed.writes import update_keyed_statements
-from threetears.core.collections.complete_copy import read_l3_rows
 from threetears.core.tenancy import Tenancy
 from threetears.core.testing.l1_tables import TEST_L1_TABLE
+from threetears.interfaces.keyed.writes import update_keyed_statements
 
 _TABLE = "sg_runs"
 _GONE_ONLY = "sg_gone_only"
@@ -259,7 +258,7 @@ async def test_a_delete_marks_the_row_gone_in_place_and_the_restore_hears_it(db:
         tenancy=Tenancy("undeclared"),
     )
     sent = len(reader.statements)
-    changes = [change async for change in _TableSummaries(reader, [table], 101, datetime.now(UTC), None)]
+    changes = [change async for change in ChangedTableRecords(reader, [table], 101, datetime.now(UTC), None)]
     assert [(change.table, change.tenant) for change in changes] == [(_TABLE, None)], changes
     # one read a bucket, and none names a live guard: they are the reads that see gone rows
     reads = reader.statements[sent:]

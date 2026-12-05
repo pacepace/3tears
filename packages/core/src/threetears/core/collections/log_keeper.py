@@ -34,7 +34,7 @@ where the broker holds none, and takes the one it finds otherwise.
 keeper first declares a new log under a NEW incarnation, marked as being restored from the lost one and continuing
 nothing yet, so a write waiting for the log appends at once. Then it reads the tables' changes from the oldest mark of
 the lost log (the window's anchor: it vouches for every record the lost log held), appends them (one record a table
-changed, keys unknown, never its keys: :class:`~threetears.core.collections.table_restore._TableSummaries`), and only
+changed, keys unknown, never its keys: :class:`~threetears.core.collections.table_restore.ChangedTableRecords`), and only
 then labels the log as continuing the lost one from that mark's position (``covered_from``). Until the label a follower
 of the lost log is behind (``replaced``), never carried over to a partial log. A restore interrupted before its label (a failed
 append, a lost lease, a crash) is found by the next pass, whose newest mark still names the lost log, and done again in
@@ -108,10 +108,6 @@ from dataclasses import dataclass, field
 from datetime import datetime, timedelta
 from typing import TYPE_CHECKING, Any, Final, Protocol, runtime_checkable
 
-from threetears.nats.change_log import ChangeLogState
-from threetears.observe import contain, get_logger
-from threetears.observe.metrics import counter, gauge
-
 from threetears.core.collections.change_notes import RESTORE_BUDGET_RATIO, NotedChange
 from threetears.core.collections.epoch_change import (
     LOG_ANCHOR_TABLE,
@@ -122,9 +118,9 @@ from threetears.core.collections.epoch_change import (
 )
 from threetears.core.collections.quiet_cleanup import held_window_floor
 from threetears.core.collections.table_restore import (
+    ChangedTableRecords,
     RestoredTable,
     StampedTable,
-    _TableSummaries,
     restored_tables,
 )
 from threetears.core.coordination.lease import KVLease, LeaseUnavailable
@@ -135,10 +131,13 @@ from threetears.core.ddl.keeper_marks import MARKS_TABLE, keeper_marks_ddl
 from threetears.core.ddl.row_epoch import epoch_wall_ms, restore_floor
 from threetears.core.ddl.session import ConnectionSession
 from threetears.core.declared import whole_read
-from threetears.core.keyed import Fragment, Sort, delete_before, keyset_page, keyset_rows
 from threetears.core.exceptions import GenerationUnavailableError
+from threetears.core.keyed import Fragment, Sort, delete_before, keyset_page, keyset_rows
 from threetears.core.sql_fragments import quote_identifier
 from threetears.core.tenancy import ALL_TENANTS
+from threetears.nats.change_log import ChangeLogState
+from threetears.observe import contain, get_logger
+from threetears.observe.metrics import counter, gauge
 
 if TYPE_CHECKING:
     from threetears.core.coordination.lease import HeldLease
@@ -1069,7 +1068,7 @@ class LogKeeper:
     async def _size(self, tables: Sequence[RestoredTable], mark: _Mark, read_at: datetime) -> int:
         """the bytes the tables' changes since ``mark``'s X take in the log, by a generous estimate: one record a table
         changed (or reset) at most, read as the restore reads them (:class:`~threetears.core.collections.table_restore.
-        _TableSummaries`), never a version.
+        ChangedTableRecords`), never a version.
 
         :param tables: the versioned and stamped tables
         :ptype tables: Sequence[RestoredTable]
@@ -1081,7 +1080,7 @@ class LogKeeper:
         :rtype: int
         """
         total = 0
-        async for change in _TableSummaries(self._pool, tables, _x(mark), read_at, self._database):
+        async for change in ChangedTableRecords(self._pool, tables, _x(mark), read_at, self._database):
             total += _bytes(change)
         return total
 
@@ -1173,7 +1172,7 @@ class LogKeeper:
         chosen: _Mark | None = None
         label: int | None = None
         appended = 0
-        changes: _TableSummaries | None = None
+        changes: ChangedTableRecords | None = None
         if not marks:
             _RESTORE_UNVOUCHED.inc()
             log.error(
@@ -1203,7 +1202,7 @@ class LogKeeper:
                 await self._mark(await self._now(), force=True)
                 return None
             label = chosen.seq
-            changes = _TableSummaries(self._pool, tables, _x(chosen), read_at, self._database)
+            changes = ChangedTableRecords(self._pool, tables, _x(chosen), read_at, self._database)
             appended = await self._log.finish_restore(changes, incarnation=incarnation, lost=lost, covered_from=label)
             if chosen is not marks[0]:
                 _RESTORES_TRUNCATED.inc()
@@ -1279,7 +1278,7 @@ class LogKeeper:
                 extra={"extra_data": {"lost": lost, "restored": incarnation, "marks": len(marks), "budget": budget}},
             )
         elif chosen is not None:
-            changes = _TableSummaries(self._pool, tables, _x(chosen), read_at, self._database)
+            changes = ChangedTableRecords(self._pool, tables, _x(chosen), read_at, self._database)
             appended = await self._log.put_back(changes, incarnation=incarnation, lost=lost)
         _PUT_BACKS.inc()
         log.warning(

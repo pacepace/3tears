@@ -32,12 +32,11 @@ CAS.
 
 from __future__ import annotations
 
-import re
-
 import asyncio
 import hashlib
 import inspect
 import json
+import re
 from collections.abc import AsyncIterator, Callable, Collection, Coroutine, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
@@ -51,85 +50,17 @@ from sqlalchemy import BigInteger, Boolean, DateTime, Integer, Numeric, Text
 from sqlalchemy import Enum as SAEnum
 from sqlalchemy.dialects import postgresql
 from sqlalchemy.dialects.postgresql import BYTEA, JSONB, TSVECTOR
+from sqlalchemy.dialects.postgresql import UUID as PgUUID
 from sqlalchemy.engine import Dialect
 from sqlalchemy.schema import CreateIndex, CreateTable
-from sqlalchemy.dialects.postgresql import UUID as PgUUID
 from sqlalchemy.sql import operators
 from sqlalchemy.sql.elements import TextClause, UnaryExpression
-
-from threetears.interfaces.keyed.keys import (
-    DeclaredIndex,
-    StampedTable,
-    TableKey,
-    not_null_predicate,
-    null_predicate,
-    register_partial_predicates,
-    register_stamped_table,
-    register_table_indexes,
-    register_table_keys,
-    register_versioned_table,
-    partial_predicate,
-    VersionedTable,
-)
-from threetears.interfaces.keyed.filters import Fragment
-from threetears.interfaces.keyed.rows import DeclaredScope, KeyColumn, KeyColumns
 from threetears.core.backends.arrow_copy import (
     arrow_python_columns,
     arrow_python_rows,
     with_constant_columns,
     with_time_filled,
     with_typed_constants,
-)
-from threetears.core.loop_turns import STEP_ITEMS, LoopTurns, emptied, stepped
-from threetears.core.backends.protocol import (
-    ANALYZE_AFTER_ROWS,
-    AnalyzingStore,
-    ArrowGoneMarkingStore,
-    ArrowWritingStore,
-    BulkDeletingStore,
-    ManyKeyReadingStore,
-    ReturningDeletingStore,
-    BulkDurableStore,
-    CopyingStore,
-    DurableStore,
-    GoneMarkingStore,
-    KeyLedReadingStore,
-    LoadAnswer,
-    LoadFile,
-    LoadingStore,
-    OrderedDurableStore,
-    PrefixDeletingStore,
-    TruncatingStore,
-    copy_bounds,
-    load_requests,
-    side_by_side_requests,
-)
-from threetears.core.backends.schema_sql import (
-    PGVECTOR_TYPES,
-    build_select_column_list,
-    bulk_update_columns,
-    coerce_row as _coerce_row_fn,
-    copy_writes,
-    decode_l2_value as _decode_l2_value,
-    decode_vector as _decode_vector,
-    encode_jsonb as encode_jsonb,
-    insert_columns_for_data,
-    key_array_type,
-    json_default as _json_default,
-    sql_cast,
-    upsert_set_columns,
-)
-from threetears.core.backends.sql import SqlL3Backend
-from threetears.core.cache.l1_lru import L1_EVICTION_INFO, declare_l1_table
-from threetears.core.eviction import Declared
-from threetears.core.collections.base import BaseCollection, EntityT
-from threetears.core.tenancy import TENANCY_UNDECLARED, Tenancy
-from threetears.core.collections.generation import WRITE_GENERATION_UNDECLARED, WriteGenerationDeclaration
-from threetears.core.collections.caller_transaction import (
-    CallerTransaction,
-    CommitOutcome,
-    named_commit_outcome,
-    save_delta_files,
 )
 from threetears.core.backends.broker_generation import (
     collecting_advanced_generations,
@@ -140,9 +71,66 @@ from threetears.core.backends.broker_generation import (
     naming_unconfirmed_delta_files,
     reply_generations_since,
 )
+from threetears.core.backends.protocol import (
+    ANALYZE_AFTER_ROWS,
+    AnalyzingStore,
+    ArrowGoneMarkingStore,
+    ArrowWritingStore,
+    BulkDeletingStore,
+    BulkDurableStore,
+    CopyingStore,
+    DurableStore,
+    GoneMarkingStore,
+    KeyLedReadingStore,
+    LoadAnswer,
+    LoadFile,
+    LoadingStore,
+    ManyKeyReadingStore,
+    OrderedDurableStore,
+    PrefixDeletingStore,
+    ReturningDeletingStore,
+    TruncatingStore,
+    copy_bounds,
+    load_requests,
+    side_by_side_requests,
+)
+from threetears.core.backends.schema_sql import (
+    PGVECTOR_TYPES,
+    build_select_column_list,
+    bulk_update_columns,
+    copy_writes,
+    insert_columns_for_data,
+    key_array_type,
+    sql_cast,
+    upsert_set_columns,
+)
+from threetears.core.backends.schema_sql import (
+    coerce_row as _coerce_row_fn,
+)
+from threetears.core.backends.schema_sql import (
+    decode_l2_value as _decode_l2_value,
+)
+from threetears.core.backends.schema_sql import (
+    decode_vector as _decode_vector,
+)
+from threetears.core.backends.schema_sql import (
+    encode_jsonb as encode_jsonb,
+)
+from threetears.core.backends.schema_sql import (
+    json_default as _json_default,
+)
+from threetears.core.backends.sql import SqlL3Backend
+from threetears.core.cache.l1_lru import L1_EVICTION_INFO, declare_l1_table
+from threetears.core.collections.base import BaseCollection, EntityT
+from threetears.core.collections.caller_transaction import (
+    CallerTransaction,
+    CommitOutcome,
+    named_commit_outcome,
+    save_delta_files,
+)
 from threetears.core.collections.delta_files import (
-    DeltaFileRefusedError,
     OWN_DELTA_SAVES,
+    DeltaFileRefusedError,
     LoadDelta,
     TableDelta,
     check_delta_scope,
@@ -150,15 +138,14 @@ from threetears.core.collections.delta_files import (
 from threetears.core.collections.delta_keep import DeltaKeepRule
 from threetears.core.collections.epoch_change import RESET_REASON, EpochChange, WholeReach, records_changes
 from threetears.core.collections.flush import FlushStrategy
+from threetears.core.collections.generation import WRITE_GENERATION_UNDECLARED, WriteGenerationDeclaration
 from threetears.core.collections.l2_order import L2_EPOCH_COLUMN, L2_ORDER_COLUMNS, L2_REVISION_COLUMN
 from threetears.core.collections.l2_shape import L2_CODEC_VERSION, shape_digest
-from threetears.core.declared import whole_read
-from threetears.core.ddl.run_markers import RUN_MARKERS_TABLE
 from threetears.core.ddl.row_epoch import (
-    AppendOnlyWriteError,
     BUCKET_COLUMN,
     EPOCH_COLUMN,
     GONE_COLUMN,
+    AppendOnlyWriteError,
     RowEpoch,
     UnstampedWriteError,
     bucket_epoch_index_name,
@@ -167,13 +154,14 @@ from threetears.core.ddl.row_epoch import (
     key_hash_sql,
     lane_mark,
     lane_record,
+    next_epoch,
     restore_declaration,
     rising_stamp,
     scope_epoch_index_name,
-    next_epoch,
     stamped_restore_declaration,
     versioned_primary_key_sql,
 )
+from threetears.core.ddl.run_markers import RUN_MARKERS_TABLE
 from threetears.core.ddl.tenant_moves import (
     MoveRecord,
     MoveStamp,
@@ -181,10 +169,30 @@ from threetears.core.ddl.tenant_moves import (
     moved_epoch_column,
     moved_from_column,
 )
-from threetears.core.keyset import keyset_pages
-from threetears.core.sql_fragments import quote_identifier
+from threetears.core.declared import whole_read
 from threetears.core.entities.base import BaseEntity
+from threetears.core.eviction import Declared
+from threetears.core.keyset import keyset_pages
+from threetears.core.loop_turns import STEP_ITEMS, LoopTurns, emptied, stepped
 from threetears.core.serialization import resolve_base_type
+from threetears.core.sql_fragments import quote_identifier
+from threetears.core.tenancy import TENANCY_UNDECLARED, Tenancy
+from threetears.interfaces.keyed.filters import Fragment
+from threetears.interfaces.keyed.keys import (
+    DeclaredIndex,
+    StampedTable,
+    TableKey,
+    VersionedTable,
+    not_null_predicate,
+    null_predicate,
+    partial_predicate,
+    register_partial_predicates,
+    register_stamped_table,
+    register_table_indexes,
+    register_table_keys,
+    register_versioned_table,
+)
+from threetears.interfaces.keyed.rows import DeclaredScope, KeyColumn, KeyColumns
 from threetears.observe import contain, get_logger, slow_path
 from threetears.observe.metrics import counter
 
@@ -273,7 +281,7 @@ _RESTORE_PLAN_TEST: Final = (
 #: they do
 _STAMPED_RESTORE_READ: Final = (
     "packages/core/src/threetears/core/collections/epoch_reads.py::_range_page",
-    "packages/core/src/threetears/core/collections/table_restore.py::_TableSummaries._probe",
+    "packages/core/src/threetears/core/collections/table_restore.py::ChangedTableRecords._probe",
 )
 _STAMPED_RESTORE_PLAN_TEST: Final = (
     "packages/core/tests/integration/test_table_restore_plans_live.py::"

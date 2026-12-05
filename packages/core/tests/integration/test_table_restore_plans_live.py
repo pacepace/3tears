@@ -8,7 +8,7 @@ epoch)`` index: 16 statements each, each planned through it, and on YugabyteDB t
 The plan tests the three indexes name (``TableSchema(row_epoch=row_versions(...))``'s ``<table>_scope_epoch``, and
 ``scope_epochs_schema``'s ``<name>_last_epoch``). A versioned table and its scope epochs table are seeded past where the
 planner would rather scan (56 states of versions, most of them older than X; thousands of race scopes beside the
-states), and the restore's own stream (:class:`~threetears.core.collections.table_restore._TableSummaries`) and the
+states), and the restore's own stream (:class:`~threetears.core.collections.table_restore.ChangedTableRecords`) and the
 epoch-range read a follower resolves its records by (:func:`~threetears.core.collections.epoch_reads.range_rows`) run
 against them: every statement each sends is planned, counted and timed.
 
@@ -19,19 +19,18 @@ from __future__ import annotations
 
 import time
 import uuid
-from datetime import UTC, datetime
 from collections.abc import AsyncIterator
 from dataclasses import dataclass, field
+from datetime import UTC, datetime
 from typing import Any
 
 import asyncpg
 import pytest
-
+from threetears.core.collections.epoch_reads import range_rows
 from threetears.core.collections.run_markers import RUN_MARKERS_SCHEMA
 from threetears.core.collections.schema_backed import BIGINT_TYPE, STRING_TYPE, Column, TableSchema
 from threetears.core.collections.scope_epochs import scope_epochs_schema
-from threetears.core.collections.epoch_reads import range_rows
-from threetears.core.collections.table_restore import StampedTable, VersionedTable, _TableSummaries, restored_tables
+from threetears.core.collections.table_restore import ChangedTableRecords, StampedTable, VersionedTable, restored_tables
 from threetears.core.ddl.row_epoch import (
     BUCKET_COLUMN,
     RESTORE_BUCKETS,
@@ -208,7 +207,9 @@ async def _streamed(seeded: _Seeded, tables: Any) -> tuple[_Recorder, _Recorder,
     read_back = _Recorder(seeded.conn)
     rows = 0
     began = time.perf_counter()
-    changes = len([change async for change in _TableSummaries(restore, tables, seeded.floor, datetime.now(UTC), None)])
+    changes = len(
+        [change async for change in ChangedTableRecords(restore, tables, seeded.floor, datetime.now(UTC), None)]
+    )
     for table in tables:
         async for page in range_rows(read_back, table, seeded.floor, 1 << 62, page=_PAGE):
             rows += len(page)
