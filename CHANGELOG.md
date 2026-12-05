@@ -6,6 +6,26 @@ packages (bumped in lock-step).
 
 ## Unreleased
 
+### core: readers keep the row with the newer row epoch, for upserts
+
+Two commits of one key whose records reached the epoch log out of row-epoch order (a lost advance appended again
+later by the writer's ledger) left a copy, and the fold, holding the older row while L3 holds the newer: every applier
+let the last file win. The shared apply (`HeldDeltaRows`, used by the copy's merge and by `fold_delta_tables`) now
+compares row epochs when the rows hold an `epoch` column: an upsert whose epoch is below the row the key held before
+the file is turned away; an equal one applies (the same version). A null on either side, or a table, part or file
+holding no `epoch` column, applies in file order as before. Every applied row's `epoch` is now taken from the file
+row, whatever the write's set of columns (it is immutable on versioned tables, so no write names it, and a held key
+kept its first epoch). Delete markers, prefix clears and resets keep the file order: they carry no stamp yet. A copy
+whose columns hold `epoch` no longer applies a whole file as it is (`copy_key_work.as_is_of`): it merges it, since only
+the merge compares the file row with the held row. Owner's ruling 2026-12-04; reports
+`design-delta-save-overlaps-the-copy.md`, build order steps 4 and 5. Cost: the compare uses the rows already read by
+key for the changed keys; no read, no scan (a fold of 5 changed rows into a million-row part compares 5).
+
+**Added:** `HeldDeltaRows.compared` (how many file rows were compared by row epoch).
+
+**Consumers:** nothing to change; roll in any order. A copy or fold whose rows hold no `epoch` column (reports' copy
+drops it today) behaves as before.
+
 ### core: a copy whose mark the epoch log aged past catches up from the saved files
 
 A copy follower whose mark the epoch log's retention passed (`aged_out`) waited for the writer's recovered full and
