@@ -6,6 +6,21 @@ packages (bumped in lock-step).
 
 ## Unreleased
 
+### core: a failed load's lost file is rebuilt from its own prefix, not the whole table
+
+When a failed load request's unconfirmed delta file was missing or unreadable as the writer went to confirm it, the
+writer handed the table to the whole-table recovery: every state of the table read from L3 (a load's record names no
+scopes and no notes bracket), then a full every waiting copy reloaded. The writer now rebuilds that one file from the
+load's prefixes, as it rebuilds a lost load file the log lists: each prefix cleared, then the rows L3 holds under it,
+read a page at a time by the prefix; written under the file's name marked confirmed, the fold told, the copies
+answered `recreated` and applying it as any load's file, with no full and no whole reload. A load that failed part way
+gets exactly what L3 holds under its prefix. A copy catching up from the list that meets such a lost file ends the same
+way. Only a record naming no prefix, which no checked record is, still goes to the recovery. Owner's ruling
+2026-12-05. Cost: a load of 5 rows under one prefix on a million-row table reads those 5 rows, in one statement.
+Counted under the existing `delta_file_recreations_total{outcome="recreated"}`, apart from `outcome="recovering"`.
+
+**Consumers:** nothing to change; roll in any order.
+
 ### core: readers keep the row with the newer row epoch, for upserts
 
 Two commits of one key whose records reached the epoch log out of row-epoch order (a lost advance appended again
