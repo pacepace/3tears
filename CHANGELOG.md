@@ -6,6 +6,36 @@ packages (bumped in lock-step).
 
 ## Unreleased
 
+### core: a copy may hold the row epoch; a full's epochs load unknown
+
+A copy keeps the row with the newer row epoch only when it holds the epoch (the owner's ruling of 2026-12-05: the copy
+keeps it, as L3 and every delta file do). Holding it is the consumer's choice of the copy's columns, as for any column:
+list `epoch` among `FollowedTable.columns` (`FollowedTable.of(schema, columns=...)`) and among the copy's store schema
+(the schema the copy's backend holds the table in, which the writer's fold is handed as `FoldedTable.store`), nullable.
+Every path now carries it:
+
+- Rows read from L3 by key (the first warm, keys-only files, records naming no file) hold L3's epoch; rows applied from
+  delta files hold each file row's, as merged since this release's earlier entry.
+- A full's part loads every row's epoch null ("of an unknown version": the next file's row wins it by order, as
+  before). The fold's epoch is not known exact (it kept a key's first epoch when a later file rewrote the row, and parts
+  carry rows forward), and a copy loading it as exact could turn away a newer file row. This holds until a part can say
+  its epochs are exact. A part with no `epoch` column (every store piece written before a copy held it) loads too.
+- The fold writes the store's `epoch` column null in each store piece, so a copy still takes the piece as its bytes; a
+  store-layout file that holds any epoch is converted instead, its epochs loaded null. The fold's own file keeps its
+  epochs.
+- A copy holding the epoch merges every delta file rather than applying a whole file as it is (this release's earlier
+  entry): a slower catch-up until that path compares epochs too.
+
+Cost: 8 bytes a row in the copy's store (one int64 column). A 5-row change on a million-row copy holding it reads 5 held
+rows of the copy and makes no L3 statement (`test_copy_follower_reset_from_volume`).
+
+**Rolling upgrade.** A copy holding no epoch meets a newer writer's piece holding one: the piece is not its schema, so it
+converts it, leaving the column out (a start cost while the roll runs). A copy holding the epoch meets an older piece
+without it: converted, epochs null.
+
+**Consumers:** nothing to change to keep today's behaviour. To have the copy keep the newer row, add `epoch` to the
+copy's columns and its store schema (nullable) for each versioned delta-file table, in one release with the writer.
+
 ### core: delta files carry the row epochs of their deletes and clears (format addition, version stays 4)
 
 A delta file of a versioned table (`row_versions`) now records the row epoch of every delete and clear it holds, so a
