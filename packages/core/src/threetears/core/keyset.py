@@ -524,7 +524,8 @@ async def keyset_scope_values(
     :ptype l3: Any
     :param table: the table, a TRUSTED identifier
     :ptype table: str
-    :param scope_column: the table's declared state column, a TRUSTED identifier, the first of its key
+    :param scope_column: the table's declared state column, a TRUSTED identifier: in its key, or, for a versioned
+        table, declared fixed (:func:`_state_probe`)
     :ptype scope_column: str
     :param scope_type: the column's Arrow type
     :ptype scope_type: pyarrow.DataType
@@ -569,7 +570,8 @@ async def _live_scopes(
     table. One statement a page of states, a UNION ALL of one probe a state (:func:`_state_probe`): each key's newest
     version chosen with the state pinned inside the ``DISTINCT ON`` (which walks the state's keys in order), each key
     walked judged against the run markers by one seek of their key (a ``LATERAL ... LIMIT 1``), so the probe stops at
-    the state's first live key in work as well as in rows.
+    the state's first live key in work as well as in rows. The state column is in the key or declared fixed; what that
+    makes exact, and what is not enforced, is :func:`_state_probe`'s.
 
     WHY apart from the walk: the walk's ``SELECT DISTINCT`` reads every version's state (YugabyteDB answers it from the
     bucket heads, a row a state); read through the newest relation, it would read the table whole.
@@ -622,6 +624,12 @@ def _state_probe(table: VersionedTable, read_as: str, scope_column: str, placeho
     (:func:`~threetears.interfaces.keyed.keys.marker_seek`, ``LEFT JOIN LATERAL ... LIMIT 1``) in place of the join,
     as the empty-table probe composes them (``threetears.core.keyed.counts._newest_exists``).
 
+    WHY the pin inside the ``DISTINCT ON`` is exact: the state column is in the table's key (two states, two keys), or
+    the table declares it fixed (every version of a key holds the key's state: decision 27 of
+    docs/design-pod-delta-files.md, declared by ``schema_backed._versioned_table``), the same reliance
+    ``newest_relation(within=...)`` has for fixed columns. NOT enforced: nothing refuses a key whose state changed
+    between versions; for such a key the probe could name an extra state, never miss one.
+
     WHY written here from the public pieces and not a switch on ``newest_relation``: 0.96.6 is a patch release, and
     core's bound on interfaces (``>=0.96.0,<0.97.0``) admits 0.96.5, which has no such switch; ``marker_seek``,
     ``reset_cut`` and ``quoted_table`` are all in its public surface.
@@ -630,7 +638,7 @@ def _state_probe(table: VersionedTable, read_as: str, scope_column: str, placeho
     :ptype table: VersionedTable
     :param read_as: the table as the read names it (``schema.table`` or bare)
     :ptype read_as: str
-    :param scope_column: its state column, the first of its key
+    :param scope_column: its state column: in its key, or declared fixed (every version of a key holds its state)
     :ptype scope_column: str
     :param placeholder: the number of the parameter binding the state
     :ptype placeholder: int

@@ -91,6 +91,23 @@ _GONE_ONLY_SCHEMA = TableSchema(
     l1_eviction=TEST_L1_TABLE,
 )
 
+#: a race-keyed versioned table, its state outside the key and so declared fixed (the shape of reports'
+#: latest_results_geos): no run marker names it
+_RACE_KEYED = "nv_race_geos"
+
+_RACE_KEYED_SCHEMA = TableSchema(
+    name=_RACE_KEYED,
+    primary_key=("office_key", "geo_id"),
+    columns=[
+        Column("office_key", STRING_TYPE),
+        Column("geo_id", INT_TYPE),
+        Column("state", STRING_TYPE),
+        Column("v", INT_TYPE),
+    ],
+    row_epoch=row_versions("state"),
+    l1_eviction=TEST_L1_TABLE,
+)
+
 #: each key's newest live version, (state, id) -> v
 _NEWEST = {("CA", 1): 3, ("CA", 3): 30, ("NV", 2): 60}
 
@@ -262,6 +279,31 @@ class TestPages:
     async def test_keyset_scope_values_skips_a_state_with_no_live_row(self, db: duckdb.DuckDBPyConnection) -> None:
         """Flips if a state holding only markers (TX) or rows under a newer run marker (OR) reads as a state."""
         states = await keyset_scope_values(_L3(db), _TABLE, scope_column="state", scope_type=pa.string(), page_size=2)
+        assert sorted(states) == ["CA", "NV"]
+
+    async def test_keyset_scope_values_of_a_table_whose_state_is_outside_its_key(
+        self, db: duckdb.DuckDBPyConnection
+    ) -> None:
+        """Flips if a race-keyed table (its state declared fixed, outside the key, no run markers) answers a state
+        whose every key's newest version is gone, or leaves out a state with a live key: the state pinned inside the
+        DISTINCT ON is exact because every version of a key holds the key's state (decision 27)."""
+        declared = versioned_table(_RACE_KEYED, l3=True)
+        assert declared is not None and declared.fixed == ("state",) and declared.markers is None
+        db.execute(
+            f"CREATE TABLE {_RACE_KEYED} (office_key VARCHAR, geo_id INTEGER, state VARCHAR, v INTEGER, epoch BIGINT, "
+            "gone BOOLEAN NOT NULL DEFAULT false, PRIMARY KEY (office_key, geo_id, epoch))"
+        )
+        db.execute(
+            f"INSERT INTO {_RACE_KEYED} (office_key, geo_id, state, v, epoch, gone) VALUES "
+            "('r1', 1, 'CA', 1, 10, false), ('r1', 1, 'CA', 2, 20, false), "
+            "('r1', 2, 'CA', 3, 10, false), ('r1', 2, 'CA', NULL, 20, true), "
+            "('r2', 1, 'NV', 4, 10, false), "
+            "('r3', 1, 'TX', 5, 10, false), ('r3', 1, 'TX', NULL, 20, true), "
+            "('r3', 2, 'TX', NULL, 15, true)"
+        )
+        states = await keyset_scope_values(
+            _L3(db), _RACE_KEYED, scope_column="state", scope_type=pa.string(), page_size=2
+        )
         assert sorted(states) == ["CA", "NV"]
 
     @pytest.mark.parametrize(("after", "expected"), [("NV", ["NV"]), (None, ["CA", "NV"])])
