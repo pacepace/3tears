@@ -6,6 +6,29 @@ packages (bumped in lock-step).
 
 ## Unreleased
 
+### core: the copy writes its record of recent deletes as it applies a delta-file table's changes
+
+For a table the backend keeps a record of (`SharedCopyBackend(records=)`), the copy's merge of delta files hands back
+the stamped key deletes and stamped prefix clears (copy-only clears and resets among them) it applied in the pass, each
+with its stamp, as the record's rows, built in the copy's worker process where the merge runs. A delete the merge turned
+away (older than the held row) and any delete or clear of a file that claims no stamps are not recorded. The follower
+stages them in the same change as the table's own rows, so they publish together. Each entry's key is spelled as the
+copy holds the table's rows (its instant and one-spelling text key columns respelled before the fill); the record table
+itself is never registered for respelling, as its "" fill is no instant. Within one change, entries sharing a bucket,
+depth and key keep the newest stamp. A table not in `records=` writes nothing new and does no more work.
+
+Product hooks hear nothing of a record table: `AppliedTables` leaves it out of every field, and `touched` names no
+minute bucket. Product SQL over the copy (`CopyQueries`) no longer sees a record table as a view.
+
+Nothing reads the record yet: a late upsert of a key whose delete an earlier pass applied still comes back until the
+merge reads it.
+
+**Added:** `SharedCopyBackend.records`, `SharedCopyBackend.record_spec`, `SharedCopyStages.record_spec`,
+`SharedCopyStages.stage_record`, `HeldDeltaRows(record=)` and `HeldDeltaRows.recorded`, `RecordSpec` and `record_rows`
+in `threetears.core.collections.copy_key_work`, `HIDDEN_PREFIXES` in `threetears.core.collections.shared_copy`.
+
+**Changed:** `copy_key_work.merged_job` takes a `record` spec and answers the record's rows as an eighth item.
+
 ### core: the copy can declare a record of recent deletes beside a delta-file table
 
 `SharedCopyBackend(records=)` names the delta-file tables the copy keeps a record of recent deletes and clears for. The
@@ -13,8 +36,8 @@ backend adds each one's record table itself (`SharedCopyBackend.record_table` na
 depth (how many key columns it names, 0 for a reset), the table's key columns, never null (filled past the depth with
 "", 0, False or the epoch's first instant), its stamp and its copy-only flag, a part a minute bucket, never packed.
 Products never name it, so it is in no checkpoint and the start's whole settle of the derived tables never touches it.
-`SharedCopyBackend.record_page` builds its rows in Arrow. Nothing writes or reads it yet; a copy given no `records`
-is unchanged. A record of a table keyed by a type with no fixed value (a float) is refused as the backend is made.
+`SharedCopyBackend.record_page` builds its rows in Arrow. The copy's merge writes it (the entry above); nothing reads it
+yet; a copy given no `records` is unchanged. A record of a table keyed by a type with no fixed value (a float) is refused as the backend is made.
 
 **Added:** `SharedCopyBackend(records=)`, `SharedCopyBackend.record_table`, `SharedCopyBackend.record_page`, and
 `SharedCopy(records=)` in `threetears.core.testing.published_copy`.
