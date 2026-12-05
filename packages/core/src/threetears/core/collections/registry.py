@@ -8,7 +8,7 @@ from collections.abc import AsyncGenerator, Callable, Iterator, Mapping, Sequenc
 from contextlib import aclosing, contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass
-from datetime import datetime, timedelta
+from datetime import UTC, datetime, timedelta
 from typing import TYPE_CHECKING, Any, Final, cast
 from uuid import uuid7
 
@@ -49,6 +49,7 @@ from threetears.core.collections.generation import (
 from threetears.core.backends.protocol import DurableStore
 from threetears.core.backends.sql import SqlL3Backend
 from threetears.core.cache.l1_sizes import L1_SIZES
+from threetears.core.ddl.row_epoch import epoch_wall_ms, restore_floor
 from threetears.core.collections.scan_cache import ScanCache
 from threetears.core.exceptions import GenerationUnavailableError, InvalidL2ScopeError, L2ScopeNotConfiguredError
 from threetears.observe import contain, get_logger
@@ -232,10 +233,28 @@ def _as_l3_backend(l3_pool: L3PoolLike | None) -> L3Backend | DurableStore | Non
 #: the rows of a page applied between yields to the event loop
 _NOTED_ROWS_PER_YIELD: Final = 500
 
-#: why the notes could not name an epoch's keys, as a reader answers it -> the reason this registry is behind
-#: how far a follower's clock may run ahead of the database's: a notes bracket from it starts this much earlier
+#: how far a follower's clock may run ahead of the database's: a notes bracket from it ends this much later
 _NOTES_CLOCK_SKEW: Final = timedelta(seconds=60)
 
+
+def _notes_floor(since: datetime) -> datetime:
+    """where a notes bracket from a follower's point ``since`` starts: the restore's margin M before it
+    (:func:`~threetears.core.ddl.row_epoch.restore_floor`), never only a clock skew.
+
+    WHY M and not 60 s: a row is stamped when written, not when committed. A transaction may run 5 minutes (W) and its
+    record land up to 4m55s after its commit (A), so a commit that lands after the follower's point can name rows
+    stamped up to M = W + A + S = 10 minutes before it; a bracket from ``since - 60 s`` missed them. The restore reads
+    back by the same M for the same reason, so both are one rule. Reading too far back only re-evicts keys.
+
+    :param since: the follower's point, timezone-aware
+    :ptype since: datetime
+    :return: the bracket's start, UTC
+    :rtype: datetime
+    """
+    return datetime.fromtimestamp(epoch_wall_ms(restore_floor(int(since.timestamp() * 1000))) / 1000, UTC)
+
+
+#: why the notes could not name an epoch's keys, as a reader answers it -> the reason this registry is behind
 _NOTES_BEHIND: Final[dict[str, str]] = {"not_covered": "notes_not_covered", "notes_unavailable": "notes_unavailable"}
 
 
@@ -1817,7 +1836,8 @@ class CollectionRegistry:
         name since ``since`` is applied as its row message would be, and ``token`` becomes its mark.
 
         For a follower that knows when it last held the table current (``since``, on its own clock; the bracket
-        widens by :data:`_NOTES_CLOCK_SKEW` each way): every commit after its mark wrote notes in it, and every commit
+        starts the restore's margin before it, :func:`_notes_floor`, and ends :data:`_NOTES_CLOCK_SKEW` past now):
+        every commit after its mark wrote notes in it, and every commit
         up to ``token`` (read before the notes) is among them. Keys another commit wrote in the bracket are read again
         harmlessly. A whole-table note in it (a reset, a file load, a large copy) names no reach: the table stays
         behind (``notes_whole``) and is never read whole for it.
@@ -1846,7 +1866,7 @@ class CollectionRegistry:
             return "notes_unavailable"
         if self._notes_whole_since.get(table_name) == since:
             return "notes_whole"  # the same stretch of notes, only grown: the same whole note (docstring)
-        bracket = (since - _NOTES_CLOCK_SKEW, datetime.now(tz=since.tzinfo) + _NOTES_CLOCK_SKEW)
+        bracket = (_notes_floor(since), datetime.now(tz=since.tzinfo) + _NOTES_CLOCK_SKEW)
         keys = 0
         async with aclosing(_noted_pages(reader, table_name, bracket)) as pages:
             async for page in pages:

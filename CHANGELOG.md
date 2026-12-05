@@ -6,6 +6,13 @@ packages (bumped in lock-step).
 
 ## Unreleased
 
+### core: a copy behind on a table pages its change notes from the restore's margin before its point
+
+**Fixed:** `CollectionRegistry.resolve_behind_from_notes` bracketed from 60 s before the follower's point. A row is
+stamped when written, not committed: a transaction may run 5 minutes and its record land up to 4m55s after its commit,
+so its notes could fall before that bracket and the row was missed. The bracket now starts the restore's own margin M
+(10 minutes, `row_epoch.restore_floor`) before the point.
+
 ### epoch: a reset frees its table's older records, and a full change log always takes one
 
 **Fixed:** a reset (a clear, a truncate, an upgrade's reset) stacked on its table's records, so a log filled by loads
