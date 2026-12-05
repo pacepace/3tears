@@ -1562,9 +1562,7 @@ class CollectionRegistry:
                 # prefixes the file clears when it reads (none known when it does not: the wait holds every state)
                 _unconfirmed_files_waited().labels(table=table_name).inc()
                 why = reach if isinstance(reach, str) else UNCONFIRMED_FILE_WAIT
-                if not await self._wanted(
-                    table_name, record.token, record.file, why, keys_unknown=False, prefixes=prefixes
-                ):
+                if not await self._wanted(table_name, record.token, record.file, why, prefixes=prefixes):
                     hole = (record.token, UNCONFIRMED_FILE_WAIT)
                     break
             elif record.owed is not None and not reach.confirmed:
@@ -1703,25 +1701,27 @@ class CollectionRegistry:
         file: str,
         why: str,
         *,
-        keys_unknown: bool,
         prefixes: Sequence[Mapping[str, str]] = (),
     ) -> bool:
         """:meth:`_file_wanted` for a record the list names: each copy waiting for files is told the file cannot be
-        applied yet, with the prefixes its file clears (none known for a file that cannot be read).
+        applied yet, with the prefixes its file clears (none known for a file that cannot be read). Only a failed load
+        request's file is told so, never a commit too big to list: ``keys_unknown`` is always False. WHY (2026-12-05):
+        a listed file found gone part way through the apply was told here as keys-unknown; every file is now read
+        before anything is applied, so that case is refused first and the argument was removed
 
-        :return: whether it was told (False: no derived cache waits for files, or one that does not needs the keys)
+        :return: whether it was told (False: no derived cache waits for files)
         :rtype: bool
         """
         derived = tuple(self._derived_caches.get(table_name, ()))
         waiting = [registration for registration in derived if registration.on_file_wanted is not None]
-        if not waiting or (keys_unknown and len(waiting) != len(derived)):
+        if not waiting:
             return False
         wanted = WantedFile(
             table=table_name,
             epoch=token,
             file=file,
             why=why,
-            keys_unknown=keys_unknown,
+            keys_unknown=False,
             prefixes=tuple(frozen(prefix) for prefix in prefixes),
         )
         log.warning(
