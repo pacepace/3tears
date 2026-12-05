@@ -23,6 +23,7 @@ pc = pytest.importorskip("pyarrow.compute")
 pytest.importorskip("duckdb")
 
 import threetears.core.collections.copy_follower as copy_follower  # noqa: E402
+import threetears.core.collections.copy_key_work as copy_key_work  # noqa: E402
 from packages.core.tests.copy_workers_support import COPY_WORKERS  # noqa: E402
 from packages.core.tests.copy_start_world_support import (  # noqa: E402
     FIRST_RUN,
@@ -379,3 +380,25 @@ async def test_a_file_staged_by_name_that_leaves_the_volume_before_the_apply_is_
         for state, rows in by_state(version).items():
             assert rows.equals(old[state]) or rows.equals(new[state]), f"{state}: a new run served partly applied"
     assert seen[-1].equals(after), "the copy holds other rows than L3"
+
+
+def test_a_copy_holding_the_row_epoch_merges_every_whole_file_rather_than_apply_it_as_it_is(_volume: Path) -> None:
+    """Flips if a copy holding the row epoch applies a whole file as it is: that replaces each key's row whatever the
+    copy held, so a late record's older row (a lower row epoch) would land over the newer one unread. Such a copy
+    keeps the newer row by its epoch (the owner's ruling of 2026-12-04), which only the merge compares; a copy holding
+    no epoch still applies the same file as it is (2026-12-05)."""
+    types = {"state": pa.string(), "geo_id": pa.int64(), "votes": pa.int64(), "epoch": pa.int64()}
+    delta = TableDelta(name="results", types=types, key=("state", "geo_id"))
+    delta.rows([{"state": "VA", "geo_id": 1, "votes": 11, "epoch": 12}], list(types))
+    name = write_delta_file(_volume, delta, "w1")
+    keys = pa.table({"state": ["VA"], "geo_id": ["1"]})
+    plan = copy_key_work.epoch_plan_of(pa.table({"__epoch": ["inc:2"], "__at": pa.array([0], pa.int64())}), 1)
+
+    def as_is(columns: tuple[str, ...]) -> tuple[list[bool], int]:
+        flags, files = copy_key_work.as_is_of(
+            "results", ("state", "geo_id"), (), columns, keys, plan, [("inc:2", name)], str(_volume)
+        )
+        return flags.tolist(), len(files)
+
+    assert as_is(("state", "geo_id", "votes")) == ([True], 1), "the file is whole: a copy holding no epoch takes it"
+    assert as_is(tuple(types)) == ([False], 0), "a copy holding the row epoch applied a file as it is"

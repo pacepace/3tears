@@ -30,6 +30,7 @@ from threetears.core.collections.delta_files import (
     read_delta_table_checked,
 )
 from threetears.core.collections.generation import split_generation_token
+from threetears.core.ddl.row_epoch import EPOCH_COLUMN
 from threetears.core.utils.cpu_quota import bound_native_threads
 
 try:
@@ -1255,6 +1256,13 @@ def as_is_of(
     count = keys.num_rows
     flags = np.zeros(count, dtype=bool)
     if root is None or not count:
+        return flags, ()
+    if EPOCH_COLUMN in columns:
+        # Why (2026-12-05): a copy holding the row epoch keeps the newer row by it (the owner's ruling of 2026-12-04,
+        # HeldDeltaRows), and a file applied as it is replaces the key's row whatever the copy held: a late record's
+        # older row would land over the newer one, unread. Every such file goes through the merge, which compares
+        # the file row with the held row it already reads by key. A copy holding no epoch keeps the file order, so
+        # applying a whole file as it is stays exact there
         return flags, ()
     files_of = dict(named)
     # function-local and read-only: how many epochs name each file (a commit of several records names one file: its
