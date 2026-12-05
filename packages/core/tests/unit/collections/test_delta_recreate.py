@@ -1722,7 +1722,8 @@ def _bulk(db: _Db, table: str, state: str, count: int, first: int = 0) -> None:
 def _failed_load(world: _World, volume: Path, *, landed: int, lost: str) -> tuple[str, str]:
     """a load request replacing IL that failed part way: its clear and its first ``landed`` rows committed to L3, the
     rest never did; the broker's record names its file unconfirmed on IL. Its file, holding every row the request sent,
-    is then ``lost``: ``missing`` from the volume or ``unreadable`` there. Answers the file's name and the epoch."""
+    is then ``lost``: ``missing`` from the volume or ``unreadable`` there, or ``kept`` (it reads, as most do). Answers
+    the file's name and the epoch."""
     sent = [_row("IL", 100 + i, i, "loaded") for i in range(landed + 3)]
     world.db.delete_state(_RESULTS, "IL")
     world.db.insert(_RESULTS, sent[:landed])
@@ -1732,7 +1733,7 @@ def _failed_load(world: _World, volume: Path, *, landed: int, lost: str) -> tupl
     name = write_delta_file(volume, delta, "failed-load")
     if lost == "missing":
         (volume / name).unlink()
-    else:
+    elif lost == "unreadable":
         (volume / name).write_bytes(b"not a delta file")
     epoch = world.log.failed_load(_RESULTS, [{"state": "IL"}], name)
     world.lock.commit("state:IL")
@@ -1794,6 +1795,34 @@ async def test_a_failed_loads_lost_file_of_five_rows_on_a_million_row_table_read
 
     assert (writer_l3.rows, writer_l3.statements) == (5, 1), writer_l3.sent
     assert world.recovery.handed == []
+
+
+async def test_a_failed_loads_readable_file_that_cleared_a_prefix_is_confirmed_with_its_clear_reading_the_prefix_alone(
+    _volume: Path,
+) -> None:
+    """Flips if confirming a failed load request's readable unconfirmed file drops the prefix the load cleared (every
+    copy then keeps the prefix's old rows L3 deleted), or reads from L3 more than the rows under that prefix: a load
+    replacing IL that landed 5 of its 8 rows, on a table of a million rows, is confirmed as IL's clear and the 5 rows
+    L3 holds under IL, read by the prefix (``state = 'IL'``, a range of the primary key) in one statement, the 3 rows L3
+    never took absent, no key read apart."""
+    world = _world()
+    await _warmed(world)
+    await asyncio.to_thread(_bulk, world.db, _RESULTS, "VA", 1_000_000, 1_000)
+    name, epoch = _failed_load(world, _volume, landed=5, lost="kept")
+    writer_l3, folds = _RowsL3(world.db), _ConfirmedFolds()
+    recreator = DeltaRecreator(_tables(), writer_l3, world.log, recovery=world.recovery, folds=folds, page_size=1_000)
+
+    assert await recreator.recreate(_RESULTS, name, epoch) == "recreated"
+
+    assert (writer_l3.rows, writer_l3.statements) == (5, 1), writer_l3.sent
+    assert all("'IL'" in repr(params) for _, params in writer_l3.sent), writer_l3.sent
+    assert delta_files.read_delta_file_keys(_volume / name, table=_RESULTS).confirmed
+    confirmed = read_delta_file(_volume / name, table=_RESULTS)
+    assert confirmed.prefixes == ({"state": "IL"},), "a copy must drop what L3 no longer holds under the prefix"
+    assert sorted((change.row["state"], change.row["geo_id"], change.deleted) for change in confirmed.changes) == [
+        ("IL", 100 + i, False) for i in range(5)
+    ]
+    assert folds.told == [(_RESULTS, name, epoch)] and world.recovery.handed == []
 
 
 @pytest.mark.parametrize("lost", ["missing", "unreadable"])

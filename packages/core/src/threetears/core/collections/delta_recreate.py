@@ -93,9 +93,12 @@ the leftover files name from L3 and publishes a full; the copy waits for that fu
 **A failed load request's file, named unconfirmed** (``EpochChange.delta_file_unconfirmed``, ruling C of 2026-11-23).
 A load commits a transaction per 50k rows, so a request that fails part way leaves a leading part of its rows in L3,
 and its record names its file unconfirmed: the file holds every row the request sent, some perhaps never taken. Copies
-wait and ask, as for a lost file. The writer reads that request's keys from the file itself (Arrow, on a thread; the
-record lists none), reads those keys' rows from L3 by key, once (:func:`~threetears.core.keyed.read_keyed_arrow`), a key
-L3 does not hold becoming a delete marker, and writes the file again under its name holding exactly that, marked
+wait and ask, as for a lost file. The writer reads that request's keys and clears from the file itself (Arrow, on a
+thread; the record lists none). Each prefix the file clears is kept, and the rows L3 holds under it are read by the
+prefix (2026-12-05: a load that replaced a prefix and failed part way had its clear committed, and a confirmed file
+saying none left every copy holding the prefix's old rows); the file's other keys' rows are read from L3 by key, once
+(:func:`~threetears.core.keyed.read_keyed_arrow`), a key L3 does not hold becoming a delete marker. It writes the file
+again under its name holding exactly that, marked
 confirmed (:attr:`~threetears.core.collections.delta_files.DeltaKeys.confirmed`); the copies then apply it, and the
 writer's fold is told it (:class:`_ConfirmedFolds`), so the fold holds the rows that did commit. A file already confirmed
 is answered ``present``. One lost or unreadable before it was confirmed (its keys were only in it) is rebuilt from the
@@ -199,6 +202,7 @@ from threetears.core.collections.complete_copy import DEFAULT_PAGE_SIZE
 from threetears.core.collections.copy_follower import FollowedTable, typed_text
 from threetears.core.collections.delta_files import (
     DeltaFileUnreadableError,
+    DeltaKeys,
     TableDelta,
     _first_written,
     _key_texts,
@@ -1346,9 +1350,10 @@ class DeltaRecreator:
     async def _confirm(
         self, table: FollowedTable, request: _Request, root: Path, record: EpochChange
     ) -> RecreateOutcome:
-        """write a failed load request's file again from L3 (module docstring): its keys, read from the file, read from
-        L3 by key once; written under its name marked confirmed; the fold told. A file missing or unreadable is rebuilt
-        from the load's prefixes instead (:meth:`_confirm_lost`).
+        """write a failed load request's file again from L3 (module docstring): each prefix it clears, then the rows L3
+        holds under it, read by the prefix; its other keys, read from the file, read from L3 by key once
+        (:meth:`_confirmed_delta`); written under its name marked confirmed; the fold told. A file missing or unreadable
+        is rebuilt from the load's prefixes instead (:meth:`_confirm_lost`).
 
         :param table: the table
         :ptype table: FollowedTable
@@ -1370,8 +1375,7 @@ class DeltaRecreator:
             return await self._confirm_lost(table, request, root, record, f"unconfirmed_file_unreadable: {exc}")
         if held.confirmed:
             return RecreateOutcome.PRESENT
-        delta = TableDelta(name=table.name, types=rail_arrow_types(table.columns), key=tuple(table.key))
-        keys = await self._keys_from_l3(table, delta, held.keys)
+        delta, keys = await self._confirmed_delta(table, held, record)
         write_id = Path(request.file).stem
         written = await asyncio.to_thread(write_delta_file, root, delta, write_id, confirmed=True)
         if written != request.file:
@@ -1392,6 +1396,51 @@ class DeltaRecreator:
         if self._folds is not None:
             self._folds.confirmed(table.name, file=request.file, epoch=request.epoch)
         return RecreateOutcome.RECREATED
+
+    async def _confirmed_delta(
+        self, table: FollowedTable, held: DeltaKeys, record: EpochChange
+    ) -> tuple[TableDelta, int]:
+        """what a failed load request's readable file is confirmed as: each prefix the file clears, then the rows L3
+        holds under it, read by the prefix (:meth:`_delta_from_l3`); its copy-only clears as the record names them; then
+        every key of the file under none of those, read from L3 by key, a key L3 does not hold a delete marker.
+
+        WHY (2026-12-05, a possible stale-rows case seen beside the lost file's rebuild, then shown by a copy-level
+        test): the confirm wrote only the file's keys, read by key, and no clear. A load that replaced a prefix (cleared
+        IL, then wrote its rows) and failed part way had its clear committed in L3; the confirmed file said none, and a
+        copy applies a file's own clears alone (the registry's ``_apply_file_prefixes`` tells a copy ``reach.prefixes``,
+        the file's, never the record's), so every copy kept the old IL rows L3 had deleted, with nothing that would ever
+        take them out. The file's clears are kept now, and what L3 holds under each is read by the prefix, as a lost
+        file's rebuild reads its load's prefixes (:meth:`_confirm_lost`): the key's leading columns, a range of the key's
+        index, a page at a time; rows read are the prefix's rows. The file's own clears rather than the record's
+        prefixes: they are what the load did to L3, and never wider, so a load that only upserted (it clears nothing) is
+        still confirmed by its keys alone, as before. A file key under a cleared prefix needs no read of its own (the
+        prefix's read answers it, and the clear removes it from a copy where L3 has none); a key under a copy-only clear
+        is not read (L3 keeps it, no copy holds it after the commit). Every other key is read by key, as before.
+
+        :param table: the table
+        :ptype table: FollowedTable
+        :param held: the file's reach, as read from it
+        :ptype held: DeltaKeys
+        :param record: the record naming the file unconfirmed
+        :ptype record: EpochChange
+        :return: the delta, and the keys read by key
+        :rtype: tuple[TableDelta, int]
+        """
+        # function-local: the file's few prefixes and the record's few copy prefixes, as text
+        dropped = [dict(prefix) for prefix in record.copy_prefixes or ()]
+        cleared = [dict(prefix) for prefix in held.prefixes if dict(prefix) not in dropped]
+        delta, _ = await self._delta_from_l3(table, (), cleared, dropped)
+        keys = held.keys
+        if keys.num_rows and (cleared or dropped):
+            under = _under_texts(
+                {column: keys.column(column) for column in table.key},
+                keys.num_rows,
+                [*cleared, *dropped],
+                table.instant_keys,
+            )
+            if under.any():
+                keys = keys.filter(pa.array(~under))
+        return delta, await self._keys_from_l3(table, delta, keys)
 
     async def _confirm_lost(
         self, table: FollowedTable, request: _Request, root: Path, record: EpochChange, why: str
