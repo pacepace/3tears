@@ -3217,6 +3217,43 @@ async def test_an_aged_out_copy_meeting_an_unconfirmed_listed_file_waits_for_it_
     world.follower.stop()
 
 
+@pytest.mark.parametrize("why", ["file_missing", "file_unreadable"])
+async def test_an_aged_out_copy_meeting_an_unconfirmed_listed_file_missing_or_unreadable_waits_for_it_as_the_walk_does(
+    _volume: Path, monkeypatch: pytest.MonkeyPatch, why: str
+) -> None:
+    """Flips if a listed failed load request's file, not confirmed by the writer and missing from the volume or
+    unreadable there, sends the copy to wait for a full (a recovery, ``file_missing``) rather than the wait for that
+    file the log's walk gives it (the writer writes an unconfirmed file again from L3, so it comes back); or if
+    anything of it is applied, or L3 is read."""
+    world = _World(_volume)
+    await world.started()
+    answers = _from_list_answers(monkeypatch, world)
+    before = _reloads()
+    tokens = [_wrote(world, [("VA", 1, 111)])]
+    world.writes += 1
+    delta = TableDelta(name=_RESET, types=_TYPES, key=_KEY)
+    delta.clears([{"state": "IL"}])
+    delta.rows([dict(zip(_NAMES, ("IL", 7, 7), strict=True))], list(_NAMES))
+    unconfirmed = write_delta_file(_volume, delta, f"w{world.writes}")
+    tokens.append(world.log.intent(_RESET, [{"state": "IL"}], unconfirmed, "loader"))
+    _list(world, tokens)
+    if why == "file_missing":
+        (_volume / unconfirmed).unlink()
+    else:
+        (_volume / unconfirmed).write_bytes(b"not a delta file")
+    world.log.age_out(_RESET)
+    await world.follower.catch_up()
+    status = world.follower.status()
+    assert _RESET not in status.waiting_for_full, status.waiting_for_full
+    assert unconfirmed in status.waiting_for_file.get(_RESET, ""), status.waiting_for_file
+    assert why in status.waiting_for_file[_RESET], status.waiting_for_file
+    assert [(a.reason, a.recover) for a in answers] == [(None, False)], answers
+    assert ("IL", 7, 7) not in world.copy(_RESET)
+    assert _counted(before) == {}, "a whole reload"
+    assert world.l3.statements[_RESET] == 0
+    world.follower.stop()
+
+
 async def test_an_aged_out_catch_up_from_the_list_reads_only_the_rows_that_changed_on_a_million_row_table(
     _volume: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

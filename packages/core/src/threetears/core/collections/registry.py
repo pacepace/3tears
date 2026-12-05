@@ -120,8 +120,8 @@ OWED_FILE_WAIT: Final = "owed_file"
 #: being restored from the mark's own, the log moved under the walk after the list's end, or a file the list names is
 #: owed by its table's owner and not written yet (as the log's walk waits on it). Every other reason the list gives
 #: (before its start, a gap, thinned, no list, the log let go past the list's end, another log with no lineage, a record
-#: naming no file, a file not on the volume or unreadable, a list disagreeing with the mark) is a recovery from the
-#: writer's full, as an aged-out table always was
+#: naming no file, a file not on the volume or unreadable that is not a failed load request's, a list disagreeing with
+#: the mark) is a recovery from the writer's full, as an aged-out table always was
 _LIST_WAITS: Final = frozenset({LIST_NOT_STARTED, LOG_RESTORING, "record_missing", OWED_FILE_WAIT})
 
 
@@ -1430,7 +1430,9 @@ class CollectionRegistry:
         for the writer's full, as before). Then every file is checked on the volume by name, and every file's keys are
         read: a record naming no file, a file not on the volume or unreadable (at the check or at its read), a reset
         whose file does not say the clear, a whole-table file that clears nothing, are each a recovery, typed, with
-        nothing applied; an owed file not yet written is a wait (:data:`OWED_FILE_WAIT`), with nothing applied.
+        nothing applied; an owed file not yet written is a wait (:data:`OWED_FILE_WAIT`), with nothing applied. A
+        failed load request's file (named unconfirmed) missing or unreadable is neither: the writer writes it again,
+        so it is told to the copy at its place as a file to wait for, as the walk tells it.
 
         **Applied as the walk applies it.** A list entry names no key and no prefix, so every record is applied from its
         file, the way a keys-unknown record's is (:meth:`_apply_file_keys`): its keys told from the file
@@ -1499,24 +1501,38 @@ class CollectionRegistry:
             return self._from_list_refused(table_name, "no_file_named", blocks)
         files = [record.file for record in named if record.file is not None]
         missing = frozenset(await asyncio.to_thread(_files_missing, root, files))
-        if missing:
+        gone = [record for record in named if record.file in missing]
+        if any(record.confirmed for record in gone):
+            # a confirmed file not on the volume never comes back: a recovery
+            return self._from_list_refused(table_name, "file_missing", blocks)
+        if any(record.owed is not None for record in gone):
             # WHY (2026-12-05): a file its table's owner still owes is not written until the owner writes it, marked
             # confirmed; the log's walk waits on it (OWED_FILE_WAIT), so the list waits too, with nothing applied, and
-            # reads the list again next pass. Any other file not on the volume never comes back: a recovery
-            owed = all(record.owed is not None for record in named if record.file in missing)
-            return self._from_list_refused(table_name, OWED_FILE_WAIT if owed else "file_missing", blocks)
+            # reads the list again next pass
+            return self._from_list_refused(table_name, OWED_FILE_WAIT, blocks)
         # every file's keys read before anything is applied, the whole-table records' checked for what they clear.
         # WHY (2026-12-05): a file present at the existence check and deleted before its read (a fold that deletes,
         # in between) was found part way through applying: the records before it were applied and it was told to the
         # copy as a lost file of unknown keys, a whole reload past a catch-up left half done. Read first, it is refused
         # as one missing at the check is, with nothing applied, and nothing in the apply below reads the volume (a
         # listed reset's file included, handed to apply_epoch_change as read here). The keys are held until applied:
-        # each is handed to the copy, which holds them all as heard until its merge anyway, so this holds nothing more
-        reaches: dict[str, DeltaKeys] = {}
+        # each is handed to the copy, which holds them all as heard until its merge anyway, so this holds nothing more.
+        # WHY (2026-12-05): a failed load request's file (named unconfirmed, owed by nobody) missing or unreadable is
+        # kept as why: the writer writes such a file again from L3, so the log's walk tells each copy to wait for it
+        # (_apply_unconfirmed_prefixes, decision 29) and never recovers the table; the list did, sending a copy to the
+        # writer's full for a file that comes back. It is told to the copy at its place below, as the walk tells it
+        reaches: dict[str, DeltaKeys | str] = {}
         for record in named:
             assert record.file is not None  # noqa: S101 -- refused above
-            reach = await self._reach_of(table_name, record.token, record.file)
+            reach = (
+                "file_missing"
+                if record.file in missing
+                else await self._reach_of(table_name, record.token, record.file)
+            )
             if isinstance(reach, str):
+                if not record.confirmed and record.owed is None:
+                    reaches[record.token] = reach
+                    continue
                 return self._from_list_refused(table_name, reach, blocks)
             if record.whole_table and record.reset and {} not in reach.prefixes:
                 return self._from_list_refused(table_name, "reset_names_no_clear", blocks)
@@ -1539,19 +1555,22 @@ class CollectionRegistry:
                 continue
             assert record.file is not None  # noqa: S101 -- refused above
             reach = reaches[record.token]
-            prefixes = [dict(prefix) for prefix in reach.prefixes]
-            if record.owed is not None and not reach.confirmed:
-                # a reset whose file its owner still owes: nothing past it is applied (as the walk, OWED_FILE_WAIT)
-                hole = (record.token, OWED_FILE_WAIT)
-                break
-            elif not record.confirmed and not reach.confirmed:
-                # a failed load request's file, not yet written again from L3: the copy waits, as the walk tells it
+            prefixes = [] if isinstance(reach, str) else [dict(prefix) for prefix in reach.prefixes]
+            if isinstance(reach, str) or (not record.confirmed and record.owed is None and not reach.confirmed):
+                # a failed load request's file, not yet written again from L3 (missing or unreadable, or reading
+                # unconfirmed): the copy waits for it, as the walk tells it (_apply_unconfirmed_prefixes), with the
+                # prefixes the file clears when it reads (none known when it does not: the wait holds every state)
                 _unconfirmed_files_waited().labels(table=table_name).inc()
+                why = reach if isinstance(reach, str) else UNCONFIRMED_FILE_WAIT
                 if not await self._wanted(
-                    table_name, record.token, record.file, UNCONFIRMED_FILE_WAIT, keys_unknown=False, prefixes=prefixes
+                    table_name, record.token, record.file, why, keys_unknown=False, prefixes=prefixes
                 ):
                     hole = (record.token, UNCONFIRMED_FILE_WAIT)
                     break
+            elif record.owed is not None and not reach.confirmed:
+                # a reset whose file its owner still owes: nothing past it is applied (as the walk, OWED_FILE_WAIT)
+                hole = (record.token, OWED_FILE_WAIT)
+                break
             else:
                 self._tell_read_from(table_name, record.file, record.token)
                 if record.reset:

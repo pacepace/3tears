@@ -22,8 +22,8 @@ reset's included: the keys that showed it says the clear are the ones it is appl
 record naming no file, a file not on the volume or unreadable, at the check or deleted before its read, a list
 disagreeing with the mark) recovers from the full as before, typed, with nothing applied; a list the writer has not
 begun on this log, a log moved under the walk, or a file its table's owner owes and has not written yet, is a wait with
-nothing applied, never the change notes. An owed file written but not confirmed, and an unconfirmed file not yet
-confirmed, stay the waits the log's walk keeps. Reads, all by key: the mark's list position (about `log2(blocks)`
+nothing applied, never the change notes. An owed file written but not confirmed, and a failed load request's file not
+yet confirmed (unconfirmed, missing or unreadable: the writer writes it again), stay the waits the log's walk keeps. Reads, all by key: the mark's list position (about `log2(blocks)`
 blocks), then `ceil(R / 128) + 1` blocks and the R files for R records, then the log from the list's end; nothing from
 L3.
 
