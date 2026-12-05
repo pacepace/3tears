@@ -915,6 +915,35 @@ async def test_a_record_table_is_out_of_the_checkpoint_and_untouched_by_the_star
     assert not any(record in name for name in objects.objects)
 
 
+async def test_a_record_page_staged_beside_a_change_publishes_in_its_version_and_a_table_without_one_refuses_it() -> (
+    None
+):
+    """Flips if the record rows a merge built (``stage_record``) are not published in the same version as the change
+    to their table, or a table the backend keeps no record of takes them (it is staged nothing more, as today)."""
+    shared = await SharedCopy([_FOLLOWED], records=(_TABLE,)).started()
+    copy = shared.copy
+    keys, rows = f"{STAGE_PREFIX}k", f"{STAGE_PREFIX}r"
+    await _staged(shared, copy.stage_rows, rows, _TABLE, _rows(("VA", 1, 1), ("VA", 2, 2)), _KEY)
+    await copy.apply_staged([StagedChange(table=_TABLE, key=_KEY, rows=rows)], mark=1)
+    spec = copy.record_spec(_TABLE)
+    assert spec is not None and spec.name == copy.backend.record_table(_TABLE)
+    entries = pa.table(
+        {"state": pa.array(["VA"], pa.string()), "geo_id": pa.array([1], pa.int64()), PREFIX_WIDTH: [2]},
+        schema=prefix_table_schema([pa.field("state", pa.string()), pa.field("geo_id", pa.int64())]),
+    )
+    stamp = ((29_480_000 * 60_000) << 15) + 1
+    page = copy.backend.record_page(_TABLE, entries, pa.array([stamp], pa.int64()), pa.array([False]))
+    await _staged(shared, copy.stage_keys, keys, _TABLE, _KEY, _keys(("VA", 1)), rows_stage=rows)
+    assert await _staged(shared, copy.stage_record, rows, _TABLE, page) == 1
+    await copy.apply_staged([StagedChange(table=_TABLE, key=_KEY, keys=keys, rows=rows)], mark=2)
+    assert shared.rows(_TABLE) == [("VA", 2, 2)]
+    assert shared.rows(spec.name) == [(29_480_000, 2, "VA", 1, stamp, False)]
+    plain = await _copy()
+    assert plain.copy.record_spec(_TABLE) is None
+    with pytest.raises(ValueError, match="no record"):
+        await _staged(plain, plain.copy.stage_record, rows, _TABLE, page)
+
+
 async def test_a_listener_is_told_once_the_whole_settle_after_a_start_ends_with_no_change_after_it() -> None:
     """Flips if the whole settle a start leaves due ends with no listener told (dev 2026-12-02: a copy started, its
     one catch-up pass told its listeners while the derived tables were still empty, then settled whole and told no

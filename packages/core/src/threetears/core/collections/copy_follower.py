@@ -122,6 +122,7 @@ from threetears.core.collections.copy_rail import rail_typed
 from threetears.core.collections.copy_key_work import (
     HEARD_INLINE_TEXT_KEYS,
     INLINE_KEYS,
+    RecordSpec,
     cleared_reach_job,
     cleared_reach_of,
     epoch_plan_answer,
@@ -1114,6 +1115,22 @@ class _StagesCopyDrops(Protocol):
         ...
 
 
+@runtime_checkable
+class _StagesRecords(Protocol):
+    """a copy's backend that keeps a record of recent deletes beside some delta-file tables (``copy_stages.
+    SharedCopyStages`` over ``shared_copy.SharedCopyBackend(records=)``): the merge builds the record's rows of the
+    stamped deletes and clears it applied, in the copy's worker, and they are staged in the same change as the table's
+    own rows. Any other backend keeps none and is staged nothing more."""
+
+    def record_spec(self, table: str) -> RecordSpec | None:
+        """what the merge builds ``table``'s record rows by; None for a table it keeps no record of."""
+        ...
+
+    def stage_record(self, stage: str, table: str, rows: Any) -> int:
+        """add ``table``'s record rows to ``stage`` (a stage of ``table``), after its pages; the rows staged."""
+        ...
+
+
 @dataclass(frozen=True, slots=True)
 class _FromFiles:
     """a pass's rows of one opted-in table, merged from its epochs' files onto the copy's rows (on a thread).
@@ -1128,6 +1145,8 @@ class _FromFiles:
         the last word on their keys (whose keys pages the pass stages with every other key's)
     :ivar dropped: per key, whether a writer's copy-only drop removed it (``HeldDeltaRows.dropped``): staged as a drops
         page too (:class:`_StagesCopyDrops`); None for none
+    :ivar record: the rows of the table's record of recent deletes the merge built (:class:`_StagesRecords`); None
+        for none
     """
 
     rows: Any
@@ -1137,6 +1156,7 @@ class _FromFiles:
     applied: int
     as_is: tuple[tuple[str, tuple[int, int, int, int, int, bytes] | None, int], ...] = ()
     dropped: Any = None
+    record: Any = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -7521,6 +7541,11 @@ class CopyFollower:
             staged[chunk_positions] = True
         if from_files is not None and from_files.as_is:
             await asyncio.to_thread(self._stage_as_is, table, rows_stage, from_files.as_is)
+        if from_files is not None and from_files.record is not None:
+            # in the same change as the table's rows: a record entry and the delete it names publish together
+            backend = self._backend
+            assert isinstance(backend, _StagesRecords)  # noqa: S101 -- the merge builds a record only for such a backend
+            await asyncio.to_thread(backend.stage_record, rows_stage, table.name, from_files.record)
         if fallbacks:
             self._fell_back(table, fallbacks)
         return await self._staged_now(table, take, staged, left_out, row_scopes)
@@ -7948,7 +7973,10 @@ class CopyFollower:
         # the end
         held = await self._held_arrow(table, take.keys if flags is None else take.keys.filter(pa.array(~flags)))
         keys_ipc, held_ipc, plan_bytes = await asyncio.to_thread(_merge_ipc, take.keys, held, plan)
-        wait, rows, at, from_l3, fell_back, applied, dropped = merged_answer(
+        # the table's record of recent deletes, for a backend keeping one of it: built where the merge runs
+        backend = self._backend
+        spec = backend.record_spec(table.name) if isinstance(backend, _StagesRecords) else None
+        wait, rows, at, from_l3, fell_back, applied, dropped, kept = merged_answer(
             await self._workers.run(
                 merged_job,
                 table.name,
@@ -7961,6 +7989,7 @@ class CopyFollower:
                 tuple(sorted(whys.items())),
                 None if root is None else str(root),
                 b"" if flags is None else np.asarray(flags, dtype=bool).tobytes(),
+                spec,
             )
         )
         if wait is not None:
@@ -7984,6 +8013,7 @@ class CopyFollower:
             applied=applied + sum(rows for _, _, rows in as_is),
             as_is=as_is,
             dropped=dropped if dropped is not None and dropped.any() else None,
+            record=kept,
         )
 
     async def _as_is(

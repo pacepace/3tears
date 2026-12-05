@@ -65,6 +65,7 @@ import pyarrow as pa
 from threetears.core.cache.duckdb import STAGE_PREFIX, StagedChange
 from threetears.core.collections.copy_follower import is_reload_stage
 from threetears.core.collections.copy_lane import ApplyLane
+from threetears.core.collections.copy_key_work import RecordSpec
 from threetears.core.collections.copy_reload import Reload, ReloadLane
 from threetears.core.collections.delta_files import CheckedFile
 from threetears.core.declared import whole_read_block
@@ -413,6 +414,39 @@ class SharedCopyStages:
         with self._lock:
             self._added(_named(stage), table, page)
         return int(keys.num_rows)
+
+    def record_spec(self, table: str) -> RecordSpec | None:
+        """what a merge builds ``table``'s record of recent deletes by (``SharedCopyBackend.record_spec``); None for a
+        table the backend keeps no record of (``records=``).
+
+        :param table: the table
+        :ptype table: str
+        :return: the spec, or None
+        :rtype: RecordSpec | None
+        """
+        return self._backend.record_spec(table)
+
+    def stage_record(self, stage: str, table: str, rows: Any) -> int:
+        """add rows of ``table``'s record of recent deletes (``SharedCopyBackend.record_page``'s, built where the
+        merge ran) to ``stage``, a stage of ``table``, after its pages: a rows page of the record table, so the record
+        and the deletes it names publish in one change.
+
+        :param stage: the stage, named with ``STAGE_PREFIX``
+        :ptype stage: str
+        :param table: the table the record is of
+        :ptype table: str
+        :param rows: the record's rows
+        :ptype rows: pyarrow.Table
+        :return: the rows staged
+        :rtype: int
+        :raises ValueError: for a table the backend keeps no record of, a stage of another table or a name not a
+            stage's
+        """
+        name = self._backend.record_table(table)
+        page = [ChangePage(ROWS, name, rows)] if rows.num_rows else []
+        with self._lock:
+            self._added(_named(stage), table, page)
+        return int(rows.num_rows)
 
     def unstage_keys(
         self, stages: Sequence[str], table: str, key: Annotated[Sequence[str], DeclaredKey], keys: Any
