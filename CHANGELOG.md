@@ -6,6 +6,32 @@ packages (bumped in lock-step).
 
 ## Unreleased
 
+### core: delta files carry the row epochs of their deletes and clears (format addition, version stays 4)
+
+A delta file of a versioned table (`row_versions`) now records the row epoch of every delete and clear it holds, so a
+later reader can keep the row with the newer row epoch, as L3 does, even when files arrive out of order. No reader uses
+the stamps yet; files read exactly as before.
+
+- A delete marker carries its delete's epoch in the table's `epoch` column (null before): the same stamp `mark_gone`
+  appends the gone version at in L3. The delete draws its epoch before recording the delete; no other stamp is drawn
+  in between, so a transaction's epochs keep their order.
+- New schema metadata `threetears.delta.prefix_epochs`: a JSON list of integers, one a prefix of
+  `threetears.delta.prefixes`, in the same order (copy-only clears last). A run delete's and a load's replace carry
+  their run markers' epoch, a reset its reset marker's; a copy-only clear, which sends no statement, a stamp drawn from
+  the writer's clock as the file is saved, above every row of its commit.
+- New schema metadata `threetears.delta.stamped = b"1"`: every marker and prefix in the file is stamped. Absent on every
+  older file, on a file the writer recreated or confirmed from L3, on an operator's `TRUNCATE` reset, and on any table
+  that is not versioned. Readers fall back to the file's order for those, for good.
+- New readers beside `file_prefixes`: `file_prefix_epochs(schema)` (an int64 array, or None for an unstamped file) and
+  `file_stamped(metadata)`.
+- Cost: no L3 statement added. No byte a row; 38 bytes a prefix and about 230 a file (an Arrow IPC file writes its
+  schema metadata twice), measured in `test_delta_file_stamps`.
+
+The format version stays "4": every reader reads the metadata by key, so an old pod reads a new file and a new pod an
+old one through a rolling upgrade (owner's ruling, 2026-12-05).
+
+**Consumers:** nothing to change; roll in any order.
+
 ### core: a failed load that replaced a prefix no longer leaves copies holding the prefix's old rows
 
 When a load replaced a prefix (cleared it, then wrote its rows) and failed part way, its clear had committed in L3, but

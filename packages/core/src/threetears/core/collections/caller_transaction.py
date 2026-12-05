@@ -891,7 +891,12 @@ class CallerTransaction:
             self._delta_of(collection).deletes(keys, scope=scope, epoch=epoch)
 
     def record_prefixes(
-        self, collection: BaseCollection[Any], prefixes: Sequence[Mapping[str, Any]], *, scope: Any = None
+        self,
+        collection: BaseCollection[Any],
+        prefixes: Sequence[Mapping[str, Any]],
+        *,
+        scope: Any = None,
+        epoch: int | None = None,
     ) -> None:
         """record key prefixes ``collection`` deleted whole in this transaction, as its table's delta file names them
         (decision 23: a copy and the fold clear their own rows under each); nothing for a table that does not opt in.
@@ -905,14 +910,18 @@ class CallerTransaction:
             the file carries beside each (:meth:`~threetears.core.collections.delta_files.TableDelta.clears`); None for
             none named
         :ptype scope: Any
+        :param epoch: the epoch of the run markers the delete wrote, which the file carries beside each prefix
+            (:meth:`~threetears.core.collections.delta_files.TableDelta.clears`); None for a table whose delete writes
+            none
+        :ptype epoch: int | None
         :return: nothing
         :rtype: None
         :raises ValueError: when a scope is named for a table whose file carries none
         """
         if collection.writes_delta_files:
-            self._delta_of(collection).clears(prefixes, scope=scope)
+            self._delta_of(collection).clears(prefixes, scope=scope, epoch=epoch)
 
-    def record_reset(self, collection: BaseCollection[Any]) -> None:
+    def record_reset(self, collection: BaseCollection[Any], *, epoch: int | None = None) -> None:
         """record that ``collection`` reset its table in this transaction (:meth:`enroll_reset`), as its delta file
         names it: the whole table cleared, the one empty prefix (:meth:`~threetears.core.collections.delta_files
         .TableDelta.clears_table`), before the rows the transaction appends after the marker; nothing for a table that
@@ -920,12 +929,14 @@ class CallerTransaction:
 
         :param collection: the collection that reset it
         :ptype collection: BaseCollection
+        :param epoch: the reset marker's epoch, which the file carries beside its clear; None for none
+        :ptype epoch: int | None
         :return: nothing
         :rtype: None
         :raises ValueError: when the transaction recorded rows of the table first
         """
         if collection.writes_delta_files:
-            self._delta_of(collection).clears_table()
+            self._delta_of(collection).clears_table(epoch=epoch)
 
     def record_copy_only_prefixes(
         self, collection: _CopyClearing, prefixes: Sequence[Mapping[str, Any]], *, scope: Any = None
@@ -2229,6 +2240,12 @@ async def save_delta_files(deltas: Mapping[str, TableDelta], *, version: int | N
             f"{sorted(deltas)}: the table opts in to delta files and no delta files directory is configured "
             f"(THREETEARS_DELTA_FILES_DIR); the write is refused rather than committed without its file"
         )
+    for delta in deltas.values():
+        if delta.stamps and delta.copy_prefixes:
+            # a copy-only clear sends no statement, so L3 holds no stamp for it: drawn here, on the writer's clock after
+            # every row of its commit was stamped (the clock only rises in a process), so it lies above each (owner's
+            # ruling, 2026-12-05: a copy-only clear removes rows at or below its stamp). One draw a file, no statement
+            delta.stamp_copy_clears(next_epoch())
     write_id = uuid.uuid7().hex if version is None else versioned_write_id(version, uuid.uuid7().hex)
     # in flight from here until the commit settles (:data:`~threetears.core.collections.delta_files.OWN_DELTA_SAVES`): what the orphan sweep goes by
     names = OWN_DELTA_SAVES.saving(list(deltas), write_id)

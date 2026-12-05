@@ -3443,6 +3443,9 @@ class SchemaBackedCollection(BaseCollection[EntityT], Generic[EntityT]):
             defaults=self.schema.delta_file_defaults,
             scope_column=self.schema.delta_scope,
             state_scope=self.schema.delta_state_scope,
+            # the writer draws every write's epoch of a versioned table, so its deletes and clears are stamped as L3
+            # records them, and its file says so when every one is (2026-12-05, TableDelta.stamped)
+            stamps=self.schema.versioned,
         )
 
     def _refuse_unfiled(self, writer: str) -> None:
@@ -5382,8 +5385,9 @@ class SchemaBackedCollection(BaseCollection[EntityT], Generic[EntityT]):
         # enrolled before the delete, so a delete whose outcome is unknown is settled with the rest
         transaction.enroll_prefixes(self, reach, marker_epoch=marking.get("epoch"))
         # a table that opts in to delta files: the commit's file names the prefixes, which a copy and the fold clear
-        # from their own rows (decision 23); no row is listed, so L3 is never read for them
-        transaction.record_prefixes(self, prefixes, scope=delta_scope)
+        # from their own rows (decision 23); no row is listed, so L3 is never read for them. Beside each, the run
+        # markers' epoch, so a reader comparing row epochs knows which rows the clear hides (2026-12-05)
+        transaction.record_prefixes(self, prefixes, scope=delta_scope, epoch=marking.get("epoch"))
         deleted = await store.delete_prefixes(
             self.table_name, [dict(prefix) for prefix in prefixes], conn=conn, **marking
         )
@@ -5470,8 +5474,9 @@ class SchemaBackedCollection(BaseCollection[EntityT], Generic[EntityT]):
         # enrolled before the write, so a reset whose outcome is unknown is settled with the rest
         transaction.enroll_reset(self, marker_epoch=epoch)
         # a table that opts in to delta files: the commit's file names the clear (the empty prefix) before the rows
-        # appended after the marker, and the reset's record names the file (study 2026-12-02, cause 2)
-        transaction.record_reset(self)
+        # appended after the marker, and the reset's record names the file (study 2026-12-02, cause 2); the clear
+        # carries the marker's epoch (2026-12-05)
+        transaction.record_reset(self, epoch=epoch)
         # the empty prefix is the whole table: the store writes the table's reset marker, never a DELETE
         written = await store.delete_prefixes(self.table_name, [{}], conn=conn, epoch=epoch)
         log.debug(
