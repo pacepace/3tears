@@ -6,15 +6,14 @@ forward and every quiet follower whose mark is older would be judged ``aged_out`
 a record on a key no reset names, written at declare, at restore (first) and every quiet-pass interval, keeps the first
 sequence moving only by age.
 
-The fake change log cannot roll up yet (order C1a adds it), so :class:`_RolledUp` stands in for "the records a reset
-rolled up are gone": it hides them from the fake's state, its reads by sequence and its reads by key, exactly what a
-rollup does to the real stream (``memstore.go:2004``: removing the first message moves ``first_seq`` to the next held).
+The fake change log rolls up as the stream does (order C1a): a reset record appended with ``supersedes`` drops its
+key's older records, and removing the first record moves ``first_seq`` to the next held (``memstore.go:2004``). The
+live check is ``packages/core/tests/integration/test_log_keeper_anchors_live.py``.
 """
 
 from __future__ import annotations
 
 import logging
-from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from typing import Any
 
@@ -24,10 +23,9 @@ from threetears.core.collections.epoch_change import ChangedRow, EpochChange, qu
 from threetears.core.collections.log_keeper import LogKeeper
 from threetears.core.collections.quiet_cleanup import LoadGate
 from threetears.core.ddl.row_epoch import restore_floor
-from threetears.core.testing.kv import FakeChangeLog, FakeNatsClient
+from threetears.core.testing.kv import FakeNatsClient
 from threetears.epoch import EPOCH_CHANGES_BUCKET, EpochChangeRetention, EpochGenerationSource
 from threetears.nats import set_default_namespace
-from threetears.nats.change_log import ChangeLogEntry, ChangeLogState
 
 from packages.core.tests.unit.collections.restore_pool import (
     RestorePool as _Pool,
@@ -57,39 +55,16 @@ class _Clock:
         return self.now
 
 
-class _RolledUp:
-    """the fake change log with the records a reset's rollup removed hidden from every read, as the stream drops them."""
+class _OlderSource:
+    """a source as an older threetears-epoch builds it: every member of the real one but ``raise_bound``."""
 
-    def __init__(self, inner: FakeChangeLog) -> None:
-        self.inner = inner
-        self.removed: set[int] = set()
+    def __init__(self, source: EpochGenerationSource) -> None:
+        self._source = source
 
     def __getattr__(self, name: str) -> Any:
-        return getattr(self.inner, name)
-
-    async def roll_up(self, key: str, before: int) -> None:
-        """drop every record of ``key`` before sequence ``before``: what a reset at ``before`` with the header does."""
-        state = await self.inner.state()
-        assert state is not None
-        for seq in range(state.first_seq, before):
-            entry = await self.inner.at(seq)
-            if entry is not None and entry.key == key:
-                self.removed.add(seq)
-
-    async def state(self) -> ChangeLogState | None:
-        state = await self.inner.state()
-        if state is None:
-            return None
-        first = state.first_seq
-        while first in self.removed and first <= state.last_seq:
-            first += 1
-        return replace(state, first_seq=first)
-
-    async def at(self, seq: int) -> ChangeLogEntry | None:
-        return None if seq in self.removed else await self.inner.at(seq)
-
-    async def records_after(self, key: str, seq: int, upto: int) -> list[ChangeLogEntry]:
-        return [entry for entry in await self.inner.records_after(key, seq, upto) if entry.seq not in self.removed]
+        if name == "raise_bound":
+            raise AttributeError(name)
+        return getattr(self._source, name)
 
 
 def _keeper(pool: _Pool, source: EpochGenerationSource, **kwargs: Any) -> LogKeeper:
@@ -171,11 +146,10 @@ async def test_a_reset_rolling_up_the_oldest_record_leaves_a_quiet_follower_comp
     first sequence moves past the oldest anchor, so a quiet follower of another table is walked ``aged_out`` (a false
     recovery) instead of complete."""
     bus = FakeNatsClient()
-    rolled = _RolledUp(bus.change_log(EPOCH_CHANGES_BUCKET))
-    bus.change_log = lambda name, **_: rolled  # type: ignore[method-assign, assignment]
     source = EpochGenerationSource(bus)
     keeper = _keeper(_Pool("none", datetime.now(UTC), []), source)
-    await keeper.run_pass()
+    await keeper.run_pass()  # declares the log, its anchor first
+    await keeper.run_pass()  # the anchor is in: the bound is raised and rollups turned on
     head = await source.log_state()
     assert head is not None
     # a quiet table's follower, its mark at the head before the loaded table's first record
@@ -183,11 +157,11 @@ async def test_a_reset_rolling_up_the_oldest_record_leaves_a_quiet_follower_comp
     await source.advance_with_change(_TABLE, [ChangedRow(ids=["CA", "r1", "ann"])])
     await source.advance_with_change(_TABLE, [ChangedRow(ids=["CA", "r1", "bob"])])
     reset = await source.advance_with_change(_TABLE, None, reason="reset")
-    reset_seq = int(reset.rpartition(":")[2])
-    await rolled.roll_up(f"_all.{_TABLE}.e", reset_seq)
 
     state = await source.log_state()
     assert state is not None
+    held = await bus.change_log(EPOCH_CHANGES_BUCKET).records_after(f"_all.{_TABLE}.e", 0, state.last_seq)
+    assert [f"{state.incarnation}:{entry.seq}" for entry in held] == [reset], "the reset rolled up its table's records"
     anchors = [record for record in await _records(source) if record.table == _ANCHOR]
     assert anchors and state.first_seq <= int(anchors[0].token.rpartition(":")[2]), state
     # the quiet table wrote nothing since its mark, so its generation read is its mark: the walk is complete exactly
@@ -201,24 +175,25 @@ async def test_the_scrub_skips_the_anchor_and_a_removed_sequence() -> None:
     """Flips if the scrub counts an anchor as a record a restore cannot read back, or fails on a sequence a rollup
     removed (``epoch_at`` answers None for it)."""
     bus = FakeNatsClient()
-    rolled = _RolledUp(bus.change_log(EPOCH_CHANGES_BUCKET))
-    bus.change_log = lambda name, **_: rolled  # type: ignore[method-assign, assignment]
     source = EpochGenerationSource(bus, database=_RING)
     incarnation = await source.start_log()
+    await source.raise_bound(rollups=True)
     now = datetime.now(UTC)
     pool = _Pool(incarnation, now, [{"log_incarnation": incarnation, "seq": 0, "at": now, "id": 1}])
     pool.own = [_TABLE]
     await source.advance_with_change(_ANCHOR, None, keys_unknown=True, tenant="_all")
-    gone = await source.advance_with_change(_TABLE, [ChangedRow(ids=["CA", "r1", "old"])])
+    gone = await source.advance_with_change(_TABLE, [ChangedRow(ids=["CA", "r1", "old"])], tenant="s-gone")
+    # a reset of that key alone rolls the record up: its sequence is a hole the scrub meets
+    await source.advance_with_change(_TABLE, None, reason="reset", tenant="s-gone")
     await source.advance_with_change(_TABLE, [ChangedRow(ids=["CA", "r1", "ann"])])
-    rolled.removed.add(int(gone.rpartition(":")[2]))
+    assert await source.epoch_at(int(gone.rpartition(":")[2])) is None
     keeper = _keeper(pool, source, scrub_every=timedelta(0))
 
     await keeper.run_pass()  # the first pass's scrub takes the head the next one checks up to
     scrubbed = (await keeper.run_pass()).scrub
 
     assert scrubbed.missing == 0, scrubbed
-    assert scrubbed.checked == 1, "only the table's held record: the anchors and the removed sequence are skipped"
+    assert scrubbed.checked == 2, "the table's held records (the reset, ann): anchors and the rolled-up hole skipped"
 
 
 class _RaisingSource(EpochGenerationSource):
@@ -254,9 +229,9 @@ async def test_the_bound_is_raised_with_rollups_only_after_an_anchor_once_per_le
 async def test_a_source_without_raise_bound_is_left_alone() -> None:
     """Flips if a keeper over a source that offers no ``raise_bound`` (an older threetears-epoch) fails its pass."""
     bus = FakeNatsClient()
-    source = EpochGenerationSource(bus)
+    source = _OlderSource(EpochGenerationSource(bus))
     assert not hasattr(source, "raise_bound")
-    keeper = _keeper(_Pool("none", datetime.now(UTC), []), source)
+    keeper = LogKeeper(_Pool("none", datetime.now(UTC), []), schema=_RING, log=source)
     await keeper.run_pass()
     done = await keeper.run_pass()
     assert done.started is None and done.adopted is None, done
