@@ -70,7 +70,8 @@ class _Dropping:
 
     async def drop_cached_prefixes(self, prefixes: Sequence[Mapping[str, str]]) -> int:
         self.dropped.append([dict(prefix) for prefix in prefixes])
-        return await super().drop_cached_prefixes(prefixes)  # type: ignore[misc]
+        dropped: int = await super().drop_cached_prefixes(prefixes)  # type: ignore[misc]
+        return dropped
 
 
 class _Marks(_Dropping, collection_for_schema(_DELTA, entity_class=_Mark)):  # type: ignore[misc]
