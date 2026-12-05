@@ -18,6 +18,16 @@ keeper's next pass. `EpochGenerationSource.start_log(anchor_s_min=...)` and `beg
 declare it so, the anchor's shape made in one place; the keeper passes them, and beside an older epoch or nats appends
 its anchor right after the declaration, as before. A keeper's first mark of a log it declared is now at sequence 1.
 
+### core: a restored change log holds one record a table changed, never its keys
+
+**Fixed:** a restore after NATS lost the change log named every version's key since its restore point: at real size
+37.09 MiB of a 64 MiB log, which later filled and froze a load. The log keeper now writes, per table, its newest reset
+since that point, its runs deleted since then, and ONE keys-unknown record whose `noted_between` brackets what was
+written since then (no `scopes`, no file, no row key). Whether a table changed is read from its scope epochs (a stamped
+table: one row a bucket), never from its versions, so the restore's L3 work and log share follow the table count. The
+restore's worker process is no longer spawned. `RESTORE_BUDGET_RATIO` is 0.25 (was 0.75), judged on the restore's
+own bytes: writes that landed in the restoring log meanwhile no longer refuse it (a truly full log refuses the append).
+
 ### epoch: a reset frees its table's older records, and a full change log always takes one
 
 **Fixed:** a reset (a clear, a truncate, an upgrade's reset) stacked on its table's records, so a log filled by loads

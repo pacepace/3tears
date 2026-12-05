@@ -1593,8 +1593,8 @@ class EpochGenerationSource(_ChangeLogReading):
         broker would drop a repeated one inside its dedup window), and a record appended twice is evicted
         twice.
 
-        The restore may fill at most :data:`RESTORE_BUDGET_RATIO` of ``max_bytes``, what the log already holds
-        included. A sequence is sized first and nothing is appended when it would pass; a stream is counted as
+        The restore may fill at most :data:`RESTORE_BUDGET_RATIO` of ``max_bytes`` with its own records (what the
+        log already holds is the log's own bound to refuse). A sequence is sized first and nothing is appended when it would pass; a stream is counted as
         it goes, and the restore stops, unlabelled, before the append that would pass it (the keeper's next
         pass sizes again, from the log as it then is).
 
@@ -1641,8 +1641,8 @@ class EpochGenerationSource(_ChangeLogReading):
         label stays the owner's, so the log's lifecycle keeps one owner. A record appended after the label reaches a
         follower that carried its mark over as any write's record does: it walks every record of the new log.
 
-        The same budget as :meth:`finish_restore`: at most :data:`RESTORE_BUDGET_RATIO` of ``max_bytes``, what the
-        log holds when this begins included (the owner's records already appended among them). Run again after an
+        The same budget as :meth:`finish_restore`: at most :data:`RESTORE_BUDGET_RATIO` of ``max_bytes`` with its own
+        records. Run again after an
         interruption, it appends afresh; a record appended twice is evicted twice.
 
         :param changes: what the ring's notes say changed, per table
@@ -1687,7 +1687,9 @@ class EpochGenerationSource(_ChangeLogReading):
         :raises RestoreTooLargeError: when the changes would pass the budget
         :raises GenerationUnavailableError: when the log cannot be written
         """
-        budget = None if not state.max_bytes else state.max_bytes * RESTORE_BUDGET_RATIO - state.bytes
+        # the restore's own bytes, never what the log holds already: one small record a table changed, so refusing it
+        # because writes landed meanwhile would only put every follower behind; a log truly full refuses the append
+        budget = None if not state.max_bytes else state.max_bytes * RESTORE_BUDGET_RATIO
         if isinstance(changes, Sequence):
             needed = _restored_bytes(_restored_records(changes, self._database))
             if budget is not None and needed > budget:
