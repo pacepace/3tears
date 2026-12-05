@@ -6,6 +6,19 @@ packages (bumped in lock-step).
 
 ## Unreleased
 
+### core: the copy can declare a record of recent deletes beside a delta-file table
+
+`SharedCopyBackend(records=)` names the delta-file tables the copy keeps a record of recent deletes and clears for. The
+backend adds each one's record table itself (`SharedCopyBackend.record_table` names it): the entry's minute bucket, its
+depth (how many key columns it names, 0 for a reset), the table's key columns, never null (filled past the depth with
+"", 0, False or the epoch's first instant), its stamp and its copy-only flag, a part a minute bucket, never packed.
+Products never name it, so it is in no checkpoint and the start's whole settle of the derived tables never touches it.
+`SharedCopyBackend.record_page` builds its rows in Arrow. Nothing writes or reads it yet; a copy given no `records`
+is unchanged. A record of a table keyed by a type with no fixed value (a float) is refused as the backend is made.
+
+**Added:** `SharedCopyBackend(records=)`, `SharedCopyBackend.record_table`, `SharedCopyBackend.record_page`, and
+`SharedCopy(records=)` in `threetears.core.testing.published_copy`.
+
 ### core: a waiting table whose epoch log is replaced waits for the new log's recovered full
 
 A copy's table already waiting for a full (after a missing record, a reset, a lost or covered file, or past its held
