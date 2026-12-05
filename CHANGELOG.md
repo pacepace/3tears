@@ -16,16 +16,20 @@ list ends (owner's rulings 2026-12-04, "the copy catches up from the saved files
 applied from its file as a keys-unknown record's is: the prefixes or the reset's clear the file names, then its keys;
 the copy's merge takes each such epoch's file from the list, never asking the log for a record it no longer holds.
 Everything is decided before anything is applied: the list's position for the mark, its records, the log's walk from
-the list's end, every file present on the volume by name, and the file of every reset, load or clear read. A list
-that cannot answer (no list, a mark before its start, a gap, thinned, another log with no lineage, the log let go past
-the list's end, a record naming no file, a file not on the volume, a list disagreeing with the mark) recovers from the
-full as before, typed, with nothing applied; a list the writer has not begun on this log, or a log moved under the
-walk, is a wait, never the change notes. The waits the log's walk keeps stay waits: an owed file not yet written, an
-unconfirmed file not yet confirmed. Reads, all by key: the mark's list position (about `log2(blocks)` blocks), then
-`ceil(R / 128) + 1` blocks and the R files for R records, then the log from the list's end; nothing from L3.
+the list's end, every file present on the volume by name, and every file's keys read (each file read once, a listed
+reset's included: the keys that showed it says the clear are the ones it is applied from). A list that cannot answer
+(no list, a mark before its start, a gap, thinned, another log with no lineage, the log let go past the list's end, a
+record naming no file, a file not on the volume or unreadable, at the check or deleted before its read, a list
+disagreeing with the mark) recovers from the full as before, typed, with nothing applied; a list the writer has not
+begun on this log, a log moved under the walk, or a file its table's owner owes and has not written yet, is a wait with
+nothing applied, never the change notes. An owed file written but not confirmed, and an unconfirmed file not yet
+confirmed, stay the waits the log's walk keeps. Reads, all by key: the mark's list position (about `log2(blocks)`
+blocks), then `ceil(R / 128) + 1` blocks and the R files for R records, then the log from the list's end; nothing from
+L3.
 
 **Added:** `delta_list.delta_list_listed` (the list read alone to where it vouches);
-`CollectionRegistry.catch_up_from_list` and its answer `registry.ListCatchUp`.
+`CollectionRegistry.catch_up_from_list` and its answer `registry.ListCatchUp`; `CollectionRegistry.apply_epoch_change`
+takes `reset_file`, a reset's file keys already read (optional; omitted, the file is read there as before).
 
 **Consumers:** nothing to change; roll in any order. The change is inside one copy's process. A copy that used to wait
 for a recovered full after a day away now catches up from the list, so `collection_whole_reloads_total{why="lost_log"}`
