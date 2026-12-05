@@ -162,6 +162,58 @@ def test_a_held_key_rewritten_by_a_partial_write_takes_the_new_rows_epoch(tmp_pa
     assert _held_now(rows) == [{"state": "VA", "geo_id": 1, "votes": 11, "epoch": 9}]
 
 
+def test_a_file_row_older_than_the_held_row_is_turned_away_and_one_at_or_above_it_applies(tmp_path: Path) -> None:
+    """Flips if a file row whose row epoch is below the held row's replaces it (the owner's ruling of 2026-12-04:
+    readers keep the row that is actually newer, as L3 does), or one at or above it does not (equal is the same
+    version: idempotent). A row turned away is still the file's word on the key, never a key the file lacks."""
+    rows = _stamped_held([("VA", 1, 20, 20), ("VA", 2, 12, 12), ("VA", 3, 15, 15)])
+    missing = rows.apply(
+        _stamped_file(tmp_path, "w1", [("VA", 1, 99, 12), ("VA", 2, 98, 20), ("VA", 3, 97, 15)], list(_STAMPED_TYPES)),
+        np.array([0, 1, 2]),
+    )
+    assert len(missing) == 0
+    assert _held_now(rows) == [
+        {"state": "VA", "geo_id": 1, "votes": 20, "epoch": 20},
+        {"state": "VA", "geo_id": 2, "votes": 98, "epoch": 20},
+        {"state": "VA", "geo_id": 3, "votes": 97, "epoch": 15},
+    ]
+    assert (rows.compared, rows.applied) == (3, 2)
+
+
+def test_with_no_row_epoch_on_either_side_the_later_file_wins_as_before(tmp_path: Path) -> None:
+    """Flips if a file row is turned away when the held row or the file row has no row epoch to compare (a null, or a
+    table or part holding no ``epoch`` column: old parts, a copy that does not hold it): the file row then wins, as
+    every applier did before (the fallback, 2026-12-05)."""
+    unstamped = {"state": pa.string(), "geo_id": pa.int64(), "votes": pa.int64()}
+    no_column = _stamped_held([("VA", 1, 20, None)], unstamped)
+    no_column.apply(_stamped_file(tmp_path, "a", [("VA", 1, 99, 12)], list(_STAMPED_TYPES)), np.array([0]))
+    assert _held_now(no_column) == [{"state": "VA", "geo_id": 1, "votes": 99}]
+    held_null = _stamped_held([("VA", 1, 20, None)])
+    held_null.apply(_stamped_file(tmp_path, "b", [("VA", 1, 99, 12)], list(_STAMPED_TYPES)), np.array([0]))
+    assert _held_now(held_null) == [{"state": "VA", "geo_id": 1, "votes": 99, "epoch": 12}]
+    file_null = _stamped_held([("VA", 1, 20, 20)])
+    file_null.apply(_stamped_file(tmp_path, "c", [("VA", 1, 99, None)], list(_STAMPED_TYPES)), np.array([0]))
+    # the row applied is of an unknown version: its epoch is the file's null, never the held row's 20 beside its values
+    assert _held_now(file_null) == [{"state": "VA", "geo_id": 1, "votes": 99, "epoch": None}]
+    delta = TableDelta(name="results", types=unstamped, key=_KEY)
+    delta.rows([{"state": "VA", "geo_id": 1, "votes": 99}], list(unstamped))
+    file_lacks = _stamped_held([("VA", 1, 20, 20)])
+    file_lacks.apply(read_delta_table(tmp_path / write_delta_file(tmp_path, delta, "d")), np.array([0]))
+    assert _held_now(file_lacks) == [{"state": "VA", "geo_id": 1, "votes": 99, "epoch": None}]
+    # compared only where both sides hold the column: a null there compares as unknown, and the file row applies
+    assert [rows.compared for rows in (no_column, held_null, file_null, file_lacks)] == [0, 1, 1, 0]
+
+
+def test_a_delete_keeps_the_order_of_the_files_whatever_the_held_rows_epoch(tmp_path: Path) -> None:
+    """Flips if a delete marker is held to the row epoch rule before its stamps are built: a marker carries none yet
+    (reports design, build order 1 and 6), so a delete applies in file order, as before."""
+    rows = _stamped_held([("VA", 1, 20, 20)])
+    delta = TableDelta(name="results", types=_STAMPED_TYPES, key=_KEY)
+    delta.deletes([("VA", 1)])
+    rows.apply(read_delta_table(tmp_path / write_delta_file(tmp_path, delta, "w1")), np.array([0]))
+    assert _held_now(rows) == []
+
+
 #: the real size the audit measured: a 200,000-row file of 15 text columns
 _ROWS = 200_000
 _WIDE = ("state", "geo_id", *(f"c{index:02d}" for index in range(13)))

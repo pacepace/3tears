@@ -2431,8 +2431,14 @@ class HeldDeltaRows:
     set and keeps every other (its ``date_created`` among them). A key under a prefix the file clears is not held
     before the file's own changes of it. A key's several changes in one file apply in the order written.
 
+    **Newer wins, for rows** (the owner's ruling of 2026-12-04): when the rows hold the row epoch (``epoch``), an
+    upsert whose epoch is below the row the key held before the file is turned away, as L3 keeps the newest; an equal
+    one applies; a null on either side, or a file lacking the column, applies as before. Every applied row's epoch is
+    taken, whatever its write set. Delete markers and clears keep the order of the files until they carry stamps.
+
     :ivar key: the table's key columns, in key order
     :ivar applied: how many changes were applied, each once
+    :ivar compared: how many file rows were compared with a held row by row epoch
     """
 
     def __init__(
@@ -2475,6 +2481,9 @@ class HeldDeltaRows:
         #: (:attr:`DeltaTable.copy_prefixes`): set by that clear, unset by any later change or clear of the key
         self._dropped = np.zeros(self._count, dtype=bool)
         self.applied = 0
+        #: the rows hold the row epoch: a file row is then compared with the held row by it (:meth:`_newer_or_unknown`)
+        self._stamped = EPOCH_COLUMN in self._types
+        self.compared = 0
 
     def positions_of(self, rows: Any) -> Any:
         """each row's key's position among the keys; -1 for a key not among them (:meth:`_positions`)."""
@@ -2589,6 +2598,9 @@ class HeldDeltaRows:
         keys = at[rows]
         changed = np.zeros(self._count, dtype=bool)
         changed[keys] = True
+        # the keys holding a row from before this file (none under a prefix it clears): the rows a file row is compared
+        # with by row epoch. A key's own earlier change in this file unsets it, so its later ones apply in file order
+        before = self._held.copy() if self._stamped else None
         # each key's changes in the order written: every key's first change at once, then every second, ...
         order = np.lexsort((rows, keys))
         rows, keys = rows[order], keys[order]
@@ -2599,11 +2611,20 @@ class HeldDeltaRows:
             rank = np.arange(len(keys)) - np.repeat(starts, np.diff(np.append(starts, len(keys))))
             for nth in range(int(rank.max()) + 1):
                 this = rank == nth
-                self._changes(delta, keys[this], rows[this])
+                self._changes(delta, keys[this], rows[this], before)
         return positions[~(changed[positions] | cleared[positions])]
 
-    def _changes(self, delta: DeltaTable, keys: Any, rows: Any) -> None:
-        """apply one change to each of ``keys``: the file's row at the same index of ``rows``.
+    def _newer_or_unknown(self, delta: DeltaTable, keys: Any, rows: Any, deleted: Any, before: Any) -> Any:
+        """which of one change a key apply by the row epoch rule: every one but an upsert whose row epoch is below the
+        row the key held before the file. Counts the rows compared (:attr:`compared`).
+
+        Why (the owner's ruling of 2026-12-04, built 2026-12-05): L3 keeps the newest row epoch of a key whatever the
+        order its commits' records reach the epoch log, and a writer's ledger may append a lost record late, after a
+        later commit's of the same key. Applying files in log order then left a copy holding a row L3 does not. Equal
+        epochs apply (the same version, idempotent). A null on either side, or a file lacking the column, applies, as
+        every file did before: rows of an older writer or a copy holding no epoch keep the log's order. Delete markers,
+        prefix clears and resets carry no stamp yet and keep the file order. The compare is over the rows this pass
+        already holds by key and the file already read: one vectorised compare, no read.
 
         :param delta: the file
         :ptype delta: DeltaTable
@@ -2611,11 +2632,51 @@ class HeldDeltaRows:
         :ptype keys: numpy.ndarray
         :param rows: each one's change, as the file's row index
         :ptype rows: numpy.ndarray
+        :param deleted: per change, whether it is a delete marker
+        :ptype deleted: numpy.ndarray
+        :param before: per key, whether it holds a row from before this file and no earlier change of this file
+        :ptype before: numpy.ndarray
+        :return: one flag a change: it applies
+        :rtype: numpy.ndarray
+        """
+        met = ~deleted & before[keys]
+        if EPOCH_COLUMN not in delta.rows.column_names or not met.any():
+            return np.ones(len(keys), dtype=bool)
+        at = np.flatnonzero(met)
+        filed = self._typed(delta.rows.column(EPOCH_COLUMN).take(pa.array(rows[at])), EPOCH_COLUMN)
+        held = self._columns[EPOCH_COLUMN].take(pa.array(keys[at]))
+        older = np.asarray(pc.fill_null(pc.less(filed, held), False).to_numpy(zero_copy_only=False), dtype=bool)
+        self.compared += len(at)
+        applies = np.ones(len(keys), dtype=bool)
+        applies[at[older]] = False
+        return applies
+
+    def _changes(self, delta: DeltaTable, keys: Any, rows: Any, before: Any = None) -> None:
+        """apply one change to each of ``keys``: the file's row at the same index of ``rows``; on a table holding the
+        row epoch, an upsert older than the row the key held before the file is turned away (:meth:`_newer_or_unknown`).
+
+        :param delta: the file
+        :ptype delta: DeltaTable
+        :param keys: the keys' positions, each once
+        :ptype keys: numpy.ndarray
+        :param rows: each one's change, as the file's row index
+        :ptype rows: numpy.ndarray
+        :param before: per key, whether it holds a row from before this file and no earlier change of this file; None
+            on a table not holding the row epoch
+        :ptype before: numpy.ndarray | None
         :return: nothing
         :rtype: None
         """
         index = pa.array(rows)
         deleted = np.asarray(delta.deleted.take(index).to_numpy(zero_copy_only=False), dtype=bool)
+        if before is not None:
+            applies = self._newer_or_unknown(delta, keys, rows, deleted, before)
+            if not applies.all():
+                keys, rows, deleted = keys[applies], rows[applies], deleted[applies]
+                index = pa.array(rows)
+            before[keys] = False
+            if not len(keys):
+                return
         written = np.asarray(delta.written.take(index).to_numpy(zero_copy_only=False), dtype=np.int64)
         held = self._held[keys]
         named = set(delta.rows.column_names)
@@ -2623,13 +2684,13 @@ class HeldDeltaRows:
             sets = np.fromiter((name in columns for columns in delta.sets), dtype=bool, count=len(delta.sets))
             # a key not held takes the file's row whole; a held one the columns its write set
             from_file = ~held | sets[written]
-            if name == EPOCH_COLUMN and name in named:
+            if name == EPOCH_COLUMN:
                 # Why (2026-12-05): the row epoch is immutable on versioned tables, so no write's set names it, yet
                 # every write leaves a new version at its own epoch in L3. A held key kept its first epoch when a later
-                # file rewrote it, and a reader comparing epochs compared against a stale one. A row's epoch is taken
-                # from every applied row that carries one; a null (an older writer's row) keeps the held one
-                stamped = delta.rows.column(name).take(index).is_valid()
-                from_file = from_file | np.asarray(stamped.to_numpy(zero_copy_only=False), dtype=bool)
+                # file rewrote it, and a reader comparing epochs compared against a stale one. Every applied row's
+                # epoch is taken, a null one too (a file of an older writer, or one lacking the column): the row is then
+                # of an unknown version, and the next file's row wins it by order, never turned away by a stale epoch
+                from_file = np.ones(len(keys), dtype=bool)
             if not from_file.any():
                 continue
             values = (

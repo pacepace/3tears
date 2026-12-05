@@ -20,7 +20,9 @@ from hypothesis import HealthCheck, given, settings
 from hypothesis import strategies as st
 
 pa = pytest.importorskip("pyarrow")
+np = pytest.importorskip("numpy")
 
+import threetears.core.collections.delta_files as delta_files  # noqa: E402
 from threetears.core.collections.delta_files import (  # noqa: E402
     DeltaChange,
     TableDelta,
@@ -181,3 +183,65 @@ def test_a_real_size_part_is_folded_with_no_python_row(tmp_path: Path) -> None:
     assert (first["geo_id"], first["c00"], first["c01"]) == (untouched, "c00-second", "c01-first")
     assert (last["geo_id"], last["c00"], last["c01"]) == (_HELD + _CHANGED // 2 - 1, "c00-second", "c01-first")
     assert _HELD - _CHANGED // 2 + 500 not in set(merged.column("geo_id").slice(0, 2000).to_pylist())
+
+
+#: a table whose rows carry their L3 row epoch (``ddl/row_epoch.EPOCH_COLUMN``), as every reports delta-file table's do
+_STAMPED_TYPES = {"state": pa.string(), "geo_id": pa.int64(), "votes": pa.int64(), "epoch": pa.int64()}
+_STAMPED_SCHEMA = pa.schema(list(_STAMPED_TYPES.items()))
+
+
+def _stamped_delta(tmp_path: Path, write: str, rows: Sequence[tuple[str, int, int, int]]) -> Any:
+    delta = TableDelta(name="results", types=_STAMPED_TYPES, key=_KEY)
+    delta.rows([{"state": s, "geo_id": g, "votes": v, "epoch": e} for s, g, v, e in rows], list(_STAMPED_TYPES))
+    return read_delta_table(tmp_path / write_delta_file(tmp_path, delta, write))
+
+
+def test_two_upserts_of_one_key_folded_out_of_row_epoch_order_fold_to_the_newer_row(tmp_path: Path) -> None:
+    """Flips if the fold keeps the row of the later file when its row epoch is below the earlier file's: the fold's
+    twin of the copy's test (two commits of one key appended out of row-epoch order). L3 keeps the newest row epoch,
+    whatever order the records reached the log (the owner's ruling of 2026-12-04)."""
+    held = pa.Table.from_pylist([{"state": "VA", "geo_id": 1, "votes": 10, "epoch": 3}], schema=_STAMPED_SCHEMA)
+    # the log's order: w2's record (row epoch 20) first, w1's (row epoch 12) after it
+    deltas = [_stamped_delta(tmp_path, "w2", [("VA", 1, 22, 20)]), _stamped_delta(tmp_path, "w1", [("VA", 1, 11, 12)])]
+    folded = fold_delta_tables(_KEY, held, deltas, _STAMPED_TYPES)
+    assert folded.to_pylist() == [{"state": "VA", "geo_id": 1, "votes": 22, "epoch": 20}]
+
+
+#: a night-size part: a million rows of one state
+_NIGHT = 1_000_000
+
+
+def test_folding_five_changed_rows_into_a_million_row_part_compares_only_those_five(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Flips if the row epoch rule compares more rows than the files change: a fold of 5 rows over 3 files into a
+    million-row part compares 5 rows, each with its held row already merged by key (2026-12-05: no read, no scan)."""
+    made: list[delta_files.HeldDeltaRows] = []
+
+    class _Counted(delta_files.HeldDeltaRows):
+        def __init__(self, *args: Any, **kwargs: Any) -> None:
+            super().__init__(*args, **kwargs)
+            made.append(self)
+
+    monkeypatch.setattr(delta_files, "HeldDeltaRows", _Counted)
+    geo = np.arange(_NIGHT, dtype=np.int64)
+    held = pa.table(
+        {"state": pa.array(["VA"] * _NIGHT), "geo_id": geo, "votes": geo, "epoch": np.full(_NIGHT, 100, np.int64)},
+        schema=_STAMPED_SCHEMA,
+    )
+    deltas = [
+        _stamped_delta(tmp_path, "w1", [("VA", 10, -1, 200), ("VA", 20, -2, 50)]),
+        _stamped_delta(tmp_path, "w2", [("VA", 30, -3, 300)]),
+        _stamped_delta(tmp_path, "w3", [("VA", 999_999, -4, 400), ("VA", 40, -5, 100)]),
+    ]
+    folded = fold_delta_tables(_KEY, held, deltas, _STAMPED_TYPES)
+    (rows,) = made
+    assert rows.compared == 5 == sum(delta.rows.num_rows for delta in deltas)
+    changed = folded.slice(_NIGHT - 5).sort_by("geo_id").to_pylist()
+    assert [(row["geo_id"], row["votes"], row["epoch"]) for row in changed] == [
+        (10, -1, 200),
+        (20, 20, 100),
+        (30, -3, 300),
+        (40, -5, 100),
+        (999_999, -4, 400),
+    ]
