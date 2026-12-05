@@ -313,6 +313,26 @@ async def test_the_owner_writes_an_owed_keys_file_from_every_record_s_listed_key
     assert _NoL3.statements == 0
 
 
+async def test_an_owed_keys_file_of_a_record_naming_prefixes_carries_each_prefix_s_clear(tmp_path: Path) -> None:
+    """Flips if the owner's write of an owed ``keys`` file drops a prefix its record names (2026-12-05, the question of
+    whether every rewritten file carries its record's clears): the change cleared that prefix in L3, and a copy applies
+    a file's own clears alone, so it would keep the prefix's rows L3 deleted. Nothing is read from L3."""
+    source, recreator, fold = await _owned(tmp_path)
+    token = await advance_recording(
+        source, _TABLE, None, prefixes=[{"race": "r1"}], owed_delta_file=_OWED, owed_kind="keys"
+    )
+    record = await source.change(_TABLE, str(token))
+    assert record is not None and record.delta_file_owed == "keys" and record.prefixes == [{"race": "r1"}]
+    _NoL3.statements = 0
+
+    assert await recreator.confirm_owed(_TABLE, record) == "recreated"
+    read = read_delta_key_rows(tmp_path / _OWED, state_column="race", table=_TABLE)
+    assert read.confirmed and read.keys_only
+    assert read.prefixes.column("race").to_pylist() == ["r1"]
+    assert read.prefixes.column(PREFIX_WIDTH).to_pylist() == [1], "the prefix's clear, not the table's"
+    assert _NoL3.statements == 0
+
+
 async def test_an_owed_keys_file_of_a_change_not_wholly_appended_is_pending_never_written_partial(
     tmp_path: Path,
 ) -> None:
