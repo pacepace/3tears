@@ -1568,9 +1568,18 @@ class CollectionRegistry:
                 # a failed load request's file, not yet written again from L3 (missing or unreadable, or reading
                 # unconfirmed): the copy waits for it, as the walk tells it (_apply_unconfirmed_prefixes), with the
                 # prefixes the file clears when it reads (none known when it does not: the wait holds every state)
+                # WHY (2026-12-05): never the file's copy-only drops (DeltaKeys.copy_only). A failed request's drops
+                # never apply (the writer's confirm leaves them out, DeltaRecreator._confirmed_delta), and the walk's
+                # wait holds only the record's prefixes, which name none; held here, their states waited for the
+                # confirm for nothing. A confirmed file never comes here: its drops apply with it below
+                waited = (
+                    prefixes
+                    if isinstance(reach, str)
+                    else [prefix for at, prefix in enumerate(prefixes) if at not in reach.copy_only]
+                )
                 _unconfirmed_files_waited().labels(table=table_name).inc()
                 why = reach if isinstance(reach, str) else UNCONFIRMED_FILE_WAIT
-                if not await self._wanted(table_name, record.token, record.file, why, prefixes=prefixes):
+                if not await self._wanted(table_name, record.token, record.file, why, prefixes=waited):
                     hole = (record.token, UNCONFIRMED_FILE_WAIT)
                     break
             elif record.owed is not None and not reach.confirmed:

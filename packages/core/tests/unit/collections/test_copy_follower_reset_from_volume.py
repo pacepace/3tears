@@ -3536,6 +3536,67 @@ async def test_an_aged_out_copy_meeting_an_unconfirmed_listed_file_waits_for_it_
     world.follower.stop()
 
 
+async def test_an_aged_out_copys_wait_for_an_unconfirmed_listed_file_holds_none_of_its_copy_only_drops_states(
+    _volume: Path,
+) -> None:
+    """Flips if an aged-out copy waiting for a listed failed load request's unconfirmed file holds the states of the
+    copy-only drops the file carries (the load's last request names its drops in its file) as well as the states it
+    clears: a failed request's drops never apply (the writer's confirm leaves them out), and the log's walk holds only
+    the record's prefixes, so VA stayed held until the confirm for nothing (seen 2026-12-05). The wait holds IL alone."""
+    world = _World(_volume)
+    await world.started()
+    tokens = [_wrote(world, [("VA", 1, 111)])]
+    world.writes += 1
+    delta = TableDelta(name=_RESET, types=_TYPES, key=_KEY)
+    delta.clears([{"state": "IL"}])
+    delta.rows([dict(zip(_NAMES, ("IL", 7, 7), strict=True))], list(_NAMES))
+    delta.copy_clears([{"state": "VA", "geo_id": 3}])
+    unconfirmed = write_delta_file(_volume, delta, f"w{world.writes}")
+    assert read_delta_file_keys(_volume / unconfirmed, table=_RESET).copy_only == (1,), "the drop is in the file"
+    tokens.append(world.log.intent(_RESET, [{"state": "IL"}], unconfirmed, "loader"))
+    world.lock.commit("state:IL")
+    _list(world, tokens)
+    world.log.age_out(_RESET)
+    await world.follower.catch_up()
+    assert unconfirmed in world.follower.status().waiting_for_file.get(_RESET, "")
+
+    world.write(_OTHER, [("IL", 9, 9)])
+    await world.follower.catch_up()
+
+    stamp = world.follower.status().stamp
+    assert isinstance(stamp, PartialStamp), f"labelled {stamp!r} while a load's file is unconfirmed"
+    assert "state:IL" in stamp.held, "the load's own state stays at the epoch the copy holds"
+    assert "state:VA" not in stamp.held, f"a failed request's copy-only drop's state is held: {sorted(stamp.held)}"
+    assert ("VA", 3, 13) in world.copy(_RESET), "a failed request's drop was applied"
+    assert world.l3.statements[_RESET] == 0
+    world.follower.stop()
+
+
+async def test_an_aged_out_copy_applies_a_confirmed_listed_files_copy_only_drops(_volume: Path) -> None:
+    """Flips if an aged-out copy catching up from the list leaves out a confirmed listed file's copy-only drops: a
+    successful load's drops are meant for every copy, so the dropped key leaves the copy while L3 keeps it, as the log's
+    walk applies them."""
+    world = _World(_volume)
+    await world.started()
+    world.writes += 1
+    delta = TableDelta(name=_RESET, types=_TYPES, key=_KEY)
+    delta.rows([dict(zip(_NAMES, ("VA", 5, 555), strict=True))], list(_NAMES))
+    delta.copy_clears([{"state": "VA", "geo_id": 3}])
+    file = write_delta_file(_volume, delta, f"w{world.writes}")
+    world.l3.put(_RESET, [("VA", 5, 555)])
+    token = world.log.commit(_RESET, [("VA", 5)], delta_file=file)
+    world.lock.commit("state:VA")
+    _list(world, [token])
+    world.log.age_out(_RESET)
+    assert await world.follower.catch_up()
+    copy = world.copy(_RESET)
+    assert ("VA", 5, 555) in copy
+    assert ("VA", 3, 13) not in copy, "a successful load's copy-only drop was not applied"
+    assert ("VA", 3, 13) in world.l3.held(_RESET)
+    assert world.l3.statements[_RESET] == 0
+    world.follower.stop()
+
+
 @pytest.mark.parametrize("why", ["file_missing", "file_unreadable"])
 async def test_an_aged_out_copy_meeting_an_unconfirmed_listed_file_missing_or_unreadable_waits_for_it_as_the_walk_does(
     _volume: Path, monkeypatch: pytest.MonkeyPatch, why: str
