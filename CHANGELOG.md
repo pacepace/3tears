@@ -6,6 +6,17 @@ packages (bumped in lock-step).
 
 ## Unreleased
 
+### core: confirming a failed load's file leaves its copy-only drops out
+
+A failed load request's unconfirmed file can carry its load's copy-only drops. The writer confirming it took them for
+ordinary clears: it read L3 under each drop's prefix (rows its own clear had already read) and wrote the drop into the
+confirmed file as a clear. A failed request's drops never apply, so the confirm now neither clears nor reads under
+them; a file key under a drop alone is read by key like any other key the request sent. Copies ended equal to L3
+before as well; one needless prefix read per drop per confirm is gone.
+
+**Added:** `DeltaKeys.copy_only`, the positions of the copy-only clears among `DeltaKeys.prefixes`
+(`read_delta_file_keys` fills it from the file's metadata).
+
 ### core: the shared copy's apply can keep the newer row (flag, no caller yet)
 
 `SharedCopyBackend.apply(..., keep_newer=True)` turns away a written row whose `epoch` is below the held row's of its
