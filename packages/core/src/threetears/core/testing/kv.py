@@ -98,6 +98,7 @@ from threetears.nats.errors import (
     KvError,
     KvFullError,
     KvReadRefusedError,
+    KvRollupRefusedError,
     PublishError,
 )
 from threetears.nats.kv_watch import DEFAULT_KEY_WATCH_HEARTBEAT, DEFAULT_KEY_WATCH_RETRY, KvKeyUpdate
@@ -961,6 +962,8 @@ class FakeChangeLog:
         self._next_seq = 1
         self._max_bytes: int | None = None
         self._max_age: timedelta | None = None
+        #: whether the log permits a superseding append (``allow_rollup_hdrs``); a declared log does not
+        self._rollups = False
         self._bytes = 0
         #: both read-only snapshots, replaced whole
         self._seen_ids: Mapping[str, int] = frozen()
@@ -1032,6 +1035,7 @@ class FakeChangeLog:
             self._incarnation = incarnation or f"fake-{uuid7()}"
             self._max_bytes = max_bytes
             self._max_age = max_age
+            self._rollups = False
             self._entries = []
             self._bytes = 0
             self._seen_ids = frozen()
@@ -1092,9 +1096,31 @@ class FakeChangeLog:
         assert state is not None
         return state
 
+    async def raise_bound(self, max_bytes: int, *, rollups: bool) -> dict[str, tuple[Any, Any]]:
+        """raise the bound to ``max_bytes`` when lower (never lowering it), and with ``rollups`` permit them.
+
+        :param max_bytes: the bound the log should hold at least
+        :ptype max_bytes: int
+        :param rollups: whether to permit superseding appends
+        :ptype rollups: bool
+        :return: each setting changed, as ``{field: (before, after)}``; empty when nothing changed
+        :rtype: dict[str, tuple[Any, Any]]
+        :raises KvBucketNotFoundError: when the log is absent
+        """
+        self._present_or_raise()
+        await _YieldOnce()
+        changes: dict[str, tuple[Any, Any]] = {}
+        if self._max_bytes is not None and 0 < self._max_bytes < max_bytes:
+            changes["max_bytes"] = (self._max_bytes, max_bytes)
+            self._max_bytes = max_bytes
+        if rollups and not self._rollups:
+            changes["allow_rollup_hdrs"] = (False, True)
+            self._rollups = True
+        return changes
+
     @property
     def max_bytes(self) -> int | None:
-        """the byte bound it was declared with.
+        """the byte bound it holds: as declared, or as :meth:`raise_bound` raised it.
 
         :return: the bound
         :rtype: int | None
@@ -1110,8 +1136,14 @@ class FakeChangeLog:
         """
         return self._max_age
 
-    async def append(self, key: str, value: bytes, *, msg_id: str) -> int:
+    async def append(self, key: str, value: bytes, *, msg_id: str, supersedes: bool = False) -> int:
         """append one record, deduplicated by ``msg_id``, and say its sequence.
+
+        With ``supersedes`` the record replaces every older record under ``key``, as the server's
+        ``Nats-Rollup: sub`` does: stored first, so refused at the bound like any append, then every older record
+        of that key dropped, the log's first sequence moving past them when the oldest was among them. Refused
+        with :class:`~threetears.nats.errors.KvRollupRefusedError` while rollups are not permitted
+        (:meth:`raise_bound`).
 
         :param key: the key
         :ptype key: str
@@ -1119,8 +1151,11 @@ class FakeChangeLog:
         :ptype value: bytes
         :param msg_id: the append's identity
         :ptype msg_id: str
+        :param supersedes: whether this record replaces every older record under ``key``
+        :ptype supersedes: bool
         :return: the sequence
         :rtype: int
+        :raises KvRollupRefusedError: when ``supersedes`` and the log does not permit rollups
         """
         self._reachable()
         if not self._present:
@@ -1129,6 +1164,10 @@ class FakeChangeLog:
             raise refusal
         if msg_id in self._seen_ids:
             return self._seen_ids[msg_id]
+        if supersedes and not self._rollups:
+            raise KvRollupRefusedError(
+                f"change log {self._bucket} refused a superseding append: rollup not permitted", bucket=self._bucket
+            )
         size = len(key) + len(value) + _STORED_MESSAGE_OVERHEAD
         if self._max_bytes is not None and self._bytes + size > self._max_bytes:
             raise KvFullError(
@@ -1138,6 +1177,10 @@ class FakeChangeLog:
         self._next_seq += 1
         self._entries.append(ChangeLogEntry(seq=seq, key=key, value=value))
         self._bytes += size
+        if supersedes:
+            superseded = [entry for entry in self._entries if entry.key == key and entry.seq < seq]
+            self._entries = [entry for entry in self._entries if entry.key != key or entry.seq >= seq]
+            self._bytes -= sum(len(entry.key) + len(entry.value) + _STORED_MESSAGE_OVERHEAD for entry in superseded)
         self._seen_ids = with_entry(self._seen_ids, msg_id, seq)
         for watched, queues in self._watchers.items():
             if _subject_matches(watched, key):

@@ -6,6 +6,41 @@ packages (bumped in lock-step).
 
 ## Unreleased
 
+### epoch: a reset frees its table's older records, and a full change log always takes one
+
+**Fixed:** a reset (a clear, a truncate, an upgrade's reset) stacked on its table's records, so a log filled by loads
+stayed full until age freed it. `EpochGenerationSource.advance_with_change(..., reason="reset")` now appends with
+`supersedes=True`: the record replaces every older record of that table and tenant on the log. Nothing else rolls up:
+keyed rows, a load's prefix record, keys-unknown and restored records append as before. A log whose owner has not
+permitted rollups yet takes the reset plainly, as before (logged at INFO). The server refuses a rollup at the bound
+like any append, so an ordinary append is now refused once the log holds more than its bound less a reserve kept for
+resets: 4 MiB, or a sixteenth of a smaller log. It is today's full-log refusal, earlier: same error, same count, same
+held epoch. A reset may use the reserve, lands, and frees its table's room.
+
+**Added:** `EpochGenerationSource.raise_bound(*, rollups)`, for the log's owner (the keeper): raises a live log's bound
+to the one the source declares (never lowering it) and with `rollups` permits superseding appends, through
+`NatsChangeLog.raise_bound`. Beside a 3tears-nats without that method it changes nothing and says so at WARNING.
+
+**Consumers:** nothing to change. Rollups take effect once the keeper calls `raise_bound(rollups=True)`.
+
+### nats: the change log can roll a key up, and its owner can raise its bound in place
+
+**Added:** `NatsChangeLog.append(..., supersedes=True)` publishes with `Nats-Rollup: sub`: the server stores the
+record, then drops every older record under its key, and no other key's; when the log's oldest record goes, its
+`first_seq` moves to the next one held. The server stores first and purges after (nats-server v2.12.6
+`stream.go:6158-6199`), so a log at its bound refuses it like any append. A log that does not permit rollups refuses
+it with the new `KvRollupRefusedError` (a `KvError`; the server's code 10111, "rollup not permitted") and stores
+nothing. `NatsChangeLog.raise_bound(max_bytes, *, rollups)` is the owner's in-place update of a live log: it raises
+`max_bytes` when the live bound is lower (never lowering it) and with `rollups` turns `allow_rollup_hdrs` on, every
+other setting kept; it returns `{field: (before, after)}` for what changed. A declared log still starts with rollups
+off. The default `supersedes=False` changes nothing.
+
+**Added for tests:** `FakeChangeLog` takes `supersedes` and `raise_bound` the same way, refusing where the server
+refuses.
+
+**Consumers:** nothing to change. A caller that passes `supersedes` or calls `raise_bound` checks for them first, so it
+runs beside a 3tears-nats without them.
+
 ## v0.96.6 -- 2026-12-03
 
 ### core: a state's live probe seeks its run markers, so a rebuild on a full L3 stays under the read limit
