@@ -6,6 +6,16 @@ packages (bumped in lock-step).
 
 ## Unreleased
 
+### core: cleanup removes a key's older versions with or before its gone marker
+
+`QuietCleanup` deletes a page's superseded versions a statement per 1,000 stored keys (10,000 where arrays bind
+natively), in the order the database answered its read of them. A key's gone marker could go in an earlier statement
+than an older version of that key, and a by-key read of L3 between the two answered that older version as live. The
+versions to remove are now ordered by key, then epoch oldest first, so each key's older versions go in its marker's
+statement or an earlier one (owner's ruling 2026-12-05). No statement or read is added.
+
+**Consumers:** nothing to change.
+
 ### core, epoch: a record the epoch log dropped is lost, never a wait
 
 The epoch log's walk (`EpochGenerationReader.changes_after`) answered `record_missing` both when the log moved under it
