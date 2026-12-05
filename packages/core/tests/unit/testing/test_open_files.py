@@ -48,13 +48,10 @@ conftest = importlib.util.module_from_spec(spec)
 sys.modules["conftest"] = conftest
 spec.loader.exec_module(conftest)
 
-# an earlier test of the process starts the fork server
-start_worker_server()
+session = resource.getrlimit(resource.RLIMIT_NOFILE)[0]
 
-# a later test raises the limit itself, as the stage-speed test's own fixture did
-soft, hard = resource.getrlimit(resource.RLIMIT_NOFILE)
-want = hard if hard != resource.RLIM_INFINITY else max(soft, 65_536)
-resource.setrlimit(resource.RLIMIT_NOFILE, (want, hard))
+# an earlier test of the process starts the fork server; every later worker keeps the limit the process has now
+start_worker_server()
 
 
 async def ask() -> int:
@@ -66,8 +63,7 @@ async def ask() -> int:
     return held
 
 
-print(json.dumps({{"started": started_at, "parent": resource.getrlimit(resource.RLIMIT_NOFILE)[0],
-                  "worker": asyncio.run(ask())}}))
+print(json.dumps({{"started": started_at, "session": session, "worker": asyncio.run(ask())}}))
 """
 
 
@@ -82,16 +78,14 @@ def test_a_worker_forked_after_the_session_starts_holds_the_raised_limit() -> No
     assert done.returncode == 0, done.stderr[-4000:]
     held = json.loads(done.stdout.strip().splitlines()[-1])
     assert held["started"] == low, held
-    assert held["worker"] == held["parent"], held
+    assert held["worker"] == held["session"], held
     assert held["worker"] > _NIGHT_PART_FILES, held
 
 
-def test_the_session_raised_it_to_the_hard_limit_or_the_unbounded_ask_and_a_raise_again_never_lowers() -> None:
+def test_the_session_raised_it_to_the_ask_or_the_hard_limit_and_a_raise_again_never_lowers() -> None:
     soft, hard = resource.getrlimit(resource.RLIMIT_NOFILE)
-    if hard != resource.RLIM_INFINITY:
-        assert soft == hard
-    else:
-        # the ask under an unbounded hard limit (macOS): 65,536, or the soft limit when already higher
-        assert soft == resource.RLIM_INFINITY or soft >= 65_536
+    # the ask: 65,536, or the hard limit when that is lower; a soft limit already higher is left as it is
+    wanted = 65_536 if hard == resource.RLIM_INFINITY else min(hard, 65_536)
+    assert soft == resource.RLIM_INFINITY or soft >= wanted, (soft, hard)
     assert raise_open_files() == soft
     assert resource.getrlimit(resource.RLIMIT_NOFILE)[0] == soft

@@ -44,7 +44,7 @@ import pytest
 # outright rather than defaulted, since no test downloads from the Hub.
 os.environ["HF_HUB_OFFLINE"] = "1"
 
-# The process may open as many files as the host allows (a night's part files, which a query worker maps at once, past
+# The process may open 65,536 files, or the hard limit when lower (a night's part files, which a query worker maps at once, past
 # a pool runner's soft limit of 1,024), raised here, once, as the session starts: every worker is forked by a fork
 # server started once a process, and keeps the limit the process had when the server started, so a raise inside a
 # test came too late whenever an earlier test of the process had started it (threetears.core.testing.open_files).

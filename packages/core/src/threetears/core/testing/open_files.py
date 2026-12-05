@@ -2,8 +2,8 @@
 
 A test that reads a night's delta files maps thousands of part files at once in a query worker (the 2,000 scopes of
 ``packages/core/tests/unit/collections/test_copy_follower_stage_speed.py`` are a part file each), past a pool runner's
-default soft limit of 1,024 ("Too many open files"), as a pod is not: so the test process may open as many files as
-the host allows.
+default soft limit of 1,024 ("Too many open files"), as a pod is not: so the test process may open 65,536 files, or
+as many as the host's hard limit allows when that is lower.
 
 **Raised before the fork server starts, and never lowered.** Every pool's workers are forked by multiprocessing's fork
 server (:func:`threetears.core.processes.start_worker_server`), started once a process. A worker inherits the server's
@@ -22,24 +22,22 @@ from typing import Final
 
 __all__ = ["raise_open_files"]
 
-#: the soft limit asked for when the hard limit is unbounded: macOS reports ``RLIM_INFINITY`` and caps a process at
-#: ``kern.maxfilesperproc`` (122,880 on a laptop, 2026-12-04), so a finite number is asked for there
-_OPEN_FILES_WHEN_UNBOUNDED: Final = 65_536
+#: the soft limit asked for, the one a process-mode service start has always asked for: far past the 2,000 part files
+#: a night's scopes map at once, and finite, because macOS reports an unbounded hard limit yet caps a process at
+#: ``kern.maxfilesperproc`` (122,880 on a laptop, 2026-12-04) and a Linux host's hard limit can be a billion, which
+#: slows any program that walks every possible file number
+_OPEN_FILES: Final = 65_536
 
 
 def _open_files_wanted() -> int:
-    """the soft open-files limit :func:`raise_open_files` raises to: the hard limit, or
-    :data:`_OPEN_FILES_WHEN_UNBOUNDED` (or the soft limit, when already higher) under an unbounded one.
+    """the soft open-files limit :func:`raise_open_files` raises to: :data:`_OPEN_FILES`, or the hard limit when that
+    is lower.
 
     :return: the limit
     :rtype: int
     """
-    soft, hard = resource.getrlimit(resource.RLIMIT_NOFILE)
-    if hard != resource.RLIM_INFINITY:
-        return hard
-    if soft == resource.RLIM_INFINITY:
-        return soft
-    return max(soft, _OPEN_FILES_WHEN_UNBOUNDED)
+    _, hard = resource.getrlimit(resource.RLIMIT_NOFILE)
+    return _OPEN_FILES if hard == resource.RLIM_INFINITY else min(hard, _OPEN_FILES)
 
 
 def raise_open_files() -> int:
