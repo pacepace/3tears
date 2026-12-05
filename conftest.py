@@ -44,6 +44,14 @@ import pytest
 # outright rather than defaulted, since no test downloads from the Hub.
 os.environ["HF_HUB_OFFLINE"] = "1"
 
+# The process may open as many files as the host allows (a night's part files, which a query worker maps at once, past
+# a pool runner's soft limit of 1,024), raised here, once, as the session starts: every worker is forked by a fork
+# server started once a process, and keeps the limit the process had when the server started, so a raise inside a
+# test came too late whenever an earlier test of the process had started it (threetears.core.testing.open_files).
+from threetears.core.testing.open_files import raise_open_files  # noqa: E402
+
+raise_open_files()
+
 # Importing langchain_core re-enables LangChain's own deprecation warnings: its
 # ``__init__`` calls ``surface_langchain_deprecation_warnings()``, which prepends a
 # ``default``-action filter for its ``LangChainPendingDeprecationWarning`` and

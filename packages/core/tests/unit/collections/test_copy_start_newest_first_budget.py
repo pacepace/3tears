@@ -20,7 +20,7 @@ import logging
 import resource
 import sys
 import time
-from collections.abc import Callable, Iterator
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
@@ -88,16 +88,6 @@ _TABLES = (
 )
 #: a run's time after the one before it
 _RUN_MICROS = 60_000_000
-
-
-@pytest.fixture(autouse=True)
-def _files_open() -> Iterator[None]:
-    """as the budget test's: a night's parts are thousands of files, which a query worker maps at once."""
-    soft, hard = resource.getrlimit(resource.RLIMIT_NOFILE)
-    want = hard if hard != resource.RLIM_INFINITY else max(soft, 65_536)
-    resource.setrlimit(resource.RLIMIT_NOFILE, (want, hard))
-    yield
-    resource.setrlimit(resource.RLIMIT_NOFILE, (soft, hard))
 
 
 @pytest.fixture

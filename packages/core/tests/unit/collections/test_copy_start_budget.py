@@ -22,9 +22,8 @@ tests are): a ``loop_timing`` test, run alone on a quiet runner.
 from __future__ import annotations
 
 import asyncio
-import resource
 import time
-from collections.abc import Callable, Iterator
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
@@ -76,17 +75,6 @@ from threetears.core.collections.volume_fulls import (  # noqa: E402
 )
 from threetears.core.testing.host_factor import HostFactor, limit_for  # noqa: E402
 from threetears.core.testing.published_copy import SharedCopy  # noqa: E402
-
-
-@pytest.fixture(autouse=True)
-def _files_open() -> Iterator[None]:
-    """this process (and the workers it starts) may open as many files as the host allows, as a pod may: a night's
-    parts are thousands of files, which a query worker maps at once."""
-    soft, hard = resource.getrlimit(resource.RLIMIT_NOFILE)
-    want = hard if hard != resource.RLIM_INFINITY else max(soft, 65_536)
-    resource.setrlimit(resource.RLIMIT_NOFILE, (want, hard))
-    yield
-    resource.setrlimit(resource.RLIMIT_NOFILE, (soft, hard))
 
 
 @pytest.fixture
