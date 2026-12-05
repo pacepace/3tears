@@ -195,6 +195,13 @@ class WholeReach:
 #: up from it. A record gone is a pod behind, never a drop.
 EPOCH_CHANGE_MAX_AGE: Final = timedelta(hours=24)
 
+#: the table the log keeper's anchors name (``log_keeper``): a keys-unknown record on ``_all.<this>.e``, written when the
+#: keeper declares or restores the log and again every quiet-pass interval. No table, collection or follower has this
+#: name and no reset ever names it, so a reset's rollup (``Nats-Rollup: sub``, its own subject only) never removes an
+#: anchor, and the log's first sequence moves only by age (design-change-log-stays-under-its-bound.md 3.4). The readers
+#: that hear every record skip it: the keeper's scrub, and a change-log load gate (``quiet_cleanup._ChangeLogFeed``)
+LOG_ANCHOR_TABLE: Final = "threetears_log_anchor"
+
 #: how many quiet passes run per retention window of the change log: a follower's (``threetears.epoch.generation_tick``)
 #: and the writer's fold's (``delta_fold``, a quiet table's full moved to the log's head). A quiet table's position is
 #: moved several times before retention could take the epoch after it, so one late or failed pass is never the one

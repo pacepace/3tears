@@ -94,7 +94,7 @@ from threetears.core.backends.broker_generation import cleanup_deleting
 from threetears.core.backends.dialect import known_on_yugabyte
 from threetears.core.backends.schema_sql import key_array_type
 from threetears.core.collections.cleanup_progress import CLEANUP_PROGRESS_TABLE
-from threetears.core.collections.epoch_change import EpochChange
+from threetears.core.collections.epoch_change import LOG_ANCHOR_TABLE, EpochChange
 from threetears.core.collections.schema_backed import (
     BIGINT_TYPE,
     DATETIMETZ_TYPE,
@@ -277,7 +277,9 @@ class _ChangeLogFeed:
     from L3 to learn whether a load is on: the records are the load.
 
     Cleanup's own deletes are no load: their records say so (``EpochChange.cleanup_floor``, from the delete's
-    ``CLEANUP_FLOOR_FIELD``) and are skipped, so cleanup does not pause itself after every batch it sends.
+    ``CLEANUP_FLOOR_FIELD``) and are skipped, so cleanup does not pause itself after every batch it sends. Nor is the
+    log keeper's anchor (``EpochChange.table`` :data:`~threetears.core.collections.epoch_change.LOG_ANCHOR_TABLE`), a
+    record of no table anyone writes, appended every quiet-pass interval and at each keeper lease claim.
 
     :param on_record: subscribes a listener to the records this process hears (called on the loop with the record,
         an ``EpochChange``, which the gate reads only for whether it is cleanup's own), answering a call that removes it
@@ -318,14 +320,19 @@ class _ChangeLogFeed:
 
     def _heard(self, *record: Any) -> None:
         """a record heard: stir the gate at once (cleanup stops before its next batch) and re-arm the quiet timer;
-        nothing for a record of cleanup's own delete.
+        nothing for a record of cleanup's own delete or the log keeper's anchor.
 
         :param record: the record
         :ptype record: Any
         :return: nothing
         :rtype: None
         """
-        if record and all(isinstance(each, EpochChange) and each.cleanup_floor is not None for each in record):
+        # WHY the anchor too (design-change-log-stays-under-its-bound.md 3.5 case 6): heard as a load it would pause
+        # cleanup for quiet_after at every anchor, for no write at all
+        if record and all(
+            isinstance(each, EpochChange) and (each.cleanup_floor is not None or each.table == LOG_ANCHOR_TABLE)
+            for each in record
+        ):
             return
         self._stir()
         if self._timer is not None:
