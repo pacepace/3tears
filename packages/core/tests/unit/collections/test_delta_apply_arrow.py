@@ -150,7 +150,8 @@ def _stamped_held(
 
 def _held_now(rows: HeldDeltaRows) -> list[dict[str, Any]]:
     table, _ = rows.rows()
-    return table.to_pylist()
+    held: list[dict[str, Any]] = table.to_pylist()
+    return held
 
 
 def test_a_held_key_rewritten_by_a_partial_write_takes_the_new_rows_epoch(tmp_path: Path) -> None:
