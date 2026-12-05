@@ -340,3 +340,72 @@ def test_folding_five_changed_rows_into_a_million_row_part_compares_only_those_f
         (40, -5, 100),
         (999_999, -4, 400),
     ]
+
+
+#: a table keyed three deep, so a clear can name a small prefix of a night-size part (a county of a state)
+_COUNTY_TYPES = {
+    "state": pa.string(),
+    "county": pa.int64(),
+    "geo_id": pa.int64(),
+    "votes": pa.int64(),
+    "epoch": pa.int64(),
+}
+_COUNTY_KEY = ("state", "county", "geo_id")
+
+
+def test_five_changes_with_a_delete_and_a_small_clear_into_a_million_row_part_compare_only_what_they_touch(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Flips if the stamps of deletes and clears compare more rows than the changes touch: into a million-row part, 3
+    rows, a stamped delete and a stamped clear of a county holding 3 rows, over 3 files, compare the 2 file rows of held
+    keys, the delete, and the 3 held rows under the clear (the clear's key is the prefix: it touches the rows under it,
+    as it did before the stamps); the merge holds those 7 keys, as before (2026-12-05: no read, no scan)."""
+    made: list[tuple[delta_files.HeldDeltaRows, int]] = []
+
+    class _Counted(delta_files.HeldDeltaRows):
+        def __init__(self, key: Any, keys: Any, *args: Any, **kwargs: Any) -> None:
+            super().__init__(key, keys, *args, **kwargs)
+            made.append((self, len(keys)))
+
+    monkeypatch.setattr(delta_files, "HeldDeltaRows", _Counted)
+    geo = np.arange(_NIGHT, dtype=np.int64)
+    county = np.where(geo < 3, -1, geo // 1000)
+    held = pa.table(
+        {
+            "state": pa.array(["VA"] * _NIGHT),
+            "county": county,
+            "geo_id": geo,
+            "votes": geo,
+            "epoch": np.full(_NIGHT, 100, np.int64),
+        },
+        schema=pa.schema(list(_COUNTY_TYPES.items())),
+    )
+
+    def saved(write: str, delta: TableDelta) -> Any:
+        return read_delta_table(tmp_path / write_delta_file(tmp_path, delta, write))
+
+    def row(county: int, geo: int, votes: int, epoch: int) -> dict[str, Any]:
+        return {"state": "VA", "county": county, "geo_id": geo, "votes": votes, "epoch": epoch}
+
+    first = TableDelta(name="results", types=_COUNTY_TYPES, key=_COUNTY_KEY, stamps=True)
+    first.rows([row(10, 10_500, -1, 200), row(5000, 5_000_000, -2, 200)], list(_COUNTY_TYPES))
+    second = TableDelta(name="results", types=_COUNTY_TYPES, key=_COUNTY_KEY, stamps=True)
+    second.deletes([("VA", 20, 20_000)], epoch=300)
+    third = TableDelta(name="results", types=_COUNTY_TYPES, key=_COUNTY_KEY, stamps=True)
+    third.clears([{"state": "VA", "county": -1}], epoch=150)
+    # a late row older than the held one: turned away
+    third.rows([row(30, 30_000, -3, 50)], list(_COUNTY_TYPES))
+    deltas = [saved("w1", first), saved("w2", second), saved("w3", third)]
+    assert all(delta.stamped for delta in deltas)
+
+    folded = fold_delta_tables(_COUNTY_KEY, held, deltas, _COUNTY_TYPES)
+
+    ((rows, keys),) = made
+    assert keys == 7, "the merge holds the files' 4 keys and the clear's 3, as before the stamps"
+    assert (rows.compared, rows.turned_away) == (6, 1)
+    assert folded.num_rows == _NIGHT - 3 - 1 + 1
+    changed = {
+        (r["geo_id"], r["votes"], r["epoch"]) for r in folded.slice(_NIGHT - 7).to_pylist() if r["geo_id"] >= 10_000
+    }
+    assert {(10_500, -1, 200), (5_000_000, -2, 200), (30_000, 30_000, 100)} <= changed
+    assert 20_000 not in set(folded.slice(_NIGHT - 7).column("geo_id").to_pylist())
