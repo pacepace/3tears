@@ -45,7 +45,7 @@ from threetears.core.cache.duckdb import STAGE_PREFIX, DuckDBBackend, StagedChan
 from threetears.core.cache.duckdb_binds import run_bound  # noqa: E402
 from threetears.core.collections import CollectionRegistry  # noqa: E402
 import threetears.core.collections.copy_follower as copy_follower  # noqa: E402
-from threetears.core.collections.change_notes import NotedKeysPage  # noqa: E402
+from threetears.core.collections.change_notes import NotedKeysCursor, NotedKeysPage  # noqa: E402
 from threetears.core.collections.copy_checkpoint import Checkpoint, CopyCheckpoints  # noqa: E402
 from packages.core.tests.copy_workers_support import COPY_WORKERS  # noqa: E402
 from threetears.core.collections.copy_key_work import INLINE_KEYS, heard_scopes_job  # noqa: E402
@@ -4008,4 +4008,172 @@ async def test_a_reload_of_51_states_at_real_size_stages_no_change_past_the_star
     assert sum(rows for _, rows in staged) == sum(sizes.values())
     assert await asyncio.to_thread(world.same, _RESET)
     assert world.l3.statements[_RESET] == 0
+    world.follower.stop()
+
+
+# --- a restored change log's record: no pod pages its bracket (design-change-log-stays-under-its-bound.md 16) ----------
+#
+# After NATS loses the change log, the keeper puts it back with ONE keys-unknown record a table changed, marked
+# ``restored``, its bracket everything written since the restore's floor. A copy carried over to the restored log walks
+# it from its mark. Paged, the bracket was bracket-sized L3 work on every pod (each key read again with no epoch); a copy
+# of a table that opts in to delta files now takes the writer's full at or past the record instead.
+
+#: changed keys the restored record's bracket names, were it paged: a night's worth for one table
+_BRACKET_KEYS = 100_000
+
+
+class _Bracket:
+    """the change notes a restored record's bracket names, were a follower to page them: ``_BRACKET_KEYS`` changed keys
+    a page of ``limit`` at a time; counts each page asked for."""
+
+    def __init__(self) -> None:
+        self.pages = 0
+
+    async def noted_keys(
+        self,
+        table: str,
+        *,
+        noted_between: tuple[datetime, datetime],
+        cursor: NotedKeysCursor | None,
+        limit: int,
+        max_bytes: int,
+    ) -> NotedKeysPage | str:
+        self.pages += 1
+        start = 0 if cursor is None or cursor.after is None else int(cursor.after)
+        stop = min(start + limit, _BRACKET_KEYS)
+        return NotedKeysPage(
+            keys=tuple(("VA", str(n)) for n in range(start, stop)),
+            whole_table=False,
+            next=NotedKeysCursor(slot=0, after=str(stop)) if stop < _BRACKET_KEYS else None,
+        )
+
+
+def _restored(world: _World, table: str, rows: list[tuple[str, int, int]], *, restored: bool = True) -> str:
+    """the restored log's record of ``table`` as a carried-over copy walks it: L3 changed, the record keys unknown with
+    the restore's bracket, no file, no scopes, marked restored (unmarked: a lost write's record of the same form); its
+    epoch."""
+    world.l3.put(table, rows)
+    world.log.count[table] += 1
+    token = f"{world.log.incarnation[table]}:{world.log.count[table]}"
+    now = datetime.now(UTC)
+    world.log.records[(table, token)] = EpochChange(
+        table=table, token=token, keys_unknown=True, noted_between=(now - timedelta(hours=1), now), restored=restored
+    )
+    world.lock.commit(*{f"state:{row[0]}" for row in rows})
+    return token
+
+
+def _no_epoch_keys(table: str) -> float:
+    return (
+        REGISTRY.get_sample_value("copy_follower_delta_file_fallback_keys_total", {"table": table, "why": "no_epoch"})
+        or 0.0
+    )
+
+
+async def test_a_copy_hearing_a_restored_record_reads_nothing_from_l3_and_reloads_from_the_full_at_or_past_it(
+    _volume: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Flips if a copy of an opted-in table, carried over to a restored change log, pages the restored record's bracket
+    (100,000 changed keys, each read again from L3 with no epoch), stops serving the rows it holds, holds the other
+    tables back, takes a full past its mark but before the record (whose version, adopted, walks into the record again),
+    asks the writer more than once, or loops on the record once reloaded. It must keep serving, ask the writer once,
+    reload from the full at the record, and follow the log from there: equal to L3, 0 rows read from L3, 0 index
+    pages."""
+    asks = _FullAsks()
+    world = _World(_volume, recreate=asks)
+    read = _parts_read(monkeypatch, world)
+    await world.started()
+    world.write(_RESET, [("VA", 1, 111)])
+    assert await world.follower.catch_up()
+    past_mark = f"inc:{world.log.count[_RESET]}"
+    held = world.copy(_RESET)
+    bracket = _Bracket()
+    world.registry.set_noted_keys_reader(bracket)
+    no_epoch = _no_epoch_keys(_RESET)
+    at = _restored(world, _RESET, [("VA", 2, 222), ("IL", 1, 999)])
+    await world.follower.catch_up()
+    status = world.follower.status()
+    assert _RESET in status.waiting_for_full, (status.behind, status.waiting_for_full)
+    assert world.registry.behind_reason(_RESET) == "restored"
+    assert bracket.pages == 0, "the restored record's bracket was paged"
+    assert world.l3.statements[_RESET] == 0
+    assert _no_epoch_keys(_RESET) == no_epoch
+    assert world.copy(_RESET) == held, "the copy stopped serving the rows it held"
+    world.write(_OTHER, [("IL", 9, 9)])
+    assert await world.follower.catch_up(), "a table waiting for its full held the others back"
+    assert world.same(_OTHER, _PLAIN)
+    # a full past the copy's mark but before the restored record: never taken
+    read.clear()
+    _recovered(world, past_mark, ("state:VA",))
+    await asyncio.sleep(0.05)
+    assert _RESET in world.follower.status().waiting_for_full
+    assert read == []
+    # the writer's recovery, at the restored record
+    _recovered(world, at, ("state:VA", "state:IL"))
+    await world.reloaded(_RESET)
+    assert asks.fulls == [_RESET], "asked once a wait"
+    for _ in range(3):
+        # the walk starts past the record: it is never met again
+        assert await world.follower.catch_up()
+        assert world.follower.status().behind == {}
+        assert _RESET not in world.follower.status().waiting_for_full
+    world.write(_RESET, [("IL", 3, 333)])
+    assert await world.follower.catch_up()
+    assert world.same()
+    assert world.registry.generation_marks.recorded(_RESET) == f"inc:{world.log.count[_RESET]}"
+    assert bracket.pages == 0
+    assert world.l3.statements[_RESET] == 0
+    assert _no_epoch_keys(_RESET) == no_epoch
+    world.follower.stop()
+
+
+async def test_a_copy_waiting_for_a_lost_log_raises_its_bar_to_a_restored_record_it_then_meets(_volume: Path) -> None:
+    """Flips if a copy already waiting for the writer's full (a record missing) keeps that wait's bar, past its mark,
+    once its walk meets a restored record after it: a full before the record would be taken and walk into it again. The
+    wait's bar becomes the record's; nothing read from L3."""
+    world = _World(_volume)
+    await world.started()
+    world.write(_RESET, [("VA", 1, 111)])
+    world.write(_RESET, [("VA", 1, 112)])
+    lost = f"inc:{world.log.count[_RESET]}"
+    del world.log.records[(_RESET, lost)]
+    await world.follower.catch_up()
+    waiting = world.follower.status().waiting_for_full
+    assert _RESET in waiting
+    world.registry.set_noted_keys_reader(_Bracket())
+    at = _restored(world, _RESET, [("VA", 2, 222)])
+    # the hole stays at the missing record; a later walk, once it is read again, meets the restored one
+    world.log.records[(_RESET, lost)] = EpochChange(table=_RESET, token=lost, rows=[ChangedRow(ids=["VA", "1"])])
+    await world.follower.catch_up()
+    after = world.follower._states[_RESET].full_after  # noqa: SLF001 -- the wait's bar is what this pins
+    assert after is not None and after.token == at and after.inclusive
+    _recovered(world, lost, ("state:VA",))
+    await asyncio.sleep(0.05)
+    assert _RESET in world.follower.status().waiting_for_full, "a full before the restored record was taken"
+    _recovered(world, at, ("state:VA",))
+    await world.reloaded(_RESET)
+    assert await world.follower.catch_up()
+    assert world.same()
+    assert world.l3.statements[_RESET] == 0
+    world.follower.stop()
+
+
+async def test_a_copy_hearing_an_unmarked_keys_unknown_bracket_still_pages_it(_volume: Path) -> None:
+    """Flips if a keys-unknown record with a bracket that is not marked restored (a lost write's window, a broker's
+    commit too big to list, a keeper built before the field) is no longer paged as before: its keys are read from the
+    notes and the copy is current, never waiting for a full."""
+    world = _World(_volume)
+    await world.started()
+    notes = SimpleNamespace(pages=0)
+
+    async def noted_keys(table: str, **kwargs: Any) -> NotedKeysPage:
+        notes.pages += 1
+        return NotedKeysPage(keys=(("VA", "2"),), whole_table=False, next=None)
+
+    world.registry.set_noted_keys_reader(SimpleNamespace(noted_keys=noted_keys))
+    _restored(world, _RESET, [("VA", 2, 222)], restored=False)
+    assert await world.follower.catch_up()
+    assert notes.pages == 1
+    assert _RESET not in world.follower.status().waiting_for_full
+    assert world.same()
     world.follower.stop()

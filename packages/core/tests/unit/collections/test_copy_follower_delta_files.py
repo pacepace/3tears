@@ -36,7 +36,7 @@ import logging
 import threading
 import tracemalloc
 from collections.abc import Callable, Iterable, Iterator, Sequence
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -2618,3 +2618,69 @@ async def test_a_stopped_load_with_a_commit_in_doubt_is_still_confirmed_from_l3(
 
     assert writer_l3.statements == 1, "the writer read the request's keys from L3 by key, once"
     assert await _same_now(backend, l3), "the copy holds the rows that landed"
+
+
+# --- a restored change log's record (EpochChange.restored) where no writer's full can answer it ----------------------
+
+
+class _BracketsAsked(_Notes):
+    """:class:`_Notes`, keeping each bracket it was asked for."""
+
+    def __init__(self, keys: Sequence[tuple[str, ...]] = ()) -> None:
+        super().__init__(keys)
+        self.brackets: list[tuple[datetime, datetime]] = []
+
+    async def noted_keys(self, table: str, **kwargs: Any) -> NotedKeysPage:
+        self.brackets.append(kwargs["noted_between"])
+        return await super().noted_keys(table, **kwargs)
+
+
+#: the restored record's bracket start: the restore's floor, long before the copy's own point
+_RESTORE_FLOOR = datetime(2026, 11, 4, 1, 0, tzinfo=UTC)
+
+
+def _restored_record(world: tuple[_L3, _Log, _Scopes, DuckDBBackend, CopyFollower]) -> str:
+    """a restored log's record of the table, as a copy carried over to it walks it: a row written in L3 since the
+    restore's floor, the record keys unknown with the restore's bracket, no file, no scopes; its epoch."""
+    l3, log, _lock, _backend, _follower = world
+    l3.insert([_row("VA", 50, 500)])
+    log.count += 1
+    token = f"inc:{log.count}"
+    log.records[token] = EpochChange(
+        table=_TABLE, token=token, keys_unknown=True, noted_between=(_RESTORE_FLOOR, _LATER), restored=True
+    )
+    return token
+
+
+async def test_a_copy_of_a_table_not_in_delta_files_still_pages_a_restored_records_bracket() -> None:
+    """Flips if a copy of a table that does not opt in to delta files stops paging a restored record's bracket. It has
+    no writer's full to wait for, and dropping it would read the table whole from L3, so its paging stays as it was:
+    the bracket's keys read by key, the copy current. Reports opts every table its pods copy into delta files."""
+    notes = _BracketsAsked([("VA", "50")])
+    world = _world(delta_files=False, notes=notes)
+    await _warmed(world)
+    l3, _log, _lock, backend, follower = world
+    _restored_record(world)
+    assert await follower.catch_up()
+    assert notes.brackets == [(_RESTORE_FLOOR, _LATER)], "the restored record's bracket was not paged as before"
+    assert follower.status().behind == {}
+    assert await _same_now(backend, l3)
+
+
+async def test_a_delta_file_copy_not_started_from_the_volume_reads_a_restored_record_from_its_own_point() -> None:
+    """Flips if a copy of an opted-in table that does not start from the volume (no writer's full to wait for) pages a
+    restored record's bracket from the restore's floor, or stays behind on it: it reads the change notes from its own
+    last-current point (less the restore's margin), by key, and is current."""
+    notes = _BracketsAsked([("VA", "50")])
+    world = _world(notes=notes)
+    await _warmed(world)
+    l3, _log, _lock, backend, follower = world
+    point = follower._current_at[_TABLE]  # noqa: SLF001 -- the copy's own point is what this pins
+    _restored_record(world)
+    assert await follower.catch_up()
+    assert len(notes.brackets) == 1
+    since, _until = notes.brackets[0]
+    assert since > _RESTORE_FLOOR, "the restored record's bracket was paged from the restore's floor"
+    assert point - timedelta(minutes=11) < since <= point - timedelta(minutes=9)
+    assert follower.status().behind == {}
+    assert await _same_now(backend, l3)
