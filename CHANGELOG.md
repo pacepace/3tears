@@ -694,6 +694,18 @@ at most `workers` jobs across both. New diagnostics `replacing` and `waited_for_
 `threetears_shared_arrow_worker_starts_begun`, `_ready`, `_failed`, `threetears_shared_arrow_worker_start_seconds` and
 `threetears_shared_arrow_jobs_waited_for_start` (0 for a worker past its bound), each by `pool`. Hosts need do nothing.
 
+### core: a shared Arrow generation whose idle worker died is reaped whole
+
+**Fixed:** the reaping of a `SharedArrowPool` generation one of whose idle workers died could wait for ever, and
+`close()` with it, the old generation's other worker left running. An idle worker waits for a job holding the
+executor's call queue's read lock; when the dead one held it, the survivor never reads its shutdown sentinel, and the
+executor terminates the survivors only when it hears the death before the shutdown (it hears a forked worker's death
+from the fork server, the pool from the worker's lifeline, which can come first). 3 and 7 of 10 such reapings hung with
+the fork server held meanwhile (2026-12-04). The reaping now kills the broken generation's live workers before its
+waiting shutdown, so the wait joins only dead processes; the executor fails every job of a broken pool anyway, so no
+caller sees a difference. A generation retired whole (replaced or closed) keeps its polite shutdown. Hosts need do
+nothing.
+
 ### core: a bulk upsert and a versioned table's gone markers go through the hub's Arrow write door
 
 **Changed:** `SqlL3Backend.upsert_many` (every `save_rows` upsert, and `save_arrow` where its own Arrow plan declines)

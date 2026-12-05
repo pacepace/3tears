@@ -121,6 +121,7 @@ from threetears.core.eviction import (
     policy_declare,
 )
 from threetears.core.loop_turns import LoopTurns
+from threetears.core._process_pool_internals import kill_live_workers
 from threetears.core.processes import exit_with_parent, name_process, start_worker_server
 from threetears.observe import BuildOnce, FrozenWeakKeys, FrozenWeakSet, contain, get_logger, remove_tree, slow_path
 from threetears.observe.metrics import counter, histogram
@@ -6023,6 +6024,22 @@ class SharedArrowPool:
 
         a second shutdown of the same executor, after the first, finds nothing left to close.
 
+        A pool one of whose workers died (:meth:`_broken`) has its other workers killed first, so the wait joins only
+        processes already dead. Why: an idle worker waits for a job holding the executor's call queue's read lock;
+        when the dead one held it, a survivor never reads its shutdown sentinel. The executor terminates the
+        survivors itself (``terminate_broken``) only when it hears the death before the shutdown's wakeup; heard
+        after, it joins them politely and never returns, and close(), which joins every reaper, with it. The lifeline
+        (:meth:`_watch`) can be heard first: the executor hears a forked worker's death only from the fork server. 8
+        of 10 immediate shutdowns after an idle worker's kill hung in a stdlib-only script; 3 and 7 of 10 reapings,
+        the fork server held (stopped) meanwhile, in ``TestADeadWorkersGenerationIsReapedWhole`` (2026-12-04).
+
+        The kill changes nothing a caller sees: the executor fails every job of a broken pool (``BrokenProcessPool``)
+        and terminates its workers itself once it hears the death. It kills the processes alone
+        (:func:`~threetears.core._process_pool_internals.kill_live_workers`): the executor's own ``kill_workers``
+        shuts it down without waiting as well, which leaves this waiting shutdown nothing to wait for and the reaper's
+        sweep running before the processes are reaped. A pool retired whole (replaced, failed at its start, or closed)
+        keeps the polite shutdown: its workers may be finishing their jobs.
+
         :param pool: the executor
         :ptype pool: ProcessPoolExecutor
         :return: nothing
@@ -6030,5 +6047,8 @@ class SharedArrowPool:
         """
         with self._reaping_lock:
             lock = self._shutdown_locks[pool]
+            dead = pool in self._dead
         with lock:
+            if dead:
+                kill_live_workers(pool)
             pool.shutdown(wait=True)
