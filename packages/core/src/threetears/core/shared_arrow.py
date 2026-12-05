@@ -5961,7 +5961,8 @@ class SharedArrowPool:
             while left:
                 ended = multiprocessing.connection.wait(left)
                 died = False
-                for reader in ended:
+                # the ended lifelines as the connections this watch holds (wait() names them by a wider type)
+                for reader in [held for held in left if held in ended]:
                     left.remove(reader)
                     died = not _said_goodbye(reader) or died
                 with self._lock:
