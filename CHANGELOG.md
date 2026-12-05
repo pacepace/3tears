@@ -6,6 +6,9 @@ packages (bumped in lock-step).
 
 ## Unreleased
 
+This patch line (0.96.x) takes new public API by the project owner's standing decision for the line, which is why the
+API-growth version check is red on it.
+
 ### core: a failed load's readable file is confirmed with the prefixes it cleared
 
 **Fixed:** when a load that replaced a prefix (cleared it, then wrote rows) failed part way and its loading writer was
