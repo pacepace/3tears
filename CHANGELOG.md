@@ -6,6 +6,26 @@ packages (bumped in lock-step).
 
 ## Unreleased
 
+### core, epoch: a record the epoch log dropped is lost, never a wait
+
+The epoch log's walk (`EpochGenerationReader.changes_after`) answered `record_missing` both when the log moved under it
+(another incarnation, or gone mid-walk) and when it stopped short of the generation read under the mark's own log: a
+record gone for good, since a record is never "not yet" on that walk. Three readers took `record_missing` as a wait that
+ends on its own, and so waited for ever on a dropped record: a cut's moved keys stopped at it every pass
+(`moved_keys.PASSING_REASONS`), the writer's list round walked it again every round and never listed the table again
+(`delta_fold`), and the registry's words said it "ends on its own once the record can be read" (owner's ruling
+2026-12-04). The walk now answers a dropped record with its own reason, `RECORD_DROPPED` (`record_dropped`), and each
+reader takes the path it already takes for a log that let go of records: a list read answers `list_behind_log` (a cut's
+keys unknown, final), the writer's list round writes the span as a gap, and a copy recovers the table as a lost log
+exactly as before. `record_missing` now means only that the log moved, and stays a wait the next pass judges again.
+
+**Added:** `epoch_change.RECORD_DROPPED`; `registry.BEHIND_REASONS` gains `record_dropped`, and its `record_missing`
+words change.
+
+**Consumers:** nothing to change; roll in any order. A follower's behind reason and `collection_epoch_behind_total` may
+read `record_dropped` where they read `record_missing` before; a copy recovers on either. The walk and its readers run in
+one process, so no reader meets the new word from another release.
+
 ### core: a copy behind a quiet table catches up from the delta list, not a recovered file
 
 A reader past a table's durable delta list walked the epoch log from the list's newest entry. For a table nothing wrote

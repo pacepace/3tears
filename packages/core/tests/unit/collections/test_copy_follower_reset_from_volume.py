@@ -67,6 +67,7 @@ import threetears.core.collections.volume_fulls as volume_fulls  # noqa: E402
 from threetears.core.collections.epoch_change import (  # noqa: E402
     EVERY_STATE,
     EVERY_STATE_NAMED,
+    RECORD_DROPPED,
     RESET_REASON,
     ChangedRow,
     EpochChange,
@@ -1059,6 +1060,33 @@ async def test_a_copy_missing_a_record_waits_for_the_recovered_full_and_applies_
     assert await world.follower.catch_up()
     assert world.same()
     assert ("VA", 1, 112) in world.copy(_RESET)
+    assert world.l3.statements[_RESET] == 0
+
+
+async def test_a_copy_whose_walk_says_a_record_was_dropped_for_good_waits_for_the_recovered_full(
+    _volume: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Flips if a copy whose walk of an opted-in table answers 3tears' ``record_dropped`` (the epoch log's own walk, for
+    a record gone for good; ``record_missing`` now means the log moved) is not taken as a lost log: it then went to the
+    change notes or stayed behind, rather than waiting for the writer's recovered full as it did when the same walk said
+    ``record_missing``. Nothing read from L3."""
+    world = _World(_volume)
+    await world.started()
+    world.write(_RESET, [("VA", 1, 111)])
+    world.write(_RESET, [("VA", 1, 112)])
+    del world.log.records[(_RESET, f"inc:{world.log.count[_RESET]}")]
+    counted = world.log.changes_after
+
+    async def dropped(table_name: str, after: str, upto: str) -> EpochWalk:
+        walk = await counted(table_name, after, upto)
+        if walk.complete:
+            return walk
+        return EpochWalk(changes=walk.changes, complete=False, first_missing=walk.first_missing, reason=RECORD_DROPPED)
+
+    monkeypatch.setattr(world.log, "changes_after", dropped)
+    await world.follower.catch_up()
+    assert world.registry.behind_reason(_RESET) == RECORD_DROPPED
+    assert _RESET in world.follower.status().waiting_for_full
     assert world.l3.statements[_RESET] == 0
 
 

@@ -181,12 +181,14 @@ STOPPED_OWED: Final = OWED_WAIT
 #: the reasons the list or the log cannot give a range *yet* (3tears ``delta_file_ranges_at`` / ``delta_list_position``),
 #: which the next read can answer: the record or entry is simply not there yet. A range meeting one stops at the last
 #: position the list holds, as at an unconfirmed record, and the reason is :attr:`MovedTable.stopped_why`.
-#: ``record_missing``: the log's walk of the tail the list has not reached did not find a record in it (3tears
-#: ``epoch.generation.changes_after``: the walk short of the copy's position, or the log away mid-walk; the walk's
-#: default reason, ``epoch_change.EpochWalk.reason``). The writer's own fold waits on the same walk ("the next round
-#: walks again", ``delta_fold._advance_list``), and the registry's reason says it "ends on its own once the record can
-#: be read" (``registry.BEHIND_REASONS``). ``owed`` (:data:`STOPPED_OWED`): a record names a change file its table's
-#: owner has not written yet, which it writes marked confirmed (3tears ``delta_range_keys``: a wait). ``log_restoring``
+#: ``record_missing``: the log moved under the walk of the tail the list has not reached (3tears
+#: ``epoch.generation.changes_after``: the log absent, under another incarnation, or gone mid-walk; the walk's default
+#: reason, ``epoch_change.EpochWalk.reason``); the next read judges the log as it then is (a restore carries the cut
+#: over, or the list says ``incarnation``), and the writer's own fold walks again too. A record the log dropped for good
+#: is never this: the walk says ``record_dropped`` and the list answers ``list_behind_log``, final (owner's ruling
+#: 2026-12-04: a record is never "not yet" on that walk, so a wait on it was for ever). ``owed`` (:data:`STOPPED_OWED`):
+#: a record names a change file its table's owner has not written yet, which it writes marked confirmed (3tears
+#: ``delta_range_keys``: a wait). ``log_restoring``
 #: (3tears ``LOG_RESTORING``): the cut's log was lost and the one restored from it is not labelled yet; once it is, the
 #: same read carries the cut onto the restored log (3tears ``delta_list``, "Across a restore"). ``list_not_started``
 #: (3tears ``LIST_NOT_STARTED``): the writer lists the table but has not begun this incarnation's list yet (a full's
@@ -252,7 +254,8 @@ class WaitReason(StrEnum):
     OWED = STOPPED_OWED
     #: its file could not be read and was asked for by name (:attr:`MovedTable.asked`)
     FILE_UNREAD = STOPPED_FILE_UNREAD
-    #: the log's walk of the tail the list has not reached did not find a record in it
+    #: the log moved under the walk of the tail the list has not reached (3tears ``record_missing``); never a record the
+    #: log dropped, which is final (``list_behind_log``)
     RECORD_MISSING = "record_missing"
     #: the cut's log was lost and the one restored from it is not labelled yet (3tears ``LOG_RESTORING``)
     LOG_RESTORING = LOG_RESTORING
@@ -951,7 +954,8 @@ async def _placed(
     """where a cut stands in a table's durable list: the place it records (a delta's), or for a token alone (a full's)
     the place 3tears finds for it once (``delta_list_position``: by name, about ``log2(blocks)`` block reads); or the
     list's reason there is none (``no_list``, ``list_not_started``, ``before_list``, ``list_gap``, ``thinned``,
-    ``list_behind_log``, or the log walk's own, ``record_missing``, for a token past the list's newest entry); and what
+    ``list_behind_log``, or the log walk's own, ``record_missing`` (the log moved), for a token past the list's newest
+    entry); and what
     the search's worker jobs cost (``DeltaListAt.costs``: none for a recorded place)."""
     token, at = listed_at(recorded)
     if at is not None:

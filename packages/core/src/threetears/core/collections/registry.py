@@ -27,6 +27,7 @@ from threetears.core.frozen_state import frozen, with_entries, with_entry, witho
 from threetears.core.collections.invalidation_rows import InvalidatedRows, key_batch, row_ids
 from threetears.core.collections.noted_keys import NotedKeysPage, NotedKeysReader, noted_key_pages
 from threetears.core.collections.epoch_change import (
+    RECORD_DROPPED,
     RESET_REASON,
     EpochChange,
     EpochChangeReader,
@@ -111,8 +112,19 @@ OWED_FILE_WAIT: Final = "owed_file"
 #: ERROR are built from, so neither can leave a reason out
 BEHIND_REASONS: Final[dict[str, str]] = {
     "record_missing": (
-        "the change log holds no record for an epoch after the mark; ends on its own once the record can be read "
-        "(after a NATS loss, when the change-note keeper's restore is labelled), otherwise at a restart"
+        "the epochs after the mark could not be walked in the log the mark is of: the log is absent, under another "
+        "incarnation, or went mid-walk (or no change reader is wired, or a table kept in L2 holds no record at a count "
+        "after the mark). The next pass judges the log as it then is: a replaced log is behind as replaced until the "
+        "change-note keeper labels its restore; a copy recovers the table as a lost log; any other follower otherwise "
+        "at a restart. A record the epoch log dropped for good is record_dropped, never this"
+    ),
+    # WHY (owner's ruling 2026-12-04): a record is never "not yet" on the epoch log's walk, so a dropped one never
+    # comes back; its words say so, where record_missing's once said it "ends on its own once the record can be read"
+    RECORD_DROPPED: (
+        "the epoch log's walk stopped short of the generation read under the mark's own log, its front not past the "
+        "mark: a record after the mark is gone from the log for good, and nothing brings it back. A copy recovers the "
+        "table as a lost log (one starting from the delta-files volume waits for the writer's recovered full, any other "
+        "reads the keys the change notes name); any other follower serves what it holds until a restart"
     ),
     "record_unreadable": "a record could not be read; the next catch-up pass reads it again",
     "keys_unknown": (
@@ -1149,7 +1161,9 @@ class CollectionRegistry:
           The epochs are read by walking the table's records after the mark (``changes_after``). A
           record L2 does not hold holds the mark there, while the epochs after it are still applied:
           the registry is behind on the table, keeps serving what it holds, logs and counts it once,
-          and the next judgement reads the missing record again.
+          and the next judgement walks again from the mark. A record the epoch log dropped for good
+          (``record_dropped``) is never read again: the walk meets the same drop until the table is
+          recovered as a lost log (:data:`BEHIND_REASONS`).
         - :attr:`~GenerationVerdict.REPLACED`: the generation's store was replaced, so the epochs
           between the mark and the replacement cannot be named. The registry is behind, as above,
           until the mark's own epochs can be read again.

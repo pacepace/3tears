@@ -131,6 +131,13 @@ own position): a point naming entries this reader cannot see yet (a block not vi
 range is read as if there were none. A range past the point that the log no longer holds is a real loss, answered
 ``list_behind_log`` as before, never stretched.
 
+**A record the log dropped** (owner's ruling 2026-12-04). A walk of the log's tail that stops short of the reader's
+position under the reader's own log, the log's front not past it (``RECORD_DROPPED``), lost a record for good: a record
+is never "not yet" on that walk. It is answered as the log letting go of a record the list has not reached,
+``list_behind_log``, final, as for retention; never passed on as a wait. A walk the log moved under
+(``record_missing``: another incarnation, or gone mid-walk) is still passed on, and the next read judges the log as it
+then is.
+
 Rolling upgrade: a list with no point (an older writer's) reads exactly as before; an older reader never opens the
 point (it reads blocks by number and ``floor.json``), so the blocks it reads are byte for byte as before.
 """
@@ -149,6 +156,7 @@ from typing import TYPE_CHECKING, Any, Final
 from threetears.core.collections.epoch_change import (
     LIST_NOT_STARTED,
     LOG_RESTORING,
+    RECORD_DROPPED,
     RESET_REASON,
     DeltaFileRange,
     DeltaFileRecord,
@@ -242,7 +250,7 @@ class DeltaListRange:
         before upto)``; None unless the span is complete
     :ivar blocks_read: the list blocks opened (an absent one tried counts)
     :ivar held: on an incomplete :attr:`span` that stopped past the reader's position (the log's tail not holding a
-        record yet, ``record_missing``; a gap; the log let go of the tail), the part before the stop, already read:
+        log moved under the walk, ``record_missing``; a gap; the log let go of the tail), the part before the stop, already read:
         complete, every record after the reader's position through the token before
         :attr:`~threetears.core.collections.epoch_change.DeltaFileRange.first_missing`, and where the reader stands
         once it has handled them. A caller that passes a wait takes these keys and reads on from :attr:`held`'s
@@ -899,13 +907,22 @@ async def _position_at(
         )
     walk = await reader.changes_after(table, start, token)
     if not walk.complete:
-        reason = "list_behind_log" if walk.reason == "aged_out" else walk.reason
-        return DeltaListAt(None, reason, opened, tuple(costs))
+        return DeltaListAt(None, _walk_reason(walk.reason), opened, tuple(costs))
     return DeltaListAt(
         DeltaListPosition(token=token, position=head_position + len(walk.changes)),
         blocks_read=opened,
         costs=tuple(costs),
     )
+
+
+def _walk_reason(reason: str) -> str:
+    """the list's reason for a walk of the log's tail that is not complete: ``list_behind_log`` when the log let go of a
+    record the list has not reached (retention, ``aged_out``; or a record gone for good, ``record_dropped``), final;
+    else the walk's own (``record_missing``: the log moved, judged again by the next read).
+
+    WHY (owner's ruling 2026-12-04): a record is never "not yet" on the log's walk, so a dropped one passed on as the
+    walk's reason held every reader on a record nothing brings back."""
+    return "list_behind_log" if reason in ("aged_out", RECORD_DROPPED) else reason
 
 
 def _floor_job(root: str, table: str, incarnation: str) -> int:
@@ -1229,7 +1246,7 @@ async def _range_read(
         if _seq(start) < high[1]:
             walk = await reader.changes_after(table, start, upto)
             if not walk.complete:
-                reason = "list_behind_log" if walk.reason == "aged_out" else walk.reason
+                reason = _walk_reason(walk.reason)
                 # the list's entries read, then the log's records it holds before the stop, numbered on: the part
                 # before the stop a caller passing a wait takes (DeltaListRange.held), never read again for it
                 for change in _before(walk.changes, walk.first_missing):

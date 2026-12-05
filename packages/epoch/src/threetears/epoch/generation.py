@@ -67,6 +67,7 @@ from threetears.core.collections.epoch_change import (
     LogRestoring,
     OWED_CLEARED,
     OWED_KEYS,
+    RECORD_DROPPED,
     RESET_REASON,
     OwedKind,
     changed_row_runs,
@@ -733,9 +734,10 @@ class _ChangeLogReading:
         """every epoch of ``table_name`` after ``after`` and up to ``upto``, as the log holds them, in order.
 
         Walks the table's records, never counts: a table's sequences have other tables' between them.
-        The walk is incomplete when the log may have lost one of them: it is absent or of another
-        incarnation, its oldest record is newer than the mark's next sequence (retention), or the walk
-        did not reach the generation read.
+        The walk is incomplete when the log may have lost one of them, and says which: the log is absent or of
+        another incarnation, or went mid-walk (``record_missing``: the log moved, and the next pass judges it as it
+        then is); its oldest record is newer than the mark's next sequence (``aged_out``: retention); or the walk did
+        not reach the generation read under the mark's own log (``record_dropped``: a record gone for good).
 
         :param table_name: the table
         :ptype table_name: str
@@ -751,10 +753,16 @@ class _ChangeLogReading:
         high = split_generation_token(upto)
         state = await self._state()
         if low is None or high is None or state is None or low[0] != state.incarnation or high[0] != low[0]:
+            # the log moved (absent, or another incarnation than the mark's): record_missing, the walk's default; the
+            # next pass judges the log as it then is
             return EpochWalk(changes=(), complete=False, first_missing=upto)
         complete = state.first_seq <= low[1] + 1
-        # the epochs after the mark are gone from the front of the log: retention took them
-        reason = "record_missing" if complete else "aged_out"
+        # the epochs after the mark are gone from the front of the log: retention took them. Otherwise a walk that
+        # stops short of the generation read lost a record for good. WHY (owner's ruling 2026-12-04): a record is
+        # never "not yet" on this walk: the head it walks to is one the log itself reported, a record's sequence exists
+        # only once it is stored, and a short read raises (record_unreadable). Answered as record_missing, three
+        # readers took it as a wait that ends on its own and held on it for ever; its own reason is final everywhere
+        reason = RECORD_DROPPED if complete else "aged_out"
         changes: list[EpochChange] = []
         seq = low[1]
         try:
@@ -762,7 +770,8 @@ class _ChangeLogReading:
             log = self._log()
             walked = await self._each_key(table_name, lambda key: log.records_after(key, low[1], high[1]))
         except KvBucketNotFoundError:
-            # NOSILENT: the log went mid-walk; nothing read is trusted, and the follower is behind
+            # NOSILENT: the log went mid-walk; nothing read is trusted, and the follower is behind (record_missing: the
+            # log moved, and the next pass judges it as it then is)
             return EpochWalk(changes=(), complete=False, first_missing=_token(state.incarnation, low[1] + 1))
         except KvError as exc:
             raise GenerationUnavailableError(f"the epochs of {table_name!r} could not be read: {exc}") from exc
@@ -777,7 +786,7 @@ class _ChangeLogReading:
                 continue
             changes.append(change)
         if seq < high[1]:
-            # the generation read is past the newest record the walk found: that record is gone
+            # the generation read is past the newest record the walk found: that record is gone, for good
             complete = False
         first_missing = None if complete else _token(state.incarnation, low[1] + 1)
         return EpochWalk(changes=tuple(changes), complete=complete, first_missing=first_missing, reason=reason)
