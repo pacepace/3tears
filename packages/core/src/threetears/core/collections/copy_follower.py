@@ -3686,7 +3686,8 @@ class CopyFollower:
     def _recovers_from_volume(self, table: str, reason: str, token: str | None) -> bool:
         """whether ``table``, whose log the registry cannot walk (``reason``), waits for a full rather than counting
         behind: a table that opts in to delta files and starts from the volume does (:meth:`_wait_for_recovery`), once
-        a generation names the log it reads now; one already waiting goes on waiting.
+        a generation names the log it reads now; one already waiting goes on waiting, for a full of the log it reads
+        now (:meth:`_wait_under_log_read_now`).
 
         :param table: the table
         :ptype table: str
@@ -3700,11 +3701,63 @@ class CopyFollower:
         if self._fulls is None or table not in self._fulls.tables:
             return False
         if self._states[table].full_after is not None:
+            if token is not None:
+                self._wait_under_log_read_now(table, reason, token)
             return True
         if token is None:
             return False  # no generation names the log read now: nothing to wait for yet; behind, as before
         self._wait_for_recovery(table, reason, token)
         return True
+
+    def _wait_under_log_read_now(self, table: str, reason: str, token: str) -> None:
+        """a table already waiting for a full whose log is now read under another incarnation than its wait's bar
+        (``token``'s): the wait becomes the writer's recovery of a lost log under the incarnation read now, for the
+        whole table, keeping what it heard (:meth:`_wait_for_recovery`). A wait already under that incarnation, or one
+        any full meets (no bar), stays as it is.
+
+        WHY (2026-12-05): a table waiting after a missing record (or a reset, a lost file, any wait) held a bar of the
+        log it read then. Once that log was replaced, every full the writer publishes is under the new incarnation, and
+        a bar of the old one is never met by it: "not yet under incarnation" a lost log's wait, "of another incarnation"
+        any other's. The table waited for ever and served its old rows. Under the incarnation read now, a bar of the
+        old log is met by any full of the new one, which holds the table past everything the old log held. The reach
+        is the whole table: the records of the lost log the copy never walked may have touched any state, so a wait
+        for some states' parts would leave the rest of what it missed unapplied.
+
+        :param table: the table
+        :ptype table: str
+        :param reason: the registry's behind reason, one of :data:`_LOG_LOST`
+        :ptype reason: str
+        :param token: the table's generation as read now
+        :ptype token: str
+        :return: nothing
+        :rtype: None
+        """
+        waiting = self._states[table].full_after
+        if waiting is None:
+            return
+        bar = split_generation_token(waiting.token) if waiting.token is not None else None
+        held = waiting.incarnation if waiting.incarnation is not None else (bar[0] if bar is not None else None)
+        incarnation = token.rpartition(":")[0]
+        if held is None or held == incarnation:
+            return
+        after = replace(waiting, why="lost epoch log", incarnation=incarnation, scopes=None, judge=None)
+        log.warning(
+            "a followed table waiting for a full has its epoch log read under another incarnation: it waits for the "
+            "writer's recovered full under the incarnation read now, never read from L3",
+            extra={
+                "extra_data": {
+                    "table": table,
+                    "reason": reason,
+                    "read": token,
+                    "was": waiting.why,
+                    "incarnation_was": held,
+                    "full_after": after.token,
+                }
+            },
+        )
+        self._count_reload(table, after.why)
+        self._set_full_after(table, after)
+        self._look_for_full(table, after.why)
 
     async def _caught_up_from_list(self, table: str, token: str, reason: str) -> tuple[bool, str | None]:
         """catch an aged-out table up from the durable list of its records

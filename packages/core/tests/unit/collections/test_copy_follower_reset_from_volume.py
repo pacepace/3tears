@@ -1167,6 +1167,111 @@ async def test_a_copy_missing_a_record_waits_for_the_recovered_full_and_applies_
     assert world.l3.statements[_RESET] == 0
 
 
+async def test_a_copy_waiting_after_a_missing_record_whose_log_is_then_replaced_takes_the_new_logs_recovered_full(
+    _volume: Path,
+) -> None:
+    """Flips if a table waiting for the writer's recovered full after its walk met a missing record keeps waiting for a
+    full under the lost log's incarnation once that log is replaced: the wait went on under the old incarnation, so the
+    writer's recovered full under the new one was "not yet under incarnation inc" for ever and the copy served its old
+    rows (seen 2026-12-05). The recovered full of the new log ends the wait, and the copy ends equal to L3, reading
+    nothing from L3."""
+    world = _World(_volume)
+    await world.started()
+    world.write(_RESET, [("VA", 1, 111)])
+    world.write(_RESET, [("VA", 1, 112)])
+    del world.log.records[(_RESET, f"inc:{world.log.count[_RESET]}")]
+    await world.follower.catch_up()
+    assert world.registry.behind_reason(_RESET) == "record_missing"
+    await _says_waiting(world, "from before the lost epoch log at inc:2")
+    # the log then lost for good: replaced under a new incarnation
+    world.l3.put(_RESET, [("IL", 2, 222)])
+    world.lock.commit("state:IL")
+    recovered_at = world.log.lose(_RESET, "new")
+    await world.follower.catch_up()
+    assert world.registry.behind_reason(_RESET) == "replaced"
+    publish_full_manifest(
+        _volume,
+        term=2,
+        tables={
+            _RESET: _entry(_volume, _RESET, world.l3.held(_RESET), recovered_at),
+            _OTHER: _entry(_volume, _OTHER, world.l3.held(_OTHER), f"inc:{world.log.count[_OTHER]}"),
+        },
+    )
+    await world.reloaded(_RESET)
+    assert await world.follower.catch_up()
+    assert _RESET not in world.follower.status().waiting_for_full
+    assert world.same()
+    assert world.l3.statements[_RESET] == 0
+    world.follower.stop()
+
+
+async def test_a_reset_table_waiting_for_its_full_whose_log_is_then_replaced_takes_the_new_logs_recovered_full(
+    _volume: Path,
+) -> None:
+    """Flips if a reset table waiting for its full at the reset keeps that bar once its log is replaced: every full
+    the writer then publishes is under the new incarnation, "of another incarnation than the reset", so the table
+    waited for ever (seen 2026-12-05). The recovered full of the new log ends the wait, reading nothing from L3."""
+    world = _World(_volume)
+    await world.started()
+    world.l3.reset(_RESET, _AFTER_RESET)
+    world.log.reset(_RESET)
+    world.lock.commit("state:VA", "state:IL")
+    await world.follower.catch_up()
+    await _says_waiting(world, "reset")
+    world.l3.put(_RESET, [("IL", 2, 222)])
+    world.lock.commit("state:IL")
+    recovered_at = world.log.lose(_RESET, "new")
+    await world.follower.catch_up()
+    publish_full_manifest(
+        _volume,
+        term=2,
+        tables={
+            _RESET: _entry(_volume, _RESET, world.l3.held(_RESET), recovered_at),
+            _OTHER: _entry(_volume, _OTHER, world.l3.held(_OTHER), f"inc:{world.log.count[_OTHER]}"),
+        },
+    )
+    await world.reloaded(_RESET)
+    assert await world.follower.catch_up()
+    assert world.same()
+    assert world.l3.statements[_RESET] == 0
+    world.follower.stop()
+
+
+async def test_a_table_waiting_for_some_states_whose_log_is_then_replaced_reloads_the_whole_table_once(
+    _volume: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Flips if a table waiting for some states' parts (a lost file of a commit too big to list, VA named complete)
+    keeps that wait once its log is replaced: its bar under the old incarnation is never met by a full of the new one,
+    and the lost log's records it never walked may touch any state (here IL). It waits for the writer's recovered full
+    of the whole table, loads every state's part from it once, and ends equal to L3, reading nothing from L3."""
+    world = _World(_volume)
+    await world.started()
+    _too_big(world, _RESET, [("VA", 0, 300)], [], ["state:VA", EVERY_STATE_NAMED])
+    await world.follower.catch_up()
+    assert world.follower.status().full_reach.get(_RESET) == ("state:VA",)
+    # an IL change of the lost log, never walked
+    world.l3.put(_RESET, [("IL", 2, 222)])
+    world.lock.commit("state:IL")
+    recovered_at = world.log.lose(_RESET, "new")
+    await world.follower.catch_up()
+    assert _RESET not in world.follower.status().full_reach
+    read = _parts_read(monkeypatch, world)
+    publish_full_manifest(
+        _volume,
+        term=2,
+        tables={
+            _RESET: _entry(_volume, _RESET, world.l3.held(_RESET), recovered_at),
+            _OTHER: _entry(_volume, _OTHER, world.l3.held(_OTHER), f"inc:{world.log.count[_OTHER]}"),
+        },
+    )
+    await world.reloaded(_RESET)
+    assert await world.follower.catch_up()
+    assert sorted(read, key=str) == ["state:IL", "state:VA"]
+    assert world.same()
+    assert world.l3.statements[_RESET] == 0
+    world.follower.stop()
+
+
 async def test_a_copy_whose_walk_says_a_record_was_dropped_for_good_waits_for_the_recovered_full(
     _volume: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
