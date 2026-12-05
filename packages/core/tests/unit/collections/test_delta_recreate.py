@@ -1719,17 +1719,22 @@ def _bulk(db: _Db, table: str, state: str, count: int, first: int = 0) -> None:
         db.db.unregister("_bulk_rows")
 
 
-def _failed_load(world: _World, volume: Path, *, landed: int, lost: str) -> tuple[str, str]:
+def _failed_load(
+    world: _World, volume: Path, *, landed: int, lost: str, drops: Sequence[Mapping[str, Any]] = ()
+) -> tuple[str, str]:
     """a load request replacing IL that failed part way: its clear and its first ``landed`` rows committed to L3, the
     rest never did; the broker's record names its file unconfirmed on IL. Its file, holding every row the request sent,
-    is then ``lost``: ``missing`` from the volume or ``unreadable`` there, or ``kept`` (it reads, as most do). Answers
-    the file's name and the epoch."""
+    is then ``lost``: ``missing`` from the volume or ``unreadable`` there, or ``kept`` (it reads, as most do). ``drops``:
+    the copy-only clears the file names (the load's last request carries them); the record names none, as a failed
+    request's never does. Answers the file's name and the epoch."""
     sent = [_row("IL", 100 + i, i, "loaded") for i in range(landed + 3)]
     world.db.delete_state(_RESULTS, "IL")
     world.db.insert(_RESULTS, sent[:landed])
     delta = TableDelta(name=_RESULTS, types=_TYPES, key=_KEY)
     delta.clears([{"state": "IL"}])
     delta.rows(sent, list(_NAMES))
+    if drops:
+        delta.copy_clears(drops)
     name = write_delta_file(volume, delta, "failed-load")
     if lost == "missing":
         (volume / name).unlink()
@@ -1823,6 +1828,31 @@ async def test_a_failed_loads_readable_file_that_cleared_a_prefix_is_confirmed_w
         ("IL", 100 + i, False) for i in range(5)
     ]
     assert folds.told == [(_RESULTS, name, epoch)] and world.recovery.handed == []
+
+
+async def test_a_failed_loads_copy_only_drop_is_not_read_from_l3_nor_confirmed_as_an_ordinary_clear(
+    _volume: Path,
+) -> None:
+    """Flips if confirming a failed load request's readable file takes a copy-only drop it carries (the load's last
+    request names its drops in its file) for an ordinary clear: the drop's prefix read from L3 apart (a needless read:
+    the file's IL clear already reads every row under it) or written into the confirmed file as a clear. A failed
+    request's drops never apply, so the confirm reads IL's 5 rows in one statement and the confirmed file clears IL
+    alone, the dropped key's row kept as L3 holds it."""
+    world = _world()
+    await _warmed(world)
+    name, epoch = _failed_load(world, _volume, landed=5, lost="kept", drops=[{"state": "IL", "geo_id": 102}])
+    assert len(delta_files.read_delta_file_keys(_volume / name, table=_RESULTS).prefixes) == 2, "the drop is in the file"
+    writer_l3 = _RowsL3(world.db)
+    recreator = DeltaRecreator(_tables(), writer_l3, world.log, recovery=world.recovery, page_size=1_000)
+
+    assert await recreator.recreate(_RESULTS, name, epoch) == "recreated"
+
+    assert (writer_l3.rows, writer_l3.statements) == (5, 1), writer_l3.sent
+    confirmed = read_delta_file(_volume / name, table=_RESULTS)
+    assert confirmed.prefixes == ({"state": "IL"},), "a failed request's drop confirmed as a clear"
+    assert sorted((change.row["state"], change.row["geo_id"], change.deleted) for change in confirmed.changes) == [
+        ("IL", 100 + i, False) for i in range(5)
+    ]
 
 
 @pytest.mark.parametrize("lost", ["missing", "unreadable"])

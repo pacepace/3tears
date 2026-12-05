@@ -1582,6 +1582,11 @@ class DeltaKeys:
         a record naming it unconfirmed may be applied from it
     :ivar keys_only: the file names keys without their rows (:data:`_KEYS_ONLY_METADATA`): a reader of rows reads
         these keys' current rows by key from the durable store
+    :ivar copy_only: the positions, among :attr:`prefixes`, of the copy-only clears (:data:`_COPY_ONLY_METADATA`), as
+        :attr:`DeltaTable.copy_only` names them. Why (2026-12-05): a failed load's unconfirmed file can carry its
+        load's drops, and the writer confirming it took every prefix here for an ordinary clear and read L3 under
+        each; a failed request's drops never apply, so the confirm leaves these out
+        (``DeltaRecreator._confirmed_delta``)
     """
 
     key: tuple[str, ...]
@@ -1590,6 +1595,7 @@ class DeltaKeys:
     table: str = ""
     confirmed: bool = False
     keys_only: bool = False
+    copy_only: tuple[int, ...] = ()
 
 
 @contextmanager
@@ -2281,6 +2287,8 @@ def read_delta_file_keys(path: Path, *, table: str | None = None) -> DeltaKeys:
         keys.validate(full=True)
         texts = key_text_table(keys, key)
         confirmed = metadata.get(_CONFIRMED_METADATA) == _CONFIRMED_FROM_L3
+        # the copy-only clears among them, by position: the metadata already decoded, a few a file
+        copy_only = _copy_only_positions(metadata, len(prefixes))
     return DeltaKeys(
         key=key,
         keys=_first_written(texts, key),
@@ -2288,6 +2296,7 @@ def read_delta_file_keys(path: Path, *, table: str | None = None) -> DeltaKeys:
         table=named,
         confirmed=confirmed,
         keys_only=is_keys_only(metadata),
+        copy_only=tuple(copy_only),
     )
 
 

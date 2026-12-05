@@ -1417,6 +1417,13 @@ class DeltaRecreator:
         prefix's read answers it, and the clear removes it from a copy where L3 has none); a key under a copy-only clear
         is not read (L3 keeps it, no copy holds it after the commit). Every other key is read by key, as before.
 
+        WHY the file's own copy-only clears are left out (2026-12-05, seen in the writer-gaps diagnosis): the load's
+        last request writes its drops into its file (``DeltaKeys.copy_only``), and its record, failed, names none. This
+        took them for ordinary clears: each read from L3 by its prefix (a needless read, one a drop a confirm; the
+        file's own clear above it had read those rows already) and written as a clear. A failed request's drops never
+        apply (``SchemaBackedCollection.load_files``), so they are neither cleared nor read under here, and a file key
+        under one alone is read by key as any other key the request sent.
+
         :param table: the table
         :ptype table: FollowedTable
         :param held: the file's reach, as read from it
@@ -1428,7 +1435,11 @@ class DeltaRecreator:
         """
         # function-local: the file's few prefixes and the record's few copy prefixes, as text
         dropped = [dict(prefix) for prefix in record.copy_prefixes or ()]
-        cleared = [dict(prefix) for prefix in held.prefixes if dict(prefix) not in dropped]
+        cleared = [
+            dict(prefix)
+            for at, prefix in enumerate(held.prefixes)
+            if at not in held.copy_only and dict(prefix) not in dropped
+        ]
         delta, _ = await self._delta_from_l3(table, (), cleared, dropped)
         keys = held.keys
         if keys.num_rows and (cleared or dropped):
