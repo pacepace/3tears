@@ -35,16 +35,16 @@ write committed and was handed to the process's writer ledger, so `save_entity`,
 `l2_cas_mutate`, `announce_flushed`, `bypassing_write` and a settling transaction raise it for that write alone. A
 failure the ledger did not take (a commit that did not land, `repair=False`, a change refused before advancing), any
 other failure type (a cancel, a transport error), a pod's broker-source failure, and an L2-first write's refused append
-(its append is its commit) raise what they always did. `WriteLedger.release(*entries)` stops holding entries without
-making them again, for a test leaving the process's ledger as it found it. `_LostAdvance` is now `LostAdvance`.
+(its append is its commit) raise what they always did. `_LostAdvance` is now `LostAdvance`.
 `announce_unheard_writes(..., tenancy=)` takes a `Tenancy`, or a mapping of table name to `Tenancy`, for a table no
 class defined in the process declares: a provider table rewritten in an agent schema announced with `TENANT_BY_SCHEMA`
 goes on `s-<schema>.<table>.e`, not `_all`. A class's declaration always wins; `None` keeps today's behaviour.
 
 **Consumers:** the hub can tell a committed write with its epoch held by `except CommittedEpochHeldError` and its `entry`,
 instead of looking for any held ledger entry of the table, and its data upgrade can call `announce_unheard_writes(...,
-schema=..., tenancy=TENANT_BY_SCHEMA)` in place of its own `announce_rewritten_tables`; its test support can use
-`WriteLedger.release` in place of `_lost`. Every existing `except GenerationUnavailableError` still catches it; no
+schema=..., tenancy=TENANT_BY_SCHEMA)` in place of its own `announce_rewritten_tables`; its test support can empty
+the process's ledger in place of `_lost` by setting each entry of `WriteLedger.lost` it left to a no-op `retry` and
+calling `repair_pending()`. Every existing `except GenerationUnavailableError` still catches it; no
 change is required.
 
 ### core: a restore's record of a table says it is restored

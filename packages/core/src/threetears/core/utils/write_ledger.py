@@ -214,22 +214,6 @@ class WriteLedger:
         """
         return tuple(self._lost.values())
 
-    def release(self, *entries: LostAdvance) -> int:
-        """stop holding ``entries`` without making them again: each leaves :attr:`lost` and stops holding the watermark.
-
-        For a test that held entries of its own and leaves the process's ledger as it found it. Never a way to give up
-        on a real lost advance: its followers would never hear of its write.
-
-        :param entries: entries :meth:`lost_advance` returned; one no longer held is skipped
-        :ptype entries: LostAdvance
-        :return: how many are still held
-        :rtype: int
-        """
-        gone = {entry.key for entry in entries}
-        self._lost = MappingProxyType({key: held for key, held in self._lost.items() if key not in gone})
-        _PENDING.set(len(self._lost))
-        return len(self._lost)
-
     def attach_repairer(self) -> None:
         """a backstop retries this ledger's lost advances from now on.
 

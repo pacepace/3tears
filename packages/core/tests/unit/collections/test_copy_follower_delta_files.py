@@ -2722,15 +2722,17 @@ async def test_a_delta_file_copy_not_started_from_the_volume_reads_a_restored_re
     last-current point (less the restore's margin), by key, and is current."""
     notes = _BracketsAsked([("VA", "50")])
     world = _world(notes=notes)
+    # the copy's last-current point is the clock a warm-up pass read, so it lies between these two reads; a bracket
+    # start within (latest - 11 min, earliest - 9 min] is therefore within (point - 11 min, point - 9 min]
+    earliest = datetime.now(UTC)
     await _warmed(world)
+    latest = datetime.now(UTC)
     l3, _log, _lock, backend, follower = world
-    point = follower.current_at(_TABLE)
-    assert point is not None
     _restored_record(world)
     assert await follower.catch_up()
     assert len(notes.brackets) == 1
     since, _until = notes.brackets[0]
     assert since > _RESTORE_FLOOR, "the restored record's bracket was paged from the restore's floor"
-    assert point - timedelta(minutes=11) < since <= point - timedelta(minutes=9)
+    assert latest - timedelta(minutes=11) < since <= earliest - timedelta(minutes=9)
     assert follower.status().behind == {}
     assert await _same_now(backend, l3)

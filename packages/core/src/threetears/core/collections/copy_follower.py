@@ -9637,28 +9637,6 @@ class CopyFollower:
         }
         return self._status
 
-    def current_at(self, table: str) -> datetime | None:
-        """when ``table`` was last current here (its mark caught up, nothing behind): the point a table the registry
-        falls behind on is resolved from, its change notes read from there by key.
-
-        :param table: the followed table
-        :ptype table: str
-        :return: the time; ``None`` when the table has not been current here yet
-        :rtype: datetime | None
-        """
-        return self._current_at.get(table)
-
-    def full_wait(self, table: str) -> FullWait | None:
-        """the writer's full ``table`` waits for, when it waits for one: the bar a full must reach to be taken.
-
-        :param table: the followed table
-        :ptype table: str
-        :return: the wait; ``None`` when the table waits for no full (or is not followed)
-        :rtype: FullWait | None
-        """
-        state = self._states.get(table)
-        return None if state is None else state.full_after
-
     def _say(self, phase: FollowerPhase, detail: str) -> None:
         if (self._status.phase, self._status.detail) != (phase, detail):
             log.info("copy follower", extra={"extra_data": {"phase": phase.value, "detail": detail}})

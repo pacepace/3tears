@@ -774,4 +774,6 @@ class TestAnL2FirstWriteTheFullLogRefusedNeverSaysItsEpochIsHeld:
             assert f"precinct-{n:03d}" not in l3.rows
             assert ledger.lost[-1] is older
         finally:
-            ledger.release(older)
+            # the process's ledger is left as found: the older entry's retry does nothing, so the repair lands it
+            await ledger.repair_pending()
+            assert older not in ledger.lost

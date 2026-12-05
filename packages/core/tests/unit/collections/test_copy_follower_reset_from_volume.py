@@ -4063,6 +4063,17 @@ def _restored(world: _World, table: str, rows: list[tuple[str, int, int]], *, re
     return token
 
 
+async def _refused_full_at(world: _World, table: str, held_at: str) -> str:
+    """what the status says once the copy's look refused a full holding ``table`` at ``held_at``: the look runs on its
+    own poll, so the status is read until it names that full."""
+    for _ in range(500):
+        said = world.follower.status().waiting_for_full.get(table, "")
+        if f"holds the table at {held_at}," in said:
+            return said
+        await asyncio.sleep(0.01)
+    raise AssertionError(f"{table}: no look refused a full at {held_at}: {world.follower.status().waiting_for_full}")
+
+
 def _no_epoch_keys(table: str) -> float:
     return (
         REGISTRY.get_sample_value("copy_follower_delta_file_fallback_keys_total", {"table": table, "why": "no_epoch"})
@@ -4145,11 +4156,12 @@ async def test_a_copy_waiting_for_a_lost_log_raises_its_bar_to_a_restored_record
     # the hole stays at the missing record; a later walk, once it is read again, meets the restored one
     world.log.records[(_RESET, lost)] = EpochChange(table=_RESET, token=lost, rows=[ChangedRow(ids=["VA", "1"])])
     await world.follower.catch_up()
-    after = world.follower.full_wait(_RESET)
-    assert after is not None and after.token == at and after.inclusive
     _recovered(world, lost, ("state:VA",))
-    await asyncio.sleep(0.05)
+    # the status says why the look refused that full, naming the wait's bar: the restored record's epoch
+    said = await _refused_full_at(world, _RESET, lost)
+    assert said.endswith(f"from before the lost epoch log at {at}"), said
     assert _RESET in world.follower.status().waiting_for_full, "a full before the restored record was taken"
+    # a full held at exactly the record's epoch is taken: the bar includes the record itself
     _recovered(world, at, ("state:VA",))
     await world.reloaded(_RESET)
     assert await world.follower.catch_up()

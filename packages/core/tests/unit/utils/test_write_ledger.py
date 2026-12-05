@@ -194,30 +194,6 @@ async def test_the_retry_itself_is_never_handed_over_again(ledger: WriteLedger) 
     assert len(ledger.lost) == before
 
 
-async def test_released_entries_stop_holding_the_watermark_and_are_never_made_again() -> None:
-    """Flips if a released entry is still held (a test's own entry left holding the process's watermark) or is made
-    again, or if releasing one releases another."""
-    clock = _Clock()
-    ledger = WriteLedger(clock=clock)
-    made: list[str] = []
-
-    async def first() -> None:
-        made.append("first")
-
-    async def second() -> None:
-        made.append("second")
-
-    held_first = ledger.lost_advance("rows", first)
-    clock.at += 10
-    held_second = ledger.lost_advance("rows", second)
-    assert ledger.release(held_first) == 1
-    assert ledger.lost == (held_second,)
-    assert ledger.release(held_first, held_second) == 0
-    assert ledger.watermark() == _when(clock)
-    assert await ledger.repair_pending() == 0
-    assert made == []
-
-
 async def test_a_failed_advance_handed_over_says_so_and_carries_its_own_entry(ledger: WriteLedger) -> None:
     """Flips if an advance the ledger took raises a plain GenerationUnavailableError, or carries another entry than
     the one the ledger holds for it."""
