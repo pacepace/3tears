@@ -52,6 +52,12 @@ the stamps yet; files read exactly as before.
   load's row constant). A reader removes rows at or below that stamp, which covers exactly the commit's own rows, and
   every later writer's clock is already past it (owner's ruling, 2026-12-05). A write that names no highest row epoch
   leaves its copy-only clears unstamped, and its file is not marked stamped.
+- A run deleted after a reset in the same transaction keeps its own stamp: the file names the empty prefix with the
+  reset's stamp and, beside it, the run's prefix with its newer stamp. A reader built before reads the extra prefix as
+  one more clear inside the whole-table clear it already applies, so it reads the same rows. A run stamped at or below
+  the reset, or any unstamped file, names the empty prefix alone, as before. A second reset after both leaves the empty
+  prefix alone with the newest stamp. A reset after a run delete of the same table in one transaction is still refused
+  before its marker is sent.
 - New schema metadata `threetears.delta.stamped = b"1"`: every marker and prefix in the file is stamped. Absent on every
   older file, on a file the writer recreated or confirmed from L3, on an operator's `TRUNCATE` reset, and on any table
   that is not versioned. Readers fall back to the file's order for those, for good.

@@ -243,9 +243,10 @@ _COPY_ONLY_METADATA: Final = b"threetears.delta.copy_only_prefixes"
 #: row epoch of that clear. A run delete's (a load's replace among them) is its run markers' epoch, a reset's its reset
 #: marker's (``ddl/run_markers.py``): the stamp L3 holds for the clear, below which it hides a row. A copy-only clear
 #: sends no statement, so it takes its commit's highest row epoch (``s_max``; a load's row constant), covering exactly
-#: its commit's rows at or below it (owner's ruling, 2026-12-05). Absent from a file whose writer stamped not every
-#: clear (every file written before 2026-12-05; a recreated or confirmed file; an operator's ``TRUNCATE``, which L3
-#: records no stamp for): a reader then orders its clears by the file, as before.
+#: its commit's rows at or below it (owner's ruling, 2026-12-05). A prefix a run delete cleared after a reset in the same
+#: write is named beside the empty prefix with its own, newer stamp (:meth:`TableDelta.clears`). Absent from a file
+#: whose writer stamped not every clear (every file written before 2026-12-05; a recreated or confirmed file; an
+#: operator's ``TRUNCATE``, which L3 records no stamp for): a reader then orders its clears by the file, as before.
 #:
 #: Why (the owner's ruling of 2026-12-04; design "readers keep the row with the newer row epoch", 2026-12-05): a reader
 #: comparing row epochs needs each clear's, or a late file's older row lands under a clear L3 already hid it with. The
@@ -697,9 +698,16 @@ class TableDelta:
         **The clear's epoch** (``epoch``, :attr:`prefix_epochs`): the stamp of the run markers the clear wrote in L3,
         which hide every row of the prefix below it (2026-12-05, design "readers keep the row with the newer row
         epoch"). A prefix cleared twice in one delta keeps the newer stamp: L3's newer marker is the one that hides,
-        and no row of the table lies between the two (a marker after the transaction's own rows is refused). A prefix
-        inside the whole table's clear (:meth:`clears_table`) is not recorded, its stamp with it: the reset's stamp
-        stands for the file's one clear.
+        and no row of the table lies between the two (a marker after the transaction's own rows is refused).
+
+        **A prefix cleared after the whole table's clear** (:meth:`clears_table`, a reset earlier in the write) lies
+        inside it. It is recorded as its own entry, beside the empty prefix, when its stamp is above the reset's;
+        otherwise (at or below it, unknown, or a writer that does not stamp) it is not recorded, and the reset's stamp
+        stands for the file's one clear, as before. Why (2026-12-05): the run's markers in L3 hide its rows below the
+        run's newer stamp, and a reader comparing row epochs that knew only the reset's would take a late row of the
+        run stamped between the two. A reader built before reads the extra entry as one more prefix to clear, inside
+        the whole table's clear it already applies first, so it reads the file to the same rows
+        (``test_delta_file_stamps``, today's reader's twin).
 
         :param prefixes: each prefix, the leading key columns and their values
         :ptype prefixes: Sequence[Mapping[str, Any]]
@@ -728,7 +736,7 @@ class TableDelta:
             named = _prefix_text(prefix)
             if not named or set(named) != set(self.key[: len(named)]):
                 raise ValueError(f"{self.name}: {dict(prefix)} is not a key prefix of {list(self.key)}")
-            if self.prefixes == ({},):
+            if self.prefixes[:1] == ({},) and not self._newer_than_reset(epoch):
                 continue  # within the whole table's clear (clears_table): a reset's run markers beside it
             scopes = self.prefix_scopes or (None,) * len(self.prefixes)
             epochs = self.prefix_epochs or (None,) * len(self.prefixes)
@@ -791,7 +799,9 @@ class TableDelta:
 
         **The reset's epoch** (``epoch``): its reset marker's stamp, below which L3 hides every row (2026-12-05, as
         :meth:`clears` takes a run marker's); a table reset twice in one delta keeps the newer. None for a reset L3
-        records no stamp for (an operator's ``TRUNCATE``): the file then claims no stamps (:attr:`stamped`).
+        records no stamp for (an operator's ``TRUNCATE``): the file then claims no stamps (:attr:`stamped`). A reset
+        again after a reset and a prefix kept beside it (:meth:`clears`) leaves the one empty prefix with the newest
+        stamp of them all: the newest reset hides every row below it, the prefix's among them.
 
         :param epoch: the reset marker's row epoch; None for none
         :ptype epoch: int | None
@@ -800,15 +810,29 @@ class TableDelta:
         :raises ValueError: when rows or other prefixes were recorded first: the clear would take them out too, which
             the transaction did not do
         """
-        if self.parts or (self.prefixes and self.prefixes != ({},)):
+        if self.parts or (self.prefixes and self.prefixes[0] != {}):
             raise ValueError(
                 f"{self.name}: the table was cleared whole after other writes in one delta; a reset clears first, "
                 f"before any row of its transaction"
             )
-        again = bool(self.prefixes)
-        self.prefix_epochs = (_newer((self.prefix_epochs or (None,))[0], epoch) if again else epoch,)
+        stamp = epoch
+        for held in self.prefix_epochs or (None,) * len(self.prefixes):
+            stamp = _newer(held, stamp)
+        self.prefix_epochs = (stamp,)
         self.prefixes = ({},)
         self.prefix_scopes = (None,)  # the whole table: every scope's rows
+
+    def _newer_than_reset(self, epoch: int | None) -> bool:
+        """whether a prefix cleared after the whole table's clear (:meth:`clears_table`) is kept as its own entry: the
+        writer stamps, and ``epoch`` and the reset's stamp are both known and ``epoch`` is above it (:meth:`clears`).
+
+        :param epoch: the prefix's clear's stamp, or None
+        :ptype epoch: int | None
+        :return: whether it is kept
+        :rtype: bool
+        """
+        reset = self.prefix_epochs[0] if self.prefix_epochs else None
+        return self.stamps and reset is not None and epoch is not None and epoch > reset
 
     def rows(self, rows: Sequence[Mapping[str, Any]], written: Written) -> None:
         """add rows written, each keyed by column, and the columns their write set.

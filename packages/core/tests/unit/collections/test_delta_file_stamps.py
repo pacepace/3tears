@@ -7,7 +7,8 @@ The contract this pins:
   for it (the epoch ``mark_gone`` was sent), for every delete route that writes a marker;
 - every prefix a file clears carries its clear's row epoch (``threetears.delta.prefix_epochs``): a run delete's and a
   load's replace its run markers', a reset its reset marker's, a copy-only drop its commit's highest row epoch (a
-  load's row constant); and the file says every marker and clear is stamped (``threetears.delta.stamped``);
+  load's row constant); a run deleted after a reset in one write keeps its own, newer stamp beside the reset's; and
+  the file says every marker and clear is stamped (``threetears.delta.stamped``);
 - the format stays 4 and a file of either kind reads exactly as before through today's reader: an unstamped file
   answers no stamps, and a stamped file applies as its unstamped twin does;
 - a file the writer recreated or confirmed from L3, or one with any delete or clear unstamped, never claims stamps;
@@ -17,6 +18,7 @@ The contract this pins:
 from __future__ import annotations
 
 import json
+from dataclasses import replace
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
@@ -39,6 +41,7 @@ from threetears.core.collections.delta_files import (  # noqa: E402
     file_prefixes,
     file_stamped,
     read_delta_file_keys,
+    read_delta_key_rows,
     read_delta_table,
     read_volume_file,
     write_delta_file,
@@ -78,6 +81,9 @@ _TYPES = {"office_key": pa.string(), "geo_id": pa.string(), "votes": pa.int64(),
 _KEY = ("office_key", "geo_id")
 #: a stamp of today's clock (``wall_ms << 15``), 17 digits as every real one is: what a stamp costs in the metadata
 _AT = 1_796_457_600_000 << 15
+#: a reset's stamp, and a run delete's after it in the same transaction (drawn later on the clock, so higher)
+_AT_RESET = _AT + 10
+_AT_RUN = _AT + 20
 
 
 @pytest.fixture
@@ -291,6 +297,148 @@ async def test_a_copy_only_drop_saved_with_no_row_epoch_named_leaves_the_file_un
     table = read_volume_file(root / files["results"])
     assert not file_stamped(table.schema.metadata)
     assert file_prefix_epochs(table.schema) is None
+
+
+# -- a clear inside another of one delta -----------------------------------------------------------------------------
+
+
+def _reset_then_run(*, stamps: bool, run_epoch: int = _AT_RUN, row: bool = True) -> TableDelta:
+    """a delta of a reset at ``_AT_RESET``, then a run delete of ``run000`` at ``run_epoch``, then (``row``) a row: what
+    a transaction resetting a table and then deleting a run of it records."""
+    delta = TableDelta(name="results", types=_TYPES, key=_KEY, stamps=stamps)
+    delta.clears_table(epoch=_AT_RESET if stamps else None)
+    delta.clears([{"office_key": "run000"}], epoch=run_epoch if stamps else None)
+    if row:
+        delta.rows([{"office_key": "sn_NC1", "geo_id": "00000", "votes": 0, EPOCH_COLUMN: _AT + 200}], list(_TYPES))
+    return delta
+
+
+def test_a_run_delete_after_a_reset_keeps_its_newer_stamp_for_its_prefix(tmp_path: Path) -> None:
+    """Flips if a run delete after a reset in one delta loses its own, newer stamp into the reset's (the whole table's
+    clear absorbing the prefix): a late row under the run stamped between the two would not be turned away by a reader
+    comparing row epochs. The file names the reset's stamp for the whole table and the run's for its prefix."""
+    table = read_volume_file(tmp_path / write_delta_file(tmp_path, _reset_then_run(stamps=True), "w"))
+    assert file_prefixes(table.schema).column("office_key").to_pylist() == [None, "run000"]
+    assert _stamps(table) == [_AT_RESET, _AT_RUN]
+    assert file_stamped(table.schema.metadata)
+
+
+def test_a_prefix_cleared_after_a_reset_at_or_below_its_stamp_or_unstamped_is_absorbed_as_before(
+    tmp_path: Path,
+) -> None:
+    """Flips if a prefix cleared after a reset is kept apart when it says nothing the reset's stamp does not (its stamp
+    at or below the reset's), or when the writer does not stamp (a recreated or confirmed file, an unversioned table):
+    those files are the one empty prefix, byte for byte as before."""
+    for write, delta in (
+        ("equal", _reset_then_run(stamps=True, run_epoch=_AT_RESET)),
+        ("older", _reset_then_run(stamps=True, run_epoch=_AT_RESET - 1)),
+        ("unstamped", _reset_then_run(stamps=False)),
+    ):
+        table = read_volume_file(tmp_path / write_delta_file(tmp_path, delta, write))
+        assert file_prefixes(table.schema).num_rows == 1, write
+        if delta.stamps:
+            assert _stamps(table) == [_AT_RESET], write
+
+
+def test_a_reset_file_keeping_a_newer_run_apart_reads_and_applies_through_today_s_reader_as_its_twin(
+    tmp_path: Path,
+) -> None:
+    """Flips if a file of a reset then a newer run delete, the run kept apart with its stamp, reads or applies other than
+    its unstamped twin (the run absorbed into the one empty prefix) through the readers built before the stamps: its
+    rows and keys, that it clears the whole table, and the held rows a copy's apply leaves. The one difference today's
+    reader sees is the run's prefix beside the empty one, which it clears inside the whole table's clear: nothing."""
+    paths = {
+        "stamped": tmp_path / write_delta_file(tmp_path, _reset_then_run(stamps=True), "stamped"),
+        "plain": tmp_path / write_delta_file(tmp_path, _reset_then_run(stamps=False), "plain"),
+    }
+    read = {name: read_delta_file(path) for name, path in paths.items()}
+    assert [c.row for c in read["stamped"].changes] == [c.row for c in read["plain"].changes]
+    assert read["plain"].prefixes == ({},)
+    assert read["stamped"].prefixes == ({}, {"office_key": "run000"})
+    tables = {name: read_delta_table(path) for name, path in paths.items()}
+    assert all(read_delta_key_rows(path, state_column=None).clears_table for path in paths.values())
+    # a copy is told the reach's prefixes, and one empty prefix among them empties it (copy_follower._clear_heard)
+    reach = {name: read_delta_file_keys(path) for name, path in paths.items()}
+    assert reach["stamped"].prefixes == ({}, {"office_key": "run000"}) and reach["plain"].prefixes == ({},)
+    assert replace(reach["stamped"], prefixes=()) == replace(reach["plain"], prefixes=())
+    keys = [("run000", "00001"), ("sn_NC1", "00000"), ("sn_NC2", "00005")]
+    held_rows = pa.table(
+        {
+            "office_key": [key[0] for key in keys],
+            "geo_id": [key[1] for key in keys],
+            "votes": [7, 7, 7],
+            EPOCH_COLUMN: [1, 1, 1],
+        }
+    )
+    after = {}
+    for name, table in tables.items():
+        held = HeldDeltaRows(_KEY, keys, _TYPES)
+        held.hold(held_rows)
+        missing = held.apply(table, np.arange(len(keys), dtype=np.int64))
+        rows, at = held.rows()
+        after[name] = (sorted(missing.tolist()), sorted(zip(at.tolist(), rows.to_pylist(), strict=True)))
+    assert after["stamped"] == after["plain"]
+    # the whole table cleared, the file's own row alone left
+    assert after["plain"][1] == [(1, {"office_key": "sn_NC1", "geo_id": "00000", "votes": 0, EPOCH_COLUMN: _AT + 200})]
+
+
+async def test_a_run_delete_after_a_reset_in_one_transaction_files_both_stamps(root: Path) -> None:
+    """Flips if a transaction that resets a versioned table and then deletes a run of it writes a file naming only the
+    reset's stamp: each clear's stamp is its marker's in L3, the reset's and the run's."""
+    hub = _Hub(write_arrow=True)
+
+    async def step(collection: Any, conn: Any) -> None:
+        await collection.reset_table(conn=conn)
+        await collection.delete_prefixes([{"office_key": "sn_NC1"}], conn=conn)
+        await collection.save_rows([{"office_key": "sn_NC2", "geo_id": "00001", "votes": 1}], conn=conn)
+
+    table, _ = await _written(root, step, hub=hub)
+    reset, run = _bodies(hub, "tx.delete_prefixes")
+    assert reset["prefixes"] == [{}] and reset["epoch"] < run["epoch"]
+    assert file_prefixes(table.schema).column("office_key").to_pylist() == [None, "sn_NC1"]
+    assert _stamps(table) == [reset["epoch"], run["epoch"]]
+    assert file_stamped(table.schema.metadata)
+
+
+def test_a_reset_after_a_reset_and_a_run_delete_keeps_the_newest_reset_alone(tmp_path: Path) -> None:
+    """Flips if a second reset of one delta, after a run delete kept apart from the first, is refused or leaves the
+    run's prefix or an older stamp beside it: the newest reset hides every row below it, the run's among them."""
+    # no row yet: a reset clears before any row of its transaction
+    delta = _reset_then_run(stamps=True, row=False)
+    delta.clears_table(epoch=_AT_RUN + 1)
+    table = read_volume_file(tmp_path / write_delta_file(tmp_path, delta, "w"))
+    assert file_prefixes(table.schema).num_rows == 1
+    assert _stamps(table) == [_AT_RUN + 1]
+
+
+async def test_a_reset_after_a_run_delete_in_one_transaction_is_refused_before_its_marker_is_sent(root: Path) -> None:
+    """Flips if a reset after a run delete of the same table in one transaction is taken, or refused only after its
+    reset marker was sent: the delta refuses a whole-table clear after other clears (``TableDelta.clears_table``), so no
+    file ever names the run's stamp for the whole table; the reset is refused before its statement."""
+    hub = _Hub(write_arrow=True)
+
+    async def step(collection: Any, conn: Any) -> None:
+        await collection.delete_prefixes([{"office_key": "sn_NC1"}], conn=conn)
+        await collection.reset_table(conn=conn)
+
+    with pytest.raises(ValueError, match="cleared whole after other writes"):
+        await _written(root, step, hub=hub)
+    [run] = _bodies(hub, "tx.delete_prefixes")
+    assert run["prefixes"] == [{"office_key": "sn_NC1"}]
+
+
+def test_nested_prefixes_cleared_in_one_delta_each_keep_their_own_stamp(tmp_path: Path) -> None:
+    """Flips if two clears of nested prefixes in one delta (a wider after a narrower, a narrower after a wider) lose
+    either stamp: each is its own entry with its own, a reader taking the newest clear over a row's key."""
+    narrow, wide = {"office_key": "run000", "geo_id": "00001"}, {"office_key": "run000"}
+    for write, first, second in (("wider_after", narrow, wide), ("narrower_after", wide, narrow)):
+        delta = TableDelta(name="results", types=_TYPES, key=_KEY, stamps=True)
+        delta.clears([first], epoch=_AT + 1)
+        delta.clears([second], epoch=_AT + 2)
+        table = read_volume_file(tmp_path / write_delta_file(tmp_path, delta, write))
+        assert file_prefixes(table.schema).column("geo_id").to_pylist() == [first.get("geo_id"), second.get("geo_id")]
+        assert _stamps(table) == [_AT + 1, _AT + 2], write
+        assert file_stamped(table.schema.metadata), write
 
 
 # -- what claims no stamps -------------------------------------------------------------------------------------------

@@ -2162,14 +2162,16 @@ def _owed_deltas(
         of and not written
     """
     for table in sorted(resets):
-        if table not in deltas or deltas[table].prefixes != ({},):
+        # the clear first; a run deleted after it, stamped newer, may follow it (TableDelta.clears, 2026-12-05)
+        if table not in deltas or deltas[table].prefixes[:1] != ({},):
             raise DeltaFileRefusedError(
                 f"{table}: the transaction reset a table that opts in to delta files and did not record the clear for "
                 f"its file (record_reset); refused rather than committed with a file a reader would apply over the "
                 f"old table"
             )
     if resets:
-        # a reset's run markers beside it are within its clear (the file names the clear alone, never their prefixes)
+        # a reset's run markers beside it are within its clear: the file names the clear, and a run's prefix only where
+        # its stamp is newer than the reset's (TableDelta.clears), so their count is not checked
         reaches = [reach for reach in reaches if reach[0].table_name not in resets]
     # counted, as keys are: an enrolled prefix is its values as text (str), a recorded one as a key names them
     # (prefix_text), and the two spell a time differently; each holds a prefix once
