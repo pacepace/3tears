@@ -166,6 +166,12 @@ BEHIND_REASONS: Final[dict[str, str]] = {
         "full, when the change-note keeper's restore of the log is labelled, otherwise at a restart. Never a read "
         "of the table"
     ),
+    "restored": (
+        "a restored change log's record of the table (EpochChange.restored): keys unknown, its bracket everything "
+        "written since the restore's floor, which no pod pages. A copy of a table that opts in to delta files keeps "
+        "serving what it holds and reloads the table from the writer's full at or past the record, asking the writer "
+        "for it once; ends when that reload lands. Never a read of L3"
+    ),
 }
 
 
@@ -191,6 +197,10 @@ WHOLE_TABLE_DROPS: Final = WholeReads(
         # TODO(3tears 0.98.0 contract step, dated 2026-11-09): zero once no 0.94-or-older writer is left to record one
         "whole_record": "an epoch record naming the whole table with no key prefix and no reason: an older writer's",
         "local": "this process dropped it itself, for a change it made (a schema migration, a failed reset)",
+        "restored": (
+            "a restored change log's record of the table (EpochChange.restored): its keys are not paged, so the "
+            "table's cached rows are dropped once and read by key when next asked for; never a reset"
+        ),
     },
     expected={"reset", "local"},
 )
@@ -631,6 +641,10 @@ class CollectionRegistry:
         # from the same ``since`` again is answered ``notes_whole`` with no notes read. A read-only snapshot replaced
         # whole; an entry leaves when the table is caught up
         self._notes_whole_since: Mapping[str, datetime] = frozen()
+        # table -> the epoch of the newest restored record (EpochChange.restored) its caches here were dropped for: a
+        # walk meeting it again while a copy waits for the writer's full drops nothing again, and the copy's wait is
+        # for a full at or past it (restored_epoch). A read-only snapshot replaced whole; one entry a table at most
+        self._restored_at: Mapping[str, str] = frozen()
         # names the keys of an epoch whose writer named too many rows to record, from the change notes: the bus's
         # l3.noted_keys door, taken from an L3 transport that has one (:meth:`configure`), or set
         self._noted_keys: NotedKeysReader | None = None
@@ -947,6 +961,17 @@ class CollectionRegistry:
         :rtype: str | None
         """
         return self._behind.get(table_name)
+
+    def restored_epoch(self, table_name: str) -> str | None:
+        """the epoch of the newest restored record (``EpochChange.restored``) of ``table_name`` this registry heard: a
+        copy behind on it (``restored``) waits for the writer's full at or past it.
+
+        :param table_name: the table
+        :ptype table_name: str
+        :return: the epoch, or ``None`` when none was heard
+        :rtype: str | None
+        """
+        return self._restored_at.get(table_name)
 
     def set_l3_schema(self, schema: str | None) -> None:
         """name the schema this registry's L3 writes land in, so an agent-schema table's records name their schema.
@@ -1299,6 +1324,18 @@ class CollectionRegistry:
                 _epochs_applied().labels(table=table_name).inc()
                 continue
             if change.token in superseded and not marks.heard_in_full(table_name, change.token):
+                if hole is None:
+                    reached = change.token
+                marks.applied(table_name, change.token)
+                applied_any = True
+                _epochs_applied().labels(table=table_name).inc()
+                continue
+            if change.restored and not marks.heard_in_full(table_name, change.token) and self._restore_unpaged(change):
+                # a restored log's record: its bracket is never paged (EpochChange.restored)
+                why = self._apply_restored(change)
+                if why is not None:
+                    hole = hole or (change.token, why)
+                    continue
                 if hole is None:
                     reached = change.token
                 marks.applied(table_name, change.token)
@@ -1760,6 +1797,64 @@ class CollectionRegistry:
             wanted=wanted,
         )
         return True
+
+    def _restore_unpaged(self, change: EpochChange) -> bool:
+        """whether a restored record (``EpochChange.restored``) is applied with its bracket unpaged: unless a copy of
+        the table here takes keys but waits for no file (a copy of a table that does not opt in to delta files).
+
+        Why that copy keeps today's paging: dropping it is a whole read of the table from L3 (its ``on_table_dropped``),
+        and it has no writer's full to wait for. Reports opts every table its pods copy into delta files, so the shape
+        is unused today; the bracket is paged for it as before, never read whole.
+
+        :param change: a restored record
+        :ptype change: EpochChange
+        :return: whether it is applied unpaged (:meth:`_apply_restored`)
+        :rtype: bool
+        """
+        return all(registration.on_file_wanted is not None for registration in self._key_batch_takers(change.table))
+
+    def _apply_restored(self, change: EpochChange) -> str | None:
+        """apply a restored log's record without paging its bracket: no index page, no L3 read.
+
+        The bracket is everything the table had written since the restore's floor: paged, it was bracket-sized L3
+        work on every pod for one fault. Instead, once a record: the table's cached scans and rows here drop (each read
+        again by key when next asked, as after a reset, though no reset callback is told and no writer owes anything),
+        and every cache derived from it that takes no keys is told the table dropped. A copy of a table that opts in to
+        delta files keeps serving what it holds: the registry is behind on the table (``restored``) and the copy takes
+        the writer's full at or past the record (``CopyFollower._wait_for_recovery``, :meth:`restored_epoch`), from
+        whose version its next walk starts, past the record. A walk meeting the same record again while the copy waits
+        drops nothing again.
+
+        :param change: a restored record, :meth:`_restore_unpaged`
+        :ptype change: EpochChange
+        :return: ``None`` once applied (no copy here); else ``restored``, the :data:`BEHIND_REASONS` key
+        :rtype: str | None
+        """
+        table_name = change.table
+        derived = tuple(self._derived_caches.get(table_name, ()))
+        if self._restored_at.get(table_name) != change.token:
+            self._restored_at = with_entry(self._restored_at, table_name, change.token)
+            WHOLE_TABLE_DROPS.count("restored", table=table_name)
+            self.drop_local_scans(table_name)
+            collection = self._collections.get(table_name)
+            rows = collection.drop_cached_table() if collection is not None else 0
+            for registration in derived:
+                if registration.on_keys is None:
+                    registration.on_table_dropped()
+            log.warning(
+                "a restored change log's record of a table: its keys are not paged; the table's cached rows here drop "
+                "and are read by key when next asked for, and a copy of it reloads from the writer's full at or past "
+                "the record",
+                extra={
+                    "extra_data": {
+                        "table": table_name,
+                        "epoch": change.token,
+                        "l1_rows": rows,
+                        "copies": sum(1 for registration in derived if registration.on_keys is not None),
+                    }
+                },
+            )
+        return "restored" if any(registration.on_keys is not None for registration in derived) else None
 
     async def _apply_noted_keys(self, change: EpochChange) -> str | None:
         """apply a keys-unknown epoch's rows as the change notes name them, each as its row message would be.

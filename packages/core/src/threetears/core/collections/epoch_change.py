@@ -110,6 +110,18 @@ every reader, this one included, reads the record as before (a copy of an opted-
 other follower drops the prefixes); ``docs/design-pod-delta-files.md`` decision 56 says what the reading half needs. A
 field of its own, never a new ``reason``, so a reader built before it ignores it. Named only on a whole-table record of prefixes with no file and no reason; one
 that does not read whole (not a count a prefix) is read as none, today's reading.
+
+**A restored log's record says so** (stored and read as ``restored``, :attr:`EpochChange.restored`). After NATS loses
+the change log, the log keeper puts it back with ONE keys-unknown record a table changed, its ``noted_between``
+bracketing everything written since the restore's floor (:mod:`~threetears.core.collections.table_restore`). In form
+it is a lost write's record too (:mod:`~threetears.core.collections.lost_writes` records a window keys unknown with the
+same kind of bracket), and nothing else on it says which it is. A follower pages a lost write's bracket, as before; a
+restored one's it never pages (on every pod, that is bracket-sized L3 work for one fault): a plain cache drops the
+table and reads its rows by key when next asked, a copy of a table that opts in to delta files takes the writer's full
+at or past the record (``CollectionRegistry.catch_up_generation``). A field of its own, never a new ``reason``, so a
+reader built before it ignores it (the body reader ignores keys it does not know) and pages the bracket as it always
+did: slow, never wrong. Named only on a keys-unknown record with a bracket and no file and no scopes; one stored on any
+other form is read as not restored, today's reading.
 """
 
 from __future__ import annotations
@@ -378,6 +390,9 @@ class EpochChange(BaseModel):
         other write, ``broker_generation.cleanup_mix_refusal``), and a gate fed by the change log
         (``LoadGate.from_change_log``) does not hear it as a load. ``None`` for every other write, and from
         a writer built before the field
+    :ivar restored: the record is a restored change log's (module docstring): keys unknown, its bracket everything the
+        table had written since the restore's floor, never paged by a follower. False on every other record, and from
+        a keeper built before the field
     """
 
     table: str
@@ -398,6 +413,7 @@ class EpochChange(BaseModel):
     s_min: int | None = None
     cleanup_floor: int | None = None
     run_deleted_at: list[int] | None = None
+    restored: bool = False
 
     @property
     def load_outcome(self) -> LoadOutcome | None:
@@ -442,7 +458,41 @@ class EpochChange(BaseModel):
         _check_s_min(self.s_min)
         _check_cleanup_floor(self.cleanup_floor)
         _check_run_deleted_at(self.run_deleted_at, self.prefixes, self.reason, self.delta_file)
+        if self.restored and not _restored_form(
+            keys_unknown=self.keys_unknown,
+            noted_between=self.noted_between,
+            delta_file=self.delta_file,
+            scopes=self.scopes,
+        ):
+            raise ValueError(_RESTORED_FORM)
         return self
+
+
+#: why a record naming itself restored is refused: the one form a restore writes (module docstring)
+_RESTORED_FORM: Final = "a restored record is keys unknown with a notes bracket, and names no file and no scopes"
+
+
+def _restored_form(
+    *,
+    keys_unknown: bool,
+    noted_between: tuple[datetime, datetime] | None,
+    delta_file: str | None,
+    scopes: Sequence[str] | None,
+) -> bool:
+    """whether a record has the one form a restore writes: keys unknown with a bracket, no file, no scopes.
+
+    :param keys_unknown: whether the record is keys unknown
+    :ptype keys_unknown: bool
+    :param noted_between: its bracket, or None
+    :ptype noted_between: tuple[datetime, datetime] | None
+    :param delta_file: its file (confirmed or not), or None
+    :ptype delta_file: str | None
+    :param scopes: its scopes, or None
+    :ptype scopes: Sequence[str] | None
+    :return: whether it has
+    :rtype: bool
+    """
+    return keys_unknown and noted_between is not None and delta_file is None and scopes is None
 
 
 def _check_s_min(s_min: int | None) -> None:
@@ -1486,6 +1536,10 @@ class _EpochBody(BaseModel):
     #: record's form is unchanged, a reader built before it ignores it, and read as stored (Any): one that does not
     #: read whole is read as none, never as a malformed record
     run_deleted_at: Any = None
+    #: on a restored log's record, True (module docstring); stored only when True, last, so every other record's body
+    #: and a keyed record's form are unchanged, a reader built before it ignores it, and read as stored (Any): anything
+    #: but True on the restore's own form is read as not restored, never as a malformed record
+    restored: Any = None
 
 
 def epoch_change_body(
@@ -1506,6 +1560,7 @@ def epoch_change_body(
     cleanup_floor: int | None = None,
     unconfirmed_outcome: Mapping[str, Any] | None = None,
     run_deleted_at: Sequence[int] | None = None,
+    restored: bool = False,
 ) -> bytes:
     """the stored form of a change for a log whose sequence is the epoch, so the record carries no token.
 
@@ -1552,10 +1607,13 @@ def epoch_change_body(
     :param run_deleted_at: on a whole-table change of a run deleted, each prefix's delete epoch
         (:attr:`EpochChange.run_deleted_at`); ``None`` names none
     :ptype run_deleted_at: Sequence[int] | None
+    :param restored: the record is a restored change log's (:attr:`EpochChange.restored`): keys unknown with a bracket,
+        no file, no scopes
+    :ptype restored: bool
     :return: the stored body
     :rtype: bytes
-    :raises ValueError: when ``keys_unknown`` is set with rows, a partition with either, or a delta file name that is
-        not one (:func:`_check_delta_file`)
+    :raises ValueError: when ``keys_unknown`` is set with rows, a partition with either, a delta file name that is
+        not one (:func:`_check_delta_file`), or ``restored`` on any other form than a restore's
     :raises GenerationUnavailableError: when a record naming rows without their values is past the bound
     """
     check_change_form(rows, keys_unknown=keys_unknown)
@@ -1574,6 +1632,13 @@ def epoch_change_body(
     _check_s_min(s_min)
     _check_cleanup_floor(cleanup_floor)
     _check_run_deleted_at(run_deleted_at, prefixes, reason, delta_file or unconfirmed_delta_file)
+    if restored and not _restored_form(
+        keys_unknown=keys_unknown,
+        noted_between=noted_between,
+        delta_file=delta_file or unconfirmed_delta_file,
+        scopes=scopes,
+    ):
+        raise ValueError(_RESTORED_FORM)
     body = _EpochBody(
         table=table_name,
         whole_table=rows is None and not keys_unknown,
@@ -1592,6 +1657,7 @@ def epoch_change_body(
         cleanup_floor=cleanup_floor,
         unconfirmed_outcome=dict(unconfirmed_outcome) if unconfirmed_outcome is not None else None,
         run_deleted_at=list(run_deleted_at) if run_deleted_at is not None else None,
+        restored=True if restored else None,
     )
     stored = body.model_dump_json(exclude_none=True).encode("utf-8")
     carries_values = rows is not None and any(row.value is not None for row in rows)
@@ -1707,6 +1773,15 @@ def read_epoch_change_body(raw: bytes, table_name: str, token: str) -> EpochChan
                 _read_run_deleted_at(body.run_deleted_at, body.prefixes)
                 if body.reason is None and body.delta_file is None and body.unconfirmed_delta_file is None
                 else None
+            ),
+            # True only on the restore's own form: anything else is read as not restored (today's reading, a bracket
+            # paged), never as a malformed record
+            restored=body.restored is True
+            and _restored_form(
+                keys_unknown=body.keys_unknown,
+                noted_between=body.noted_between,
+                delta_file=body.delta_file or body.unconfirmed_delta_file,
+                scopes=body.scopes,
             ),
         )
         if body.unconfirmed_delta_file is not None and body.delta_file is not None:

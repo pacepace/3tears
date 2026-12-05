@@ -303,8 +303,9 @@ _NOTES_CANNOT: Final = frozenset({"notes_unavailable", "notes_not_covered", "not
 #: the mark, or its retention passed the mark. For a table that opts in to delta files and starts from the volume the
 #: copy reads nothing from L3 for it: it waits for the writer's recovered full (decision 28 of the delta-files design,
 #: :meth:`CopyFollower._wait_for_recovery`). A record whose file cannot name its keys (``keys_unknown``, ``notes_*``)
-#: is decision 29's, not a lost log
-_LOG_LOST: Final = frozenset({"replaced", "record_missing", "record_lost", "aged_out"})
+#: is decision 29's, not a lost log. ``restored``: a restored log's record of the table, whose bracket no pod pages
+#: (``EpochChange.restored``): the wait is for a full at or past that record (:meth:`CopyFollower._recovery_wait`)
+_LOG_LOST: Final = frozenset({"replaced", "record_missing", "record_lost", "aged_out", "restored"})
 
 
 #: the most values of a key prefix's last column one partition read names
@@ -3525,13 +3526,7 @@ class CopyFollower:
         :return: nothing
         :rtype: None
         """
-        incarnation = token.rpartition(":")[0]
-        after = FullWait(
-            why="lost epoch log",
-            token=self._registry.generation_marks.recorded(table),
-            inclusive=False,
-            incarnation=incarnation,
-        )
+        after = self._recovery_wait(table, reason, token)
         log.warning(
             "the epoch log of a followed table that opts in to delta files cannot be walked from the copy's mark: it is "
             "reloaded from the writer's recovered full on the volume once published, never read from L3; the copy "
@@ -3544,6 +3539,36 @@ class CopyFollower:
         self._put(table, replace(self._states[table], whole=None, full_after=after))
         self._say_full_reach(table, after)
         self._look_for_full(table, after.why)
+
+    def _recovery_wait(self, table: str, reason: str, token: str) -> FullWait:
+        """the full a table whose log the copy cannot walk (``reason``) waits for: under the incarnation of the log it
+        reads now, past its mark; for a restored log's record (``restored``), at or past that record's epoch.
+
+        Why the record's epoch for ``restored`` and not the mark: the mark stops just before the record, so a full past
+        the mark but before the record would be taken, its version adopted, and the next walk would meet the record
+        again. A full at or past it holds every row the record brackets; the walk from its version starts after it.
+        The why is the lost log's, so the copy asks the writer for its recovery once a wait (``asks_recovery``).
+
+        :param table: the table
+        :ptype table: str
+        :param reason: the registry's behind reason, one of :data:`_LOG_LOST`
+        :ptype reason: str
+        :param token: the table's generation as read now, under the log the copy reads
+        :ptype token: str
+        :return: the wait
+        :rtype: FullWait
+        """
+        restored = self._registry.restored_epoch(table) if reason == "restored" else None
+        if restored is not None:
+            return FullWait(
+                why="lost epoch log", token=restored, inclusive=True, incarnation=restored.rpartition(":")[0]
+            )
+        return FullWait(
+            why="lost epoch log",
+            token=self._registry.generation_marks.recorded(table),
+            inclusive=False,
+            incarnation=token.rpartition(":")[0],
+        )
 
     def _count_recovered(self, table: str, entry: FullTable, moved: frozenset[str] | None, after: FullWait) -> None:
         """count a lost log's reload once it landed, as what it reloaded (``collection_whole_reloads_total``): ``lost_log``
@@ -3671,6 +3696,13 @@ class CopyFollower:
             return False
         waiting = self._states[table].full_after
         if waiting is not None and not waiting.ended_by_lost_log(token):
+            if reason == "restored" and token is not None:
+                # a wait standing (a lost log's, before the restore was labelled) may end at a full before the restored
+                # record, whose version, adopted, walks into the record again: its bar is raised to the record's
+                # (never lowered: merged_wait), and the writer is asked again, once
+                merged = merged_wait(waiting, self._recovery_wait(table, reason, token), keep=True)
+                if merged != waiting:
+                    self._set_full_after(table, merged)
             return True
         if token is None:
             return False  # no generation names the log read now: nothing to wait for yet; behind, as before
@@ -6129,7 +6161,10 @@ class CopyFollower:
                     and token is not None
                     and name in self._current_at
                 ):
-                    # never a warm: the keys the change notes name since the table was last current are read instead
+                    # never a warm: the keys the change notes name since the table was last current are read instead.
+                    # A restored record (``restored``) reaches here only for a copy that does not start from the volume
+                    # (no writer's full to wait for): it reads from its own last-current point, by key, sized by what it
+                    # missed, never the record's bracket from the restore's floor
                     resolved = await self._registry.resolve_behind_from_notes(name, self._current_at[name], token)
                     await self._drained()
                     reason = resolved if resolved is not None else self._registry.behind_reason(name)

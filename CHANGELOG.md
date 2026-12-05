@@ -6,6 +6,18 @@ packages (bumped in lock-step).
 
 ## Unreleased
 
+### core: no pod pages a restored change log's record
+
+**Fixed:** after NATS lost the change log, every pod paged each restored keys-unknown record's bracket from L3 (every
+version since the restore's floor) and a copy read each key again with no epoch: bracket-sized L3 work on every pod for
+one fault. A restored record now says so (`EpochChange.restored`, stored only when set; a reader built before it
+ignores it and pages as before). A plain cache drops the table once (`collection_whole_table_drops_total{why="restored"}`)
+and reads its rows by key when next asked; a copy of a table in delta files keeps serving, falls behind as `restored`,
+asks the writer once and reloads from its full at or past the record (`FullWait(token=<record>, inclusive=True)`), never
+meeting the record again. A lost write's unmarked bracket is paged as before; so is a restored one for a copy of a table
+not in delta files (dropping it would read it whole), and a delta-file copy not started from the volume reads the notes
+from its own point.
+
 ### core: a copy behind on a table pages its change notes from the restore's margin before its point
 
 **Fixed:** `CollectionRegistry.resolve_behind_from_notes` bracketed from 60 s before the follower's point. A row is
