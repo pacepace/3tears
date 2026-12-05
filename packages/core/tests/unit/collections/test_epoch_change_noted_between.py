@@ -19,7 +19,6 @@ from threetears.core.collections.epoch_change import (
     EpochChange,
     advance_recording,
     epoch_change_body,
-    keyed_record_form,
     read_epoch_change_body,
 )
 
@@ -101,19 +100,6 @@ class TestTheBracketReachesTheSource:
         source = _Older()
         await advance_recording(source, "t", None, keys_unknown=True, noted_between=_BRACKET)  # type: ignore[arg-type]
         assert source.calls == [{"keys_unknown": True}]
-
-
-def test_a_record_assembled_in_its_form_is_the_body_epoch_change_body_writes() -> None:
-    """Flips if the form cut out of ``epoch_change_body`` drifts from it: a record of rows with and without columns
-    assembled from the pieces is byte for byte the body the model writes."""
-    form = keyed_record_form()
-    rows = [ChangedRow(ids=["a", "b"]), ChangedRow(ids=["c"], columns={"x": "1", "y": None})]
-    row_json = [
-        form.row_head + b'["a","b"]' + form.row_tail,
-        form.row_head + b'["c"]' + form.row_columns + b'{"x":"1","y":null}' + form.row_tail,
-    ]
-    assembled = form.head + b'"t"' + form.middle + b",".join(row_json) + form.tail
-    assert assembled == epoch_change_body("t", rows)
 
 
 class TestARestoredRecordSaysSo:

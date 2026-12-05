@@ -138,6 +138,7 @@ async def test_a_lost_log_is_rebuilt_from_the_versions_since_x_every_change_hear
     records = [record for record in await _restored_records(source) if record.table == _TABLE]
     assert _versioned_reads(pool) == [], "the restore reads no version: the scope epochs say the table changed"
     [(tenant, unknown)] = await _unknown_records(bus, source, _TABLE)
+    assert unknown.restored, "the restore's one record a table reads back restored"
     assert tenant == schema_tenant(_SCHEMA), "under the table's tenant"
     assert unknown.scopes is None and unknown.delta_file is None and not unknown.rows, unknown
     keyed = await _paged_keys(pool, _TABLE, tenant, unknown)
@@ -311,6 +312,7 @@ async def test_a_lost_log_is_rebuilt_from_a_stamped_table_s_rows_since_x_a_bucke
     records = [record for record in await _restored_records(source) if record.table == _STAMPED_TABLE]
     restore_sent = list(pool.sent)
     [(tenant, unknown)] = await _unknown_records(bus, source, _STAMPED_TABLE)
+    assert unknown.restored, "the restore's one record a table reads back restored"
     assert tenant == schema_tenant(_SCHEMA), "under the table's tenant"
     keyed = await _paged_keys(pool, _STAMPED_TABLE, tenant, unknown)
     assert keyed == [(f"S{bucket:02d}", "new") for bucket in range(RESTORE_BUCKETS)], "every in-place change since X"
@@ -386,6 +388,7 @@ async def test_a_dropped_log_is_put_back_from_the_tables_with_no_ring() -> None:
     assert state is not None and state.incarnation == done.restored, state
     assert state.continues == started and state.covered_from == 1, state
     [(tenant, unknown)] = await _unknown_records(bus, source, _TABLE)
+    assert unknown.restored, "the restore's one record a table reads back restored"
     assert tenant == schema_tenant(_SCHEMA), "under the table's tenant"
     assert await _paged_keys(pool, _TABLE, tenant, unknown) == [("CA", "r1", "ann")]
     ring = [query for query, _ in pool.sent if "threetears_change_notes_" in query or "change_note_ring" in query]
@@ -440,6 +443,7 @@ async def test_a_keeper_beside_puts_its_own_tables_back_into_the_owner_s_restore
     assert state is not None and state.continues is None, "a keeper beside labels nothing: the owner does"
     records = [record for record in await _restored_records(owner) if record.table == _TABLE]
     [(tenant, unknown)] = await _unknown_records(bus, owner, _TABLE)
+    assert unknown.restored, "the restore's one record a table reads back restored"
     assert tenant == schema_tenant(_SCHEMA), "under the table's tenant"
     assert await _paged_keys(pool, _TABLE, tenant, unknown) == [("CA", "r1", "ann")]
     assert {record.database for record in records} == {_RING}, "its records name its own database"
@@ -532,6 +536,7 @@ async def test_a_restore_s_bracket_reads_back_each_moved_row_for_the_tenant_it_l
     restore_sent = list(pool.sent)
     # the one record goes under _all, a column tenancy's every tenant: each tenant's follower pages its own rows
     [(tenant, unknown)] = await _unknown_records(bus, source, _MOVING_TABLE)
+    assert unknown.restored, "the restore's one record a table reads back restored"
     assert tenant == "_all", tenant
     heard = sorted(
         [

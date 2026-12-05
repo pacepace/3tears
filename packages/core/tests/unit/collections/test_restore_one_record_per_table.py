@@ -116,6 +116,7 @@ async def test_a_table_with_100k_changed_keys_comes_back_as_one_keys_unknown_rec
     assert len(records) == 1, f"one record for the table, not {len(records)}"
     [record] = records
     assert record.keys_unknown and not record.rows and not record.whole_table, record
+    assert record.restored, "the restore's record says it is a restored log's: no follower pages its bracket from L3"
     assert record.scopes is None and record.delta_file is None, record
     assert record.s_min == floor, "the record names the restore's floor"
     assert record.noted_between is not None
@@ -174,6 +175,7 @@ async def test_only_the_newest_reset_since_x_is_restored_and_the_table_is_read_f
     assert len(records) == 1, records
     [reset] = records
     assert reset.whole_table and reset.reason == RESET_REASON, reset
+    assert not reset.restored, "a reset is its plain form: the field is valid only on a keys-unknown bracket"
 
     # now a write after the newest reset: its bracket starts at that reset, not at X or the older one
     _bus, source, lost = await _lost_log()
@@ -201,10 +203,10 @@ async def test_the_anchor_is_still_the_restored_log_s_first_record() -> None:
 
     records = await _restore(pool, source)
 
-    assert [(record.table, record.whole_table, record.keys_unknown) for record in records] == [
-        (_ANCHOR, False, True),
-        (_TABLE, True, False),
-        (_TABLE, False, True),
+    assert [(record.table, record.whole_table, record.keys_unknown, record.restored) for record in records] == [
+        (_ANCHOR, False, True, False),
+        (_TABLE, True, False, False),
+        (_TABLE, False, True, True),
     ], records
 
 

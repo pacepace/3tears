@@ -565,8 +565,16 @@ class _TableSummaries:
         :rtype: NotedChange
         """
         noted = (min(_instant(since), self._until), self._until)
+        # restored: a follower hearing it drops or asks its writer instead of paging the bracket from L3 on every pod
+        # (EpochChange.restored); only this record says so, a reset or run marker the restore writes is its plain form
         body = epoch_change_body(
-            table.table, None, keys_unknown=True, noted_between=noted, database=self._database, s_min=self._floor
+            table.table,
+            None,
+            keys_unknown=True,
+            noted_between=noted,
+            database=self._database,
+            s_min=self._floor,
+            restored=True,
         )
         return NotedChange(table=table.table, tenant=_whole_tenant(table), bodies=(body,), s_min=self._floor)
 

@@ -6,6 +6,13 @@ packages (bumped in lock-step).
 
 ## Unreleased
 
+### core: a restore's record of a table says it is restored
+
+**Fixed:** the restore's one keys-unknown record a table did not name itself restored, so every pod still paged its
+bracket from L3 and copies read each key again. `_TableSummaries` now writes it with `restored=True`; the anchor, a
+reset and a run marker the restore writes stay their plain form. `epoch_change.keyed_record_form` is removed: the
+restore's worker that assembled records from it is gone and nothing else called it.
+
 ### core: the per-version restore and its Arrow fold are retired
 
 **Removed:** `table_restore.TableChanges` (and `_scope_versions`, `_bucket_rows`, `_bucket_moves`, their fold columns)
