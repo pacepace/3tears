@@ -6,6 +6,18 @@ packages (bumped in lock-step).
 
 ## Unreleased
 
+### core: a writer moves its full past a restored change log's record
+
+**Fixed:** a copy that hears a restored record (`EpochChange.restored`) waits for the writer's full at or past it, but a
+running writer never read the log's records, so its full stayed below the record until the table's next write. The
+quiet pass a copy's ask runs (and every other pass) now walks a table's records past its full, that table only, one
+keyed read of the log. A restored record owes the table a recovery by key from its unfolded delta files (no L3 row when
+nothing is unfolded), which stamps every part at the table's newest epoch, so the copy's wait ends. A record naming no
+file that no restore wrote (a lost write's) still never moves the full; beside a restored record it holds the recovery
+back, said at WARNING and counted in the new `delta_fold_restored_held_total{table}`.
+
+**Consumers:** nothing to change.
+
 ### core: a running writer recovers a quiet table's full after its change log was replaced
 
 **Fixed:** after NATS lost the epoch change log, a running writer recovered a table's full only at its own start or

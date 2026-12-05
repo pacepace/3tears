@@ -417,6 +417,16 @@ _QUIET_MOVED = counter(
     label_names=("table",),
 )
 
+#: quiet passes that found a restored record past a table's full beside a record naming no delta file that no restore
+#: wrote (:meth:`DeltaFolds._restored_past`): the full is not recovered past them, by table. Any count is a write of a
+#: delta-file table that reached no delta file, which the restore's vouching relies on never happening
+_RESTORED_HELD = counter(
+    "delta_fold_restored_held_total",
+    description="quiet passes that did not recover a table's full past a restored record because a record naming no "
+    "delta file that no restore wrote is beside it, by table: a write of a delta-file table no delta file holds",
+    label_names=("table",),
+)
+
 #: the commits queued for the next round, every table: grows only while rounds fail (one entry a commit, a name and a
 #: token, never a row), and falls once a round retried folds them
 _QUEUED = gauge(
@@ -622,8 +632,11 @@ class _Recheck:
 
 @dataclass(frozen=True, slots=True)
 class _Quiet:
-    """the quiet pass's interval passed (:meth:`DeltaFolds._quiet_passes`): the round moves each quiet table's full to
-    the log's head (:meth:`DeltaFolds._advance_quiet`) though no commit was told."""
+    """the quiet pass's interval passed (:meth:`DeltaFolds._quiet_passes`), or a copy asked for a table's full
+    (:meth:`DeltaFolds.full_owed`): the round moves each quiet table's full to the log's head
+    (:meth:`DeltaFolds._advance_quiet`) though no commit was told. ``table`` is the asked table, None for the interval."""
+
+    table: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -1095,6 +1108,9 @@ class DeltaFolds:
         #: whether the round moves each quiet table's full to the log's head before it ends (:meth:`_advance_quiet`):
         #: after a writer's start, after each fold round, and each quiet pass interval (:meth:`_quiet_passes`)
         self._quiet_due = False
+        #: the tables copies asked for since the last quiet pass (:meth:`full_owed`): that pass walks each one's records
+        #: past its full's floor for a restored record (:meth:`_restored_past`). Read-only, replaced whole, the owner's
+        self._quiet_asked: frozenset[str] = frozenset()
         #: the quiet pass's interval, from the writer's start over a log that reads its newest epochs; None until then
         self._quiet_task: asyncio.Task[None] | None = None
         #: each table's states copies asked to be folded now (:meth:`fold_states`), for the next round: a read-only
@@ -1725,7 +1741,7 @@ class DeltaFolds:
                 # at its interval, and owes a recovery of a table whose floor the log's retention passed. Why (dev
                 # 2026-12-02): that copy waited for the interval's pass (a quarter of the retention), ~19 min. Cost:
                 # one pass a copy's ask, never per change: the log's state and newest epochs (NATS, by key), no L3
-                self._post(_Quiet())
+                self._post(_Quiet(table))
             return False
         if self.started:
             self._post(_Recheck())
@@ -1982,6 +1998,8 @@ class DeltaFolds:
             elif isinstance(command, _Quiet):
                 self._quiet_due = True
                 self._refolded = frozenset()
+                if command.table is not None:
+                    self._quiet_asked = self._quiet_asked | {command.table}
             elif isinstance(command, _FoldNow):
                 self._forced = with_entry(
                     self._forced, command.table, self._forced.get(command.table, frozenset()) | command.states
@@ -2425,8 +2443,9 @@ class DeltaFolds:
         self._drain()
         judged = tuple(name for name in judged if name not in self._fresh and name not in self._recover)
         busy = tuple(name for name in judged if self._unfolded_or_in_flight(name))
+        asked, self._quiet_asked = self._quiet_asked, frozenset()
         try:
-            outcome, manifest, moved, aged, stale, renewed = await self._workers.run(
+            outcome, manifest, moved, aged, stale, renewed, past = await self._workers.run(
                 quiet_round,
                 str(self.root),
                 term,
@@ -2440,6 +2459,7 @@ class DeltaFolds:
                     for name in judged
                     if name not in self._refolded and (files := self._outside_round(name))
                 ),
+                tuple(sorted(asked.intersection(judged))),
             )
         except asyncio.CancelledError:
             raise
@@ -2467,6 +2487,7 @@ class DeltaFolds:
                 detail=f"a quiet table's full is of another incarnation than the log's ({state.incarnation})",
             )
         self._refold_stale(stale)
+        await self._restored_past(changes, state.incarnation, newest, past)
         if moved:
             log.info(
                 "quiet tables' fulls moved to the epoch log's head: the manifest alone, no row read or written",
@@ -2483,6 +2504,69 @@ class DeltaFolds:
             log.warning(
                 "a later writer's full is current: this writer's quiet pass publishes nothing",
                 extra={"extra_data": {"term": term, "manifest": manifest}},
+            )
+
+    async def _restored_past(
+        self, changes: EpochChangeReader, incarnation: str, newest: Mapping[str, int], past: Sequence[tuple[str, str]]
+    ) -> None:
+        """walk each table's records past its full (:func:`_walk_from`), that table only, one keyed read of the log: a
+        restored record (:attr:`~threetears.core.collections.epoch_change.EpochChange.restored`) owes the table a
+        recovery by key from its unfolded delta files, which publishes every part at the table's newest epoch, so at or
+        past that record; a reset owes it a fresh start, as the writer's start does (:meth:`_relearn`). A record naming
+        no file that is neither (a lost write's, a broker's) keeps today's reading: the full is never moved past it,
+        and no recovery is owed for a restored record beside it (the guard below).
+
+        WHY (design-change-log-stays-under-its-bound.md 16-17): a copy hearing a restored record reads nothing from L3;
+        it waits for the writer's full at or past it, and asks for it once (:meth:`full_owed`, which runs this pass).
+        The writer never hears the log's records while it runs: this walk is how the record reaches it. It may vouch
+        for the restored window from its delta files alone ONLY because every committed row of a delta-file table has
+        its delta file saved before its commit (decision 11), or arrived by a reset; :meth:`_recover_table` says so too.
+
+        :param changes: the epoch log
+        :ptype changes: EpochChangeReader
+        :param incarnation: the log's incarnation, as the pass read it
+        :ptype incarnation: str
+        :param newest: each judged table's newest epoch's sequence, as the pass read it
+        :ptype newest: Mapping[str, int]
+        :param past: each table to walk and the token to walk it from (:func:`quiet_round`'s)
+        :ptype past: Sequence[tuple[str, str]]
+        :return: nothing
+        :rtype: None
+        """
+        for name, start in past:
+            if name in self._fresh or name in self._recover:
+                continue
+            try:
+                walk = await changes.changes_after(name, start, f"{incarnation}:{newest.get(name, 0)}")
+            except GenerationUnavailableError as error:
+                # NOSILENT: logged; the next pass (a round's end, a copy's ask, the interval) walks again
+                log.warning(
+                    "the writer's quiet pass could not walk a table's records past its full; it walks at the next pass",
+                    extra={"extra_data": {"table": name, "from": start, "error": str(error)}},
+                )
+                return
+            resets = [change.token for change in walk.changes if change.whole_table and change.reason == RESET_REASON]
+            if resets:
+                self._owe_fresh(name, "reset", detail=f"reset records {resets[:5]} past the full's {start}")
+                continue
+            restored = [change.token for change in walk.changes if change.restored]
+            if not restored:
+                continue
+            unmarked = [change.token for change in walk.changes if change.delta_file is None and not change.restored]
+            if unmarked:
+                # the guard: a record naming no file that no restore wrote is a write the delta files may not hold, so
+                # the full is never vouched past it; copies waiting on the restored record stay stale, never missing
+                _RESTORED_HELD.labels(table=name).inc()
+                log.warning(
+                    "a restored record's table also has records naming no delta file that no restore wrote: its full is "
+                    "not recovered past them, so copies waiting on the restored record keep serving stale rows",
+                    extra={"extra_data": {"table": name, "restored": restored[:5], "unmarked": unmarked[:5]}},
+                )
+                continue
+            self._owe_recovery(
+                name,
+                "log_lost",
+                detail=f"restored records {restored[:5]} past the full's {start}: recovered by key, its parts past them",
             )
 
     def _refold_stale(self, stale: Sequence[tuple[str, tuple[str, ...]]]) -> None:
@@ -3325,6 +3409,15 @@ class DeltaFolds:
 
         A commit landing during the reads is in the rows and its delta is folded again over them later, which ends
         where L3 does (decision 19's merge), as for the rebuild.
+
+        THE RULE IT RELIES ON: it vouches for every change up to the generation it reads, a restored log's window
+        included (:meth:`_restored_past`), from the delta files the full does not cover alone, needing no record. That
+        holds ONLY because every committed row of a delta-file table has its delta file saved before its commit
+        (decision 11), or arrived by a reset (the table then starts fresh). A write of such a table that reaches no delta
+        file breaks it: :meth:`_restored_past` refuses to owe a recovery past a record naming no file that no restore
+        wrote, and counts it (``delta_fold_restored_held_total``). The file-before-commit half is pinned by
+        ``test_delta_fold.py::test_a_lost_log_is_recovered_from_the_leftover_files_keys_read_from_l3_by_key`` (files
+        of commits the fold was never told, read back by key).
 
         :param reader: how L3 is read
         :ptype reader: _Reader
@@ -5149,6 +5242,39 @@ def _quiet_entry(
     return replace(entry, version=head, parts=tuple(replace(part, version=head) for part in entry.parts))
 
 
+def _walk_from(entry: FullTable, incarnation: str, newest: int, *, asked: bool) -> str | None:
+    """where a table's records past its full are walked from (:meth:`DeltaFolds._restored_past`), or None when none
+    are: the full's version for a table nothing asked for, as only a record the fold never folded is past it there
+    (the version is the newest part's); its floor (oldest part) for a table a copy asked for, as a copy waits for the
+    floor (``FullWait.short_of``) and a commit folded after a restored record moves the version past it, not the floor.
+
+    Cost: nothing here; the owner's walk is one keyed read of the log for each table returned, its records past the
+    start. A table nothing asked for is returned only once a record no commit of this writer folded is past its full.
+
+    :param entry: the table's entry in the current full
+    :ptype entry: FullTable
+    :param incarnation: the log's incarnation
+    :ptype incarnation: str
+    :param newest: the sequence of the table's newest epoch, ``0`` for none
+    :ptype newest: int
+    :param asked: whether a copy asked for the table since the last pass
+    :ptype asked: bool
+    :return: the token to walk from, or None
+    :rtype: str | None
+    """
+    held = split_generation_token(entry.version)
+    if held is None or held[0] != incarnation:
+        return None
+    start = held[1]
+    if asked:
+        for part in entry.parts:
+            parsed = split_generation_token(part.version)
+            if parsed is None or parsed[0] != incarnation:
+                return None
+            start = min(start, parsed[1])
+    return f"{incarnation}:{start}" if newest > start else None
+
+
 def _stale_scopes(entry: FullTable, incarnation: str, first_seq: int, last_seq: int) -> tuple[str, ...]:
     """the states of a table's parts whose version is in the older half of the log's window (the oldest sequence to
     the newest): folded now (:meth:`DeltaFolds._refold_stale`), they move before the log's retention passes them. A
@@ -5190,6 +5316,7 @@ def quiet_round(
     askable: tuple[str, ...] = (),
     pinned: tuple[str, ...] | None = (),
     outside: tuple[tuple[tuple[Any, ...], tuple[str, ...]], ...] = (),
+    asked: tuple[str, ...] = (),
 ) -> tuple[Any, ...]:
     """the writer's quiet pass over the current full, in a worker process (:meth:`DeltaFolds._advance_quiet`): each
     judged table the log vouches unchanged since its oldest version, and not open, moved to the log's head; one
@@ -5221,24 +5348,29 @@ def quiet_round(
         state those files reach is never asked (its part cannot be marked past them, :func:`_current_parts`), the
         others are; none asked when their states cannot be read
     :ptype outside: tuple
-    :return: ``(outcome, manifest, moved, aged, stale, renewed)``: ``"advanced"``, ``"quiet"``, ``"refold"``,
+    :param asked: the judged tables a copy asked for since the last pass (:meth:`DeltaFolds.full_owed`): walked from
+        their full's floor, not its version (:func:`_walk_from`)
+    :ptype asked: tuple[str, ...]
+    :return: ``(outcome, manifest, moved, aged, stale, renewed, past)``: ``"advanced"``, ``"quiet"``, ``"refold"``,
         ``"stale"`` or ``"no_full"``;
         the manifest published (or the current one); the tables moved; the tables whose full the log aged past; each
         table not moved whose parts are in the older half of the log's window, with those parts' states
-        (:func:`_stale_scopes`); the tables whose full is of another incarnation than the log's (owed a recovery by key)
+        (:func:`_stale_scopes`); the tables whose full is of another incarnation than the log's (owed a recovery by key);
+        each table not open with records past its full, and the token its walk starts at (:func:`_walk_from`)
     :rtype: tuple
     """
     base = Path(root)
     current = current_full_manifest(base)
     if current is None:
-        return ("no_full", "", (), (), (), ())
+        return ("no_full", "", (), (), (), (), ())
     if current.term > term:
-        return ("stale", current.name, (), (), (), ())
+        return ("stale", current.name, (), (), (), (), ())
     incarnation, first_seq, last_seq = log_state
     tables_now = dict(current.tables)
     moved: list[str] = []
     aged: list[str] = []
     renewed: list[str] = []
+    past: list[tuple[str, str]] = []
     stale: list[tuple[str, tuple[str, ...]]] = []
     open_of = {plain[0]: (Folding.of(plain), files) for plain, files in outside}
     for name, seq in newest:
@@ -5260,16 +5392,20 @@ def quiet_round(
                 scopes = () if reached is None else tuple(scope for scope in scopes if scope not in reached)
             if scopes:
                 stale.append((name, scopes))
+        if judged is None and name not in busy:
+            start = _walk_from(entry, incarnation, seq, asked=name in asked)
+            if start is not None:
+                past.append((name, start))
     if stale:
         # one manifest for the burst: the pass after the fold's round moves every table, these included
-        return ("refold", current.name, (), tuple(aged), tuple(stale), tuple(renewed))
+        return ("refold", current.name, (), tuple(aged), tuple(stale), tuple(renewed), tuple(past))
     if not moved:
-        return ("quiet", current.name, (), tuple(aged), (), tuple(renewed))
+        return ("quiet", current.name, (), tuple(aged), (), tuple(renewed), tuple(past))
     try:
         published = publish_full_manifest(base, term=term, tables=tables_now)
     except StaleTermError:
         later = current_full_manifest(base)
-        return ("stale", later.name if later is not None else "", (), tuple(aged), (), tuple(renewed))
+        return ("stale", later.name if later is not None else "", (), tuple(aged), (), tuple(renewed), tuple(past))
     for doomed in deletable_full_files(base, pinned=pinned):
         if not doomed.startswith(f"{_FULLS_MANIFESTS}/"):
             continue  # a part stays until a fold, rebuild or recovery publishes past it
@@ -5280,7 +5416,7 @@ def quiet_round(
                 "an old full manifest could not be deleted",
                 extra={"extra_data": {"file": doomed, "error": repr(error)}},
             )
-    return ("advanced", published.name, tuple(moved), tuple(aged), (), tuple(renewed))
+    return ("advanced", published.name, tuple(moved), tuple(aged), (), tuple(renewed), tuple(past))
 
 
 def _parts_of_rows(root: Path, table: Folding, rows: Any, token: str) -> tuple[FullPart, ...]:
