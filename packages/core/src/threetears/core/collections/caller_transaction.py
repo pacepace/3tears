@@ -60,7 +60,8 @@ from __future__ import annotations
 import asyncio
 import uuid
 from collections import Counter
-from collections.abc import Awaitable, Callable, Iterable, Mapping, Sequence
+from collections.abc import Awaitable, Callable, Iterable, Iterator, Mapping, Sequence
+from contextlib import contextmanager
 from itertools import chain, repeat
 from contextvars import ContextVar, Token
 from dataclasses import dataclass
@@ -261,6 +262,65 @@ def shared_advance_for(table_name: str) -> SharedAdvance | None:
     :rtype: SharedAdvance | None
     """
     return _SHARED.get().get(table_name)
+
+
+#: the commit being settled landed: L3 holds what it wrote, and its record names its delta files
+COMMIT_LANDED: Final = "landed"
+#: the commit being settled did not land, beyond doubt: its body raised (rolled back, no COMMIT sent), or the database
+#: refused its COMMIT with its own error. L3 holds nothing it wrote, and no record of it is ever written
+COMMIT_NOT_LANDED: Final = "not_landed"
+#: the commit being settled was sent and its outcome is unknown (a lost reply, a timeout, a cancel): it may have landed
+COMMIT_IN_DOUBT: Final = "in_doubt"
+
+#: what came of the commit of the transaction settling in this context (:func:`naming_commit_outcome`); ``None``
+#: outside a settle
+_COMMIT_OUTCOME: ContextVar[str | None] = ContextVar("threetears_commit_outcome", default=None)
+
+
+@contextmanager
+def naming_commit_outcome(outcome: str) -> Iterator[None]:
+    """name, while a caller's transaction is settled, what came of its commit (:data:`COMMIT_LANDED`,
+    :data:`COMMIT_NOT_LANDED`, :data:`COMMIT_IN_DOUBT`), so a collection that settles key prefixes can tell a commit
+    that changed L3 from one that cannot have (``SchemaBackedCollection.settle_prefixes``).
+
+    :param outcome: what came of the commit
+    :ptype outcome: str
+    :return: a context in which it is named
+    :rtype: Iterator[None]
+    """
+    token = _COMMIT_OUTCOME.set(outcome)
+    try:
+        yield
+    finally:
+        _COMMIT_OUTCOME.reset(token)
+
+
+def named_commit_outcome() -> str | None:
+    """what came of the commit of the transaction settling in this context (:func:`naming_commit_outcome`).
+
+    :return: :data:`COMMIT_LANDED`, :data:`COMMIT_NOT_LANDED` or :data:`COMMIT_IN_DOUBT`; ``None`` outside a settle
+    :rtype: str | None
+    """
+    return _COMMIT_OUTCOME.get()
+
+
+def _commit_outcome(*, body_raised: bool, landed: bool, heard: bool) -> str:
+    """what came of a transaction's commit, from how it ended (:meth:`CallerTransaction._end`).
+
+    :param body_raised: whether the body raised, so the transaction was rolled back and no COMMIT was sent
+    :ptype body_raised: bool
+    :param landed: whether the connection's transaction ended without raising
+    :ptype landed: bool
+    :param heard: whether the COMMIT may have landed: sent, and answered or never answered
+    :ptype heard: bool
+    :return: :data:`COMMIT_LANDED`, :data:`COMMIT_NOT_LANDED` or :data:`COMMIT_IN_DOUBT`
+    :rtype: str
+    """
+    if body_raised:
+        return COMMIT_NOT_LANDED
+    if landed:
+        return COMMIT_LANDED
+    return COMMIT_IN_DOUBT if heard else COMMIT_NOT_LANDED
 
 
 #: from how many enrolled rows a settling transaction groups them and builds their change records on a worker thread,
@@ -1456,6 +1516,9 @@ class CallerTransaction:
                     naming_commit_scopes(scopes if landed else []),
                     naming_commit_s_min(s_min if landed else None),
                     naming_commit_generations(replied),
+                    naming_commit_outcome(
+                        _commit_outcome(body_raised=exc_type is not None, landed=landed, heard=heard)
+                    ),
                 ):
                     generation_failure, advanced = await asyncio.shield(
                         self._settle_collecting(committed=exc_type is None, after=after if heard else ())
