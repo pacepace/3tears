@@ -228,7 +228,7 @@ async def test_a_copy_only_drop_is_stamped_at_the_save_above_every_row_of_its_co
 
     async def step(collection: Any, conn: Any) -> None:
         await collection.save_rows([{"office_key": "sn_NC1", "geo_id": "00001", "votes": 1}], conn=conn)
-        CallerTransaction.enclosing(conn).record_copy_only_prefixes(collection, [{"office_key": "sn_NC1"}])
+        CallerTransaction.join(conn, writer="test").record_copy_only_prefixes(collection, [{"office_key": "sn_NC1"}])
         await collection.save_rows([{"office_key": "sn_NC2", "geo_id": "00002", "votes": 2}], conn=conn)
 
     table, _ = await _written(root, step)
@@ -394,11 +394,24 @@ def test_a_stamped_in_place_table_opting_in_to_delta_files_is_refused_where_it_i
     with, and a reader comparing row epochs would keep the wrong row (owner's ruling, 2026-12-05). Refused at the
     declaration, saying why and what to declare instead; the same table without delta files, and a versioned table
     with them, declare as before."""
-    columns = [Column("state", STRING_TYPE), Column("run_id", STRING_TYPE), Column("rows", INT_TYPE, nullable=True)]
-    declared = {"name": "stamped_runs", "primary_key": ("state", "run_id"), "l1_eviction": TEST_L1_TABLE}
+
+    def runs(row_epoch: Any, *, delta_files: bool) -> TableSchema:
+        return TableSchema(
+            name="stamped_runs",
+            primary_key=("state", "run_id"),
+            columns=[
+                Column("state", STRING_TYPE),
+                Column("run_id", STRING_TYPE),
+                Column("rows", INT_TYPE, nullable=True),
+            ],
+            row_epoch=row_epoch,
+            l1_eviction=TEST_L1_TABLE,
+            delta_files=delta_files,
+        )
+
     with pytest.raises(ValueError, match="ROW_STAMPED") as refused:
-        TableSchema(columns=list(columns), row_epoch=ROW_STAMPED, delta_files=True, **declared)
+        runs(ROW_STAMPED, delta_files=True)
     said = str(refused.value)
     assert "database" in said and "row_versions" in said
-    TableSchema(columns=list(columns), row_epoch=ROW_STAMPED, **declared)
-    TableSchema(columns=list(columns), row_epoch=row_versions("state"), delta_files=True, **declared)
+    runs(ROW_STAMPED, delta_files=False)
+    runs(row_versions("state"), delta_files=True)
