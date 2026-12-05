@@ -38,6 +38,7 @@ from threetears.core.collections.epoch_change import (
     LIST_NOT_STARTED,
     LOG_RESTORING,
     OWED_KEYS,
+    RECORD_DROPPED,
     RESET_REASON,
     ChangedRow,
     EpochChange,
@@ -1075,6 +1076,61 @@ async def test_a_record_the_log_does_not_hold_yet_is_a_wait_at_the_last_listed_p
         assert _keys(again, RESULTS_TABLE, "VA") == [("VA", 2), ("VA", 3)] and again.files_read == 2
     finally:
         _close(again)
+
+
+class _DroppedLog(MovedLog):
+    """a log that dropped records for good (``dropped``): its walk over one is not complete under the mark's own
+    incarnation, its front not past the mark, as 3tears' log walk answers a record gone for good (``RECORD_DROPPED``);
+    the records it holds are still answered."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.dropped: set[int] = set()
+
+    async def change(self, table_name: str, token: str) -> EpochChange | None:
+        if int(token.rpartition(":")[2]) in self.dropped:
+            return None
+        return await super().change(table_name, token)
+
+    async def changes_after(self, table_name: str, after: str, upto: str) -> EpochWalk:
+        walk = await super().changes_after(table_name, after, upto)
+        low, high = int(after.rpartition(":")[2]), int(upto.rpartition(":")[2])
+        if not walk.complete or not any(
+            low < seq <= high and self.records[seq].table == table_name for seq in self.dropped
+        ):
+            return walk
+        held = tuple(change for change in walk.changes if int(change.token.rpartition(":")[2]) not in self.dropped)
+        return EpochWalk(changes=held, complete=False, first_missing=f"{INCARNATION}:{low + 1}", reason=RECORD_DROPPED)
+
+
+async def test_a_record_the_log_dropped_for_good_is_final_never_a_wait(
+    pool: SharedArrowPool, lists: ProcessWorkers, tmp_path: Path
+) -> None:
+    """Flips if a record the log dropped for good (3tears' ``record_dropped``: the walk stopped short of the copy's
+    position under the cut's own log, the log's front not past the cut) is taken as a wait: the cut then stopped at
+    the list's last position every pass, for ever, since nothing brings the record back. It is final, the reason the
+    list already answers when the log let go of records it had not reached (``list_behind_log``): the table's keys are
+    unknown this pass, no wait is counted, and the cut takes the path a lost log already takes."""
+    root = tmp_path / "delta"
+    log = _DroppedLog()
+    start = log.add(RESULTS_TABLE, rows=[ChangedRow(ids=["x"])])
+    log.commit(RESULTS_TABLE, written_file(root, results_commit([("VA", 1)]), "v1"))
+    log.fold(root)
+    gone = log.commit(RESULTS_TABLE, written_file(root, results_commit([("VA", 2)]), "v2-gone"))
+    log.dropped.add(int(gone.rpartition(":")[2]))
+    log.commit(RESULTS_TABLE, written_file(root, results_commit([("VA", 3)]), "v3"))
+    waits_before = _counted("moved_keys_waits_total", reason="record_missing")
+    unknown_before = _counted("moved_keys_unknown_total", reason="list_behind_log")
+    # the writer's list holds the records through v1; the rest the reader walks from the log
+    moved = await _moved(pool, lists, log, root, [RESULTS], {RESULTS_TABLE: log.at(start)}, fold=False)
+    try:
+        table = moved.tables[RESULTS_TABLE]
+        assert table.verdict is KeysVerdict.UNKNOWN and table.reason is UnknownReason.LIST_BEHIND_LOG
+        assert table.stopped_why is None and table.stopped_by is None, "a dropped record is never a wait"
+        assert _counted("moved_keys_waits_total", reason="record_missing") - waits_before == 0
+        assert _counted("moved_keys_unknown_total", reason="list_behind_log") - unknown_before == 1
+    finally:
+        _close(moved)
 
 
 #: records the range holds before its wait in :func:`test_a_wait_at_the_ranges_last_record_opens_each_list_block_once`:

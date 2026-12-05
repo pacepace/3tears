@@ -159,6 +159,7 @@ __all__ = [
     "LIST_NOT_STARTED",
     "LOG_RESTORING",
     "OWED_WAIT",
+    "RECORD_DROPPED",
     "UNCONFIRMED_WAIT",
     "LogRestoring",
     "EpochQuiet",
@@ -215,6 +216,16 @@ LOG_RESTORING: Final = "log_restoring"
 #: writer begins it at its next round, and the same read then gives the range. Told apart from ``no_list`` (the table no
 #: writer has ever listed: final) by the table's list directory, by name (``delta_list``, "No list yet")
 LIST_NOT_STARTED: Final = "list_not_started"
+
+#: the reason the epoch log's walk (``threetears.epoch.EpochGenerationReader.changes_after``) answers when it stopped
+#: short of the generation read under the mark's own incarnation, the log's front not past the mark: a record of the
+#: table in that span is gone from the log for good. Final, never a wait: a record is never "not yet" on this walk (the
+#: head it walks to is one the log itself reported, a record's sequence exists only once it is stored, and a short read
+#: raises), so nothing brings it back. Each reader takes the path it already takes for a log that let go of records: a
+#: copy recovers the table as a lost log, a list read answers ``list_behind_log``, the writer's list round writes the
+#: span as a gap. Told apart from ``record_missing``, which the walk now answers only when the log moved under it (another
+#: incarnation, or gone mid-walk) and the next pass judges the log as it then is (owner's ruling 2026-12-04)
+RECORD_DROPPED: Final = "record_dropped"
 
 #: the reason :func:`delta_range_keys` waits at a record naming a file its table's owner owes
 #: (:attr:`DeltaFileRecord.owed`) and has not written yet: a wait, never final. The owner writes it marked confirmed,
@@ -1133,7 +1144,9 @@ class EpochWalk:
     :ivar first_missing: the oldest epoch known or suspected missing, for the log line; ``None`` when
         :attr:`complete`
     :ivar reason: why the walk is not complete: the reason the registry falls behind with, one of
-        :data:`threetears.core.collections.registry.BEHIND_REASONS`
+        :data:`threetears.core.collections.registry.BEHIND_REASONS`. The epoch log's own walk answers ``aged_out``
+        (retention passed the mark), :data:`RECORD_DROPPED` (a record gone for good) or ``record_missing`` (the log
+        moved under the walk: another incarnation, or gone mid-walk), the default
     """
 
     changes: tuple[EpochChange, ...]

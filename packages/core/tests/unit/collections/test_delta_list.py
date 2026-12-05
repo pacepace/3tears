@@ -11,6 +11,8 @@ The contract this pins:
   same way), each with its position, whatever the range's age, and where the reader stands after; the part the list
   has not reached yet comes from the log, numbered on; a range the list cannot give is a typed reason, never
   ``aged_out``; a position that disagrees with the list is a typed error;
+- a record the log dropped for good (the walk's ``record_dropped``) is what the log's retention letting go of one is:
+  ``list_behind_log`` to a reader, a gap entry in the writer's list, never a wait;
 - cost: adding one record writes one block of bounded size, and reading R records opens at most ceil(R / 128) + 1
   blocks, over a history of 100,000 records;
 - a token-only position is adopted once: its list position found in the list by name, or counted from the log past it;
@@ -62,6 +64,7 @@ from threetears.core.collections.epoch_change import (  # noqa: E402
     LIST_NOT_STARTED,
     LOG_RESTORING,
     OWED_WAIT,
+    RECORD_DROPPED,
     ChangedRow,
     EpochChange,
     EpochLogExtent,
@@ -1003,6 +1006,77 @@ async def test_records_that_left_the_log_before_any_round_heard_them_are_a_gap_t
     gap = await _at(log, tmp_path, workers, DeltaListPosition(first, 1), after)
     assert (gap.span.outcome, gap.span.reason) == ("incomplete", "list_gap")
     await again.close()
+
+
+class _Dropped(_Log):
+    """a log that dropped records for good (``dropped``): its walk over one is not complete, under the mark's own
+    incarnation with its front not past the mark, as 3tears' log walk answers a record gone for good
+    (``RECORD_DROPPED``); the records it holds are still answered."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.dropped: set[int] = set()
+
+    async def change(self, table_name: str, token: str) -> EpochChange | None:
+        if int(token.rpartition(":")[2]) in self.dropped:
+            return None
+        return await super().change(table_name, token)
+
+    async def changes_after(self, table_name: str, after: str, upto: str) -> EpochWalk:
+        walk = await super().changes_after(table_name, after, upto)
+        low, high = int(after.rpartition(":")[2]), int(upto.rpartition(":")[2])
+        if not walk.complete or not any(
+            low < seq <= high and self.records[seq].table == table_name for seq in self.dropped
+        ):
+            return walk
+        held = tuple(change for change in walk.changes if int(change.token.rpartition(":")[2]) not in self.dropped)
+        return EpochWalk(changes=held, complete=False, first_missing=f"{_INC}:{low + 1}", reason=RECORD_DROPPED)
+
+
+async def test_a_record_dropped_from_the_log_past_the_list_is_list_behind_log_never_a_wait(
+    tmp_path: Path, workers: ProcessWorkers
+) -> None:
+    """Flips if a read by position, or an adoption past the list's newest entry, whose walk of the log's tail meets a
+    record the log dropped for good (3tears' ``record_dropped``) answers any reason but ``list_behind_log``: the log let
+    go of a record the list has not reached, final, the reason already answered when retention lets one go. Before, the
+    walk's reason was passed on as a passing one, and a reader waited on a record nothing would bring back."""
+    log = _Dropped()
+    tokens = [log.commit(_T, f"{_T}/v{n}.arrow") for n in range(1, 4)]
+    _write(tmp_path, _listed(log))
+    gone = log.commit(_T, f"{_T}/v-gone.arrow")
+    log.dropped.add(int(gone.rpartition(":")[2]))
+    head = log.commit(_T, f"{_T}/v-after.arrow")
+    read = await _at(log, tmp_path, workers, DeltaListPosition(tokens[0], 1), head)
+    assert (read.span.outcome, read.span.reason, read.reached) == ("incomplete", "list_behind_log", None)
+    placed = await delta_list_position(log, tmp_path, _T, head, workers=workers)
+    assert (placed.position, placed.reason) == (None, "list_behind_log")
+
+
+async def test_a_record_the_log_dropped_before_the_writer_listed_it_is_a_gap_and_the_list_carries_on(
+    tmp_path: Path, workers: ProcessWorkers
+) -> None:
+    """Flips if the writer's list round, whose walk meets a record the log dropped for good (``record_dropped``),
+    answers "the next round walks again" rather than writing the span as a gap as it does for records the log's
+    retention let go: every later round then met the same drop, and the table's list never moved again, each later
+    commit unlisted. The list names the span a gap, carries on after it, and a reader reaching into it is told
+    ``list_gap``."""
+    publish_full_manifest(tmp_path, term=1, tables={_T: FullTable(version=f"{_INC}:0")})
+    log = _Dropped()
+    folds = await _started(tmp_path, log, workers)
+    first = await _told(folds, log, _save(tmp_path, "w0001"))
+    gone_file = _save(tmp_path, "w0002")
+    gone = log.commit(_T, gone_file)
+    log.dropped.add(int(gone.rpartition(":")[2]))
+    folds.committed({_T: gone_file}, {_T: gone}, version=5, in_flight_from=None)
+    await folds.wait()
+    after = await _told(folds, log, _save(tmp_path, "w0003"))
+    listed = _entries_on_disk(tmp_path)
+    assert [e[0] for e in listed] == [1, 2, 3], "the list moved on past the drop"
+    assert listed[1][1] == gone and listed[1][11] == first and listed[1][2] is None, "the dropped span is a gap"
+    assert listed[2][1] == after
+    gap = await _at(log, tmp_path, workers, DeltaListPosition(first, 1), after)
+    assert (gap.span.outcome, gap.span.reason) == ("incomplete", "list_gap")
+    await folds.close()
 
 
 async def test_a_list_started_now_holds_every_record_the_log_still_holds(

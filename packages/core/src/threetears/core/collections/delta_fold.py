@@ -222,6 +222,7 @@ from threetears.core.collections.delta_list import (
 )
 from threetears.core.collections.epoch_change import (
     EVERY_STATE,
+    RECORD_DROPPED,
     RESET_REASON,
     EpochChange,
     EpochChangeReader,
@@ -395,8 +396,9 @@ _CUTS = counter(
 #: published moving a quiet table's version to the log's head), ``quiet`` (nothing to move), ``stale`` (a later
 #: writer's full is current), ``no_full``, ``unreadable`` (the log could not be read) or ``failed``
 #: the writer's rounds adding to its tables' durable lists of records (:mod:`~threetears.core.collections.delta_list`),
-#: by outcome: ``written``, ``current`` (nothing new), ``gap`` (records left the log before any round heard them),
-#: ``unreadable`` (the log or the generation could not be read; the next round walks again) and ``failed``
+#: by outcome: ``written``, ``current`` (nothing new), ``gap`` (records left the log before any round heard them:
+#: retention took them, or the log dropped one for good), ``unreadable`` (the log or the generation could not be read,
+#: or the log moved under the walk; the next round walks again) and ``failed``
 _LIST_ROUNDS = counter(
     "delta_list_rounds_total",
     description="the writer's rounds adding a table's epoch records to its durable delta list, by outcome",
@@ -2588,18 +2590,24 @@ class DeltaFolds:
                 # before the list moves past it, so a failed write is met again by the next round's walk
                 await self._confirm_owed(name, walk.changes)
                 entries = [delta_list_entry(position + index, change) for index, change in enumerate(walk.changes, 1)]
-            elif walk.reason == "aged_out":
+            elif walk.reason in ("aged_out", RECORD_DROPPED):
+                # WHY (owner's ruling 2026-12-04): a record the log dropped is gone for good, as one retention took: a
+                # record is never "not yet" on this walk. Walked again, it met the same drop every round, and the
+                # table's list never moved again; it is the same gap
                 entries = [delta_list_gap(position + 1, through, now)]
                 _LIST_ROUNDS.labels(outcome="gap").inc()
                 log.warning(
                     "records of a table left the epoch log before the writer listed them: its delta list names the "
                     "span as a gap, and a reader reaching it is told so",
-                    extra={"extra_data": {"table": name, "after": through, "upto": now}},
+                    extra={"extra_data": {"table": name, "after": through, "upto": now, "reason": walk.reason}},
                 )
             else:
+                # the log moved under the walk (record_missing: another incarnation, or gone mid-walk): the next round
+                # reads the table's generation again and walks the log as it then is
                 _LIST_ROUNDS.labels(outcome="unreadable").inc()
                 log.warning(
-                    "the epoch log's walk for a table's delta list was not complete; the next round walks again",
+                    "the epoch log moved under the walk for a table's delta list; the next round walks the log as it "
+                    "then is",
                     extra={"extra_data": {"table": name, "after": through, "upto": now, "reason": walk.reason}},
                 )
                 return

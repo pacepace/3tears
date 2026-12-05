@@ -186,7 +186,13 @@ from threetears.core.collections.delta_files import (
     read_delta_file_keys,
 )
 from threetears.core.frozen_state import frozen, with_chunk, with_entries, with_entry, without_entries, without_entry
-from threetears.core.collections.epoch_change import EVERY_STATE, EpochChangeReader, names_file_after, read_changes
+from threetears.core.collections.epoch_change import (
+    EVERY_STATE,
+    RECORD_DROPPED,
+    EpochChangeReader,
+    names_file_after,
+    read_changes,
+)
 from threetears.core.collections.generation import split_generation_token
 from threetears.core.collections.recreate_answers import RecreateOutcome, recreate_answer
 from threetears.core.collections.registry import UNCONFIRMED_FILE_WAIT, CacheInvalidationMessage, WantedFile
@@ -291,12 +297,14 @@ GATED_WHOLE_READ_WHYS: Final = _WHOLE_READS.gated
 _NOTES_CANNOT: Final = frozenset({"notes_unavailable", "notes_not_covered", "notes_whole"})
 
 #: the registry's behind reasons that mean the copy can no longer walk a table's epoch log from its mark: the log was
-#: replaced under a new incarnation (every NATS replica lost), a record of it is gone, the restored log does not reach
-#: the mark, or its retention passed the mark. For a table that opts in to delta files and starts from the volume the
-#: copy reads nothing from L3 for it: it waits for the writer's recovered full (decision 28 of the delta-files design,
-#: :meth:`CopyFollower._wait_for_recovery`). A record whose file cannot name its keys (``keys_unknown``, ``notes_*``)
-#: is decision 29's, not a lost log
-_LOG_LOST: Final = frozenset({"replaced", "record_missing", "record_lost", "aged_out"})
+#: replaced under a new incarnation (every NATS replica lost), it moved under the walk (``record_missing``), a record of
+#: it is gone for good (``record_dropped``), the restored log does not reach the mark, or its retention passed the mark.
+#: For a table that opts in to delta files and starts from the volume the copy reads nothing from L3 for it: it waits
+#: for the writer's recovered full (decision 28 of the delta-files design, :meth:`CopyFollower._wait_for_recovery`). A
+#: record whose file cannot name its keys (``keys_unknown``, ``notes_*``) is decision 29's, not a lost log.
+#: ``record_dropped`` WHY (owner's ruling 2026-12-04): the walk's own word for what it answered as ``record_missing``
+#: before, so the copy recovers on it exactly as it did; never a wait, as a record is never "not yet" on that walk
+_LOG_LOST: Final = frozenset({"replaced", "record_missing", RECORD_DROPPED, "record_lost", "aged_out"})
 
 #: each why a copy waits for the writer's full under (:attr:`_FullAfter.why`): a reset, a schema change, a lost epoch
 #: log, a lost delta file or one a fold swept because a full covers it, more held than the cap while a table waited for
