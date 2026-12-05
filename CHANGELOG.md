@@ -23,6 +23,10 @@ the groups; the table waits for a full past the reset, as before. Each group log
 
 **Added:** `volume_fulls.state_groups`; `FullWait.reloaded` and `FullWait.reloaded_floor`.
 
+**Added for tests:** `threetears.core.testing.open_files.raise_open_files` raises the process's soft open-files limit
+(it never lowers it) and returns the limit now held. A test session calls it once as it starts, before anything starts
+a worker process: a worker forked by a fork server already running keeps the limit that server started with.
+
 **Consumers:** nothing to change. A reload of many states now lands state by state rather than all at once.
 
 ### core: a prefix delete whose commit did not land tells no copy
