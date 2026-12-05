@@ -1277,6 +1277,142 @@ async def test_a_table_waiting_for_the_writers_recovery_of_a_lost_log_keeps_serv
     assert not isinstance(stamp, PartialStamp) and stamp.epochs == world.lock.epochs
 
 
+class _AnswersByFile:
+    """the writer's side as a copy asks it for a file: :attr:`answers` names each file's answer, ``pending`` for any
+    other; its ask for a table's full answered ``recovering``."""
+
+    def __init__(self) -> None:
+        self.answers: dict[str, str] = {}
+
+    async def __call__(self, table: str, file: str, epoch: str) -> str:
+        return self.answers.get(file, "pending")
+
+    async def full(self, table: str) -> str:
+        return "recovering"
+
+
+async def _heard_ahead_of_the_mark(world: _World, rows: list[tuple[str, int, int]]) -> None:
+    """a commit to ``results`` the copy hears as pushed (``CollectionRegistry.apply_epoch_change``), ahead of the walk
+    that moves the table's mark."""
+    world.write(_RESET, rows)
+    token = f"{world.log.incarnation[_RESET]}:{world.log.count[_RESET]}"
+    await world.registry.apply_epoch_change(world.log.records[(_RESET, token)])
+
+
+async def _gone_load_heard_ahead_of_the_mark(world: _World, state: str, rows: list[tuple[str, int, int]]) -> str:
+    """a load replacing ``state`` of ``results`` with ``rows``: L3 changed, its record names its delta file, which is
+    not on the volume; heard as pushed, ahead of the walk, so the copy's next pass waits for the file. Returns the
+    file."""
+    world.l3.db.execute(f"DELETE FROM {_RESET} WHERE state = ?", [state])  # noqa: S608
+    world.l3.put(_RESET, rows)
+    world.writes += 1
+    delta = TableDelta(name=_RESET, types=_TYPES, key=_KEY)
+    delta.clears([{"state": state}])
+    delta.rows([dict(zip(_NAMES, row, strict=True)) for row in rows], list(_NAMES))
+    gone = write_delta_file(world.volume, delta, f"w{world.writes}")
+    (world.volume / gone).unlink()
+    token = world.log.clear(_RESET, [{"state": state}], gone)
+    world.lock.commit(f"state:{state}")
+    await world.registry.apply_epoch_change(world.log.records[(_RESET, token)])
+    return gone
+
+
+async def _says_waiting(world: _World, words: str) -> None:
+    """until the status says ``results`` waits for its full in ``words``."""
+    for _ in range(500):
+        if words in world.follower.status().waiting_for_full.get(_RESET, ""):
+            return
+        await asyncio.sleep(0.01)
+    raise AssertionError(f"never said {words!r}: {world.follower.status().waiting_for_full}")
+
+
+async def _lost_log_after_a_gone_file(world: _World) -> str:
+    """the copy started; a load of ``results`` heard as pushed, its delta file gone; then the log lost before the copy
+    walked to the load's epoch, so its pass waits for the file (the writer answers ``pending``) and for the writer's
+    recovered full under the new incarnation, its mark from before the gone file's epoch. Returns the gone file."""
+    await world.started()
+    gone = await _gone_load_heard_ahead_of_the_mark(world, "VA", [("VA", 1, 111)])
+    world.l3.put(_RESET, [("IL", 2, 222)])
+    world.lock.commit("state:IL")
+    world.log.lose(_RESET, "new")
+    await world.follower.catch_up()
+    await _says_waiting(world, "incarnation new")
+    assert gone in world.follower.status().waiting_for_file[_RESET]
+    assert world.registry.generation_marks.recorded(_RESET) == "inc:1"
+    return gone
+
+
+def _recovered_full(world: _World, at: str) -> None:
+    """the writer's recovered full: ``results`` as L3 holds it at ``at``, under the new log."""
+    publish_full_manifest(
+        world.volume,
+        term=2,
+        tables={
+            _RESET: _entry(world.volume, _RESET, world.l3.held(_RESET), at),
+            _OTHER: _entry(world.volume, _OTHER, world.l3.held(_OTHER), f"inc:{world.log.count[_OTHER]}"),
+        },
+    )
+
+
+async def test_a_lost_logs_wait_merged_with_an_older_files_recovering_answer_still_ends_at_the_recovered_full(
+    _volume: Path,
+) -> None:
+    """Flips if a table waiting for the writer's recovered full after its epoch log was lost (decision 28), whose wait
+    for a delta file of the lost log, at an epoch past the table's mark, is then answered ``recovering``, never takes
+    the recovered full: the merged wait lost the new incarnation, so every full was judged of another incarnation than
+    the file's epoch and the table waited for ever, serving its old rows (diagnosed 2026-12-05). The recovered full is
+    taken, the file wait ends with it, and the copy ends equal to L3, reading nothing from L3."""
+    writer = _AnswersByFile()
+    world = _World(_volume, recreate=writer)
+    gone = await _lost_log_after_a_gone_file(world)
+    writer.answers[gone] = "recovering"
+    await _says_waiting(world, "file_lost")
+    _recovered_full(world, "new:1")
+    await world.reloaded(_RESET)
+    assert await world.follower.catch_up()
+    status = world.follower.status()
+    assert _RESET not in status.waiting_for_full and _RESET not in status.waiting_for_file
+    assert world.same()
+    assert world.l3.statements[_RESET] == 0
+    world.follower.stop()
+
+
+async def test_a_lost_logs_wait_merged_with_a_new_logs_lost_file_applies_no_key_of_the_old_log_over_the_full(
+    _volume: Path,
+) -> None:
+    """Flips if a table waiting for the writer's recovered full after its epoch log was lost, whose wait for a delta file
+    of the new log is answered ``recovering``, then applies over the recovered full a change it heard at an epoch of the
+    lost log (an older value over the full's newer one), or keeps waiting for a file of the lost log the full holds:
+    the merged wait lost the new incarnation, so no epoch of the lost log was judged held by the full (diagnosed
+    2026-12-05). The copy ends equal to L3 with no wait, reading nothing from L3."""
+    writer = _AnswersByFile()
+    world = _World(_volume, recreate=writer)
+    await world.started()
+    gone = await _gone_load_heard_ahead_of_the_mark(world, "VA", [("VA", 1, 111)])
+    # a change heard after it, held while the table waits for that file: of the lost log
+    await _heard_ahead_of_the_mark(world, [("VA", 2, 50)])
+    world.l3.put(_RESET, [("VA", 2, 60)])
+    world.lock.commit("state:VA")
+    world.log.lose(_RESET, "new")
+    await world.follower.catch_up()
+    await _says_waiting(world, "incarnation new")
+    assert gone in world.follower.status().waiting_for_file[_RESET]
+    # a load of the new log, its file gone too: the writer answers it recovering
+    lost = await _gone_load_heard_ahead_of_the_mark(world, "IL", [("IL", 3, 333)])
+    writer.answers[lost] = "recovering"
+    await world.follower.catch_up()
+    await _says_waiting(world, "file_lost")
+    _recovered_full(world, f"new:{world.log.count[_RESET]}")
+    await world.reloaded(_RESET)
+    assert await world.follower.catch_up()
+    assert ("VA", 2, 60) in world.copy(_RESET), "a change of the lost log was applied over the full's newer value"
+    assert world.same()
+    status = world.follower.status()
+    assert _RESET not in status.waiting_for_full and _RESET not in status.waiting_for_file
+    assert world.l3.statements[_RESET] == 0
+    world.follower.stop()
+
+
 # --- the owner's races (decision 37) -------------------------------------------------------------------------------
 #
 # Each test below injects a message at an await of the work it names: a reset of the table heard while the owner

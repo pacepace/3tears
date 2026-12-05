@@ -3494,10 +3494,24 @@ class CopyFollower:
                 if waiting.scopes is None or scopes is None or waiting.judge is not None
                 else waiting.scopes | scopes
             )
-            after = replace(after, scopes=reach)
+            # a wait for the writer's recovery of a lost log keeps its incarnation (2026-12-05): merged without it, a
+            # file of the lost log answered recovering left a wait every full of the new log was "of another
+            # incarnation" than, so the table waited for ever; and one of the new log left no epoch of the lost log
+            # judged held by the full, so what was heard at those epochs was applied again over it. Under the
+            # incarnation, a token of the lost log is met by any full of the new one, and one of the new log still
+            # needs a full past it, so that token stays the bar whichever is merged later
+            incarnation = after.incarnation if after.incarnation is not None else waiting.incarnation
+            after = replace(after, scopes=reach, incarnation=incarnation)
             if waiting.token is not None and after.token is not None:
                 have, new = split_generation_token(waiting.token), split_generation_token(after.token)
-                if have is not None and new is not None and have[0] == new[0] and have[1] >= new[1]:
+                if (
+                    have is not None
+                    and new is not None
+                    and (
+                        (have[0] == new[0] and have[1] >= new[1])
+                        or (incarnation is not None and have[0] == incarnation and new[0] != incarnation)
+                    )
+                ):
                     # the full it waits for already holds the newer epoch: the bar is never lowered. Its why is the
                     # newest heard (a lost file the writer then answered covered waits as ``file_covered``): the status
                     # says it ahead of every look's text (:meth:`_say_short_of_full`)
