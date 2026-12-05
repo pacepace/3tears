@@ -706,6 +706,15 @@ waiting shutdown, so the wait joins only dead processes; the executor fails ever
 caller sees a difference. A generation retired whole (replaced or closed) keeps its polite shutdown. Hosts need do
 nothing.
 
+**Fixed:** `close()` right after an idle worker died could still wait for ever: the pool heard the worker's end once
+the close had begun and took it for one of the close's own exits, so nothing was killed and the close's polite
+shutdown joined the survivor (3 of 10 closes in a script; 7 of 10 in a test that holds the order, 2026-12-04). A
+worker that exits as asked now says goodbye on its lifeline first (from `atexit`, which the fork server's child runs
+on its own exit and never on a kill, a signal or `os._exit`); an end with no goodbye is a death whenever it comes,
+before or during a retirement or close, and the pool's watch then marks the generation dead and kills its other
+workers itself, which releases a shutdown already waiting. A healthy close stays polite: every worker says goodbye and
+exits by itself. Hosts need do nothing.
+
 ### core: a bulk upsert and a versioned table's gone markers go through the hub's Arrow write door
 
 **Changed:** `SqlL3Backend.upsert_many` (every `save_rows` upsert, and `save_arrow` where its own Arrow plan declines)

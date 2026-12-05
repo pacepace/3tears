@@ -75,6 +75,7 @@ Guide: ``docs/shared-arrow.md``.
 from __future__ import annotations
 
 import asyncio
+import atexit
 import collections
 import contextlib
 import ctypes
@@ -4982,6 +4983,43 @@ _START_SECONDS: Final = 60.0
 #: worker's life, set once as it starts (:func:`_worker_start`); never set in the serving process
 _LIFELINE: BuildOnce[None, multiprocessing.connection.Connection] = BuildOnce()
 
+#: what a worker writes on its lifeline as it exits as asked (:func:`_say_goodbye`), before the pipe's end-of-file:
+#: an end with it is an exit, an end without it a death (:meth:`SharedArrowPool._watch`)
+_GOODBYE: Final = b"goodbye"
+
+
+def _say_goodbye(lifeline: multiprocessing.connection.Connection) -> None:
+    """a worker's last word on its lifeline, as its process exits by its own exit path: registered with ``atexit``
+    as the worker starts (:func:`_worker_start`).
+
+    Why ``atexit``, verified against CPython 3.14.9: a worker forked by the fork server (every pool's: the context is
+    :func:`~threetears.core.processes.start_worker_server`'s) runs its process from
+    ``multiprocessing.forkserver.main``'s child branch, which clears the server's ``atexit`` functions before the
+    worker runs and calls ``atexit._run_exitfuncs()`` in its ``finally``, then ``os._exit``. So this runs once the
+    executor's ``_process_worker`` returned, which it does on its stop sentinel (``None``), and never for a process
+    that is killed (``SIGKILL``, the kernel's out-of-memory kill), dies of a signal (a crash in native code, an
+    abort), or calls ``os._exit`` itself (:func:`~threetears.core.processes.exit_with_parent`): those end with no
+    goodbye, a death. A job's
+    ``sys.exit`` or exception never ends the worker (``_process_worker`` sends every ``BaseException`` back as the
+    job's), so it says nothing. The one end that says goodbye and is still abrupt to the executor is an exception
+    escaping ``_process_worker`` between jobs (a call item that does not unpickle): it holds no read lock then (the
+    queue unpickles after releasing it), and the executor hears the death and fails the pool itself; before close
+    the watch takes any end of the current generation for a death anyway (:meth:`SharedArrowPool._watch`).
+
+    One write of a few bytes on a pipe is atomic, and the pool reads it before the end-of-file that follows it. A pool
+    that stopped listening (its watch over after a death, or the serving process gone) makes the write fail: nothing
+    is left to tell.
+
+    :param lifeline: the worker's end of its lifeline
+    :ptype lifeline: multiprocessing.connection.Connection
+    :return: nothing
+    :rtype: None
+    """
+    try:
+        lifeline.send_bytes(_GOODBYE)
+    except OSError:  # NOSILENT: the pool's end is closed (its watch ended, or the serving process died): no one hears
+        return
+
 
 def _worker_start(
     serving: int,
@@ -4999,6 +5037,8 @@ def _worker_start(
     up, so no worker answers a job before the last is forked: the executor forks a process per submission while none
     is idle, and the generation's first jobs then fork every worker. Its place at the barrier, one per worker, picks
     the lifeline it keeps; it closes the others, so the pool hears each worker's end alone, as its pipe's end-of-file.
+    A worker that exits as asked says goodbye on it first (:func:`_say_goodbye`), so the pool tells an exit from a
+    death.
 
     :param serving: the serving process's pid
     :ptype serving: int
@@ -5026,7 +5066,23 @@ def _worker_start(
         for at, lifeline in enumerate(lifelines):
             if at != place:
                 lifeline.close()
-        _LIFELINE.get(None, lambda: lifelines[place])
+        kept = _LIFELINE.get(None, lambda: lifelines[place])
+        atexit.register(_say_goodbye, kept)
+
+
+def _said_goodbye(reader: multiprocessing.connection.Connection) -> bool:
+    """whether a lifeline that ended said goodbye first (:func:`_say_goodbye`): its worker exited as asked. Called once
+    the pipe is ready to read: it holds the goodbye (one atomic write, its end-of-file after it), or its end alone.
+
+    :param reader: the lifeline's read end, ready
+    :ptype reader: multiprocessing.connection.Connection
+    :return: whether it said goodbye
+    :rtype: bool
+    """
+    try:
+        return reader.recv_bytes() == _GOODBYE
+    except EOFError:  # NOSILENT: the end with no goodbye is the answer: the worker died
+        return False
 
 
 class _Turns:
@@ -5866,9 +5922,31 @@ class SharedArrowPool:
         return pool, readers
 
     def _watch(self, pool: ProcessPoolExecutor, readers: tuple[multiprocessing.connection.Connection, ...]) -> None:
-        """wait for a generation's first worker to end; when that generation is still current it died: said, and
-        its replacement begun now (:meth:`_broken`), never at the next job. An end after the generation was retired
-        or the pool closed is its shutdown. The watcher's thread's work: a blocking wait on pipes, no polling.
+        """watch a generation's workers' lifelines until every one has ended, or one died. A worker that exits as
+        asked says goodbye before its end (:func:`_say_goodbye`); an end with no goodbye is a death, and so is any end
+        while the generation is current and the pool open (it was asked to exit by no one). A death is said, the
+        generation retired and its replacement begun when it is current (:meth:`_broken`), and its other workers are
+        killed here at once (:func:`~threetears.core._process_pool_internals.kill_live_workers`). The watcher's
+        thread's work: a blocking wait on pipes, no polling.
+
+        Why a death during a retirement or close counts: an idle worker waits for a job holding the executor's call
+        queue's read lock, and when the dead one held it a survivor never reads its stop sentinel, so a polite
+        shutdown already waiting (close()'s, or a replaced generation's reaper's) joins it for ever. Without the
+        goodbye a death heard once close() began read as the close's own exits: 3 of 10 closes right after an idle
+        worker's kill hung in a script, 7 of 10 in ``TestADeathDuringCloseIsADeath`` (2026-12-04). The exit
+        code cannot tell them apart: the executor's thread reads the same fork server pipe, and the loser of that
+        read sees 255 (13 of 100 clean exits read so).
+
+        Why the kill is here, after :meth:`_broken`: the death is marked in ``_dead`` under ``_reaping_lock`` first,
+        and :meth:`_shut_down` reads that mark under the same lock before its waiting shutdown. So a shutdown that
+        read it kills the survivors itself, and one that read it before the mark (close() or a reaper already
+        waiting) is released by this kill, which comes after the mark: the executor's join then returns on dead
+        processes. The kill touches only the processes, never the executor's state, so it is safe beside any
+        shutdown; a second kill of the same pool finds the processes dead.
+
+        A healthy shutdown stays polite: every worker says goodbye and exits by itself, and none is killed. No
+        rolling compatibility is needed: the serving process and its workers are one install (every worker is forked
+        by the fork server this process started), so no worker that predates the goodbye ever ends on this watch.
 
         :param pool: the generation
         :ptype pool: ProcessPoolExecutor
@@ -5877,12 +5955,21 @@ class SharedArrowPool:
         :return: nothing
         :rtype: None
         """
+        # function-local, never shared: the lifelines not yet ended
+        left = list(readers)
         try:
-            multiprocessing.connection.wait(readers)
-            with self._lock:
-                died = pool is self._pool and not self._closed
-            if died:
-                self._broken(pool)
+            while left:
+                ended = multiprocessing.connection.wait(left)
+                died = False
+                for reader in ended:
+                    left.remove(reader)
+                    died = not _said_goodbye(reader) or died
+                with self._lock:
+                    current = pool is self._pool and not self._closed
+                if died or current:
+                    self._broken(pool)
+                    kill_live_workers(pool)
+                    return
         except Exception as exc:  # noqa: BLE001 -- a thread has no caller to raise to; contained, so it is counted
             contain(exc, log=log, what="a shared Arrow worker's end went unheard")
         finally:
@@ -6038,7 +6125,9 @@ class SharedArrowPool:
         (:func:`~threetears.core._process_pool_internals.kill_live_workers`): the executor's own ``kill_workers``
         shuts it down without waiting as well, which leaves this waiting shutdown nothing to wait for and the reaper's
         sweep running before the processes are reaped. A pool retired whole (replaced, failed at its start, or closed)
-        keeps the polite shutdown: its workers may be finishing their jobs.
+        keeps the polite shutdown: its workers may be finishing their jobs. A death heard only once that polite
+        shutdown waits (a worker's end with no goodbye) is the watch's to act on: it marks the pool dead and kills
+        the survivors itself, which releases this wait (:meth:`_watch`).
 
         :param pool: the executor
         :ptype pool: ProcessPoolExecutor
