@@ -1871,6 +1871,31 @@ async def test_an_unconfirmed_record_naming_no_prefix_is_the_one_left_to_the_who
     assert world.writer_l3.statements == 0
 
 
+async def test_a_resets_lost_file_is_never_rebuilt_without_its_clear(_volume: Path) -> None:
+    """Flips if the writer, asked for a reset's lost delta file (``reset_table``: the clear, the one empty prefix,
+    then the rows written after it), answers ``recreated`` with a file that does not say the clear. A reset's record
+    names no prefix and no rows, so a rebuild from the record's prefixes writes a file that says nothing: a reader
+    applying it keeps every row from before the reset. Whatever the writer does instead (refuse, recover, or write the
+    clear), it never hands back a reset's file without the clear."""
+    world = _world()
+    delta = TableDelta(name=_RESULTS, types=_TYPES, key=_KEY)
+    delta.clears_table()
+    delta.rows([_row("VA", 1, 11)], list(_NAMES))
+    name = write_delta_file(_volume, delta, "reset")
+    world.log.counts[_RESULTS] += 1
+    epoch = f"{_RESULTS}-inc:{world.log.counts[_RESULTS]}"
+    world.log.records[(_RESULTS, epoch)] = EpochChange(
+        table=_RESULTS, token=epoch, whole_table=True, reason="reset", delta_file=name, part=(0, 1)
+    )
+    (_volume / name).unlink()
+
+    outcome = await world.recreator.recreate(_RESULTS, name, epoch)
+
+    if outcome == "recreated":
+        rebuilt = read_delta_file(_volume / name, table=_RESULTS)
+        assert {} in [dict(prefix) for prefix in rebuilt.prefixes], f"rebuilt with clears {rebuilt.prefixes}"
+
+
 async def test_a_recreation_failing_after_every_copy_gave_up_is_retrieved_and_logged(
     _volume: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
