@@ -35,7 +35,10 @@ from threetears.core.collections.shared_copy import (
     ROWS,
     ApplyPlan,
     ChangePage,
+    Reloaded,
+    ReloadScope,
     SharedCopyBackend,
+    StagedReload,
     apply_job,
     held_parts,
     keyed_version_rows,
@@ -209,6 +212,56 @@ class TestAChangeRewritesOnlyItsParts:
         after = _files(store, "results")
         assert sorted(after) == ["GA", "NC", "PA", "VA"]
         assert all(after[state] == before[state] for state in after)
+
+
+def _scopes_let_go(backend: SharedCopyBackend, table: str, column: str, values: Sequence[str]) -> StagedReload:
+    """a per-scope reload of ``values`` staging no part: its publish takes their parts out of the version whole
+    (``shared_copy._reloaded``), reading none of their rows, every other part kept as the version held it."""
+    scope = ReloadScope(column, frozenset(values))
+    let_go = Reloaded(table=table, parts=(), located=None, scope=scope, rule=backend.rules[table])
+    return StagedReload(reloads=(let_go,), rows=0, written_bytes=0, worker=0, segment=None)
+
+
+class TestAScopeLetGoWhole:
+    """A scope of a table keyed with its scope is let go whole as a per-scope reload of it staging no part
+    (:meth:`SharedCopyBackend.publish_reload`): its parts leave the version, every other part stays the version
+    before's file, and nothing of any part is read or written. The step the copy's record of recent deletes trims its
+    one-minute buckets by (ruled 2026-12-05); its use is built later."""
+
+    async def test_one_of_three_scopes_goes_and_the_other_two_stay_byte_for_byte(
+        self, by_state: SharedCopyBackend, store: SharedArrowStore
+    ) -> None:
+        """Flips if letting a scope go rewrites, re-links or drops another scope's part, or leaves a row of its own."""
+        rows = _rows(3_000, 1)
+        three = rows.filter(pc.is_in(rows["state"], value_set=pa.array(["AZ", "GA", "NC"], pa.string())))
+        await by_state.apply([ChangePage(ROWS, "results", three)])
+        before = _files(store, "results")
+        assert sorted(before) == ["AZ", "GA", "NC"]
+        kept_bytes = {state: before[state][0].read_bytes() for state in ("AZ", "NC")}
+        applied = await by_state.publish_reload(_scopes_let_go(by_state, "results", "state", ["GA"]))
+        assert applied.parts == {"results": {"GA": False}}
+        assert (applied.rows, applied.written_bytes) == (0, 0)
+        after = _files(store, "results")
+        assert sorted(after) == ["AZ", "NC"]
+        for state in ("AZ", "NC"):
+            assert after[state][1] == before[state][1]
+            assert after[state][0].read_bytes() == kept_bytes[state]
+        held = _version_rows(store, "results", SCHEMA)
+        assert pc.sum(pc.equal(held["state"], "GA")).as_py() in (None, 0)
+        assert held.num_rows == pc.sum(pc.is_in(three["state"], value_set=pa.array(["AZ", "NC"]))).as_py()
+        current = store.current
+        assert current is not None
+        gone = three.filter(pc.equal(three["state"], "GA")).select(list(BY_STATE.key))
+        assert keyed_version_rows(store.root, current.name, BY_STATE, gone).rows.num_rows == 0
+
+    async def test_a_scope_not_held_lets_nothing_go(self, by_state: SharedCopyBackend, store: SharedArrowStore) -> None:
+        """Flips if letting go a scope the version does not hold drops, rewrites or re-links any part."""
+        await by_state.apply([ChangePage(ROWS, "results", _rows(1_000, 1))])
+        before = _files(store, "results")
+        applied = await by_state.publish_reload(_scopes_let_go(by_state, "results", "state", ["WY"]))
+        assert applied.parts == {}
+        assert (applied.rows, applied.written_bytes) == (0, 0)
+        assert _files(store, "results") == before
 
     async def test_a_small_tables_change_rewrites_its_own_states_rows_and_locator_alone(
         self, store: SharedArrowStore
@@ -1382,6 +1435,47 @@ class TestAChangeCostsItsOwnRowsAtAMillion:
                 for path in held_parts(store.root, current.name, table).values():
                     written = _held(path)
                     assert arrow_keys.states_key_order(written.schema, key), (table, path)
+        finally:
+            await backend.close()
+
+    async def test_a_small_scope_let_go_whole_beside_a_million_rows_reads_and_writes_nothing(
+        self, store: SharedArrowStore, million_items: pa.Table
+    ) -> None:
+        """Flips if letting a scope go whole (a per-scope reload staging no part, the record of recent deletes'
+        trim) reads a row of any part, rewrites one, or re-links another scope's: five rows in their own scope beside
+        1,000,000 over 51 scopes, the five let go, every counter of the apply's work at zero and the 51 parts the
+        version before's files."""
+        backend = await _backend(store, ("items", _ITEMS, _ORDINARY))
+        try:
+            small = pa.table(
+                {
+                    "scope": pa.array(["Q"] * 5, pa.string()),
+                    "item": pa.array(range(5), pa.int64()),
+                    "n": pa.array(range(5), pa.int64()),
+                },
+                schema=_ITEMS,
+            )
+            await backend.apply([ChangePage(ROWS, "items", pa.concat_tables([million_items, small]))], whole={"items"})
+            before = _files(store, "items")
+            assert len(before) == _SCOPES + 1
+            applied = await backend.publish_reload(_scopes_let_go(backend, "items", "scope", ["Q"]))
+            assert applied.parts == {"items": {"Q": False}}
+            counted = (
+                applied.rows,
+                applied.written_bytes,
+                applied.located,
+                applied.reordered,
+                applied.reordered_rows,
+                applied.superseded,
+                applied.ordered,
+                applied.matched,
+                applied.stamped,
+                applied.compared,
+            )
+            assert counted == (0,) * len(counted), counted
+            after = _files(store, "items")
+            assert after == {part: held for part, held in before.items() if part != "Q"}
+            assert _version_rows(store, "items", _ITEMS).num_rows == _MILLION
         finally:
             await backend.close()
 
