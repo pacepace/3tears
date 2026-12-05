@@ -6,6 +6,13 @@ packages (bumped in lock-step).
 
 ## Unreleased
 
+### core: a waiting table whose epoch log is replaced waits for the new log's recovered full
+
+A copy's table already waiting for a full (after a missing record, a reset, a lost or covered file, or past its held
+cap) kept its wait when its epoch log was then replaced. Every full the writer published after that was under the new
+log, and the old wait's bar was never met by one: the table served its old rows for ever. The wait now moves to the
+writer's recovery under the log read now, for the whole table, keeping what it heard: any full of the new log ends it.
+
 ### core: a copy waiting for a lost log's recovery keeps its incarnation when a file wait joins
 
 A copy whose table's epoch log was lost waits for the writer's recovered full under the new log. When a delta file the
