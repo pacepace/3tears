@@ -6,6 +6,17 @@ packages (bumped in lock-step).
 
 ## Unreleased
 
+### core: a pod's write whose hub holds its epoch says so, and the pod's ledger takes none of its advances
+
+**Fixed:** on a pod (`BrokerGenerationSource`), a write the broker reported committed with its epoch advance failed
+(`generations_failed` on a success reply) now raises `CommittedEpochHeldError` with `entry=None`, not a plain
+`GenerationUnavailableError`: the hub's own ledger holds that advance and lands it, so a caller no longer reads a write
+that landed as one that failed (a load's delete failed every minute on exactly this). `advance_recording` no longer
+hands any broker-source failure to the pod's own writer ledger: a pod makes no advance, its retry ran outside the
+writer's context and could never land, and a pod runs no backstop, so each such write left an entry held, logged and
+counted for the life of the pod. A token already taken, or one the broker never named, raises as before.
+`CommittedEpochHeldError.entry` is `LostAdvance | None`. No wire change.
+
 ### core: a committed write whose epoch is held says so; `announce_unheard_writes` takes a tenancy
 
 **Added:** `threetears.core.exceptions.CommittedEpochHeldError`, a `GenerationUnavailableError`, with `table` and

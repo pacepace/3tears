@@ -85,19 +85,25 @@ class CommittedEpochHeldError(GenerationUnavailableError):
     before anything advanced, a retry that is itself the ledger's) raises the error it always did. ``__cause__`` is
     the advance's own failure.
 
+    A pod's write raises it too, from the broker's report: the reply is a success (the write is in L3) naming the
+    table in ``generations_failed``, and the hub that made the advance handed its failure to the HUB's ledger, whose
+    backstop lands it. A pod makes no advance (it cannot write the epoch bucket), so its own ledger holds nothing for
+    it and ``entry`` is ``None``.
+
     :ivar table: the table
-    :ivar entry: this write's entry in the ledger; it leaves :attr:`WriteLedger.lost` once a retry lands it
+    :ivar entry: this write's entry in this process's ledger; it leaves :attr:`WriteLedger.lost` once a retry lands it.
+        ``None`` on a pod: the advance is the broker's hub's to land, not this process's
     """
 
-    def __init__(self, message: str, *, table: str, entry: LostAdvance) -> None:
+    def __init__(self, message: str, *, table: str, entry: LostAdvance | None) -> None:
         """record the table and the held entry.
 
         :param message: why the advance failed, and that it is held
         :ptype message: str
         :param table: the table
         :ptype table: str
-        :param entry: this write's entry in the ledger
-        :ptype entry: LostAdvance
+        :param entry: this write's entry in this process's ledger; ``None`` when the hub's ledger holds it
+        :ptype entry: LostAdvance | None
         :return: nothing
         :rtype: None
         """
