@@ -89,10 +89,13 @@ minute bucket. Product SQL over the copy (`CopyQueries`) no longer sees a record
 The merge reads the record (the entry above), so a late upsert of a key whose delete an earlier pass applied stays away.
 
 **Added:** `SharedCopyBackend.records`, `SharedCopyBackend.record_spec`, `SharedCopyStages.record_spec`,
-`SharedCopyStages.stage_record`, `HeldDeltaRows(record=)` and `HeldDeltaRows.recorded`, `RecordSpec` and `record_rows`
-in `threetears.core.collections.copy_key_work`, `HIDDEN_PREFIXES` in `threetears.core.collections.shared_copy`.
+`SharedCopyStages.stage_record`, `HeldDeltaRows(record=)` and `HeldDeltaRows.recorded`, `RecordSpec` (with
+`RecordSpec.plain` and `RecordSpec.of_plain`), `PlainRecord` and `record_rows` in
+`threetears.core.collections.copy_key_work`, `HIDDEN_PREFIXES` in `threetears.core.collections.shared_copy`.
 
-**Changed:** `copy_key_work.merged_job` takes a `record` spec and answers the record's rows as an eighth item.
+**Changed:** `copy_key_work.merged_job` takes a `record` spec as plain data (`RecordSpec.plain`: its schema as Arrow IPC
+bytes, rebuilt in the worker, as a worker process is handed plain data alone) and answers the record's rows as an eighth
+item.
 
 ### core: the copy can declare a record of recent deletes beside a delta-file table
 
