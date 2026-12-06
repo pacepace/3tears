@@ -233,10 +233,10 @@ from threetears.core.collections.schema_backed import rail_arrow_types, sql_cast
 from threetears.core.collections.volume_fulls import current_full_manifest
 from threetears.core.ddl.row_epoch import EPOCH_COLUMN, epoch_wall_ms
 from threetears.core.ddl.run_markers import TABLE_RESET_SCOPE
-from threetears.core.keyed import Fragment, KeyBatch, Sort, keyset_page, read_keyed_arrow
+from threetears.core.keyed import AnyOf, Fragment, KeyBatch, Sort, keyset_page, read_keyed_arrow
 from threetears.core.keyset import keyset_arrow_pages
 from threetears.core.sql_fragments import quote_identifier
-from threetears.interfaces.keyed.keys import versioned_table
+from threetears.interfaces.keyed.keys import VersionedTable, versioned_table
 
 import numpy as np
 import pyarrow as pa
@@ -270,6 +270,10 @@ _TIMEOUT: Final = timedelta(seconds=60)
 #: record naming no place among them, before it) (:meth:`DeltaRecreator._run_of`), each next window twice the last: a
 #: commit's records are appended one after another, so the first window holds them unless other appends fell between
 _RUN_WINDOW: Final = 64
+
+
+#: what a run marker's ``prefix`` joins its values with, chr(31), as its write does (``threetears.core.ddl.run_markers``)
+_MARKER_SEPARATOR: Final = "\x1f"
 
 
 #: :meth:`DeltaRecreator._commit_reach`'s word for a record naming neither its keys nor a bracket
@@ -991,7 +995,7 @@ class DeltaRecreator:
             return await self._reset_lost(table, request, root, record, why)
         if run.keys_unknown:
             return await self._recover(table, request, why)
-        delta, keys = await self._delta_from_l3(table, run.rows, run.prefixes, run.copy_prefixes)
+        delta, keys = await self._delta_from_l3(table, run.rows, run.prefixes, run.copy_prefixes, bracket=record)
         write_id = Path(request.file).stem
         # marked recreated (module docstring): a reader knows its delete flags are L3's at the rebuild; marked partial
         # too when the log could not show where the commit's records start or end
@@ -1479,7 +1483,7 @@ class DeltaRecreator:
             for at, prefix in enumerate(held.prefixes)
             if at not in held.copy_only and dict(prefix) not in dropped
         ]
-        delta, _ = await self._delta_from_l3(table, (), cleared, dropped)
+        delta, _ = await self._delta_from_l3(table, (), cleared, dropped, bracket=record)
         keys = held.keys
         if keys.num_rows and (cleared or dropped):
             under = _under_texts(
@@ -1528,7 +1532,9 @@ class DeltaRecreator:
             # unconfirmed file is named only on a whole-table record of a load's prefixes, epoch_change's
             # _check_unconfirmed; an owed one goes to _confirm_owed), so it guards an unchecked record alone
             return await self._recover(table, request, why)
-        delta, _ = await self._delta_from_l3(table, (), record.prefixes, record.copy_prefixes or ())
+        delta, _ = await self._delta_from_l3(
+            table, (), record.prefixes or (), record.copy_prefixes or (), bracket=record
+        )
         written = await asyncio.to_thread(write_delta_file, root, delta, Path(request.file).stem, confirmed=True)
         if written != request.file:
             raise ValueError(f"{table.name}: the confirmed file was named {written!r}, not {request.file!r}")
@@ -1683,7 +1689,7 @@ class DeltaRecreator:
 
         **The clear's stamp** (2026-12-05, owner's rulings "a rebuilt reset's stamp is read from its marker row" and
         "files rebuilt from L3 are written with their stamps"): the reset marker's own, read by key
-        (:meth:`_reset_stamp`), never the record's ``s_min``, which is the whole transaction's lowest stamp and below
+        (:meth:`_marker_stamps`), never the record's ``s_min``, which is the whole transaction's lowest stamp and below
         the reset's when the transaction wrote another table first: a clear stamped there would keep held rows the
         reset hid.
 
@@ -1753,7 +1759,8 @@ class DeltaRecreator:
         delta = _rebuilt_delta(table)
         # the whole table's clear first, as the original file named it (a reset names no other prefix), stamped with
         # the reset marker's epoch when its one row is read (None leaves the file unstamped: the readers' fallback)
-        delta.clears_table(epoch=await self._reset_stamp(table, record) if delta.stamps else None)
+        stamps = await self._marker_stamps(table, record, ({},)) if delta.stamps else None
+        delta.clears_table(epoch=stamps[0] if stamps else None)
         read = await self._keys_from_l3(table, delta, reach.keys)
         written = await asyncio.to_thread(
             write_delta_file,
@@ -1787,63 +1794,125 @@ class DeltaRecreator:
         )
         return RecreateOutcome.RECREATED
 
-    async def _reset_stamp(self, table: FollowedTable, record: EpochChange) -> int | None:
-        """the stamp of the reset a reset's record names: its own reset marker's epoch, read from L3 by the run-marker
-        table's key, or None when it cannot be told exactly.
+    async def _marker_stamps(
+        self, table: FollowedTable, record: EpochChange, prefixes: Sequence[Mapping[str, str]]
+    ) -> tuple[int, ...] | None:
+        """the stamp of each clear a rebuilt file names, in ``prefixes``' order: its own marker's epoch in L3, read by
+        the run-marker table's key, or None for the whole file when any one cannot be told exactly. The one rule for
+        every rebuilt clear: a reset's (the empty prefix, its reset marker) and a load's or a run delete's (a prefix,
+        its run marker).
 
-        WHY (2026-12-05, owner's ruling "a rebuilt reset's stamp is read from its marker row, not carried in the
-        record"): ``reset_table`` writes the marker at the reset's epoch, the very stamp the original file's clear
-        carries; it is in L3 already, so no record field and no message crossing to the hub is needed. The record's
-        ``s_min`` is not it: that is the transaction's lowest stamp, below the reset's when it wrote another table
-        first.
+        WHY (2026-12-05, owner's rulings "a rebuilt reset's stamp is read from its marker row, not carried in the
+        record" and "a rebuilt load file reads its load's marker row for the clear's stamp"): the original file's
+        clear carries exactly the epoch its marker row was written at (``reset_table``'s reset marker;
+        ``delete_prefixes``' run markers, one a prefix, every one at the delete's one epoch,
+        ``SchemaBackedCollection.delete_prefixes`` and ``SqlL3Backend._run_marker_statements``). That row is in L3
+        already, so no record field and no message crossing to the hub is needed. The record's ``s_min`` is not it:
+        that is the transaction's lowest stamp, below the marker's when the transaction wrote another table first.
 
-        **The read's key**: ``(table_name, scope, prefix, epoch)``, the first three bound (the table, the reset scope
-        chr(30), the empty prefix) and ``epoch`` a range ``[s_min, s_max]``, the commit's own stamps, which hold the
-        reset's (it is drawn in the transaction). One statement, asking two rows to tell whether a second lies in the
-        range; it answers one, the commit's marker. Two answered (another transaction's reset of the table stamped
-        inside the commit's span, or a second reset in the same transaction) cannot say which is the clear's: None,
-        never a guess. None answered: quiet-time cleanup removed it (``quiet_cleanup._clear_resets`` keeps only the
-        newest reset marker below the floor F, so this marker goes once a newer reset of the table is also below F,
-        that is once the commit's record is older than the oldest the change log holds); or the record names no
-        bracket, or the table is not versioned.
+        **The read's key**: ``(table_name, scope, prefix, epoch)``, the first three bound and ``epoch`` the range
+        ``[s_min, s_max]``, the commit's own stamps, which hold its markers' (each is drawn in the transaction). A
+        reset: the reset scope chr(30) and the empty prefix. A prefix: its scope column's value and its values in key
+        order joined by chr(31), as the marker's write spells them; the record's text is Python's spelling of the
+        value, the marker's the database's cast, which agree for the text and integer columns a run is keyed by. A
+        prefix spelt otherwise (a timestamp, a numeric) finds no row and the file stays unstamped, never wrongly
+        stamped. One statement a scope, its prefixes bound as one set, asking one row more than it names prefixes;
+        rows touched: the markers of the named prefixes inside the commit's span, one each. A load of one state's
+        prefix is one statement answering one row.
+
+        **None, the whole file unstamped, with a warning** when any prefix answers no marker (quiet-time cleanup
+        removed it once the commit's record is older than the change log holds; or the prefix is a reach the commit
+        never cleared: a load request's own file clears nothing, the delete of what it replaces is a transaction of
+        its own, below its bracket) or more than one (another transaction's marker of the prefix stamped inside the
+        commit's span, or a prefix cleared twice in one transaction): which is the clear's cannot be told, and a
+        guessed stamp is worse than none. Also None, with no read, for a record naming no bracket, a table that is
+        not versioned, or a prefix no marker can name (one not leading the key, or not naming its scope).
 
         :param table: the table
         :ptype table: FollowedTable
-        :param record: the reset's record
+        :param record: the commit's record, its bracket ``[s_min, s_max]``
         :ptype record: EpochChange
-        :return: the reset marker's epoch, or None
-        :rtype: int | None
+        :param prefixes: the clears, as the rebuilt file names them (text); the empty prefix a reset's
+        :ptype prefixes: Sequence[Mapping[str, str]]
+        :return: each clear's stamp, or None
+        :rtype: tuple[int, ...] | None
         """
         versioned = versioned_table(table.name, l3=True)
-        if versioned is None or versioned.resets is None or record.s_min is None or record.s_max is None:
-            return None
+        if versioned is None or record.s_min is None or record.s_max is None:
+            return self._unstamped(table, record, len(prefixes), "no_bracket")
+        # function-local: each clear's marker as (marker table, scope, prefix text), in the clears' order
+        spelled = [_marker_of(versioned, prefix) for prefix in prefixes]
+        named = [marker for marker in spelled if marker is not None]
+        if len(named) != len(spelled):
+            return self._unstamped(table, record, len(prefixes), "no_marker_names_it")
+        groups: dict[tuple[str, str], list[str]] = {}
+        for marker in named:
+            texts = groups.setdefault(marker[:2], [])
+            if marker[2] not in texts:
+                texts.append(marker[2])
         schema = table.name.rsplit(".", 1)[0] + "." if "." in table.name else ""
-        page = await keyset_page(
-            self._l3,
-            schema + versioned.resets,
-            columns=(EPOCH_COLUMN,),
-            by={"table_name": versioned.name, "scope": TABLE_RESET_SCOPE, "prefix": ""},
-            order=[Sort(EPOCH_COLUMN, cast="bigint")],
-            limit=1,
-            where=[
-                Fragment(f't."{EPOCH_COLUMN}" >= $1', (record.s_min,)),
-                Fragment(f't."{EPOCH_COLUMN}" <= $1', (record.s_max,)),
-            ],
-        )
-        if len(page.rows) != 1 or page.next_cursor is not None:
-            log.warning(
-                "a reset's rebuilt file is written unstamped: its reset marker could not be told by key in the "
-                "commit's bracket",
-                extra={
-                    "extra_data": {
-                        "table": table.name,
-                        "epoch": record.token,
-                        "markers": len(page.rows) + (page.next_cursor is not None),
-                    }
-                },
+        found: dict[tuple[str, str, str], int] = {}
+        for (markers, scope), texts in groups.items():
+            one = len(texts) == 1
+            page = await keyset_page(
+                self._l3,
+                schema + markers,
+                columns=(EPOCH_COLUMN,) if one else ("prefix", EPOCH_COLUMN),
+                by={"table_name": versioned.name, "scope": scope, "prefix": texts[0] if one else AnyOf(texts)},
+                order=[Sort(EPOCH_COLUMN, cast="bigint")]
+                if one
+                else [Sort("prefix"), Sort(EPOCH_COLUMN, cast="bigint")],
+                limit=len(texts),
+                where=[
+                    Fragment(f't."{EPOCH_COLUMN}" >= $1', (record.s_min,)),
+                    Fragment(f't."{EPOCH_COLUMN}" <= $1', (record.s_max,)),
+                ],
             )
-            return None
-        return int(page.rows[0][EPOCH_COLUMN])
+            answered = [texts[0] if one else str(row["prefix"]) for row in page.rows]
+            if page.next_cursor is not None or sorted(answered) != sorted(texts):
+                return self._unstamped(
+                    table,
+                    record,
+                    len(prefixes),
+                    "not_one_marker_each",
+                    markers=len(page.rows) + (page.next_cursor is not None),
+                )
+            for text, row in zip(answered, page.rows, strict=True):
+                found[(markers, scope, text)] = int(row[EPOCH_COLUMN])
+        return tuple(found[marker] for marker in named)
+
+    @staticmethod
+    def _unstamped(
+        table: FollowedTable, record: EpochChange, clears: int, why: str, *, markers: int | None = None
+    ) -> None:
+        """log why a rebuilt file's clears are written unstamped (:meth:`_marker_stamps`), and answer None.
+
+        :param table: the table
+        :ptype table: FollowedTable
+        :param record: the commit's record
+        :ptype record: EpochChange
+        :param clears: the clears the file names
+        :ptype clears: int
+        :param why: why no stamp is given
+        :ptype why: str
+        :param markers: the marker rows answered, where read
+        :ptype markers: int | None
+        :return: None
+        :rtype: None
+        """
+        log.warning(
+            "a rebuilt delta file is written unstamped: a clear's marker could not be told by key in the commit's "
+            "bracket",
+            extra={
+                "extra_data": {
+                    "table": table.name,
+                    "epoch": record.token,
+                    "clears": clears,
+                    "why": why,
+                    "markers": markers,
+                }
+            },
+        )
 
     async def _bracket_whole(self, s_min: int) -> bool:
         """whether quiet-time cleanup can have removed nothing stamped at or above ``s_min``: its floor F (the oldest
@@ -1902,6 +1971,8 @@ class DeltaRecreator:
         rows: Sequence[ChangedRow],
         prefixes: Sequence[Mapping[str, str]],
         copy_prefixes: Sequence[Mapping[str, str]] = (),
+        *,
+        bracket: EpochChange | None = None,
     ) -> tuple[TableDelta, int]:
         """the change's rows as L3 holds them now: its prefixes' rows a page at a time, then its keys by key; a key L3
         no longer holds a delete marker.
@@ -1923,6 +1994,9 @@ class DeltaRecreator:
         :ptype prefixes: Sequence[Mapping[str, str]]
         :param copy_prefixes: the key prefixes they name dropped from the copy only, each once
         :ptype copy_prefixes: Sequence[Mapping[str, str]]
+        :param bracket: the commit's record, whose ``[s_min, s_max]`` the clears' marker rows are read in
+            (:meth:`_marker_stamps`) and whose ``s_max`` stamps the copy-only clears; None leaves every clear unstamped
+        :ptype bracket: EpochChange | None
         :return: the delta, and the keys read by key
         :rtype: tuple[TableDelta, int]
         """
@@ -1932,15 +2006,25 @@ class DeltaRecreator:
         prefixes = [dict(prefix) for prefix in prefixes]
         dropped = [dict(prefix) for prefix in copy_prefixes]
         if prefixes:
-            # cleared before its rows, as the original file cleared them (decision 23). Unstamped (2026-12-05): a
-            # load's or a run delete's clear carries its run markers' epoch, which the record does not name, and a
-            # reach prefix rebuilt as a clear had none in the original; so the file claims no stamps (the readers'
-            # fallback, file order). The copy-only drops come only beside such prefixes (_check_copy_prefixes), so
-            # their exact stamp, the record's s_max, would change nothing and is not given
-            delta.clears(prefixes)
+            # cleared before its rows, as the original file cleared them (decision 23). Each stamped (2026-12-05, owner's
+            # ruling "a rebuilt load file reads its load's marker row for the clear's stamp") with its own run marker's
+            # epoch, read by key in the commit's bracket, the epoch the original's clear carries; when any one cannot
+            # be told (none in the bracket, as for a reach prefix the commit never cleared, or two), every clear goes
+            # unstamped and the file claims no stamps (the readers' fallback, file order), never a guess
+            stamps = (
+                await self._marker_stamps(table, bracket, prefixes) if delta.stamps and bracket is not None else None
+            )
+            if stamps is None:
+                delta.clears(prefixes)
+            else:
+                for prefix, stamp in zip(prefixes, stamps, strict=True):
+                    delta.clears([prefix], epoch=stamp)
         if dropped:
-            # the copy's own drops, after its rows, as the original file named them
+            # the copy's own drops, after its rows, as the original file named them, stamped as its writer stamped
+            # them: the commit's s_max (save_delta_files, owner's ruling of 2026-12-05 on the copy-only stamp)
             delta.copy_clears(dropped)
+            if delta.stamps and bracket is not None and bracket.s_max is not None:
+                delta.stamp_copy_clears(bracket.s_max)
         selected = ", ".join(quote_identifier(name) for name in types)
         for prefix in prefixes:
             if any(all(prefix.get(column) == value for column, value in drop.items()) for drop in dropped):
@@ -2036,7 +2120,7 @@ def _rebuilt_delta(table: FollowedTable) -> TableDelta:
     WHY (2026-12-05, owner's ruling "files rebuilt from L3 are written with their stamps"): a rebuilt file that claimed
     no stamps sent every reader to the file-order fallback, under which a late rebuilt clear removed held rows newer
     than it. Each row read back from a versioned table carries its own epoch; a clear or a delete is given its stamp
-    only where the rebuild reads it exactly (a reset's marker row, :meth:`DeltaRecreator._reset_stamp`), and any left
+    only where the rebuild reads it exactly (its marker row, :meth:`DeltaRecreator._marker_stamps`), and any left
     without one keeps the whole file unstamped (:attr:`TableDelta.stamped`), so no file claims a stamp it guessed. A
     copy that holds no ``epoch`` column gets an unstamped file, as an original's would be.
 
@@ -2050,6 +2134,30 @@ def _rebuilt_delta(table: FollowedTable) -> TableDelta:
         types=rail_arrow_types(table.columns),
         key=tuple(table.key),
         stamps=versioned_table(table.name, l3=True) is not None,
+    )
+
+
+def _marker_of(versioned: VersionedTable, prefix: Mapping[str, str]) -> tuple[str, str, str] | None:
+    """where a rebuilt clear's marker row is found in L3 (:meth:`DeltaRecreator._marker_stamps`): its marker table,
+    its ``scope`` and its ``prefix`` as the marker's write spells them (``threetears.core.ddl.run_markers``); None for a
+    clear no marker can name.
+
+    :param versioned: the table's versioned declaration
+    :ptype versioned: VersionedTable
+    :param prefix: the clear, its key columns' text; the empty prefix a reset's
+    :ptype prefix: Mapping[str, str]
+    :return: (marker table, scope, prefix text), or None
+    :rtype: tuple[str, str, str] | None
+    """
+    if not prefix:
+        return None if versioned.resets is None else (versioned.resets, TABLE_RESET_SCOPE, "")
+    columns = versioned.key[: len(prefix)]
+    if versioned.markers is None or set(prefix) != set(columns) or len(prefix) <= versioned.scope_at:
+        return None
+    return (
+        versioned.markers,
+        prefix[versioned.key[versioned.scope_at]],
+        _MARKER_SEPARATOR.join(prefix[column] for column in columns),
     )
 
 
