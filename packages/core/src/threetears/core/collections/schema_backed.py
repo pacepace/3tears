@@ -203,6 +203,13 @@ try:
 except ImportError:  # NOSILENT: the snapshot extra is optional; rail_arrow_types refuses without it, saying so
     _PYARROW = False
 
+try:
+    import numpy as np
+
+    from threetears.core.arrow_keys import distinct_rows, repeats_a_key
+except ImportError:  # NOSILENT: the Arrow extra is optional; only save_arrow and delete_arrow use these, handed Arrow
+    pass
+
 __all__ = [
     "register_sa_table_indexes",
     "stamped_values",
@@ -4109,12 +4116,13 @@ class SchemaBackedCollection(BaseCollection[EntityT], Generic[EntityT]):
         The same write as ``save_rows(rows.to_pylist(), conn=conn, copy=copy)``: the same checks, the same stamps
         (``date_created`` and ``date_updated``, the write's time, added as constant Arrow columns), the same columns
         and conflict clause, every key leaving L1 now and enrolled to settle with the caller's transaction, a key
-        twice refused. Only the key columns (and the collection's :attr:`invalidation_columns`) become Python, for
-        the duplicate check, the enrolment and the L1 eviction. The rows go to the hub as Arrow, cut by Arrow slices
-        against the request budget (:meth:`~threetears.core.backends.sql.SqlL3Backend.write_arrow`); the hub stages
-        them and merges them in one statement a request, so row triggers and change notes fire as for the bulk
-        ``INSERT ... VALUES``. An upsert's request carries at most :attr:`BULK_MAX_ROWS` rows, as :meth:`save_rows`'s
-        statement does; a copy's is cut by its bytes alone, as :meth:`save_rows` cuts a copy on the rail
+        twice refused. A key twice is found in Arrow; only the keys become Python, for the enrolment and the L1
+        eviction, and the :attr:`invalidation_columns` once a distinct combination (:meth:`_arrow_enrollments`).
+        The rows go to the hub as Arrow, cut by Arrow slices against the request budget
+        (:meth:`~threetears.core.backends.sql.SqlL3Backend.write_arrow`); the hub stages them and merges them in one
+        statement a request, so row triggers and change notes fire as for the bulk ``INSERT ... VALUES``. An upsert's
+        request carries at most :attr:`BULK_MAX_ROWS` rows, as :meth:`save_rows`'s statement does; a copy's is cut by
+        its bytes alone, as :meth:`save_rows` cuts a copy on the rail
         (:func:`~threetears.core.backends.protocol.copy_bounds`); ``max_rows`` bounds either.
 
         WHY an upsert is bounded by rows (2026-11-21): the hub merges a request as ONE statement under the
@@ -4236,8 +4244,14 @@ class SchemaBackedCollection(BaseCollection[EntityT], Generic[EntityT]):
         self, rows: Any, loop: asyncio.AbstractEventLoop | None = None
     ) -> tuple[list[Any], list[tuple[BaseCollection[Any], Any, dict[str, Any] | None]]]:
         """each row's key, as :meth:`save_rows` enrols it, and its enrollment with the row its settling message reads
-        its :attr:`invalidation_columns` from (None for a collection that declares none): the only columns of an Arrow
-        write that become Python, read a slice at a time. Blocking: run it on a thread.
+        its :attr:`invalidation_columns` from (None for a collection that declares none). Blocking: run it on a thread.
+
+        Arrow until the enrolment: two rows sharing a key are found on the key's codes
+        (:func:`~threetears.core.arrow_keys.repeats_a_key`), and the invalidation columns are made distinct in Arrow
+        (:func:`~threetears.core.arrow_keys.distinct_rows`), one dict a distinct combination (a write's states, a few),
+        laid out a row at a time by reference, never a dict a row. Only the keys become Python, a slice at a time: the
+        enrolment and the L1 eviction take one Python key a row (:meth:`CallerTransaction.enroll_all`,
+        :meth:`_evict_l1_many_off_loop`).
 
         :param rows: the rows
         :ptype rows: pyarrow.Table
@@ -4250,24 +4264,40 @@ class SchemaBackedCollection(BaseCollection[EntityT], Generic[EntityT]):
         """
         turns = LoopTurns(loop)
         key_columns = list(self.schema.pk_columns)
-        named = [name for name in self.invalidation_columns if name in rows.column_names]
-        read = [*key_columns, *(name for name in named if name not in key_columns)]
-        columns = dict(zip(read, arrow_python_columns(rows, read, turns), strict=True))
-        values = [columns[name] for name in key_columns]
-        keys: list[Any] = list(stepped(zip(*values, strict=True), turns)) if len(values) > 1 else values[0]
-        if _shares_a_key(keys, turns):
+        if repeats_a_key(rows, key_columns):
             raise ValueError(
                 f"{type(self).__name__}.save_arrow: two rows share a key; one statement upserts a key once"
             )
-        seen: list[dict[str, Any] | None] = (
-            [
-                dict(zip(named, each, strict=True))
-                for each in stepped(zip(*(columns[name] for name in named), strict=True), turns)
-            ]
-            if named
-            else [None] * len(keys)
-        )
+        keys = self._arrow_entity_keys(rows, turns)
+        named = [name for name in self.invalidation_columns if name in rows.column_names]
+        seen: list[dict[str, Any] | None] = [None] * len(keys)
+        if named:
+            distinct, places = distinct_rows(rows, named)
+            # one dict a distinct combination of the invalidation columns (a write's states and the like: bounded by
+            # the distinct values the rows hold, never by the rows), shared by reference by every row holding it; each
+            # is read, never changed (BaseCollection._invalidation_values)
+            made = np.empty(distinct.num_rows, dtype=object)
+            for at, each in enumerate(zip(*arrow_python_columns(distinct, named), strict=True)):
+                made[at] = dict(zip(named, each, strict=True))
+            # the row's dict by its place: a reference a row in one list, no object made a row
+            seen = made[places].tolist()
         return keys, CallerTransaction.enrollments(self, keys, seen, turns)
+
+    def _arrow_entity_keys(self, rows: Any, turns: LoopTurns) -> list[Any]:
+        """each row's key as a write enrols it: a value, or a tuple for a key of many columns, read a slice at a time.
+        The one Python object a row an Arrow write or delete still makes: the transaction's enrolment and the L1
+        eviction take a Python key (:meth:`CallerTransaction.enroll_all`, :meth:`_evict_l1_many_off_loop`). Blocking:
+        run it on a thread.
+
+        :param rows: the rows, holding every key column
+        :ptype rows: pyarrow.Table
+        :param turns: the thread's turns with the caller's loop
+        :ptype turns: LoopTurns
+        :return: the keys, in row order
+        :rtype: list[Any]
+        """
+        values = arrow_python_columns(rows, list(self.schema.pk_columns), turns)
+        return list(stepped(zip(*values, strict=True), turns)) if len(values) > 1 else values[0]
 
     def _appends_by_copy(self, store: DurableStore, first: Mapping[str, Any]) -> bool:
         """whether :meth:`save_rows`' upsert of a versioned table is written as a copy of the keys' new versions: the
@@ -5709,16 +5739,17 @@ class SchemaBackedCollection(BaseCollection[EntityT], Generic[EntityT]):
             raise ValueError(f"{self.table_name}.delete_arrow: the keys have no key column {missing[0]!r}")
         if not keys.num_rows:
             return 0
-        # the keys read and their enrollments made on a worker thread, as save_arrow's (_arrow_enrollments)
-        named, entity_keys, enrollments = await asyncio.to_thread(
-            self._arrow_delete_enrollments, keys, asyncio.get_running_loop()
-        )
         # a stamped table's keys are marked gone in place by keyed UPDATEs, never the door's DELETE: from their Arrow
         # columns where the store takes them so (mark_gone_arrow), no Python object a key bound
         stamped = self.schema.stamps_epoch and not self.schema.versioned
         if stamped and isinstance(store, ArrowGoneMarkingStore) and not self.invalidation_columns:
+            # the keys read and their enrollments made on a worker thread, as save_arrow's (_arrow_enrollments)
+            entity_keys, enrollments = await asyncio.to_thread(
+                self._arrow_delete_enrollments, keys, asyncio.get_running_loop()
+            )
+            marked = await self._delete_marker_keys(keys)
             transaction.enroll_all(enrollments)
-            transaction.record_deletes(self, named, scope=delta_scope)
+            transaction.record_deletes(self, marked, scope=delta_scope)
             await self._evict_l1_many_off_loop(entity_keys)
             return await store.mark_gone_arrow(
                 self.table_name,
@@ -5746,11 +5777,17 @@ class SchemaBackedCollection(BaseCollection[EntityT], Generic[EntityT]):
             else None
         )
         if arrow_store is None or plan is None:
-            # no door for these keys, or messages that carry each row's columns: today's delete
+            # no door for these keys, or messages that carry each row's columns: today's delete, which takes the keys
+            # as Python tuples (delete_rows), read on a worker thread
+            named = await asyncio.to_thread(self._arrow_key_tuples, keys, asyncio.get_running_loop())
             return await self.delete_rows(named, conn=conn, max_rows=max_rows, delta_scope=delta_scope, scope=scope)
+        entity_keys, enrollments = await asyncio.to_thread(
+            self._arrow_delete_enrollments, keys, asyncio.get_running_loop()
+        )
+        marked = await self._delete_marker_keys(keys)
         # enrolled before the delete, so a delete whose outcome is unknown is settled with the rest
         transaction.enroll_all(enrollments)
-        transaction.record_deletes(self, named, scope=delta_scope)
+        transaction.record_deletes(self, marked, scope=delta_scope)
         # every key leaves L1 in one write before the store's delete, not one write a key
         await self._evict_l1_many_off_loop(entity_keys)
         await arrow_store.write_arrow(
@@ -5758,9 +5795,9 @@ class SchemaBackedCollection(BaseCollection[EntityT], Generic[EntityT]):
         )
         log.debug(
             "Arrow bulk delete written on the caller's transaction",
-            extra={"extra_data": {"table": self.table_name, "rows": len(named)}},
+            extra={"extra_data": {"table": self.table_name, "rows": int(keys.num_rows)}},
         )
-        return len(named)
+        return int(keys.num_rows)
 
     async def _gone_markers(self, keys: Any, delta_scope: Any, scope: Any, conn: Any) -> Any:
         """a versioned table's "gone" markers of ``keys``, as Arrow: the key's columns, the scope (the keys' own
@@ -5800,22 +5837,59 @@ class SchemaBackedCollection(BaseCollection[EntityT], Generic[EntityT]):
 
     def _arrow_delete_enrollments(
         self, keys: Any, loop: asyncio.AbstractEventLoop | None = None
-    ) -> tuple[list[tuple[Any, ...]], list[Any], list[tuple[BaseCollection[Any], Any, dict[str, Any] | None]]]:
-        """:meth:`delete_arrow`'s keys as Python, a slice at a time: each a tuple in key order, each as a key is
-        enrolled (a value, or a tuple for a key of many columns), and their enrollments with no row. Blocking: run it on
-        a thread.
+    ) -> tuple[list[Any], list[tuple[BaseCollection[Any], Any, dict[str, Any] | None]]]:
+        """:meth:`delete_arrow`'s keys as a key is enrolled (a value, or a tuple for a key of many columns), read a
+        slice at a time, and their enrollments with no row: the one Python object a key the delete makes, for the
+        enrolment and the L1 eviction (:meth:`_arrow_entity_keys`). Blocking: run it on a thread.
 
         :param keys: the keys, a column for each of the table's key columns
         :ptype keys: pyarrow.Table
         :param loop: the caller's event loop, handed the thread's turns (:class:`LoopTurns`); None off any loop
         :ptype loop: asyncio.AbstractEventLoop | None
-        :return: the keys as tuples, as entity keys, and their enrollments (:meth:`CallerTransaction.enrollments`)
-        :rtype: tuple[list[tuple[Any, ...]], list[Any], list[tuple[BaseCollection, Any, dict[str, Any] | None]]]
+        :return: the keys as entity keys, and their enrollments (:meth:`CallerTransaction.enrollments`)
+        :rtype: tuple[list[Any], list[tuple[BaseCollection, Any, dict[str, Any] | None]]]
         """
         turns = LoopTurns(loop)
-        named = list(stepped(zip(*arrow_python_columns(keys, list(self.schema.pk_columns), turns), strict=True), turns))
-        entity_keys = [key if len(key) > 1 else key[0] for key in stepped(named, turns)]
-        return named, entity_keys, CallerTransaction.enrollments(self, entity_keys, [None] * len(entity_keys), turns)
+        entity_keys = self._arrow_entity_keys(keys, turns)
+        return entity_keys, CallerTransaction.enrollments(self, entity_keys, [None] * len(entity_keys), turns)
+
+    def _arrow_key_tuples(self, keys: Any, loop: asyncio.AbstractEventLoop | None = None) -> list[tuple[Any, ...]]:
+        """:meth:`delete_arrow`'s keys as :meth:`delete_rows` takes them, each a tuple in key order, read a slice at a
+        time: only for its fallback (no Arrow door, or a collection whose messages carry each row's columns), which
+        deletes from Python keys. Blocking: run it on a thread.
+
+        :param keys: the keys, a column for each of the table's key columns
+        :ptype keys: pyarrow.Table
+        :param loop: the caller's event loop, handed the thread's turns (:class:`LoopTurns`); None off any loop
+        :ptype loop: asyncio.AbstractEventLoop | None
+        :return: the keys
+        :rtype: list[tuple[Any, ...]]
+        """
+        turns = LoopTurns(loop)
+        values = arrow_python_columns(keys, list(self.schema.pk_columns), turns)
+        return list(stepped(zip(*values, strict=True), turns))
+
+    async def _delete_marker_keys(self, keys: Any) -> Any:
+        """the keys :meth:`delete_arrow` records for its table's delta file (:meth:`CallerTransaction.record_deletes`):
+        the key columns as Arrow, which the file's markers cast to the rail's types (``TableDelta.deletes``), never a
+        tuple a key. Each column must cast exactly as a Python key's value is typed there: its own rail type, text from
+        text, an integer from an integer. A key column the markers spell from Python alone (an instant, a ``NUMERIC``
+        as text: ``arrow_reply._rail_value``'s ISO and ``str`` spellings, which no Arrow cast makes) takes the keys as
+        tuples, today's, on a thread; so does nothing for a table that keeps no delta files, which records nothing.
+
+        :param keys: the keys, a column for each of the table's key columns
+        :ptype keys: pyarrow.Table
+        :return: the key columns as Arrow, or each key a tuple in key order
+        :rtype: pyarrow.Table | list[tuple[Any, ...]]
+        """
+        key_columns = list(self.schema.pk_columns)
+        named = keys.select(key_columns)
+        if not self.writes_delta_files:
+            return named
+        rail = rail_arrow_types([self.schema.column(name) for name in key_columns])
+        if all(_casts_as_python(named.schema.field(name).type, rail[name]) for name in key_columns):
+            return named
+        return await asyncio.to_thread(self._arrow_key_tuples, keys, asyncio.get_running_loop())
 
     async def _delete_rows_returning(
         self,
@@ -6235,6 +6309,26 @@ def _text_vector_width(text: str) -> int | None:
     except ValueError:  # json.JSONDecodeError is a ValueError: text that is not a vector
         decoded = None
     return None if decoded is None else len(decoded)
+
+
+def _casts_as_python(given: Any, rail: Any) -> bool:
+    """whether a delete marker's key column of Arrow type ``given`` is cast to its rail type ``rail`` exactly as a
+    Python value of it is typed there (``delta_files._marker_table``): the rail's type itself, text from text (``str``
+    of it either way), an integer from an integer.
+
+    :param given: the key column's type, as the caller's table holds it
+    :ptype given: pyarrow.DataType
+    :param rail: the column's type as the rail answers it (:func:`rail_arrow_types`)
+    :ptype rail: pyarrow.DataType
+    :return: whether
+    :rtype: bool
+    """
+    textual = pa.types.is_string(given) or pa.types.is_large_string(given)
+    return bool(
+        given == rail
+        or (textual and pa.types.is_string(rail))
+        or (pa.types.is_integer(given) and pa.types.is_integer(rail))
+    )
 
 
 def _shares_a_key(keys: Sequence[Any], turns: LoopTurns | None) -> bool:
