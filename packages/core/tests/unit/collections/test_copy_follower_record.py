@@ -27,6 +27,7 @@ from packages.core.tests.unit.collections.record_world import (  # noqa: E402
     TALLIES,
     RecordWorld,
     bucket,
+    clear_lookups,
     probes,
     stamp,
 )
@@ -236,5 +237,50 @@ async def test_record_probes_are_counted_for_the_recorded_table_alone(_volume: P
         held = world.version()
         assert ("S00", 1) not in held.rows[RESULTS]
         assert held.rows[TALLIES][("S00", 1)] == (5, stamp(1))
+    finally:
+        world.close()
+
+
+async def test_a_handed_back_clear_leading_none_of_the_passs_keys_never_replaces_a_higher_entry(_volume: Path) -> None:
+    """Flips if a pass hands back a clear whose prefix leads none of the keys it merged (a commit clearing ``S01`` and
+    upserting a key of ``S00``) and its record row, stamped below the entry the record holds for the same bucket, depth
+    and prefix, replaces that entry; or if judging it costs other than one keyed lookup of the record. The clear's
+    rows are gone either way; the upsert beside it lands."""
+    world = await RecordWorld(_volume).started()
+    try:
+        world.clear(RESULTS, "S01", minute=5, logical=20)
+        await world.caught_up()
+        assert world.version().record == [(bucket(5), 1, "S01", 0, stamp(5, 20))]
+
+        lookups = clear_lookups(RESULTS)
+        world.clear_beside(RESULTS, "S01", [("S00", 2, 42)], minute=5, logical=12)
+        await world.caught_up()
+
+        after = world.version()
+        assert after.record == [(bucket(5), 1, "S01", 0, stamp(5, 20))], "a lower clear replaced the higher entry"
+        assert after.rows[RESULTS][("S00", 2)] == (42, stamp(5, 12))
+        assert not [key for key in after.rows[RESULTS] if key[0] == "S01"]
+        assert clear_lookups(RESULTS) - lookups == 1
+        assert world.l3.statements == 0
+    finally:
+        world.close()
+
+
+async def test_a_handed_back_clear_leading_none_of_the_passs_keys_above_the_held_entry_is_recorded(
+    _volume: Path,
+) -> None:
+    """Flips if a clear leading none of the pass's keys, stamped above the entry the record holds for the same bucket,
+    depth and prefix, is dropped instead of recorded; or if its judging costs other than one keyed lookup."""
+    world = await RecordWorld(_volume).started()
+    try:
+        world.clear(RESULTS, "S01", minute=5, logical=20)
+        await world.caught_up()
+
+        lookups = clear_lookups(RESULTS)
+        world.clear_beside(RESULTS, "S01", [("S00", 2, 42)], minute=5, logical=30)
+        await world.caught_up()
+
+        assert world.version().record == [(bucket(5), 1, "S01", 0, stamp(5, 30))]
+        assert clear_lookups(RESULTS) - lookups == 1
     finally:
         world.close()

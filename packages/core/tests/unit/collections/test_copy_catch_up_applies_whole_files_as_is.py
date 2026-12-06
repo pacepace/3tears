@@ -465,7 +465,7 @@ def _merged(volume: Path, named: list[tuple[str, str]], flags: list[bool]) -> di
     pairs = pa.table(
         {"__epoch": [epoch for epoch, _ in _HEARD], "__at": pa.array([at for _, at in _HEARD], pa.int64())}
     )
-    wait, rows, _, _, _, _, _, _ = copy_key_work.merged_answer(
+    wait, rows, _, _, _, _, _, _, _ = copy_key_work.merged_answer(
         copy_key_work.merged_job(
             "results",
             _ROW_KEY,

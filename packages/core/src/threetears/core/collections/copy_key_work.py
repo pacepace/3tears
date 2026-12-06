@@ -55,6 +55,7 @@ __all__ = [
     "RECORD_DEPTH",
     "PlainRecord",
     "RecordSpec",
+    "record_above",
     "record_fill",
     "record_floors",
     "record_probes",
@@ -1126,7 +1127,7 @@ def _merged_of(
     record: RecordSpec | None = None,
     recorded: Any = None,
 ) -> tuple[
-    tuple[str, str, str, str] | None, Any, Any, Any, tuple[tuple[str, int, tuple[str, ...]], ...], int, Any, Any
+    tuple[str, str, str, str] | None, Any, Any, Any, tuple[tuple[str, int, tuple[str, ...]], ...], int, Any, Any, Any
 ]:
     """a pass's rows of one table that opts in to delta files: the rows the copy holds, each epoch's file read off the
     volume in turn (the one before let go first) and applied to the keys heard at it
@@ -1150,7 +1151,9 @@ def _merged_of(
     pass applied is turned away as one below this pass's own. And a record row this pass would hand back that is not
     above the entry the record already holds for its depth and key is left out (:func:`_above_recorded`): the apply
     replaces a record row by its key, so a later change's lower stamp would otherwise replace a higher one in its
-    minute.
+    minute. A clear the pass applies whose prefix leads none of the keys merged was never probed by that read: its
+    record row is handed back apart, unjudged (:func:`_unprobed`), for the follower to judge by one keyed lookup of its
+    own record key (2026-12-05).
 
     :param table: the table
     :ptype table: str
@@ -1179,10 +1182,12 @@ def _merged_of(
     :return: what the table waits for instead (the file, its epoch, why, and the error) or None; the rows that exist
         after the change and each one's key's position, ascending; per key, whether it is read from L3 instead; the
         keys so read by why (their count and the files named); how many changes were applied; per key, whether a
-        copy-only drop removed it (None on a wait); the record's rows (None for none kept, or on a wait)
+        copy-only drop removed it (None on a wait); the record's rows judged against the record (None for none kept,
+        or on a wait); the record's rows of clears leading none of the keys merged, not yet judged (None for none, or
+        on a wait)
     :rtype: tuple[tuple[str, str, str, str] | None, pyarrow.Table | None, numpy.ndarray | None,
         numpy.ndarray | None, tuple[tuple[str, int, tuple[str, ...]], ...], int, numpy.ndarray | None,
-        pyarrow.Table | None]
+        pyarrow.Table | None, pyarrow.Table | None]
     """
     order, positions, bounds, no_epoch = plan
     count = keys.num_rows
@@ -1233,19 +1238,19 @@ def _merged_of(
         if file is None or file[0] != name:
             file = None  # the file before is let go first: one file's Arrow held at a time
             if root is None:
-                return (name, epoch, "file_missing", ""), None, None, None, (), 0, None, None
+                return (name, epoch, "file_missing", ""), None, None, None, (), 0, None, None, None
             try:
                 file = (name, read_delta_table(Path(root) / name, table=table))
             except FileNotFoundError:
                 # NOSILENT: answered as the wait it is; the serving process counts it and logs it at WARNING
-                return (name, epoch, "file_missing", ""), None, None, None, (), 0, None, None
+                return (name, epoch, "file_missing", ""), None, None, None, (), 0, None, None, None
             except DeltaFileUnreadableError as exc:
                 # NOSILENT: answered as the wait it is, with the error; the serving process logs it at WARNING
-                return (name, epoch, "file_unreadable", str(exc)), None, None, None, (), 0, None, None
+                return (name, epoch, "file_unreadable", str(exc)), None, None, None, (), 0, None, None, None
         # the record named the key at this epoch and its file holds no change of it, nor clears a prefix of it: never
         # guessed, and never read from L3 (decision 29): the writer is asked to recreate it from the record
         if len(rows.apply(file[1], mine)):
-            return (name, epoch, "key_not_in_file", ""), None, None, None, (), 0, None, None
+            return (name, epoch, "key_not_in_file", ""), None, None, None, (), 0, None, None, None
         done[mine] = True
     file = None
     merged, at_of = rows.rows()
@@ -1255,19 +1260,33 @@ def _merged_of(
     fell_back = tuple((why, keys_read, tuple(sorted(files))) for why, (keys_read, files) in sorted(fallbacks.items()))
     # a key read from L3 or applied as it is was never merged here: its flag is the files' word on no key of it
     dropped = rows.dropped() & ~from_l3 & ~skipped
-    kept = None
+    kept = unjudged = None
     if record is not None:
         applied_entries = rows.recorded()
         if applied_entries.num_rows:
-            kept = record_rows(
+            kept, unjudged = _unprobed(
                 record,
-                applied_entries.select([*key, PREFIX_WIDTH]),
-                applied_entries.column(RECORD_STAMP),
-                applied_entries.column(RECORD_COPY_ONLY),
+                record_rows(
+                    record,
+                    applied_entries.select([*key, PREFIX_WIDTH]),
+                    applied_entries.column(RECORD_STAMP),
+                    applied_entries.column(RECORD_COPY_ONLY),
+                ),
+                keys if excluded is None else keys.filter(pa.array(~skipped)),
             )
-            if entries is not None:
+            if kept is not None and entries is not None:
                 kept = _above_recorded(record, kept, entries)
-    return None, merged, np.asarray(at_of, dtype=np.int64), from_l3, fell_back, rows.applied, dropped, kept
+    return (
+        None,
+        merged,
+        np.asarray(at_of, dtype=np.int64),
+        from_l3,
+        fell_back,
+        rows.applied,
+        dropped,
+        kept,
+        unjudged,
+    )
 
 
 #: the range rule's per-key marks (:func:`as_is_routed_of`): no earlier epoch names the key; an earlier epoch naming
@@ -1566,6 +1585,7 @@ def merged_job(
     int,
     bytes,
     bytes,
+    bytes,
 ]:
     """:func:`_merged_of`: the worker's job. The files are read here, off the volume, as the merge needs them; the keys
     ``excluded`` flags (:func:`as_is_job`'s) are neither merged nor answered.
@@ -1597,13 +1617,14 @@ def merged_job(
         empty for none
     :ptype recorded: bytes
     :return: the wait or None; the rows, IPC; their positions, int64 bytes; the keys read from L3, bool bytes; the
-        fallbacks; the changes applied; the keys a copy-only drop removed, bool bytes; the record's rows, IPC, empty
-        for none (each empty on a wait)
+        fallbacks; the changes applied; the keys a copy-only drop removed, bool bytes; the record's rows judged, IPC,
+        empty for none; the record's rows of clears leading none of the keys merged, unjudged, IPC, empty for none
+        (each empty on a wait)
     :rtype: tuple[tuple[str, str, str, str] | None, bytes, bytes, bytes,
-        tuple[tuple[str, int, tuple[str, ...]], ...], int, bytes, bytes]
+        tuple[tuple[str, int, tuple[str, ...]], ...], int, bytes, bytes, bytes]
     """
     _one_cpu()
-    wait, rows, at, from_l3, fell_back, applied, dropped, kept = _merged_of(
+    wait, rows, at, from_l3, fell_back, applied, dropped, kept, unjudged = _merged_of(
         table,
         key,
         instants,
@@ -1618,9 +1639,18 @@ def merged_job(
         from_ipc(recorded) if recorded else None,
     )
     if wait is not None:
-        return wait, b"", b"", b"", (), 0, b"", b""
-    recorded = b"" if kept is None else ipc_bytes(kept)
-    return None, ipc_bytes(rows), at.tobytes(), _flags(from_l3), fell_back, applied, _flags(dropped), recorded
+        return wait, b"", b"", b"", (), 0, b"", b"", b""
+    return (
+        None,
+        ipc_bytes(rows),
+        at.tobytes(),
+        _flags(from_l3),
+        fell_back,
+        applied,
+        _flags(dropped),
+        b"" if kept is None else ipc_bytes(kept),
+        b"" if unjudged is None else ipc_bytes(unjudged),
+    )
 
 
 def merged_answer(
@@ -1633,9 +1663,10 @@ def merged_answer(
         int,
         bytes,
         bytes,
+        bytes,
     ],
 ) -> tuple[
-    tuple[str, str, str, str] | None, Any, Any, Any, tuple[tuple[str, int, tuple[str, ...]], ...], int, Any, Any
+    tuple[str, str, str, str] | None, Any, Any, Any, tuple[tuple[str, int, tuple[str, ...]], ...], int, Any, Any, Any
 ]:
     """:func:`merged_job`'s answer read back.
 
@@ -1644,11 +1675,20 @@ def merged_answer(
     :return: as :func:`_merged_of`
     :rtype: tuple
     """
-    wait, rows, at, from_l3, fell_back, applied, dropped, recorded = answer
+    wait, rows, at, from_l3, fell_back, applied, dropped, recorded, unjudged = answer
     if wait is not None:
-        return wait, None, None, None, (), 0, None, None
-    kept = from_ipc(recorded) if recorded else None
-    return None, from_ipc(rows), _positions(at), _bools(from_l3), fell_back, applied, _bools(dropped), kept
+        return wait, None, None, None, (), 0, None, None, None
+    return (
+        None,
+        from_ipc(rows),
+        _positions(at),
+        _bools(from_l3),
+        fell_back,
+        applied,
+        _bools(dropped),
+        from_ipc(recorded) if recorded else None,
+        from_ipc(unjudged) if unjudged else None,
+    )
 
 
 def stage_cut(key: Sequence[str], keys: Any, pairs: Any, staged: Any, left_out: Any) -> tuple[Any, Any, Any]:
@@ -2576,15 +2616,32 @@ def record_floors(spec: RecordSpec, keys: pa.Table, entries: pa.Table) -> Any:
 
 def _above_recorded(spec: RecordSpec, page: pa.Table, entries: pa.Table) -> pa.Table | None:
     """the record rows of ``page`` above what the record holds already for their depth and key (``entries``, read for
-    the pass's keys): a row whose bar (:func:`_record_bars`) is at or below the newest held bar of its depth and key is
-    left out. None for none left.
+    the pass's keys): :func:`record_above` by ``spec``'s columns and key."""
+    return record_above(spec.schema, spec.key, page, entries)
+
+
+def record_above(schema: pa.Schema, key: Sequence[str], page: pa.Table, entries: pa.Table) -> pa.Table | None:
+    """the record rows of ``page`` above what the record holds already for their depth and key (``entries``, record
+    rows read for them): a row whose bar (:func:`_record_bars`) is at or below the newest held bar of its depth and key
+    is left out. None for none left.
 
     **Why** (2026-12-05): the apply replaces a record row by its key (bucket, depth, the table's key), so a later
     change's entry with a lower stamp in the same minute replaced the higher one, and a late upsert between the two
     came back. An entry not above the record's adds nothing in any bucket: a higher one is in its minute or a later one,
     so it outlives the lower. In Arrow, one hash join of the page and the entries.
+
+    :param schema: the record's columns
+    :ptype schema: pa.Schema
+    :param key: the table's key columns
+    :ptype key: Sequence[str]
+    :param page: the record rows judged
+    :ptype page: pa.Table
+    :param entries: the record's rows held for them
+    :ptype entries: pa.Table
+    :return: the rows of ``page`` above the held ones, in ``page``'s order; None for none
+    :rtype: pa.Table | None
     """
-    named = [RECORD_DEPTH, *spec.key]
+    named = [RECORD_DEPTH, *key]
     held = (
         pa.Table.from_arrays(
             [*(entries.column(column) for column in named), _record_bars(entries)], names=[*named, _RECORD_BAR]
@@ -2600,4 +2657,43 @@ def _above_recorded(spec: RecordSpec, page: pa.Table, entries: pa.Table) -> pa.T
     if not kept.num_rows:
         return None
     order = pc.sort_indices(kept.column(_RECORD_AT))
-    return kept.take(order).select(spec.schema.names).cast(spec.schema)
+    return kept.take(order).select(schema.names).cast(schema)
+
+
+def _unprobed(spec: RecordSpec, page: pa.Table, keys: pa.Table) -> tuple[pa.Table | None, pa.Table | None]:
+    """``page``'s record rows split by whether the pass's record read probed their depth and key: the rows whose depth
+    and key are among ``keys``' probes (:func:`record_probes`, one rule), and those whose are not. Only a clear can be
+    among the second: a key's own delete is of a key merged, and a reset (depth 0) is probed whenever a key is. Each
+    None for none.
+
+    **Why** (2026-12-05): the record read finds the entries reaching the pass's keys, so a clear the pass applies whose
+    prefix leads none of them (a commit clearing one state and writing another's rows) was never compared, and its row
+    could replace a higher-stamped entry of its bucket, depth and prefix. The rows split here are judged by one keyed
+    lookup of their own record keys (``shared_copy.record_version_above``), only when there are any. In Arrow, one
+    hash join of the page and the probes.
+
+    :param spec: the record
+    :ptype spec: RecordSpec
+    :param page: the record rows the pass hands back
+    :ptype page: pa.Table
+    :param keys: the keys the pass merged (their key columns, as text)
+    :ptype keys: pa.Table
+    :return: the rows probed, the rows not probed
+    :rtype: tuple[pa.Table | None, pa.Table | None]
+    """
+    named = [RECORD_DEPTH, *spec.key]
+    probed = record_probes(
+        spec.schema, spec.key, keys, np.zeros(1, dtype=np.int64), spec.instants, dict(spec.canonical)
+    ).select(named)
+    found = (
+        page.append_column(_RECORD_AT, pa.array(np.arange(page.num_rows, dtype=np.int64)))
+        .join(probed, keys=named, join_type="left semi", use_threads=False)
+        .column(_RECORD_AT)
+    )
+    met = np.zeros(page.num_rows, dtype=bool)
+    met[np.asarray(found.to_numpy(), dtype=np.int64)] = True
+    if met.all():
+        return page, None
+    if not met.any():
+        return None, page
+    return page.filter(pa.array(met)), page.filter(pa.array(~met))

@@ -55,16 +55,25 @@ hand back that is not above what the record already holds for its depth and key,
 longer replaces a higher one in its minute. The probes are counted as `copy_follower_record_probes_total{table}`. A
 table not in `records=` reads nothing more and behaves as before.
 
+A clear the pass applies whose prefix leads none of the keys it merged is not among the entries that read finds, so the
+merge hands its record row back apart, and the follower judges it by one keyed lookup of its own record key (bucket,
+depth, prefix: only its own minute's part, in a query worker), writing it only when it is above what the record holds.
+Only a pass handing back such a clear asks for that lookup; its rows are counted as
+`copy_follower_record_clear_lookups_total{table}`.
+
 Not yet: a pass applied wholly as it is skips the merge and so neither reads nor writes the record (only a copy whose
-rows hold no row epoch applies files as they are); a clear whose prefix leads no key of the pass is still written
-without the compare.
+rows hold no row epoch applies files as they are).
 
 **Added:** `HeldDeltaRows.seed`, `NO_FLOOR` in `threetears.core.collections.delta_files`; `record_probes` and
 `record_floors` in `threetears.core.collections.copy_key_work`; `record_version_entries` in
 `threetears.core.collections.shared_copy`; `CopyQueries.record_entries`; `CopyReads.record_of_keys` and
-`QueriedReads.record_of_keys`; `KeyedCounts.probes`.
+`QueriedReads.record_of_keys`; `KeyedCounts.probes`; `record_above` in `threetears.core.collections.copy_key_work`;
+`record_version_above` in `threetears.core.collections.shared_copy`; `CopyQueries.record_above`;
+`CopyReads.record_above` and `QueriedReads.record_above`.
 
 **Changed:** `copy_key_work.merged_job` takes the record's entries read for the pass (`recorded`, IPC; empty for none).
+Its answer, and `merged_answer`'s, gains a ninth element: the record rows of clears leading none of the keys merged,
+not yet judged (IPC, empty for none; None once read back).
 
 ### core: a reset's lost delta file is rebuilt with its clear and its commit's own rows
 

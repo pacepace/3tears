@@ -230,13 +230,27 @@ class RecordWorld:
         self.log.keyed(table, keys, self._saved(delta), epoch)
         self.lock.commit(*{f"state:{s}" for s, _ in keys})
 
-    def clear(self, table: str, state: str, minute: int) -> None:
-        """a key-prefix delete of one state's rows, its clear stamped at ``minute``."""
-        epoch = stamp(minute)
+    def clear(self, table: str, state: str, minute: int, logical: int = 0) -> None:
+        """a key-prefix delete of one state's rows, its clear stamped at ``minute`` (and ``logical``)."""
+        epoch = stamp(minute, logical)
         delta = self._delta(table)
         delta.clears([{"state": state}], epoch=epoch)
         self.log.cleared(table, [{"state": state}], self._saved(delta), epoch)
         self.lock.commit(f"state:{state}")
+
+    def clear_beside(
+        self, table: str, state: str, rows: Sequence[tuple[str, int, int]], minute: int, logical: int = 0
+    ) -> None:
+        """one commit clearing ``state``'s rows and upserting ``rows`` (state, geo_id, votes) of other states, the clear
+        and every row stamped at ``minute`` (and ``logical``); its record names the rows' keys, so a pass hears those
+        keys alone and none under the cleared state."""
+        epoch = stamp(minute, logical)
+        delta = self._delta(table)
+        delta.clears([{"state": state}], epoch=epoch)
+        delta.rows([{"state": s, "geo_id": g, "votes": v, EPOCH_COLUMN: epoch} for s, g, v in rows], list(WRITTEN))
+        self.log.keyed(table, [(s, g) for s, g, _ in rows], self._saved(delta), epoch)
+        for scope in sorted({f"state:{state}", *(f"state:{s}" for s, _, _ in rows)}):
+            self.lock.commit(scope)
 
     async def caught_up(self) -> None:
         """passes until the copy is current with the writer's every commit."""
@@ -310,3 +324,8 @@ class Version:
 def probes(table: str) -> float:
     """``copy_follower_record_probes_total`` of ``table`` so far."""
     return REGISTRY.get_sample_value("copy_follower_record_probes_total", {"table": table}) or 0.0
+
+
+def clear_lookups(table: str) -> float:
+    """``copy_follower_record_clear_lookups_total`` of ``table`` so far."""
+    return REGISTRY.get_sample_value("copy_follower_record_clear_lookups_total", {"table": table}) or 0.0

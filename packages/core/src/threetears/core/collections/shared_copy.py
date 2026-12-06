@@ -225,6 +225,7 @@ from threetears.core.collections.copy_key_work import (
     RECORD_BUCKET,
     RECORD_DEPTH,
     RecordSpec,
+    record_above,
     record_fill,
     record_probes,
     record_rows,
@@ -306,6 +307,7 @@ __all__ = [
     "keyed_version_rows",
     "part_files_page",
     "part_runs_job",
+    "record_version_above",
     "record_version_entries",
     "recorded_rule",
     "ruled_schema",
@@ -1547,6 +1549,53 @@ def record_version_entries(
     probes = record_probes(schema, rule.key[2:], keys, buckets, instants, canonical)
     read = keyed_version_rows(root, version, rule, probes, files=files)
     return KeyedRows(read.rows, read.absent, replace(read.counts, probes=probes.num_rows))
+
+
+def record_version_above(
+    root: Path | str,
+    version: str,
+    record: str,
+    rows: pa.Table,
+    *,
+    files: Mapping[str, VersionFile] | None = None,
+) -> KeyedRows:
+    """the rows of ``rows`` (a record's own rows, as ``copy_key_work.record_rows`` makes them) above what the record
+    holds in ``version`` for their bucket, depth and key (``copy_key_work.record_above``): each looked up by its own
+    record key, so only in its own minute bucket's part, by the copy's keyed read (:func:`keyed_version_rows`).
+    Blocking and CPU: in a query worker (``copy_queries``), the version leased.
+
+    **Why** (2026-12-05): a clear a pass applies whose prefix leads none of the pass's keys is never among the entries
+    :func:`record_version_entries` finds for those keys, so the merge hands its row back unjudged
+    (``copy_key_work._unprobed``). The apply replaces a record row by its key, so the only row it could replace is
+    the one of its own bucket, depth and key: one exact search a row, never a bucket read whole or another bucket.
+
+    :param root: the store's directory
+    :ptype root: Path | str
+    :param version: the version, leased by the caller
+    :ptype version: str
+    :param record: the record table
+    :ptype record: str
+    :param rows: the record rows judged
+    :ptype rows: pa.Table
+    :param files: the version's files when the caller has read them; None reads them
+    :ptype files: Mapping[str, VersionFile] | None
+    :return: the rows kept (the record's columns; empty for none), the held rows' keys not found, what the read cost
+        (one probe a row; none when the record holds no part)
+    :rtype: KeyedRows
+    :raises LookupError: when the record holds parts and records no rule for them
+    """
+    files = version_files(root, version) if files is None else files
+    none = pa.table({})
+    if not rows.num_rows or not _parts_of(files, record):
+        return KeyedRows(rows, none, KeyedCounts(0, 0, 0))
+    rule = recorded_rule(files, record)
+    _, schema = _keyed_table(root, version, rule, files)
+    probes = rows.select(list(rule.key)).cast(pa.schema([schema.field(name) for name in rule.key]))
+    read = keyed_version_rows(root, version, rule, probes, files=files)
+    kept = record_above(schema, rule.key[2:], rows.cast(schema), read.rows)
+    return KeyedRows(
+        schema.empty_table() if kept is None else kept, read.absent, replace(read.counts, probes=probes.num_rows)
+    )
 
 
 #: the SQL type ``record_version_entries``' ``spelled`` names an instant key column by

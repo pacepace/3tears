@@ -656,7 +656,7 @@ def test_the_merge_job_hands_back_the_record_rows_of_what_it_applied(tmp_path: P
             )
         )
 
-    wait, rows, _, _, _, applied, _, kept = merged(_RECORD.plain())
+    wait, rows, _, _, _, applied, _, kept, _ = merged(_RECORD.plain())
     assert wait is None and rows.num_rows == 0 and applied == 2
     assert [tuple(row.values()) for row in kept.to_pylist()] == [(_MINUTE_A, 2, "VA", 1, stamp, False)]
     assert from_ipc(ipc_bytes(kept)).schema == _RECORD.schema
@@ -693,7 +693,7 @@ async def test_the_merge_job_takes_its_record_through_a_worker_process(tmp_path:
         )
     finally:
         await workers.close()
-    wait, rows, _, _, _, applied, _, kept = merged_answer(answer)
+    wait, rows, _, _, _, applied, _, kept, _ = merged_answer(answer)
     assert wait is None and rows.num_rows == 0 and applied == 1
     assert [tuple(row.values()) for row in kept.to_pylist()] == [(_MINUTE_A, 2, "VA", 1, stamp, False)]
     assert kept.schema == _RECORD.schema
@@ -736,7 +736,7 @@ def _merge_pass(
     epochs = [f"a:{at + 1}" for at in range(len(files))]
     heard = [(epoch, at) for epoch, (_, reach) in zip(epochs, files, strict=True) for at in reach]
     pairs = pa.table({"__epoch": [e for e, _ in heard], "__at": pa.array([at for _, at in heard], pa.int64())})
-    wait, rows, _, _, _, _, _, kept = merged_answer(
+    wait, rows, _, _, _, _, _, kept, _ = merged_answer(
         merged_job(
             "results",
             _KEY,

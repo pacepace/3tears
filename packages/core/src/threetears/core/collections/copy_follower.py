@@ -408,6 +408,16 @@ _RECORD_PROBES = counter(
     label_names=("table",),
 )
 
+#: the record rows a copy looked up by their own record key to judge a clear its pass applied whose prefix leads none of
+#: the pass's keys (``CopyFollower._judged``), by table: one keyed search of one minute bucket's part a clear. Zero for a
+#: pass handing back no such clear
+_RECORD_CLEAR_LOOKUPS = counter(
+    "copy_follower_record_clear_lookups_total",
+    description="record rows a copy follower looked up by their own key to judge a clear leading none of its pass's "
+    "keys, by table; each a keyed search of one minute bucket's part",
+    label_names=("table",),
+)
+
 #: waits for a delta file, by table and why: ``file_missing`` (the record names a file the volume does not hold, or no
 #: volume is mounted) or ``file_unreadable`` (it holds one under the name that is not the table's delta file:
 #: truncated, garbage, another format, a damaged zstd buffer, another table's or write's), ``file_unconfirmed`` (a
@@ -8107,7 +8117,7 @@ class CopyFollower:
         backend = self._backend
         spec = backend.record_spec(table.name) if isinstance(backend, _StagesRecords) else None
         recorded = await self._recorded(table, spec, merging)
-        wait, rows, at, from_l3, fell_back, applied, dropped, kept = merged_answer(
+        wait, rows, at, from_l3, fell_back, applied, dropped, kept, unjudged = merged_answer(
             await self._workers.run(
                 merged_job,
                 table.name,
@@ -8145,7 +8155,7 @@ class CopyFollower:
             applied=applied + sum(rows for _, _, rows in as_is),
             as_is=as_is,
             dropped=dropped if dropped is not None and dropped.any() else None,
-            record=kept,
+            record=await self._judged(table, spec, kept, unjudged),
             newest=newest,
         )
 
@@ -8247,6 +8257,39 @@ class CopyFollower:
         if not entries.num_rows:
             return b""
         return await asyncio.to_thread(ipc_bytes, entries)
+
+    async def _judged(self, table: FollowedTable, spec: RecordSpec | None, kept: Any, unjudged: Any) -> Any:
+        """the record rows a pass stages: ``kept`` (judged by the merge against the entries read for the pass's keys)
+        and those of ``unjudged`` (clears leading none of the merged keys) above what the record holds for their own
+        bucket, depth and key, read by key in a query worker (``CopyReads.record_above``), counted
+        (:data:`_RECORD_CLEAR_LOOKUPS`). A pass handing back no such clear asks no worker.
+
+        Why (2026-12-05): the apply replaces a record row by its key, so a clear stamped below the entry its bucket
+        holds for the same prefix replaced it, and an upsert between the two could come back later. The record read
+        before the merge found it only for a clear leading one of the pass's keys.
+
+        :param table: the table
+        :ptype table: FollowedTable
+        :param spec: its record; None for none
+        :ptype spec: RecordSpec | None
+        :param kept: the merge's judged record rows; None for none
+        :ptype kept: pyarrow.Table | None
+        :param unjudged: the merge's record rows of clears leading none of the merged keys; None for none
+        :ptype unjudged: pyarrow.Table | None
+        :return: the record rows to stage; None for none
+        :rtype: pyarrow.Table | None
+        """
+        if spec is None or unjudged is None or not unjudged.num_rows:
+            return kept
+        above, counts = await self._copy.record_above(spec, unjudged)
+        if counts.probes:
+            _RECORD_CLEAR_LOOKUPS.labels(table=table.name).inc(counts.probes)
+        if not above.num_rows:
+            return kept
+        if kept is None:
+            return above
+        # both the record's columns: the chunks put side by side, no row copied
+        return pa.concat_tables([kept, above.cast(kept.schema)])
 
     async def _held_arrow(self, table: FollowedTable, keys: Any) -> Any:
         """the rows the copy holds of some keys, typed as the L3 rail answers them: a keyed lookup of the copy, never

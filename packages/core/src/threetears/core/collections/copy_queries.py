@@ -88,6 +88,7 @@ from threetears.core.collections.shared_copy import (
     keyed_refusal,
     keyed_version_prefix_rows,
     keyed_version_rows,
+    record_version_above,
     record_version_entries,
     recorded_rule,
 )
@@ -347,6 +348,8 @@ class _Lookup:
     :ivar record: ``table`` is a record of recent deletes and the keys are its table's (``key``):
         ``shared_copy.record_version_entries`` finds the entries reaching them, ``casts`` naming the key columns held
         in one spelling
+    :ivar above: ``table`` is a record of recent deletes and the keys are rows of its own:
+        ``shared_copy.record_version_above`` answers those above what it holds for their bucket, depth and key
     """
 
     root: str
@@ -354,6 +357,7 @@ class _Lookup:
     key: tuple[str, ...]
     casts: tuple[tuple[str, str], ...]
     record: bool = False
+    above: bool = False
 
 
 def _connected(context: JobContext, threads: int, prepare: Callable[[Any], object] | None) -> Any:
@@ -467,6 +471,9 @@ def _lookup_in_worker(context: JobContext, lookup: _Lookup, version: str) -> tup
         raise ValueError("a copy lookup is handed its keys")
     keys = context.tables.tables[_KEYS]
     casts = dict(lookup.casts)
+    if lookup.above:
+        judged = record_version_above(lookup.root, version, lookup.table, keys)
+        return _write_answer(context, _batches(judged.rows)), judged.counts
     if lookup.record:
         found = record_version_entries(lookup.root, version, lookup.table, keys, spelled=casts)
         return _write_answer(context, _batches(found.rows)), found.counts
@@ -1330,6 +1337,25 @@ class CopyQueries:
         )
         query = _Query(sql=None, declared=None, binds=(), prepare=None, lookup=lookup)
         return await self._answer(query, {_KEYS: named}, None, None, reader, True)
+
+    async def record_above(self, record: str, rows: pa.Table, *, reader: bool = True) -> QueryAnswer:
+        """the rows of ``rows`` (the record's own rows) above what a record of recent deletes holds for their bucket,
+        depth and key, in the version current now, in a query worker: each looked up by its own record key, in its own
+        minute bucket's part alone (``shared_copy.record_version_above``). :attr:`QueryAnswer.counts` says what the
+        read cost, one probe a row.
+
+        :param record: the record table
+        :ptype record: str
+        :param rows: the record rows judged, every column of the record
+        :ptype rows: pa.Table
+        :param reader: as :meth:`run`
+        :ptype reader: bool
+        :return: the rows kept, the record's columns; the caller closes it
+        :rtype: QueryAnswer
+        """
+        lookup = _Lookup(root=str(self._store.root), table=record, key=(), casts=(), above=True)
+        query = _Query(sql=None, declared=None, binds=(), prepare=None, lookup=lookup)
+        return await self._answer(query, {_KEYS: rows}, None, None, reader, True)
 
     async def close(self) -> None:
         """shut the workers down, waiting for them.

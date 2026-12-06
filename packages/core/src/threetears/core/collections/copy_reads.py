@@ -117,6 +117,11 @@ class CopyReads(Protocol):
         text), and what the read cost; for ``spec`` None (a table the copy keeps no record of) nothing, nothing read."""
         ...
 
+    async def record_above(self, spec: RecordSpec, rows: Any) -> tuple[Any, KeyedCounts]:
+        """the rows of ``rows`` (the record's own rows) above what the record holds for their bucket, depth and key,
+        each looked up by its own record key, and what the read cost."""
+        ...
+
     async def run_job(
         self,
         job: Callable[[Any, Sequence[Any]], Any],
@@ -439,6 +444,30 @@ class QueriedReads:
         found, counts = answer.table, answer.counts
         await answer.aclose()
         return found, KeyedCounts(0, 0, 0) if counts is None else counts
+
+    async def record_above(self, spec: RecordSpec, rows: Any) -> tuple[Any, KeyedCounts]:
+        """the rows of ``rows`` (a table's record rows, as ``copy_key_work.record_rows`` makes them) above what its
+        record of recent deletes holds for their bucket, depth and key, read by key in a query worker
+        (``CopyQueries.record_above``): each row's own record key, in its own minute bucket alone. For no rows nothing
+        is read and no worker asked.
+
+        Why (2026-12-05): a clear a pass applied whose prefix leads none of the pass's keys is not among the entries
+        :meth:`record_of_keys` reads for them, so its row could replace a higher one of its bucket; the only row it
+        can replace is the one of its own record key, so one keyed search a row judges it.
+
+        :param spec: the table's record
+        :ptype spec: RecordSpec
+        :param rows: the record rows judged
+        :ptype rows: pa.Table
+        :return: the rows kept (the record's columns; empty for none), what the read cost
+        :rtype: tuple[pa.Table, KeyedCounts]
+        """
+        if not rows.num_rows:
+            return rows, KeyedCounts(0, 0, 0)
+        answer = await self._queries.record_above(spec.name, rows)
+        kept, counts = answer.table, answer.counts
+        await answer.aclose()
+        return kept, KeyedCounts(0, 0, 0) if counts is None else counts
 
     async def run_job(
         self,
