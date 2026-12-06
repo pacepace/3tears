@@ -38,6 +38,7 @@ from sqlalchemy import BigInteger, Column as SaColumn, MetaData, String, Table
 from threetears.core.testing.l1_tables import L1_EVICTION_INFO, TEST_L1_TABLE
 
 pa = pytest.importorskip("pyarrow")
+pc = pytest.importorskip("pyarrow.compute")
 duckdb = pytest.importorskip("duckdb")
 
 import threetears.core as core  # noqa: E402
@@ -3519,3 +3520,171 @@ async def test_a_follower_stopped_while_it_writes_a_checkpoint_is_freed_by_refer
     shared.publish("v2", {"t": pa.table({"a": [1]})})
     shared.settle()
     assert "v1" not in shared.versions(), "the stopped follower's mapped version is still mapped"
+
+
+# --- keys a write in progress holds are parked, not taken again until the held scopes change (2026-12-06) -------------
+
+
+def _held_takes(monkeypatch: pytest.MonkeyPatch, state: str) -> list[int]:
+    """per take of the table's keys heard (``taken_of``, wherever the pass runs it here), how many keys of ``state``
+    it was handed: the keys a pass took again."""
+    return _here(
+        monkeypatch,
+        "taken_of",
+        lambda key, scope, files, heard, *rest: pc.sum(pc.equal(heard.column("state"), state)).as_py() or 0,
+    )
+
+
+async def _held_world(monkeypatch: pytest.MonkeyPatch) -> tuple[_Scopes, _L3, _Log, Any, CopyFollower, list[int]]:
+    """a scoped copy current at VA and IL's first rows; then a long write holds IL, and its rows land part way."""
+    lock = _Scopes()
+    l3, log, backend, follower = _scoped_world(lock)
+    l3.put(_rows("VA", 5) + _rows("IL", 5))
+    log.commit([("VA", i) for i in range(5)] + [("IL", i) for i in range(5)])
+    await follower.warm()
+    assert await follower.catch_up()
+    takes = _held_takes(monkeypatch, "IL")
+    lock.held = frozenset({"state:IL"})
+    l3.put([("IL", 0, 50), ("IL", 9, 50)])
+    log.commit([("IL", 0), ("IL", 9)])
+    return lock, l3, log, backend, follower, takes
+
+
+async def test_keys_a_write_holds_are_taken_once_while_it_lasts_and_other_scopes_keep_flowing(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Flips if every pass while a write holds a scope takes that scope's keys again and puts them back: a 2 h 40 min
+    load re-took 136.7M keys that way, 2,813 s of the follower (2026-12-06), and one table held 1,703,327 of them. The
+    held keys are parked after one take; twenty passes take them zero times more, while VA's commits apply; on the
+    write's commit they apply once, and the copy equals L3."""
+    lock, l3, log, backend, follower, takes = await _held_world(monkeypatch)
+    assert await follower.catch_up()
+    assert takes == [2], f"the first pass takes the held keys once: {takes}"
+    for at in range(20):
+        l3.put([("VA", at, 100 + at)])
+        log.commit([("VA", at)])
+        lock.commit("state:VA")
+        assert await follower.catch_up()
+        assert _of(backend, "VA") == _l3_of(l3, "VA"), "a scope no write holds stopped flowing"
+    assert sum(takes[1:]) == 0, f"passes took the held keys again while the write lasted: {takes}"
+    assert follower.status().pending == {_TABLE: 2}, "the held keys were lost"
+    lock.commit("state:IL")
+    lock.held = None
+    assert await follower.catch_up()
+    assert _copy(backend) == l3.held()
+    assert follower.status().pending == {}
+    assert sum(takes[1:]) == 2, f"the held keys apply once, on the write's end: {takes}"
+
+
+async def test_keys_parked_behind_an_abandoned_write_apply_as_l3_holds_them() -> None:
+    """Flips if a write abandoned (its scope released with no commit) leaves its parked keys parked, or applies them
+    as anything but what L3 holds: they are taken on the next pass, and the copy equals L3."""
+    lock = _Scopes()
+    l3, log, backend, follower = _scoped_world(lock)
+    l3.put(_rows("VA", 5) + _rows("IL", 5))
+    log.commit([("VA", i) for i in range(5)] + [("IL", i) for i in range(5)])
+    await follower.warm()
+    assert await follower.catch_up()
+    lock.held = frozenset({"state:IL"})
+    l3.put([("IL", 0, 50)])
+    log.commit([("IL", 0)])
+    for _ in range(3):
+        assert await follower.catch_up()
+    assert follower.status().pending == {_TABLE: 1}
+    # abandoned: L3 holds the row as before the write, and the scope is released with no epoch moved
+    l3.put([("IL", 0, 1)])
+    lock.held = None
+    assert await follower.catch_up()
+    assert follower.status().pending == {}
+    assert _copy(backend) == l3.held()
+
+
+async def test_keys_parked_across_two_writes_back_to_back_on_one_scope_apply_once_after_the_second(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Flips if keys parked behind one write are lost, taken again, or applied while a second write holds the same
+    scope straight after: they stay parked through both, the second write's keys join them, and all apply once when
+    the second ends."""
+    lock, l3, log, backend, follower, takes = await _held_world(monkeypatch)
+    assert await follower.catch_up()
+    assert takes == [2]
+    # the first write commits and a second takes IL at once: no pass sees IL free
+    lock.commit("state:IL")
+    l3.put([("IL", 1, 70)])
+    log.commit([("IL", 1)])
+    for _ in range(5):
+        assert await follower.catch_up()
+    assert takes == [2, 1], f"only the second write's new key is taken, once: {takes}"
+    assert _of(backend, "IL") != _l3_of(l3, "IL"), "a held scope was applied"
+    assert follower.status().pending == {_TABLE: 3}
+    lock.commit("state:IL")
+    lock.held = None
+    assert await follower.catch_up()
+    assert _copy(backend) == l3.held()
+    assert takes == [2, 1, 3], f"every parked key applies once: {takes}"
+
+
+async def test_a_key_whose_row_is_of_a_held_scope_is_parked_and_taken_once_more_at_the_writes_end(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Flips if a key whose scope only its row names (a table keyed without its state) is taken again every pass while
+    a write holds that scope: each take looks its row up again only to put the key back. It is parked after one take;
+    ten passes of another state's commits take it zero times more and apply; at the write's end it is taken once and
+    read from L3 once."""
+    lock = _Scopes()
+    l3, log = _L3(), _Log()
+    backend = _backend()
+    backend.initialize(_metadata())
+    registry = CollectionRegistry()
+    registry.follow_generation(_TABLE)
+    published = PublishedCopy(backend)
+    follower = CopyFollower(
+        registry,
+        [FollowedTable(name=_TABLE, key=("geo_id",), columns=_COLUMNS, scope=("state", "state:"))],
+        published,
+        l3,
+        settled=lock.settled,
+        generation=log.current,
+        changes=log,
+        page_size=50,
+        stamp_table="scope_epochs",
+        drift_workers=_WORKERS,
+        queries=published.queries,
+    )
+    follower.register()
+    l3.put([("VA", 1, 1), ("VA", 2, 1), ("IL", 11, 1), ("IL", 12, 1)])
+    await follower.warm()
+    assert await follower.catch_up()
+
+    def commit(*geo_ids: int) -> None:
+        log.count += 1
+        token = f"inc:{log.count}"
+        log.records[token] = EpochChange(table=_TABLE, token=token, rows=[ChangedRow(ids=[str(g)]) for g in geo_ids])
+
+    takes = _here(
+        monkeypatch,
+        "taken_of",
+        lambda key, scope, files, heard, *rest: pc.sum(pc.equal(heard.column("geo_id"), "11")).as_py() or 0,
+    )
+    lock.held = frozenset({"state:IL"})
+    l3.put([("IL", 11, 9)])
+    commit(11)
+    assert await follower.catch_up()
+    assert takes == [1], f"the first pass takes the held key once: {takes}"
+    l3.rows_read = 0
+    for at in range(10):
+        l3.put([("VA", 1, 100 + at)])
+        commit(1)
+        lock.commit("state:VA")
+        assert await follower.catch_up()
+        assert _of(backend, "VA") == _l3_of(l3, "VA"), "a scope no write holds stopped flowing"
+    assert sum(takes[1:]) == 0, f"passes took the held key again while the write lasted: {takes}"
+    assert follower.status().pending == {_TABLE: 1}, "the held key was lost"
+    assert l3.rows_read == 10, "only the other state's changed row is read, once a pass"
+    lock.commit("state:IL")
+    lock.held = None
+    assert await follower.catch_up()
+    assert _copy(backend) == l3.held()
+    assert follower.status().pending == {}
+    assert sum(takes[1:]) == 1, f"the held key is taken once more, at the write's end: {takes}"
+    assert l3.rows_read == 11, "the held key's row is read from L3 exactly once"

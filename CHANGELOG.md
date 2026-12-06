@@ -9,6 +9,17 @@ packages (bumped in lock-step).
 This patch line (0.96.x) takes new public API by the project owner's standing decision for the line, which is why the
 API-growth version check is red on it.
 
+### core: keys a write in progress holds are parked, not taken again every pass
+
+**Fixed:** while a write held a scope, every pass of a copy follower took that scope's keys heard, found the scope
+held, and put them back, pass after pass until the write ended. On a load from empty (2026-12-06) one table held
+1,703,327 such keys, passes took 136.7M keys in all, and the follower spent 2,813 s on it. Now the keys a pass puts back
+for a write's scopes are parked as one batch: no pass takes them again while the write holds every scope they were
+parked under, and the pass bound does not count them meanwhile. The write's commit or abandon moves the stamp, which
+starts a pass that takes them, so each is read and applied once. They stay heard keys at their epochs (the status's
+`pending` counts them): nothing is timed, capped or forgotten. A pass that also held scopes back for the bound, or put
+back a key heard past its stamp, parks nothing, as before. No API change. Consumers: nothing to do.
+
 ### core: every pool worker reports its own memory, by bucket, once a minute
 
 **Added:** `threetears.core.process_memory`. A daemon thread in each process samples its resident memory every 5 s
