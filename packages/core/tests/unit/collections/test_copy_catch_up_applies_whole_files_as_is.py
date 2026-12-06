@@ -591,7 +591,7 @@ def test_the_range_rule_is_off_unless_asked_and_a_copy_holding_no_epoch_never_me
         ranges=ranges,
         keep_newer=True,
     )
-    assert (flags.tolist(), len(found), tuple(routes)) == ([True, True], 1, (0, 0, 0))
+    assert (flags.tolist(), len(found), tuple(routes)) == ([True, True], 1, (0, 0, 0, 0))
 
 
 def test_the_range_rule_adds_no_read_and_works_a_range_out_once_a_file_over_its_rows(
