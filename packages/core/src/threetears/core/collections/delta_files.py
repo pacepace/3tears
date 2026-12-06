@@ -248,8 +248,9 @@ _COPY_ONLY_METADATA: Final = b"threetears.delta.copy_only_prefixes"
 #: sends no statement, so it takes its commit's highest row epoch (``s_max``; a load's row constant), covering exactly
 #: its commit's rows at or below it (owner's ruling, 2026-12-05). A prefix a run delete cleared after a reset in the same
 #: write is named beside the empty prefix with its own, newer stamp (:meth:`TableDelta.clears`). Absent from a file
-#: whose writer stamped not every clear (every file written before 2026-12-05; a recreated or confirmed file; an
-#: operator's ``TRUNCATE``, which L3 records no stamp for): a reader then orders its clears by the file, as before.
+#: whose writer stamped not every clear (every file written before 2026-12-05; a recreated or confirmed file whose
+#: rebuild could not read a stamp exactly; an operator's ``TRUNCATE``, which L3 records no stamp for): a reader then
+#: orders its clears by the file, as before.
 #:
 #: Why (the owner's ruling of 2026-12-04; design "readers keep the row with the newer row epoch", 2026-12-05): a reader
 #: comparing row epochs needs each clear's, or a late file's older row lands under a clear L3 already hid it with. The
@@ -261,8 +262,10 @@ _PREFIX_EPOCHS_METADATA: Final = b"threetears.delta.prefix_epochs"
 #: table's ``epoch`` column (the epoch of the gone version L3 appended, :meth:`TableDelta.deletes`) and whose every
 #: prefix is stamped (:data:`_PREFIX_EPOCHS_METADATA`). Absent: a marker's epoch and a prefix's stamp are not known,
 #: and a reader falls back to the file's order for them, for good (owner's ruling, 2026-12-05). Written only for a
-#: table whose writer draws each write's epoch (``row_versions``, :attr:`TableDelta.stamps`); never on a file the
-#: writer recreated or confirmed from L3, whose markers and clears are read back without the epoch they had
+#: table whose writer draws each write's epoch (``row_versions``, :attr:`TableDelta.stamps`). A file the writer
+#: recreated or confirmed from L3 carries it only when the rebuild knew every stamp exactly (owner's ruling,
+#: 2026-12-05): every row read back carries its epoch, and it holds no delete marker (the keyed read answers live rows
+#: alone, so a gone version's epoch is not read) and no clear but a reset's whose marker row was read
 _STAMPED_METADATA: Final = b"threetears.delta.stamped"
 #: the file's schema metadata: the format's version
 _FORMAT_METADATA: Final = b"threetears.delta.format"
@@ -586,8 +589,9 @@ class TableDelta:
         :attr:`prefix_scopes` is beside :attr:`prefixes`; empty while none is named
     :ivar stamps: the table's writer draws each write's row epoch (``row_versions``), so every delete marker and clear
         of its file can carry the epoch L3 holds for it, and the file says so when every one does
-        (:attr:`stamped`, :data:`_STAMPED_METADATA`). False for any other delta, a recreated or confirmed one among
-        them: its file never claims stamps
+        (:attr:`stamped`, :data:`_STAMPED_METADATA`). False for any other delta. A delta rebuilt from L3 stamps when
+        its table's writer does (``delta_recreate``), and its file claims stamps only when every marker and clear it
+        holds was given one (2026-12-05)
     :ivar prefix_epochs: beside :attr:`prefixes`, one a prefix, the row epoch of its clear (a run marker's or a reset
         marker's), or None where none was named (:data:`_PREFIX_EPOCHS_METADATA`)
     :ivar copy_prefix_epochs: beside :attr:`copy_prefixes`, one a prefix, the copy-only clears' stamp, their commit's
@@ -986,8 +990,11 @@ class TableDelta:
             scope_column=self.scope_column,
             copy_prefixes=self.copy_prefixes,
             copy_prefix_scopes=self.copy_prefix_scopes,
-            # a file read back from L3 never claims stamps, whatever the delta holds (_STAMPED_METADATA)
-            prefix_epochs=self.stamped_epochs() if not confirmed and recreated_at is None else None,
+            # WHY (2026-12-05, owner's ruling "files rebuilt from L3 are written with their stamps"): a file read back
+            # from L3 is stamped exactly as an original is, when its delta says every marker and clear carries its
+            # stamp (stamped); the rebuild builds its delta stamping only where it knows each one exactly
+            # (delta_recreate), so a recreated or confirmed file claims none it cannot vouch for
+            prefix_epochs=self.stamped_epochs(),
         )
 
     def stamped_epochs(self) -> tuple[int, ...] | None:

@@ -231,10 +231,12 @@ from threetears.core.collections.noted_keys import NotedKeysPage, NotedKeysReade
 from threetears.core.collections.owed_holds import OwedHold
 from threetears.core.collections.schema_backed import rail_arrow_types, sql_cast
 from threetears.core.collections.volume_fulls import current_full_manifest
-from threetears.core.ddl.row_epoch import epoch_wall_ms
-from threetears.core.keyed import KeyBatch, read_keyed_arrow
+from threetears.core.ddl.row_epoch import EPOCH_COLUMN, epoch_wall_ms
+from threetears.core.ddl.run_markers import TABLE_RESET_SCOPE
+from threetears.core.keyed import Fragment, KeyBatch, Sort, keyset_page, read_keyed_arrow
 from threetears.core.keyset import keyset_arrow_pages
 from threetears.core.sql_fragments import quote_identifier
+from threetears.interfaces.keyed.keys import versioned_table
 
 import numpy as np
 import pyarrow as pa
@@ -1079,7 +1081,7 @@ class DeltaRecreator:
         if isinstance(keys, str):
             # notes_unavailable: the table carries no row epoch, so no range read can name its rows
             return self._not_rebuilt(table, request, RecreateOutcome.NO_BRACKET, f"range read: {keys}")
-        delta = TableDelta(name=table.name, types=rail_arrow_types(table.columns), key=tuple(table.key))
+        delta = _rebuilt_delta(table)
         read = await self._keys_from_l3(table, delta, keys)
         # always partial (module docstring, "Past the log"): what L3 still holds in the bracket may lack a key the
         # commit wrote, so a keys reader treats the table's keys as unknown, never as the commit's
@@ -1675,14 +1677,15 @@ class DeltaRecreator:
 
         **A later run delete in the same transaction** (a prefix the original file names beside the empty one, kept
         only with its own newer stamp, ``TableDelta.clears``) is not named by the record (a reset names no prefix,
-        ``check_whole_reach``) and is not rebuilt: a file read back from L3 claims no stamps, so a reader reads that
-        entry as one more prefix inside the whole table's clear, which removes nothing more. Its effect is in the rows:
-        the bracket's gone versions of the run come back as delete markers. The owed path does the same.
+        ``check_whole_reach``) and is not rebuilt. Its effect is in the rows: every version the run hid lies in the
+        bracket (the run's stamp is inside it), so its key comes back as a delete marker, which carries no stamp, and
+        the rebuilt file then claims none (:meth:`_reset_lost`). The owed path does the same.
 
-        **The clear's stamp**: none. A file read back from L3 never claims stamps (``TableDelta.table``), so a reader
-        orders the rebuilt clear by the files, as before. Which stamp would be right is the reset marker's own; a
-        record carries only the transaction's ``s_min``, which is below the reset's when the transaction wrote another
-        table first, and a clear stamped there would keep held rows the reset hid.
+        **The clear's stamp** (2026-12-05, owner's rulings "a rebuilt reset's stamp is read from its marker row" and
+        "files rebuilt from L3 are written with their stamps"): the reset marker's own, read by key
+        (:meth:`_reset_stamp`), never the record's ``s_min``, which is the whole transaction's lowest stamp and below
+        the reset's when the transaction wrote another table first: a clear stamped there would keep held rows the
+        reset hid.
 
         :param table: the table
         :ptype table: FollowedTable
@@ -1747,9 +1750,10 @@ class DeltaRecreator:
             if request.named:
                 return self._not_rebuilt(table, request, RecreateOutcome.NO_BRACKET, f"a reset: {said}")
             return await self._recover(table, request, f"{why}; a reset: {said}")
-        delta = TableDelta(name=table.name, types=rail_arrow_types(table.columns), key=tuple(table.key))
-        # the whole table's clear first, as the original file named it (a reset names no other prefix)
-        delta.clears_table()
+        delta = _rebuilt_delta(table)
+        # the whole table's clear first, as the original file named it (a reset names no other prefix), stamped with
+        # the reset marker's epoch when its one row is read (None leaves the file unstamped: the readers' fallback)
+        delta.clears_table(epoch=await self._reset_stamp(table, record) if delta.stamps else None)
         read = await self._keys_from_l3(table, delta, reach.keys)
         written = await asyncio.to_thread(
             write_delta_file,
@@ -1777,10 +1781,69 @@ class DeltaRecreator:
                     "keys": read,
                     "entries": delta.entries,
                     "partial": reach.partial,
+                    "stamped": delta.stamped,
                 }
             },
         )
         return RecreateOutcome.RECREATED
+
+    async def _reset_stamp(self, table: FollowedTable, record: EpochChange) -> int | None:
+        """the stamp of the reset a reset's record names: its own reset marker's epoch, read from L3 by the run-marker
+        table's key, or None when it cannot be told exactly.
+
+        WHY (2026-12-05, owner's ruling "a rebuilt reset's stamp is read from its marker row, not carried in the
+        record"): ``reset_table`` writes the marker at the reset's epoch, the very stamp the original file's clear
+        carries; it is in L3 already, so no record field and no message crossing to the hub is needed. The record's
+        ``s_min`` is not it: that is the transaction's lowest stamp, below the reset's when it wrote another table
+        first.
+
+        **The read's key**: ``(table_name, scope, prefix, epoch)``, the first three bound (the table, the reset scope
+        chr(30), the empty prefix) and ``epoch`` a range ``[s_min, s_max]``, the commit's own stamps, which hold the
+        reset's (it is drawn in the transaction). One statement, asking two rows to tell whether a second lies in the
+        range; it answers one, the commit's marker. Two answered (another transaction's reset of the table stamped
+        inside the commit's span, or a second reset in the same transaction) cannot say which is the clear's: None,
+        never a guess. None answered: quiet-time cleanup removed it (``quiet_cleanup._clear_resets`` keeps only the
+        newest reset marker below the floor F, so this marker goes once a newer reset of the table is also below F,
+        that is once the commit's record is older than the oldest the change log holds); or the record names no
+        bracket, or the table is not versioned.
+
+        :param table: the table
+        :ptype table: FollowedTable
+        :param record: the reset's record
+        :ptype record: EpochChange
+        :return: the reset marker's epoch, or None
+        :rtype: int | None
+        """
+        versioned = versioned_table(table.name, l3=True)
+        if versioned is None or versioned.resets is None or record.s_min is None or record.s_max is None:
+            return None
+        schema = table.name.rsplit(".", 1)[0] + "." if "." in table.name else ""
+        page = await keyset_page(
+            self._l3,
+            schema + versioned.resets,
+            columns=(EPOCH_COLUMN,),
+            by={"table_name": versioned.name, "scope": TABLE_RESET_SCOPE, "prefix": ""},
+            order=[Sort(EPOCH_COLUMN, cast="bigint")],
+            limit=1,
+            where=[
+                Fragment(f't."{EPOCH_COLUMN}" >= $1', (record.s_min,)),
+                Fragment(f't."{EPOCH_COLUMN}" <= $1', (record.s_max,)),
+            ],
+        )
+        if len(page.rows) != 1 or page.next_cursor is not None:
+            log.warning(
+                "a reset's rebuilt file is written unstamped: its reset marker could not be told by key in the "
+                "commit's bracket",
+                extra={
+                    "extra_data": {
+                        "table": table.name,
+                        "epoch": record.token,
+                        "markers": len(page.rows) + (page.next_cursor is not None),
+                    }
+                },
+            )
+            return None
+        return int(page.rows[0][EPOCH_COLUMN])
 
     async def _bracket_whole(self, s_min: int) -> bool:
         """whether quiet-time cleanup can have removed nothing stamped at or above ``s_min``: its floor F (the oldest
@@ -1865,11 +1928,15 @@ class DeltaRecreator:
         """
         types = rail_arrow_types(table.columns)
         every = [column.name for column in table.columns]
-        delta = TableDelta(name=table.name, types=types, key=tuple(table.key))
+        delta = _rebuilt_delta(table)
         prefixes = [dict(prefix) for prefix in prefixes]
         dropped = [dict(prefix) for prefix in copy_prefixes]
         if prefixes:
-            # cleared before its rows, as the original file cleared them (decision 23)
+            # cleared before its rows, as the original file cleared them (decision 23). Unstamped (2026-12-05): a
+            # load's or a run delete's clear carries its run markers' epoch, which the record does not name, and a
+            # reach prefix rebuilt as a clear had none in the original; so the file claims no stamps (the readers'
+            # fallback, file order). The copy-only drops come only beside such prefixes (_check_copy_prefixes), so
+            # their exact stamp, the record's s_max, would change nothing and is not given
             delta.clears(prefixes)
         if dropped:
             # the copy's own drops, after its rows, as the original file named them
@@ -1947,7 +2014,10 @@ class DeltaRecreator:
         held = pa.concat_arrays(found) if found else pa.array([], pa.string())
         gone = keys.filter(pc.invert(pc.is_in(joined_key_texts(keys, table.key), value_set=held)))
         if gone.num_rows:
-            # a key L3 no longer holds: a delete marker, its values typed as the column binds them
+            # a key L3 no longer holds: a delete marker, its values typed as the column binds them. With no epoch
+            # (2026-12-05): the keyed read answers each key's newest LIVE version, so the version that hid it (a gone
+            # marker, a run marker, a reset) and its stamp are never read, and a marker given a guessed stamp is worse
+            # than none; the file then claims no stamps (TableDelta.stamped), the readers' fallback
             delta.deletes(
                 pa.table(
                     {
@@ -1957,6 +2027,30 @@ class DeltaRecreator:
                 )
             )
         return int(keys.num_rows)
+
+
+def _rebuilt_delta(table: FollowedTable) -> TableDelta:
+    """an empty delta for a file rebuilt from L3, stamping (:attr:`TableDelta.stamps`) exactly when the table's own
+    writer does: a versioned table (``row_versions``), whose writer draws every write's epoch.
+
+    WHY (2026-12-05, owner's ruling "files rebuilt from L3 are written with their stamps"): a rebuilt file that claimed
+    no stamps sent every reader to the file-order fallback, under which a late rebuilt clear removed held rows newer
+    than it. Each row read back from a versioned table carries its own epoch; a clear or a delete is given its stamp
+    only where the rebuild reads it exactly (a reset's marker row, :meth:`DeltaRecreator._reset_stamp`), and any left
+    without one keeps the whole file unstamped (:attr:`TableDelta.stamped`), so no file claims a stamp it guessed. A
+    copy that holds no ``epoch`` column gets an unstamped file, as an original's would be.
+
+    :param table: the table
+    :ptype table: FollowedTable
+    :return: the delta
+    :rtype: TableDelta
+    """
+    return TableDelta(
+        name=table.name,
+        types=rail_arrow_types(table.columns),
+        key=tuple(table.key),
+        stamps=versioned_table(table.name, l3=True) is not None,
+    )
 
 
 async def _bracket_keys(notes: NotedKeysReader, table: FollowedTable, s_min: int, s_max: int) -> Any:

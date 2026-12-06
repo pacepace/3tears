@@ -11,7 +11,8 @@ The contract this pins:
   the file says every marker and clear is stamped (``threetears.delta.stamped``);
 - the format stays 4 and a file of either kind reads exactly as before through today's reader: an unstamped file
   answers no stamps, and a stamped file applies as its unstamped twin does;
-- a file the writer recreated or confirmed from L3, or one with any delete or clear unstamped, never claims stamps;
+- a file with any delete or clear unstamped never claims stamps; a file the writer recreated or confirmed from L3
+  claims them exactly when its delta names every one (owner's ruling, 2026-12-05);
 - the bytes: none a row, about 20 a prefix.
 """
 
@@ -461,9 +462,9 @@ def _delta(*, stamps: bool, epochs: bool, markers: int = 2, prefixes: int = 1) -
 def test_a_file_whose_writer_does_not_stamp_or_left_one_delete_or_clear_unstamped_claims_no_stamps(
     tmp_path: Path,
 ) -> None:
-    """Flips if a file claims stamps it cannot vouch for: one of a writer that does not stamp (a recreated or
-    confirmed file's delta, built without ``stamps``), one with any clear or delete whose epoch was not named, or one
-    the writer confirmed or recreated from L3, whatever its delta holds."""
+    """Flips if a file claims stamps it cannot vouch for: one of a writer that does not stamp (a delta built without
+    ``stamps``), or one with any clear or delete whose epoch was not named; or if a file the writer confirmed or
+    recreated from L3 whose delta names every stamp claims none (owner's ruling, 2026-12-05)."""
     cases = {
         "unstamping": _delta(stamps=False, epochs=True),
         "unnamed": _delta(stamps=True, epochs=False),
@@ -478,7 +479,11 @@ def test_a_file_whose_writer_does_not_stamp_or_left_one_delete_or_clear_unstampe
     stamped = _delta(stamps=True, epochs=True)
     for write, how in (("confirmed", {"confirmed": True}), ("recreated", {"recreated_at": datetime.now(UTC)})):
         table = read_volume_file(tmp_path / write_delta_file(tmp_path, stamped, write, **how))
-        assert not file_stamped(table.schema.metadata), write
+        # owner's ruling 2026-12-05, "files rebuilt from L3 are written with their stamps": a rebuilt file whose delta
+        # knows every stamp is stamped as the original is (the rebuild gives a stamp only where it reads one exactly,
+        # test_delta_recreate_stamps); it used to claim none whatever its delta held
+        assert file_stamped(table.schema.metadata), write
+        assert _stamps(table) == [_AT + 100], write
     table = read_volume_file(tmp_path / write_delta_file(tmp_path, stamped, "original"))
     assert file_stamped(table.schema.metadata)
     assert _stamps(table) == [_AT + 100]
