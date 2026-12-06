@@ -1229,10 +1229,14 @@ class CallerTransaction:
         :rtype: int
         """
         epoch = next_epoch()
-        # the clock only rises in this process, so the first stamp is the lowest and the last the highest
+        # the clock only rises in this process, so its first stamp is the lowest it draws
         if self._s_min is None:
             self._s_min = epoch
-        self._s_max = epoch
+        # WHY the max (2026-12-05): a stamped write's rows the store read back (:meth:`_take_stamped_scopes`) can carry
+        # a stamp above this process's clock, a stamped table's epoch rising in place past it. Assigned, a draw after
+        # such a write lowered the transaction's highest stamp, so its scopes were touched, and its steps told, below a
+        # stamp it wrote
+        self._s_max = epoch if self._s_max is None else max(self._s_max, epoch)
         return epoch
 
     def before_commit(self, step: Callable[[Any, int], Awaitable[None]]) -> None:
