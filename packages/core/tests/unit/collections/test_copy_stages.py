@@ -23,6 +23,7 @@ from __future__ import annotations
 
 import asyncio
 import gc
+import math
 import os
 import sys
 import threading
@@ -45,6 +46,7 @@ from threetears.core.collections import CollectionRegistry  # noqa: E402
 from threetears.core.collections.complete_copy import Unsettled  # noqa: E402
 from threetears.core.collections.copy_checkpoint import CopyCheckpoints  # noqa: E402
 from threetears.core.collections.copy_follower import CopyFollower, FollowedTable, is_reload_stage  # noqa: E402
+from threetears.core.collections.copy_reads import QueriedReads  # noqa: E402
 from threetears.core.collections.epoch_change import ChangedRow, EpochChange, EpochWalk, walk_by_count  # noqa: E402
 from threetears.core.collections.schema_backed import BIGINT_TYPE, STRING_TYPE, Column  # noqa: E402
 from threetears.core.collections.copy_parts import PartRule  # noqa: E402
@@ -942,6 +944,73 @@ async def test_a_record_page_staged_beside_a_change_publishes_in_its_version_and
     assert plain.copy.record_spec(_TABLE) is None
     with pytest.raises(ValueError, match="no record"):
         await _staged(plain, plain.copy.stage_record, rows, _TABLE, page)
+
+
+def _minute_stamp(minute: int, at: int) -> int:
+    """an epoch in wall minute ``minute``, as a writer draws it: its wall milliseconds above the logical bits."""
+    return ((minute * 60_000 + at) << 15) + 1
+
+
+def _record_entries(shared: SharedCopy, minute: int, entries: Sequence[tuple[str | None, int | None, int]]) -> Any:
+    """record rows of ``entries`` (state, geo, depth) in ``minute``, stamped in order."""
+    prefixes = pa.table(
+        {
+            "state": pa.array([state for state, _, _ in entries], pa.string()),
+            "geo_id": pa.array([geo for _, geo, _ in entries], pa.int64()),
+            PREFIX_WIDTH: pa.array([depth for _, _, depth in entries], pa.int32()),
+        },
+        schema=prefix_table_schema([pa.field("state", pa.string()), pa.field("geo_id", pa.int64())]),
+    )
+    stamps = pa.array([_minute_stamp(minute, at) for at in range(len(entries))], pa.int64())
+    return shared.copy.backend.record_page(_TABLE, prefixes, stamps, pa.array([False] * len(entries)))
+
+
+async def test_the_record_read_for_a_passs_keys_probes_each_depth_in_each_bucket_and_reads_no_bucket_whole() -> None:
+    """Flips if the record of recent deletes read for a pass's keys (``QueriedReads.record_of_keys``) does not find
+    exactly the entries reaching them (a key's own delete, a clear of its state, a reset) in every minute bucket, or
+    costs more than 5 keys x (key width + 1) x buckets probes, each a keyed search: a bucket's part mapped, never read
+    whole (key values compared within the binary search's bound), and no part of the table itself. A record holding
+    no bucket yet probes nothing."""
+    shared = await SharedCopy([_FOLLOWED], records=(_TABLE,)).started()
+    backend = shared.copy.backend
+    reads = QueriedReads(shared.queries)
+    spec = shared.copy.record_spec(_TABLE)
+    assert spec is not None
+    keys = _keys(*(("VA", geo) for geo in range(1, 6)))
+    entries, counts = await reads.record_of_keys(spec, keys)
+    assert (entries.num_rows, counts.probes, counts.parts_mapped) == (0, 0, 0)
+    await backend.apply([ChangePage(ROWS, _TABLE, _rows(*(("VA", geo, 1) for geo in range(1_000))))])
+    minutes = [29_480_000 + at for at in range(4)]
+    filler = [("TX", geo, 2) for geo in range(1_000)]
+    reaching = [[("VA", 1, 2)], [("VA", None, 1)], [(None, None, 0)], [("VA", 9, 2), ("IL", None, 1)]]
+    for minute, mine in zip(minutes, reaching, strict=True):
+        await backend.apply([ChangePage(ROWS, spec.name, _record_entries(shared, minute, [*filler, *mine]))])
+    entries, counts = await reads.record_of_keys(spec, keys)
+    found = sorted((row["_3tears_depth"], row["state"], row["geo_id"]) for row in entries.to_pylist())
+    assert found == [(0, "", 0), (1, "VA", 0), (2, "VA", 1)]
+    width, buckets = len(_KEY), len(minutes)
+    # 5 full keys, 1 state, 1 reset a bucket: within 5 x (width + 1) a bucket
+    assert counts.probes == (5 + 1 + 1) * buckets <= 5 * (width + 1) * buckets
+    # one part a bucket mapped, the table's own never (the read is of the record's rule alone)
+    assert counts.parts_mapped == buckets
+    # key values compared: the binary search's bound, a probe of the record's key (bucket, depth and the table's key)
+    rows_a_bucket = len(filler) + 2
+    assert counts.compared <= counts.probes * (width + 2) * (math.ceil(math.log2(rows_a_bucket + 1)) + 1)
+    assert counts.taken == 3
+    assert (counts.sampled, counts.located, counts.entries) == (0, 0, 0)
+
+
+async def test_a_table_the_copy_keeps_no_record_of_reads_no_record_and_probes_nothing() -> None:
+    """Flips if the record read for a table the copy keeps no record of (``record_spec`` None) asks a query worker
+    anything or counts a probe: it behaves exactly as before the record, with no extra read."""
+    plain = await _copy()
+    reads = QueriedReads(plain.queries)
+    assert plain.copy.record_spec(_TABLE) is None
+    answered = plain.queries.status().answered
+    entries, counts = await reads.record_of_keys(plain.copy.record_spec(_TABLE), _keys(("VA", 1), ("VA", 2)))
+    assert entries.num_rows == 0
+    assert (counts.probes, counts.parts_mapped, counts.compared) == (0, 0, 0)
+    assert plain.queries.status().answered == answered
 
 
 async def test_a_listener_is_told_once_the_whole_settle_after_a_start_ends_with_no_change_after_it() -> None:

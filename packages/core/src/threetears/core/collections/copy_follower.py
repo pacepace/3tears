@@ -397,6 +397,16 @@ SLOW_DELTA_FILE_FALLBACK: Final = "copy_follower.delta_file_fallback"
 SLOW_PARTITION_L3_READ: Final = "copy_follower.partition_l3_read"
 
 
+#: the record keys a copy probed reading its record of recent deletes for a pass's keys, by table
+#: (``CopyFollower._recorded``): at most ``keys * (key width + 1)`` a minute bucket the record holds, each a keyed search
+#: of that bucket's part. Zero for a table the copy keeps no record of
+_RECORD_PROBES = counter(
+    "copy_follower_record_probes_total",
+    description="record keys a copy follower probed reading its record of recent deletes for a pass's keys, by table; "
+    "each a keyed search of one minute bucket's part",
+    label_names=("table",),
+)
+
 #: waits for a delta file, by table and why: ``file_missing`` (the record names a file the volume does not hold, or no
 #: volume is mounted) or ``file_unreadable`` (it holds one under the name that is not the table's delta file:
 #: truncated, garbage, another format, a damaged zstd buffer, another table's or write's), ``file_unconfirmed`` (a
@@ -7971,11 +7981,14 @@ class CopyFollower:
             )
         # the copy's rows of every other key (a local read, IO): a key read from L3 instead is held and left out at
         # the end
-        held = await self._held_arrow(table, take.keys if flags is None else take.keys.filter(pa.array(~flags)))
+        merging = take.keys if flags is None else take.keys.filter(pa.array(~flags))
+        held = await self._held_arrow(table, merging)
         keys_ipc, held_ipc, plan_bytes = await asyncio.to_thread(_merge_ipc, take.keys, held, plan)
-        # the table's record of recent deletes, for a backend keeping one of it: built where the merge runs
+        # the table's record of recent deletes, for a backend keeping one of it: read by key beside the held rows for
+        # the keys merged, and its new rows built where the merge runs
         backend = self._backend
         spec = backend.record_spec(table.name) if isinstance(backend, _StagesRecords) else None
+        recorded = await self._recorded(table, spec, merging)
         wait, rows, at, from_l3, fell_back, applied, dropped, kept = merged_answer(
             await self._workers.run(
                 merged_job,
@@ -7990,6 +8003,7 @@ class CopyFollower:
                 None if root is None else str(root),
                 b"" if flags is None else np.asarray(flags, dtype=bool).tobytes(),
                 spec,
+                recorded,
             )
         )
         if wait is not None:
@@ -8080,6 +8094,33 @@ class CopyFollower:
             blob = await asyncio.to_thread(_plan_ipc, pairs)
             order, positions, bounds, no_epoch = epoch_plan_answer(await self._workers.run(epoch_plan_job, blob, count))
         return _EpochPlan(order=order, positions=positions, bounds=bounds, no_epoch=no_epoch)
+
+    async def _recorded(self, table: FollowedTable, spec: RecordSpec | None, keys: Any) -> bytes:
+        """the entries of ``table``'s record of recent deletes reaching any of ``keys``, as the merge job takes them
+        (IPC; empty for none): read by key in a query worker (``CopyReads.record_of_keys``), its probes counted
+        (:data:`_RECORD_PROBES`). A table the copy keeps no record of (``spec`` None) reads nothing.
+
+        Why beside the held rows (2026-12-05): the merge seeds each key's floor from these entries, so a late upsert
+        below a delete or clear an earlier pass applied is turned away; the read is the held rows' kind, by key in a
+        query worker, its cost the keys' (``keys * (width + 1)`` probes a minute bucket), never the table's.
+
+        :param table: the table
+        :ptype table: FollowedTable
+        :param spec: its record; None for none
+        :ptype spec: RecordSpec | None
+        :param keys: the keys merged, key columns as text
+        :ptype keys: pyarrow.Table
+        :return: the entries, IPC; empty for none
+        :rtype: bytes
+        """
+        if spec is None:
+            return b""
+        entries, counts = await self._copy.record_of_keys(spec, keys)
+        if counts.probes:
+            _RECORD_PROBES.labels(table=table.name).inc(counts.probes)
+        if not entries.num_rows:
+            return b""
+        return await asyncio.to_thread(ipc_bytes, entries)
 
     async def _held_arrow(self, table: FollowedTable, keys: Any) -> Any:
         """the rows the copy holds of some keys, typed as the L3 rail answers them: a keyed lookup of the copy, never

@@ -226,6 +226,7 @@ from threetears.core.collections.copy_key_work import (
     RECORD_DEPTH,
     RecordSpec,
     record_fill,
+    record_probes,
     record_rows,
 )
 from threetears.core.collections.delta_keep import KeepNewestUnits
@@ -305,6 +306,7 @@ __all__ = [
     "keyed_version_rows",
     "part_files_page",
     "part_runs_job",
+    "record_version_entries",
     "recorded_rule",
     "ruled_schema",
 ]
@@ -1474,6 +1476,65 @@ def keyed_version_rows(
         packs=_index_of(files, rule.table) if rule.split else None,
         casts=casts,
     )
+
+
+def record_version_entries(
+    root: Path | str,
+    version: str,
+    record: str,
+    keys: pa.Table,
+    *,
+    spelled: Mapping[str, str] = EMPTY,
+    files: Mapping[str, VersionFile] | None = None,
+) -> KeyedRows:
+    """the entries of a record of recent deletes (``SharedCopyBackend.record_table``) in ``version`` that reach any of
+    ``keys`` (a table's keys): each key's own delete, a clear of each of its leading parts and a reset, in every minute
+    bucket the record holds, found by the copy's keyed read (:func:`keyed_version_rows`) of the exact record keys
+    ``copy_key_work.record_probes`` builds. Blocking and CPU: in a query worker (``copy_queries``), the version leased.
+
+    **The buckets are the version's own** (2026-12-05): the record's parts, one a minute bucket, named in the version's
+    manifest (``version_files``, read anyway for the read), never the volume listed. A record holding no part answers
+    nothing, reading nothing more and probing nothing.
+
+    **Cost.** ``keys * (width + 1)`` probes a bucket at most (fewer when keys share a leading part), each a binary
+    search in its bucket's part: a bucket's part is mapped, never read whole, and no part of the table itself is
+    touched. :attr:`KeyedCounts.probes` counts the probes.
+
+    :param root: the store's directory
+    :ptype root: Path | str
+    :param version: the version, leased by the caller
+    :ptype version: str
+    :param record: the record table
+    :ptype record: str
+    :param keys: the table's keys (its key columns, as text)
+    :ptype keys: pa.Table
+    :param spelled: the table's key columns the copy holds in one spelling: ``timestamptz`` for an instant, else the
+        column's SQL type (``RecordSpec``'s ``instants`` and ``canonical``)
+    :ptype spelled: Mapping[str, str]
+    :param files: the version's files when the caller has read them; None reads them
+    :ptype files: Mapping[str, VersionFile] | None
+    :return: the entries found (the record's rows), the probes not found, what the read cost
+    :rtype: KeyedRows
+    :raises LookupError: when the record holds parts and records no rule for them
+    """
+    files = version_files(root, version) if files is None else files
+    parts = _parts_of(files, record)
+    if not parts or not keys.num_rows:
+        none = pa.table({})
+        return KeyedRows(none, none, KeyedCounts(0, 0, 0))
+    rule = recorded_rule(files, record)
+    _, schema = _keyed_table(root, version, rule, files)
+    # a bucket's part is named by its minute's digits (part_name of an int64's text), read back as the value
+    buckets = np.array(sorted(int(scope) for scope in map(part_scope, parts) if scope is not None), dtype=np.int64)
+    instants = frozenset(column for column, kind in spelled.items() if kind == _INSTANT_CAST)
+    canonical = {column: kind for column, kind in spelled.items() if kind != _INSTANT_CAST}
+    probes = record_probes(schema, rule.key[2:], keys, buckets, instants, canonical)
+    read = keyed_version_rows(root, version, rule, probes, files=files)
+    return KeyedRows(read.rows, read.absent, replace(read.counts, probes=probes.num_rows))
+
+
+#: the SQL type ``record_version_entries``' ``spelled`` names an instant key column by
+_INSTANT_CAST: Final = "timestamptz"
 
 
 def _keyed_table(

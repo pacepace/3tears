@@ -102,6 +102,9 @@ class KeyedCounts:
         key's part is held (one at most); 0 otherwise
     :ivar entries: the locator entries taken answering a locator read (``shared_copy.KeyedRead``'s ``located``): one
         a value the copy holds, never a data row; 0 for every other read
+    :ivar probes: the record keys a read of a copy's record of recent deletes searched for
+        (``shared_copy.record_version_entries``: each pass key's depths in each bucket the record holds); 0 for every
+        other read
     """
 
     parts_mapped: int
@@ -110,6 +113,7 @@ class KeyedCounts:
     located: int = 0
     sampled: int = 0
     entries: int = 0
+    probes: int = 0
 
 
 class MisshapenTableError(PicklesWhole, ValueError):

@@ -33,7 +33,9 @@ import pyarrow as pa
 
 from threetears.core.arrow_keys import CANONICAL_CASTS
 from threetears.core.cache.duckdb_binds import KEYS
+from threetears.core.collections.copy_key_work import RecordSpec
 from threetears.core.collections.copy_queries import CopyQueries, CopyVersion
+from threetears.core.collections.keyed_parts import KeyedCounts
 from threetears.core.collections.schema_backed import rail_text
 from threetears.core.collections.volume_fulls import rows_fingerprint
 from threetears.core.frozen_state import frozen
@@ -108,6 +110,11 @@ class CopyReads(Protocol):
     async def rows_of_keys(self, table: FollowedTable, columns: Sequence[str], keys: Any, out: Sequence[str]) -> Any:
         """the rows of ``table`` the copy holds now whose ``columns`` (a leading part of its key, or all of it) hold
         one of ``keys`` (those columns as text, a row a key): ``out`` of them, each row once."""
+        ...
+
+    async def record_of_keys(self, spec: RecordSpec | None, keys: Any) -> tuple[Any, KeyedCounts]:
+        """the entries of a table's record of recent deletes reaching any of ``keys`` (the table's key columns as
+        text), and what the read cost; for ``spec`` None (a table the copy keeps no record of) nothing, nothing read."""
         ...
 
     async def run_job(
@@ -407,6 +414,31 @@ class QueriedReads:
         found = answer.table.select(list(out))
         await answer.aclose()
         return found
+
+    async def record_of_keys(self, spec: RecordSpec | None, keys: Any) -> tuple[Any, KeyedCounts]:
+        """the entries of a table's record of recent deletes (``shared_copy.SharedCopyBackend(records=)``) reaching any
+        of ``keys``, read by key in a query worker (``CopyQueries.record_entries``), and what the read cost (its
+        probes among it). For a table the copy keeps no record of (``spec`` None), and for no keys, nothing is read
+        and no worker asked.
+
+        Why (2026-12-05): the merge's in-pass floors forgot a delete or clear once its pass ended, so a late upsert of
+        the key in a later pass brought it back; the record keeps them for the window, read beside the held rows, by
+        the same keyed read, never a table part or a whole bucket.
+
+        :param spec: the table's record (``SharedCopyStages.record_spec``); None for none
+        :ptype spec: RecordSpec | None
+        :param keys: the pass's keys, the table's key columns as text
+        :ptype keys: pa.Table
+        :return: the entries (the record's rows; an empty table for none), what the read cost
+        :rtype: tuple[pa.Table, KeyedCounts]
+        """
+        if spec is None or not keys.num_rows:
+            return pa.table({}), KeyedCounts(0, 0, 0)
+        spelled = {**dict.fromkeys(spec.instants, "timestamptz"), **dict(spec.canonical)}
+        answer = await self._queries.record_entries(spec.name, keys, spec.key, spelled=spelled)
+        found, counts = answer.table, answer.counts
+        await answer.aclose()
+        return found, KeyedCounts(0, 0, 0) if counts is None else counts
 
     async def run_job(
         self,
