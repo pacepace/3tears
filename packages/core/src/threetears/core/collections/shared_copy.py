@@ -481,7 +481,7 @@ class AppliedTables:
     :ivar rows: each changed table's rows the change upserted (a key once, its last row)
     :ivar deleted: each changed table's keys the change deleted
     :ivar parts: each changed table's parts as the change leaves them, by name (held parts mapped, rewritten parts as
-        written); a part the change dropped is absent
+        written, mapped back from the result); a part the change dropped is absent
     :ivar reloaded: the tables a reload's publish replaced (:meth:`SharedCopyBackend.publish_reload`), whole or by
         scope: their parts are here, their reloaded rows are not in ``rows`` (only the changes applied over them)
     :ivar deleted_rows: each changed table's rows the change deleted and wrote not again, as the version held them
@@ -2053,7 +2053,15 @@ def _apply_table(
 ) -> _TableApplied:
     """one table's change, its parts written into the result; its parts as the change leaves them, the rows it deleted
     as they were held and the scopes it touched, for the hooks. ``locators`` names a table's locator in place of its
-    file's (a per-scope reload's, over the version's)."""
+    file's (a per-scope reload's, over the version's).
+
+    **Why** each part is kept as :meth:`_Result.write` maps it back, its private rows let go as it is written
+    (0.96.6): kept as built, every part the change rewrote was held privately in the apply worker until the hooks
+    finished, beside the same bytes in the store, so a change cost its written bytes twice. Measured in a reports load
+    (2026-12-06): the worker's private peak was ~430 MiB at its base, 1,096 MiB at the median and 1,698 MiB at most
+    with rows; late changes a median 1,289 MiB against 480 MiB written. Mapped, a part is the result slot's pages,
+    counted once; the slot is this job's own until it publishes, so nothing sweeps it while the hooks read it (a
+    failed job's slot unlinked under a map keeps its pages until the map is let go, as with every part mapped here)."""
     rule, schema = tables.rules[table], tables.schemas[table]
     key = rule.key
     held = _parts_of(files, table)
@@ -2090,10 +2098,12 @@ def _apply_table(
             cut, fresh_index = _packed_cut(rule, rows, tables)
         else:
             cut, fresh_index = _cut(rule, rows, (), tables.merging), _INDEX.empty_table()
-        for part, part_rows in cut.items():
-            after[part] = _in_key_order(part_rows, key)
-            result.write(table, part, after[part])
-        for part in sorted(set(held) - set(cut)):
+        cut_names, pending = tuple(cut), dict(cut)  # function-local: each part's rows until it is written
+        del cut
+        for part in cut_names:
+            # a part's private rows let go as it is written; the hooks see it mapped (:func:`_apply_table`'s why)
+            after[part] = result.write(table, part, _in_key_order(pending.pop(part), key))
+        for part in sorted(set(held) - set(cut_names)):
             result.drop(table, part)
         _write_index(result, packed, fresh_index)
         located_rows = rows if rule.locator is not None and rule.split else None
@@ -2135,16 +2145,17 @@ def _apply_table(
         if is_pack(part) and tables.packing(table) and rows.nbytes >= tables.pack_target + tables.pack_below:
             # a pack outgrown: cut again as it is rewritten anyway, its big scopes to parts of their own
             cut, cut_index = _packed_cut(rule, rows, tables)
-            for name, part_rows in cut.items():
-                after[name] = _in_key_order(part_rows, key)
-                result.write(table, name, after[name])
-            if part not in cut:
+            cut_names, pending = tuple(cut), dict(cut)
+            del cut
+            for name in cut_names:
+                after[name] = result.write(table, name, _in_key_order(pending.pop(name), key))
+            if part not in cut_names:
                 result.drop(table, part)
             repacked.append(part)
             recut.append(cut_index)
             continue
-        result.write(table, part, rows)
-        after[part] = rows
+        after[part] = result.write(table, part, rows)
+        del rows  # its private rows let go now, never beside the next part's
     if repacked or recut:
         kept = index.filter(pc.invert(pc.is_in(index[_INDEX_PACK], value_set=pa.array(repacked, pa.string()))))
         _write_index(result, packed, pa.concat_tables([kept, *recut]))

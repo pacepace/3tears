@@ -9,6 +9,16 @@ packages (bumped in lock-step).
 This patch line (0.96.x) takes new public API by the project owner's standing decision for the line, which is why the
 API-growth version check is red on it.
 
+### core: the copy's apply worker holds a rewritten part once, mapped, not twice
+
+**Fixed:** a change to the shared copy kept every part it rewrote as the apply worker's privately built rows until the
+settle hooks finished, beside the same bytes written into the store, so a change cost its written bytes twice. In a
+reports load (2026-12-06) the worker's private peak was ~430 MiB at its base, 1,096 MiB at the median and 1,698 MiB at
+most with rows; late changes a median 1,289 MiB against 480 MiB written. The apply now keeps each part as the write maps
+it back (the store's pages) and lets its private rows go as it is written, so the worker's private memory above its
+base is bounded by its largest part, not the change's bytes. What the copy holds and what the hooks read are the same
+rows. No API or wire change.
+
 ### core: a lost write's runs deleted are split across records within the record bound
 
 **Fixed:** the lost-writes repair (`WriteBackstop`: a dead writer's window, a migration run's) recorded a window's
