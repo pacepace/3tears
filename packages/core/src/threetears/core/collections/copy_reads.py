@@ -51,6 +51,7 @@ __all__ = [
     "QueriedReads",
     "canonical_keys",
     "keyed_job",
+    "lookup_casts",
 ]
 
 log = get_logger(__name__)
@@ -273,6 +274,22 @@ def _key_casts(table: FollowedTable, columns: Sequence[str]) -> dict[str, str]:
         for column in columns
         if table.key_cast(column) != "text" and rail_text(table.kind(column))
     }
+
+
+def lookup_casts(table: FollowedTable, columns: Sequence[str]) -> tuple[tuple[str, str], ...]:
+    """the key columns a keyed read of the copy compares by value, and their SQL types (:func:`_key_casts`), as
+    ``(column, type)`` pairs in ``columns``' order: what :meth:`QueriedReads.rows_of_keys` hands
+    ``CopyQueries.lookup`` as ``casts``, for a read by key of the copy made in another worker
+    (``copy_key_work.merged_job``'s ``held_at``), which then compares each key as a lookup here does.
+
+    :param table: the table
+    :ptype table: FollowedTable
+    :param columns: the key columns named
+    :ptype columns: Sequence[str]
+    :return: ``(column, SQL type)`` pairs
+    :rtype: tuple[tuple[str, str], ...]
+    """
+    return tuple(_key_casts(table, columns).items())
 
 
 class _QueriedPinned:

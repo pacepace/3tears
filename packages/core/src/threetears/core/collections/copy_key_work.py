@@ -31,8 +31,9 @@ from threetears.core.collections.delta_files import (
     read_delta_table,
     read_delta_table_checked,
 )
+from threetears.core.collections.copy_rail import rail_typed
 from threetears.core.collections.generation import split_generation_token
-from threetears.core.shared_arrow import PiecedSlot
+from threetears.core.shared_arrow import PiecedSlot, read_version
 from threetears.core.utils.cpu_quota import bound_native_threads
 
 try:
@@ -42,7 +43,7 @@ try:
     import pyarrow.ipc as pa_ipc
 
     # Arrow's own key kernels: a module of the Arrow extra, so imported with it
-    from threetears.core.arrow_keys import distinct_keys, key_codes, last_rows
+    from threetears.core.arrow_keys import distinct_keys, key_codes, last_rows, rows_found
 except ImportError:  # NOSILENT: the snapshot extra is optional; a copy follower says so when built
     pa = None
 
@@ -1333,6 +1334,7 @@ def merged_job(
     root: str | None,
     excluded: bytes = b"",
     staging: _Staging | None = None,
+    held_at: _HeldAt | None = None,
 ) -> tuple[tuple[str, str, str, str] | None, bytes, bytes, bytes, tuple[tuple[str, int, tuple[str, ...]], ...], int]:
     """:func:`_merged_of`: the worker's job. The files are read here, off the volume, as the merge needs them; the keys
     ``excluded`` flags (:func:`as_is_job`'s) are neither merged nor answered.
@@ -1341,6 +1343,13 @@ def merged_job(
     stage is cut here too, a page at a time (:func:`_staged_pages_of`), and written into the store's slot
     (:func:`merged_slot_plain`): the answer then holds no row, key or flag (its rows, positions and flags empty), and
     the serving process claims the slot and stages its tables by reference.
+
+    With ``held_at`` too, the copy's rows of the pass's keys are read here, by key, off the version of the copy's store
+    the serving process leased for the pass (:func:`_held_in_version`): ``held`` then carries only their rail schema,
+    and ``staging``'s rows of the keys are empty. Why (a whole load, 2026-12-06): those rows crossed the serving
+    process twice (read, then copied to IPC for this job); on a warm copy a load is mostly updates, so they are as
+    many as the merged rows, and the serving process held 3.1-3.9 GiB private, 2-2.7 GiB of it in blocks of 64 MiB or
+    more.
 
     Why (cobalt prod 2026-12-06, a whole load, ``diagnosis-serving-cold-start-memory-2026-12-06``): the answer was every
     merged row of the table as one pickled ``bytes``, read zero-copy over those bytes in the serving process, then cut
@@ -1356,7 +1365,7 @@ def merged_job(
     :ptype instants: frozenset[str]
     :param keys: the pass's keys, IPC
     :ptype keys: bytes
-    :param held: the rows the copy holds of them, IPC
+    :param held: the rows the copy holds of them, IPC; with ``held_at``, no row, their rail schema alone
     :ptype held: bytes
     :param plan: the epoch plan as :func:`epoch_plan_job` answered it
     :ptype plan: tuple[tuple[str, ...], bytes, bytes, bytes]
@@ -1372,40 +1381,54 @@ def merged_job(
         table whose scope is in its rows alone (else None), the copy's rows of the keys for it (key and scope columns,
         IPC; else empty), and the scopes a write in progress holds (None for none); None answers the rows
     :ptype staging: tuple | None
+    :param held_at: the copy's store and the version leased for the pass, each key column's SQL type a keyed read
+        compares by value, and the columns of the copy's rows of the keys ``staging`` needs (:data:`_HeldAt`); None
+        when ``held`` and ``staging`` carry those rows
+    :ptype held_at: tuple | None
     :return: the wait or None; the rows, IPC; their positions, int64 bytes; the keys read from L3, bool bytes; the
         fallbacks; the changes applied (each empty on a wait; the rows, positions and flags empty with ``staging``)
     :rtype: tuple[tuple[str, str, str, str] | None, bytes, bytes, bytes,
         tuple[tuple[str, int, tuple[str, ...]], ...], int]
     """
     _one_cpu()
+    taken = from_ipc(keys)
+    skipped = _unflags(excluded)
+    held_rows = from_ipc(held)
+    mine: Any = None
+    if held_at is not None:
+        scoped = staging is not None and staging[2] is not None
+        held_rows, mine = _held_in_version(held_at, table, key, taken, skipped, held_rows.schema, scoped)
+    elif staging is not None and staging[2] is not None:
+        mine = from_ipc(staging[3])
     wait, rows, at, from_l3, fell_back, applied = _merged_of(
         table,
         key,
         instants,
-        from_ipc(keys),
-        from_ipc(held),
+        taken,
+        held_rows,
         epoch_plan_answer(plan),
         named,
         whys,
         root,
-        _unflags(excluded),
+        skipped,
     )
+    del held_rows
     if wait is not None:
         return wait, b"", b"", b"", (), 0
     if staging is not None:
         # the stage is cut here and written to the store: the answer holds no row, key or flag of it
-        slot, page_size, scope, mine, held_scopes = staging
+        slot, page_size, scope, _mine, held_scopes = staging
         among = None if held_scopes is None else pa.array(held_scopes, pa.string())
         pages = _staged_pages_of(
             key,
             instants,
             scope,
             page_size,
-            from_ipc(keys),
+            taken,
             rows,
             at,
             from_l3,
-            from_ipc(mine) if scope is not None else None,
+            mine if scope is not None else None,
             among,
         )
         _write_staged(merged_slot_of(slot), key, pages)
@@ -1441,6 +1464,59 @@ _PlainSlot = tuple[str, str, int, int, str, bytes, int]
 #: :func:`merged_job`'s ``staging``: the slot, a page's keys, the scope column and prefix of a table whose scope is in
 #: its rows (else None), the copy's rows of the keys for it (IPC, else empty), the scopes a write holds (None for none)
 _Staging = tuple[_PlainSlot, int, tuple[str, str] | None, bytes, tuple[str, ...] | None]
+
+#: :func:`merged_job`'s ``held_at``: the copy's store directory, the version the serving process leased for the pass,
+#: each key column a keyed read compares by value with its SQL type (``copy_reads.lookup_casts``), and the columns of
+#: the copy's rows of the keys ``staging`` needs for a table whose scope is in its rows (its key and scope columns)
+_HeldAt = tuple[str, str, tuple[tuple[str, str], ...], tuple[str, ...]]
+
+
+def _held_in_version(
+    held_at: _HeldAt, table: str, key: Sequence[str], keys: Any, excluded: Any, schema: Any, scoped: bool
+) -> tuple[Any, Any]:
+    """the copy's rows of a pass's keys, read here by key off the version the serving process leased for the pass, as
+    its reads by key answered them: the rows of the keys not ``excluded``, typed as the rail answers them
+    (``CopyFollower._held_arrow``), and for a table whose scope is in its rows the key and scope columns of every key's
+    rows (``CopyFollower._copy_rows_of_keys``). Both are one version's, mapped once
+    (:func:`~threetears.core.shared_arrow.read_version`), and found by Arrow's hash kernels as a lookup in a query worker
+    finds them (:func:`~threetears.core.arrow_keys.rows_found`, each key column compared as the lookup compares it): a
+    read by key, never a scan of the copy by SQL, and never a row in the serving process.
+
+    The serving process holds the version's lease until this job is over (or no longer awaited); this worker holds the
+    version's read lock while it reads, so it is never retired under the read.
+
+    :param held_at: the store, the version, the key columns compared by value, the scoped read's columns
+    :ptype held_at: tuple[str, str, tuple[tuple[str, str], ...], tuple[str, ...]]
+    :param table: the table
+    :ptype table: str
+    :param key: its key columns
+    :ptype key: Sequence[str]
+    :param keys: the pass's keys, key columns as text
+    :ptype keys: pyarrow.Table
+    :param excluded: per key, applied as it is (its held row not read); None for none
+    :ptype excluded: numpy.ndarray | None
+    :param schema: the held rows' rail schema
+    :ptype schema: pyarrow.Schema
+    :param scoped: whether to read the key and scope columns of every key's rows too
+    :ptype scoped: bool
+    :return: the held rows, rail-typed; the scoped rows, or None
+    :rtype: tuple[pyarrow.Table, pyarrow.Table | None]
+    :raises LookupError: when the version is gone, or holds no such table
+    """
+    root, version, compared, columns = held_at
+    casts = dict(compared)
+    asked = keys if excluded is None else keys.filter(pa.array(~excluded))
+    with read_version(root, version) as mapped:
+        rows = mapped.tables.get(table)
+        if rows is None:
+            raise LookupError(f"the copy's version {version} holds no table {table!r}")
+        held = (
+            rail_typed(rows_found(rows, asked, key, casts), dict(zip(schema.names, schema.types, strict=True)), schema)
+            if asked.num_rows
+            else schema.empty_table()
+        )
+        mine = rows_found(rows, keys, key, casts).select(list(columns)) if scoped else None
+    return held, mine
 
 
 def merged_slot_plain(slot: PiecedSlot) -> _PlainSlot:

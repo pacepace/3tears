@@ -82,6 +82,7 @@ from threetears.core.collections.shared_copy import (
     part_files_page,
 )
 from threetears.core.frozen_state import EMPTY, frozen, with_entry, without_entries
+from threetears.core.shared_arrow import SharedLease
 from threetears.interfaces.keyed.rows import DeclaredKey
 from threetears.observe import get_logger
 
@@ -343,6 +344,22 @@ class SharedCopyStages:
         """
         slot = self._backend.store.reserve_pieces(MERGED_PIECE_BYTES, grow_to=APPLY_PIECE_BYTES)
         return merged_slot_plain(slot)
+
+    def merged_rows_version(self) -> SharedLease:
+        """the copy's current version, leased for one table's pass: the copy's worker reads the copy's rows of the
+        pass's keys off it, by key (``copy_key_work.merged_job`` with ``held_at``), in the store its slot is in
+        (:meth:`merged_rows_slot`). The caller releases it once the job is over or no longer awaited. Blocking (the
+        version's lock taken): on a thread.
+
+        Why (a whole load, 2026-12-06): the serving process read those rows and copied them to the worker; on a warm
+        copy they are as many as the merged rows, and it held 3.1-3.9 GiB private, 2-2.7 GiB in blocks of 64 MiB or
+        more.
+
+        :return: the lease; ``lease.version.name`` names the version, ``self.backend.store.root`` its store
+        :rtype: SharedLease
+        :raises LookupError: when nothing is published
+        """
+        return self._backend.store.lease()
 
     def merged_rows(self, slot: tuple[str, str, int, int, str, bytes, int]) -> Mapping[str, Any]:
         """a merged slot's tables (``copy_key_work.merged_job``), claimed and mapped: each a table over the store's

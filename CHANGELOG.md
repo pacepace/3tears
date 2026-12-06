@@ -20,6 +20,22 @@ starts a pass that takes them, so each is read and applied once. They stay heard
 `pending` counts them): nothing is timed, capped or forgotten. A pass that also held scopes back for the bound, or put
 back a key heard past its stamp, parks nothing, as before. No API change. Consumers: nothing to do.
 
+### core: a copy pass's held rows are read in the merge's worker, never in the serving process
+
+**Fixed:** over the copy's worker backend (`SharedCopyStages`), a pass's merge of a table that opts in to delta files
+still had the serving process read the copy's rows of the pass's keys (`_held_arrow`, typed as the rail answers them,
+and for a table whose scope is in its rows `_copy_rows_of_keys`), copy them to IPC on a thread and hand them to the
+merge job. Empty on a cold copy; on a warm one a load is mostly updates, so they were as many as the merged rows: a
+whole load (2026-12-06) held 3.1-3.9 GiB private in the serving process, 2-2.7 GiB of it in blocks of 64 MiB or more.
+Now the serving process leases the copy's current version for the pass and hands the worker only the keys, the store's
+directory and the version's name, the rows' rail schema and the slot; the worker maps that version
+(`shared_arrow.read_version`) and reads both by key with the query workers' lookup kernel (`arrow_keys.rows_found`,
+each key column compared as a lookup compares it), one version for both. The lease is released once the job is over:
+answered, failed, its worker dead, or the pass cancelled (a lease taken as the pass is cancelled is let go once
+taken, with its slot). The in-process copy (`DuckDBBackend`) keeps the old path. New:
+`SharedCopyStages.merged_rows_version`; `copy_reads.lookup_casts`; `copy_key_work.merged_job(held_at=)`. No wire change
+for consumers.
+
 ### core: every pool worker reports its own memory, by bucket, once a minute
 
 **Added:** `threetears.core.process_memory`. A daemon thread in each process samples its resident memory every 5 s
