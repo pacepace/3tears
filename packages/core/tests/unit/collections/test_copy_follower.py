@@ -2881,6 +2881,73 @@ async def test_a_relabel_beside_a_write_that_holds_nothing_asks_for_no_apply_eit
     assert follower.status().relabelled == 2
 
 
+async def test_passes_whose_every_key_a_write_holds_apply_nothing_and_a_moved_scope_only_relabels() -> None:
+    """Flips if a pass that takes only keys of a scope a write holds (each put back pending) still sends the backend
+    an empty change: a version published that writes no row and every listener told, a pass a message while the write
+    lasts (from-empty load, 2026-12-06: 855 such changes, 342 s of apply, ~770 default-view passes in reports for
+    nothing). Also flips if, once another scope's epoch moves with no row for this copy, the relabel tells a reader the
+    table is current while the held scope's keys are pending, or the held keys are lost when the write commits."""
+    lock = _Scopes()
+    l3, log, backend, follower = _scoped_world(lock)
+    shared = backend
+    assert isinstance(shared, SharedCopyStages)
+    l3.put(_rows("VA", 5) + _rows("IL", 5))
+    log.commit([("VA", i) for i in range(5)] + [("IL", i) for i in range(5)])
+    await follower.warm()
+    assert await follower.catch_up()
+    # a long write holds IL; its first pass (nothing heard yet) relabels the copy with the write's stamp
+    lock.held = frozenset({"state:IL"})
+    assert await follower.catch_up()
+    async with follower.current() as (_state, _stamp, marks):
+        settled_mark = marks[_TABLE]
+    applies = _applies_counted(backend)
+    heard: list[Any] = []
+    follower.on_change(heard.append)
+    store = shared.backend.store
+    assert store.current is not None
+    version = store.current.name
+    relabelled = follower.status().relabelled
+    applied = follower.status().applied
+    stamp = follower.stamp
+    # the write's rows land part way: their keys are heard, and every pass takes them and puts them back
+    l3.put([("IL", 0, 50), ("IL", 9, 50)])
+    log.commit([("IL", 0), ("IL", 9)])
+    for _ in range(20):
+        assert await follower.catch_up()
+    assert applies == [], "a pass whose every key a write holds sent the backend an empty change"
+    assert store.current is not None and store.current.name == version, "an empty change published a version"
+    assert heard == [], "a pass that changed nothing told the listeners"
+    assert follower.stamp == stamp
+    assert follower.status().applied == applied
+    assert follower.status().relabelled == relabelled
+    assert follower.status().pending == {_TABLE: 2}, "the held keys were lost"
+    # another scope's epoch moves with no row for this copy: one relabel, one listener call, still no apply
+    lock.commit("state:VA")
+    assert await follower.catch_up()
+    assert applies == []
+    assert store.current is not None and store.current.name == version
+    assert follower.status().relabelled == relabelled + 1
+    assert len(heard) == 1 and heard[0] == follower.stamp
+    assert isinstance(follower.stamp, PartialStamp)
+    assert follower.stamp.epoch("state:VA") == lock.version and follower.stamp.epoch("state:IL") == 1
+    async with follower.current() as (_state, now, marks):
+        assert now == follower.stamp
+        # the held IL keys are pending: the table is not current at the registry's mark past them
+        assert marks[_TABLE] == settled_mark
+        assert marks[_TABLE] != follower.marks()[_TABLE]
+    assert follower.status().pending == {_TABLE: 2}
+    # once the write commits, the held keys apply as ever, in one change
+    lock.commit("state:IL")
+    lock.held = None
+    assert await follower.catch_up()
+    assert len(applies) == 1
+    assert _copy(backend) == l3.held()
+    assert follower.stamp.epochs == lock.epochs
+    async with follower.current() as (_state, _now, marks):
+        assert marks[_TABLE] == follower.marks()[_TABLE]
+    assert len(heard) == 2
+
+
 async def test_a_relabel_never_hides_a_failed_apply_the_next_pass_tries_the_apply_again(world: Any) -> None:
     """Flips if a pass after a failed apply (its stages kept, the copy at the change before) relabels the copy instead
     of applying: readers would read the old rows under the new stamp."""
