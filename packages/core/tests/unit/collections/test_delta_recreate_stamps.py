@@ -10,9 +10,12 @@ from its own reset marker row in L3, by key, never carried in the record. The co
   answering one row, never the transaction's lowest stamp (``s_min``) when the transaction wrote another table first;
 - through the copy's apply (``HeldDeltaRows``): a rebuilt reset applied late removes no held row newer than the reset
   and overwrites no held row newer than its own; held rows older than the reset go, the commit's own rows land;
+- a rebuilt load's or run delete's clear carries its own run marker's stamp, read by key in the commit's bracket
+  (owner's ruling of 2026-12-05, "a rebuilt load file reads its load's marker row"), one statement a scope; a
+  copy-only clear beside it the commit's ``s_max``, as the original;
 - a rebuild that cannot know a stamp exactly stays unstamped: a delete marker (the keyed read answers live rows only,
-  so the gone version's epoch is not read), a cleared prefix of a load (its run markers' stamp is not in the record),
-  a reset whose marker is no longer in L3.
+  so the gone version's epoch is not read), a clear whose marker is not exactly one in the bracket (none, two), a
+  record naming no bracket, a reset whose marker is no longer in L3.
 
 L3 is a DuckDB holding the versioned table and the run-marker table, behind a reader that names no dialect, so every
 shared read takes it for L3 and reads each key's newest live version, as ``test_copy_follower_versions`` does.
@@ -54,7 +57,11 @@ from threetears.core.collections.schema_backed import (  # noqa: E402
     rail_arrow_types,
 )
 from threetears.core.ddl.row_epoch import EPOCH_COLUMN, row_versions  # noqa: E402
-from threetears.core.ddl.run_markers import RUN_MARKERS_TABLE, table_reset_marker_sql  # noqa: E402
+from threetears.core.ddl.run_markers import (  # noqa: E402
+    RUN_MARKERS_TABLE,
+    run_marker_insert_sql,
+    table_reset_marker_sql,
+)
 from threetears.core.testing.l1_tables import TEST_L1_TABLE  # noqa: E402
 
 _TABLE = "rebuilt_stamped_results"
@@ -375,8 +382,9 @@ async def test_a_rebuilt_reset_with_two_markers_in_its_bracket_stays_unstamped(t
 
 
 async def test_a_failed_loads_rebuilt_file_clearing_its_prefix_stays_unstamped(tmp_path: Path) -> None:
-    """Flips if a failed load's lost file, rebuilt from its prefix (``_confirm_lost``), claims stamps: the load's clear
-    was stamped with its run markers' epoch, which the record does not carry."""
+    """Flips if a failed load's lost file, rebuilt from its prefix (``_confirm_lost``), claims stamps when its record
+    names no bracket: the load's clear was stamped with its run markers' epoch, which is read by key only within the
+    record's ``[s_min, s_max]``, so with none named no marker is read and nothing is guessed."""
     l3, log = _L3(), _Log()
     l3.version("IL", 100, 1, _S_MIN + 1)
     delta = TableDelta(name=_TABLE, types=_TYPES, key=_KEY, stamps=True)
@@ -391,3 +399,186 @@ async def test_a_failed_loads_rebuilt_file_clearing_its_prefix_stays_unstamped(t
     table = read_volume_file(tmp_path / name)
     assert not file_stamped(table.schema.metadata)
     assert _contents(tmp_path / name)[0] == [("IL", 100, 1, _S_MIN + 1, False)]
+
+
+# -- a load's or a run delete's clear carries its run marker's stamp ---------------------------------------------------
+
+
+def _marker(l3: _L3, state: str, epoch: int, *, geo_id: int | None = None) -> None:
+    """one run marker of the table, by the writer's own statement (``run_marker_insert_sql``): the prefix ``(state,)``,
+    or ``(state, geo_id)`` when ``geo_id`` is named."""
+    if geo_id is None:
+        sql, values = run_marker_insert_sql(["text"], 0), [_TABLE, epoch, state]
+    else:
+        sql, values = run_marker_insert_sql(["text", "bigint"], 0), [_TABLE, epoch, state, geo_id]
+    l3.db.execute(sql, values)
+
+
+def _load_commit(
+    l3: _L3, log: _Log, root: Path, *, markers: Sequence[int] | None = None, drop: bool = False
+) -> tuple[str, str, int, int]:
+    """a load replacing IL in one transaction (a versioned table's run delete, then its new rows): its run marker at the
+    transaction's first stamp ``s_min``, its rows above it. L3 holds an IL row from before the load (hidden by the
+    marker), an untouched VA row, and the load's marker (``markers`` names others instead); with ``drop`` the commit
+    also drops IL 101 from the copy only, stamped with ``s_max`` as its writer stamps it. The file is then lost.
+    Answers the file, the record's epoch, the clear's stamp and ``s_max``."""
+    stamp, s_max = _S_MIN, _S_MIN + 2
+    l3.version("IL", 5, 5, _S_MIN - 9 * _MS)
+    l3.version("VA", 1, 1, _S_MIN - 9 * _MS)
+    for epoch in (stamp,) if markers is None else markers:
+        _marker(l3, "IL", epoch)
+    l3.version("IL", 100, 10, stamp + 1)
+    l3.version("IL", 101, 11, s_max)
+    delta = TableDelta(name=_TABLE, types=_TYPES, key=_KEY, stamps=True)
+    delta.clears([{"state": "IL"}], epoch=stamp)
+    delta.rows([_row("IL", 100, 10, stamp + 1), _row("IL", 101, 11, s_max)], list(_TYPES))
+    dropped = [{"state": "IL", "geo_id": "101"}] if drop else []
+    if drop:
+        delta.copy_clears(dropped)
+        delta.stamp_copy_clears(s_max)
+    name = write_delta_file(root, delta, "load")
+    assert file_stamped(read_volume_file(root / name).schema.metadata), "the original is stamped"
+    token = log.record(
+        whole_table=True,
+        prefixes=[{"state": "IL"}],
+        copy_prefixes=dropped or None,
+        delta_file=name,
+        s_min=_S_MIN,
+        s_max=s_max,
+    )
+    return name, token, stamp, s_max
+
+
+async def test_a_rebuilt_load_file_carries_its_run_markers_stamp_read_as_one_row_by_key(tmp_path: Path) -> None:
+    """Flips if a load's lost file (one prefix cleared, then its rows), rebuilt by ``_recreate``, is unstamped, its
+    clear stamped with anything but the load's run marker's own epoch, or other than the original in rows and row
+    epochs; or if the stamp costs more than one statement on the run-marker table answering one row."""
+    l3, log = _L3(), _Log()
+    name, token, stamp, _s_max = _load_commit(l3, log, tmp_path)
+    before = _contents(tmp_path / name)
+    (tmp_path / name).unlink()
+
+    assert await _recreator(l3, log, tmp_path).recreate(_TABLE, name, token) == "recreated"
+
+    after = _contents(tmp_path / name)
+    assert after == before, (after, before)
+    assert after[1] == [stamp]
+    assert file_stamped(read_volume_file(tmp_path / name).schema.metadata)
+    assert [rows for _, rows in l3.marker_reads()] == [1], l3.marker_reads()
+
+
+async def test_a_rebuilt_load_file_applied_late_keeps_newer_held_rows_under_its_prefix(tmp_path: Path) -> None:
+    """Flips if a copy applying a load's rebuilt file late removes a held row under its prefix newer than the clear's
+    stamp (what the unstamped fallback does), keeps a held row under it older than the clear, or lacks the load's own
+    rows."""
+    l3, log = _L3(), _Log()
+    name, token, _stamp, s_max = _load_commit(l3, log, tmp_path)
+    (tmp_path / name).unlink()
+    assert await _recreator(l3, log, tmp_path).recreate(_TABLE, name, token) == "recreated"
+    later = s_max + 2 * _MS
+    held = [_row("IL", 5, 5, _S_MIN - 9 * _MS), _row("IL", 7, 77, later), _row("VA", 1, 1, _S_MIN - 9 * _MS)]
+
+    after = _applied(tmp_path / name, held, [("IL", 5), ("IL", 7), ("IL", 100), ("IL", 101), ("VA", 1)])
+
+    assert after == {
+        ("IL", 7): (77, later),
+        ("IL", 100): (10, _S_MIN + 1),
+        ("IL", 101): (11, s_max),
+        ("VA", 1): (1, _S_MIN - 9 * _MS),
+    }, after
+
+
+async def test_a_rebuilt_load_file_with_a_copy_only_drop_carries_both_stamps_as_the_original(tmp_path: Path) -> None:
+    """Flips if a load's rebuilt file that also drops a run from the copy only differs from the original in its two
+    stamps (the clear's run marker epoch, then the drop's ``s_max``), its rows, or claims no stamps."""
+    l3, log = _L3(), _Log()
+    name, token, stamp, s_max = _load_commit(l3, log, tmp_path, drop=True)
+    before = _contents(tmp_path / name)
+    (tmp_path / name).unlink()
+
+    assert await _recreator(l3, log, tmp_path).recreate(_TABLE, name, token) == "recreated"
+
+    assert before[1] == [stamp, s_max]
+    assert _contents(tmp_path / name) == before
+    assert file_stamped(read_volume_file(tmp_path / name).schema.metadata)
+
+
+async def test_a_rebuilt_run_delete_of_two_prefixes_reads_both_markers_in_one_statement(tmp_path: Path) -> None:
+    """Flips if a run delete of two prefixes of one state (one ``delete_prefixes`` call: one marker a prefix, both at
+    the delete's one epoch) is rebuilt with other stamps than the original's, unstamped, or reads its markers in more
+    than one statement or more than its two rows."""
+    l3, log = _L3(), _Log()
+    stamp = _S_MIN
+    l3.version("IL", 100, 1, _S_MIN - 9 * _MS)
+    l3.version("IL", 101, 2, _S_MIN - 9 * _MS)
+    _marker(l3, "IL", stamp, geo_id=100)
+    _marker(l3, "IL", stamp, geo_id=101)
+    _marker(l3, "VA", stamp - _MS, geo_id=100)  # another state's run, outside the bracket
+    runs = [{"state": "IL", "geo_id": "100"}, {"state": "IL", "geo_id": "101"}]
+    delta = TableDelta(name=_TABLE, types=_TYPES, key=_KEY, stamps=True)
+    delta.clears(runs, epoch=stamp)
+    name = write_delta_file(tmp_path, delta, "runs")
+    before = _contents(tmp_path / name)
+    token = log.record(whole_table=True, prefixes=runs, delta_file=name, s_min=stamp, s_max=stamp)
+    (tmp_path / name).unlink()
+
+    assert await _recreator(l3, log, tmp_path).recreate(_TABLE, name, token) == "recreated"
+
+    assert before == ([], [stamp, stamp])
+    assert _contents(tmp_path / name) == before
+    assert file_stamped(read_volume_file(tmp_path / name).schema.metadata)
+    assert [rows for _, rows in l3.marker_reads()] == [2], l3.marker_reads()
+
+
+@pytest.mark.parametrize("markers", [(), (_S_MIN, _S_MIN + 1)], ids=["no_marker", "two_markers"])
+async def test_a_rebuilt_load_file_without_exactly_one_marker_in_its_bracket_stays_unstamped(
+    tmp_path: Path, markers: tuple[int, ...]
+) -> None:
+    """Flips if a load's rebuilt file claims a stamp when its bracket holds no run marker of its prefix (cleanup took
+    it, or the prefix is a reach the commit never cleared) or two (which is the clear's cannot be told): never a guess.
+    The clear stays, ordered by the file; one statement reads the markers."""
+    l3, log = _L3(), _Log()
+    name, token, _stamp, _s_max = _load_commit(l3, log, tmp_path, markers=markers)
+    (tmp_path / name).unlink()
+
+    assert await _recreator(l3, log, tmp_path).recreate(_TABLE, name, token) == "recreated"
+
+    table = read_volume_file(tmp_path / name)
+    assert not file_stamped(table.schema.metadata)
+    assert file_prefix_epochs(table.schema) is None
+    assert read_delta_key_rows(tmp_path / name, state_column="state").prefixes.num_rows == 1, "the clear stays"
+    assert len(l3.marker_reads()) == 1, l3.marker_reads()
+
+
+@pytest.mark.parametrize("lost", [True, False], ids=["confirm_lost", "confirmed_delta"])
+async def test_a_failed_loads_file_clearing_its_prefix_is_stamped_when_its_marker_is_read(
+    tmp_path: Path, lost: bool
+) -> None:
+    """Flips if a failed load's file that cleared its prefix, rebuilt from L3 (lost: ``_confirm_lost``; readable:
+    ``_confirmed_delta``), is unstamped or stamped other than its run marker's epoch when its record names a bracket
+    holding that one marker."""
+    l3, log = _L3(), _Log()
+    stamp = _S_MIN
+    _marker(l3, "IL", stamp)
+    l3.version("IL", 100, 1, stamp + 1)
+    delta = TableDelta(name=_TABLE, types=_TYPES, key=_KEY, stamps=True)
+    delta.clears([{"state": "IL"}], epoch=stamp)
+    delta.rows([_row("IL", 100, 1, stamp + 1), _row("IL", 101, 2, stamp + 1)], list(_TYPES))
+    name = write_delta_file(tmp_path, delta, "failed-load")
+    token = log.record(
+        whole_table=True,
+        prefixes=[{"state": "IL"}],
+        delta_file=name,
+        delta_file_unconfirmed=True,
+        s_min=stamp,
+        s_max=stamp + 1,
+    )
+    if lost:
+        (tmp_path / name).unlink()
+
+    assert await _recreator(l3, log, tmp_path).recreate(_TABLE, name, token) == "recreated"
+
+    table = read_volume_file(tmp_path / name)
+    assert file_stamped(table.schema.metadata)
+    assert _contents(tmp_path / name) == ([("IL", 100, 1, stamp + 1, False)], [stamp])
+    assert [rows for _, rows in l3.marker_reads()] == [1], l3.marker_reads()
