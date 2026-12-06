@@ -140,6 +140,7 @@ __all__ = [
     "HeldDeltaRows",
     "LoadDelta",
     "OWN_DELTA_SAVES",
+    "NO_FLOOR",
     "RECORD_COPY_ONLY",
     "RECORD_STAMP",
     "TableDelta",
@@ -2738,6 +2739,8 @@ def _key_texts(columns: Sequence[Any]) -> Any:
 
 #: a key no delete or clear of the pass has stamped (:class:`HeldDeltaRows`): the least int64, below every row epoch
 _NO_FLOOR: Final = -(2**63)
+#: :data:`_NO_FLOOR`, for the floors a copy seeds a pass with from its record (:meth:`HeldDeltaRows.seed`)
+NO_FLOOR: Final = _NO_FLOOR
 
 #: the columns :meth:`HeldDeltaRows.recorded` holds beside an entry's key and width: its stamp and whether it is a
 #: writer's copy-only drop, named as the copy's record names them (``shared_copy``'s record table)
@@ -2779,9 +2782,9 @@ class HeldDeltaRows:
       as before, and an unstamped one is not remembered; within one file the written order holds (its clears, then its
       rows), so a file's own clears and deletes never turn its own rows away.
 
-    **What stays open until build-order step 8** (2026-12-05): the stamps are remembered for this instance alone, one
-    pass of a copy's merge or one fold. A late upsert of a key whose delete a copy applied in an earlier pass comes back
-    until the record of recent deletes and clears (the 20-minute window) is built.
+    **Across passes** (2026-12-05): a copy keeping a record of recent deletes seeds each key's floor from it before the
+    pass (:meth:`seed`), so a late upsert of a key whose delete or clear an earlier pass applied is turned away the same
+    way. A fold, and a copy keeping no record, remember the stamps for this instance alone.
 
     :ivar key: the table's key columns, in key order
     :ivar applied: how many changes were applied, each once
@@ -2857,6 +2860,24 @@ class HeldDeltaRows:
         self._entries: tuple[Any, ...] = ()
         #: the writes whose clears are kept already: a file read again in the same pass is kept once
         self._cleared_writes: frozenset[str] = frozenset()
+
+    def seed(self, floors: Any) -> None:
+        """raise each key's floor to ``floors`` before any file of the pass applies: the stamps of the deletes and
+        clears an earlier pass applied, read from the copy's record of recent deletes (``copy_key_work.record_floors``).
+        An upsert of a key below its floor is then turned away as one below a stamp this pass applied is
+        (:meth:`_newer_or_unknown`). Nothing on rows not holding the row epoch, which are never compared by stamp.
+
+        Why (2026-12-05): the floors were this pass's alone, so a late upsert of a key whose delete a copy applied in an
+        earlier pass brought the key back; the record keeps those stamps across passes, and seeding the same floors
+        keeps one rule for both.
+
+        :param floors: one stamp a key, in key position order (:data:`_NO_FLOOR` for none)
+        :ptype floors: numpy.ndarray
+        :return: nothing
+        :rtype: None
+        """
+        if self._stamped:
+            np.maximum(self._floor, np.asarray(floors, dtype=np.int64), out=self._floor)
 
     def positions_of(self, rows: Any) -> Any:
         """each row's key's position among the keys; -1 for a key not among them (:meth:`_positions`)."""

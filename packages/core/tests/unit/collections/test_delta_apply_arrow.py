@@ -244,6 +244,22 @@ def _file_of(
     """a file of a table holding the row epoch, as its writer saved it: its clears (each with its stamp) first, its
     rows, its deletes (each with its epoch), and its copy-only clears stamped with ``copy_stamp``. A writer that does
     not stamp (``stamps=False``: an older writer's, a recreated or confirmed file's) claims none."""
+    delta = _tabled(
+        stamps=stamps, clears=clears, deletes=deletes, rows=rows, copy_clears=copy_clears, copy_stamp=copy_stamp
+    )
+    return read_delta_table(tmp_path / write_delta_file(tmp_path, delta, write))
+
+
+def _tabled(
+    *,
+    stamps: bool = True,
+    clears: Sequence[tuple[Mapping[str, Any], int | None]] = (),
+    deletes: Sequence[tuple[tuple[str, int], int | None]] = (),
+    rows: Sequence[tuple[str, int, int, int | None]] = (),
+    copy_clears: Sequence[Mapping[str, Any]] = (),
+    copy_stamp: int | None = None,
+) -> Any:
+    """:func:`_file_of`'s delta, unwritten."""
     delta = TableDelta(name="results", types=_STAMPED_TYPES, key=_KEY, stamps=stamps)
     for prefix, stamp in clears:
         delta.clears([prefix], epoch=stamp)
@@ -257,7 +273,7 @@ def _file_of(
         delta.copy_clears(copy_clears)
         if copy_stamp is not None:
             delta.stamp_copy_clears(copy_stamp)
-    return read_delta_table(tmp_path / write_delta_file(tmp_path, delta, write))
+    return delta
 
 
 #: row epochs and stamps from a small range, so ties and every order between a row, a delete and a clear occur
@@ -651,6 +667,161 @@ def _delta_of(*, stamps: bool = True, deletes: Sequence[tuple[tuple[str, int], i
     for key, epoch in deletes:
         delta.deletes([key], epoch=epoch)
     return delta
+
+
+# -- the merge reads the record of recent deletes (2026-12-05) ---------------------------------------------------------
+
+
+def _upserts(tmp_path: Path, write: str, *rows: tuple[str, int, int, int]) -> str:
+    """a stamped table's file of whole-row upserts, written; its name."""
+    delta = TableDelta(name="results", types=_STAMPED_TYPES, key=_KEY)
+    delta.rows([{"state": s, "geo_id": g, "votes": v, "epoch": e} for s, g, v, e in rows], list(_STAMPED_TYPES))
+    return write_delta_file(tmp_path, delta, write)
+
+
+def _merge_pass(
+    tmp_path: Path,
+    keys: Sequence[tuple[str, int]],
+    held: Sequence[tuple[str, int, int, int]],
+    files: Sequence[tuple[str, Sequence[int]]],
+    recorded: Any = None,
+) -> tuple[dict[tuple[str, int], tuple[int, int | None]], list[tuple[Any, ...]], Any]:
+    """one pass of the copy's merge job (``copy_key_work.merged_job``, the worker's) over ``keys``: the copy holding
+    ``held``, each file (its name, the positions of the keys heard at it) one epoch in order, the record's entries the
+    follower read for the pass's keys (``recorded``, record rows; None for none). The rows after it, the record rows it
+    hands back, and those rows as a table (None for none)."""
+    key_table = pa.table({"state": [s for s, _ in keys], "geo_id": [str(g) for _, g in keys]})
+    held_table = pa.Table.from_pylist(
+        [{"state": s, "geo_id": g, "votes": v, "epoch": e} for s, g, v, e in held],
+        schema=pa.schema(list(_STAMPED_TYPES.items())),
+    )
+    epochs = [f"a:{at + 1}" for at in range(len(files))]
+    heard = [(epoch, at) for epoch, (_, reach) in zip(epochs, files, strict=True) for at in reach]
+    pairs = pa.table({"__epoch": [e for e, _ in heard], "__at": pa.array([at for _, at in heard], pa.int64())})
+    wait, rows, _, _, _, _, _, kept = merged_answer(
+        merged_job(
+            "results",
+            _KEY,
+            frozenset(),
+            ipc_bytes(key_table),
+            ipc_bytes(held_table),
+            epoch_plan_job(ipc_bytes(pairs), len(keys)),
+            tuple((epoch, name) for epoch, (name, _) in zip(epochs, files, strict=True)),
+            (),
+            str(tmp_path),
+            b"",
+            _RECORD,
+            b"" if recorded is None else ipc_bytes(recorded),
+        )
+    )
+    assert wait is None
+    found = {(row["state"], row["geo_id"]): (row["votes"], row["epoch"]) for row in rows.to_pylist()}
+    page = [] if kept is None else sorted(tuple(row.values()) for row in kept.to_pylist())
+    return found, page, kept
+
+
+def test_a_key_deleted_in_an_earlier_pass_turns_away_a_later_passs_older_upsert_and_takes_a_newer_one(
+    tmp_path: Path,
+) -> None:
+    """Flips if a late upsert older than a stamped delete a copy applied in an EARLIER pass brings the key back (the
+    record of recent deletes, read by key for the pass's keys, seeds the pass's floors), or if one newer than the delete
+    is turned away."""
+    deleted = _at(_MINUTE_A, 10)
+    gone = write_delta_file(tmp_path, _delta_of(deletes=[(("VA", 1), deleted)]), "w1")
+    _, _, recorded = _merge_pass(tmp_path, [("VA", 1)], [("VA", 1, 5, 5)], [(gone, [0])])
+    assert recorded is not None and recorded.num_rows == 1
+    late = _upserts(tmp_path, "w2", ("VA", 1, 77, _at(_MINUTE_A, 4)))
+    assert _merge_pass(tmp_path, [("VA", 1)], [], [(late, [0])], recorded)[0] == {}
+    newer = _upserts(tmp_path, "w3", ("VA", 1, 88, _at(_MINUTE_A, 11)))
+    assert _merge_pass(tmp_path, [("VA", 1)], [], [(newer, [0])], recorded)[0] == {("VA", 1): (88, _at(_MINUTE_A, 11))}
+    # with no record read (a table the copy keeps none of), the late upsert lands, as before
+    assert _merge_pass(tmp_path, [("VA", 1)], [], [(late, [0])])[0] == {("VA", 1): (77, _at(_MINUTE_A, 4))}
+
+
+def test_a_recorded_prefix_clear_turns_away_older_upserts_under_it_and_a_copy_only_clear_also_its_own_stamp(
+    tmp_path: Path,
+) -> None:
+    """Flips if a later pass's upsert under a prefix an earlier pass cleared at stamp C lands below C or is turned away
+    at or above it; or if, under a copy-only clear at C, an upsert at exactly C lands (it removes rows at or below its
+    stamp) or one above it is turned away."""
+    clear, dropped = _at(_MINUTE_A, 20), _at(_MINUTE_A, 30)
+    cleared = write_delta_file(
+        tmp_path,
+        _tabled(clears=[({"state": "VA"}, clear)]),
+        "w1",
+    )
+    drop = write_delta_file(
+        tmp_path,
+        _tabled(rows=[("OH", 9, 1, dropped)], copy_clears=[{"state": "IL"}], copy_stamp=dropped),
+        "w2",
+    )
+    keys = [("VA", 1), ("IL", 2), ("OH", 9)]
+    _, page, recorded = _merge_pass(
+        tmp_path, keys, [("VA", 1, 5, 5), ("IL", 2, 5, 5)], [(cleared, [0]), (drop, [1, 2])]
+    )
+    assert [(row[1], row[2], row[4], row[5]) for row in page] == [(1, "IL", dropped, True), (1, "VA", clear, False)]
+    late = _upserts(
+        tmp_path,
+        "w3",
+        ("VA", 1, 61, clear - 1),
+        ("VA", 2, 62, clear),
+        ("VA", 3, 63, clear + 1),
+        ("IL", 2, 64, dropped),
+        ("IL", 3, 65, dropped + 1),
+    )
+    later = [("VA", 1), ("VA", 2), ("VA", 3), ("IL", 2), ("IL", 3)]
+    assert _merge_pass(tmp_path, later, [], [(late, [0, 1, 2, 3, 4])], recorded)[0] == {
+        ("VA", 2): (62, clear),
+        ("VA", 3): (63, clear + 1),
+        ("IL", 3): (65, dropped + 1),
+    }
+
+
+def test_a_recorded_reset_turns_away_a_later_passs_older_upsert_of_any_key(tmp_path: Path) -> None:
+    """Flips if a reset an earlier pass applied (a depth-0 entry) does not turn away a later pass's upsert below its
+    stamp of a key it never named, or turns away one above it."""
+    reset = _at(_MINUTE_B, 5)
+    delta = TableDelta(name="results", types=_STAMPED_TYPES, key=_KEY, stamps=True)
+    delta.clears_table(epoch=reset)
+    emptied = write_delta_file(tmp_path, delta, "w1")
+    _, page, recorded = _merge_pass(tmp_path, [("VA", 1)], [("VA", 1, 5, 5)], [(emptied, [0])])
+    assert [(row[1], row[4]) for row in page] == [(0, reset)]
+    late = _upserts(tmp_path, "w2", ("OH", 7, 70, reset - 1), ("MD", 8, 80, reset + 1))
+    assert _merge_pass(tmp_path, [("OH", 7), ("MD", 8)], [], [(late, [0, 1])], recorded)[0] == {
+        ("MD", 8): (80, reset + 1)
+    }
+
+
+def test_the_newest_recorded_entry_reaching_a_key_is_its_floor(tmp_path: Path) -> None:
+    """Flips if, of several record entries reaching a key (its own delete, a clear of its state, a reset), the floor
+    is not the newest: an upsert between an older entry and the newest must be turned away."""
+    prefixes = pa.table(
+        {
+            "state": pa.array(["VA", "VA", None]),
+            "geo_id": pa.array([1, None, None], pa.int64()),
+            PREFIX_WIDTH: [2, 1, 0],
+        },
+    )
+    stamps = pa.array([_at(_MINUTE_A, 5), _at(_MINUTE_A, 40), _at(_MINUTE_A, 20)], pa.int64())
+    recorded = record_rows(_RECORD, prefixes, stamps, pa.array([False, False, False]))
+    late = _upserts(tmp_path, "w1", ("VA", 1, 1, _at(_MINUTE_A, 30)), ("VA", 2, 2, _at(_MINUTE_A, 41)))
+    assert _merge_pass(tmp_path, [("VA", 1), ("VA", 2)], [], [(late, [0, 1])], recorded)[0] == {
+        ("VA", 2): (2, _at(_MINUTE_A, 41))
+    }
+
+
+def test_a_later_changes_lower_stamped_entry_never_replaces_the_records_higher_one(tmp_path: Path) -> None:
+    """Flips if the merge hands back a record row for a (depth, key) the record already holds at a stamp at or above
+    it: in the same minute bucket the apply would replace the higher entry with the lower one, and a late upsert
+    between them would come back. An entry above the record's is still handed back."""
+    high, low, higher = _at(_MINUTE_A, 50), _at(_MINUTE_A, 10), _at(_MINUTE_A, 55)
+    prefixes = pa.table({"state": ["VA", "VA"], "geo_id": pa.array([1, 2], pa.int64()), PREFIX_WIDTH: [2, 2]})
+    recorded = record_rows(_RECORD, prefixes, pa.array([high, high], pa.int64()), pa.array([False, False]))
+    gone = write_delta_file(tmp_path, _delta_of(deletes=[(("VA", 1), low), (("VA", 2), higher)]), "w1")
+    _, page, _ = _merge_pass(tmp_path, [("VA", 1), ("VA", 2)], [], [(gone, [0, 1])], recorded)
+    assert page == [(_MINUTE_A, 2, "VA", 2, higher, False)]
+    only_low = write_delta_file(tmp_path, _delta_of(deletes=[(("VA", 1), low)]), "w2")
+    assert _merge_pass(tmp_path, [("VA", 1)], [], [(only_low, [0])], recorded)[2] is None
 
 
 #: the real size the audit measured: a 200,000-row file of 15 text columns

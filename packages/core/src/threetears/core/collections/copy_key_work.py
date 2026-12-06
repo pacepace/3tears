@@ -23,6 +23,7 @@ from pathlib import Path
 from typing import Any, Final
 
 from threetears.core.collections.delta_files import (
+    NO_FLOOR,
     RECORD_COPY_ONLY,
     RECORD_STAMP,
     DeltaFileUnreadableError,
@@ -53,6 +54,8 @@ __all__ = [
     "RECORD_DEPTH",
     "RecordSpec",
     "record_fill",
+    "record_floors",
+    "record_probes",
     "record_rows",
     "as_is_answer",
     "as_is_job",
@@ -1116,6 +1119,7 @@ def _merged_of(
     root: str | None,
     excluded: Any = None,
     record: RecordSpec | None = None,
+    recorded: Any = None,
 ) -> tuple[
     tuple[str, str, str, str] | None, Any, Any, Any, tuple[tuple[str, int, tuple[str, ...]], ...], int, Any, Any
 ]:
@@ -1134,6 +1138,14 @@ def _merged_of(
     deletes and prefix clears the merge applied (``HeldDeltaRows.recorded``: a delete it turned away, and any of an
     unstamped file, is not among them) are made the record's rows here, in this worker, each key spelled as the copy
     holds the table's (:func:`record_rows`); the copy stages them in the same change as the table's rows.
+
+    **The record read for the pass** (``recorded``, 2026-12-05): the record's entries reaching the pass's keys, read by
+    key by the follower before the job (``shared_copy.record_version_entries``), seed each key's floor (the newest
+    stamp of an entry reaching it, :func:`record_floors`), so a later file's upsert below a delete or clear an earlier
+    pass applied is turned away as one below this pass's own. And a record row this pass would hand back that is not
+    above the entry the record already holds for its depth and key is left out (:func:`_above_recorded`): the apply
+    replaces a record row by its key, so a later change's lower stamp would otherwise replace a higher one in its
+    minute.
 
     :param table: the table
     :ptype table: str
@@ -1156,6 +1168,9 @@ def _merged_of(
     :param record: the table's record of recent deletes (``shared_copy.SharedCopyBackend.record_spec``); None keeps
         none
     :ptype record: RecordSpec | None
+    :param recorded: the record's entries reaching the pass's keys, its rows as the record holds them; None or empty
+        for none (and always for a table the copy keeps no record of)
+    :ptype recorded: pyarrow.Table | None
     :return: what the table waits for instead (the file, its epoch, why, and the error) or None; the rows that exist
         after the change and each one's key's position, ascending; per key, whether it is read from L3 instead; the
         keys so read by why (their count and the files named); how many changes were applied; per key, whether a
@@ -1194,6 +1209,9 @@ def _merged_of(
         record=record is not None,
     )
     rows.hold(held)
+    entries = recorded if record is not None and recorded is not None and recorded.num_rows else None
+    if entries is not None:
+        rows.seed(record_floors(record, keys, entries))
     # function-local: by file, the keys its changes were applied to (a commit of several records names one file: its
     # changes of a key are applied once, at its first record)
     applied: dict[str, Any] = {}
@@ -1234,14 +1252,16 @@ def _merged_of(
     dropped = rows.dropped() & ~from_l3 & ~skipped
     kept = None
     if record is not None:
-        entries = rows.recorded()
-        if entries.num_rows:
+        applied_entries = rows.recorded()
+        if applied_entries.num_rows:
             kept = record_rows(
                 record,
-                entries.select([*key, PREFIX_WIDTH]),
-                entries.column(RECORD_STAMP),
-                entries.column(RECORD_COPY_ONLY),
+                applied_entries.select([*key, PREFIX_WIDTH]),
+                applied_entries.column(RECORD_STAMP),
+                applied_entries.column(RECORD_COPY_ONLY),
             )
+            if entries is not None:
+                kept = _above_recorded(record, kept, entries)
     return None, merged, np.asarray(at_of, dtype=np.int64), from_l3, fell_back, rows.applied, dropped, kept
 
 
@@ -1372,6 +1392,7 @@ def merged_job(
     root: str | None,
     excluded: bytes = b"",
     record: RecordSpec | None = None,
+    recorded: bytes = b"",
 ) -> tuple[
     tuple[str, str, str, str] | None,
     bytes,
@@ -1407,6 +1428,9 @@ def merged_job(
     :ptype excluded: bytes
     :param record: the table's record of recent deletes; None keeps none
     :ptype record: RecordSpec | None
+    :param recorded: the record's entries reaching the pass's keys (``shared_copy.record_version_entries``), IPC;
+        empty for none
+    :ptype recorded: bytes
     :return: the wait or None; the rows, IPC; their positions, int64 bytes; the keys read from L3, bool bytes; the
         fallbacks; the changes applied; the keys a copy-only drop removed, bool bytes; the record's rows, IPC, empty
         for none (each empty on a wait)
@@ -1426,6 +1450,7 @@ def merged_job(
         root,
         _unflags(excluded),
         record,
+        from_ipc(recorded) if recorded else None,
     )
     if wait is not None:
         return wait, b"", b"", b"", (), 0, b"", b""
@@ -2178,3 +2203,192 @@ def _record_page(
 def _one_array(values: pa.Array | pa.ChunkedArray) -> pa.Array:
     """``values`` as one array (a combined table's column is one chunk, so this copies nothing then)."""
     return values.combine_chunks() if isinstance(values, pa.ChunkedArray) else values
+
+
+def _record_keys(
+    schema: pa.Schema, key: Sequence[str], keys: pa.Table, instants: Collection[str], canonical: Mapping[str, str]
+) -> list[pa.Array]:
+    """``keys``' key columns as a record holds them: each cast to the record's type of it, an instant column and a
+    one-spelling text column respelled as the copy holds them (:func:`_record_page`'s spelling), before any fill.
+
+    :param schema: the record's columns
+    :ptype schema: pa.Schema
+    :param key: the table's key columns
+    :ptype key: Sequence[str]
+    :param keys: the keys (their key columns; text or typed)
+    :ptype keys: pa.Table
+    :param instants: the key columns holding an instant as text
+    :ptype instants: Collection[str]
+    :param canonical: the key columns held as text in one spelling, and their SQL types
+    :ptype canonical: Mapping[str, str]
+    :return: one array a key column, in key order
+    :rtype: list[pa.Array]
+    """
+    columns = []
+    for column in key:
+        values = pc.cast(_one_array(keys.column(column)), schema.field(column).type)
+        if column in instants:
+            values = stored_instants(values)
+        elif column in canonical:
+            values = _one_array(canonical_texts(values, canonical[column]))
+        columns.append(values)
+    return columns
+
+
+def record_probes(
+    schema: pa.Schema,
+    key: Sequence[str],
+    keys: pa.Table,
+    buckets: Any,
+    instants: Collection[str] = frozenset(),
+    canonical: Mapping[str, str] = EMPTY,
+) -> pa.Table:
+    """the record keys a pass's keys are looked up by (``shared_copy.record_version_entries``): for each depth from the
+    key's width down to 0, each distinct leading part of that many columns of ``keys`` (one at depth 0), filled past it
+    as an entry is (:func:`record_fill`), in each of ``buckets``. In Arrow: no Python object a key.
+
+    **Why every depth** (2026-12-05): an entry reaching a key is its own delete (the key's width), a clear of one of
+    its leading parts, or a reset (depth 0, the key filled whole). Each is one exact record key, so a key's entries are
+    found by ``width + 1`` keyed searches a bucket, never a range or a scan.
+
+    :param schema: the record's columns
+    :ptype schema: pa.Schema
+    :param key: the table's key columns
+    :ptype key: Sequence[str]
+    :param keys: the pass's keys (their key columns, as text)
+    :ptype keys: pa.Table
+    :param buckets: the minute buckets the record holds (int64)
+    :ptype buckets: numpy.ndarray
+    :param instants: the key columns holding an instant as text
+    :ptype instants: Collection[str]
+    :param canonical: the key columns held as text in one spelling, and their SQL types
+    :ptype canonical: Mapping[str, str]
+    :return: the probes: bucket, depth, the key columns; at most ``keys * (width + 1) * buckets`` rows
+    :rtype: pa.Table
+    """
+    typed = _record_keys(schema, key, keys, instants, canonical)
+    names = [RECORD_BUCKET, RECORD_DEPTH, *key]
+    probe_schema = pa.schema([schema.field(name) for name in names])
+    pieces = []
+    for depth in range(len(key) + 1):
+        if depth:
+            named = pa.Table.from_arrays(typed[:depth], names=list(key[:depth]))
+            distinct = named.group_by(list(key[:depth]), use_threads=False).aggregate([])
+            count = distinct.num_rows
+        else:
+            distinct, count = None, 1 if keys.num_rows else 0
+        if not count:
+            continue
+        columns = [
+            _one_array(distinct.column(column))
+            if distinct is not None and at < depth
+            else pa.repeat(record_fill(column, schema.field(column)), count)
+            for at, column in enumerate(key)
+        ]
+        pieces.append((depth, count, columns))
+    held = np.asarray(buckets, dtype=np.int64)
+    if not pieces or not len(held):
+        return probe_schema.empty_table()
+    depth_of = pa.array(np.concatenate([np.full(count, depth, dtype=np.int32) for depth, count, _ in pieces]))
+    columns = [pa.concat_arrays([piece[2][at] for piece in pieces]) for at in range(len(key))]
+    once = pa.Table.from_arrays([depth_of, *columns], names=[RECORD_DEPTH, *key])
+    # each probe in every bucket: the probes repeated a bucket at a time, beside that bucket
+    index = pa.array(np.tile(np.arange(once.num_rows, dtype=np.int64), len(held)))
+    bucket = pa.array(np.repeat(held, once.num_rows))
+    probes = once.take(index)
+    return pa.Table.from_arrays([bucket, *probes.columns], names=names).cast(probe_schema)
+
+
+#: a record entry's floor beside its keys while floors are worked out (:func:`record_floors`): never a key column, as a
+#: table's key column never takes the record's reserved prefix
+_RECORD_BAR: Final = "_3tears_bar"
+#: the pass key's position beside its key columns while floors are worked out (:func:`record_floors`)
+_RECORD_AT: Final = "_3tears_at"
+
+
+def _record_bars(entries: pa.Table) -> pa.Array:
+    """each record entry's floor: the stamp an upsert of a key it reaches must reach, its stamp (a copy-only clear's
+    plus one, as it removes rows at or below its stamp: ``HeldDeltaRows``' bars)."""
+    stamps = pc.cast(_one_array(entries.column(RECORD_STAMP)), pa.int64())
+    flags = pc.cast(_one_array(entries.column(RECORD_COPY_ONLY)), pa.int64())
+    bars: pa.Array = pc.add(stamps, flags)
+    return bars
+
+
+def record_floors(spec: RecordSpec, keys: pa.Table, entries: pa.Table) -> Any:
+    """each of a pass's keys' floor from the record's entries reaching it (``HeldDeltaRows.seed``): the newest bar
+    (:func:`_record_bars`) of its own delete, of a clear of one of its leading parts, and of a reset; ``NO_FLOOR`` for a
+    key none reaches. Matched by the record's own key columns, the pass's keys cast and respelled as the record holds
+    them (:func:`_record_keys`): one hash join a depth, the work of the keys and the entries, never of the record.
+
+    :param spec: the record
+    :ptype spec: RecordSpec
+    :param keys: the pass's keys (their key columns, as text), in key position order
+    :ptype keys: pa.Table
+    :param entries: the record's entries read for them, its rows
+    :ptype entries: pa.Table
+    :return: one floor a key
+    :rtype: numpy.ndarray
+    """
+    count = keys.num_rows
+    floors = np.full(count, NO_FLOOR, dtype=np.int64)
+    if not count or not entries.num_rows:
+        return floors
+    key = spec.key
+    typed = _record_keys(spec.schema, key, keys, spec.instants, dict(spec.canonical))
+    depths = np.asarray(pc.cast(_one_array(entries.column(RECORD_DEPTH)), pa.int32()).to_numpy(zero_copy_only=False))
+    bars = _record_bars(entries)
+    for depth in np.unique(depths):
+        mine = depths == depth
+        bar = bars.filter(pa.array(mine))
+        if not depth:
+            np.maximum(floors, int(pc.max(bar).as_py()), out=floors)
+            continue
+        named = list(key[: int(depth)])
+        newest = (
+            pa.Table.from_arrays(
+                [*(_one_array(entries.column(column)).filter(pa.array(mine)) for column in named), bar],
+                names=[*named, _RECORD_BAR],
+            )
+            .group_by(named, use_threads=False)
+            .aggregate([(_RECORD_BAR, "max")])
+            .rename_columns([*named, _RECORD_BAR])
+        )
+        mine_keys = pa.Table.from_arrays(
+            [*typed[: int(depth)], pa.array(np.arange(count, dtype=np.int64))], names=[*named, _RECORD_AT]
+        )
+        met = mine_keys.join(newest, keys=named, join_type="inner", use_threads=False)
+        if met.num_rows:
+            at = np.asarray(met.column(_RECORD_AT).to_numpy(), dtype=np.int64)
+            value = np.asarray(met.column(_RECORD_BAR).to_numpy(), dtype=np.int64)
+            np.maximum.at(floors, at, value)
+    return floors
+
+
+def _above_recorded(spec: RecordSpec, page: pa.Table, entries: pa.Table) -> pa.Table | None:
+    """the record rows of ``page`` above what the record holds already for their depth and key (``entries``, read for
+    the pass's keys): a row whose bar (:func:`_record_bars`) is at or below the newest held bar of its depth and key is
+    left out. None for none left.
+
+    **Why** (2026-12-05): the apply replaces a record row by its key (bucket, depth, the table's key), so a later
+    change's entry with a lower stamp in the same minute replaced the higher one, and a late upsert between the two
+    came back. An entry not above the record's adds nothing in any bucket: a higher one is in its minute or a later one,
+    so it outlives the lower. In Arrow, one hash join of the page and the entries.
+    """
+    named = [RECORD_DEPTH, *spec.key]
+    held = (
+        pa.Table.from_arrays(
+            [*(entries.column(column) for column in named), _record_bars(entries)], names=[*named, _RECORD_BAR]
+        )
+        .group_by(named, use_threads=False)
+        .aggregate([(_RECORD_BAR, "max")])
+        .rename_columns([*named, _RECORD_BAR])
+    )
+    page = page.append_column(_RECORD_AT, pa.array(np.arange(page.num_rows, dtype=np.int64)))
+    met = page.join(held, keys=named, join_type="left outer", use_threads=False)
+    above = pc.fill_null(pc.greater(_record_bars(met), met.column(_RECORD_BAR)), True)
+    kept = met.filter(above)
+    if not kept.num_rows:
+        return None
+    order = pc.sort_indices(kept.column(_RECORD_AT))
+    return kept.take(order).select(spec.schema.names).cast(spec.schema)
