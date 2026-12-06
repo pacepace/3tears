@@ -1055,13 +1055,16 @@ async def delta_list_entry_at(root: Path, table: str, token: str, *, workers: Pr
 
 #: one record's facts for a range: (position, token, file, unconfirmed, intent, whole_table, reset, keys_unknown,
 #: cleanup, keys_only, owed)
-_Fact = tuple[int, str, "str | None", bool, bool, bool, bool, bool, bool, bool, "str | None"]
+_Fact = tuple[
+    int, str, "str | None", bool, bool, bool, bool, bool, bool, bool, "str | None", "int | None", "int | None"
+]
 
 
 def _fact(entry: Sequence[Any]) -> _Fact:
-    """an entry's facts for a range (:data:`_Fact`): its first nine, then whether its file is keys-only."""
+    """an entry's facts for a range (:data:`_Fact`): its first nine, then whether its file is keys-only, its owed kind,
+    and its ``s_min`` and ``s_max`` (2026-12-05: a copy's as-it-is check orders whole files by them)."""
     owed = entry[len(_FIELDS) + 1] if len(entry) > len(_FIELDS) + 1 else None
-    return (*entry[:9], len(entry) > len(_FIELDS) and bool(entry[len(_FIELDS)]), owed)
+    return (*entry[:9], len(entry) > len(_FIELDS) and bool(entry[len(_FIELDS)]), owed, entry[9], entry[10])
 
 
 def _records(facts: Sequence[_Fact]) -> tuple[DeltaFileRecord, ...]:
@@ -1084,6 +1087,8 @@ def _records(facts: Sequence[_Fact]) -> tuple[DeltaFileRecord, ...]:
             position=fact[0],
             keys_only=fact[9],
             owed=fact[10],
+            s_min=fact[11],
+            s_max=fact[12],
         )
         for index, fact in enumerate(facts)
     )

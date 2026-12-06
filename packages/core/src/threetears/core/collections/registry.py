@@ -134,6 +134,9 @@ class ListCatchUp:
     :ivar reason: why the table is not caught up: a list wait, a recovery's list reason, or the behind reason a wait
         met while applying (an owed or unconfirmed file) or the log's tail left; None when caught up
     :ivar recover: nothing was applied and the table recovers from the writer's full, as before
+    :ivar ranges: beside :attr:`files`, each record's range of row stamps as its list entry says it: (its epoch, its
+        ``s_min``, its ``s_max``), None for a writer's from before the field. The copy's as-it-is check reads it
+        (``copy_key_work.as_is_routed_of``, 2026-12-05), since the log no longer holds the record
     :ivar position_blocks: the list blocks the lookup of the mark's list position opened
     :ivar range_blocks: the list blocks the read of the records after it opened
     """
@@ -141,6 +144,7 @@ class ListCatchUp:
     files: tuple[tuple[str, str, bool], ...] = ()
     reason: str | None = None
     recover: bool = False
+    ranges: tuple[tuple[str, int | None, int | None], ...] = ()
     position_blocks: int = 0
     range_blocks: int = 0
 
@@ -1548,6 +1552,7 @@ class CollectionRegistry:
                 return self._from_list_refused(table_name, "whole_table_clears_nothing", blocks)
             reaches[record.token] = reach
         applied: list[tuple[str, str, bool]] = []
+        ranges: list[tuple[str, int | None, int | None]] = []
         hole: tuple[str, str] | None = None
         reached: str | None = None
         for record in records:
@@ -1613,6 +1618,7 @@ class CollectionRegistry:
                         )
                     await self._tell_keys(table_name, record.token, reach)
                 applied.append((record.token, record.file, reach.keys_only))
+                ranges.append((record.token, record.s_min, record.s_max))
             marks.applied(table_name, record.token)
             reached = record.token
             _epochs_applied().labels(table=table_name).inc()
@@ -1641,7 +1647,13 @@ class CollectionRegistry:
                 reason=hole[1],
                 detail={"epoch": hole[0], "read": token, "recorded": marks.recorded(table_name)},
             )
-            return ListCatchUp(files=tuple(applied), reason=hole[1], position_blocks=blocks[0], range_blocks=blocks[1])
+            return ListCatchUp(
+                files=tuple(applied),
+                reason=hole[1],
+                ranges=tuple(ranges),
+                position_blocks=blocks[0],
+                range_blocks=blocks[1],
+            )
         marks.advance_to(table_name, through)
         self._tell_caught_up(table_name)
         if walk is not None:
@@ -1651,6 +1663,7 @@ class CollectionRegistry:
         return ListCatchUp(
             files=tuple(applied),
             reason=self._behind.get(table_name),
+            ranges=tuple(ranges),
             position_blocks=blocks[0],
             range_blocks=blocks[1],
         )

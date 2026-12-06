@@ -2113,9 +2113,11 @@ class _TableState:
         keys heard after it onto nothing (:meth:`CopyFollower._clear_heard`). Everything heard before it was let go
         when it was heard. None: no reset is due
     :ivar listed: each epoch a catch-up from the durable list applied from its delta file
-        (``CollectionRegistry.catch_up_from_list``), onto (the file, whether keys-only): the merge applies those epochs
-        from these files (:meth:`CopyFollower._merge_from_files`), never asking the log for records its retention took.
-        Let go once the table is current (:meth:`CopyFollower._catch_up`). Empty: none
+        (``CollectionRegistry.catch_up_from_list``), onto (the file, whether keys-only, its entry's ``s_min`` and
+        ``s_max``, None for a writer's from before the field): the merge applies those epochs from these files
+        (:meth:`CopyFollower._merge_from_files`), never asking the log for records its retention took, and the as-it-is
+        check takes the range from here (``copy_key_work.as_is_routed_of``). Let go once the table is current
+        (:meth:`CopyFollower._catch_up`). Empty: none
     """
 
     heard: tuple[Any, ...] = ()
@@ -2129,7 +2131,7 @@ class _TableState:
     whole_left_out: Mapping[str, int] = field(default_factory=frozen)
     parked: Any = None
     emptied: str | None = None
-    listed: Mapping[str, tuple[str, bool]] = field(default_factory=frozen)
+    listed: Mapping[str, tuple[str, bool, int | None, int | None]] = field(default_factory=frozen)
     #: for a table the copy keeps a record of recent deletes of: the highest row epoch a change applied to it named
     #: (its records' ``s_max``), never lowered. The record's window is ``cleanup_floor`` of it, so the window moves only
     #: when the table applies a change, and a quiet table keeps its record (owner's ruling, 2026-12-05): no clock is
@@ -3865,7 +3867,10 @@ class CopyFollower:
         )
         if answer.files:
             state = self._states[table]
-            more = {epoch: (file, keys_only) for epoch, file, keys_only in answer.files}
+            # each epoch's range of row stamps beside its file, as its list entry says it (2026-12-05: the as-it-is
+            # check's range rule reads it; the log no longer holds the record that says it)
+            said = {epoch: (low, high) for epoch, low, high in answer.ranges}
+            more = {epoch: (file, keys_only, *said.get(epoch, (None, None))) for epoch, file, keys_only in answer.files}
             self._put(table, replace(state, listed=frozen({**state.listed, **more})))
         # the keys and clears the list's files told, applied before the table is judged
         await self._drained()
@@ -8035,13 +8040,17 @@ class CopyFollower:
         plan = await self._epoch_plan(take)
         named: dict[str, str] = {}
         whys: dict[str, str] = {}
+        # each epoch's range of row stamps as its record or list entry says it (s_min, s_max; None for a writer's from
+        # before the field), for the as-it-is check's range rule (fast-path order 2, 2026-12-05): one an epoch
+        ranges: dict[str, tuple[int | None, int | None]] = {}
         # the epochs a catch-up from the durable list applied take their file from it, never the log, which aged past
         # their records (owner's ruling 2026-12-04); the plan orders them with the rest, oldest token first: the list's
         # order, which is the log's
         listed = self._states[table.name].listed
         for epoch in plan.order:
             if epoch in listed:
-                file, keys_only = listed[epoch]
+                file, keys_only, low, high = listed[epoch]
+                ranges[epoch] = (low, high)
                 if keys_only:
                     whys[epoch] = "keys_only_file"
                 else:
@@ -8058,6 +8067,7 @@ class CopyFollower:
             if record is None:
                 # never read from L3 (decision 29): no record names a file, so the writer recovers the table
                 raise _FileWaitError(table.name, _no_record(table.name, epoch), epoch, "record_missing")
+            ranges[epoch] = (record.s_min, record.s_max)
             if record.delta_file is None:
                 whys[epoch] = "no_file_named"
             elif record.delta_file_keys_only:
@@ -8075,7 +8085,7 @@ class CopyFollower:
             (record.s_max for record in records if record is not None and record.s_max is not None), default=None
         )
         # the files applied as they are, and the keys they hold: no held row read for them, and no merge
-        flags, as_is = await self._as_is(table, take, plan, named, whys, root)
+        flags, as_is = await self._as_is(table, take, plan, named, whys, root, ranges)
         if flags is not None and bool(flags.all()):
             empty = pa.schema(list(self._reads[table.name].types.items())).empty_table()
             return _FromFiles(
@@ -8147,10 +8157,15 @@ class CopyFollower:
         named: Mapping[str, str],
         whys: Mapping[str, str],
         root: Path | None,
+        ranges: Mapping[str, tuple[int | None, int | None]],
     ) -> tuple[Any, tuple[tuple[str, tuple[int, int, int, int, int, bytes] | None, int], ...]]:
-        """the pass's files applied as they are and the keys they hold (``copy_key_work.as_is_of``), found in the
-        copy's worker process: none for a backend whose apply worker does not read a file by name, a table whose scope
-        is in its rows alone (its held scopes are read off each key's row), or an epoch naming no file.
+        """the pass's files applied as they are and the keys they hold (``copy_key_work.as_is_routed_of``), found in
+        the copy's worker process: none for a backend whose apply worker does not read a file by name, a table whose
+        scope is in its rows alone (its held scopes are read off each key's row), or an epoch naming no file.
+
+        Each named epoch's range of row stamps (``ranges``) goes with it; the range rule stays off (``keep_newer``
+        False) until the follower wiring switches it on with the apply's compare (fast-path order 3, after the
+        catch-up speed is measured on a quiet machine, owner's ruling of 2026-12-05). Off, its routes count nothing.
 
         :return: per key, whether a file applied as it is holds it (None: none is), and those files
         :rtype: tuple[numpy.ndarray | None, tuple[tuple[str, tuple | None, int], ...]]
@@ -8164,7 +8179,7 @@ class CopyFollower:
         ):
             return None, ()
         keys_ipc, _, plan_bytes = await asyncio.to_thread(_merge_ipc, take.keys, take.keys.slice(0, 0), plan)
-        flags, as_is = as_is_answer(
+        flags, as_is, _ = as_is_answer(
             await self._workers.run(
                 as_is_job,
                 table.name,
@@ -8175,6 +8190,8 @@ class CopyFollower:
                 plan_bytes,
                 tuple(sorted(named.items())),
                 str(root),
+                tuple((epoch, *ranges.get(epoch, (None, None))) for epoch in sorted(named)),
+                False,
             )
         )
         if not as_is or flags is None:

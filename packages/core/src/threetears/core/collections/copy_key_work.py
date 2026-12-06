@@ -20,13 +20,14 @@ from collections import Counter
 from collections.abc import Collection, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Final
+from typing import Any, Final, NamedTuple
 
 from threetears.core.collections.delta_files import (
     NO_FLOOR,
     RECORD_COPY_ONLY,
     RECORD_STAMP,
     DeltaFileUnreadableError,
+    DeltaTable,
     HeldDeltaRows,
     joined_key_texts,
     key_text_table,
@@ -58,8 +59,11 @@ __all__ = [
     "record_floors",
     "record_probes",
     "record_rows",
+    "AsIsRoutes",
     "as_is_answer",
     "as_is_job",
+    "as_is_routed_of",
+    "row_epoch_range",
     "HEARD_INLINE_TEXT_KEYS",
     "heard_scope_counts",
     "heard_split",
@@ -1266,6 +1270,59 @@ def _merged_of(
     return None, merged, np.asarray(at_of, dtype=np.int64), from_l3, fell_back, rows.applied, dropped, kept
 
 
+#: the range rule's per-key marks (:func:`as_is_routed_of`): no earlier epoch names the key; an earlier epoch naming
+#: it says no range and none could be worked out, so no file's stamps are above it
+_NOT_NAMED: Final = -1
+_UNSTAMPED: Final = (1 << 63) - 1
+
+
+class AsIsRoutes(NamedTuple):
+    """how the range rule routed a pass's whole files (:func:`as_is_routed_of`), counted a file: plain ints, so the
+    worker's answer carries them.
+
+    :ivar out_of_order: whole files sent to the merge because an earlier epoch of the pass naming one of their keys
+        stamped a row above their lowest stamp, or said no range and stamped nothing it could be worked out from
+    :ivar worked_out: files whose range of row stamps was worked out from their own ``epoch`` column (their record
+        said none), each once
+    :ivar unstamped: whole files sent to the merge because they say no range and their rows carry no stamp
+    """
+
+    out_of_order: int = 0
+    worked_out: int = 0
+    unstamped: int = 0
+
+
+def row_epoch_range(delta: DeltaTable) -> tuple[int, int] | None:
+    """the range of row stamps a delta file holds, worked out from the file itself: the lowest and highest of its rows'
+    ``epoch`` column and of its clears' stamps. None when any row or clear carries no stamp, or the file has no such
+    column: its order against another commit's rows is then unknown.
+
+    Why (owner's ruling of 2026-12-05, "a file that does not say its range of row stamps"): a record from a writer
+    before ``s_max`` (every 0.96.x release) says no range, yet every row of a versioned table's file carries its
+    stamp. One vectorised min and max over the column of the file already read, in the copy's worker; no extra read
+    and no Python value a row.
+
+    :param delta: the file, read
+    :ptype delta: DeltaTable
+    :return: (lowest, highest), or None
+    :rtype: tuple[int, int] | None
+    """
+    rows = delta.rows
+    if EPOCH_COLUMN not in rows.column_names or not rows.num_rows:
+        return None
+    column = rows.column(EPOCH_COLUMN)
+    if column.null_count:
+        return None
+    bounds = pc.min_max(column)
+    low, high = bounds["min"].as_py(), bounds["max"].as_py()
+    if delta.prefixes is not None and delta.prefixes.num_rows:
+        if delta.prefix_epochs is None or delta.prefix_epochs.null_count:
+            return None
+        clears = pc.min_max(delta.prefix_epochs)
+        low, high = min(low, clears["min"].as_py()), max(high, clears["max"].as_py())
+    return int(low), int(high)
+
+
 def as_is_of(
     table: str,
     key: Sequence[str],
@@ -1276,6 +1333,29 @@ def as_is_of(
     named: Sequence[tuple[str, str]],
     root: str | None,
 ) -> tuple[Any, tuple[tuple[str, tuple[int, int, int, int, int, bytes] | None, int], ...]]:
+    """:func:`as_is_routed_of` with the range rule off: today's route for every caller.
+
+    :return: per key, whether a file applied as it is holds it; each such file (its name, as it was verified, its
+        rows), in epoch order
+    :rtype: tuple[numpy.ndarray, tuple[tuple[str, tuple | None, int], ...]]
+    """
+    flags, found, _ = as_is_routed_of(table, key, instants, columns, keys, plan, named, root)
+    return flags, found
+
+
+def as_is_routed_of(
+    table: str,
+    key: Sequence[str],
+    instants: Collection[str],
+    columns: Collection[str],
+    keys: Any,
+    plan: tuple[Sequence[str], Any, Any, Any],
+    named: Sequence[tuple[str, str]],
+    root: str | None,
+    *,
+    ranges: Sequence[tuple[str, int | None, int | None]] = (),
+    keep_newer: bool = False,
+) -> tuple[Any, tuple[tuple[str, tuple[int, int, int, int, int, bytes] | None, int], ...], AsIsRoutes]:
     """the epochs' files a pass applies as they are, and the keys they hold: a file whose rows are whole
     (``DeltaTable.whole_rows``: in key order each key once, no delete marker, every row's write set every column) and
     every one of whose keys this pass takes with its epoch the key's last. Each such key's row after the change is the
@@ -1289,6 +1369,18 @@ def as_is_of(
     was hashed once a part): the catch-up of 2,295 delta files took 75.7 s over 51 passes, 31.9 s of it the copy's held
     rows read for the merge and 14.1 s the merge itself, though an LSF load's file holds new runs only and a results
     load's file every column of the rows it replaces.
+
+    **The range rule** (``keep_newer``; the design statement "the copy's fast path keeps the newer row", order 2, ruled
+    2026-12-05). A file applied as it is skips every earlier epoch's rows of its keys in the pass (the merge leaves
+    them out), so a copy holding the row epoch could lose a newer row an earlier commit wrote. With the rule on and
+    the row epoch held, a whole file is applied as it is only when, for every one of its keys an earlier epoch of the
+    pass names, that epoch's highest stamp is at or below the file's lowest; otherwise it goes to the merge, which
+    compares row epochs, counted ``out_of_order``. Each epoch's range is its record's (``ranges``: ``s_min`` and
+    ``s_max``); a record that says no range has it worked out from the file's own rows (:func:`row_epoch_range`, the
+    file read here anyway), and a file whose rows carry no stamp goes to the merge, counted ``unstamped``. Equal
+    stamps apply, as the held compare does. The held row is not compared here: the apply worker's compare does that
+    (``SharedCopyBackend.apply(keep_newer=...)``, order 1). Off, a copy holding the row epoch applies nothing as it is
+    (the guard below), as before; a copy holding no epoch keeps the file order whatever the switch.
 
     :param table: the table
     :ptype table: str
@@ -1306,51 +1398,84 @@ def as_is_of(
     :ptype named: Sequence[tuple[str, str]]
     :param root: the delta files' directory; None for none
     :ptype root: str | None
+    :param ranges: each epoch's range of row stamps as its record or list entry says it, ``(epoch, s_min, s_max)``;
+        either None (or the epoch absent) when it says none
+    :ptype ranges: Sequence[tuple[str, int | None, int | None]]
+    :param keep_newer: the range rule is on (set by no production caller until the follower wiring, order 3)
+    :ptype keep_newer: bool
     :return: per key, whether a file applied as it is holds it; each such file (its name, as it was verified, its
-        rows), in epoch order
-    :rtype: tuple[numpy.ndarray, tuple[tuple[str, tuple | None, int], ...]]
+        rows), in epoch order; how the range rule routed the files
+    :rtype: tuple[numpy.ndarray, tuple[tuple[str, tuple | None, int], ...], AsIsRoutes]
     """
     order, positions, bounds, no_epoch = plan
     count = keys.num_rows
     flags = np.zeros(count, dtype=bool)
     if root is None or not count:
-        return flags, ()
-    if EPOCH_COLUMN in columns:
+        return flags, (), AsIsRoutes()
+    ranged = keep_newer and EPOCH_COLUMN in columns
+    if EPOCH_COLUMN in columns and not ranged:
         # Why (2026-12-05): a copy holding the row epoch keeps the newer row by it (the owner's ruling of 2026-12-04,
         # HeldDeltaRows), and a file applied as it is replaces the key's row whatever the copy held: a late record's
         # older row would land over the newer one, unread. Every such file goes through the merge, which compares
         # the file row with the held row it already reads by key. A copy holding no epoch keeps the file order, so
-        # applying a whole file as it is stays exact there
-        return flags, ()
+        # applying a whole file as it is stays exact there. The range rule (keep_newer) lifts this for the files it
+        # proves in order, once the follower wires it with the apply's compare (fast-path order 3)
+        return flags, (), AsIsRoutes()
     files_of = dict(named)
     # function-local and read-only: how many epochs name each file (a commit of several records names one file: its
     # changes are applied once, by the merge)
     naming = Counter(name for _, name in named)
+    # function-local and read-only: each epoch's range as its record says it, both ends or none; one an epoch
+    said = {epoch: (int(low), int(high)) for epoch, low, high in ranges if low is not None and high is not None}
     # each key's last epoch in the pass (its index in order); a key no epoch orders never
     last = np.full(count, -1, dtype=np.int64)
     for at in range(len(order)):
         last[positions[int(bounds[at]) : int(bounds[at + 1])]] = at
     last[np.asarray(no_epoch, dtype=bool)] = -1
+    # per key, the highest stamp an epoch before the one at hand names it with (_UNSTAMPED when one of them says no
+    # range and none could be worked out; _NOT_NAMED for none): one int64 a pass key, raised an epoch at a time
+    earlier = np.full(count, _NOT_NAMED, dtype=np.int64) if ranged else None
+    out_of_order = worked_out = unstamped = 0
     index = HeldDeltaRows(key, keys, {}, instants=instants)
     found: list[tuple[str, tuple[int, int, int, int, int, bytes] | None, int]] = []
     for at, epoch in enumerate(order):
         name = files_of.get(epoch)
-        if name is None or naming[name] != 1:
-            continue
-        try:
-            delta, checked = read_delta_table_checked(Path(root) / name, table=table)
-        except FileNotFoundError, DeltaFileUnreadableError:
-            # NOSILENT: the merge reads it again and answers the wait it is (decision 29), counted and logged there
-            continue
-        if not delta.whole_rows(columns):
-            continue
-        mine = index.positions_of(delta.rows.select(list(key)))
-        if (mine < 0).any() or not (last[mine] == at).all():
-            # a key it holds that this pass does not take at it, or that a later epoch changes again: merged
-            continue
-        flags[mine] = True
-        found.append((name, None if checked is None else checked.as_plain(), int(delta.rows.num_rows)))
-    return flags, tuple(found)
+        bracket = said.get(epoch)
+        mine: Any = None
+        whole = False
+        delta: DeltaTable | None = None
+        checked = None
+        if name is not None and naming[name] == 1:
+            try:
+                delta, checked = read_delta_table_checked(Path(root) / name, table=table)
+            except FileNotFoundError, DeltaFileUnreadableError:
+                # NOSILENT: the merge reads it again and answers the wait it is (decision 29), counted and logged there
+                delta = None
+        if delta is not None:
+            if ranged and bracket is None:
+                bracket = row_epoch_range(delta)
+                worked_out += bracket is not None
+            if delta.whole_rows(columns):
+                mine = index.positions_of(delta.rows.select(list(key)))
+                # a key it holds that this pass does not take at it, or that a later epoch changes again: merged
+                whole = not ((mine < 0).any() or not (last[mine] == at).all())
+        if whole and earlier is not None:
+            if bracket is None:
+                # its rows carry no stamp: the careful route
+                unstamped += 1
+                whole = False
+            elif bool((earlier[mine] > bracket[0]).any()):
+                out_of_order += 1
+                whole = False
+        if whole:
+            assert delta is not None  # noqa: S101 -- whole only for a file read above
+            flags[mine] = True
+            found.append((name, None if checked is None else checked.as_plain(), int(delta.rows.num_rows)))
+        if earlier is not None:
+            run = positions[int(bounds[at]) : int(bounds[at + 1])]
+            high = _UNSTAMPED if bracket is None else bracket[1]
+            earlier[run] = np.maximum(earlier[run], high)
+    return flags, tuple(found), AsIsRoutes(out_of_order, worked_out, unstamped)
 
 
 def as_is_job(
@@ -1362,23 +1487,38 @@ def as_is_job(
     plan: tuple[tuple[str, ...], bytes, bytes, bytes],
     named: tuple[tuple[str, str], ...],
     root: str | None,
-) -> tuple[bytes, tuple[tuple[str, tuple[int, int, int, int, int, bytes] | None, int], ...]]:
-    """:func:`as_is_of`: the worker's job (the files read and checked here, off the volume).
+    ranges: tuple[tuple[str, int | None, int | None], ...] = (),
+    keep_newer: bool = False,
+) -> tuple[bytes, tuple[tuple[str, tuple[int, int, int, int, int, bytes] | None, int], ...], tuple[int, int, int]]:
+    """:func:`as_is_routed_of`: the worker's job (the files read and checked here, off the volume).
 
-    :return: the keys' flags, bool bytes; the files applied as they are
-    :rtype: tuple[bytes, tuple[tuple[str, tuple | None, int], ...]]
+    :return: the keys' flags, bool bytes; the files applied as they are; the routes (:class:`AsIsRoutes`) as plain ints
+    :rtype: tuple[bytes, tuple[tuple[str, tuple | None, int], ...], tuple[int, int, int]]
     """
     _one_cpu()
-    flags, found = as_is_of(table, key, instants, columns, from_ipc(keys), epoch_plan_answer(plan), named, root)
-    return _flags(flags), found
+    flags, found, routes = as_is_routed_of(
+        table,
+        key,
+        instants,
+        columns,
+        from_ipc(keys),
+        epoch_plan_answer(plan),
+        named,
+        root,
+        ranges=ranges,
+        keep_newer=keep_newer,
+    )
+    return _flags(flags), found, tuple(routes)
 
 
 def as_is_answer(
-    answer: tuple[bytes, tuple[tuple[str, tuple[int, int, int, int, int, bytes] | None, int], ...]],
-) -> tuple[Any, tuple[tuple[str, tuple[int, int, int, int, int, bytes] | None, int], ...]]:
-    """:func:`as_is_job`'s answer read back: the keys' flags as numpy, and the files."""
-    flags, found = answer
-    return _unflags(flags), found
+    answer: tuple[
+        bytes, tuple[tuple[str, tuple[int, int, int, int, int, bytes] | None, int], ...], tuple[int, int, int]
+    ],
+) -> tuple[Any, tuple[tuple[str, tuple[int, int, int, int, int, bytes] | None, int], ...], AsIsRoutes]:
+    """:func:`as_is_job`'s answer read back: the keys' flags as numpy, the files, and the routes."""
+    flags, found, routes = answer
+    return _unflags(flags), found, AsIsRoutes(*routes)
 
 
 def merged_job(
