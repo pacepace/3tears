@@ -706,6 +706,8 @@ module = [
     "threetears.datasources.reply_arrow",
     # and Arrow's memory pool in a serving process (the system allocator, release_unused)
     "threetears.core.arrow_pool",
+    # and a process's memory report, which reads Arrow's default pool's bytes where pyarrow is installed
+    "threetears.core.process_memory",
     # and the CPU-quota helper, which sizes pyarrow's thread pools
     "threetears.core.utils.cpu_quota",
     # and the shared-memory Arrow store, which writes and maps Arrow IPC files

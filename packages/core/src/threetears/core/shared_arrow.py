@@ -123,6 +123,7 @@ from threetears.core.eviction import (
 )
 from threetears.core.loop_turns import LoopTurns
 from threetears.core._process_pool_internals import kill_live_workers
+from threetears.core.process_memory import REPORT_SECONDS, job_running, start_memory_report
 from threetears.core.processes import exit_with_parent, name_process, start_worker_server
 from threetears.observe import BuildOnce, FrozenWeakKeys, FrozenWeakSet, contain, get_logger, remove_tree, slow_path
 from threetears.observe.metrics import counter, histogram
@@ -4990,7 +4991,8 @@ def _run_job(
         with contextlib.ExitStack() as held:
             tables = None if handed is None else held.enter_context(handed.mapped())
             mapped = None if version is None else held.enter_context(read_version(root, version))
-            value = job(JobContext(version=mapped, result=slot, tables=tables), *args)
+            with job_running(job.__qualname__):
+                value = job(JobContext(version=mapped, result=slot, tables=tables), *args)
     except Exception as exc:  # prawduct:allow prawduct/broad-except -- sent back and raised in the serving process, which handles it as the job's own failure
         contain(exc, log=log, what="a shared Arrow job failed; raised in the serving process", level="warning")
         error = _sendable(exc)
@@ -5079,9 +5081,12 @@ def _worker_start(
     process_name: str | None = None,
     together: Any = None,
     lifelines: tuple[multiprocessing.connection.Connection, ...] = (),
+    role: str = "worker",
+    report_seconds: float = REPORT_SECONDS,
 ) -> None:
     """a pool worker's start: it exits when the serving process dies (its parent is the fork server, which outlives
-    a killed serving process while any worker lives), names itself, runs the pool's own initializer, then waits for
+    a killed serving process while any worker lives), names itself, reports its memory under its pool's role
+    (:func:`~threetears.core.process_memory.start_memory_report`), runs the pool's own initializer, then waits for
     the rest of its generation and keeps one lifeline of its own.
 
     Waiting at ``together`` (a barrier of the generation's workers) holds every worker in its start until all are
@@ -5104,12 +5109,17 @@ def _worker_start(
     :ptype together: Any
     :param lifelines: the write ends of the generation's pipes, one per worker
     :ptype lifelines: tuple[multiprocessing.connection.Connection, ...]
+    :param role: the role its memory report is labelled by: its pool's (a bounded label, never a pid)
+    :ptype role: str
+    :param report_seconds: seconds between its memory reports
+    :ptype report_seconds: float
     :return: nothing
     :rtype: None
     """
     exit_with_parent(serving=serving)
     if process_name is not None:
         name_process(process_name)
+    start_memory_report(role, report_seconds=report_seconds)
     if initializer is not None:
         initializer(*initargs)
     if together is not None:
@@ -5431,6 +5441,9 @@ class SharedArrowPool:
         on Linux (:func:`~threetears.core.processes.name_process`, cut to 15 bytes): every worker the fork server
         forks has its command line, so this tells this pool's workers from another's; None keeps the server's
     :ptype process_name: str | None
+    :param memory_report_seconds: seconds between each worker's memory reports
+        (:func:`~threetears.core.process_memory.start_memory_report`, labelled by ``process_name``, else ``name``)
+    :ptype memory_report_seconds: float
     """
 
     def __init__(
@@ -5444,10 +5457,12 @@ class SharedArrowPool:
         initargs: tuple[Any, ...] = (),
         preload: Sequence[str] = (),
         process_name: str | None = None,
+        memory_report_seconds: float = REPORT_SECONDS,
     ) -> None:
         if workers < 1:
             raise ValueError("a pool needs a worker")
         self._process_name = process_name
+        self._memory_report_seconds = memory_report_seconds
         self._store = store
         self._workers = workers
         self._private_bytes = private_bytes
@@ -5952,7 +5967,16 @@ class SharedArrowPool:
             max_workers=self._workers,
             mp_context=self._context,
             initializer=_worker_start,
-            initargs=(self._serving, self._initializer, self._initargs, self._process_name, together, lifelines),
+            initargs=(
+                self._serving,
+                self._initializer,
+                self._initargs,
+                self._process_name,
+                together,
+                lifelines,
+                self._process_name or self._name,
+                self._memory_report_seconds,
+            ),
         )
         with self._reaping_lock:
             self._shutdown_locks = self._shutdown_locks.with_entry(pool, threading.Lock())
