@@ -1380,8 +1380,10 @@ class TestAChangeCostsItsOwnRowsAtAMillion:
     ) -> None:
         """Flips if the newer-row compare (``apply(keep_newer=True)``) reads held rows beyond the epoch at each
         replaced written row's place, searches again, or turns the older row's key away by deleting it. The five rows'
-        change at 1,000,000 rows, every held row at epoch 20, the first written row at 12: one turned away, the held
-        row kept, and the same bounds as the five rows' unflagged."""
+        change at 1,000,000 rows, every held row at epoch 20, the first written row at 12: turned away, the held row
+        kept, and the same bounds as the five rows' unflagged. The located table's fifth row, a held item moved to
+        another scope's part at epoch 1, is turned away too (2026-12-05: the compare covers a row that moves between
+        parts); keyed with its scope, the fifth row is new and compared with nothing."""
         schema = _ITEMS.append(pa.field("epoch", pa.int64()))
         backend = await _backend(store, ("items", schema, rule))
         try:
@@ -1390,9 +1392,10 @@ class TestAChangeCostsItsOwnRowsAtAMillion:
             change = _five(rule).append_column("epoch", pa.array([12, 25, 20, 1, 1], pa.int64()))
             applied = await backend.apply([ChangePage(ROWS, "items", change)], keep_newer=True)
             width = len(rule.key)
-            # one gather and one compare a written row replacing a held row in its part: at most the change's rows
+            # one gather and one compare a written row replacing a held row, in its part or where its move found it:
+            # at most the change's rows
             assert 0 < applied.compared <= change.num_rows, applied.compared
-            assert applied.turned_away == 1
+            assert applied.turned_away == (2 if rule.locator is not None else 1)
             assert 0 < applied.ordered <= 2 * change.num_rows * (_log(_PER) + 4) * width, applied.ordered
             assert applied.matched <= 2 * change.num_rows * (_log(_PER) + 2) * width, applied.matched
             assert (applied.matched > 0) == (rule.locator is not None), applied.matched

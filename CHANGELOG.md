@@ -159,13 +159,19 @@ on a part rewritten by its join (not saying it is in key order) and on a table c
 already found. Only when a row is turned away are the rows filtered and the part spliced again. The hooks' derived
 pages are never compared.
 
+A row a located table's change moves to another scope's part is compared too, with the held row in the part it
+leaves: that part is mapped and its leaving keys searched before any part is rewritten (the search its own rewrite
+did, done earlier and handed to it, never twice), and the held epoch gathered at each place found. A moved row turned
+away stays in its old part, never lands in the new one, keeps its locator value, and the hooks hear neither part of
+it. Change cost, 5 rows into a located million-row table, 2 of them moved (one turned away) and one more turned away
+in place: compared 5, turned away 2; matched 31, located 250 and stamped 8, as unflagged; ordered 65 against 114 and
+parts mapped 5 against 6 unflagged (the parts only the turned-away rows touched are left alone).
+
 The flag is off by default and no caller sets it yet, so every change applies exactly as before; the copy follower's
 delta-file passes will set it (reports `design-delta-save-overlaps-the-copy.md`, the fast path's order 3).
 
-**Not covered:** a key a located table's change moves to another scope's part (its held row in another part) applies
-as before, uncompared.
-
 **Added:** `Applied.compared` (written rows compared with their held row's epoch) and `Applied.turned_away`;
+`Applied.mapped` (the held parts of the changed tables the rewrite mapped, each once, the locator's aside);
 `ApplyPlan.keep_newer`, which `apply_job` reads (off by default: a plan built without it applies as before).
 
 ### core: readers keep the newer row against stamped deletes and clears, within one pass

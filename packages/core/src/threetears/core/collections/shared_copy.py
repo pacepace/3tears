@@ -986,6 +986,10 @@ class Applied:
     #: of those, the rows turned away: written below the held row's epoch (both known), so the copy kept the held row
     #: and no one heard of the written one
     turned_away: int = 0
+    #: the held parts of the changed tables the apply's rewrite (``_apply_table``) mapped to rewrite or search, each
+    #: once, its locator's aside: the parts the change's rows land in and its keys are held in, never another.
+    #: Counted, never timed
+    mapped: int = 0
 
 
 @dataclass(frozen=True, slots=True)
@@ -1200,6 +1204,8 @@ class _Outcome:
     #: :attr:`Applied.turned_away`)
     compared: int = 0
     turned_away: int = 0
+    #: held parts the rewrite mapped (:attr:`Applied.mapped`)
+    mapped: int = 0
 
 
 @dataclass(frozen=True, slots=True)
@@ -3380,6 +3386,7 @@ def _part_rows(
     named: pa.Table | None,
     result: _Result | None = None,
     newer: _Newer | None = None,
+    found: np.ndarray | None = None,
 ) -> pa.Table | None:
     """a part's rows with a change applied: its held rows but those whose keys the change names, and the rows it
     writes, in key order; written in place when the change replaces held rows one for one (:func:`_in_place`).
@@ -3399,11 +3406,16 @@ def _part_rows(
     :param newer: flagged (:attr:`ApplyPlan.keep_newer`), where a written row below its held row's epoch is turned
         away, the held row kept; None applies every written row
     :ptype newer: _Newer | None
+    :param found: the held rows the change names, found (and counted) before (:func:`_moved_newer`), the rows of
+        keys it turned away left out; None finds them here
+    :ptype found: np.ndarray | None
     :return: the rows; None for a held part the change leaves as it is
     :rtype: pa.Table | None
     """
     hits = None
-    if held is not None and named is not None and held.num_rows and named.num_rows:
+    if found is not None:
+        hits = found if len(found) else None
+    elif held is not None and named is not None and held.num_rows and named.num_rows:
         found = rows_named(held, named, key)
         if result is not None:
             result.matched += held.num_rows
@@ -3453,6 +3465,148 @@ def _no_null_key(rows: pa.Table | None, key: Sequence[str]) -> bool:
     return rows is None or not any(rows.column(column).null_count for column in key)
 
 
+def _splices(
+    own: pa.Table, written: pa.Table | None, named: pa.Table | None, deleted: pa.Table | None, key: Sequence[str]
+) -> bool:
+    """whether a held part is rewritten by key (:func:`_spliced_part`): it says it is in key order, and the change
+    names no null key in it; otherwise by its join (:func:`_part_rows`)."""
+    return states_key_order(own.schema, key) and all(_no_null_key(t, key) for t in (written, named, deleted))
+
+
+def _leaving(
+    named: pa.Table | None, written: pa.Table | None, deleted: pa.Table | None, key: Sequence[str]
+) -> pa.Table | None:
+    """the keys a part holds that the change moves out of it: those it names there (``named``) but neither writes
+    there (``written``) nor deletes (``deleted``); for a located table, keys written into another scope's part. One
+    hash of the change's own keys a side; None for none."""
+    leaving = named.select(list(key)) if named is not None and named.num_rows else None
+    if leaving is not None and written is not None and written.num_rows:
+        leaving = leaving.take(rows_not_named(leaving, written, key))
+    if leaving is not None and leaving.num_rows and deleted is not None and deleted.num_rows:
+        leaving = leaving.take(rows_not_named(leaving, deleted, key))
+    return leaving if leaving is not None and leaving.num_rows else None
+
+
+@dataclass(frozen=True, slots=True)
+class _Moving:
+    """a held part the change moves keys out of, mapped and searched once before any part is rewritten
+    (:func:`_moved_newer`), so the rewrite of each part takes what was found here and searches nothing again.
+
+    :ivar own: the part as mapped (its order mark)
+    :ivar held: the same part under the table's schema
+    :ivar leaving: the part's rows whose keys move out of it, and stay out: a key turned away is left in place
+    :ivar hits: a part rewritten by its join (:func:`_splices` false), the rows of every key the change names
+        (``rows_named``), those of keys turned away left out; None for a part rewritten by key
+    """
+
+    own: pa.Table
+    held: pa.Table
+    leaving: np.ndarray
+    hits: np.ndarray | None
+
+
+def _moved_newer(
+    held: Mapping[str, Path],
+    schema: pa.Schema,
+    key: Sequence[str],
+    change: _Settled,
+    targets_of: Mapping[str, str],
+    by_part: Mapping[str, pa.Table],
+    named_by_part: Mapping[str, pa.Table],
+    deleted_by_part: Mapping[str, pa.Table],
+    result: _Result,
+    newer: _Newer,
+) -> tuple[Mapping[str, _Moving], pa.Table | None]:
+    """a flagged change's rows that move between parts compared by epoch with the held rows they move from: each part
+    a key leaves is mapped and searched for its leaving keys once, here, where the rewrite of that part would search
+    them anyway, and the held epoch is gathered at each place found. A written row below its held row's (both known)
+    is turned away: its key stays where it was held, and its row lands nowhere.
+
+    **Why** (2026-12-05): the compare in a part's own rewrite (:func:`_spliced_part`, :func:`_newer_joined`) sees a
+    written row's held row only in the part it is written to. A located table's change that moves a key to another
+    scope's part holds the older row in the part it leaves, which the rewrite of that part finds only to remove it,
+    and the parts are rewritten one after another, so the part a row lands in may be written before the part it
+    leaves is read. Finding the leaving keys before any part is rewritten decides both parts first; the search is the
+    one the rewrite did, done earlier and handed to it, so a row that stays in its part costs nothing more, and a
+    moved one its epoch's gather (the key and epoch columns at its place, no other held value) and one compare.
+
+    :param held: the table's held parts, by name
+    :ptype held: Mapping[str, Path]
+    :param schema: the table's columns
+    :ptype schema: pa.Schema
+    :param key: the table's key
+    :ptype key: Sequence[str]
+    :param change: the table's change settled
+    :ptype change: _Settled
+    :param targets_of: each held part a held tier's rename names anew, by its held name
+    :ptype targets_of: Mapping[str, str]
+    :param by_part: the change's rows by the part they land in
+    :ptype by_part: Mapping[str, pa.Table]
+    :param named_by_part: the keys the change names by the held part holding them
+    :ptype named_by_part: Mapping[str, pa.Table]
+    :param deleted_by_part: the keys the change deletes by the held part holding them
+    :ptype deleted_by_part: Mapping[str, pa.Table]
+    :param result: the job's result: the parts mapped and the values searched, counted
+    :ptype result: _Result
+    :param newer: the table's compare, counting the rows compared and taking the keys turned away
+    :ptype newer: _Newer
+    :return: each part keys leave, as found, by its held name; and the keys turned away (None for none)
+    :rtype: tuple[Mapping[str, _Moving], pa.Table | None]
+    """
+    found: dict[str, _Moving] = {}
+    taken: list[tuple[str, pa.Table]] = []
+    written = change.rows
+    named = change.named
+    for source, named_here in named_by_part.items():
+        written_here = by_part.get(targets_of.get(source, source))
+        deleted_here = deleted_by_part.get(source)
+        leaving = _leaving(named_here, written_here, deleted_here, key)
+        if source not in held or leaving is None:
+            continue
+        own = _map(held[source])
+        result.mapped += 1
+        rows = _under(own, schema)
+        hits = None
+        if _splices(own, written_here, named_here, deleted_here, key):
+            places = key_places(own, _key_sorted_rows(leaving, key), key)
+            result.matched += places.compared
+            at = places.places[places.held]
+        else:
+            # the join's own search (:func:`_part_rows`), done here and handed to it
+            hits = rows_named(rows, named, key)
+            result.matched += rows.num_rows
+            at = hits[rows_named(rows.take(pa.array(hits)), leaving, key)]
+        found[source] = _Moving(own, rows, at, hits)
+        if len(at) and EPOCH_COLUMN in rows.column_names and EPOCH_COLUMN in written.column_names:
+            taken.append((source, rows.select([*key, EPOCH_COLUMN]).take(pa.array(at))))
+    if not taken or not written.num_rows:
+        return found, None
+    moved = pa.concat_tables([rows for _, rows in taken])
+    held_codes, written_codes = key_codes([moved.select(list(key)), written.select(list(key))], key)
+    order = np.argsort(written_codes, kind="stable")
+    ranked = written_codes[order]
+    place = np.minimum(np.searchsorted(ranked, held_codes), len(ranked) - 1)
+    at = ranked[place] == held_codes
+    below = np.zeros(moved.num_rows, dtype=bool)
+    if at.any():
+        epochs = written.select([EPOCH_COLUMN]).take(pa.array(order[place[at]]))
+        below[at] = newer.below(epochs, moved.column(EPOCH_COLUMN).filter(pa.array(at)), np.ones(int(at.sum()), bool))
+    if not below.any():
+        return found, None
+    turned = moved.filter(pa.array(below)).select(list(key))
+    newer.turned.append(turned)
+    # a turned-away key is no leaving key: its held row stays in its part
+    start = 0
+    for source, rows in taken:
+        stays = below[start : start + rows.num_rows]
+        start += rows.num_rows
+        if stays.any():
+            moving = found[source]
+            kept_hits = None if moving.hits is None else np.setdiff1d(moving.hits, moving.leaving[stays])
+            found[source] = replace(moving, leaving=moving.leaving[~stays], hits=kept_hits)
+    return found, turned
+
+
 @dataclass(frozen=True, slots=True)
 class _Spliced:
     """a held part rewritten by key (:func:`_spliced_part`).
@@ -3478,6 +3632,7 @@ def _spliced_part(
     key: Sequence[str],
     result: _Result,
     newer: _Newer | None = None,
+    leaving_at: np.ndarray | None = None,
 ) -> _Spliced | None:
     """a held part in key order with a change applied by key: its rows of the keys the change names found by search
     (``arrow_keys.key_places``, the keys held in this part alone), the rows it writes spliced in at their places
@@ -3509,18 +3664,19 @@ def _spliced_part(
     :param newer: flagged (:attr:`ApplyPlan.keep_newer`), where a written row below its held row's epoch is turned
         away, the held row kept; None applies every written row
     :ptype newer: _Newer | None
+    :param leaving_at: the part's rows of the keys the change moves out of it, found before (:func:`_moved_newer`);
+        None finds them here
+    :ptype leaving_at: np.ndarray | None
     :return: the part rewritten; None for a part not saying it is in key order, or a change naming a null key, which
         the caller rewrites as before (:func:`_part_rows`), that part alone
     :rtype: _Spliced | None
     """
-    if not states_key_order(own.schema, key) or not all(_no_null_key(t, key) for t in (written, named, deleted)):
+    if not _splices(own, written, named, deleted, key):
         return None
     # the named keys the change does not write into this part (deleted, or for a located table moved to another
     # scope's part) are searched here; a key it writes here is found by the splice itself, searched once. One hash of
     # the change's own keys tells them apart
-    leaving = named.select(list(key)) if named is not None and named.num_rows else None
-    if leaving is not None and written is not None and written.num_rows:
-        leaving = leaving.take(rows_not_named(leaving, written, key))
+    leaving = _leaving(named, written, deleted, key) if leaving_at is None else None
     gone = None
     found_rows: list[np.ndarray] = []
     if deleted is not None and deleted.num_rows:
@@ -3529,9 +3685,9 @@ def _spliced_part(
         found_rows.append(found.places[found.held])
         if found.held.any():
             gone = held.take(pa.array(found.places[found.held]))
-        if leaving is not None and leaving.num_rows:
-            leaving = leaving.take(rows_not_named(leaving, deleted, key))
-    if leaving is not None and leaving.num_rows:
+    if leaving_at is not None:
+        found_rows.append(leaving_at)
+    elif leaving is not None:
         found = key_places(own, _key_sorted_rows(leaving, key), key)
         result.matched += found.compared
         found_rows.append(found.places[found.held])
@@ -3635,6 +3791,8 @@ class _Result:
     #: written rows whose epoch was compared with the held row's, and those turned away (:attr:`Applied.compared`)
     compared: int = 0
     turned_away: int = 0
+    #: held parts the rewrite mapped (:attr:`Applied.mapped`)
+    mapped: int = 0
 
     def adopt(self, table: str, part: str, file: str, body: pa.Buffer, digest: bytes) -> pa.Table:
         """take a full's part file, written as the store holds ``part``, as that part: its IPC bytes copied into the
@@ -3979,6 +4137,7 @@ def _apply_table(
         before = None
         if held and table not in tables.whole:
             before = pa.concat_tables([_map(path, schema) for _, path in sorted(held.items())])
+            result.mapped += len(held)
             if (found := _deleted_of(before, change.deleted, key)) is not None:
                 gone.append(found)
         rows = (
@@ -4011,6 +4170,30 @@ def _apply_table(
     # a held tier the change's new runs land in past copy_parts.TIER_LIMIT is renamed to cover them: its rows are
     # read under its held name, written under its new one, and the held name dropped
     by_part, renamed = _placed(rule, change.rows, held, index)
+    #: the change's named keys and its deleted keys by the part holding them (a held part's name), each part's
+    #: searched in that part alone
+    named_by_part: Mapping[str, pa.Table] = EMPTY
+    deleted_by_part: Mapping[str, pa.Table] = EMPTY
+    named_parts: pa.Array | None = None
+    if named is not None:
+        named_parts = _key_parts(rule, named, held, named_names, index)
+        named_by_part = _by_part(named, named_parts)
+        if change.deleted.num_rows:
+            deleted_names = None if by_value is None else by_value.names_of(rule, change.deleted)
+            deleted_by_part = _by_part(change.deleted, _key_parts(rule, change.deleted, held, deleted_names, index))
+    #: flagged, each part a key moves out of, mapped and searched before any part is rewritten (2026-12-05:
+    #: :func:`_moved_newer`'s why); a row turned away there lands nowhere, so the change is placed again without it
+    #: (its rows alone, the fault case alone)
+    moving: Mapping[str, _Moving] = EMPTY
+    if newer is not None and named_by_part:
+        targets_of = {was: now for now, was in renamed.items()}
+        moving, moved_away = _moved_newer(
+            held, schema, key, change, targets_of, by_part, named_by_part, deleted_by_part, result, newer
+        )
+        if moved_away is not None:
+            by_part, renamed = _placed(
+                rule, change.rows.take(rows_not_named(change.rows, moved_away, key)), held, index
+            )
     #: the index pairs of packs this change made new or cut again
     recut: list[pa.Table] = []
     if tables.packing(table):
@@ -4018,30 +4201,29 @@ def _apply_table(
         if fresh.num_rows:
             recut.append(fresh)
     targets = set(by_part)
-    #: the change's named keys and its deleted keys by the part holding them (a held part's name), each part's
-    #: searched in that part alone
-    named_by_part: Mapping[str, pa.Table] = EMPTY
-    deleted_by_part: Mapping[str, pa.Table] = EMPTY
-    if named is not None:
-        named_parts = _key_parts(rule, named, held, named_names, index)
+    if named_parts is not None:
         moved = {was: now for now, was in renamed.items()}
         targets |= {moved.get(part, part) for part in set(pc.unique(named_parts.drop_null()).to_pylist()) & set(held)}
-        named_by_part = _by_part(named, named_parts)
-        if change.deleted.num_rows:
-            deleted_names = None if by_value is None else by_value.names_of(rule, change.deleted)
-            deleted_by_part = _by_part(change.deleted, _key_parts(rule, change.deleted, held, deleted_names, index))
     #: the packs this change emptied or cut again
     repacked: list[str] = []
     for part in sorted(targets):
         source = renamed.get(part, part)
-        own = _map(held[source]) if source in held else None
-        held_rows = None if own is None else _under(own, schema)
+        leaves = moving.get(source)
+        own: pa.Table | None = None
+        held_rows: pa.Table | None = None
+        if leaves is not None:
+            # mapped and its leaving keys searched once already (:func:`_moved_newer`)
+            own, held_rows = leaves.own, leaves.held
+        elif source in held:
+            own = _map(held[source])
+            held_rows = _under(own, schema)
+            result.mapped += 1
         if source != part:
             result.drop(table, source)
         proven: dict[str, Any] = {}
         spliced = (
             None
-            if own is None or held_rows is None
+            if own is None or held_rows is None or (leaves is not None and leaves.hits is not None)
             else _spliced_part(
                 own,
                 held_rows,
@@ -4051,6 +4233,7 @@ def _apply_table(
                 key,
                 result,
                 newer,
+                None if leaves is None else leaves.leaving,
             )
         )
         if spliced is None:
@@ -4058,7 +4241,8 @@ def _apply_table(
             # :meth:`_Result.write`) or naming a null key: its rows as before, hashed and sorted, that part alone
             if held_rows is not None and (found := _deleted_of(held_rows, change.deleted, key, result)) is not None:
                 gone.append(found)
-            rows = _part_rows(schema, held_rows, by_part.get(part), key, named, result, newer)
+            hits = None if leaves is None else leaves.hits
+            rows = _part_rows(schema, held_rows, by_part.get(part), key, named, result, newer, hits)
         else:
             if spliced.gone is not None:
                 gone.append(spliced.gone)
@@ -6207,6 +6391,7 @@ def apply_job(context: JobContext, plan: ApplyPlan) -> _Outcome:
         adopted=result.adopted,
         compared=result.compared,
         turned_away=result.turned_away,
+        mapped=result.mapped,
     )
 
 
@@ -7461,6 +7646,7 @@ class SharedCopyBackend:
             held_rows_written=outcome.held_written,
             compared=outcome.compared,
             turned_away=outcome.turned_away,
+            mapped=outcome.mapped,
         )
 
     async def _land_by_state(
@@ -7760,6 +7946,7 @@ class SharedCopyBackend:
             held_rows_written=outcome.held_written,
             compared=outcome.compared,
             turned_away=outcome.turned_away,
+            mapped=outcome.mapped,
         )
 
     def _held_largest(self, base: str | None, pages: Sequence[ChangePage]) -> Mapping[str, int]:
