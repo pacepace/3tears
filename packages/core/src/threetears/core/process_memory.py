@@ -37,6 +37,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import ctypes
+import functools
 import os
 import sys
 import threading
@@ -65,6 +66,7 @@ except ImportError:  # NOSILENT: DuckDB is optional; without it no process can r
 
 __all__ = [
     "MemoryReporter",
+    "job_name",
     "job_running",
     "register_duckdb",
     "start_memory_report",
@@ -749,6 +751,24 @@ def _reporter() -> MemoryReporter | None:
     """
     reporter = _PROCESS.peek(os.getpid())
     return reporter if reporter is not None and reporter.running else None
+
+
+def job_name(job: Callable[..., object]) -> str:
+    """the name a report gives a pool's job: its function's qualified name. A ``functools.partial`` is named by the
+    function it wraps (it has no name of its own), and any other callable object by its class.
+
+    Why (2026-12-06): a pool named each job by ``job.__qualname__``; the hub hands its record encoding as a partial,
+    so every such job failed in its worker with ``AttributeError`` and a whole load failed on it.
+
+    :param job: the job a pool runs
+    :ptype job: Callable[..., object]
+    :return: its name
+    :rtype: str
+    """
+    while isinstance(job, functools.partial):
+        job = job.func
+    name = getattr(job, "__qualname__", None)
+    return name if isinstance(name, str) else type(job).__qualname__
 
 
 @contextlib.contextmanager

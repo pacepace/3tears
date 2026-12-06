@@ -123,7 +123,7 @@ from threetears.core.eviction import (
 )
 from threetears.core.loop_turns import LoopTurns
 from threetears.core._process_pool_internals import kill_live_workers
-from threetears.core.process_memory import REPORT_SECONDS, job_running, start_memory_report
+from threetears.core.process_memory import REPORT_SECONDS, job_name, job_running, start_memory_report
 from threetears.core.processes import exit_with_parent, name_process, start_worker_server
 from threetears.observe import BuildOnce, FrozenWeakKeys, FrozenWeakSet, contain, get_logger, remove_tree, slow_path
 from threetears.observe.metrics import counter, histogram
@@ -4991,7 +4991,7 @@ def _run_job(
         with contextlib.ExitStack() as held:
             tables = None if handed is None else held.enter_context(handed.mapped())
             mapped = None if version is None else held.enter_context(read_version(root, version))
-            with job_running(job.__qualname__):
+            with job_running(job_name(job)):
                 value = job(JobContext(version=mapped, result=slot, tables=tables), *args)
     except Exception as exc:  # prawduct:allow prawduct/broad-except -- sent back and raised in the serving process, which handles it as the job's own failure
         contain(exc, log=log, what="a shared Arrow job failed; raised in the serving process", level="warning")

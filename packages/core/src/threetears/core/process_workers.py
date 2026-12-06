@@ -36,7 +36,7 @@ from concurrent.futures import Future, ProcessPoolExecutor
 from concurrent.futures.process import BrokenProcessPool
 from typing import Any
 
-from threetears.core.process_memory import REPORT_SECONDS, job_running
+from threetears.core.process_memory import REPORT_SECONDS, job_name, job_running
 from threetears.core.processes import start_pool_worker, start_worker_server
 from threetears.core.utils.cpu_quota import arrow_io_threads, effective_cpu_count
 from threetears.observe import get_logger
@@ -119,7 +119,7 @@ def _pooled_call(job: Callable[..., Any], args: tuple[Any, ...]) -> Any:
     :return: its answer
     :rtype: Any
     """
-    with job_running(job.__qualname__):
+    with job_running(job_name(job)):
         return _plain_call(job, args)
 
 

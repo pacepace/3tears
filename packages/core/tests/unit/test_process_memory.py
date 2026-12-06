@@ -5,6 +5,7 @@ an event loop; and a real pool's worker reporting under its pool's role."""
 from __future__ import annotations
 
 import asyncio
+import functools
 import itertools
 import os
 import time
@@ -14,6 +15,7 @@ import pytest
 
 from threetears.core.process_memory import (
     MemoryReporter,
+    job_name,
     job_running,
     register_duckdb,
     start_memory_report,
@@ -267,3 +269,52 @@ def test_a_shared_arrow_pool_worker_reports_under_its_pools_role(tmp_path: Path)
     # no process name given: the pool's name is the role
     assert role == "memory test computes"
     assert job_now is not None and job_now.endswith("_reported_in_store_worker")
+
+
+def _tagged_in_store_worker(tag: str, context: JobContext) -> tuple[str, str | None]:
+    """a shared Arrow pool's job given its first argument by ``functools.partial``.
+
+    :param tag: bound by the partial
+    :ptype tag: str
+    :param context: the job's context
+    :ptype context: JobContext
+    :return: the tag, and the job a report made now names
+    :rtype: tuple[str, str | None]
+    """
+    return tag, start_memory_report("unused").report().job_now
+
+
+def test_a_job_handed_as_a_partial_runs_and_is_named_by_its_function(tmp_path: Path) -> None:
+    """Flips if a pool names a job by an attribute a ``functools.partial`` lacks: every such job then failed in its
+    worker with ``AttributeError: 'functools.partial' object has no attribute '__qualname__'`` (the hub's record
+    encoding is handed so; a whole load failed on it, 2026-12-06)."""
+
+    async def run() -> tuple[str, str | None]:
+        pool = SharedArrowPool(
+            SharedArrowStore(str(tmp_path / "shm"), max_bytes=16 << 20),
+            workers=1,
+            private_bytes=1 << 40,
+            name="memory test partials",
+            memory_report_seconds=0.1,
+        )
+        try:
+            job = functools.partial(_tagged_in_store_worker, "bound")
+            answer: tuple[str, str | None] = (await pool.run(job, read=False)).value
+        finally:
+            await pool.close()
+        return answer
+
+    tag, job_now = asyncio.run(run())
+    assert tag == "bound"
+    assert job_now is not None and job_now.endswith("_tagged_in_store_worker")
+
+
+def test_a_job_is_named_by_its_function_whatever_wraps_it() -> None:
+    assert job_name(_reported).endswith("_reported")
+    assert job_name(functools.partial(functools.partial(_reported, 1.0))).endswith("_reported")
+
+    class _Called:
+        def __call__(self) -> None:
+            return None
+
+    assert job_name(_Called()).endswith("_Called")
