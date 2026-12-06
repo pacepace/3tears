@@ -44,6 +44,7 @@ Shared_Clean:     150000 kB
 _PAGE = os.sysconf("SC_PAGE_SIZE")
 
 
+# parity-exempt: stands in for one function (the reporter's ``read``: a /proc path to its text), not a class with a protocol to match
 class _FakeProc:
     """a fake ``/proc``: each file's text, or missing (``FileNotFoundError``); the resident pages settable, which
     ``statm`` and ``status`` both say."""
