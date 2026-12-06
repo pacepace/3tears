@@ -6,6 +6,13 @@ packages (bumped in lock-step).
 
 ## Unreleased
 
+### core: a transaction's highest stamp is never lowered by a later in-place draw
+
+`CallerTransaction.in_place_epoch` now keeps the transaction's highest stamp (`s_max`) as the greater of what it held
+and the stamp it draws, as a stamped write's reported stamps already did. Before, it set `s_max` to its draw, so a
+draw made after a stamped write whose rows carried a stamp above this process's clock lowered it: the transaction's
+scopes were touched (`last_epoch`), and its `before_commit` steps told, with a stamp below one it wrote.
+
 ### core: a delta file rebuilt from L3 carries its stamps where each is known exactly
 
 A file the writer recreates or confirms from L3 (`DeltaRecreator`) for a versioned table is now written stamped, as
