@@ -660,3 +660,31 @@ async def test_the_follower_hands_the_as_is_check_each_records_range_and_leaves_
         assert keep_newer is False, "a production caller switched the range rule on"
         assert {epoch for epoch, _ in named} == {epoch for epoch, _, _ in ranges}
         assert all(said[(table, epoch)] == (low, high) for epoch, low, high in ranges), (ranges, said)
+
+
+def test_a_whole_file_with_stamped_rows_and_unstamped_clears_orders_by_its_rows_and_holds_back_later_files(
+    _volume: Path,
+) -> None:
+    """Flips if a whole file whose rows carry their stamps but whose clears carry none (a load file rebuilt from L3,
+    its reach prefixes cleared unstamped) takes the careful route when it is the later file (only its rows' lowest
+    stamp orders it; its own clears come before its rows in its own commit), or if, as the earlier file, a later whole
+    file of its keys is applied as it is (a clear of unknown stamp could hide that file's rows, as L3's marker does)."""
+
+    def cleared_file(label: str, rows: list[tuple[str, int, int, int]]) -> str:
+        delta = TableDelta(name="results", types=_ROW_TYPES, key=_ROW_KEY)
+        delta.clears([{"state": "VA"}])
+        delta.rows([{"state": s, "geo_id": g, "votes": v, "epoch": e} for s, g, v, e in sorted(rows)], list(_ROW_TYPES))
+        return write_delta_file(_volume, delta, label)
+
+    early = _rows_file(_volume, "early", [("VA", 1, 1, 10)])
+    late = cleared_file("late", [("VA", 1, 2, 20), ("VA", 2, 3, 21)])
+    delta, _ = copy_key_work.read_delta_table_checked(_volume / late, table="results")
+    assert delta.prefixes is not None and delta.prefixes.num_rows and delta.prefix_epochs is None
+    flags, found, routes = _routed(_volume, [("inc:2", early), ("inc:3", late)], ())
+    assert (flags, found) == ([True, True], [late]), routes
+    assert (routes.out_of_order, routes.unstamped) == (0, 0), routes
+    first = cleared_file("first", [("VA", 1, 1, 10)])
+    after = _rows_file(_volume, "after", [("VA", 1, 2, 20), ("VA", 2, 3, 21)])
+    flags, found, routes = _routed(_volume, [("inc:2", first), ("inc:3", after)], ())
+    assert (flags, found) == ([False, False], []), "a file after an unstamped clear of its keys was applied as it is"
+    assert (routes.out_of_order, routes.unstamped) == (1, 0), routes
