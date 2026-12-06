@@ -154,9 +154,10 @@ before as well; one needless prefix read per drop per confirm is gone.
 as it is only when, for every one of its keys an earlier epoch of the pass names, that epoch's highest row stamp is at
 or below the file's lowest; otherwise it goes to the merge, which compares row epochs (counted `out_of_order`). Each
 epoch's range is its record's or list entry's (`s_min`, `s_max`). A record that says no range (every writer before
-`s_max`, all 0.96.x releases) has it worked out from the file's own `epoch` column and clear stamps, one min and max of
-the file already read in the worker (counted `worked_out`); a file whose rows carry no stamp goes to the merge (counted
-`unstamped`). Equal stamps apply. Cost: no read added (one file read a pass, as before) and no Python value a row.
+`s_max`, all 0.96.x releases) has it worked out from the file's own `epoch` column, one min and max of the file already
+read in the worker (counted `worked_out`); a file whose rows carry no stamp goes to the merge (counted `unstamped`). A
+file's own clears never hold it back (they come before its rows in its own commit), but as the earlier file a clear
+with no stamp holds back every later whole file of its keys. Equal stamps apply. Cost: no read added (one file read a pass, as before) and no Python value a row.
 
 The switch is off by default and no production caller sets it, so a copy holding `epoch` still merges every file and a
 copy holding none still applies whole files as before. The copy follower now hands the check each epoch's range (from
