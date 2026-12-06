@@ -148,7 +148,11 @@ from threetears.core.collections.copy_key_work import (
     as_is_answer,
     as_is_job,
     merged_answer,
+    merged_flags,
     merged_job,
+    merged_rows_files,
+    MERGED_KEYS,
+    MERGED_SCOPES,
     newest_by_scope_job,
     newest_by_scope_of,
     page_scopes_answer,
@@ -1134,6 +1138,25 @@ class _StagesDeltaFiles(Protocol):
         ...
 
 
+@runtime_checkable
+class _StagesMergedRows(Protocol):
+    """a copy's backend whose stage holds tables of its store by reference (``copy_stages.SharedCopyStages``): a pass's
+    merge and its pages are cut in the copy's worker and written to the store (``copy_key_work.merged_job`` with
+    ``staging``), and staged as the worker wrote them, never read here. Each call blocking: on a thread."""
+
+    def merged_rows_slot(self) -> tuple[str, str, int, int, str, bytes, int]:
+        """a slot of the store for one table's pass, as plain data (``copy_key_work.merged_slot_plain``)."""
+        ...
+
+    def merged_rows(self, slot: tuple[str, str, int, int, str, bytes, int]) -> Mapping[str, Any]:
+        """the slot's tables, claimed and mapped: each keeps its files while it is held, the store's to let go after."""
+        ...
+
+    def discard_merged_rows(self, slot: tuple[str, str, int, int, str, bytes, int]) -> None:
+        """the slot let go unclaimed (its job failed, was abandoned, or its worker died)."""
+        ...
+
+
 @dataclass(frozen=True, slots=True)
 class _FromFiles:
     """a pass's rows of one opted-in table, merged from its epochs' files onto the copy's rows (on a thread).
@@ -1154,6 +1177,42 @@ class _FromFiles:
     fallbacks: Mapping[str, tuple[int, frozenset[str]]]
     applied: int
     as_is: tuple[tuple[str, tuple[int, int, int, int, int, bytes] | None, int], ...] = ()
+
+
+@dataclass(frozen=True, slots=True)
+class _MergedStage:
+    """a pass's stage of one opted-in table as the copy's worker cut it into the store (:class:`_StagesMergedRows`):
+    tables mapped from the store, staged by reference, and the flags the follower's bookkeeping needs.
+
+    :ivar keys: the keys staged (key columns as text), mapped from the store
+    :ivar rows: their rows, a table a file, mapped from the store
+    :ivar scopes: for a table whose scope is in its rows, each staged key with its rows' scopes (copied out of the
+        store, so the follower's bookkeeping never holds the store's files); None otherwise
+    :ivar staged: per key of the take, whether the worker staged it
+    :ivar left_out: per key of the take, whether it was left pending for a held scope
+    :ivar by_l3: per key of the take, whether it is to be read from L3 and staged here
+    :ivar as_is: the files applied as they are (:class:`_FromFiles`'s)
+    """
+
+    keys: Any
+    rows: tuple[Any, ...]
+    scopes: Any
+    staged: Any
+    left_out: Any
+    by_l3: Any
+    as_is: tuple[tuple[str, tuple[int, int, int, int, int, bytes] | None, int], ...] = ()
+
+
+def _copied(table: Any) -> Any:
+    """a table's own copy, its buffers this process's (a mapped table's let go of the store's files). Blocking: on a
+    thread.
+
+    :param table: the table
+    :ptype table: pyarrow.Table
+    :return: the copy
+    :rtype: pyarrow.Table
+    """
+    return from_ipc(ipc_bytes(table))
 
 
 @dataclass(frozen=True, slots=True)
@@ -8239,6 +8298,9 @@ class CopyFollower:
         :rtype: _Staged
         :raises _FileWaitError: when a key's epoch file is missing or unreadable (the caller holds the table)
         """
+        if table.delta_files and isinstance(self._backend, _StagesMergedRows):
+            # the merge's rows and its pages stay in the store, cut in the copy's worker (:meth:`_stage_merged`)
+            return await self._stage_merged(table, take, keys_stage, rows_stage, held)
         at = table.scope_in_key
         held_scopes = _scope_array(held) if held else None
         #: for a table that opts in to delta files: every key's row merged from its epochs' files, once this pass
@@ -8352,6 +8414,237 @@ class CopyFollower:
             path = root / name
             size = path.stat().st_size if checked is None else checked.size
             backend.stage_delta_file(rows_stage, table.name, path, rows=count, nbytes=size, checked=checked)
+
+    async def _stage_merged(
+        self,
+        table: FollowedTable,
+        take: _Take,
+        keys_stage: str,
+        rows_stage: str,
+        held: frozenset[str],
+    ) -> _Staged:
+        """:meth:`_stage_keyed` of a table that opts in to delta files, over a backend whose stage holds its store's
+        tables (:class:`_StagesMergedRows`): the merge, and each page's held scopes, filters and cut, run in the copy's
+        worker (``copy_key_work.merged_job`` with ``staging``), which writes the stage's keys and rows into the store;
+        here they are staged by reference, never read. A key read from L3 instead (an older writer's epoch, a key no
+        epoch orders) is read and staged here a page at a time, as before.
+
+        Why (cobalt prod 2026-12-06, ``diagnosis-serving-cold-start-memory-2026-12-06``): the merge's answer was every
+        merged row of the table as one pickled ``bytes`` in this process, then each page of 999 keys was scoped,
+        filtered (a copy) and staged on the event loop, the pages held until the apply joined them (590 ms on the
+        loop). One pass staged 1.44M rows: this process rose 2.9 to 4.96 GiB for three minutes, with 19 loop stalls.
+        Now it holds the store's tables mapped (their pages the store's, counted by its bound) and a byte a key of
+        flags; the pass's rows never pass through its own memory.
+
+        :param table: the table
+        :ptype table: FollowedTable
+        :param take: the pass's keys at their epochs
+        :ptype take: _Take
+        :param keys_stage: the keys' stage
+        :ptype keys_stage: str
+        :param rows_stage: the rows' stage
+        :ptype rows_stage: str
+        :param held: the scopes a write in progress holds
+        :ptype held: frozenset[str]
+        :return: what was staged, and what was left pending
+        :rtype: _Staged
+        :raises _FileWaitError: when a key's epoch file is missing or unreadable (the caller holds the table)
+        """
+        row_scoped = table.scope is not None and table.scope_in_key is None
+        held_scopes = _scope_array(held) if held else None
+        # function-local: the keys read from L3 this pass, by why
+        fallbacks: dict[str, dict[str, Any]] = {}
+        try:
+            merged = await self._merged_in_store(table, take, fallbacks, held, row_scoped)
+        except _FileWaitError, LookupError:
+            raise
+        except Exception as exc:
+            # nothing of this pass staged yet: the table's earlier stage is whole and kept (_stage)
+            raise _PartlyStaged(exc, None) from exc
+        count = take.keys.num_rows
+        # function-local, as _stage_keyed's: which keys this pass staged and which it left for a held scope
+        staged = np.zeros(count, dtype=bool)
+        left_out = np.array(merged.left_out, dtype=bool)
+        row_scopes: list[Any] = [merged.scopes] if row_scoped else []
+        torn = False
+        scoped_done = 0
+        try:
+            if merged.keys.num_rows:
+                torn = True
+                await asyncio.to_thread(self._stage_merged_pages, table, keys_stage, rows_stage, merged)
+                torn = False
+                staged |= merged.staged
+            # the keys read from L3 by key instead (a fallback, counted): a page at a time, as _stage_keyed reads them
+            for start in range(0, count, self._page_size):
+                page_l3 = merged.by_l3[start : start + self._page_size]
+                if not page_l3.any():
+                    continue
+                scoped_done = len(row_scopes)
+                chunk_positions = start + np.flatnonzero(page_l3)
+                chunk = take.keys.take(pa.array(chunk_positions))
+                rows = await self._rows_from_l3(table, chunk)
+                if row_scoped:
+                    # the worker kept these keys on the copy's same rows (the copy changes only by this follower's
+                    # applies, never during its pass): their held rows' scopes, for the new rows' judgment
+                    mine, _ = await self._held_scopes(table, chunk, held_scopes)
+                    scopes, stays, rows_stay = await self._page_scopes(table, chunk, rows, mine, held_scopes)
+                    row_scopes.append(scopes)
+                    if stays is not None:
+                        left_out[chunk_positions[~stays]] = True
+                        chunk_positions = chunk_positions[stays]
+                        chunk, rows = await self._kept(chunk, stays, rows, rows_stay)
+                if not chunk.num_rows:
+                    continue
+                torn = True
+                await asyncio.to_thread(
+                    self._backend.stage_keys, keys_stage, table.name, table.key, chunk, rows_stage=rows_stage
+                )
+                await asyncio.to_thread(self._backend.stage_rows, rows_stage, table.name, rows, table.key)
+                torn = False
+                staged[chunk_positions] = True
+            scoped_done = len(row_scopes)
+        except _FileWaitError, LookupError:
+            raise
+        except Exception as exc:
+            if torn or merged.as_is:
+                # as _stage_keyed: a keys page without its rows, or files staged after the pages: read again
+                raise
+            part = (
+                await self._staged_now(table, take, staged, np.zeros(count, dtype=bool), row_scopes[:scoped_done])
+                if staged.any()
+                else None
+            )
+            raise _PartlyStaged(exc, part) from exc
+        if merged.as_is:
+            await asyncio.to_thread(self._stage_as_is, table, rows_stage, merged.as_is)
+            self._staged_files = with_entry(
+                self._staged_files,
+                table.name,
+                self._staged_files.get(table.name, frozenset()) | frozenset(file for file, _, _ in merged.as_is),
+            )
+        if fallbacks:
+            self._fell_back(table, fallbacks)
+        return await self._staged_now(table, take, staged, left_out, row_scopes)
+
+    def _stage_merged_pages(self, table: FollowedTable, keys_stage: str, rows_stage: str, merged: _MergedStage) -> None:
+        """the worker's stage staged by reference: its keys (a keys page in each stage, as each page's keys were) and
+        its rows, a page a file. Blocking: on a thread.
+
+        A keys page then a rows page for every key at once is the change a keys page and a rows page a page made: a
+        pass's keys are distinct, so no page's keys undo another page's rows.
+        """
+        self._backend.stage_keys(keys_stage, table.name, table.key, merged.keys, rows_stage=rows_stage)
+        for rows in merged.rows:
+            self._backend.stage_rows(rows_stage, table.name, rows, table.key)
+
+    async def _merged_in_store(
+        self,
+        table: FollowedTable,
+        take: _Take,
+        fallbacks: dict[str, dict[str, Any]],
+        held: frozenset[str],
+        row_scoped: bool,
+    ) -> _MergedStage:
+        """a pass's merge of a table that opts in to delta files, and its pages cut, in the copy's worker, written into
+        a slot of the backend's store (``copy_key_work.merged_job`` with ``staging``) and claimed here mapped. The
+        slot is let go unclaimed whenever the job does not answer (it failed, its worker died, the pass was
+        cancelled) or answers a wait: nothing of it is left in the store.
+
+        :param table: the table
+        :ptype table: FollowedTable
+        :param take: the pass's keys at their epochs
+        :ptype take: _Take
+        :param fallbacks: the keys read from L3 this pass, by why: their count and the files named; filled here
+        :ptype fallbacks: dict[str, dict[str, Any]]
+        :param held: the scopes a write in progress holds
+        :ptype held: frozenset[str]
+        :param row_scoped: whether the table's scope is in its rows alone
+        :ptype row_scoped: bool
+        :return: the stage
+        :rtype: _MergedStage
+        :raises _FileWaitError: when an epoch's file is missing or unreadable
+        """
+        backend = self._backend
+        assert isinstance(backend, _StagesMergedRows)  # noqa: S101 -- _stage_keyed's condition
+        plan, named, whys, root, flags, as_is = await self._merge_inputs(table, take)
+        count = take.keys.num_rows
+        if flags is not None and bool(flags.all()):
+            # every key's row is a file's, applied as it is (never a table whose scope is in its rows, _as_is): its
+            # keys staged as they were taken (a selection, no copy), no merge
+            return _MergedStage(
+                keys=take.keys.select(list(table.key)),
+                rows=(),
+                scopes=None,
+                staged=np.ones(count, dtype=bool),
+                left_out=np.zeros(count, dtype=bool),
+                by_l3=np.zeros(count, dtype=bool),
+                as_is=as_is,
+            )
+        held_rows = await self._held_arrow(table, take.keys if flags is None else take.keys.filter(pa.array(~flags)))
+        keys_ipc, held_ipc, plan_bytes = await asyncio.to_thread(_merge_ipc, take.keys, held_rows, plan)
+        del held_rows
+        mine_ipc = b""
+        if row_scoped:
+            # the copy's key and scope columns of the pass's keys, read once (a page's read each, before): the worker
+            # judges each page's held scopes from them
+            mine = await self._copy_rows_of_keys(table, table.key, take.keys)
+            mine_ipc = await asyncio.to_thread(ipc_bytes, mine)
+            del mine
+        slot = await asyncio.to_thread(backend.merged_rows_slot)
+        tables: Mapping[str, Any] = frozen()
+        try:
+            wait, _rows, _at, _from_l3, fell_back, _applied = await self._workers.run(
+                merged_job,
+                table.name,
+                tuple(table.key),
+                frozenset(table.instant_keys),
+                keys_ipc,
+                held_ipc,
+                plan_bytes,
+                tuple(sorted(named.items())),
+                tuple(sorted(whys.items())),
+                None if root is None else str(root),
+                b"" if flags is None else np.asarray(flags, dtype=bool).tobytes(),
+                (
+                    slot,
+                    self._page_size,
+                    (table.scope[0], table.scope[1]) if row_scoped and table.scope is not None else None,
+                    mine_ipc,
+                    tuple(sorted(held)) if held else None,
+                ),
+            )
+            if wait is None:
+                tables = await asyncio.to_thread(backend.merged_rows, slot)
+        except BaseException:
+            # the job failed, its worker died or the pass was cancelled: the slot goes, whatever it holds (shielded,
+            # so a second cancel cannot leave it)
+            await asyncio.shield(asyncio.to_thread(backend.discard_merged_rows, slot))
+            raise
+        if wait is not None:
+            await asyncio.to_thread(backend.discard_merged_rows, slot)
+            name, epoch, why, error = wait
+            if why == "file_unreadable":
+                log.warning(
+                    "an epoch's delta file is on the volume and cannot be read",
+                    extra={"extra_data": {"table": table.name, "epoch": epoch, "file": name, "error": error}},
+                )
+            # never read around (decision 29): the table waits for the writer to recreate it, counted and logged
+            raise _FileWaitError(table.name, name, epoch, why)
+        for why, keys_read, files in fell_back:
+            fell = fallbacks.setdefault(why, {"keys": 0, "files": set()})
+            fell["keys"] += keys_read
+            fell["files"] |= set(files)
+        staged, left_out, by_l3 = await asyncio.to_thread(merged_flags, tables)
+        scopes = await asyncio.to_thread(_copied, tables[MERGED_SCOPES]) if row_scoped else None
+        return _MergedStage(
+            keys=tables[MERGED_KEYS],
+            rows=tuple(merged_rows_files(tables)),
+            scopes=scopes,
+            staged=staged,
+            left_out=left_out,
+            by_l3=by_l3,
+            as_is=as_is,
+        )
 
     async def _staged_now(
         self, table: FollowedTable, take: _Take, staged: Any, left_out: Any, row_scopes: Sequence[Any]
@@ -8672,27 +8965,7 @@ class CopyFollower:
         :raises _FileWaitError: when an epoch's file is missing or unreadable
         :raises GenerationUnavailableError: when the log cannot be read (the pass fails and is tried again)
         """
-        plan = await self._epoch_plan(take)
-        named: dict[str, str] = {}
-        whys: dict[str, str] = {}
-        # every epoch's record in one read of the log (a key): one read an epoch was 560 round trips for one load's
-        # pass, 23-47 s of its staging (replay run 20, 2026-11-29)
-        records = (
-            (None,) * len(plan.order)
-            if self._changes is None
-            else await read_changes(self._changes, table.name, plan.order)
-        )
-        for epoch, record in zip(plan.order, records, strict=True):
-            if record is None:
-                # never read from L3 (decision 29): no record names a file, so the writer recovers the table
-                raise _FileWaitError(table.name, _no_record(table.name, epoch), epoch, "record_missing")
-            if record.delta_file is None:
-                whys[epoch] = "no_file_named"
-            else:
-                named[epoch] = record.delta_file
-        root = delta_files_root()
-        # the files applied as they are, and the keys they hold: no held row read for them, and no merge
-        flags, as_is = await self._as_is(table, take, plan, named, whys, root)
+        plan, named, whys, root, flags, as_is = await self._merge_inputs(table, take)
         if flags is not None and bool(flags.all()):
             empty = pa.schema(list(self._reads[table.name].types.items())).empty_table()
             return _FromFiles(
@@ -8743,6 +9016,44 @@ class CopyFollower:
             applied=applied + sum(rows for _, _, rows in as_is),
             as_is=as_is,
         )
+
+    async def _merge_inputs(
+        self, table: FollowedTable, take: _Take
+    ) -> tuple[_EpochPlan, dict[str, str], dict[str, str], Path | None, Any, tuple[tuple[str, Any, int], ...]]:
+        """what a pass's merge of a table that opts in to delta files starts from: the epoch plan, each epoch's file
+        (or why it names none), the files' directory, and the files applied as they are with the keys they hold.
+
+        :param table: the table
+        :ptype table: FollowedTable
+        :param take: the pass's keys at their epochs
+        :ptype take: _Take
+        :return: the plan, the files named, the whys, the root, the as-is keys' flags (None for none) and the files
+        :rtype: tuple
+        :raises _FileWaitError: when an epoch's record is gone
+        """
+        plan = await self._epoch_plan(take)
+        # function-local: each epoch's file, or why it names none (one an epoch, a commit, never one a key)
+        named: dict[str, str] = {}
+        whys: dict[str, str] = {}
+        # every epoch's record in one read of the log (a key): one read an epoch was 560 round trips for one load's
+        # pass, 23-47 s of its staging (replay run 20, 2026-11-29)
+        records = (
+            (None,) * len(plan.order)
+            if self._changes is None
+            else await read_changes(self._changes, table.name, plan.order)
+        )
+        for epoch, record in zip(plan.order, records, strict=True):
+            if record is None:
+                # never read from L3 (decision 29): no record names a file, so the writer recovers the table
+                raise _FileWaitError(table.name, _no_record(table.name, epoch), epoch, "record_missing")
+            if record.delta_file is None:
+                whys[epoch] = "no_file_named"
+            else:
+                named[epoch] = record.delta_file
+        root = delta_files_root()
+        # the files applied as they are, and the keys they hold: no held row read for them, and no merge
+        flags, as_is = await self._as_is(table, take, plan, named, whys, root)
+        return plan, named, whys, root, flags, as_is
 
     async def _as_is(
         self,

@@ -64,7 +64,9 @@ import pyarrow as pa
 
 from threetears.core.cache.duckdb import STAGE_PREFIX, StagedChange
 from threetears.core.collections.copy_follower import is_reload_stage
+from threetears.core.collections.copy_key_work import MERGED_PIECE_BYTES, merged_slot_of, merged_slot_plain
 from threetears.core.collections.copy_lane import ApplyLane
+from threetears.core.collections.copy_pieces import APPLY_PIECE_BYTES
 from threetears.core.collections.copy_reload import Reload, ReloadLane
 from threetears.core.collections.delta_files import CheckedFile
 from threetears.core.declared import whole_read_block
@@ -79,7 +81,7 @@ from threetears.core.collections.shared_copy import (
     SharedCopyBackend,
     part_files_page,
 )
-from threetears.core.frozen_state import EMPTY, with_entry, without_entries
+from threetears.core.frozen_state import EMPTY, frozen, with_entry, without_entries
 from threetears.interfaces.keyed.rows import DeclaredKey
 from threetears.observe import get_logger
 
@@ -323,6 +325,55 @@ class SharedCopyStages:
         with self._lock:
             self._added(_named(stage), table, [page])
         return int(rows)
+
+    def merged_rows_slot(self) -> tuple[str, str, int, int, str, bytes, int]:
+        """a slot of the copy's store for one table's pass, as plain data (``copy_key_work.merged_slot_plain``): the
+        copy's worker merges the pass there and writes its stage into it (``copy_key_work.merged_job`` with
+        ``staging``); claimed by :meth:`merged_rows`, or let go by :meth:`discard_merged_rows`. Reserved a piece at a
+        time (``SharedArrowStore.reserve_pieces``): counted against the store's bound as it grows. Blocking (a sweep):
+        on a thread.
+
+        Why the store (cobalt prod 2026-12-06, ``diagnosis-serving-cold-start-memory-2026-12-06``): the merge's rows
+        came back to the serving process as one pickled ``bytes`` and were cut and held here until the apply: one pass
+        of 1.44M rows took the serving process from 2.9 to 4.96 GiB for three minutes.
+
+        :return: the slot
+        :rtype: tuple[str, str, int, int, str, bytes, int]
+        :raises SharedArrowFullError: when the store has no room for its first piece
+        """
+        slot = self._backend.store.reserve_pieces(MERGED_PIECE_BYTES, grow_to=APPLY_PIECE_BYTES)
+        return merged_slot_plain(slot)
+
+    def merged_rows(self, slot: tuple[str, str, int, int, str, bytes, int]) -> Mapping[str, Any]:
+        """a merged slot's tables (``copy_key_work.merged_job``), claimed and mapped: each a table over the store's
+        files, never read into this process. The claim is let go at once: a table staged from it keeps its files (the
+        store counting them, ``MappedSegment``) until the stage lets it go, and the store's next sweep then removes
+        them. Blocking (the files mapped): on a thread.
+
+        :param slot: the slot (:meth:`merged_rows_slot`)
+        :ptype slot: tuple[str, str, int, int, str, bytes, int]
+        :return: its tables, by name
+        :rtype: Mapping[str, pyarrow.Table]
+        :raises LookupError: when the worker wrote nothing into it
+        """
+        segment = self._backend.store.claim(merged_slot_of(slot))
+        if segment is None:
+            raise LookupError(f"merged slot {slot[1]} holds nothing: its pass is read again")
+        try:
+            return frozen(dict(segment.tables))
+        finally:
+            segment.close()
+
+    def discard_merged_rows(self, slot: tuple[str, str, int, int, str, bytes, int]) -> None:
+        """let a merged slot go unclaimed (its job failed, was abandoned, or its worker died): whatever it holds goes.
+        Harmless on a slot claimed already. Blocking (a sweep): on a thread.
+
+        :param slot: the slot (:meth:`merged_rows_slot`)
+        :ptype slot: tuple[str, str, int, int, str, bytes, int]
+        :return: nothing
+        :rtype: None
+        """
+        self._backend.store.discard(merged_slot_of(slot))
 
     def stage_keys(
         self,

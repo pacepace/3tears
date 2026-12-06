@@ -9,6 +9,24 @@ packages (bumped in lock-step).
 This patch line (0.96.x) takes new public API by the project owner's standing decision for the line, which is why the
 API-growth version check is red on it.
 
+### core: a copy pass's merged rows stay in the store, never in the serving process
+
+**Fixed:** a copy follower's pass over a table that opts in to delta files got its merge back from the copy's worker as
+one pickled `bytes` holding every merged row, then cut it a page of 999 keys at a time on the serving process's event
+loop (held scopes, a filter copy, the stage) and held the pages until the apply joined them (590 ms on the loop). A
+whole load (2026-12-06) staged 1.44M rows in one pass: the serving process rose 2.9 to 4.96 GiB for three minutes,
+with 19 loop stalls. Now, over the copy's worker backend (`SharedCopyStages`), the worker merges the pass, cuts its
+pages and writes the stage (rows a file of about 64 MiB, keys, flags, scopes) into a slot of the copy's store; the
+serving process claims the slot and stages its tables by reference, mapped, so none of their rows is in its own memory
+and the store counts them. The merge's answer holds no row. A slot whose job failed, whose worker died or whose pass
+was cancelled is let go; a stage dropped lets its files go at the store's next sweep. The apply lane now lets an
+applied change go at once, not when the next arrives (it held the last change's pages while idle). Keys an older
+writer's epoch names no file for are still read from L3 and staged here, as before. The in-process copy
+(`DuckDBBackend`) keeps the old path. New: `SharedCopyStages.merged_rows_slot`, `merged_rows`,
+`discard_merged_rows`; `copy_key_work.merged_job(staging=)`, `merged_slot_plain`, `merged_slot_of`,
+`merged_rows_files`, `merged_flags`, `MERGED_PIECE_BYTES`, `MERGED_KEYS`, `MERGED_SCOPES`. No wire change for
+consumers.
+
 ### core: a copy pass whose every key a write holds applies nothing
 
 **Fixed:** while a write held some scopes, every message poked a copy follower pass that took every pending key, put
