@@ -29,7 +29,7 @@ from typing import Annotated, Any, Protocol
 import pyarrow as pa
 import pyarrow.ipc as ipc
 
-from threetears.core.cache.duckdb import DuckDBBackend, StagedChange, _fetch_arrow_sized
+from threetears.core.cache.duckdb import DuckDBBackend, StagedChange, fetch_arrow_sized
 from threetears.core.collections.copy_follower import FollowedTable
 from threetears.core.collections.copy_parts import PartDeclaration, PartRule, part_rules
 from threetears.core.collections.copy_queries import CopyQueries
@@ -105,8 +105,8 @@ class PublishedCopy:
                 ).fetchall()
                 names = tuple(str(row[0]) for row in found)
             tables: dict[str, Any] = {
-                # right-sized, never DuckDB's one million-row batch per table (cache.duckdb._fetch_arrow_sized)
-                name: _fetch_arrow_sized(cursor.execute(f"SELECT * FROM {quote_identifier(name)}"))  # noqa: S608
+                # right-sized, never DuckDB's one million-row batch per table (cache.duckdb.fetch_arrow_sized)
+                name: fetch_arrow_sized(cursor.execute(f"SELECT * FROM {quote_identifier(name)}"))  # noqa: S608
                 for name in names
             }
             mark = self.backend.staged_mark(cursor)

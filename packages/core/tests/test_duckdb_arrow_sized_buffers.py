@@ -11,6 +11,7 @@ copied once into buffers sized by its rows; the answers and their chunk boundari
 from __future__ import annotations
 
 import ctypes
+import hashlib
 from collections.abc import Callable
 from typing import Any
 
@@ -22,21 +23,17 @@ duckdb = pytest.importorskip("duckdb")
 
 from threetears.core.cache import duckdb as duckdb_cache  # noqa: E402
 from threetears.core.cache.duckdb import (  # noqa: E402
-    _ARROW_BATCH_ROWS,
     DuckDBBackend,
-    _typed_answer,
     fetch_arrow,
+    fetch_arrow_sized,
     query_arrow,
 )
 from threetears.core.cache.duckdb_binds import run_bound  # noqa: E402
-from threetears.core.collections.copy_reads import _table_of  # noqa: E402
-from threetears.core.collections.volume_fulls import (  # noqa: E402
-    _FINGERPRINT_THREADS,
-    _rendered_rows,
-    fingerprint_kinds,
-    row_digests,
-)
+from threetears.core.collections.volume_fulls import fingerprint_kinds, row_digests  # noqa: E402
 from threetears.core.keyed import threaded  # noqa: E402
+
+#: the rows ``fetch_arrow`` caps one batch at, and DuckDB's own default: the batch every unsized read asked for
+_MILLION = 1_000_000
 
 #: the methods DuckDB makes a result's or relation's Arrow table with
 _ARROW_READS = ("to_arrow_table", "fetch_arrow_table", "arrow")
@@ -94,14 +91,14 @@ def _fetched_addresses(fetched: list[Any]) -> set[int]:
     return {address for table in fetched for batch in table.to_batches() for address in _addresses(batch)}
 
 
-def _before(connection: Any, sql: str, params: list[Any]) -> Any:
-    """the answer ``query_arrow`` gave before: one batch sized for a million rows, typed."""
+def _before(connection: Any, sql: str, params: list[Any]) -> tuple[Any, list[str]]:
+    """the table ``query_arrow`` read before, one batch sized for a million rows, and each column's DuckDB type."""
 
-    def typed(result: Any) -> Any:
-        described = [(str(column[0]), str(column[1])) for column in result.description]
-        return _typed_answer(fetch_arrow(result, _ARROW_BATCH_ROWS), described)
+    def read(result: Any) -> tuple[Any, list[str]]:
+        return fetch_arrow(result, _MILLION), [str(column[1]) for column in result.description]
 
-    return run_bound(connection, sql, params, typed)
+    answer: tuple[Any, list[str]] = run_bound(connection, sql, params, read)
+    return answer
 
 
 def _assert_right_sized(answer: Any, fetched: list[Any], grown: int) -> None:
@@ -188,7 +185,7 @@ def test_a_copy_jobs_relation_answer_holds_no_million_row_buffer() -> None:
     connection = duckdb.connect()
     relation = _Spy(connection.sql("SELECT i, 'x' || i AS s FROM range(50) AS r(i)"), fetched)
     before = pa.total_allocated_bytes()
-    answer = _table_of(relation)
+    answer = fetch_arrow_sized(relation)
     grown = pa.total_allocated_bytes() - before
     assert answer.num_rows == 50
     _assert_right_sized(answer, fetched, grown)
@@ -200,9 +197,11 @@ def test_query_arrow_answers_what_it_answered_before(rows: int) -> None:
     part, just past a vector, several vectors of text, decimals, timestamps and nulls."""
     connection = duckdb.connect()
     answer = query_arrow(connection, _SHAPED, [rows])
-    before = _before(connection, _SHAPED, [rows])
-    assert answer.schema.equals(before.schema, check_metadata=True)
-    assert answer.equals(before, check_metadata=True)
+    before, codes = _before(connection, _SHAPED, [rows])
+    # the statement holds no 128-bit integer, so the typed answer is the fetched table, each field named its DuckDB type
+    assert answer.schema.equals(before.schema, check_metadata=False)
+    assert [list((field.metadata or {}).values()) for field in answer.schema] == [[code.encode()] for code in codes]
+    assert answer.equals(before, check_metadata=False)
 
 
 @pytest.mark.parametrize("rows", [0, 1, 50, 5_000])
@@ -214,7 +213,7 @@ def test_a_keyed_duckdb_read_answers_what_it_answered_before(rows: int, typed: b
     sql = "SELECT i, 'x' || i AS s, CASE WHEN i % 3 = 0 THEN NULL ELSE i * 1.5 END AS f FROM range($1) AS r(i)"
     types = {"s": pa.large_string(), "i": pa.int64(), "f": pa.float64()} if typed else None
     answer = threaded.duckdb_arrow(connection, sql, [rows], types)
-    before = run_bound(connection, sql, [rows], lambda result: fetch_arrow(result, _ARROW_BATCH_ROWS))
+    before = run_bound(connection, sql, [rows], lambda result: fetch_arrow(result, _MILLION))
     if types is not None:
         before = before.select(list(types)).cast(pa.schema([pa.field(name, kind) for name, kind in types.items()]))
     assert answer.equals(before, check_metadata=True)
@@ -222,30 +221,29 @@ def test_a_keyed_duckdb_read_answers_what_it_answered_before(rows: int, typed: b
 
 @pytest.mark.parametrize("rows", [0, 1, 50, 5_000])
 def test_a_copy_jobs_answer_is_the_table_it_was_before(rows: int) -> None:
-    """``copy_reads._table_of`` over a relation and over an executed result: the table their unsized read gave."""
+    """A copy job's DuckDB answer (``copy_reads`` makes it a table with ``fetch_arrow_sized``), a relation and an
+    executed result: the table their unsized read gave."""
     connection = duckdb.connect()
     sql = f"SELECT i, 'x' || i AS s, (i * 0.01)::DECIMAL(12, 2) AS d FROM range({rows}) AS r(i) ORDER BY i"  # noqa: S608
-    relation = _table_of(connection.sql(sql))
+    relation = fetch_arrow_sized(connection.sql(sql))
     assert relation.equals(connection.sql(sql).to_arrow_table(), check_metadata=True)
-    executed = _table_of(connection.execute(sql))
+    executed = fetch_arrow_sized(connection.execute(sql))
     assert executed.equals(connection.execute(sql).to_arrow_table(), check_metadata=True)
 
 
 @pytest.mark.parametrize("rows", [0, 1, 50, 5_000])
 def test_row_digests_are_the_digests_they_were_before(rows: int) -> None:
-    """``volume_fulls.row_digests``: each row's hash, in the rows' order, as its unsized relation read gave them."""
-    table = pa.table(
-        {
-            "id": pa.array(range(rows), pa.int64()),
-            "name": pa.array([None if i % 4 == 0 else f"n{i}" for i in range(rows)], pa.string()),
-            "share": pa.array([None if i % 6 == 0 else i * 0.25 for i in range(rows)], pa.float64()),
-        }
-    )
+    """``volume_fulls.row_digests``: each row's hash, in the rows' order, by its written rule, worked here without
+    DuckDB: the MD5 of the row's text, each column ``<bytes>:<text>``, a NULL ``-``."""
+    names = [None if i % 4 == 0 else f"n\u00e9{i}" for i in range(rows)]
+    table = pa.table({"id": pa.array(range(rows), pa.int64()), "name": pa.array(names, pa.string())})
     kinds = fingerprint_kinds({name: table.schema.field(name).type for name in table.column_names})
-    canonical, text = _rendered_rows(table, kinds)
-    with duckdb.connect(config={"threads": _FINGERPRINT_THREADS}) as con:
-        before = con.from_arrow(canonical).select(f"md5({text}) AS digest").to_arrow_table().column("digest")
-    assert row_digests(table, kinds).equals(before)
+
+    def text(value: str | None) -> str:
+        return "-" if value is None else f"{len(value.encode())}:{value}"
+
+    expected = [hashlib.md5((text(str(i)) + text(name)).encode()).hexdigest() for i, name in enumerate(names)]  # noqa: S324
+    assert row_digests(table, kinds).to_pylist() == expected
 
 
 def _chunk_rows(table: Any) -> list[list[int]]:
@@ -259,11 +257,12 @@ def test_an_answer_keeps_the_chunks_a_million_row_batch_gave(rows: int) -> None:
     are the old reads': one up to a million rows, then a million a chunk."""
     connection = duckdb.connect()
     sql = "SELECT i, 'x' || i AS s FROM range($1) AS r(i)"
-    before = run_bound(connection, sql, [rows], lambda result: fetch_arrow(result, _ARROW_BATCH_ROWS))
+    before = run_bound(connection, sql, [rows], lambda result: fetch_arrow(result, _MILLION))
     expected = _chunk_rows(before)
     assert _chunk_rows(query_arrow(connection, sql, [rows])) == expected
     assert _chunk_rows(threaded.duckdb_arrow(connection, sql, [rows], None)) == expected
-    assert _chunk_rows(_table_of(connection.sql(f"SELECT i, 'x' || i AS s FROM range({rows}) AS r(i)"))) == expected
+    relation = connection.sql(f"SELECT i, 'x' || i AS s FROM range({rows}) AS r(i)")
+    assert _chunk_rows(fetch_arrow_sized(relation)) == expected
 
 
 def test_an_empty_answer_keeps_its_declared_schema() -> None:

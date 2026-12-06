@@ -60,6 +60,7 @@ __all__ = [
     "StagedChange",
     "arrow_rows",
     "fetch_arrow",
+    "fetch_arrow_sized",
     "query_arrow",
 ]
 
@@ -252,7 +253,7 @@ def _fetch_arrow_pieces(result: Any) -> Any:
     return pa.Table.from_batches(list(reader), schema=reader.schema)
 
 
-def _fetch_arrow_sized(result: Any) -> Any:
+def fetch_arrow_sized(result: Any) -> Any:
     """a DuckDB result, or relation, as one Arrow table whose buffers are sized by its rows: the one reader every
     DuckDB answer of unknown size made one Arrow table goes through (:func:`fetch_arrow` where the rows are known).
 
@@ -389,8 +390,8 @@ def query_arrow(connection: Any, sql: str, params: Sequence[Any] = ()) -> Any:
 
 def _typed_arrow(result: Any) -> Any:
     described = [(str(column[0]), str(column[1])) for column in result.description]
-    # buffers sized by the answer's rows, never a million-row batch's (_fetch_arrow_sized)
-    return _typed_answer(_fetch_arrow_sized(result), described)
+    # buffers sized by the answer's rows, never a million-row batch's (fetch_arrow_sized)
+    return _typed_answer(fetch_arrow_sized(result), described)
 
 
 def _described_rows(result: Any) -> tuple[list[str], list[tuple[Any, ...]]]:
