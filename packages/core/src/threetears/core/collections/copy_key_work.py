@@ -1293,9 +1293,9 @@ class AsIsRoutes(NamedTuple):
 
 
 def row_epoch_range(delta: DeltaTable) -> tuple[int, int] | None:
-    """the range of row stamps a delta file holds, worked out from the file itself: the lowest and highest of its rows'
-    ``epoch`` column and of its clears' stamps. None when any row or clear carries no stamp, or the file has no such
-    column: its order against another commit's rows is then unknown.
+    """the range of row stamps a delta file's rows hold, worked out from the file itself: the lowest and highest of
+    its rows' ``epoch`` column. None when any row carries no stamp, or the file has no rows or no such column: its
+    rows' order against another commit's is then unknown. Its clears are not in it (:func:`_clears_high`).
 
     Why (owner's ruling of 2026-12-05, "a file that does not say its range of row stamps"): a record from a writer
     before ``s_max`` (every 0.96.x release) says no range, yet every row of a versioned table's file carries its
@@ -1314,13 +1314,28 @@ def row_epoch_range(delta: DeltaTable) -> tuple[int, int] | None:
     if column.null_count:
         return None
     bounds = pc.min_max(column)
-    low, high = bounds["min"].as_py(), bounds["max"].as_py()
-    if delta.prefixes is not None and delta.prefixes.num_rows:
-        if delta.prefix_epochs is None or delta.prefix_epochs.null_count:
-            return None
-        clears = pc.min_max(delta.prefix_epochs)
-        low, high = min(low, clears["min"].as_py()), max(high, clears["max"].as_py())
-    return int(low), int(high)
+    return int(bounds["min"].as_py()), int(bounds["max"].as_py())
+
+
+def _clears_high(delta: DeltaTable) -> int | None:
+    """the highest stamp of a delta file's clears: :data:`_NOT_NAMED` for a file clearing nothing, None when any clear
+    carries no stamp (an older writer's, or a rebuilt load's reach prefix).
+
+    Why apart from :func:`row_epoch_range` (2026-12-05): a file's own clears apply before its rows in its own commit,
+    so only its rows' lowest stamp orders it after an earlier commit, and a file whose rows carry stamps keeps the
+    quick route whatever its clears say (owner's ruling: the careful route is for a file with no stamps at all). As the
+    earlier commit its clears count: one at C hides every later file's row below C, as L3's marker does.
+
+    :param delta: the file, read
+    :ptype delta: DeltaTable
+    :return: the highest clear stamp, :data:`_NOT_NAMED`, or None
+    :rtype: int | None
+    """
+    if delta.prefixes is None or not delta.prefixes.num_rows:
+        return _NOT_NAMED
+    if delta.prefix_epochs is None or delta.prefix_epochs.null_count:
+        return None
+    return int(pc.max(delta.prefix_epochs).as_py())
 
 
 def as_is_of(
@@ -1445,6 +1460,9 @@ def as_is_routed_of(
         whole = False
         delta: DeltaTable | None = None
         checked = None
+        # the highest stamp this epoch names its keys with, for the later files of the pass: its record's, or its rows'
+        # and clears' worked out; None for unknown
+        high = None if bracket is None else bracket[1]
         if name is not None and naming[name] == 1:
             try:
                 delta, checked = read_delta_table_checked(Path(root) / name, table=table)
@@ -1455,6 +1473,12 @@ def as_is_routed_of(
             if ranged and bracket is None:
                 bracket = row_epoch_range(delta)
                 worked_out += bracket is not None
+                clears = _clears_high(delta)
+                # unknown when a clear or a row carries no stamp, or the file stamps nothing at all
+                rows_high = bracket[1] if bracket is not None else None if delta.rows.num_rows else _NOT_NAMED
+                high = None if clears is None or rows_high is None else max(clears, rows_high)
+                if high == _NOT_NAMED:
+                    high = None
             if delta.whole_rows(columns):
                 mine = index.positions_of(delta.rows.select(list(key)))
                 # a key it holds that this pass does not take at it, or that a later epoch changes again: merged
@@ -1473,8 +1497,7 @@ def as_is_routed_of(
             found.append((name, None if checked is None else checked.as_plain(), int(delta.rows.num_rows)))
         if earlier is not None:
             run = positions[int(bounds[at]) : int(bounds[at + 1])]
-            high = _UNSTAMPED if bracket is None else bracket[1]
-            earlier[run] = np.maximum(earlier[run], high)
+            earlier[run] = np.maximum(earlier[run], _UNSTAMPED if high is None else high)
     return flags, tuple(found), AsIsRoutes(out_of_order, worked_out, unstamped)
 
 
