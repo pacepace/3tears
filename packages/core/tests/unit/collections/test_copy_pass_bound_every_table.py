@@ -35,10 +35,16 @@ from threetears.core.cache.duckdb import DuckDBBackend  # noqa: E402
 from threetears.core.cache.duckdb_binds import run_bound  # noqa: E402
 from threetears.core.collections import CollectionRegistry  # noqa: E402
 import threetears.core.collections.copy_follower as copy_follower  # noqa: E402
+import threetears.core.collections.copy_key_work as copy_key_work  # noqa: E402
 from threetears.core.collections.copy_follower import CopyFollower, FollowedTable  # noqa: E402
-from threetears.core.collections.delta_files import TableDelta, write_delta_file  # noqa: E402
+from threetears.core.collections.delta_files import (  # noqa: E402
+    TableDelta,
+    read_delta_file_key_scopes,
+    write_delta_file,
+)
 from threetears.core.collections.epoch_change import ChangedRow, EpochChange, EpochWalk, walk_by_count  # noqa: E402
 from threetears.core.collections.schema_backed import BIGINT_TYPE, STRING_TYPE, Column, rail_arrow_types  # noqa: E402
+from threetears.core.process_workers import ProcessWorkers  # noqa: E402
 from threetears.core.testing.published_copy import PublishedCopy  # noqa: E402
 
 #: keyed by state and geo: its key names its state
@@ -187,8 +193,18 @@ class _Scopes:
             self.epochs[scope] = self.version
 
 
+class _HereWorkers(ProcessWorkers):
+    """the copy's worker, but every job run here, on the caller's thread: a test then sees a job's file reads."""
+
+    def __init__(self) -> None:
+        super().__init__(workers=1, name="test copy follower, here")
+
+    async def run(self, job: Callable[..., Any], *args: Any, inline: bool = False) -> Any:
+        return await super().run(job, *args, inline=True)
+
+
 class _World:
-    def __init__(self, volume: Path) -> None:
+    def __init__(self, volume: Path, workers: ProcessWorkers = COPY_WORKERS) -> None:
         self.volume = volume
         self.l3, self.log, self.lock = _L3(), _Log(), _Scopes()
         self.backend = DuckDBBackend()
@@ -208,7 +224,7 @@ class _World:
             changes=self.log,
             page_size=50,
             stamp_table="scope_epochs",
-            drift_workers=COPY_WORKERS,
+            drift_workers=workers,
             queries=self.published.queries,
         )
         self.follower.register()
@@ -361,3 +377,35 @@ async def test_the_bound_is_over_every_tables_keys_together(
     ]
     assert held_back == [2], held_back
     assert world.l3.statements[_VOTES] == world.l3.statements[_SNAPS] == 0
+
+
+async def test_a_delta_file_is_read_for_its_keys_states_once_however_many_passes_the_backlog_takes(
+    _volume: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Flips if each pass reads the named delta files' key and state columns again for keys already resolved: a
+    backlog of three states of a table whose key does not name its state, against a bound of 5, takes a state a pass,
+    and the pass before kept each batch's states with it. Each file is read for its keys' states at most once in all,
+    and the passes cut as before: a state a pass, each key staged once, the copy equal to L3."""
+    monkeypatch.setattr(copy_follower, "PASS_STAGE_KEYS", 5)
+    world = _World(_volume, workers=_HereWorkers())
+    await world.started([])
+    world.counted(monkeypatch)
+    reads: list[str] = []
+
+    def counted_read(path: Path, **kwargs: Any) -> Any:
+        reads.append(Path(path).name)
+        return read_delta_file_key_scopes(path, **kwargs)
+
+    monkeypatch.setattr(copy_key_work, "read_delta_file_key_scopes", counted_read)
+    # one commit of two states (a batch the bound splits), then a third state's
+    world.write(_SNAPS, [*_geos("IL", 100, 4, 10), *_geos("TX", 200, 4, 10)])
+    world.write(_SNAPS, _geos("VA", 300, 4, 10))
+
+    passes = await world.passes()
+
+    assert world.peak <= 5, f"{world.peak} rows staged in one pass; the bound is 5"
+    assert passes >= 3, f"a state a pass: {passes} passes"
+    assert world.staged[_SNAPS] == 12, f"each key staged once: {world.staged}"
+    assert reads, "the states were never looked up"
+    assert len(reads) == len(set(reads)), f"a file read again for keys already resolved: {reads}"
+    assert world.l3.statements[_SNAPS] == 0

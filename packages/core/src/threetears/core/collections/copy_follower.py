@@ -889,11 +889,14 @@ class _HeardSplit:
     :ivar heard: the batches split (references), as the table held them
     :ivar taken: those of no scope held back
     :ivar kept: those of a scope held back
+    :ivar kept_scopes: for a table whose state is only in its rows, each kept batch with its keys' states as found
+        (:meth:`CopyFollower._heard_row_scopes`), carried so no later pass reads a file for them; empty otherwise
     """
 
     heard: tuple[Any, ...]
     taken: tuple[Any, ...]
     kept: tuple[Any, ...]
+    kept_scopes: tuple[tuple[Any, Any], ...] = ()
 
     def leads(self, batches: tuple[Any, ...]) -> bool:
         """whether ``batches`` still begin with the batches split (by identity): only what was heard since follows.
@@ -1988,6 +1991,12 @@ class _TableState:
     :ivar parked: for a table whose load waits hold only their own states (:meth:`CopyFollower._light_holds`), the
         batch a pass put back of those states' keys (compared by identity): a pass takes it again only beside something
         heard since, or once the waits change, so a wait never makes every pass an empty apply. None: none parked
+    :ivar heard_scopes: for a table whose state is only in its rows, batches of ``heard`` (each by its identity) with
+        their keys' states as a pass past :data:`PASS_STAGE_KEYS` found them off their delta files
+        (:meth:`CopyFollower._heard_row_scopes`): an Arrow column a batch, null where not known. A later pass plans
+        from it and reads no file for them. Why (2026-12-06): read again every pass, a 1.8M-key backlog cut at 250,000
+        keys read every remaining file eight times. A pair whose batch is no longer heard is let go when the batches
+        are replaced (:meth:`heard_now`)
     """
 
     heard: tuple[Any, ...] = ()
@@ -2000,6 +2009,7 @@ class _TableState:
     held_count: int | None = None
     whole_left_out: Mapping[str, int] = field(default_factory=frozen)
     parked: Any = None
+    heard_scopes: tuple[tuple[Any, Any], ...] = ()
 
     @property
     def waiting(self) -> bool:
@@ -2052,7 +2062,25 @@ class _TableState:
         :return: the next state
         :rtype: _TableState
         """
-        return replace(self, heard=heard, heard_count=sum(batch.num_rows for batch in heard))
+        # the states found of a batch no longer heard are let go (one pair a batch, never one a key); function-local:
+        # the batches' identities, each batch alive in ``heard`` while it is used
+        still = {id(batch) for batch in heard}
+        scopes = tuple(pair for pair in self.heard_scopes if id(pair[0]) in still)
+        return replace(self, heard=heard, heard_count=sum(batch.num_rows for batch in heard), heard_scopes=scopes)
+
+    def with_heard_scopes(self, pairs: tuple[tuple[Any, Any], ...]) -> _TableState:
+        """this state with ``pairs`` (a batch heard and its keys' states) added to :attr:`heard_scopes`, those of a
+        batch no longer heard left out.
+
+        :param pairs: each batch and its keys' states
+        :ptype pairs: tuple[tuple[pyarrow.Table, pyarrow.Array], ...]
+        :return: the next state
+        :rtype: _TableState
+        """
+        # function-local: the batches' identities, each batch alive in ``heard`` while it is used
+        still = {id(batch) for batch in self.heard}
+        kept = tuple(pair for pair in (*self.heard_scopes, *pairs) if id(pair[0]) in still)
+        return replace(self, heard_scopes=kept)
 
     def covered_by_whole(self, why: str | None) -> _TableState:
         """this state with a whole read due (``why``; the first why stays) or taken (None): either way the read covers
@@ -7195,11 +7223,11 @@ class CopyFollower:
             sliced_room -= of_cut
             splits[name] = _HeardSplit(heard=batches, taken=taken, kept=kept)
         for name, batches in rowed.items():
-            taken, kept, of_cut = await asyncio.to_thread(
+            taken, kept, kept_scopes, of_cut = await asyncio.to_thread(
                 heard_split_rows, batches, row_scopes[name], scopes, sliced, sliced_room
             )
             sliced_room -= of_cut
-            splits[name] = _HeardSplit(heard=batches, taken=taken, kept=kept)
+            splits[name] = _HeardSplit(heard=batches, taken=taken, kept=kept, kept_scopes=kept_scopes)
         return _Deferral(
             scopes=scopes, splits=frozen(splits), cut=frozenset((sliced,)) if sliced is not None else frozenset()
         )
@@ -7209,6 +7237,12 @@ class CopyFollower:
         for it (:func:`~threetears.core.collections.copy_key_work.heard_row_scopes_of`), the epochs' records read in
         one read of the log (by epoch, :func:`read_changes`) and the files' key and state columns in the copy's worker
         process; null where not known (a table not on delta files: all of it).
+
+        Found once a batch heard: each batch's answer is kept with it on the table's state
+        (:attr:`_TableState.heard_scopes`, the record replaced whole), so a later pass plans from it and reads a file
+        only for the batches heard since. Read again every pass, a 1,800,000-key backlog cut into passes of 250,000
+        read every named file's key and state columns 8 times over (2026-12-06). A batch put back by the stage is a
+        new batch: it is looked up once, the first pass that meets it.
 
         :param rowed: each such table's batches heard (the owner's snapshot)
         :ptype rowed: Mapping[str, tuple[pyarrow.Table, ...]]
@@ -7220,34 +7254,59 @@ class CopyFollower:
         root = delta_files_root()
         for name, batches in rowed.items():
             table = self._tables[name]
-            count = sum(batch.num_rows for batch in batches)
-            epochs = (
-                await asyncio.to_thread(heard_epochs_of, batches)
-                if table.delta_files and self._changes is not None and root is not None
-                else ()
-            )
-            records = await read_changes(self._changes, name, epochs) if epochs and self._changes is not None else ()
-            named = tuple(
-                (epoch, record.delta_file)
-                for epoch, record in zip(epochs, records, strict=True)
-                if record is not None and record.delta_file is not None
-            )
-            if not named or table.scope is None:
-                found[name] = pa.nulls(count, pa.string())
-                continue
-            blob = await asyncio.to_thread(joined_ipc, batches, _heard_schema(table.key))
-            answer = await self._workers.run(
-                heard_row_scopes_job,
-                name,
-                tuple(table.key),
-                frozenset(table.instant_keys),
-                tuple(table.scope),
-                blob,
-                named,
-                str(root),
-            )
-            found[name] = from_ipc(answer).column(_SCOPE)
+            # function-local: one a batch (never one a key), by the identity of a batch alive in ``batches``: the
+            # states the table's state record already holds for it
+            known = {id(pair[0]): pair[1] for pair in self._states[name].heard_scopes}
+            new = tuple(batch for batch in batches if id(batch) not in known)
+            answers = await self._row_scopes_of(table, new, root) if new else pa.nulls(0, pa.string())
+            offsets = np.cumsum([0, *(batch.num_rows for batch in new)])
+            pairs = tuple((batch, answers.slice(int(offsets[at]), batch.num_rows)) for at, batch in enumerate(new))
+            if pairs:
+                self._put(name, self._states[name].with_heard_scopes(pairs))
+            known.update((id(batch), scopes) for batch, scopes in pairs)
+            found[name] = pa.chunked_array([known[id(batch)] for batch in batches], pa.string())
         return found
+
+    async def _row_scopes_of(self, table: FollowedTable, batches: tuple[Any, ...], root: Path | None) -> Any:
+        """each key of ``batches`` (a table whose state is only in its rows) and its scope, read once
+        (:meth:`_heard_row_scopes`): the epochs' records in one read of the log, the named files' key and state
+        columns in the copy's worker process; null where not known.
+
+        :param table: the table
+        :ptype table: FollowedTable
+        :param batches: the batches heard not looked up before
+        :ptype batches: tuple[pyarrow.Table, ...]
+        :param root: the delta files' root, None when there are none
+        :ptype root: pathlib.Path | None
+        :return: each key's scope in the order of ``batches``
+        :rtype: pyarrow.Array
+        """
+        count = sum(batch.num_rows for batch in batches)
+        epochs = (
+            await asyncio.to_thread(heard_epochs_of, batches)
+            if table.delta_files and self._changes is not None and root is not None
+            else ()
+        )
+        records = await read_changes(self._changes, table.name, epochs) if epochs and self._changes is not None else ()
+        named = tuple(
+            (epoch, record.delta_file)
+            for epoch, record in zip(epochs, records, strict=True)
+            if record is not None and record.delta_file is not None
+        )
+        if not named or table.scope is None:
+            return pa.nulls(count, pa.string())
+        blob = await asyncio.to_thread(joined_ipc, batches, _heard_schema(table.key))
+        answer = await self._workers.run(
+            heard_row_scopes_job,
+            table.name,
+            tuple(table.key),
+            frozenset(table.instant_keys),
+            tuple(table.scope),
+            blob,
+            named,
+            str(root),
+        )
+        return from_ipc(answer).column(_SCOPE).combine_chunks()
 
     def _take(
         self, held: frozenset[str], *, writing: bool, splits: Mapping[str, _HeardSplit] = _NO_SPLITS
@@ -7301,11 +7360,14 @@ class CopyFollower:
             # is taken again only beside something heard since
             batches = state.heard
             kept: tuple[Any, ...] = ()
+            kept_scopes: tuple[tuple[Any, Any], ...] = ()
             split = splits.get(name)
             if light is None and split is not None and split.leads(batches):
                 # the scopes held back for the bound stay heard as they were, never sent to be taken; what was heard
-                # since the split is taken whole (its held-back keys left pending as a write's are)
+                # since the split is taken whole (its held-back keys left pending as a write's are). A batch held back
+                # keeps its keys' states as found (_heard_row_scopes): no later pass reads a file for them
                 kept = split.kept
+                kept_scopes = split.kept_scopes
                 batches = (*split.taken, *batches[len(split.heard) :])
             if batches and not (light is not None and all(batch is state.parked for batch in batches)):
                 pending[name] = batches
@@ -7327,7 +7389,7 @@ class CopyFollower:
             if batches or go:
                 # what this pass takes leaves the table's state in one replacement
                 left = tuple(p for p in parts if p not in go) if go else parts
-                taken = state.heard_now(kept) if batches else state
+                taken = state.heard_now(kept).with_heard_scopes(kept_scopes) if batches else state
                 self._put(name, replace(taken, partitions=left))
         return pending, whole, partitions
 

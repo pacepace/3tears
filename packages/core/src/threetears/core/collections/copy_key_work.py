@@ -1899,17 +1899,18 @@ def heard_split(
     :return: the batches to take, those held back, each in the order heard, and how many of ``cut``'s keys were taken
     :rtype: tuple[tuple[pyarrow.Table, ...], tuple[pyarrow.Table, ...], int]
     """
-    return _split_by_scopes(
+    take, keep, _, took = _split_by_scopes(
         ((batch, _scope_texts(prefix, batch.column(column))) for batch in batches if batch.num_rows),
         deferred,
         cut,
         room,
     )
+    return take, keep, took
 
 
 def heard_split_rows(
     batches: Sequence[Any], scopes: Any, deferred: Collection[str], cut: str | None = None, room: int = 0
-) -> tuple[tuple[Any, ...], tuple[Any, ...], int]:
+) -> tuple[tuple[Any, ...], tuple[Any, ...], tuple[tuple[Any, Any], ...], int]:
     """:func:`heard_split` for a table whose key does not name its state: each key heard's scope given beside the
     batches (:func:`heard_row_scopes_of`), one a key heard in the order heard; a key whose scope is not known (null) is
     always taken, never held back nor counted in ``cut``'s slice.
@@ -1924,8 +1925,10 @@ def heard_split_rows(
     :ptype cut: str | None
     :param room: how many of ``cut``'s keys heard to take
     :ptype room: int
-    :return: as :func:`heard_split`
-    :rtype: tuple[tuple[pyarrow.Table, ...], tuple[pyarrow.Table, ...], int]
+    :return: as :func:`heard_split`, and with the batches held back each one and its keys' scopes (cut with it), so
+        they go back heard carrying them
+    :rtype: tuple[tuple[pyarrow.Table, ...], tuple[pyarrow.Table, ...], tuple[tuple[pyarrow.Table, pyarrow.Array],
+        ...], int]
     """
     offsets = np.cumsum([0, *(batch.num_rows for batch in batches)])
     return _split_by_scopes(
@@ -1942,9 +1945,9 @@ def heard_split_rows(
 
 def _split_by_scopes(
     pairs: Iterable[tuple[Any, Any]], deferred: Collection[str], cut: str | None, room: int
-) -> tuple[tuple[Any, ...], tuple[Any, ...], int]:
+) -> tuple[tuple[Any, ...], tuple[Any, ...], tuple[tuple[Any, Any], ...], int]:
     """batches heard split by their keys' scopes (:func:`heard_split`): each batch beside its keys' scopes, one batch's
-    scopes made at a time.
+    scopes made at a time; each batch held back is also answered beside its own keys' scopes.
 
     :param pairs: each batch heard (not empty) and its keys' scopes, a null where not known
     :ptype pairs: Iterable[tuple[pyarrow.Table, pyarrow.Array | pyarrow.ChunkedArray]]
@@ -1954,8 +1957,10 @@ def _split_by_scopes(
     :ptype cut: str | None
     :param room: how many of ``cut``'s keys heard to take
     :ptype room: int
-    :return: as :func:`heard_split`
-    :rtype: tuple[tuple[pyarrow.Table, ...], tuple[pyarrow.Table, ...], int]
+    :return: the batches taken, those held back, those held back each with its keys' scopes, and how many of
+        ``cut``'s keys were taken
+    :rtype: tuple[tuple[pyarrow.Table, ...], tuple[pyarrow.Table, ...], tuple[tuple[pyarrow.Table, pyarrow.Array],
+        ...], int]
     """
     held_back = pa.array(sorted(deferred), pa.string())
     sliced = pa.array([cut] if cut is not None else [], pa.string())
@@ -1963,6 +1968,7 @@ def _split_by_scopes(
     took = 0
     take: list[Any] = []  # function-local: references to the batches
     keep: list[Any] = []  # function-local: references to the batches
+    kept_scopes: list[tuple[Any, Any]] = []  # function-local: one a batch held back
     for batch, scopes in pairs:
         # a key whose scope is not known (null) is neither held back nor of the cut
         mask = pc.fill_null(pc.is_in(scopes, value_set=held_back), False)
@@ -1980,10 +1986,12 @@ def _split_by_scopes(
             take.append(batch)
         elif kept == batch.num_rows:
             keep.append(batch)
+            kept_scopes.append((batch, scopes))
         else:
             take.append(batch.filter(pc.invert(mask)))
             keep.append(batch.filter(mask))
-    return tuple(take), tuple(keep), took
+            kept_scopes.append((keep[-1], scopes.filter(mask)))
+    return tuple(take), tuple(keep), tuple(kept_scopes), took
 
 
 def heard_scopes_job(prefix: str, column: bytes) -> tuple[str, ...]:
