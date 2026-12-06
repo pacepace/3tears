@@ -5904,9 +5904,12 @@ class SharedArrowPool:
             old = None
             if not closed:
                 old, self._pool, self._condemned = self._pool, pool, None
+                # recorded and started under the lock close() reads the watchers under, so it never joins one not
+                # yet started (``cannot join thread before it is started``); start() returns once the thread runs,
+                # before its watch takes the lock
                 with self._reaping_lock:
+                    watcher.start()
                     self._watchers = self._watchers | {watcher}
-                watcher.start()
         if closed:
             for reader in readers:
                 reader.close()
@@ -6087,13 +6090,11 @@ class SharedArrowPool:
             if pool in self._reaping:
                 return
             self._reaping = self._reaping.with_item(pool)
-            self._reapers = self._reapers | {reaper}
-        try:
+            # started before it is recorded, both under the lock close() reads the reapers under, so close() never
+            # joins one not yet started (``cannot join thread before it is started``: a pool closed right after a
+            # worker's death); start() returns once the thread runs, before its reap takes the lock
             reaper.start()
-        except BaseException:
-            with self._reaping_lock:
-                self._reapers = self._reapers - {reaper}
-            raise
+            self._reapers = self._reapers | {reaper}
 
     def _reap(self, pool: ProcessPoolExecutor) -> None:
         """begin the replacement of a retired pool that is still current (it broke: :meth:`_broken`), then wait until

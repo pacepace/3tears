@@ -9,6 +9,13 @@ packages (bumped in lock-step).
 This patch line (0.96.x) takes new public API by the project owner's standing decision for the line, which is why the
 API-growth version check is red on it.
 
+### core: closing a shared Arrow pool right after a worker's death no longer raises
+
+**Fixed:** `SharedArrowPool.close()` could raise `RuntimeError: cannot join thread before it is started` when a
+worker had just died: the pool recorded its reaping thread (and a new generation's watching thread) where `close()`
+joins them before starting it, so `close()` could join one not yet started. Each is now started before it is recorded,
+under the same lock `close()` reads them under. No API or wire change.
+
 ### core: a shared Arrow worker hands its freed C heap back after a job, not only past its bound
 
 **Fixed:** a `SharedArrowPool` worker ran its in-place release (a full collection, Arrow's pool released,
