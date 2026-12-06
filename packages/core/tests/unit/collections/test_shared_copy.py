@@ -33,6 +33,7 @@ from threetears.core.collections.shared_copy import (
     ByCount,
     MARK_TABLE,
     ROWS,
+    TRIM,
     ApplyPlan,
     ChangePage,
     Reloaded,
@@ -42,8 +43,9 @@ from threetears.core.collections.shared_copy import (
     apply_job,
     held_parts,
     keyed_version_rows,
+    record_version_entries,
 )
-from threetears.core.ddl.row_epoch import epoch_wall_ms
+from threetears.core.ddl.row_epoch import cleanup_floor, epoch_wall_ms
 from threetears.core.shared_arrow import JobContext, Parts, SharedArrowStore, read_version
 
 _STATES = pa.array(["AZ", "GA", "NC", "PA", "VA"], pa.string())
@@ -1975,3 +1977,163 @@ class TestTheApplyWritesTheRecord:
         assert kept.ordered == plain.ordered + alone.ordered, (kept.ordered, plain.ordered, alone.ordered)
         assert kept.matched == plain.matched + alone.matched, (kept.matched, plain.matched, alone.matched)
         assert kept.rows == plain.rows + 2
+
+
+def _floor_minute(newest: int) -> int:
+    """the wall minute of the record window's floor for ``newest``, the newest row epoch applied: buckets below it go."""
+    return epoch_wall_ms(cleanup_floor(newest)) // 60_000
+
+
+def _trim(backend: SharedCopyBackend, table: str, minute: int) -> ChangePage:
+    """the trim of ``table``'s record of recent deletes to ``minute`` (``copy_stages.stage_record_trim``'s page)."""
+    return ChangePage(TRIM, backend.record_table(table), pa.table({"_3tears_bucket": pa.array([minute], pa.int64())}))
+
+
+def _one_a_minute(backend: SharedCopyBackend, minutes: Sequence[int]) -> pa.Table:
+    """a delete of ``("VA", "k<m>", m)`` recorded in each minute ``m`` of ``minutes``."""
+    entries = _cleared([("VA", f"k{minute}", minute, 3) for minute in minutes])
+    stamps = pa.array([_stamp(minute, 1) for minute in minutes], pa.int64())
+    return backend.record_page("results", entries, stamps, pa.array([False] * len(minutes)))
+
+
+def _probe(store: SharedArrowStore, record: str, minute: int) -> int:
+    """the record entries a keyed probe for the key deleted in ``minute`` finds."""
+    current = store.current
+    assert current is not None
+    keys = pa.table({"state": ["VA"], "office_key": [f"k{minute}"], "candidate_id": [str(minute)]})
+    return int(record_version_entries(store.root, current.name, record, keys).rows.num_rows)
+
+
+class TestTheRecordWindowLetsOldBucketsGo:
+    """The record of recent deletes keeps a 20-minute window behind the newest row epoch its table applied
+    (``cleanup_floor``, 2026-12-05): a change's trim page lets every bucket wholly below the floor's minute go whole in
+    the same apply, through the step that lets a scope go (``_reloaded``), the buckets read off the version's manifest.
+    No row of a dropped bucket is read, every other bucket keeps its file, and the product's hooks hear nothing."""
+
+    async def test_buckets_wholly_below_the_floor_go_whole_and_the_floors_own_minute_stays(
+        self, store: SharedArrowStore
+    ) -> None:
+        """Flips if a change in minute 22 does not let bucket 1 go (wholly below the floor's minute 2), lets the
+        floor's own minute or a later one go, rewrites a kept bucket's file, or a key of a dropped bucket is still
+        found by the merge's keyed probe; or if a later change in minute 25 does not let minutes 2 to 4 go."""
+        backend = await _backend(store, ("results", SCHEMA, BY_STATE), records=("results",))
+        try:
+            record = backend.record_table("results")
+            minutes = [_MINUTE + at for at in range(1, 23)]
+            await backend.apply([ChangePage(ROWS, record, _one_a_minute(backend, minutes))])
+            before = _files(store, record)
+            assert sorted(before) == [str(minute) for minute in minutes]
+            row = pa.table({"state": ["VA"], "office_key": ["x"], "candidate_id": [1], "votes": [1]}, schema=SCHEMA)
+            floor = _floor_minute(_stamp(_MINUTE + 22, 5))
+            assert floor == _MINUTE + 2
+            applied = await backend.apply([ChangePage(ROWS, "results", row), _trim(backend, "results", floor)])
+            assert applied.parts[record] == {str(_MINUTE + 1): False}
+            after = _files(store, record)
+            assert after == {part: held for part, held in before.items() if part != str(_MINUTE + 1)}
+            assert _version_rows(store, "results", SCHEMA).num_rows == 1
+            assert _probe(store, record, _MINUTE + 1) == 0
+            assert _probe(store, record, _MINUTE + 2) == 1
+            floor = _floor_minute(_stamp(_MINUTE + 25, 5))
+            applied = await backend.apply([ChangePage(ROWS, "results", row), _trim(backend, "results", floor)])
+            assert applied.parts[record] == {str(_MINUTE + at): False for at in (2, 3, 4)}
+            assert sorted(_files(store, record)) == [str(_MINUTE + at) for at in range(5, 23)]
+            assert [_probe(store, record, _MINUTE + at) for at in (4, 5)] == [0, 1]
+        finally:
+            await backend.close()
+
+    async def test_a_change_without_a_trim_lets_no_bucket_go(self, store: SharedArrowStore) -> None:
+        """Flips if an apply lets a record bucket go when its change carries no trim: the window moves only when the
+        table applies a change, by the epoch it applied, never by a clock (owner's ruling, 2026-12-05)."""
+        backend = await _backend(store, ("results", SCHEMA, BY_STATE), records=("results",))
+        try:
+            record = backend.record_table("results")
+            await backend.apply([ChangePage(ROWS, record, _one_a_minute(backend, [_MINUTE - 10_000, _MINUTE]))])
+            before = _files(store, record)
+            row = pa.table({"state": ["VA"], "office_key": ["x"], "candidate_id": [1], "votes": [1]}, schema=SCHEMA)
+            applied = await backend.apply([ChangePage(ROWS, "results", row)])
+            assert record not in applied.parts
+            assert _files(store, record) == before
+        finally:
+            await backend.close()
+
+    async def test_a_trim_of_a_table_that_is_no_record_is_refused(self, store: SharedArrowStore) -> None:
+        """Flips if a trim page naming a table that is no record of recent deletes is applied: it would let a
+        product table's scopes go."""
+        backend = await _backend(store, ("results", SCHEMA, BY_STATE), records=("results",))
+        try:
+            page = ChangePage(TRIM, "results", pa.table({"_3tears_bucket": pa.array([_MINUTE], pa.int64())}))
+            with pytest.raises(ValueError, match="no record"):
+                await backend.apply([page])
+        finally:
+            await backend.close()
+
+    async def test_product_hooks_hear_nothing_of_a_trim(self, store: SharedArrowStore) -> None:
+        """Flips if a change that lets record buckets go tells the product's hooks of the record table in any field
+        (``reloaded`` and ``parts`` among them), or names one of its buckets among the scopes the change touched."""
+        backend = await _backend(
+            store,
+            ("results", SCHEMA, BY_STATE),
+            (
+                copy_hooks.HEARD_TABLES,
+                copy_hooks.HEARD_TABLES_SCHEMA,
+                PartRule(copy_hooks.HEARD_TABLES, ("where", "name")),
+            ),
+            records=("results",),
+            hooks=copy_hooks.HeardTables(),
+            preload=(copy_hooks.__name__,),
+        )
+        try:
+            record = backend.record_table("results")
+            await backend.apply([ChangePage(ROWS, record, _one_a_minute(backend, [_MINUTE + 1, _MINUTE + 2]))])
+            row = pa.table({"state": ["VA"], "office_key": ["x"], "candidate_id": [1], "votes": [1]}, schema=SCHEMA)
+            applied = await backend.apply([ChangePage(ROWS, "results", row), _trim(backend, "results", _MINUTE + 2)])
+            assert applied.parts[record] == {str(_MINUTE + 1): False}
+            heard = _version_rows(store, copy_hooks.HEARD_TABLES, copy_hooks.HEARD_TABLES_SCHEMA).to_pylist()
+            assert heard, "the hooks heard nothing"
+            assert not [row for row in heard if row["name"].startswith("__record__")], heard
+            assert not [row for row in heard if row["where"] == "reloaded"], heard
+            assert sorted(row["name"] for row in heard if row["where"] == "touched") == ["VA"]
+        finally:
+            await backend.close()
+
+    async def test_a_trim_beside_a_million_rows_reads_and_writes_nothing(
+        self, store: SharedArrowStore, million_items: pa.Table
+    ) -> None:
+        """Flips if letting five record buckets go beside a table of 1,000,000 rows in 51 parts reads or writes a
+        row or a byte, or touches any part but the dropped buckets': every counter of the apply's work at zero."""
+        backend = await _backend(store, ("items", _ITEMS, _ORDINARY), records=("items",))
+        try:
+            await backend.apply([ChangePage(ROWS, "items", million_items)], whole={"items"})
+            record = backend.record_table("items")
+            minutes = [_MINUTE + at for at in range(1, 9)]
+            entries = pa.Table.from_arrays(
+                [
+                    pa.array(["P00"] * len(minutes), pa.string()),
+                    pa.array(minutes, pa.int64()),
+                    pa.array([2] * len(minutes), pa.int32()),
+                ],
+                schema=arrow_keys.prefix_table_schema([_ITEMS.field("scope"), _ITEMS.field("item")]),
+            )
+            stamps = pa.array([_stamp(minute, 1) for minute in minutes], pa.int64())
+            page = backend.record_page("items", entries, stamps, pa.array([False] * len(minutes)))
+            await backend.apply([ChangePage(ROWS, record, page)])
+            items, kept = _files(store, "items"), _files(store, record)
+            applied = await backend.apply([_trim(backend, "items", _MINUTE + 6)])
+            assert applied.parts == {record: {str(_MINUTE + at): False for at in range(1, 6)}}
+            counted = (
+                applied.rows,
+                applied.written_bytes,
+                applied.located,
+                applied.reordered,
+                applied.reordered_rows,
+                applied.superseded,
+                applied.ordered,
+                applied.matched,
+                applied.stamped,
+                applied.compared,
+            )
+            assert counted == (0,) * len(counted), counted
+            assert _files(store, "items") == items
+            assert _files(store, record) == {part: held for part, held in kept.items() if int(part) >= _MINUTE + 6}
+        finally:
+            await backend.close()

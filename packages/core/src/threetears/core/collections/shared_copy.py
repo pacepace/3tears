@@ -372,6 +372,12 @@ LEAVE: Final = "leave"
 #: (:attr:`SharedCopyBackend.let_go`). Why a kind of its own: the apply alone knows which held rows a change removed,
 #: so the count is taken there, from rows it already found (the owner's ruling of 2026-12-03)
 DROPS: Final = "drops"
+#: a page of a record of recent deletes (:meth:`SharedCopyBackend.record_table`) naming a minute bucket, its
+#: ``_3tears_bucket`` column: every bucket of the record wholly below it is let go whole in the change, as a per-scope
+#: reload staging no part lets a scope go (:func:`_trimmed`). Why a kind of its own (2026-12-05): the window of the
+#: record moves only when its table applies a change, so its trim rides that change's apply; the buckets are read off
+#: the version's manifest in the apply worker, never the volume listed, and no row of a dropped bucket is read
+TRIM: Final = "trim"
 
 #: between a table and its part in a version's file name, and the files' suffix: ``{table}@{part}.arrow``
 #: (``shared_arrow.version_files``' contract)
@@ -497,7 +503,8 @@ class ChangePage:
     :ivar kind: :data:`ROWS` (upsert its rows), :data:`KEYS` (delete its keys), :data:`DROPS` (delete its keys, a
         writer's copy-only drop's: each held row deleted counted as let go), :data:`LEAVE` (leave its keys as held: the
         change's earlier pages of them are void) or :data:`PARTS` (a full's part files, :data:`_PART_FILES`: their rows
-        upserted, read by the apply worker itself, :func:`part_files_page`)
+        upserted, read by the apply worker itself, :func:`part_files_page`) or :data:`TRIM` (a record of recent
+        deletes' minute: its buckets wholly below let go whole)
     :ivar table: the table
     :ivar rows: its rows (every column of the table) or its keys (the key's columns, as text or typed)
     :ivar places: for a page joining several of its change's pages, each run of its rows, in row order: its place and
@@ -516,9 +523,9 @@ class ChangePage:
     places: tuple[tuple[int, int], ...] = ()
 
     def __post_init__(self) -> None:
-        if self.kind not in (ROWS, KEYS, DROPS, LEAVE, PARTS):
+        if self.kind not in (ROWS, KEYS, DROPS, LEAVE, PARTS, TRIM):
             raise ValueError(
-                f"a change's page is {ROWS!r}, {KEYS!r}, {DROPS!r}, {LEAVE!r} or {PARTS!r}, not {self.kind!r}"
+                f"a change's page is {ROWS!r}, {KEYS!r}, {DROPS!r}, {LEAVE!r}, {PARTS!r} or {TRIM!r}, not {self.kind!r}"
             )
         if self.kind == PARTS and not self.rows.schema.equals(_PART_FILES):
             raise ValueError(f"a page of part files holds {_PART_FILES.names}, not {self.rows.schema.names}")
@@ -1141,6 +1148,9 @@ class ApplyPlan:
     #: whether the change's own rows keep the newer row: a written row below the held row's ``epoch`` is turned away
     #: (:meth:`SharedCopyBackend.apply`'s ``keep_newer``); off for every change but the ones its caller flags
     keep_newer: bool = False
+    #: each record of recent deletes the change trims (:data:`TRIM`), and the minute bucket every bucket wholly below
+    #: is let go whole
+    trims: tuple[tuple[str, int], ...] = ()
 
 
 @dataclass(frozen=True, slots=True)
@@ -6131,7 +6141,7 @@ def apply_job(context: JobContext, plan: ApplyPlan) -> _Outcome:
         # stamped against the version itself, a reloaded table's parts too: a column the reload and the pages over it
         # leave as the version held it keeps the token its readers last saw
         result = _Result(step, [], base, tables.rules)
-        view = _reloaded(tables, base, plan.reloads, result)
+        view = _reloaded(tables, base, (*plan.reloads, *_trimmed(tables, base, plan.trims, plan.reloads)), result)
         files = view.files
         settled, after = _apply_pages(
             tables, files, [*view.pages, *pages], result, view.locators, root=plan.root, version=version
@@ -6247,9 +6257,13 @@ def _applied_tables(
     """
     after = frozen((table, done) for table, done in after.items() if not table.startswith(_RECORD_PREFIX))
     settled = frozen((table, change) for table, change in settled.items() if not table.startswith(_RECORD_PREFIX))
-    left = {**dict.fromkeys(view.tables, EMPTY), **{table: done.parts for table, done in after.items()}}
+    # a record's buckets let go whole by its trim (:func:`_trimmed`) are a reload's swaps: never a product's reload
+    reloaded = frozenset(table for table in view.tables if not table.startswith(_RECORD_PREFIX))
+    left = {**dict.fromkeys(reloaded, EMPTY), **{table: done.parts for table, done in after.items()}}
     touched = set().union(*(done.touched for done in after.values())) if after else set()
     for table, part, _ in view.swaps:
+        if table.startswith(_RECORD_PREFIX):
+            continue
         if table in tables.rules and tables.rules[table].split and not is_pack(part):
             touched.add(_scope_part(part))
     whole = tables.whole | frozenset(reload.table for reload in plan.reloads if reload.scope is None)
@@ -6259,7 +6273,7 @@ def _applied_tables(
         rows=frozen((table, change.rows) for table, change in settled.items()),
         deleted=frozen((table, change.deleted) for table, change in settled.items()),
         parts=frozen((table, _as_left(_parts_of(files, table), parts, result, table)) for table, parts in left.items()),
-        reloaded=view.tables,
+        reloaded=reloaded,
         deleted_rows=frozen((table, done.deleted_rows) for table, done in after.items() if done.deleted_rows.num_rows),
         whole=whole,
         touched=frozenset(touched),
@@ -6349,6 +6363,49 @@ def _scope_part(part: str) -> str:
     """the scope value's part name a part is of: a tier's scope, else the part's own name."""
     tier = tier_of(part)
     return part if tier is None else tier[0]
+
+
+def _trimmed(
+    tables: _Tables, files: Mapping[str, Any], trims: Sequence[tuple[str, int]], reloads: Sequence[Reloaded]
+) -> tuple[Reloaded, ...]:
+    """each record's buckets wholly below its trim's minute (:data:`TRIM`), as a per-scope reload staging no part: the
+    step that lets a scope go whole (:func:`_reloaded`), so each such bucket's part leaves the version and no row of it
+    is read, every other bucket's part kept as the version held it.
+
+    **The buckets are the version's own** (2026-12-05): the record's parts named in its manifest (``files``, read by
+    the apply anyway), never the volume listed. A bucket in the trim's own minute is not wholly below it and stays. A
+    record a reload of this change already replaces is left to that reload.
+
+    :param tables: the tables
+    :ptype tables: _Tables
+    :param files: the version's files
+    :ptype files: Mapping[str, Any]
+    :param trims: each record trimmed and its minute
+    :ptype trims: Sequence[tuple[str, int]]
+    :param reloads: the change's own reloads
+    :ptype reloads: Sequence[Reloaded]
+    :return: one per-scope reload a record with a bucket to let go
+    :rtype: tuple[Reloaded, ...]
+    """
+    reloading = {reload.table for reload in reloads}
+    let_go: list[Reloaded] = []
+    for record, minute in trims:
+        if record in reloading:
+            continue
+        below = frozenset(
+            scope for scope in map(part_scope, _parts_of(files, record)) if scope is not None and int(scope) < minute
+        )
+        if below:
+            let_go.append(
+                Reloaded(
+                    table=record,
+                    parts=(),
+                    located=None,
+                    scope=ReloadScope(_RECORD_BUCKET, below),
+                    rule=tables.rules[record],
+                )
+            )
+    return tuple(let_go)
 
 
 def _reloaded(tables: _Tables, files: Mapping[str, Any], reloads: Sequence[Reloaded], result: _Result) -> _ReloadView:
@@ -7117,6 +7174,25 @@ class SharedCopyBackend:
         if unknown:
             raise ValueError(f"a change to tables the copy does not hold: {unknown}")
 
+    def _trims(self, pages: Sequence[ChangePage]) -> tuple[tuple[tuple[str, int], ...], list[ChangePage]]:
+        """a change's trim pages (:data:`TRIM`) taken out of its pages: each record trimmed and its highest minute
+        named (a stage of several passes may name several, the window only moving up), and the other pages in order.
+        A trim page is a minute a row, a few rows: no row of a table read here.
+
+        :raises ValueError: for a trim page of a table that is no record of recent deletes
+        """
+        if not any(page.kind == TRIM for page in pages):
+            return (), list(pages)
+        minutes: dict[str, int] = {}
+        for page in pages:
+            if page.kind != TRIM or not page.rows.num_rows:
+                continue
+            if page.table not in self._record_rules:
+                raise ValueError(f"a trim of {page.table!r}, which is no record of recent deletes")
+            named = int(pc.max(page.rows.column(_RECORD_BUCKET)).as_py())
+            minutes[page.table] = max(named, minutes.get(page.table, named))
+        return tuple(sorted(minutes.items())), [page for page in pages if page.kind != TRIM]
+
     def _plan(
         self, pages: Sequence[ChangePage], whole: Collection[str], reloads: tuple[Reloaded, ...] = ()
     ) -> ApplyPlan:
@@ -7271,6 +7347,7 @@ class SharedCopyBackend:
         *,
         keep_newer: bool = False,
     ) -> Applied:
+        trims, pages = self._trims(pages)
         sent = [page for page in pages if page.rows.num_rows]
         let_gone: LetGone | None = None
         # each phase's seconds, said on one line once published (why: replay run 20's applies took 20-36 s a pass and
@@ -7284,7 +7361,7 @@ class SharedCopyBackend:
             landing = time.monotonic()
             current = self._store.current
             base = None if current is None else current.name
-            plan = replace(self._plan(sent, whole, reloads), landed=landed, keep_newer=keep_newer)
+            plan = replace(self._plan(sent, whole, reloads), landed=landed, keep_newer=keep_newer, trims=trims)
             done = await self._pool.run(
                 apply_job,
                 plan,

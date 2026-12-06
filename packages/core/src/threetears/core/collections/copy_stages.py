@@ -65,7 +65,7 @@ import pyarrow as pa
 from threetears.core.cache.duckdb import STAGE_PREFIX, StagedChange
 from threetears.core.collections.copy_follower import is_reload_stage
 from threetears.core.collections.copy_lane import ApplyLane
-from threetears.core.collections.copy_key_work import RecordSpec
+from threetears.core.collections.copy_key_work import RECORD_BUCKET, RecordSpec
 from threetears.core.collections.copy_reload import Reload, ReloadLane
 from threetears.core.collections.delta_files import CheckedFile
 from threetears.core.declared import whole_read_block
@@ -75,6 +75,7 @@ from threetears.core.collections.shared_copy import (
     LEAVE,
     PARTS,
     ROWS,
+    TRIM,
     Applied,
     ApplyHooks,
     ChangePage,
@@ -447,6 +448,27 @@ class SharedCopyStages:
         with self._lock:
             self._added(_named(stage), table, page)
         return int(rows.num_rows)
+
+    def stage_record_trim(self, stage: str, table: str, minute: int) -> None:
+        """add to ``stage``, a stage of ``table``, the trim of its record of recent deletes: every minute bucket wholly
+        below ``minute`` is let go whole in the same change (``shared_copy.TRIM``), read off the version's manifest in
+        the apply worker. One row, no row of the record read.
+
+        :param stage: the stage, named with ``STAGE_PREFIX``
+        :ptype stage: str
+        :param table: the table the record is of
+        :ptype table: str
+        :param minute: the floor's wall minute: buckets below it go, its own stays
+        :ptype minute: int
+        :return: nothing
+        :rtype: None
+        :raises ValueError: for a table the backend keeps no record of, a stage of another table or a name not a
+            stage's
+        """
+        name = self._backend.record_table(table)
+        page = ChangePage(TRIM, name, pa.table({RECORD_BUCKET: pa.array([minute], pa.int64())}))
+        with self._lock:
+            self._added(_named(stage), table, [page])
 
     def unstage_keys(
         self, stages: Sequence[str], table: str, key: Annotated[Sequence[str], DeclaredKey], keys: Any
