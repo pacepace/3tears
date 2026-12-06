@@ -6,6 +6,22 @@ packages (bumped in lock-step).
 
 ## Unreleased
 
+### core: the copy's record of recent deletes keeps a 20-minute window and lets older minutes go whole
+
+For a table in `records=`, the follower keeps the newest row epoch the table's applied changes named (their records'
+`s_max`), never lowered. Each change it applies to the table carries a trim: every minute bucket of the record wholly
+below the window's floor (`cleanup_floor` of that epoch, 20 minutes behind) leaves the version whole in the same apply,
+read off the version's manifest; no row of a dropped bucket is read and every other bucket keeps its file. A bucket in
+the floor's own minute stays. No clock is read: a table that goes quiet keeps its record until its next change. The
+product's hooks hear nothing of it. An epoch a catch-up took from the durable list names no `s_max`, so it does not
+move the window.
+
+**Added:** the change page kind `TRIM` in `threetears.core.collections.shared_copy`;
+`SharedCopyStages.stage_record_trim`; `record_window` and `CopyFollower.newest_applied` in
+`threetears.core.collections.copy_follower`.
+
+**Changed:** `AppliedTables.reloaded` and `touched` never name a record table or its buckets.
+
 ### core: the copy's merge reads its record of recent deletes, so a late older upsert stays away across passes
 
 For a table the backend keeps a record of (`SharedCopyBackend(records=)`), the follower reads the record by key for the
