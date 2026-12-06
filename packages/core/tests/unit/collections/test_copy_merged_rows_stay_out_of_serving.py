@@ -29,6 +29,7 @@ duckdb = pytest.importorskip("duckdb")
 
 import threetears.core.collections.copy_follower as copy_follower  # noqa: E402
 import threetears.core.collections.copy_key_work as copy_key_work  # noqa: E402
+import threetears.core.collections.copy_rail as copy_rail  # noqa: E402
 from packages.core.tests.copy_workers_support import COPY_WORKERS  # noqa: E402
 from threetears.core.cache.duckdb_binds import run_bound  # noqa: E402
 from threetears.core.collections import CollectionRegistry  # noqa: E402
@@ -45,13 +46,14 @@ from threetears.core.collections.copy_key_work import (  # noqa: E402
 )
 from threetears.core.collections.copy_lane import ApplyLane  # noqa: E402
 from threetears.core.collections.copy_parts import PartRule  # noqa: E402
+from threetears.core.collections.copy_queries import CopyQueries  # noqa: E402
 from threetears.core.collections.copy_stages import SharedCopyStages  # noqa: E402
 from threetears.core.collections.delta_files import TableDelta, write_delta_file  # noqa: E402
 from threetears.core.collections.epoch_change import ChangedRow, EpochChange, EpochWalk, walk_by_count  # noqa: E402
 from threetears.core.collections.schema_backed import BIGINT_TYPE, STRING_TYPE, Column, rail_arrow_types  # noqa: E402
 from threetears.core.collections.shared_copy import PARTS  # noqa: E402
 from threetears.core.process_workers import ProcessWorkers  # noqa: E402
-from threetears.core.shared_arrow import SharedArrowStore  # noqa: E402
+from threetears.core.shared_arrow import SharedArrowStore, SharedLease  # noqa: E402
 from threetears.core.testing.published_copy import SharedCopy  # noqa: E402
 
 #: a table whose key names its scope, and one whose scope is in its rows alone (reports' AP tables)
@@ -532,3 +534,198 @@ def test_the_merges_answer_holds_no_row(_volume: Path, tmp_path: Path) -> None:
     large = _answer_bytes(_volume, store, 100_000)
     assert large < 4_096, large
     assert abs(large - small) < 1_024, (small, large)
+
+
+# -- the copy's rows of a pass's keys: read by the worker, off the version leased for the pass --------------------------
+
+
+def _built(shared: SharedCopy, workers: ProcessWorkers) -> tuple[CopyFollower, _L3, _Log, _Scopes]:
+    """a follower of both tables over ``shared``, its key work in ``workers``."""
+    l3, log, scopes = _L3(), _Log(), _Scopes()
+    registry = CollectionRegistry()
+    for table in _TABLES:
+        registry.follow_generation(table.name)
+    follower = CopyFollower(
+        registry,
+        list(_TABLES),
+        shared.copy,
+        l3,
+        settled=scopes.settled,
+        generation=log.current,
+        changes=log,
+        page_size=_PAGE,
+        stamp_table="scope_epochs",
+        drift_workers=workers,
+        queries=shared.queries,
+    )
+    return follower, l3, log, scopes
+
+
+async def test_the_held_rows_are_read_in_the_copys_worker(_volume: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Flips if the serving process reads the copy's rows of a pass's keys itself to hand them to the merge (a lookup
+    of an opted-in table, or those rows typed as the rail answers them, here): the copy's worker reads them, by key,
+    off the version leased for the pass. The stage it writes is the old path's row for row
+    (``test_the_stage_the_apply_reads_is_the_old_paths_row_for_row``, over the same night)."""
+    looked: list[str] = []
+    real_lookup = CopyQueries.lookup
+
+    async def lookup(self: CopyQueries, table: str, keys: Any, key: Sequence[str], **kwargs: Any) -> Any:
+        looked.append(table)
+        return await real_lookup(self, table, keys, key, **kwargs)
+
+    typed: list[int] = []
+    real_typed = copy_rail.rail_typed
+
+    def rail_typed(rows: Any, types: Any, schema: Any) -> Any:
+        typed.append(rows.num_rows)
+        return real_typed(rows, types, schema)
+
+    monkeypatch.setattr(CopyQueries, "lookup", lookup)
+    monkeypatch.setattr(copy_follower, "rail_typed", rail_typed)
+    before = len(COPY_WORKERS.jobs)
+    _, held = await _played(_volume, "held", COPY_WORKERS)
+    assert {table: len(rows) for table, rows in held.items()} == {_KEYED: 2_983, _ROWED: 2_983}
+    assert "merged_job" in COPY_WORKERS.jobs[before:]
+    assert [table for table in looked if table in _KEYS] == [], "the serving process looked up a pass's held rows"
+    assert typed == [], "the serving process typed a pass's held rows"
+
+
+class _Measured(ProcessWorkers):
+    """the copy's worker (the shared one), each merge's hand-off measured as it is pickled to the worker."""
+
+    def __init__(self) -> None:
+        super().__init__(workers=1, name="test copy follower, measured")
+        self.handed: list[int] = []
+
+    async def run(self, job: Callable[..., Any], *args: Any, inline: bool = False) -> Any:
+        if job is merged_job:
+            self.handed.append(len(pickle.dumps(args)))
+        return await COPY_WORKERS.run(job, *args, inline=inline)
+
+
+#: a pass's keys a table in the hand-off test: every one of them updated, the copy holding some or all of them
+_PASS = 100_000
+
+
+async def _handed_bytes(volume: Path, label: str, held: int) -> int:
+    """the bytes a pass of :data:`_PASS` keys a table hands its merges, over a copy holding ``held`` of them."""
+    workers = _Measured()
+    shared = await asyncio.to_thread(SharedCopy, list(_TABLES), rules=dict(_RULES))
+    follower, _, log, scopes = await asyncio.to_thread(_built, shared, workers)
+    night = _Night(volume, log, label)
+    try:
+        follower.register()
+        await shared.started()
+        await follower.warm()
+        assert await follower.catch_up()
+        await asyncio.to_thread(night.upserts, "VA", range(held), 10, "first", ("state", "votes", "note"))
+        scopes.commit("state:VA")
+        assert await follower.catch_up()
+        workers.handed.clear()
+        await asyncio.to_thread(night.upserts, "VA", range(_PASS), 20, "again", ("state", "votes", "note"))
+        scopes.commit("state:VA")
+        assert await follower.catch_up()
+        assert workers.handed, "no merge was handed the pass"
+        rows = {table.name: await asyncio.to_thread(shared.rows, table.name) for table in _TABLES}
+        assert {table: len(each) for table, each in rows.items()} == {_KEYED: _PASS, _ROWED: _PASS}
+        return sum(workers.handed)
+    finally:
+        follower.stop()
+        await shared.close()
+
+
+async def test_the_merges_hand_off_holds_no_held_row(_volume: Path) -> None:
+    """Flips if what the serving process hands a pass's merges grows with the copy's rows of its keys (1,000 against
+    100,000 of the same 100,000 keys): the worker reads them off the copy's store, so only the keys cross."""
+    few = await _handed_bytes(_volume, "held-a", 1_000)
+    many = await _handed_bytes(_volume, "held-b", _PASS)
+    assert abs(many - few) < 4_096, (few, many)
+
+
+class _Ends(ProcessWorkers):
+    """the copy's worker (the shared one); once armed, a merge fails before it runs, its worker dies after it wrote its
+    slot, or it never answers."""
+
+    def __init__(self, how: str) -> None:
+        super().__init__(workers=1, name=f"test copy follower, {how}")
+        self.how = how
+        self.armed = False
+        self.started = asyncio.Event()
+
+    async def run(self, job: Callable[..., Any], *args: Any, inline: bool = False) -> Any:
+        if job is not merged_job or not self.armed:
+            return await COPY_WORKERS.run(job, *args, inline=inline)
+        self.started.set()
+        if self.how == "failed":
+            raise RuntimeError("the merge failed")
+        if self.how == "cancelled":
+            await asyncio.Event().wait()
+        answer = await COPY_WORKERS.run(job, *args, inline=inline)
+        if self.how == "died":
+            raise BrokenProcessPool("the merge's worker died")
+        return answer
+
+
+@pytest.mark.parametrize("how", ["answered", "failed", "died", "cancelled"])
+async def test_the_passs_version_is_let_go_however_its_merge_ends(
+    _volume: Path, monkeypatch: pytest.MonkeyPatch, how: str
+) -> None:
+    """Flips if the version a pass leases for its merge's held rows is kept once the merge answered, failed, its
+    worker died or the pass was cancelled, or if a store file of the pass is left after a sweep."""
+    taken: list[SharedLease] = []
+    let_go: list[SharedLease] = []
+    real_version = SharedCopyStages.merged_rows_version
+    real_release = SharedLease.release
+
+    def version(self: SharedCopyStages) -> SharedLease:
+        lease = real_version(self)
+        taken.append(lease)
+        return lease
+
+    def release(self: SharedLease) -> None:
+        let_go.append(self)
+        real_release(self)
+
+    monkeypatch.setattr(SharedCopyStages, "merged_rows_version", version)
+    monkeypatch.setattr(SharedLease, "release", release)
+    workers = _Ends(how)
+    shared = await asyncio.to_thread(SharedCopy, list(_TABLES), rules=dict(_RULES))
+    follower, _, log, scopes = await asyncio.to_thread(_built, shared, workers)
+    night = _Night(_volume, log, how)
+    try:
+        follower.register()
+        await shared.started()
+        await follower.warm()
+        assert await follower.catch_up()
+        await asyncio.to_thread(night.upserts, "VA", range(50), 10, "first", ("state", "votes", "note"))
+        scopes.commit("state:VA")
+        assert await follower.catch_up()
+        # updates of keys the copy holds: their held rows read for the merge
+        await asyncio.to_thread(night.upserts, "VA", range(0, 50, 2), 1_000, None, ("votes",))
+        scopes.commit("state:VA")
+        workers.armed = True
+        before = len(taken)
+        if how == "answered":
+            assert await follower.catch_up()
+        elif how == "failed":
+            with pytest.raises(RuntimeError, match="the merge failed"):
+                await follower.catch_up()
+        elif how == "died":
+            with pytest.raises(BrokenProcessPool):
+                await follower.catch_up()
+        else:
+            passing = asyncio.ensure_future(follower.catch_up())
+            await asyncio.wait_for(workers.started.wait(), 30)
+            passing.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await passing
+        assert workers.started.is_set()
+        assert len(taken) > before, "the pass leased no version for its merge"
+        kept = [lease for lease in taken if not any(lease is gone for gone in let_go)]
+        assert kept == [], f"{len(kept)} version lease(s) kept after the merge {how}"
+        status = shared.store.status()
+        assert (status["slots_open"], status["pieces_open"]) == (0, 0)
+        assert await asyncio.to_thread(_segment_files, shared.store) == []
+    finally:
+        follower.stop()
+        await shared.close()

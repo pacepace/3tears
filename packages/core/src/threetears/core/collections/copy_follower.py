@@ -184,7 +184,7 @@ from threetears.core.collections.copy_key_work import (
     without_keys_job,
     without_keys_of,
 )
-from threetears.core.collections.copy_reads import CopyReads, PinnedCopy, QueriedReads, keyed_job
+from threetears.core.collections.copy_reads import CopyReads, PinnedCopy, QueriedReads, keyed_job, lookup_casts
 from threetears.core.collections.delta_copy_beats import CopyBeats
 from threetears.core.collections.delta_files import (
     CheckedFile,
@@ -246,6 +246,7 @@ from threetears.core.declared import whole_read
 from threetears.core.keyed import KeyBatch, WholeReads, read_keyed_arrow
 from threetears.core.keyset import keyset_arrow_pages
 from threetears.core.process_workers import ProcessWorkers
+from threetears.core.shared_arrow import SharedLease
 from threetears.core.sql_fragments import quote_identifier
 
 if TYPE_CHECKING:
@@ -1166,6 +1167,81 @@ class _StagesMergedRows(Protocol):
     def discard_merged_rows(self, slot: tuple[str, str, int, int, str, bytes, int]) -> None:
         """the slot let go unclaimed (its job failed, was abandoned, or its worker died)."""
         ...
+
+    def merged_rows_version(self) -> SharedLease:
+        """the copy's current version leased in the slot's store, for the worker to read the copy's rows of a pass's
+        keys off it by key; the caller releases it."""
+        ...
+
+
+#: a pass's merge's room in the copy's store (:func:`_merge_room`): its slot, as plain data, and its version's lease
+_MergeRoom = tuple[tuple[str, str, int, int, str, bytes, int], SharedLease]
+
+
+def _merge_room(backend: _StagesMergedRows) -> _MergeRoom:
+    """the copy's current version leased (the one the worker reads the copy's rows of the pass's keys off) and a slot
+    reserved for the merge's stage, both of the backend's one store; the lease let go when no slot could be had.
+    Blocking (locks, a sweep): on a thread.
+
+    :param backend: the backend
+    :ptype backend: _StagesMergedRows
+    :return: the slot and the lease
+    :rtype: _MergeRoom
+    :raises LookupError: when nothing is published
+    """
+    lease = backend.merged_rows_version()
+    try:
+        return backend.merged_rows_slot(), lease
+    except BaseException:
+        lease.release()
+        raise
+
+
+def _merge_room_let_go(backend: _StagesMergedRows, room: _MergeRoom) -> None:
+    """a merge's room let go unused: its slot discarded, its version's lease released. Blocking: on a thread.
+
+    :param backend: the backend
+    :ptype backend: _StagesMergedRows
+    :param room: the slot and the lease
+    :ptype room: _MergeRoom
+    :return: nothing
+    :rtype: None
+    """
+    slot, lease = room
+    try:
+        backend.discard_merged_rows(slot)
+    finally:
+        lease.release()
+
+
+def _room_let_go_failed(done: asyncio.Future[Any]) -> None:
+    """contain what letting a merge's room go raised, so it is logged and counted.
+
+    :param done: the let-go, done
+    :ptype done: asyncio.Future[Any]
+    :return: nothing
+    :rtype: None
+    """
+    failed = None if done.cancelled() else done.exception()
+    if isinstance(failed, Exception):
+        contain(failed, log=log, what="a pass's merge room (its slot, its version's lease) could not be let go")
+
+
+def _let_go_when_taken(backend: _StagesMergedRows, taking: asyncio.Future[_MergeRoom]) -> None:
+    """a merge's room its pass stopped waiting for (cancelled): let go on a thread once taken, never left holding the
+    version or the slot.
+
+    :param backend: the backend
+    :ptype backend: _StagesMergedRows
+    :param taking: the room being taken, done
+    :ptype taking: asyncio.Future[_MergeRoom]
+    :return: nothing
+    :rtype: None
+    """
+    if taking.cancelled() or taking.exception() is not None:
+        return
+    releasing = asyncio.get_running_loop().run_in_executor(None, _merge_room_let_go, backend, taking.result())
+    releasing.add_done_callback(_room_let_go_failed)
 
 
 @dataclass(frozen=True, slots=True)
@@ -8745,39 +8821,56 @@ class CopyFollower:
                 by_l3=np.zeros(count, dtype=bool),
                 as_is=as_is,
             )
-        held_rows = await self._held_arrow(table, take.keys if flags is None else take.keys.filter(pa.array(~flags)))
-        keys_ipc, held_ipc, plan_bytes = await asyncio.to_thread(_merge_ipc, take.keys, held_rows, plan)
-        del held_rows
-        mine_ipc = b""
-        if row_scoped:
-            # the copy's key and scope columns of the pass's keys, read once (a page's read each, before): the worker
-            # judges each page's held scopes from them
-            mine = await self._copy_rows_of_keys(table, table.key, take.keys)
-            mine_ipc = await asyncio.to_thread(ipc_bytes, mine)
-            del mine
-        slot = await asyncio.to_thread(backend.merged_rows_slot)
+        # the copy's rows of the pass's keys (each held row, and for a table whose scope is in its rows the key and
+        # scope columns of every key's rows) are read by the worker, by key, off the version leased here
+        # (copy_key_work.merged_job's held_at): only the keys, the version's name, its store and the rows' rail schema
+        # cross. Why (a whole load, 2026-12-06): read here (_held_arrow, _copy_rows_of_keys) and copied to IPC for the
+        # job, they crossed this process twice, and on a warm copy a load is mostly updates, so they are as many as
+        # the merged rows: this process held 3.1-3.9 GiB private, 2-2.7 GiB of it in blocks of 64 MiB or more
+        types = self._reads[table.name].types
+        keys_ipc, held_ipc, plan_bytes = await asyncio.to_thread(
+            _merge_ipc, take.keys, pa.schema(list(types.items())).empty_table(), plan
+        )
+        taking = asyncio.ensure_future(asyncio.to_thread(_merge_room, backend))
+        try:
+            slot, lease = await asyncio.shield(taking)
+        except asyncio.CancelledError:
+            taking.add_done_callback(lambda done: _let_go_when_taken(backend, done))
+            raise
         tables: Mapping[str, Any] = frozen()
         try:
-            wait, _rows, _at, _from_l3, fell_back, _applied = await self._workers.run(
-                merged_job,
-                table.name,
-                tuple(table.key),
-                frozenset(table.instant_keys),
-                keys_ipc,
-                held_ipc,
-                plan_bytes,
-                tuple(sorted(named.items())),
-                tuple(sorted(whys.items())),
-                None if root is None else str(root),
-                b"" if flags is None else np.asarray(flags, dtype=bool).tobytes(),
-                (
-                    slot,
-                    self._page_size,
-                    (table.scope[0], table.scope[1]) if row_scoped and table.scope is not None else None,
-                    mine_ipc,
-                    tuple(sorted(held)) if held else None,
-                ),
-            )
+            try:
+                wait, _rows, _at, _from_l3, fell_back, _applied = await self._workers.run(
+                    merged_job,
+                    table.name,
+                    tuple(table.key),
+                    frozenset(table.instant_keys),
+                    keys_ipc,
+                    held_ipc,
+                    plan_bytes,
+                    tuple(sorted(named.items())),
+                    tuple(sorted(whys.items())),
+                    None if root is None else str(root),
+                    b"" if flags is None else np.asarray(flags, dtype=bool).tobytes(),
+                    (
+                        slot,
+                        self._page_size,
+                        (table.scope[0], table.scope[1]) if row_scoped and table.scope is not None else None,
+                        b"",
+                        tuple(sorted(held)) if held else None,
+                    ),
+                    (
+                        slot[0],
+                        lease.version.name,
+                        lookup_casts(table, table.key),
+                        self._copy_columns(table) if row_scoped else (),
+                    ),
+                )
+            finally:
+                # the job answered, failed, its worker died, or the pass no longer awaits it (cancelled): the version
+                # goes (shielded, so a second cancel cannot keep it). A worker still reading holds the version's read
+                # lock itself; one not yet reading finds it gone and fails, which nobody awaits
+                await asyncio.shield(asyncio.to_thread(lease.release))
             if wait is None:
                 tables = await asyncio.to_thread(backend.merged_rows, slot)
         except BaseException:
