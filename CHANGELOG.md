@@ -6,6 +6,30 @@ packages (bumped in lock-step).
 
 ## Unreleased
 
+### core: the copy's merge reads its record of recent deletes, so a late older upsert stays away across passes
+
+For a table the backend keeps a record of (`SharedCopyBackend(records=)`), the follower reads the record by key for the
+keys a pass merges, beside its read of their held rows, in a query worker: for each key, its own entry and each leading
+part of it down to the reset's, in every minute bucket the record holds (named by the copy's version, never by listing
+the volume). That is at most keys x (key width + 1) probes a bucket, each a binary search in that bucket's part; no part
+of the table and no whole bucket is read. The merge seeds each key's floor with the newest entry reaching it, so a later
+file's upsert below a delete, a clear or a reset an earlier pass applied is turned away, as one below this pass's own
+already was (below the stamp; at or below it for a copy-only clear). The merge also leaves out any record row it would
+hand back that is not above what the record already holds for its depth and key, so a later change's lower stamp no
+longer replaces a higher one in its minute. The probes are counted as `copy_follower_record_probes_total{table}`. A
+table not in `records=` reads nothing more and behaves as before.
+
+Not yet: a pass applied wholly as it is skips the merge and so neither reads nor writes the record (only a copy whose
+rows hold no row epoch applies files as they are); a clear whose prefix leads no key of the pass is still written
+without the compare.
+
+**Added:** `HeldDeltaRows.seed`, `NO_FLOOR` in `threetears.core.collections.delta_files`; `record_probes` and
+`record_floors` in `threetears.core.collections.copy_key_work`; `record_version_entries` in
+`threetears.core.collections.shared_copy`; `CopyQueries.record_entries`; `CopyReads.record_of_keys` and
+`QueriedReads.record_of_keys`; `KeyedCounts.probes`.
+
+**Changed:** `copy_key_work.merged_job` takes the record's entries read for the pass (`recorded`, IPC; empty for none).
+
 ### core: a reset's lost delta file is rebuilt with its clear and its commit's own rows
 
 When a `reset_table` commit's delta file goes missing or unreadable, the writer used to rebuild it with no clear and no
@@ -30,8 +54,7 @@ depth and key keep the newest stamp. A table not in `records=` writes nothing ne
 Product hooks hear nothing of a record table: `AppliedTables` leaves it out of every field, and `touched` names no
 minute bucket. Product SQL over the copy (`CopyQueries`) no longer sees a record table as a view.
 
-Nothing reads the record yet: a late upsert of a key whose delete an earlier pass applied still comes back until the
-merge reads it.
+The merge reads the record (the entry above), so a late upsert of a key whose delete an earlier pass applied stays away.
 
 **Added:** `SharedCopyBackend.records`, `SharedCopyBackend.record_spec`, `SharedCopyStages.record_spec`,
 `SharedCopyStages.stage_record`, `HeldDeltaRows(record=)` and `HeldDeltaRows.recorded`, `RecordSpec` and `record_rows`
