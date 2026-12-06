@@ -742,13 +742,16 @@ async def test_a_running_copy_hearing_a_reset_of_an_opted_in_table_reads_no_l3_a
 ) -> None:
     """Flips if a running copy reads an opted-in table from L3 when it hears the table reset (the old ``_on_reset``
     read it whole from L3: decisions 12 and 14 say the writer rebuilds it once and copies wait); if it takes the full
-    from before the reset; if it stops following the other tables while it waits; or if, once the writer publishes the
-    reset table's full, it does not reload that table alone from it and apply the later deltas from their files,
-    ending equal to L3. On the worker backend the reload stages in its reload worker and publishes through its apply
+    from before the reset; if, while it waits, it stops following the other tables' scopes it does not hold, or
+    changes any table's rows of a scope it holds (a waiting state is frozen whole, owner's ruling 2026-12-06: VA, which
+    the reset table's change heard names, stays as the label names it in every table); or if, once the writer
+    publishes the reset table's full, it does not reload that table alone from it and apply the later deltas from
+    their files, ending equal to L3. On the worker backend the reload stages in its reload worker and publishes through its apply
     lane (``SharedCopyStages.prepare_staged``)."""
     world = _World(_volume, shared=shared)
     await world.started()
     old = world.copy(_RESET)
+    before = {name: world.copy(name) for name in (_OTHER, _PLAIN)}
     world.l3.reset(_RESET, _AFTER_RESET)
     reset_at = world.log.reset(_RESET)
     world.lock.commit("state:VA", "state:IL", "state:TX")
@@ -760,11 +763,17 @@ async def test_a_running_copy_hearing_a_reset_of_an_opted_in_table_reads_no_l3_a
     await asyncio.sleep(0.05)  # several looks at the volume: the full from before the reset is not taken
     assert "from before the reset at " + reset_at in world.follower.status().waiting_for_full[_RESET]
     assert world.copy(_RESET) == old
-    # writes go on: the other table is followed, and the reset table's change waits for its full
+    # writes go on: the other table is followed in every scope the wait does not hold (IL); VA, which the reset
+    # table's change heard names, is held whole: every table's VA rows stay as the label names them until the reload
     world.write(_OTHER, [("VA", 0, 77), ("IL", 9, 9)])
     world.write(_RESET, [("VA", 1, 222)])
     assert await world.follower.catch_up()
-    assert world.same(_OTHER, _PLAIN)
+    stamp = world.follower.status().stamp
+    assert isinstance(stamp, PartialStamp) and "state:VA" in stamp.held and "state:IL" not in stamp.held
+    for name in (_OTHER, _PLAIN):
+        copy = world.copy(name)
+        assert [row for row in copy if row[0] != "VA"] == [row for row in world.l3.held(name) if row[0] != "VA"]
+        assert [row for row in copy if row[0] == "VA"] == [row for row in before[name] if row[0] == "VA"]
     assert world.copy(_RESET) == old
     # the writer's rebuild, at the reset: L3 as the reset left it, before the later write
     publish_full_manifest(
@@ -1430,12 +1439,15 @@ async def test_a_change_to_the_reset_table_heard_while_its_full_stages_is_applie
     _volume: Path, monkeypatch: pytest.MonkeyPatch, shared: bool
 ) -> None:
     """Flips if a change to the reloading table heard while its full stages is lost, applied to the table the reset
-    replaced, or waits with every other table for the reload (decision 52). While the full stages a pass runs (within
-    the bound) and applies the other table's change, never the reset table's: its change stays held, in order, and
-    once the full swaps in it is applied over it, none lost."""
+    replaced, or applied while the reload waits to the other table's rows of a state the reset table holds (decision
+    52; a waiting state is frozen whole, owner's ruling 2026-12-06). While the full stages a pass runs (within the
+    bound) and applies nothing of VA, which the reset table's heard changes name: the other table's VA change stays as
+    the label names it, the reset table's change stays held, in order, and once the full swaps in both are applied,
+    none lost."""
     world = _World(_volume, shared=shared)
     await world.started()
     old = await _waiting_for_full(world)
+    other_before = world.copy(_OTHER)
     slow = _SlowFull(world, monkeypatch)
     _publish_reset_full(world, term=2)
     try:
@@ -1444,13 +1456,21 @@ async def test_a_change_to_the_reset_table_heard_while_its_full_stages_is_applie
         world.write(_OTHER, [("VA", 2, 5151)])
         world.write(_RESET, [("VA", 1, 9292)])
         assert await asyncio.wait_for(world.follower.catch_up(), timeout=5.0)
-        assert world.same(_OTHER)
+        stamp = world.follower.status().stamp
+        assert isinstance(stamp, PartialStamp) and "state:VA" in stamp.held
+        assert [row for row in world.copy(_OTHER) if row[0] != "VA"] == [
+            row for row in world.l3.held(_OTHER) if row[0] != "VA"
+        ]
+        assert [row for row in world.copy(_OTHER) if row[0] == "VA"] == [
+            row for row in other_before if row[0] == "VA"
+        ], "the other table's VA rows changed under VA's held label"
         assert world.copy(_RESET) == old, "a change heard while the full staged was applied to the replaced table"
     finally:
         slow.release.set()
     await world.reloaded(_RESET)
     assert await world.follower.catch_up()
     assert world.same(), "a change heard while the full staged was lost or applied out of order"
+    assert ("VA", 2, 5151) in world.copy(_OTHER)
     assert ("VA", 1, 9292) in world.copy(_RESET)
     assert ("IL", 3, 33) in world.copy(_RESET)
     assert world.l3.statements[_RESET] == 0
@@ -2409,6 +2429,78 @@ async def test_a_table_waiting_for_a_loads_file_keeps_applying_its_other_states(
     assert isinstance(stamp, PartialStamp)
     assert "state:VA" in stamp.held and "state:IL" not in stamp.held
     assert world.l3.statements[_RESET] == 0
+
+
+async def _pending(table: str, file: str, epoch: str) -> str:
+    """the writer's answer for a missing delta file while it recreates it: the copy keeps looking for it."""
+    return "pending"
+
+
+def _of_state(rows: Sequence[tuple[Any, ...]], state: str) -> list[tuple[Any, ...]]:
+    return [row for row in rows if row[0] == state]
+
+
+async def test_a_scope_a_waiting_table_holds_is_held_whole_and_every_tables_rows_of_it_land_with_its_label(
+    _volume: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Flips if, while a table waits for a delta file, a pass applies another table's rows of a scope the waiting table
+    holds: the label keeps that scope at the epoch the copy held it at, so its rows must be as they were in every
+    table, never the waiting table's old rows beside the others' new ones (2026-12-06, a reports pod: one label held 18
+    minutes over 63 copy versions that applied 14.8M rows of the held states). ``results`` waits on VA; ``tallies``
+    (from files) and ``plain`` (from L3 by key) change VA and IL. After each pass every table's VA rows are as before
+    the wait while VA is held, and IL applies at once. Once the file reads, the three tables' VA rows land in one copy
+    version with the label's move, and the copy ends equal to L3 (nothing lost) with no L3 read of ``results``."""
+    world = _World(_volume, recreate=_pending)
+    await world.started()
+    tables = (_RESET, _OTHER, _PLAIN)
+    versions: list[dict[str, list[tuple[Any, ...]]]] = []
+    real_apply = world.backend.apply_staged
+
+    def apply(changes: Any, **kwargs: Any) -> int:
+        rows = int(real_apply(changes, **kwargs))
+        versions.append({name: _of_state(world.copy(name), "VA") for name in tables})
+        return rows
+
+    monkeypatch.setattr(world.backend, "apply_staged", apply)
+    before = {name: _of_state(world.copy(name), "VA") for name in tables}
+
+    world.write(_RESET, [("VA", 0, 900)])
+    lost = world.log.records[(_RESET, f"inc:{world.log.count[_RESET]}")].delta_file
+    assert lost is not None
+    saved = (_volume / lost).read_bytes()
+    (_volume / lost).unlink()
+    await world.follower.catch_up()
+    assert lost in world.follower.status().waiting_for_file[_RESET]
+
+    for round_ in ((("VA", 1, 111), ("IL", 1, 211)), (("VA", 3, 133), ("IL", 3, 233))):
+        world.write(_OTHER, list(round_))
+        world.write(_PLAIN, [(state, geo + 1, votes + 1) for state, geo, votes in round_])
+        world.write(_RESET, [("VA", 2, 902)])
+        await world.follower.catch_up()
+        stamp = world.follower.status().stamp
+        assert isinstance(stamp, PartialStamp) and "state:VA" in stamp.held, f"labelled {stamp!r} while results waits"
+        assert "state:IL" not in stamp.held
+        for name in tables:
+            assert _of_state(world.copy(name), "VA") == before[name], f"{name}'s VA rows changed under VA's held label"
+        for name in (_OTHER, _PLAIN):
+            assert _of_state(world.copy(name), "IL") == _of_state(world.l3.held(name), "IL"), f"{name}'s IL waited"
+
+    (_volume / lost).write_bytes(saved)
+    async with asyncio.timeout(10):
+        while _RESET in world.follower.status().waiting_for_file:
+            await asyncio.sleep(0.01)
+    assert await world.follower.catch_up()
+
+    stamp = world.follower.status().stamp
+    assert not isinstance(stamp, PartialStamp) or "state:VA" not in stamp.held, f"VA still held: {stamp!r}"
+    after = {name: _of_state(world.l3.held(name), "VA") for name in tables}
+    assert after != before
+    for version in versions:
+        assert version in (before, after), f"a copy version held VA rows of two moments: {version}"
+    assert versions[-1] == after and versions.count(after) == 1, "VA's rows did not land in one version"
+    assert world.same()
+    assert world.l3.statements[_RESET] == 0
+    world.follower.stop()
 
 
 class _StatesAsks:

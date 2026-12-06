@@ -9,6 +9,17 @@ packages (bumped in lock-step).
 This patch line (0.96.x) takes new public API by the project owner's standing decision for the line, which is why the
 API-growth version check is red on it.
 
+### core: a scope a waiting copy table holds is held whole, so the copy matches its label
+
+**Fixed:** while a copy follower's table waited (its changes held for a delta file or a full), the label kept each of
+its scopes at the old epoch, but every other table's keys of those scopes were applied: rows from two moments under one
+label (a reports pod, 2026-12-06: one label for 18 minutes over 63 copy versions that applied 14.8M rows). Every table's
+keys and partitions of such a scope now stay heard and apply together, in the copy version in which its label moves,
+once the waiting table catches up: stale, never mixed. A table holding only its loads' states holds only those. Held
+keys are kept as a write's held keys are; no cap changes. Not covered: a reload of some states from the full
+(`_swap_in_states`) still changes the waiting table's own rows of them before the label moves, and a whole read
+(cold start, reset, schema change, legacy record) is not held by a waiting scope. No API or wire change.
+
 ### core: a lost write's runs deleted are split across records within the record bound
 
 **Fixed:** the lost-writes repair (`WriteBackstop`: a dead writer's window, a migration run's) recorded a window's

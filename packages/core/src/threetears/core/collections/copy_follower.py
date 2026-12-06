@@ -12,7 +12,10 @@ reports pod ``ScopeEpochs``): the stamp is read, every table is caught up to its
 heard are read from L3 and staged beside the copy (:meth:`FollowerBackend.stage_rows`), the stamp is read again, and
 only when it has not moved is everything staged applied in ONE change (:meth:`FollowerBackend.apply_staged`, in the
 backend's apply worker, published as one version of the shared copy) and the copy labelled with the stamp. A stamp that
-moved, or a write in progress, keeps every key pending for the next pass and the copy as it was: stale, never mixed. The
+moved, or a write in progress, keeps every key pending for the next pass and the copy as it was: stale, never mixed. A
+scope a waiting table holds (its changes held for a delta file or a full) is held whole the same way: every table's keys
+of it wait and apply together, in the version in which its label moves (:meth:`CopyFollower._frozen_scopes`; why: one
+label held 18 minutes over 63 copy versions that applied 14.8M other tables' rows of its scopes, 2026-12-06). The
 label is exact when the writer's seqlock commit comes after the generation advances of the data it covers (a writer
 whose last data transaction commits the stamp itself races that transaction's advance).
 
@@ -6212,6 +6215,13 @@ class CopyFollower:
                 return True
             if self._nothing_to_read() and not self._staged and self._applied_mark in self._stamps:
                 return await self._relabel(first, label, held=held)
+            # a scope a waiting table holds is held whole: every other table's keys and partitions of it stay heard
+            # until the waiting table catches up, then apply in the change that moves its label (_frozen_scopes). A whole
+            # read is judged by the write's and the bound's scopes alone (whole_held): it cannot leave a scope's rows
+            # out without leaving them missing until it is read again
+            whole_held = held
+            if scoped is not None:
+                held = held | self._frozen_scopes(known)
             # a backlog past the pass's bound is taken a few whole scopes at a time, the rest held (PASS_STAGE_KEYS);
             # a scope past it alone is staged a slice a pass and applied once whole (only under a stamp naming scopes,
             # which can leave it out of the change)
@@ -6221,6 +6231,7 @@ class CopyFollower:
             self._part_staged = part
             if deferred:
                 held = held | deferred
+                whole_held = whole_held | deferred
             # the keys a cleared prefix reaches join the keys heard; none is left queued past the last drain, so the
             # marks below cover them too
             while True:
@@ -6234,7 +6245,9 @@ class CopyFollower:
             self._wait_held = frozen(
                 {name: states for name in self._tables if (states := self._light_holds(name)) is not None}
             )
-            pending, whole, partitions = self._take(held, writing=writing, splits=deferral.splits)
+            pending, whole, partitions = self._take(
+                held, writing=writing, splits=deferral.splits, whole_held=whole_held
+            )
             # each phase's seconds and what it moved, said on the pass's line (why: replay run 20's passes took 50-70 s,
             # 23-47 s staging and 20-36 s applying, and the logs could not say where)
             staging = time.monotonic()
@@ -6245,7 +6258,7 @@ class CopyFollower:
                 "staged_before": sum(batch.num_rows for pairs in self._staged_heard.values() for batch in pairs),
             }
             try:
-                await self._stage(pending, whole, held, bars)
+                await self._stage(pending, whole, held, bars, whole_held=whole_held)
                 await self._stage_partitions(partitions, held)
             except LookupError as exc:
                 # stages were lost while this pass staged: what it had not staged is put back, and the stage of each
@@ -6260,9 +6273,12 @@ class CopyFollower:
                 raise
             staged_at = time.monotonic()
             second = await self._settled()
-            # judged before the stamp is: a table reset while this pass read has its stage forgotten here
-            await self._drained()
-            still = await self._still(first, second, bound=part)
+            # judged before the stamp is: a table reset while this pass read has its stage forgotten here; and a table
+            # that began to wait while it read holds its scopes whole from now (_frozen_scopes)
+            known = await self._heard_scopes(first)
+            still = await self._still(
+                first, second, bound=part, waiting=self._frozen_scopes(known) if scoped is not None else frozenset()
+            )
             judged_at = time.monotonic()
             if not still:
                 log.info(
@@ -6333,6 +6349,18 @@ class CopyFollower:
                 self._say(FollowerPhase.WAITING, "every stage of the pass was forgotten; the next pass reads again")
                 return False
             label = self._label(first, held, left=self._left_scopes, known=known)
+            late = self._frozen_scopes(known) - held - self._left_scopes if scoped is not None else frozenset()
+            if late and any(
+                self._splittable(name) and not late.isdisjoint(scopes) for name, scopes in self._staged_scopes.items()
+            ):
+                # a table began to wait after the stamp was judged, and this change holds other tables' rows of its
+                # scopes: never applied under a label holding them. The pass ends as a failed one does (its left-out keys
+                # read again, its stages kept); the next, poked at once, leaves those scopes out (_still)
+                self._say(
+                    FollowerPhase.WAITING, "a table began to wait on scopes this change holds; the next pass tops it up"
+                )
+                self._poked.set()
+                return False
             self._mark += 1
             mark = self._mark
             # what this apply touches, for the checkpoint's incremental parts: a table read whole is every scope
@@ -6728,7 +6756,9 @@ class CopyFollower:
     ) -> Any:
         """the stamp the copy holds once this pass applies: ``first`` itself at a settled stamp with nothing left out;
         otherwise a :class:`PartialStamp` keeping each held scope, and each scope left out of the change
-        (:meth:`_still`), at the epoch the copy holds it at now.
+        (:meth:`_still`), at the epoch the copy holds it at now. A scope a waiting table holds is kept too, and the
+        pass applies no table's keys of it (:meth:`_frozen_scopes`): the label holds it only while the copy's rows of it
+        are all as they were.
 
         :param first: what ``settled`` answered first
         :ptype first: Any
@@ -6811,12 +6841,15 @@ class CopyFollower:
                 held.extend(batches)
             known = _HeardScopes(tables=frozen(tables), batches=tuple(held))
 
-    def _waiting_scopes(self, known: _HeardScopes = _NO_HEARD_SCOPES) -> frozenset[str]:
+    def _waiting_scopes(
+        self, known: _HeardScopes = _NO_HEARD_SCOPES, *, names: frozenset[str] | None = None
+    ) -> frozenset[str]:
         """the scopes whose rows a waiting table holds back: a table waiting for a delta file (decision 29), for its
         full after a reset or a schema change, or for the writer's recovery of a lost log (decision 28). Its rows in
         those scopes are as the copy held them, older than the stamp, so the label keeps each such scope at the epoch
-        the copy holds it at (:meth:`_label`), as a scope a write in progress holds: a reader is never told stale rows
-        are current.
+        the copy holds it at (:meth:`_label`), as a scope a write in progress holds, and every other table's keys and
+        partitions of the scope are held with it (:meth:`_frozen_scopes`): a reader is told stale rows are as old as
+        they are, and never reads rows of one scope from two different moments under one label.
 
         Which scopes: each a held key, partition or cleared prefix names; the states a load's wait names
         (:func:`_wait_states`); the states a full waited for reloads (:func:`_reload_states`). A wait whose reach is
@@ -6833,11 +6866,14 @@ class CopyFollower:
         :param known: the scopes waiting tables' batches heard name, found ahead in the worker (:meth:`_heard_scopes`):
             each batch it judged is not judged again here
         :ptype known: _HeardScopes
+        :param names: only these waiting tables' scopes; None for every waiting table's
+        :ptype names: frozenset[str] | None
         :return: the scopes
         :rtype: frozenset[str]
         """
         scopes: set[str] = set()
-        for name in sorted(self._waiting_tables()):
+        waiting = self._waiting_tables()
+        for name in sorted(waiting if names is None else waiting & names):
             table = self._tables[name]
             if table.scope is None:
                 continue
@@ -6858,6 +6894,37 @@ class CopyFollower:
             reached = [*state.partitions, *(p for _, cleared in state.cleared for p in cleared)]
             # a prefix naming no state holds none (the table's rows serve as held); one naming its state holds it
             scopes.update(table.scope_of(prefix[column]) for prefix in reached if column in prefix)
+        return frozenset(scopes)
+
+    def _frozen_scopes(self, known: _HeardScopes = _NO_HEARD_SCOPES) -> frozenset[str]:
+        """the scopes held whole while a table waits: every table's keys and partitions of them stay heard, unapplied,
+        as a write in progress's scopes' do (:meth:`_take`, :meth:`_stage`, :meth:`_still`), until the waiting table
+        catches up; they then apply together, in the copy version in which the scope's label moves. Each waiting
+        table's held scopes (:meth:`_waiting_scopes`), except a table whose loads' waits hold only their own states
+        (:meth:`_light_holds`): only those states, since its other states' keys apply this pass. Holding the scopes
+        its heard keys name would hold back those very keys, and the scopes would never be let go.
+
+        **Why** (2026-12-06, a reports pod back filling ``lsf_projections`` from a real warehouse): while that table
+        waited, the label held its states at one version for 18 minutes while 63 non-empty copy versions applied the
+        other tables' rows of those states, 14.8M rows: a reader keying an answer by the label could read the waiting
+        table's old rows beside the other tables' new ones, a combination that never existed in L3, and keep it under
+        that label. Stale is allowed; mixed is not.
+
+        :param known: the scopes waiting tables' batches heard name, found ahead (:meth:`_heard_scopes`)
+        :ptype known: _HeardScopes
+        :return: the scopes
+        :rtype: frozenset[str]
+        """
+        scopes: set[str] = set()
+        full_waits: set[str] = set()
+        for name in self._waiting_tables():
+            light = self._light_holds(name)
+            if light is None:
+                full_waits.add(name)
+            else:
+                scopes.update(light)
+        if full_waits:
+            scopes.update(self._waiting_scopes(known, names=frozenset(full_waits)))
         return frozenset(scopes)
 
     def _held_states(self, name: str) -> frozenset[str]:
@@ -7050,7 +7117,12 @@ class CopyFollower:
         )
 
     def _take(
-        self, held: frozenset[str], *, writing: bool, splits: Mapping[str, _HeardSplit] = _NO_SPLITS
+        self,
+        held: frozenset[str],
+        *,
+        writing: bool,
+        splits: Mapping[str, _HeardSplit] = _NO_SPLITS,
+        whole_held: frozenset[str] | None = None,
     ) -> tuple[dict[str, tuple[Any, ...]], dict[str, str], dict[str, list[Mapping[str, str]]]]:
         """take what was heard for this pass (the owner's snapshot), leaving pending what a write in progress holds.
 
@@ -7062,19 +7134,24 @@ class CopyFollower:
         a delta file or for its full is never taken: what was heard of it is held, in order, until it reads or is
         reloaded.
 
-        :param held: the scopes the write holds
+        :param held: the scopes the write holds, the bound holds back and waiting tables hold whole (:meth:`_frozen_scopes`)
         :ptype held: frozenset[str]
         :param writing: whether a write is in progress
         :ptype writing: bool
         :param splits: each table's batches heard split by the scopes this pass holds back (:meth:`_deferred_scopes`):
             the held-back ones stay heard, untaken, while the table's batches still begin with those split
         :ptype splits: Mapping[str, _HeardSplit]
+        :param whole_held: the scopes a scoped table's whole read waits on (the write's and the bound's); None: ``held``.
+            Not a waiting table's: a waiting table's own whole read ends its wait, so waiting on its own scopes it
+            would never be read
+        :ptype whole_held: frozenset[str] | None
         :return: each table's batches taken, the tables read whole and why, and the partitions taken
         :rtype: tuple[dict[str, tuple[Any, ...]], dict[str, str], dict[str, list[Mapping[str, str]]]]
         """
         pending: dict[str, tuple[Any, ...]] = {}
         partitions: dict[str, list[Mapping[str, str]]] = {}
         whole: dict[str, str] = {}
+        blocks_whole = held if whole_held is None else whole_held
         for name, table in self._tables.items():
             if writing and table.scope is None:
                 continue
@@ -7085,7 +7162,7 @@ class CopyFollower:
             if state.whole is not None:
                 why = state.whole
                 # a scoped table is read whole again only once no scope is held (a withheld one's rows are part way)
-                if (writing or (held and table.scope is not None)) and why not in ("cold_start", "reset"):
+                if (writing or (blocks_whole and table.scope is not None)) and why not in ("cold_start", "reset"):
                     continue
                 whole[name] = why
                 self._put(name, state.covered_by_whole(None))
@@ -7131,7 +7208,9 @@ class CopyFollower:
                 self._put(name, replace(taken, partitions=left))
         return pending, whole, partitions
 
-    async def _still(self, first: Any, second: Any, *, bound: frozenset[str] = frozenset()) -> bool:
+    async def _still(
+        self, first: Any, second: Any, *, bound: frozenset[str] = frozenset(), waiting: frozenset[str] = frozenset()
+    ) -> bool:
         """whether a change is left to apply at ``first``: every stage, less the keys of each scope the stamp did not
         hold still for.
 
@@ -7158,6 +7237,12 @@ class CopyFollower:
             (:meth:`_deferred_scopes`): left out of the change as a scope that only moved is, its keys kept staged
             beside the copy, so the state applies once, whole. Never a write's: its keys are never put back pending
         :ptype bound: frozenset[str]
+        :param waiting: the scopes waiting tables hold whole now (:meth:`_frozen_scopes`): a keyed stage's keys of them are
+            left out as a scope that only moved is, kept staged beside the copy until the waiting table catches up, so
+            no other table's rows of them change under a label that holds them. A stage that cannot be split by key (a
+            whole read's, a partition's) is not judged by them: a whole read waits on none of them (:meth:`_take`), and
+            a partition of one is put back before it is staged (:meth:`_stage_partitions`)
+        :ptype waiting: frozenset[str]
         :return: whether to apply
         :rtype: bool
         """
@@ -7185,10 +7270,13 @@ class CopyFollower:
             if None in scopes:
                 whole_rule = whole_rule or unsettled or whole_moved
                 continue
-            hit = frozenset(scope for scope in scopes if scope in blocked)
+            splittable = self._splittable(name)
+            hit = frozenset(
+                scope for scope in scopes if scope in blocked or (splittable and scope is not None and scope in waiting)
+            )
             if not hit:
                 continue
-            if not self._splittable(name):
+            if not splittable:
                 # a whole read's or a partition's stage is never split: the stamp is judged for it as a whole
                 whole_rule = True
                 continue
@@ -7826,6 +7914,8 @@ class CopyFollower:
         whole: dict[str, str],
         held: frozenset[str],
         bars: Mapping[str, str | None] = _NO_BARS,
+        *,
+        whole_held: frozenset[str] | None = None,
     ) -> None:
         """stage each table's change beside the copy, a page at a time, onto what earlier passes staged. Each table's
         entry leaves ``pending`` or ``whole`` once its stage is complete.
@@ -7834,8 +7924,12 @@ class CopyFollower:
         :ptype pending: dict[str, tuple[Any, ...]]
         :param whole: the tables to read whole, and why
         :ptype whole: dict[str, str]
-        :param held: the scopes a write in progress holds
+        :param held: the scopes a write in progress holds, the bound holds back, and waiting tables hold whole
         :ptype held: frozenset[str]
+        :param whole_held: the scopes a whole read leaves out (each queued as a partition, :meth:`_stage_whole`); None:
+            ``held``. Never a waiting table's: left out, a scope's rows would be missing from the copy until it is read
+            again (stale is allowed, missing is not)
+        :ptype whole_held: frozenset[str] | None
         :return: nothing
         :rtype: None
         """
@@ -7849,6 +7943,7 @@ class CopyFollower:
                 await asyncio.to_thread(self._backend.drop_stage, *left)
             self._dropping = frozenset()
         await self._forget_tables([])
+        by_whole = held if whole_held is None else whole_held
         for name, table in self._tables.items():
             rows_stage = f"{STAGE_PREFIX}{name}__rows"
             keys_stage = f"{STAGE_PREFIX}{name}__keys"
@@ -7863,7 +7958,7 @@ class CopyFollower:
                 if why == "schema_change":
                     kind = "schema_change"
                     scopes = await whole_read(
-                        self._stage_schema_change(table, rows_stage, held),
+                        self._stage_schema_change(table, rows_stage, by_whole),
                         kind="schema_change",
                         reason="a followed table was dropped or recreated by a migration: that table alone is read again",
                         ruling="Pace 2026-11-12: the one full load is a true no-data cold start; coordinator 2026-11-12: reset, schema change, rolling upgrade",
@@ -7873,7 +7968,7 @@ class CopyFollower:
                 elif why == "legacy_whole_record":
                     kind = "rolling_upgrade"
                     scopes = await whole_read(
-                        self._stage_legacy_whole_record(table, rows_stage, held),
+                        self._stage_legacy_whole_record(table, rows_stage, by_whole),
                         kind="rolling_upgrade",
                         reason="a writer older than 0.95.0 recorded the whole table mid-roll: that table is read again",
                         until="0.98.0",
@@ -7884,7 +7979,7 @@ class CopyFollower:
                 else:
                     kind = "cold_start"
                     scopes = await whole_read(
-                        self._stage_cold_start(table, rows_stage, why, held),
+                        self._stage_cold_start(table, rows_stage, why, by_whole),
                         kind="cold_start",
                         reason="the copy holds nothing valid for the table: a first start with no checkpoint, or an operator's reset",
                         ruling="Pace 2026-11-12: the one full load is a true no-data cold start; coordinator 2026-11-12: reset, schema change, rolling upgrade",
