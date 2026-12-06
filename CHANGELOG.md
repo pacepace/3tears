@@ -9,6 +9,19 @@ packages (bumped in lock-step).
 This patch line (0.96.x) takes new public API by the project owner's standing decision for the line, which is why the
 API-growth version check is red on it.
 
+### core: an Arrow write or delete to L3 makes no Python object a row past the key it enrols
+
+**Fixed:** `SchemaBackedCollection.save_arrow` made a dict of the invalidation columns for every row and checked for a
+key twice in a Python set of every key; `delete_arrow` made a tuple a key for its delta file's markers. A load writes
+tens of millions of rows through them, held until the commit. Now a key twice is found on the key's codes in Arrow,
+the invalidation columns are made one dict a distinct combination (a write's states) shared by every row holding it,
+and a delete records its keys for the delta file as Arrow (as Python tuples only for a key column no Arrow cast spells
+as Python does: an instant, a `NUMERIC`). Measured at 50,000 rows: a write 4.86 Python objects a row to 2.00, a delete
+3.00 to 2.00; the two left are each row's key and its enrollment, which the transaction's settle and L1 eviction take a
+key at a time. **Added:** `threetears.core.arrow_keys.repeats_a_key` and `distinct_rows`. The enforcement rule
+`tests/enforcement/test_arrow_writes_make_no_row_objects.py` keeps the paths Arrow. Same rows to L3, same settle
+messages, same refusals. No API or wire change for consumers.
+
 ### core: the copy's apply logs its writes per table, its let-go's too
 
 **Added:** the shared copy's `copy applied a change` line carries `written_by_table` (each table written: `bytes`,
