@@ -6,6 +6,22 @@ packages (bumped in lock-step).
 
 ## Unreleased
 
+### core: a delta file rebuilt from L3 carries its stamps where each is known exactly
+
+A file the writer recreates or confirms from L3 (`DeltaRecreator`) for a versioned table is now written stamped, as
+its original was, when every stamp it needs is known exactly: each row read back carries its own row epoch, and a
+reset's clear carries the reset marker's own epoch, read from the run-marker table by its key (`table_name`, the reset
+scope, the empty prefix, `epoch` within the commit's `[s_min, s_max]`): one statement, one row answered. Readers then
+compare stamps on it as on any original, so a rebuilt reset applied late no longer removes or overwrites a held row
+newer than it. A rebuild that cannot know a stamp exactly writes the file unstamped, and readers keep the file-order
+fallback for it, as before: a file holding a delete marker (the keyed read answers live rows only, so the gone
+version's epoch is not read), a file clearing a load's or a run delete's prefix (the record does not carry its run
+markers' epoch), a reset whose marker is no longer in L3 or shares the commit's bracket with another, and a copy
+whose columns hold no `epoch`. Keys-only (owed) files stay unstamped.
+
+**Changed:** `TableDelta.table` (and so `write_delta_file`) writes a confirmed or recreated file stamped when its
+delta is stamped (`TableDelta.stamped`); it used to drop the stamps whatever the delta held.
+
 ### core: the copy's record of recent deletes keeps a 20-minute window and lets older minutes go whole
 
 For a table in `records=`, the follower keeps the newest row epoch the table's applied changes named (their records'
