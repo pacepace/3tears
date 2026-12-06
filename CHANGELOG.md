@@ -29,6 +29,25 @@ it back (the store's pages) and lets its private rows go as it is written, so th
 base is bounded by its largest part, not the change's bytes. What the copy holds and what the hooks read are the same
 rows. No API or wire change.
 
+### core: closing a shared Arrow pool right after a worker's death no longer raises
+
+**Fixed:** `SharedArrowPool.close()` could raise `RuntimeError: cannot join thread before it is started` when a
+worker had just died: the pool recorded its reaping thread (and a new generation's watching thread) where `close()`
+joins them before starting it, so `close()` could join one not yet started. Each is now started before it is recorded,
+under the same lock `close()` reads them under. No API or wire change.
+
+### core: a shared Arrow worker hands its freed C heap back after a job, not only past its bound
+
+**Fixed:** a `SharedArrowPool` worker ran its in-place release (a full collection, Arrow's pool released,
+`malloc_trim(0)`) only after a job whose peak passed the pool's private-memory bound (2 GiB for report computes), so
+the C heap its jobs freed stayed resident: in a live load each compute worker grew from 383 MiB to 1.0-1.3 GiB, 566-730
+MiB of it glibc's main heap. The release now also runs after any job that leaves the worker holding more than 16 MiB
+over what it held after its last release (its first job's end before one); a job that frees little (a point query)
+pays nothing. Every pool gets it: report computes, and the copy's query, apply and reload workers. The bound, its
+judgment and a worker being replaced (released no more) are unchanged. Where there is no `/proc` (a laptop) the worker's
+peak is what is read, so the release runs only as that peak grows. Python's own small-object arenas, freed but pinned
+by a live block, are not handed back by this. No API or wire change.
+
 ### core: a lost write's runs deleted are split across records within the record bound
 
 **Fixed:** the lost-writes repair (`WriteBackstop`: a dead writer's window, a migration run's) recorded a window's
