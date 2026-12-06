@@ -60,6 +60,9 @@ each replica's L1.
 - **Says how each answer was given.** :meth:`VersionedAnswers.answer_with_outcome` returns the
   :class:`AnswerOutcome` beside the answer: read, computed under the build lock, computed after a peer
   held it, or not stored (and why), so a host counts it without knowing how the lock is keyed.
+- **Encoded where it is computed.** A ``compute`` may give its answer already encoded (:func:`encode_answer`, called
+  in the worker process that built it): the storing process then stores and answers those bytes, no gzip, base64 or
+  JSON of its own (:class:`EncodedAnswer`: why, with the numbers). The bytes are the ones it would have written.
 - **An announced version only rises.** A host whose replicas each name a version in an index a CDN
   caches keeps one record per scope beside the index (:meth:`VersionedAnswers.announce`): the newest
   version any replica announced, by compare-and-set so it only rises, and the version it replaced.
@@ -120,8 +123,10 @@ __all__ = [
     "AnswerOutcome",
     "GivenAnswer",
     "VersionedAnswer",
+    "EncodedAnswer",
     "VersionedAnswers",
     "answer_json",
+    "encode_answer",
 ]
 
 log = get_logger(__name__)
@@ -329,11 +334,16 @@ class _Retirement:
     task: asyncio.Task[None] | None = None
 
 
+#: what an answer's ``compute`` gives: its JSON as text or UTF-8 bytes, or the answer already encoded where it was
+#: computed (:func:`encode_answer`)
+type _Computed = str | bytes | bytearray | EncodedAnswer
+
+
 @dataclass
 class _Pending:
     """the compute one :meth:`VersionedAnswers.answer` call brought, whether it ran, and after a peer."""
 
-    compute: Callable[[], Awaitable[str | bytes | bytearray]]
+    compute: Callable[[], Awaitable[_Computed]]
     ran: bool = False
     after_peer: bool = False
     #: the row :meth:`VersionedAnswers.compute` encoded on a worker thread, for ``serialize`` and the answer
@@ -827,12 +837,95 @@ class _EncodedRow:
     stored: bytes
 
 
-def _encoded_row(version: str, digest: str, text: str | bytes | bytearray) -> _EncodedRow:
-    """an answer gzipped (:func:`_gzipped`) and written as its row and the row's L2 bytes. Run on a worker thread.
+@dataclass(frozen=True)
+class EncodedAnswer:
+    """an answer encoded for its row where it was computed (:func:`encode_answer`), so the process that stores and
+    answers it does no gzip, no base64 and no JSON text of its own: a ``compute`` handed to
+    :meth:`VersionedAnswers.answer` may give this in place of the answer's text.
 
-    The base64 is written a slice per call into the L2 bytes, which grow in place, and the row's ``body`` is read
-    back out of them: no call encodes the whole answer, the worker pauses between slices so the loop takes the lock
-    (:func:`_let_the_loop_run`), and ``serialize`` hands the bytes on rather than run
+    Why: the reports pod's serving process gzipped and base64-encoded every answer its compute workers built, on its
+    own threads. On a whole data load (2026-12-06) that held 12 ``BytesIO`` of 319 MiB at once there, its private
+    memory swinging between 1.2 and 3.5 GiB (564 MiB in use, 1,793 MiB freed and held by its heap). Encoded in the
+    worker process that built the answer, the serving process holds only the encoded bytes, for as long as it stores
+    and answers them (owner ruling, 2026-12-06).
+
+    :ivar version: the version the answer is at
+    :ivar request: the request's digest (``VersionedAnswers.key_of``'s second part)
+    :ivar gzipped: the answer gzipped, no time in its header (equal answers are equal bytes)
+    :ivar stored: the row's L2 bytes, its ``body`` the base64 of ``gzipped``: exactly ``VersionedAnswers.serialize``'s
+    """
+
+    version: str
+    request: str
+    gzipped: bytes
+    stored: bytes
+
+
+def _answer_key(version: str, request: str) -> tuple[str, str]:
+    """the key of ``request``'s answer at ``version``: ``(version, sha256 hex of request)``.
+
+    :param version: the data's version
+    :ptype version: str
+    :param request: the request, whole
+    :ptype request: str
+    :return: the key
+    :rtype: tuple[str, str]
+    :raises ValueError: when ``version`` is not KV-grammar characters without ``_`` or ``.``
+    """
+    if not _VERSION.match(version):
+        raise ValueError(f"{version!r} cannot be a version key segment: KV-grammar characters, no '_' or '.'")
+    return version, hashlib.sha256(request.encode("utf-8")).hexdigest()
+
+
+def _encoded_bytes(version: str, digest: str, text: str | bytes | bytearray, *, pause: bool) -> tuple[bytes, bytes]:
+    """an answer gzipped (:func:`_gzipped`) and written as its row's L2 bytes.
+
+    The base64 is written a slice per call into the L2 bytes, which grow in place: no call encodes the whole answer,
+    and with ``pause`` the worker thread pauses between slices so the event loop takes the lock
+    (:func:`_let_the_loop_run`). A worker process has no loop to let run, so it encodes with no pause.
+
+    :param version: the answer's version
+    :ptype version: str
+    :param digest: the request's digest
+    :ptype digest: str
+    :param text: the answer's text
+    :ptype text: str | bytes | bytearray
+    :param pause: whether to pause between slices for an event loop in this process
+    :ptype pause: bool
+    :return: the gzip bytes and the L2 bytes
+    :rtype: tuple[bytes, bytes]
+    """
+    gzipped = _gzipped(text)
+    head = json.dumps({"version": version, "request": digest})[:-1].encode("utf-8") + _BODY_OPENS
+    out = io.BytesIO()
+    out.write(head)
+    view = memoryview(gzipped)
+    for start in range(0, len(gzipped), _BASE64_DATA_SLICE):
+        if start and pause:
+            _let_the_loop_run()
+        out.write(base64.b64encode(view[start : start + _BASE64_DATA_SLICE]))
+    out.write(_BODY_CLOSES)
+    return gzipped, out.getvalue()
+
+
+def _body_of(gzipped: bytes, stored: bytes) -> str:
+    """the row's ``body`` read back out of its L2 bytes: the base64 of ``gzipped``, ``4 * ceil(n / 3)`` characters
+    just before the closing quote and brace. A copy, no encoding.
+
+    :param gzipped: the gzip bytes
+    :ptype gzipped: bytes
+    :param stored: the row's L2 bytes (:func:`_encoded_bytes`')
+    :ptype stored: bytes
+    :return: the body
+    :rtype: str
+    """
+    end = len(stored) - len(_BODY_CLOSES)
+    return str(memoryview(stored)[end - 4 * -(-len(gzipped) // 3) : end], "ascii")
+
+
+def _encoded_row(version: str, digest: str, text: str | bytes | bytearray) -> _EncodedRow:
+    """an answer gzipped and written as its row and the row's L2 bytes (:func:`_encoded_bytes`). Run on a worker
+    thread: it pauses between slices so the loop takes the lock, and ``serialize`` hands the bytes on rather than run
     ``json.dumps`` over megabytes on the event loop (16 ms at 12.5 MB).
 
     :param version: the answer's version
@@ -844,19 +937,66 @@ def _encoded_row(version: str, digest: str, text: str | bytes | bytearray) -> _E
     :return: the encodings
     :rtype: _EncodedRow
     """
-    gzipped = _gzipped(text)
-    head = json.dumps({"version": version, "request": digest})[:-1].encode("utf-8") + _BODY_OPENS
-    out = io.BytesIO()
-    out.write(head)
-    view = memoryview(gzipped)
-    for start in range(0, len(gzipped), _BASE64_DATA_SLICE):
-        if start:
-            _let_the_loop_run()
-        out.write(base64.b64encode(view[start : start + _BASE64_DATA_SLICE]))
-    out.write(_BODY_CLOSES)
-    stored = out.getvalue()
-    body = str(memoryview(stored)[len(head) : -len(_BODY_CLOSES)], "ascii")
-    return _EncodedRow(gzipped, body, stored)
+    gzipped, stored = _encoded_bytes(version, digest, text, pause=True)
+    return _EncodedRow(gzipped, _body_of(gzipped, stored), stored)
+
+
+def encode_answer(version: str, request: str, text: str | bytes | bytearray) -> EncodedAnswer:
+    """an answer encoded for its row, by whoever computed it: a worker process, which hands the bytes to the process
+    that stores and answers it (:class:`EncodedAnswer`: why). Byte for byte what :meth:`VersionedAnswers.answer`
+    stores for the same answer computed in its own process.
+
+    Runs where there is no event loop to let run (a worker process): it never pauses.
+
+    :param version: the version the answer is at, as the caller passes it to :meth:`VersionedAnswers.answer`
+    :ptype version: str
+    :param request: the request, whole, as the caller passes it to :meth:`VersionedAnswers.answer`
+    :ptype request: str
+    :param text: the answer's JSON, as text or its UTF-8 bytes (:func:`answer_json`'s)
+    :ptype text: str | bytes | bytearray
+    :return: the encoded answer
+    :rtype: EncodedAnswer
+    :raises ValueError: when ``version`` cannot be a key segment
+    """
+    version, digest = _answer_key(version, request)
+    gzipped, stored = _encoded_bytes(version, digest, text, pause=False)
+    return EncodedAnswer(version, digest, gzipped, stored)
+
+
+def _received_row(answer: EncodedAnswer, version: str, digest: str) -> _EncodedRow:
+    """an answer encoded elsewhere (:func:`encode_answer`) as its row: its body read out of its L2 bytes, a copy.
+
+    :param answer: the encoded answer
+    :ptype answer: EncodedAnswer
+    :param version: the version the answer is asked at
+    :ptype version: str
+    :param digest: the request's digest
+    :ptype digest: str
+    :return: the row's encodings
+    :rtype: _EncodedRow
+    :raises ValueError: when the answer was encoded for another key
+    """
+    _check_key(answer, version, digest)
+    return _EncodedRow(answer.gzipped, _body_of(answer.gzipped, answer.stored), answer.stored)
+
+
+def _check_key(answer: EncodedAnswer, version: str, digest: str) -> None:
+    """refuse an answer encoded for another key than the one asked: its stored row would name the other.
+
+    :param answer: the encoded answer
+    :ptype answer: EncodedAnswer
+    :param version: the version asked
+    :ptype version: str
+    :param digest: the request's digest asked
+    :ptype digest: str
+    :return: nothing
+    :rtype: None
+    :raises ValueError: when the answer's version or request is not the one asked
+    """
+    if (answer.version, answer.request) != (version, digest):
+        raise ValueError(
+            f"an answer encoded for ({answer.version}, {answer.request}) was given for ({version}, {digest})"
+        )
 
 
 def _answers_schema(table_name: str) -> TableSchema:
@@ -1110,7 +1250,7 @@ class VersionedAnswers(DerivedCollection[VersionedAnswer]):
         self,
         version: str,
         request: str,
-        compute: Callable[[], Awaitable[str | bytes | bytearray]],
+        compute: Callable[[], Awaitable[_Computed]],
         *,
         order: int,
         scope: str = "",
@@ -1125,9 +1265,10 @@ class VersionedAnswers(DerivedCollection[VersionedAnswer]):
             must spell it the same
         :ptype request: str
         :param compute: computes the answer's JSON at exactly ``version``, as text or as its UTF-8 bytes
-            (:func:`answer_json`'s, a ``bytearray``); it raises rather than answer at another, and whatever
-            it raises reaches the caller uncached
-        :ptype compute: Callable[[], Awaitable[str | bytes | bytearray]]
+            (:func:`answer_json`'s, a ``bytearray``), or already encoded where it was computed
+            (:func:`encode_answer`'s, for this ``version`` and ``request``: nothing is encoded here then); it raises
+            rather than answer at another, and whatever it raises reaches the caller uncached
+        :ptype compute: Callable[[], Awaitable[str | bytes | bytearray | EncodedAnswer]]
         :param order: where ``version`` stands among the data's versions: higher is newer
         :ptype order: int
         :param scope: the line of versions ``version`` belongs to: each scope's orders are compared and
@@ -1135,7 +1276,8 @@ class VersionedAnswers(DerivedCollection[VersionedAnswer]):
         :ptype scope: str
         :return: the answer, gzip bytes
         :rtype: bytes
-        :raises ValueError: when ``version`` cannot be a key segment
+        :raises ValueError: when ``version`` cannot be a key segment, or ``compute`` gave an answer encoded for
+            another key
         """
         return (await self.answer_with_outcome(version, request, compute, order=order, scope=scope)).body
 
@@ -1143,7 +1285,7 @@ class VersionedAnswers(DerivedCollection[VersionedAnswer]):
         self,
         version: str,
         request: str,
-        compute: Callable[[], Awaitable[str | bytes | bytearray]],
+        compute: Callable[[], Awaitable[_Computed]],
         *,
         order: int,
         scope: str = "",
@@ -1160,9 +1302,10 @@ class VersionedAnswers(DerivedCollection[VersionedAnswer]):
             must spell it the same
         :ptype request: str
         :param compute: computes the answer's JSON at exactly ``version``, as text or as its UTF-8 bytes
-            (:func:`answer_json`'s, a ``bytearray``); it raises rather than answer at another, and whatever
-            it raises reaches the caller uncached
-        :ptype compute: Callable[[], Awaitable[str | bytes | bytearray]]
+            (:func:`answer_json`'s, a ``bytearray``), or already encoded where it was computed
+            (:func:`encode_answer`'s, for this ``version`` and ``request``: nothing is encoded here then); it raises
+            rather than answer at another, and whatever it raises reaches the caller uncached
+        :ptype compute: Callable[[], Awaitable[str | bytes | bytearray | EncodedAnswer]]
         :param order: where ``version`` stands among the data's versions: higher is newer
         :ptype order: int
         :param scope: the line of versions ``version`` belongs to: each scope's orders are compared and
@@ -1170,7 +1313,8 @@ class VersionedAnswers(DerivedCollection[VersionedAnswer]):
         :ptype scope: str
         :return: the answer, gzip bytes, and its :class:`AnswerOutcome`
         :rtype: GivenAnswer
-        :raises ValueError: when ``version`` cannot be a key segment
+        :raises ValueError: when ``version`` cannot be a key segment, or ``compute`` gave an answer encoded for
+            another key
         """
         key = self.key_of(version, request)
         # no await between this read and the answer: a broadcast evicting the key cannot land between
@@ -1182,7 +1326,12 @@ class VersionedAnswers(DerivedCollection[VersionedAnswer]):
         refused = await self._recorded(version, key[1], order, scope)
         if refused is not None:
             # retired, older than what was retired, or the index unreachable: answered, not stored
-            return GivenAnswer(await asyncio.to_thread(_gzipped, await compute()), refused)
+            given = await compute()
+            if isinstance(given, EncodedAnswer):
+                # encoded where it was computed: its gzip bytes are the answer
+                _check_key(given, *key)
+                return GivenAnswer(given.gzipped, refused)
+            return GivenAnswer(await asyncio.to_thread(_gzipped, given), refused)
         pending = _Pending(compute)
         token = _PENDING.set(pending)
         try:
@@ -1251,9 +1400,7 @@ class VersionedAnswers(DerivedCollection[VersionedAnswer]):
         :rtype: tuple[str, str]
         :raises ValueError: when ``version`` is not KV-grammar characters without ``_`` or ``.``
         """
-        if not _VERSION.match(version):
-            raise ValueError(f"{version!r} cannot be a version key segment: KV-grammar characters, no '_' or '.'")
-        return version, hashlib.sha256(request.encode("utf-8")).hexdigest()
+        return _answer_key(version, request)
 
     def current_version(self, version: str, order: int, *, scope: str = "") -> None:
         """note the data's current version; when it is newer than any seen, retire the scope's older ones.
@@ -1814,7 +1961,8 @@ class VersionedAnswers(DerivedCollection[VersionedAnswer]):
         return await self._get_from_l2(entity_id)
 
     async def compute(self, entity_id: Any) -> dict[str, Any] | None:
-        """compute the answer for ``entity_id`` with the calling :meth:`answer`'s ``compute``, and compress it.
+        """compute the answer for ``entity_id`` with the calling :meth:`answer`'s ``compute``, and compress it, unless
+        it came encoded (:func:`encode_answer`).
 
         :param entity_id: the key
         :ptype entity_id: Any
@@ -1822,6 +1970,7 @@ class VersionedAnswers(DerivedCollection[VersionedAnswer]):
         :rtype: dict[str, Any] | None
         :raises AnswerNotComputable: when reached by a read other than :meth:`answer` (``get``,
             ``get_for``), which brings no way to compute
+        :raises ValueError: when the answer came encoded for another key
         """
         pending = _PENDING.get()
         if pending is None:
@@ -1831,8 +1980,14 @@ class VersionedAnswers(DerivedCollection[VersionedAnswer]):
         pending.ran = True
         pending.after_peer = self.deriving_after_peer()
         version, digest = self.normalize_pk(entity_id)
-        text = await pending.compute()
-        encoded = await asyncio.to_thread(_encoded_row, version, digest, text)
+        given = await pending.compute()
+        if not isinstance(given, EncodedAnswer):
+            encoded = await asyncio.to_thread(_encoded_row, version, digest, given)
+        elif len(given.stored) > _LARGE_ROW:
+            # encoded where it was computed (EncodedAnswer: why); only its body is read out here, a copy, on a thread
+            encoded = await asyncio.to_thread(_received_row, given, version, digest)
+        else:
+            encoded = _received_row(given, version, digest)
         pending.encoded = encoded
         return {"version": version, "request": digest, "body": encoded.body}
 
