@@ -17,7 +17,7 @@ and the flags as numpy ``bool`` bytes. Each ``*_job`` is the worker's entry; its
 from __future__ import annotations
 
 from collections import Counter
-from collections.abc import Collection, Sequence
+from collections.abc import Collection, Iterable, Sequence
 from pathlib import Path
 from typing import Any, Final
 
@@ -26,6 +26,7 @@ from threetears.core.collections.delta_files import (
     HeldDeltaRows,
     joined_key_texts,
     key_text_table,
+    read_delta_file_key_scopes,
     read_delta_table,
     read_delta_table_checked,
 )
@@ -39,7 +40,7 @@ try:
     import pyarrow.ipc as pa_ipc
 
     # Arrow's own key kernels: a module of the Arrow extra, so imported with it
-    from threetears.core.arrow_keys import distinct_keys, key_codes
+    from threetears.core.arrow_keys import distinct_keys, key_codes, last_rows
 except ImportError:  # NOSILENT: the snapshot extra is optional; a copy follower says so when built
     pa = None
 
@@ -48,7 +49,10 @@ __all__ = [
     "as_is_job",
     "HEARD_INLINE_TEXT_KEYS",
     "heard_scope_counts",
+    "heard_epochs_of",
+    "heard_row_scopes_job",
     "heard_split",
+    "heard_split_rows",
     "INLINE_KEYS",
     "cleared_reach_job",
     "cleared_reach_of",
@@ -84,6 +88,7 @@ __all__ = [
     "past_floor_job",
     "past_floor_of",
     "past_states_job",
+    "row_scope_counts",
     "stage_cut",
     "staged_of",
     "staged_scopes_job",
@@ -1894,19 +1899,75 @@ def heard_split(
     :return: the batches to take, those held back, each in the order heard, and how many of ``cut``'s keys were taken
     :rtype: tuple[tuple[pyarrow.Table, ...], tuple[pyarrow.Table, ...], int]
     """
+    return _split_by_scopes(
+        ((batch, _scope_texts(prefix, batch.column(column))) for batch in batches if batch.num_rows),
+        deferred,
+        cut,
+        room,
+    )
+
+
+def heard_split_rows(
+    batches: Sequence[Any], scopes: Any, deferred: Collection[str], cut: str | None = None, room: int = 0
+) -> tuple[tuple[Any, ...], tuple[Any, ...], int]:
+    """:func:`heard_split` for a table whose key does not name its state: each key heard's scope given beside the
+    batches (:func:`heard_row_scopes_of`), one a key heard in the order heard; a key whose scope is not known (null) is
+    always taken, never held back nor counted in ``cut``'s slice.
+
+    :param batches: the batches heard (key columns as text, ``__epoch``)
+    :ptype batches: Sequence[pyarrow.Table]
+    :param scopes: each key heard's scope, across the batches in order; null where not known
+    :ptype scopes: pyarrow.Array | pyarrow.ChunkedArray
+    :param deferred: the scopes held back
+    :ptype deferred: Collection[str]
+    :param cut: the scope taken in a slice; None for none
+    :ptype cut: str | None
+    :param room: how many of ``cut``'s keys heard to take
+    :ptype room: int
+    :return: as :func:`heard_split`
+    :rtype: tuple[tuple[pyarrow.Table, ...], tuple[pyarrow.Table, ...], int]
+    """
+    offsets = np.cumsum([0, *(batch.num_rows for batch in batches)])
+    return _split_by_scopes(
+        (
+            (batch, scopes.slice(int(start), batch.num_rows))
+            for batch, start in zip(batches, offsets[:-1], strict=True)
+            if batch.num_rows
+        ),
+        deferred,
+        cut,
+        room,
+    )
+
+
+def _split_by_scopes(
+    pairs: Iterable[tuple[Any, Any]], deferred: Collection[str], cut: str | None, room: int
+) -> tuple[tuple[Any, ...], tuple[Any, ...], int]:
+    """batches heard split by their keys' scopes (:func:`heard_split`): each batch beside its keys' scopes, one batch's
+    scopes made at a time.
+
+    :param pairs: each batch heard (not empty) and its keys' scopes, a null where not known
+    :ptype pairs: Iterable[tuple[pyarrow.Table, pyarrow.Array | pyarrow.ChunkedArray]]
+    :param deferred: the scopes held back
+    :ptype deferred: Collection[str]
+    :param cut: the scope taken in a slice; None for none
+    :ptype cut: str | None
+    :param room: how many of ``cut``'s keys heard to take
+    :ptype room: int
+    :return: as :func:`heard_split`
+    :rtype: tuple[tuple[pyarrow.Table, ...], tuple[pyarrow.Table, ...], int]
+    """
     held_back = pa.array(sorted(deferred), pa.string())
     sliced = pa.array([cut] if cut is not None else [], pa.string())
     left = room
     took = 0
     take: list[Any] = []  # function-local: references to the batches
     keep: list[Any] = []  # function-local: references to the batches
-    for batch in batches:
-        if not batch.num_rows:
-            continue
-        scopes = _scope_texts(prefix, batch.column(column))
-        mask = pc.is_in(scopes, value_set=held_back)
+    for batch, scopes in pairs:
+        # a key whose scope is not known (null) is neither held back nor of the cut
+        mask = pc.fill_null(pc.is_in(scopes, value_set=held_back), False)
         if cut is not None:
-            of_cut = pc.is_in(scopes, value_set=sliced)
+            of_cut = pc.fill_null(pc.is_in(scopes, value_set=sliced), False)
             # the cut scope's keys past the room left are held back: a running count of its keys in this batch
             counted = pc.cumulative_sum(pc.cast(of_cut, pa.int64()))
             past = pc.and_(of_cut, pc.greater(counted, left))
@@ -1937,3 +1998,149 @@ def heard_scopes_job(prefix: str, column: bytes) -> tuple[str, ...]:
     """
     _one_cpu()
     return heard_scopes_of(prefix, from_ipc(column).column(0))
+
+
+def heard_epochs_of(batches: Sequence[Any]) -> tuple[str, ...]:
+    """the distinct epochs some batches heard name, sorted: one a commit, never one a key. Arrow (``unique``), so a
+    thread runs it with the interpreter lock mostly released.
+
+    :param batches: the batches heard (``__epoch``)
+    :ptype batches: Sequence[pyarrow.Table]
+    :return: the epochs
+    :rtype: tuple[str, ...]
+    """
+    columns = [batch.column(_EPOCH) for batch in batches if batch.num_rows]
+    if not columns:
+        return ()
+    distinct = pc.unique(pc.drop_null(pa.chunked_array([chunk for column in columns for chunk in column.chunks])))
+    return tuple(sorted(str(epoch) for epoch in distinct.to_pylist()))  # one a distinct epoch, never one a key
+
+
+def heard_row_scopes_of(
+    table: str,
+    key: Sequence[str],
+    instants: Collection[str],
+    scope: tuple[str, str],
+    heard: Any,
+    named: Sequence[tuple[str, str]],
+    root: str | None,
+) -> Any:
+    """each key heard's scope, for a table that opts in to delta files and whose key does not name its state: the
+    state its epoch's file holds for it (its last row of the key there, a delete marker's state included, decision 27),
+    read off the volume a file at a time, the file's key and state columns alone
+    (:func:`~threetears.core.collections.delta_files.read_delta_file_key_scopes`). Null where not known: an epoch naming
+    no file, a file missing or unreadable (the pass's own read of it waits for it), a row that left the state column
+    out. Arrow and numpy, never a Python object a key.
+
+    Why: a pass bounds the keys it stages by whole states (``copy_follower.PASS_STAGE_KEYS``); such a table's keys were
+    left out of the bound, and one pass staged 1,824,868 keys of them at once (2026-12-06, the serving process at
+    4.96 GiB).
+
+    :param table: the table
+    :ptype table: str
+    :param key: its key columns
+    :ptype key: Sequence[str]
+    :param instants: its timestamp key columns
+    :ptype instants: Collection[str]
+    :param scope: its scope column and the scope's prefix
+    :ptype scope: tuple[str, str]
+    :param heard: the keys heard, key columns as text and ``__epoch``, in the order heard
+    :ptype heard: pyarrow.Table
+    :param named: each epoch whose record names a file, and the file
+    :ptype named: Sequence[tuple[str, str]]
+    :param root: the delta files' directory; None when no volume is mounted
+    :ptype root: str | None
+    :return: each key heard's scope (``prefix`` and the state), in the order heard; null where not known
+    :rtype: pyarrow.Array
+    """
+    count = heard.num_rows
+    if root is None or not named or not count:
+        return pa.nulls(count, pa.string())
+    column, prefix = scope
+    # function-local and read-only: each file's epochs (a commit of several records names one file), one a file
+    of_file: dict[str, list[str]] = {}
+    for epoch, name in named:
+        of_file.setdefault(name, []).append(epoch)
+    epochs = heard.column(_EPOCH)
+    found_at: list[Any] = []  # function-local: each file's keys heard, by position
+    found: list[Any] = []  # function-local: their scopes, one array a file
+    for name, epochs_of in sorted(of_file.items()):
+        mask = pc.fill_null(pc.is_in(epochs, value_set=pa.array(epochs_of, pa.string())), False)
+        at = np.flatnonzero(np.asarray(mask.to_numpy(zero_copy_only=False), dtype=bool))
+        if not len(at):
+            continue
+        try:
+            rows = read_delta_file_key_scopes(Path(root) / name, table=table, column=column)
+        except FileNotFoundError, DeltaFileUnreadableError:
+            # NOSILENT: its keys' scopes are not known, so they are taken; the pass's own read of the file waits for
+            # it, counted and logged at WARNING (copy_follower._merge_from_files)
+            continue
+        rows = rows.take(pa.array(last_rows(rows, key)))
+        file_codes, heard_codes = key_codes([key_text_table(rows, key, instants), heard.take(pa.array(at))], key)
+        places = pc.index_in(pa.array(heard_codes), value_set=pa.array(file_codes))
+        values = rows.column(column).combine_chunks().take(places)
+        found.append(pc.if_else(pc.is_valid(values), _scope_texts(prefix, values), pa.scalar(None, pa.string())))
+        found_at.append(at)
+    if not found:
+        return pa.nulls(count, pa.string())
+    index = np.full(count, -1, dtype=np.int64)
+    index[np.concatenate(found_at)] = np.arange(sum(len(at) for at in found_at), dtype=np.int64)
+    scopes = pa.chunked_array(found, pa.string()).combine_chunks()
+    return scopes.take(pa.array(index, mask=index < 0))
+
+
+def heard_row_scopes_job(
+    table: str,
+    key: tuple[str, ...],
+    instants: frozenset[str],
+    scope: tuple[str, str],
+    heard: bytes,
+    named: tuple[tuple[str, str], ...],
+    root: str | None,
+) -> bytes:
+    """:func:`heard_row_scopes_of`: the worker's job. The files are read here, off the volume.
+
+    :param table: the table
+    :ptype table: str
+    :param key: its key columns
+    :ptype key: tuple[str, ...]
+    :param instants: its timestamp key columns
+    :ptype instants: frozenset[str]
+    :param scope: its scope column and the scope's prefix
+    :ptype scope: tuple[str, str]
+    :param heard: the keys heard, IPC
+    :ptype heard: bytes
+    :param named: each epoch naming a file, and the file
+    :ptype named: tuple[tuple[str, str], ...]
+    :param root: the delta files' directory; None for none
+    :ptype root: str | None
+    :return: each key heard's scope, a table of the one column ``__scope``, IPC
+    :rtype: bytes
+    """
+    _one_cpu()
+    scopes = heard_row_scopes_of(table, key, instants, scope, from_ipc(heard), named, root)
+    return ipc_bytes(pa.table({_SCOPE: scopes}))
+
+
+def row_scope_counts(scopes: Sequence[Any]) -> tuple[tuple[tuple[str, int], ...], int]:
+    """how many keys heard each scope names, over some tables' keys whose scopes were found beside them
+    (:func:`heard_row_scopes_of`), and how many name none known: one count a scope, never one a key.
+
+    :param scopes: each table's keys' scopes, a null where not known
+    :ptype scopes: Sequence[pyarrow.Array | pyarrow.ChunkedArray]
+    :return: each scope and its keys, sorted by scope; and the keys of no scope known
+    :rtype: tuple[tuple[tuple[str, int], ...], int]
+    """
+    counted: Counter[str] = Counter()  # function-local: one entry a scope
+    unknown = 0
+    for column in scopes:
+        unknown += column.null_count
+        if len(column) == column.null_count:
+            continue
+        found = pc.value_counts(column)
+        for scope, count in zip(
+            found.field("values").to_pylist(), found.field("counts").to_pylist(), strict=True
+        ):  # one a distinct scope, never one a key
+            if scope is not None:
+                counted[str(scope)] += int(count)
+    return tuple(sorted(counted.items())), unknown

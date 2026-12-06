@@ -132,8 +132,11 @@ from threetears.core.collections.copy_key_work import (
     heard_job,
     heard_of,
     heard_schema,
+    heard_epochs_of,
+    heard_row_scopes_job,
     heard_scope_counts,
     heard_split,
+    heard_split_rows,
     heard_scopes_job,
     heard_scopes_of,
     held_by_full,
@@ -161,6 +164,7 @@ from threetears.core.collections.copy_key_work import (
     past_floor_job,
     past_floor_of,
     past_states_job,
+    row_scope_counts,
     stage_cut,
     staged_of,
     staged_scopes_job,
@@ -510,7 +514,11 @@ KEPT_STAGE_ROWS: Final = 1_000_000
 #: serving process peaked at 10.0 GB, two workers at 7.6 and 6.3 GB, and the pod hit its 24 GiB limit. A load commits
 #: some 175,000 rows (replay run 20), so a follower keeping up stays one pass a change. Why the slices (start on 0.96.3,
 #: 2026-12-02): taken whole, one state's 740k keys were one pass, and the copy worker reached 1.19-1.76 GB against its
-#: 1 GiB (:data:`_COPY_PRIVATE_BYTES`); the owner's rule: loads are cut by size, not by state
+#: 1 GiB (:data:`_COPY_PRIVATE_BYTES`); the owner's rule: loads are cut by size, not by state. Every table's keys
+#: count: a table whose state is only in its rows by the state its delta file holds for each key, a table of no scope
+#: (taken whole) against the room. Why (local start, 2026-12-06): only tables whose key names the state counted, so one
+#: pass took 1,824,868 keys of the tables keyed by race alone and staged 1.44M rows at once, the serving process at
+#: 4.96 GiB
 PASS_STAGE_KEYS: Final = 250_000
 
 #: the most rows of a per-run table (:attr:`FollowedTable.runs`) one step of a start from the volume stages and
@@ -6215,7 +6223,7 @@ class CopyFollower:
             # a backlog past the pass's bound is taken a few whole scopes at a time, the rest held (PASS_STAGE_KEYS);
             # a scope past it alone is staged a slice a pass and applied once whole (only under a stamp naming scopes,
             # which can leave it out of the change)
-            deferral = await self._deferred_scopes(held, cut=scoped is not None)
+            deferral = await self._deferred_scopes(held, cut=scoped is not None, writing=writing)
             deferred = deferral.scopes
             part = deferral.cut
             self._part_staged = part
@@ -7055,7 +7063,7 @@ class CopyFollower:
             and not self._partitions_staged.get(name)
         )
 
-    async def _deferred_scopes(self, held: frozenset[str], *, cut: bool = True) -> _Deferral:
+    async def _deferred_scopes(self, held: frozenset[str], *, cut: bool = True, writing: bool = False) -> _Deferral:
         """the scopes this pass holds back so it stages at most :data:`PASS_STAGE_KEYS` keys newly heard: whole scopes,
         in order, taken while they fit, every other one held as a write in progress's scope is (its keys stay heard,
         its label at the epoch the copy holds it at), for the next pass. A scope already staged is always taken with
@@ -7075,42 +7083,86 @@ class CopyFollower:
         carried up to :data:`KEPT_STAGE_ROWS`, four times the bound: counted, it left no room, and every scope not
         staged already was held back every pass, so one long LSF write stalled every other state's AP updates.
 
-        Counted from the keys heard of each table whose key names its state, one count a scope, on a thread (Arrow,
-        :func:`~threetears.core.collections.copy_key_work.heard_scope_counts`); a table of no scope, or one whose
-        state is only in its rows, is taken as before. Why: :data:`PASS_STAGE_KEYS`.
+        Every table's keys heard count, one count a scope, on a thread (Arrow,
+        :func:`~threetears.core.collections.copy_key_work.heard_scope_counts`):
+
+        - a table whose key names its state: by that key column, as before;
+        - a table whose state is only in its rows: each key heard by the state its epoch's delta file holds for it, the
+          files' key and state columns read in the copy's worker process (:meth:`_heard_row_scopes`); its keys of a
+          scope held back stay heard, as a keyed table's do. A key whose state is not known that way (an epoch naming
+          no file, a file missing or unreadable, a row that left the state out, a table not on delta files) counts
+          against the bound and is always taken, as before; its row's state is judged as it is read, and a key of a
+          scope held back (or a write's) is left pending then (:meth:`_stage_keyed`), so the label never moves past a
+          key not applied;
+        - a table of no scope (one state, named by no scope a label can hold): counts against the bound and is always
+          taken whole, as before (left whole while a write is in progress, :meth:`_take`, so then it does not count).
+
+        The keys always taken count first; the scopes share what room they leave, the first scope still taken (whole,
+        or a slice of the room left). Why every table (2026-12-06, a local start, ``diagnosis-serving-cold-start-memory``):
+        only tables whose key names the state were counted, so the reports' tables keyed by race alone were passed over,
+        and one pass took 1,824,868 keys against the bound of 250,000 and staged 1.44M rows at once; the serving process
+        reached 4.96 GiB. Why the files: a key heard names no state, and the state is only in its row; the file the pass
+        reads the row from holds it, so its key and state columns are read beside the rest (no L3 read, nothing kept
+        across passes), the cost a pass past the bound pays for the bound.
 
         With the scopes, each such table (waiting for no file) has its batches heard split on a thread into those this
-        pass takes and those it holds back (:func:`~threetears.core.collections.copy_key_work.heard_split`), so the
-        pass sends only its own scopes' keys to be taken (:meth:`_take`). Why: :class:`_Deferral`.
+        pass takes and those it holds back (:func:`~threetears.core.collections.copy_key_work.heard_split`,
+        :func:`~threetears.core.collections.copy_key_work.heard_split_rows`), so the pass sends only its own scopes'
+        keys to be taken (:meth:`_take`). Why: :class:`_Deferral`.
 
         :param held: the scopes a write in progress holds
         :ptype held: frozenset[str]
         :param cut: whether a scope larger than the bound may be cut (a stamp naming scopes, which can leave one out of
             a change); otherwise it is taken whole, as before 0.96.4
         :ptype cut: bool
+        :param writing: whether a write is in progress (a table of no scope is then not taken, :meth:`_take`)
+        :ptype writing: bool
         :return: the scopes held back, each table's batches split by them, and the scope cut
         :rtype: _Deferral
         """
         columns: list[tuple[str, Any]] = []  # function-local: a batch's state column each, references
         # function-local: each table's batches heard as counted (the owner's snapshot, references), to split by scope
         heard: dict[str, tuple[Any, ...]] = {}
+        # function-local: the same, of each table whose state is only in its rows
+        rowed: dict[str, tuple[Any, ...]] = {}
+        # the keys heard this pass takes whatever their scope: a table of no scope's
+        always = 0
         for name, table in self._tables.items():
             state = self._states[name]
-            if table.scope is None or table.scope_in_key is None or state.full_after is not None:
+            if state.full_after is not None or state.whole is not None:
                 continue
-            if state.whole is not None or (state.file_waits and self._light_holds(name) is None):
+            if state.file_waits and self._light_holds(name) is None:
+                continue
+            if table.scope is None:
+                if not writing:
+                    always += sum(batch.num_rows for batch in state.heard)
+                continue
+            if table.scope_in_key is None:
+                if state.heard:
+                    rowed[name] = state.heard
                 continue
             column = table.key[table.scope_in_key]
             columns.extend((table.scope[1], batch.column(column)) for batch in state.heard)
             if not state.file_waits and state.heard:
                 heard[name] = state.heard
-        if sum(len(column) for _, column in columns) <= PASS_STAGE_KEYS:
+        newly = sum(len(column) for _, column in columns) + sum(
+            batch.num_rows for batches in rowed.values() for batch in batches
+        )
+        if newly + always <= PASS_STAGE_KEYS:
             return _NO_DEFERRAL
-        counts = await asyncio.to_thread(heard_scope_counts, columns)
+        keyed = await asyncio.to_thread(heard_scope_counts, columns)
+        row_scopes = await self._heard_row_scopes(rowed)
+        by_row, unknown = await asyncio.to_thread(row_scope_counts, tuple(row_scopes.values()))
+        always += unknown
+        # function-local: one entry a scope (a state), never one a key
+        merged: dict[str, int] = dict(keyed)
+        for scope, keys in by_row:
+            merged[scope] = merged.get(scope, 0) + keys
+        counts = sorted(merged.items())
         already = frozenset(scope for scopes in self._staged_scopes.values() for scope in scopes if scope is not None)
         # the scope a pass before staged a slice of, still staged: its next slice first, counted against the bound
         part = self._part_staged & already
-        room = PASS_STAGE_KEYS
+        room = max(PASS_STAGE_KEYS - always, 0)
         took = False
         sliced: str | None = None
         sliced_room = 0
@@ -7142,9 +7194,60 @@ class CopyFollower:
             # the slice's room is shared by every table naming the scope, in table order
             sliced_room -= of_cut
             splits[name] = _HeardSplit(heard=batches, taken=taken, kept=kept)
+        for name, batches in rowed.items():
+            taken, kept, of_cut = await asyncio.to_thread(
+                heard_split_rows, batches, row_scopes[name], scopes, sliced, sliced_room
+            )
+            sliced_room -= of_cut
+            splits[name] = _HeardSplit(heard=batches, taken=taken, kept=kept)
         return _Deferral(
             scopes=scopes, splits=frozen(splits), cut=frozenset((sliced,)) if sliced is not None else frozenset()
         )
+
+    async def _heard_row_scopes(self, rowed: Mapping[str, tuple[Any, ...]]) -> dict[str, Any]:
+        """each key heard's scope, of each table whose state is only in its rows: the state its epoch's delta file holds
+        for it (:func:`~threetears.core.collections.copy_key_work.heard_row_scopes_of`), the epochs' records read in
+        one read of the log (by epoch, :func:`read_changes`) and the files' key and state columns in the copy's worker
+        process; null where not known (a table not on delta files: all of it).
+
+        :param rowed: each such table's batches heard (the owner's snapshot)
+        :ptype rowed: Mapping[str, tuple[pyarrow.Table, ...]]
+        :return: by table, each key heard's scope in the order heard, a null where not known: function-local to the
+            caller
+        :rtype: dict[str, pyarrow.Array | pyarrow.ChunkedArray]
+        """
+        found: dict[str, Any] = {}  # function-local: one a table, the caller's
+        root = delta_files_root()
+        for name, batches in rowed.items():
+            table = self._tables[name]
+            count = sum(batch.num_rows for batch in batches)
+            epochs = (
+                await asyncio.to_thread(heard_epochs_of, batches)
+                if table.delta_files and self._changes is not None and root is not None
+                else ()
+            )
+            records = await read_changes(self._changes, name, epochs) if epochs and self._changes is not None else ()
+            named = tuple(
+                (epoch, record.delta_file)
+                for epoch, record in zip(epochs, records, strict=True)
+                if record is not None and record.delta_file is not None
+            )
+            if not named or table.scope is None:
+                found[name] = pa.nulls(count, pa.string())
+                continue
+            blob = await asyncio.to_thread(joined_ipc, batches, _heard_schema(table.key))
+            answer = await self._workers.run(
+                heard_row_scopes_job,
+                name,
+                tuple(table.key),
+                frozenset(table.instant_keys),
+                tuple(table.scope),
+                blob,
+                named,
+                str(root),
+            )
+            found[name] = from_ipc(answer).column(_SCOPE)
+        return found
 
     def _take(
         self, held: frozenset[str], *, writing: bool, splits: Mapping[str, _HeardSplit] = _NO_SPLITS

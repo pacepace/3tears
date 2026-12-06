@@ -133,6 +133,7 @@ __all__ = [
     "one_batch",
     "packed_entity_keys",
     "part_rows_of",
+    "read_delta_file_key_scopes",
     "read_delta_file_keys",
     "read_delta_table",
     "read_delta_table_checked",
@@ -1384,6 +1385,49 @@ def read_delta_file_keys(path: Path, *, table: str | None = None) -> DeltaKeys:
         texts = key_text_table(keys, key)
         confirmed = metadata.get(_CONFIRMED_METADATA) == _CONFIRMED_FROM_L3
     return DeltaKeys(key=key, keys=_first_written(texts, key), prefixes=prefixes, table=named, confirmed=confirmed)
+
+
+def read_delta_file_key_scopes(path: Path, *, table: str | None, column: str) -> Any:
+    """a delta file's key columns and one more column of each of its rows and delete markers, in the file's order: for
+    a table keyed without its state, the state column (a delete marker carries its row's state there, decision 27), as
+    the file holds it. Those columns alone are read, validated in full, as :func:`read_delta_file_keys` reads the keys.
+    Blocking: run it in a worker.
+
+    Why: a copy's pass bounds the keys it stages by whole states
+    (:data:`~threetears.core.collections.copy_follower.PASS_STAGE_KEYS`), and the state of a key heard of a table keyed
+    without it is only in its row (2026-12-06: such tables were left out of the bound, and one pass staged 1,824,868
+    keys, seven times it).
+
+    :param path: the file
+    :ptype path: Path
+    :param table: the table whose file it must be; None checks none
+    :ptype table: str | None
+    :param column: the column read beside the key
+    :ptype column: str
+    :return: the key columns as the file types them, and ``column``, one row a row of the file
+    :rtype: pyarrow.Table
+    :raises FileNotFoundError: when it is not there
+    :raises DeltaFileUnreadableError: when it is not a delta file of this format and of ``table``, holds no such
+        column, or its columns do not decode
+    :raises OSError: when the volume cannot read it (an errno)
+    :raises ImportError: without pyarrow
+    """
+    if not _PYARROW:
+        raise ImportError("a delta file needs pyarrow: install 3tears[snapshot]")
+    with _decoding(path):
+        body = _checked_ipc(path)[0]
+        schema = pa_ipc.open_file(pa.BufferReader(body)).schema
+        metadata = schema.metadata or {}
+        _checked_metadata(path, metadata, table)
+        key = tuple(json.loads(metadata[_KEY_METADATA]))
+        names = [*key, column] if column not in key else list(key)
+        at = [schema.get_field_index(name) for name in names]
+        if -1 in at:
+            raise KeyError(f"the file holds no column {column!r}")
+        options = pa_ipc.IpcReadOptions(included_fields=at)
+        read = pa_ipc.open_file(pa.BufferReader(body), options=options).read_all()
+        read.validate(full=True)
+    return read
 
 
 def key_text_table(rows: Any, key: Sequence[str], instants: Collection[str] = ()) -> Any:
