@@ -32,7 +32,7 @@ from typing import TYPE_CHECKING, Any, Final, Protocol
 import pyarrow as pa
 
 from threetears.core.arrow_keys import CANONICAL_CASTS
-from threetears.core.cache.duckdb import _fetch_arrow_pieces
+from threetears.core.cache.duckdb import _fetch_arrow_sized
 from threetears.core.cache.duckdb_binds import KEYS
 from threetears.core.collections.copy_queries import CopyQueries, CopyVersion
 from threetears.core.collections.schema_backed import rail_text
@@ -136,9 +136,9 @@ def _table_of(answer: Any) -> pa.Table:
     if isinstance(answer, pa.RecordBatchReader):
         return answer.read_all()
     if any(hasattr(answer, name) for name in ("to_arrow_reader", "fetch_record_batch")):
-        # a vector a piece, never DuckDB's one million-row batch: a small answer's buffers sized by its rows
-        # (cache.duckdb._fetch_arrow_pieces)
-        table: pa.Table = _fetch_arrow_pieces(answer)
+        # right-sized, never DuckDB's one million-row batch: a small answer's buffers sized by its rows
+        # (cache.duckdb._fetch_arrow_sized)
+        table: pa.Table = _fetch_arrow_sized(answer)
         return table
     raise TypeError(f"a copy job answers a pyarrow Table or RecordBatchReader, not {type(answer).__name__}")
 

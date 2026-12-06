@@ -3,9 +3,9 @@
 DuckDB sizes every column's buffers of an Arrow batch for the rows the batch is asked for and fills only the rows the
 answer has. Asked for one batch of a million rows (its default, and ``fetch_arrow``'s cap), a 50-row answer held
 21.6 MB of glibc heap while Arrow said ``nbytes`` 1,325 (Linux aarch64, DuckDB 1.5.5, memray), so nothing that bounds
-Arrow bytes saw it: a report's page memo and an LSF load worker, keeping such answers, held 5-16 GiB "in use". Read a
-vector (2,048 rows) a piece, the same pass held 216 MiB in use where it held 5,404, in the same time (6.10 s against
-6.19 s), with identical answers.
+Arrow bytes saw it: a report's page memo and an LSF load worker, keeping such answers, held 5-16 GiB "in use". The
+result is still fetched a million rows a batch (a large read costs what it did), and a batch at most half full is
+copied once into buffers sized by its rows; the answers and their chunk boundaries are the old ones.
 """
 
 from __future__ import annotations
@@ -38,20 +38,8 @@ from threetears.core.collections.volume_fulls import (  # noqa: E402
 )
 from threetears.core.keyed import threaded  # noqa: E402
 
-#: DuckDB's vector size: the most rows a sized read asks one batch for, written here apart from the code under test
-VECTOR_ROWS = 2048
-
-#: the methods DuckDB makes a result's or relation's Arrow with, each taking the rows a batch is sized for (a million
-#: when not given)
-_ARROW_READS = (
-    "to_arrow_table",
-    "fetch_arrow_table",
-    "arrow",
-    "to_arrow_reader",
-    "fetch_record_batch",
-    "fetch_arrow_reader",
-    "record_batch",
-)
+#: the methods DuckDB makes a result's or relation's Arrow table with
+_ARROW_READS = ("to_arrow_table", "fetch_arrow_table", "arrow")
 
 #: a statement of every shape the tests read: integers, text, an exact decimal, a timestamp, nulls every seventh row
 _SHAPED = (
@@ -60,13 +48,17 @@ _SHAPED = (
     "FROM range(?) AS r(i) ORDER BY i"
 )
 
+#: what a right-sized copy may take from Arrow's pool past its rows' bytes: each buffer padded to 64 bytes
+_POOL_SLACK = 64 << 10
+
 
 class _Spy:
-    """a DuckDB result or relation as it is, every Arrow read's batch size written down in ``asked``."""
+    """a DuckDB result or relation as it is, every Arrow table DuckDB answers kept in ``fetched``: the buffers DuckDB
+    allocated, at the capacity it was asked for."""
 
-    def __init__(self, inner: Any, asked: list[int]) -> None:
+    def __init__(self, inner: Any, fetched: list[Any]) -> None:
         self._inner = inner
-        self._asked = asked
+        self._fetched = fetched
 
     def __getattr__(self, name: str) -> Any:
         found = getattr(self._inner, name)
@@ -74,22 +66,36 @@ class _Spy:
             return found
 
         def read(*args: Any, **kwargs: Any) -> Any:
-            size = args[0] if args else kwargs.get("batch_size", 1_000_000)
-            self._asked.append(int(size))
-            return found(*args, **kwargs)
+            table = found(*args, **kwargs)
+            self._fetched.append(table)
+            return table
 
         return read
 
 
-def _spied_run_bound(asked: list[int]) -> Callable[..., Any]:
+def _spied_run_bound(fetched: list[Any]) -> Callable[..., Any]:
     def spied(conn: Any, query: str, params: Any, answer: Callable[[Any], Any]) -> Any:
-        return run_bound(conn, query, params, lambda result: answer(_Spy(result, asked)))
+        return run_bound(conn, query, params, lambda result: answer(_Spy(result, fetched)))
 
     return spied
 
 
+def _addresses(batch: Any) -> set[int]:
+    """every buffer of a batch (children included) by its address."""
+    return {
+        buffer.address
+        for column in batch.columns
+        for buffer in column.buffers()
+        if buffer is not None and buffer.size > 0
+    }
+
+
+def _fetched_addresses(fetched: list[Any]) -> set[int]:
+    return {address for table in fetched for batch in table.to_batches() for address in _addresses(batch)}
+
+
 def _before(connection: Any, sql: str, params: list[Any]) -> Any:
-    """the answer ``query_arrow`` gave before it read a vector a piece: one batch sized for a million rows, typed."""
+    """the answer ``query_arrow`` gave before: one batch sized for a million rows, typed."""
 
     def typed(result: Any) -> Any:
         described = [(str(column[0]), str(column[1])) for column in result.description]
@@ -98,49 +104,94 @@ def _before(connection: Any, sql: str, params: list[Any]) -> Any:
     return run_bound(connection, sql, params, typed)
 
 
-@pytest.mark.parametrize("rows", [0, 1, 50, 5_000])
-def test_query_arrow_never_asks_for_a_batch_past_a_vector(rows: int, monkeypatch: pytest.MonkeyPatch) -> None:
-    """Flips if ``query_arrow`` (so ``DuckDBBackend.execute_arrow``) asks DuckDB for one million-row batch again."""
-    asked: list[int] = []
-    monkeypatch.setattr(duckdb_cache, "run_bound", _spied_run_bound(asked))
+def _assert_right_sized(answer: Any, fetched: list[Any], grown: int) -> None:
+    """no buffer of the answer is one DuckDB allocated for a million rows, and the copies Arrow's pool made for it are
+    about its rows' bytes."""
+    shared = set().union(*(_addresses(batch) for batch in answer.to_batches())) & _fetched_addresses(fetched)
+    assert not shared, f"{len(shared)} buffers of the answer are the million-row batch's own"
+    assert answer.nbytes // 2 <= grown <= 2 * answer.nbytes + _POOL_SLACK, (grown, answer.nbytes)
+
+
+@pytest.mark.parametrize("rows", [0, 1, 50, 5_000, 400_000])
+def test_query_arrow_holds_no_million_row_buffer(rows: int, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Flips if ``query_arrow`` (so ``DuckDBBackend.execute_arrow``) hands back the buffers DuckDB allocated for a
+    million rows: a 50-row answer then held 21.6 MB of heap that its ``nbytes`` (1,325) never showed. Each buffer must
+    be a copy from Arrow's pool sized by the rows."""
+    fetched: list[Any] = []
+    monkeypatch.setattr(duckdb_cache, "run_bound", _spied_run_bound(fetched))
     connection = duckdb.connect()
+    before = pa.total_allocated_bytes()
     answer = query_arrow(connection, _SHAPED, [rows])
+    grown = pa.total_allocated_bytes() - before
     assert answer.num_rows == rows
-    assert asked, "the answer was not read through a DuckDB Arrow read"
-    assert max(asked) <= VECTOR_ROWS, asked
+    assert fetched, "the answer was not read through a DuckDB Arrow read"
+    _assert_right_sized(answer, fetched, grown)
 
 
-def test_execute_arrow_never_asks_for_a_batch_past_a_vector(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Flips if the backend's ``execute_arrow`` sizes its answer for a million rows."""
-    asked: list[int] = []
-    monkeypatch.setattr(duckdb_cache, "run_bound", _spied_run_bound(asked))
+@pytest.mark.parametrize(("rows", "copied"), [(600_000, []), (2_500_000, [2])])
+def test_a_large_answer_keeps_its_full_batches_uncopied(
+    rows: int, copied: list[int], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Flips if a batch over half full is copied (a large read would pay the copy's time and peak), or if the last,
+    at most half-full batch of a large answer is not."""
+    fetched: list[Any] = []
+    monkeypatch.setattr(duckdb_cache, "run_bound", _spied_run_bound(fetched))
+    connection = duckdb.connect()
+    sql = "SELECT i, 'x' || i AS s FROM range($1) AS r(i)"
+    before = pa.total_allocated_bytes()
+    answer = query_arrow(connection, sql, [rows])
+    grown = pa.total_allocated_bytes() - before
+    fetched_batches = [batch for table in fetched for batch in table.to_batches()]
+    batches = answer.to_batches()
+    assert [batch.num_rows for batch in batches] == [batch.num_rows for batch in fetched_batches]
+    for at, (batch, original) in enumerate(zip(batches, fetched_batches, strict=True)):
+        if at in copied:
+            assert not _addresses(batch) & _addresses(original), at
+        else:
+            assert _addresses(batch) == _addresses(original), at
+    expected = sum(batches[at].nbytes for at in copied)
+    assert expected // 2 <= grown <= 2 * expected + _POOL_SLACK, (grown, expected)
+
+
+def test_execute_arrow_holds_no_million_row_buffer(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Flips if the backend's ``execute_arrow`` hands back a million-row batch's buffers."""
+    fetched: list[Any] = []
+    monkeypatch.setattr(duckdb_cache, "run_bound", _spied_run_bound(fetched))
     backend = DuckDBBackend()
     backend.initialize(MetaData())
     try:
-        assert backend.execute_arrow(_SHAPED, (50,)).num_rows == 50
+        before = pa.total_allocated_bytes()
+        answer = backend.execute_arrow(_SHAPED, (50,))
+        grown = pa.total_allocated_bytes() - before
     finally:
         backend.reset()
-    assert asked and max(asked) <= VECTOR_ROWS, asked
-
-
-def test_a_keyed_duckdb_read_with_no_bound_never_asks_for_a_batch_past_a_vector(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """Flips if a keyed read on DuckDB given no ``size`` (a point read's) sizes its answer for a million rows."""
-    asked: list[int] = []
-    monkeypatch.setattr(threaded, "run_bound", _spied_run_bound(asked))
-    connection = duckdb.connect()
-    assert threaded.duckdb_arrow(connection, "SELECT * FROM range($1) AS r(i)", [50], None).num_rows == 50
-    assert asked and max(asked) <= VECTOR_ROWS, asked
-
-
-def test_a_copy_jobs_relation_answer_never_asks_for_a_batch_past_a_vector() -> None:
-    """Flips if a copy job's DuckDB answer is made one table through a million-row batch."""
-    asked: list[int] = []
-    connection = duckdb.connect()
-    answer = _table_of(_Spy(connection.sql("SELECT * FROM range(50) AS r(i)"), asked))
     assert answer.num_rows == 50
-    assert asked and max(asked) <= VECTOR_ROWS, asked
+    _assert_right_sized(answer, fetched, grown)
+
+
+def test_a_keyed_duckdb_read_with_no_bound_holds_no_million_row_buffer(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Flips if a keyed read on DuckDB given no ``size`` (a point read's, a settle's) hands back a million-row batch's
+    buffers."""
+    fetched: list[Any] = []
+    monkeypatch.setattr(threaded, "run_bound", _spied_run_bound(fetched))
+    connection = duckdb.connect()
+    before = pa.total_allocated_bytes()
+    answer = threaded.duckdb_arrow(connection, "SELECT i, 'x' || i AS s FROM range($1) AS r(i)", [50], None)
+    grown = pa.total_allocated_bytes() - before
+    assert answer.num_rows == 50
+    _assert_right_sized(answer, fetched, grown)
+
+
+def test_a_copy_jobs_relation_answer_holds_no_million_row_buffer() -> None:
+    """Flips if a copy job's DuckDB answer is made one table holding a million-row batch's buffers."""
+    fetched: list[Any] = []
+    connection = duckdb.connect()
+    relation = _Spy(connection.sql("SELECT i, 'x' || i AS s FROM range(50) AS r(i)"), fetched)
+    before = pa.total_allocated_bytes()
+    answer = _table_of(relation)
+    grown = pa.total_allocated_bytes() - before
+    assert answer.num_rows == 50
+    _assert_right_sized(answer, fetched, grown)
 
 
 @pytest.mark.parametrize("rows", [0, 1, 50, 2_049, 5_000])
@@ -203,7 +254,7 @@ def _chunk_rows(table: Any) -> list[list[int]]:
 
 @pytest.mark.parametrize("rows", [0, 50, 2_049, 5_000, 2_500_000])
 def test_an_answer_keeps_the_chunks_a_million_row_batch_gave(rows: int) -> None:
-    """Flips if an answer read a vector a piece is handed back as one chunk per 2,048 rows: a table published or
+    """Flips if an answer is handed back in other chunks than before (one per 2,048 rows, say): a table published or
     written from it would hold that many batches, a shape no reader of its files was measured on. Each column's chunks
     are the old reads': one up to a million rows, then a million a chunk."""
     connection = duckdb.connect()

@@ -2744,9 +2744,9 @@ def query_batches(
     def opened() -> Any:
         answer = cursor.execute(sql, list(params))
         # to_arrow_reader from DuckDB 1.4; fetch_record_batch before it (deprecated since). Batches of batch_rows
-        # (64k by default), not a vector a piece (cache.duckdb._fetch_arrow_pieces): a publish streams them into the
-        # version's files and drops each at once, so no batch's buffers outlive the write, and fewer, larger batches
-        # make fewer IPC record batches in the files
+        # (64k by default), streamed, not made one table (cache.duckdb._fetch_arrow_sized): a publish writes them
+        # into the version's files and drops each at once, so no batch's buffers outlive the write, and fewer, larger
+        # batches make fewer IPC record batches in the files
         reader = getattr(answer, "to_arrow_reader", None) or answer.fetch_record_batch
         return reader(batch_rows)
 

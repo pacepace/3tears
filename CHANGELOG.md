@@ -291,23 +291,19 @@ refuses.
 
 ### core: a DuckDB answer made Arrow holds buffers sized by its rows, not a million-row batch
 
-**Fixed:** `query_arrow` and `DuckDBBackend.execute_arrow` asked DuckDB for one Arrow batch of 1,000,000 rows, and
-DuckDB sizes every column's buffers for the rows a batch is asked for. A 50-row answer held 21.6 MB of glibc heap while
-Arrow reported `nbytes` 1,325, so nothing bounding Arrow bytes saw it; a reports page memo and an LSF load worker
-keeping such answers held 5-16 GiB of it (Linux aarch64, DuckDB 1.5.5, memray, 2026-12-06). Answers are now read a
-vector (2,048 rows) a piece: the same pass held 216 MiB of heap in use where it held 5,404 (resident 212 MiB where
-641), in the same time (6.10 s against 6.19 s), with identical answers. The same reader now serves every other DuckDB
-answer made one table without a known row count: a keyed DuckDB read given no `size` (`keyed.threaded.duckdb_arrow`,
-so `read_step_arrow` and point reads on DuckDB), a copy job's answer (`copy_reads`), `volume_fulls.row_digests`, a
-checkpoint's patched part and its handed keys, and the published-copy test helper. Streaming reads whose batches are
-written and dropped at once (`shared_arrow.query_batches`, a copy query's answer, a checkpoint's whole and scope reads)
-keep their larger batches, each with its reason beside it.
-
-The pieces are joined into chunks with the old row boundaries (one up to 1,000,000 rows, then 1,000,000 a chunk),
-copied into buffers sized by the rows, so tables published or written from these answers keep the batches their
-readers were measured on. A 2,000,000-row read costs about one chunk's extra copy while it is joined (macOS, best of
-7: 0.157 s against 0.133-0.142 s; peak RSS 293 MiB against 230 MiB). The scope export
-(`DuckDBBackend.export_partition`) now answers those chunks too, where it gave one per 2,048 rows.
+**Fixed:** `query_arrow` and `DuckDBBackend.execute_arrow` handed back the Arrow batch DuckDB allocated for 1,000,000
+rows, and DuckDB sizes every column's buffers for the rows a batch is asked for. A 50-row answer held 21.6 MB of glibc
+heap while Arrow reported `nbytes` 1,325, so nothing bounding Arrow bytes saw it; a reports page memo and an LSF load
+worker keeping such answers held 5-16 GiB of it (Linux aarch64, DuckDB 1.5.5, memray, 2026-12-06). The result is still
+fetched 1,000,000 rows a batch, so a large read costs what it did; a batch at most half full is copied once into
+buffers sized by its rows from Arrow's own pool, and the oversized batch let go at once. A 2,000,000-row read (two full
+batches, nothing copied): 0.132-0.162 s and 226-231 MiB peak before, 0.144-0.148 s and 226 MiB after; a 50-row read
+271-292 us a call before, 285-303 us after (macOS, fresh processes, alternated). The same reader now serves every
+other DuckDB answer made one table without a known row count: a keyed DuckDB read given no `size`
+(`keyed.threaded.duckdb_arrow`, so `read_step_arrow` and point reads on DuckDB), a copy job's answer (`copy_reads`),
+`volume_fulls.row_digests`, a checkpoint's patched part and its handed keys, and the published-copy test helper.
+Streaming reads whose batches are written and dropped at once (`shared_arrow.query_batches`, a copy query's answer, a
+checkpoint's whole and scope reads) keep their batches, each with its reason beside it.
 
 **Consumers:** nothing to change: rows, schema, types and chunk boundaries are as before.
 

@@ -89,7 +89,7 @@ from typing import TYPE_CHECKING, Any, Final, Protocol, runtime_checkable
 from threetears.observe import get_logger
 from threetears.observe.metrics import counter, histogram
 
-from threetears.core.cache.duckdb import STAGE_PREFIX, StagedChange, WholeKind, _fetch_arrow_pieces
+from threetears.core.cache.duckdb import STAGE_PREFIX, StagedChange, WholeKind, _fetch_arrow_sized
 from threetears.core.collections.delta_files import (
     CHECKED_FILE_TYPE,
     ORDERED_METADATA,
@@ -386,9 +386,9 @@ def row_digests(rows: Any, kinds: Sequence[tuple[str, str]]) -> Any:
     canonical, text = _rendered_rows(rows, kinds)
     with duckdb.connect(config={"threads": _FINGERPRINT_THREADS}) as con:
         # a projection over one Arrow scan keeps the rows' order (DuckDB's preserve_insertion_order, on by default)
-        # read a vector a piece, never DuckDB's one million-row batch: a writer's sample of a handful of rows keeps
-        # buffers sized by its rows (cache.duckdb._fetch_arrow_pieces)
-        digests: Any = _fetch_arrow_pieces(con.from_arrow(canonical).select(f"md5({text}) AS digest"))
+        # right-sized, never DuckDB's one million-row batch: a writer's sample of a handful of rows keeps
+        # buffers sized by its rows (cache.duckdb._fetch_arrow_sized)
+        digests: Any = _fetch_arrow_sized(con.from_arrow(canonical).select(f"md5({text}) AS digest"))
         return digests.column("digest")
 
 

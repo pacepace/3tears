@@ -19,7 +19,7 @@ import asyncio
 from collections.abc import Callable, Mapping, Sequence
 from typing import Any
 
-from threetears.core.cache.duckdb import _fetch_arrow_pieces, fetch_arrow
+from threetears.core.cache.duckdb import _fetch_arrow_sized, fetch_arrow
 from threetears.core.cache.duckdb_binds import run_bound
 from threetears.interfaces.keyed.filters import sqlite_numbered
 
@@ -82,7 +82,7 @@ def duckdb_arrow(
     :ptype types: Mapping[str, pyarrow.DataType] | None
     :param size: the most rows one Arrow batch is sized for (:func:`threetears.core.cache.duckdb.fetch_arrow`): the
         rows the read holds at most, so a small read never carries a million-row batch's buffers; None for a read
-        whose rows are not known, read a vector a piece (``cache.duckdb._fetch_arrow_pieces``)
+        whose rows are not known, its buffers sized by its rows (``cache.duckdb._fetch_arrow_sized``)
     :ptype size: int | None
     :return: the rows
     :rtype: pyarrow.Table
@@ -91,9 +91,9 @@ def duckdb_arrow(
     """
     if not _PYARROW:
         raise ImportError("a DuckDB read as Arrow needs pyarrow: install 3tears[snapshot]")
-    # no size: a vector a piece, never DuckDB's one million-row batch, whose buffers a 50-row point read held as
-    # 21.6 MB of heap for as long as its answer was kept (cache.duckdb._fetch_arrow_pieces)
-    read: Callable[[Any], Any] = _fetch_arrow_pieces
+    # no size: right-sized, never DuckDB's one million-row batch, whose buffers a 50-row point read held as 21.6 MB
+    # of heap for as long as its answer was kept (cache.duckdb._fetch_arrow_sized)
+    read: Callable[[Any], Any] = _fetch_arrow_sized
     if size is not None:
         rows = size
         read = lambda result: fetch_arrow(result, rows)  # noqa: E731
