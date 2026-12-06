@@ -9,6 +9,20 @@ packages (bumped in lock-step).
 This patch line (0.96.x) takes new public API by the project owner's standing decision for the line, which is why the
 API-growth version check is red on it.
 
+### core: every pool worker reports its own memory, by bucket, once a minute
+
+**Added:** `threetears.core.process_memory`. A daemon thread in each process samples its resident memory every 5 s
+and, every 60 s, sets one gauge per bucket (`threetears_process_<bucket>_bytes`, `threetears_process_python_blocks`,
+`threetears_process_high_water_resident_bytes`, each labelled `role`) and logs one INFO line, `process memory report`,
+with every bucket in MiB, the role, the pid, the job running, the largest job since the last report and its growth,
+and the high-water resident. Buckets: `resident`, `anonymous`, `file_mapped`, `shared_memory` (`/proc/self/status`),
+`proportional`, `proportional_shared_memory` (`smaps_rollup`), `heap_in_use`, `heap_free_held`, `heap_mmapped` (glibc
+`mallinfo2`), `arrow_allocated`, `arrow_peak`, `python_blocks`, and `duckdb` for connections registered with
+`register_duckdb` / `unregister_duckdb`; a bucket the process cannot read is absent. `ProcessWorkers` and
+`SharedArrowPool` start it in every worker (role: the pool's `process_name`, else its `name`; new keyword
+`memory_report_seconds`) and name each job; a serving process calls `start_memory_report("serving")` and closes the
+reporter at its stop. Consumers: start it in the serving process; register long-lived DuckDB connections.
+
 ### core: a copy pass whose every key a write holds applies nothing
 
 **Fixed:** while a write held some scopes, every message poked a copy follower pass that took every pending key, put
