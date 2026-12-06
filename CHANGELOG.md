@@ -6,6 +6,16 @@ packages (bumped in lock-step).
 
 ## Unreleased
 
+### core: a reset's lost delta file is rebuilt with its clear and its commit's own rows
+
+When a `reset_table` commit's delta file goes missing or unreadable, the writer used to rebuild it with no clear and no
+rows, so a copy applying it kept every row from before the reset. It now rebuilds it as the whole table's clear, then
+the rows the reset's own transaction wrote, read from L3 by the commit's stamp range (the restore index's range read,
+then by key: the commit's rows, never the table's). The same reading builds an owed file, so the two stay alike. A
+reset's record that names no stamp range (a broker built before `s_max`) is never rebuilt as the clear alone: a copy's
+ask hands the table to the recovery, and a reader's named ask is answered `no_bracket`. The rebuilt file, like every
+file read back from L3, claims no stamps, so readers apply its clear in the files' order.
+
 ### core: the copy writes its record of recent deletes as it applies a delta-file table's changes
 
 For a table the backend keeps a record of (`SharedCopyBackend(records=)`), the copy's merge of delta files hands back
