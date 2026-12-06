@@ -9,6 +9,17 @@ packages (bumped in lock-step).
 This patch line (0.96.x) takes new public API by the project owner's standing decision for the line, which is why the
 API-growth version check is red on it.
 
+### core: a lost write's runs deleted are split across records within the record bound
+
+**Fixed:** the lost-writes repair (`WriteBackstop`: a dead writer's window, a migration run's) recorded a window's
+every deleted run of a table in ONE whole-table record of key prefixes; past about 2,500 runs (3,734 after a whole load)
+it was past the 262,144-byte record bound, so the advance raised on every try and the window was never repaired. The
+prefixes are now split, in order, with their delete epochs, by `changed_prefix_runs` (the restore's helper), one
+advance a record, each within the bound; a window that fits one record is recorded exactly as before. A window cut
+short part way is not repaired: its table is announced again whole, every run, at the next try, and the dead writer's
+key is deleted only once every record landed (a prefix may be named twice, never not at all). The change is counted
+once in `collection_whole_reloads_total{why="lost_writes"}`. No API or wire change.
+
 ### core, epoch: a restore's runs deleted are split across records within the record bound
 
 **Fixed:** after NATS lost the change log over a whole load, the log keeper's restore named a table's every deleted run
