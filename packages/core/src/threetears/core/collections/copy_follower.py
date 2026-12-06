@@ -6333,6 +6333,15 @@ class CopyFollower:
                 self._say(FollowerPhase.WAITING, "every stage of the pass was forgotten; the next pass reads again")
                 return False
             label = self._label(first, held, left=self._left_scopes, known=known)
+            if (
+                not self._staged
+                and not any(self._partitions_staged.values())
+                and not deferred
+                and not part
+                and self._applied_mark in self._stamps
+            ):
+                # every key taken named a scope a write holds and went back pending: nothing reaches the backend
+                return await self._applied_nothing(label, held, taken, began)
             self._mark += 1
             mark = self._mark
             # what this apply touches, for the checkpoint's incremental parts: a table read whole is every scope
@@ -6408,13 +6417,8 @@ class CopyFollower:
                         }
                     },
                 )
-            # a table is current at the marks taken for this pass only when nothing of it is left to read: no key left
-            # pending (a scope the write holds, a table of no scope while any write is), no whole read, no partition
-            # a table whose left-out keys stay staged (:meth:`_leave_out`) is not
-            current = [name for name in self._tables if self._states[name].current and name not in self._keeping]
-            self._current_marks = with_entries(
-                self._current_marks, {name: self._staging_marks.get(name) for name in current}
-            )
+            # each table current at the marks taken for this pass (:meth:`_marks_current`)
+            self._current_marks = self._marks_current(self._staging_marks)
             self._stamp(mark, label, self._current_marks)
             # why each table read whole was: the situation a checkpoint writing it whole again is in
             whole_whys = {name: why for name, why in self._staged_whole.items() if name in touched}
@@ -6553,8 +6557,8 @@ class CopyFollower:
         pod's backend no worker round trip, no settle of an empty change, no publish of unchanged rows.
 
         Why in place: a reader learns its stamp from the mark its state holds (:meth:`current`), so the new
-        label goes on the mark the copy holds now, with each table's mark now (every table is current: nothing is left
-        pending). A reader that opened before still reads the same rows; it reads them under the label it read first.
+        label goes on the mark the copy holds now, with each table's mark now where nothing of it is left to read, as an
+        apply judges it (:meth:`_marks_current`). A reader that opened before still reads the same rows; it reads them under the label it read first.
         Everything a labelling pass did besides the apply is kept: the stamp read again and the pass taken only when it
         held still (as :meth:`_still` judges a pass with nothing staged), the listeners told (a reader's epochs moved),
         the checkpoint counted (no rows; it may be due by time or a left-out table).
@@ -6581,12 +6585,46 @@ class CopyFollower:
         if not await self._still(first, second):
             self._say(FollowerPhase.WAITING, "the stamp moved while the change was read; the next pass tops it up")
             return False
-        assert self._applied_mark is not None  # noqa: S101 -- narrowed by the caller (a mark in self._stamps)
-        # a table waiting for a delta file keeps the mark it was last current at: its held changes are not in the copy
-        self._current_marks = with_entries(
+        self._relabelled(label, held, self._marks_current(marks))
+        return True
+
+    def _marks_current(self, marks: Mapping[str, str | None]) -> Mapping[str, str | None]:
+        """each table's mark the copy is current at once a pass labels it: ``marks`` for a table with nothing of it left
+        to read (no key left pending -- a scope the write holds, a table of no scope while any write is -- no whole
+        read, no partition, no prefix cleared, no wait for a delta file or a full), unless its left-out keys stay
+        staged (:meth:`_leave_out`); every other table keeps the mark it was last current at. The one rule of an apply
+        and of a relabel: a reader (a checkpoint) is never told a table is current while rows of it are held or
+        pending.
+
+        :param marks: the marks taken with the pass's keys
+        :ptype marks: Mapping[str, str | None]
+        :return: the marks, every table's
+        :rtype: Mapping[str, str | None]
+        """
+        return with_entries(
             self._current_marks,
-            {name: marks.get(name) for name in self._tables if not self._states[name].waiting},
+            {
+                name: marks.get(name)
+                for name in self._tables
+                if self._states[name].current and name not in self._keeping
+            },
         )
+
+    def _relabelled(self, label: Any, held: frozenset[str], current: Mapping[str, str | None]) -> None:
+        """label the change the copy holds with ``label`` and ``current`` in place (:meth:`_relabel`): no apply, no
+        publish; the listeners told once.
+
+        :param label: the stamp the copy is labelled with
+        :ptype label: Any
+        :param held: the scopes the write holds
+        :ptype held: frozenset[str]
+        :param current: each table's mark the copy is current at (:meth:`_marks_current`)
+        :ptype current: Mapping[str, str | None]
+        :return: nothing
+        :rtype: None
+        """
+        assert self._applied_mark is not None  # noqa: S101 -- narrowed by the callers (a mark in self._stamps)
+        self._current_marks = current
         # one assignment: a reader on another thread reads the old entry or the new, never half of one
         self._stamp(self._applied_mark, label, self._current_marks)
         self._status.stamp = label
@@ -6596,6 +6634,65 @@ class CopyFollower:
         for listener in tuple(self._listeners):
             listener(label)
         self._checkpoint_when_due(0, {}, {}, {})
+
+    async def _applied_nothing(self, label: Any, held: frozenset[str], taken: Mapping[str, int], began: float) -> bool:
+        """a pass that staged nothing after all: every key it took named a scope a write holds, and went back pending
+        (:meth:`_stage`). Nothing reaches the backend: no apply, no settle, no publish of a version that writes no row.
+        With the label and each table's current mark as they were, the copy is left as it is and no listener told; with
+        either moved (a scope's epoch advanced with no row for this copy), the change the copy holds is relabelled in
+        place (:meth:`_relabelled`), its marks judged as an apply judges them (:meth:`_marks_current`).
+
+        Why (from-empty load, 2026-12-06): while a write holds scopes every message pokes a pass (median gap 1.0 s);
+        each took every pending key, put them all back, and still applied an empty change: 855 of them, 342 s of apply,
+        each a version published, and about 770 passes of reports' default views (830 s) that recomputed nothing. The
+        label moved in 16 of 750.
+
+        What the empty apply did besides, kept here: the pass's stage bookkeeping let go (all empty but the carry of
+        kept stages, ended as an apply ends it, :meth:`_keep_left_out`), the follower's phase said, the checkpoint
+        asked whether one is due, and the messages heard meanwhile drained. Not kept, as nothing was applied: a new
+        mark, ``status().applied``, ``last_apply_seconds``, and the INFO line of a pass applied (a DEBUG line here).
+
+        :param label: the stamp this pass would label the copy with (:meth:`_label`)
+        :ptype label: Any
+        :param held: the scopes the write holds
+        :ptype held: frozenset[str]
+        :param taken: what the pass took (its line's ``taken``)
+        :ptype taken: Mapping[str, int]
+        :param began: when the pass began (monotonic)
+        :ptype began: float
+        :return: True: the copy is labelled with this pass's stamp
+        :rtype: bool
+        """
+        self._staged = frozen()
+        self._staged_heard = frozen()
+        self._staged_scope_rows = frozen()
+        self._staged_touched = frozen()
+        self._staged_whole = frozen()
+        self._let_go_of_left_out()
+        self._staged_scopes = frozen()
+        self._partitions_staged = frozen()
+        await self._keep_left_out()
+        self._staged_files = frozen()
+        current = self._marks_current(self._staging_marks)
+        moved = label != self._status.stamp or dict(current) != dict(self._current_marks)
+        log.debug(
+            "copy follower pass applied nothing: every key it took names a scope a write holds",
+            extra={
+                "extra_data": {
+                    "taken": dict(taken),
+                    "held": len(held),
+                    "relabelled": moved,
+                    "seconds": round(time.monotonic() - began, 3),
+                }
+            },
+        )
+        if moved:
+            self._relabelled(label, held, current)
+        else:
+            self._say(FollowerPhase.FOLLOWING, _current_said(label, held))
+            self._checkpoint_when_due(0, {}, {}, {})
+        # what arrived during the pass, judged now (a reset sends its table waiting for its full)
+        await self._drained()
         return True
 
     def _checkpoint_when_due(

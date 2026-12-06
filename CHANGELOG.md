@@ -9,6 +9,18 @@ packages (bumped in lock-step).
 This patch line (0.96.x) takes new public API by the project owner's standing decision for the line, which is why the
 API-growth version check is red on it.
 
+### core: a copy pass whose every key a write holds applies nothing
+
+**Fixed:** while a write held some scopes, every message poked a copy follower pass that took every pending key, put
+them all back (each names a held scope), and still sent the backend an empty change: a version published that wrote no
+row, and every `on_change` listener told. A reports load (2026-12-06) made 855 of them (342 s of apply) and ~770
+default-view passes (830 s) that recomputed nothing; the label moved in 16 of 750. Now such a pass asks the backend for
+nothing: with the label and each table's current mark unchanged it publishes nothing and tells no listener (a DEBUG
+line, `copy follower pass applied nothing`); with another scope's epoch moved it relabels the copy in place
+(`copy_follower_relabels_total`), listeners told once. A relabel now judges each table's current mark as an apply does:
+a table with held keys pending keeps the mark it was last current at. Real changes apply as before. `status().applied`
+no longer counts these passes. No API or wire change for consumers.
+
 ### core: an Arrow write or delete to L3 makes no Python object a row past the key it enrols
 
 **Fixed:** `SchemaBackedCollection.save_arrow` made a dict of the invalidation columns for every row and checked for a
