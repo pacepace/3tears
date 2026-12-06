@@ -128,6 +128,7 @@ from __future__ import annotations
 
 import asyncio
 import inspect
+import json
 import re
 
 from collections.abc import Iterable, Mapping, Sequence
@@ -178,6 +179,8 @@ __all__ = [
     "advance_recording",
     "records_changes",
     "changed_row_runs",
+    "changed_prefix_runs",
+    "PrefixRun",
     "check_change_form",
     "check_delta_file",
     "check_whole_reach",
@@ -1432,6 +1435,78 @@ def changed_row_runs(table_name: str, rows: Sequence[ChangedRow]) -> list[list[C
     return runs
 
 
+@dataclass(frozen=True, slots=True)
+class PrefixRun:
+    """one record's share of a whole-table change's key prefixes (:func:`changed_prefix_runs`).
+
+    :ivar prefixes: its prefixes, in the change's order
+    :ivar deleted_at: each prefix's delete epoch (:attr:`EpochChange.run_deleted_at`), in the same order; empty when the
+        change names none
+    :ivar size: the bytes its prefixes and delete epochs take in the record, at most (escaped as JSON; a prefix named
+        alone counted twice, since the record names it also as the older ``partition``), the record's own fields aside
+    """
+
+    prefixes: tuple[Mapping[str, str], ...]
+    deleted_at: tuple[int, ...]
+    size: int
+
+
+def changed_prefix_runs(
+    table_name: str, prefixes: Sequence[Mapping[str, str]], deleted_at: Sequence[int] = ()
+) -> list[PrefixRun]:
+    """split a whole-table change's key prefixes into consecutive runs whose records each fit the record bound.
+
+    The prefixes' counterpart of :func:`changed_row_runs`: a change naming more prefixes than one record holds is
+    recorded as one whole-table record per run, in order, each naming its own prefixes (and their delete epochs), so a
+    follower drops exactly every prefix; nothing becomes a plain whole-table change for its size. Why (2026-12-05): a
+    restore names each table's runs deleted since its floor in one record (``table_restore.run_marker_changes``), and
+    after a whole load (3,734 runs) the record of ``lsf_county_projections`` was 392,639 bytes, past the 262,144-byte
+    bound: the restore raised on every pass, was never labelled, and every follower stayed behind until it restarted.
+
+    :param table_name: the table, for the error
+    :ptype table_name: str
+    :param prefixes: the change's key prefixes, at least one
+    :ptype prefixes: Sequence[Mapping[str, str]]
+    :param deleted_at: each prefix's delete epoch, one a prefix in its order; empty for none
+    :ptype deleted_at: Sequence[int]
+    :return: the runs, in order; one run when every prefix fits in one record
+    :rtype: list[PrefixRun]
+    :raises ValueError: when ``deleted_at`` names some epochs but not one a prefix
+    :raises GenerationUnavailableError: when one prefix alone is past the bound, so no record can name it
+    """
+    if deleted_at and len(deleted_at) != len(prefixes):
+        raise ValueError(f"a run's delete epochs are one a prefix: {len(deleted_at)} for {len(prefixes)} prefixes")
+    budget = _EPOCH_CHANGE_MAX_RECORD_BYTES - _RECORD_OVERHEAD_BYTES
+    runs: list[PrefixRun] = []
+    # function-local: the run being filled
+    run: list[Mapping[str, str]] = []
+    epochs: list[int] = []
+    first = 0
+    used = 0
+    for index, prefix in enumerate(prefixes):
+        # measured escaped to ASCII, never less than the record's own UTF-8 form, plus its separator
+        named = len(json.dumps(dict(prefix), separators=(",", ":"))) + 1
+        size = named + (len(str(deleted_at[index])) + 1 if deleted_at else 0)
+        # alone in its run, a prefix is named twice (also as the older partition)
+        if size + named > budget:
+            raise GenerationUnavailableError(
+                f"a key prefix of {table_name!r} takes {size + named} bytes, past the {budget}-byte record bound: no "
+                f"epoch record can name it"
+            )
+        if run and used + size > budget:
+            runs.append(PrefixRun(tuple(run), tuple(epochs), used + first if len(run) == 1 else used))
+            run, epochs, used = [], [], 0
+        if not run:
+            first = named
+        run.append(prefix)
+        if deleted_at:
+            epochs.append(deleted_at[index])
+        used += size
+    if run:
+        runs.append(PrefixRun(tuple(run), tuple(epochs), used + first if len(run) == 1 else used))
+    return runs
+
+
 def _within_bound(stored: bytes, table_name: str) -> bytes:
     """``stored``, refused when it is past the record bound.
 
@@ -1441,12 +1516,13 @@ def _within_bound(stored: bytes, table_name: str) -> bytes:
     :ptype table_name: str
     :return: ``stored``
     :rtype: bytes
-    :raises GenerationUnavailableError: when it is past the bound; the caller splits with :func:`changed_row_runs`
+    :raises GenerationUnavailableError: when it is past the bound; the caller splits with :func:`changed_row_runs` (or a
+        whole-table change's prefixes with :func:`changed_prefix_runs`)
     """
     if len(stored) > _EPOCH_CHANGE_MAX_RECORD_BYTES:
         raise GenerationUnavailableError(
             f"an epoch record of {table_name!r} is {len(stored)} bytes, past the {_EPOCH_CHANGE_MAX_RECORD_BYTES}-byte "
-            f"bound: split its rows with changed_row_runs"
+            f"bound: split its rows with changed_row_runs (its prefixes with changed_prefix_runs)"
         )
     return stored
 

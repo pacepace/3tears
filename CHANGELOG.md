@@ -9,6 +9,18 @@ packages (bumped in lock-step).
 This patch line (0.96.x) takes new public API by the project owner's standing decision for the line, which is why the
 API-growth version check is red on it.
 
+### core, epoch: a restore's runs deleted are split across records within the record bound
+
+**Fixed:** after NATS lost the change log over a whole load, the log keeper's restore named a table's every deleted run
+in ONE whole-table record of key prefixes; for `lsf_county_projections` after a 3,734-run load it was 392,639 bytes,
+past the 262,144-byte record bound, so the restore raised on every pass, was never labelled, and every follower stayed
+behind until it restarted. The prefixes are now split, in order, across as many consecutive whole-table records as fit
+the bound, each naming its own prefixes and their delete epochs (`run_deleted_at`, which the restored record now
+carries as a dead writer's record does); one prefix alone past the bound is still refused. The keeper sizes the restore
+by the same runs, so its budget counts every record. **Added:** `threetears.core.collections.epoch_change
+.changed_prefix_runs` and `PrefixRun`, the prefixes' counterpart of `changed_row_runs`. No wire change: a follower
+applies each record's prefixes as it applies a writer's.
+
 ### core: a failed load's readable file is confirmed with the prefixes it cleared
 
 **Fixed:** when a load that replaced a prefix (cleared it, then wrote rows) failed part way and its loading writer was

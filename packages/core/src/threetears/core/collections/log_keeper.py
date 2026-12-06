@@ -113,6 +113,8 @@ from threetears.core.collections.epoch_change import (
     ChangedRow,
     EpochChange,
     EpochWalk,
+    PrefixRun,
+    changed_prefix_runs,
     quiet_pass_interval,
 )
 from threetears.core.collections.quiet_cleanup import held_window_floor
@@ -538,8 +540,12 @@ def _bytes(change: NotedChange) -> int:
     """
     if change.bodies:
         return sum(len(body) for body in change.bodies) + _RECORD_ESTIMATE * len(change.bodies)
-    named = sum(len(name) + len(value) for prefix in change.prefixes for name, value in prefix.items())
-    return _RECORD_ESTIMATE + len(change.table) + named + 64 * len(change.rows)
+    if change.whole_table and change.prefixes:
+        # one record a run of its prefixes, as the restore appends them (changed_prefix_runs): sized by the same
+        # measure, so the part chosen to fit is the one appended
+        runs: list[PrefixRun] = changed_prefix_runs(change.table, change.prefixes, change.prefix_epochs)
+        return sum(_RECORD_ESTIMATE + len(change.table) + run.size for run in runs)
+    return _RECORD_ESTIMATE + len(change.table) + 64 * len(change.rows)
 
 
 class LogKeeper:
@@ -1052,8 +1058,8 @@ class LogKeeper:
 
     async def _size(self, tables: Sequence[RestoredTable], mark: _Mark, read_at: datetime) -> int:
         """the bytes the tables' changes since ``mark``'s X take in the log, by a generous estimate: one record a table
-        changed (or reset) at most, read as the restore reads them (:class:`~threetears.core.collections.table_restore.
-        ChangedTableRecords`), never a version.
+        changed (or reset), and as many as its runs deleted take within the record bound, read as the restore reads
+        them (:class:`~threetears.core.collections.table_restore.ChangedTableRecords`), never a version.
 
         :param tables: the versioned and stamped tables
         :ptype tables: Sequence[RestoredTable]

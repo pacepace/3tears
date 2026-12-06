@@ -63,6 +63,7 @@ from threetears.core.collections.epoch_change import (
     EpochChange,
     EpochQuiet,
     EpochWalk,
+    changed_prefix_runs,
     changed_row_runs,
     check_change_form,
     epoch_change_body,
@@ -990,7 +991,9 @@ def _restored_records(changes: Sequence[NotedChange], database: str | None) -> l
 
     A whole-table record keeps the reach its notes named, as the writer's record named it: a load's key prefixes
     (one prefix also as the older ``partition``), or an operator's reset. Only notes naming no reach come back as the
-    plain whole table.
+    plain whole table. A change's prefixes (a run deleted's with each one's delete epoch, ``run_deleted_at``) are as
+    many consecutive whole-table records as fit them within the record bound (:func:`changed_prefix_runs`), never one
+    past it.
 
     :param changes: what the notes say changed, per table
     :ptype changes: Sequence[NotedChange]
@@ -1001,18 +1004,25 @@ def _restored_records(changes: Sequence[NotedChange], database: str | None) -> l
     """
     records: list[tuple[str, bytes]] = []
     for change in changes:
-        if change.whole_table:
-            prefixes = list(change.prefixes) or None
+        if change.whole_table and change.prefixes:
+            # its prefixes split into records each within the bound, in order (changed_prefix_runs): after a whole
+            # load one record of a table's runs deleted was 392,639 bytes, past the bound, and no restore landed
             bodies = [
                 epoch_change_body(
                     change.table,
                     None,
-                    partition=prefixes[0] if prefixes is not None and len(prefixes) == 1 else None,
-                    prefixes=prefixes,
+                    partition=run.prefixes[0] if len(run.prefixes) == 1 else None,
+                    prefixes=run.prefixes,
                     reason=change.reason,
                     database=database,
                     s_min=change.s_min,
+                    run_deleted_at=run.deleted_at or None,
                 )
+                for run in changed_prefix_runs(change.table, change.prefixes, change.prefix_epochs)
+            ]
+        elif change.whole_table:
+            bodies = [
+                epoch_change_body(change.table, None, reason=change.reason, database=database, s_min=change.s_min)
             ]
         elif change.rows:
             bodies = [

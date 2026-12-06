@@ -509,10 +509,13 @@ class ChangedTableRecords:
 
     Why: naming every version's key put 37.09 MiB
     of a 64 MiB log back at real size (420 records; ``lsf_projections`` alone 26.5 MiB) and the log later filled and
-    froze a load. One record a table bounds the restore's share by the number of tables, never by rows changed.
+    froze a load. One keys-unknown record a table bounds that share by the number of tables, never by rows changed.
 
     Per table, in this order: its NEWEST reset since X (the whole table, a reset), its runs deleted since then (their
-    prefixes, a reach no key list names), then, when anything was written since then, one record of keys unknown under
+    prefixes, a reach no key list names, as many consecutive records as fit them within the record bound:
+    :func:`~threetears.core.collections.epoch_change.changed_prefix_runs`; their share is bounded by the prefixes of
+    the runs deleted since X, never by rows changed. Why: after a whole load of 3,734 runs one record of
+    ``lsf_county_projections``'s was 392,639 bytes, past the 262,144-byte bound, and no restore landed), then, when anything was written since then, one record of keys unknown under
     the table's tenant whose ``noted_between`` brackets it: from the instant of X (or of that reset) to the restore's
     read time. A follower resolves the keys from the table's own epoch range (``epoch_keys_page``). No ``scopes``, no
     file, no row key. Whether anything was written is read, never counted: a versioned table's changed scopes from its
