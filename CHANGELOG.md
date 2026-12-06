@@ -9,6 +9,16 @@ packages (bumped in lock-step).
 This patch line (0.96.x) takes new public API by the project owner's standing decision for the line, which is why the
 API-growth version check is red on it.
 
+### core: the copy's apply logs its writes per table, its let-go's too
+
+**Added:** the shared copy's `copy applied a change` line carries `written_by_table` (each table written: `bytes`,
+`rows_written`, `parts`, `rows_carried`, the rows copied only because their part was rewritten) and `held_bytes` (the
+let-go keys held for the job after); the derived-pages line carries the derived tables' `written_by_table`; a new line,
+`a change's let-go written`, gives the let-go version's `written_bytes`, `parts`, `rows_lost` and `written_by_table`.
+**Why:** a reports load (2026-12-06) wrote ~27 GiB into a 3.9 GiB copy and the line said one total, so no log could say
+which tables or which cause wrote the bytes. Counts only, from Arrow row counts in the apply worker; nothing written
+changes. No API or wire change.
+
 ### core: the copy's apply worker holds a rewritten part once, mapped, not twice
 
 **Fixed:** a change to the shared copy kept every part it rewrote as the apply worker's privately built rows until the

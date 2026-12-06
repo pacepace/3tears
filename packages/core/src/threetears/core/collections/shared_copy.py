@@ -928,6 +928,10 @@ class _Outcome:
     resorted: int = 0
     #: part files of a full this job took as the parts they are written as (:meth:`_Result.adopt`)
     adopted: int = 0
+    #: each table written: (table, bytes, rows written, parts, rows carried) (:meth:`_Result.figures`)
+    tables: tuple[tuple[str, int, int, int, int], ...] = ()
+    #: the bytes of let-go rows held in the result for the job after (:meth:`_Result.hold`), within ``written_bytes``
+    held_bytes: int = 0
 
 
 @dataclass(frozen=True, slots=True)
@@ -1931,6 +1935,38 @@ class _Result:
     resorted: int = 0
     #: part files of a full taken as the parts they are written as (:meth:`adopt`)
     adopted: int = 0
+    #: each table's [bytes, rows, parts] written and rows brought (:meth:`bring`): keyed by table, never a row or key
+    by_table: dict[str, list[int]] = field(default_factory=dict)
+    #: the bytes of the rows held that are no part (:meth:`hold`), within ``written_bytes``
+    held_bytes: int = 0
+
+    def bring(self, table: str, rows: int) -> None:
+        """count rows the job brought to ``table`` (a change's, a full's): the rest of its rows written are carried,
+        held rows copied as their part was rewritten.
+
+        WHY (reports, 2026-12-06): a load wrote ~27 GiB into a 3.9 GiB copy and its log said one total; per table,
+        brought against carried, says which tables and which cause wrote the bytes."""
+        self.by_table.setdefault(table, [0, 0, 0, 0])[3] += rows
+
+    def counts(self) -> Mapping[str, tuple[int, ...]]:
+        """each table's counts so far, for :meth:`figures` ``since``."""
+        return frozen((table, tuple(counted)) for table, counted in self.by_table.items())
+
+    def figures(self, since: Mapping[str, tuple[int, ...]] = EMPTY) -> tuple[tuple[str, int, int, int, int], ...]:
+        """each table written (since ``counts``): its bytes, rows written, parts written and rows carried."""
+        out: list[tuple[str, int, int, int, int]] = []
+        for table in sorted(self.by_table):
+            was = since.get(table, (0, 0, 0, 0))
+            wrote, rows, parts, brought = (now - then for now, then in zip(self.by_table[table], was, strict=True))
+            if parts:
+                out.append((table, wrote, rows, parts, max(rows - brought, 0)))
+        return tuple(out)
+
+    def _count(self, table: str, wrote: int, rows: int) -> None:
+        counted = self.by_table.setdefault(table, [0, 0, 0, 0])
+        counted[0] += wrote
+        counted[1] += rows
+        counted[2] += 1
 
     def adopt(self, table: str, part: str, file: str, body: pa.Buffer, digest: bytes) -> pa.Table:
         """take a full's part file, written as the store holds ``part``, as that part: its IPC bytes copied into the
@@ -1964,6 +2000,8 @@ class _Result:
         self.parts.append((table, part, name))
         self.adopted += 1
         mapped: pa.Table = step.mapped(name)
+        self._count(table, wrote, mapped.num_rows)
+        self.bring(table, mapped.num_rows)
         return mapped
 
     def write(self, table: str, part: str, rows: pa.Table) -> pa.Table:
@@ -1986,6 +2024,7 @@ class _Result:
         wrote = self.step({name: stamped(rows.combine_chunks(), None if held is None else held.path)})
         self.written_bytes += wrote
         self.sizes[(table, part)] = wrote
+        self._count(table, wrote, rows.num_rows)
         self.parts.append((table, part, name))
         if isinstance(self.step, WriteStep):
             # the part as the hooks see it: mapped, so a whole change's parts are never all held privately at once
@@ -2008,7 +2047,9 @@ class _Result:
         name in the result."""
         name = f"g{self.held}"
         self.held += 1
-        self.written_bytes += self.step({name: rows.combine_chunks()})
+        wrote = self.step({name: rows.combine_chunks()})
+        self.held_bytes += wrote
+        self.written_bytes += wrote
         return name
 
 
@@ -2071,6 +2112,7 @@ def _apply_table(
     locator = _locator_of(files, table, locators)
     named = change.named if change.named.num_rows else None
     written = change.rows if change.rows.num_rows else None
+    result.bring(table, change.rows.num_rows)
     after: dict[str, pa.Table] = {}
     gone: list[pa.Table] = []
     touched = _touched(rule, change.rows, named, locator)
@@ -2992,6 +3034,7 @@ def _loaded_as_is(
         rows = _in_columns(
             _part_read(scanned_part.file, scanned_part.rows, scanned_part.body, scanned_part.ranges), schema
         )
+        result.bring(table, rows.num_rows)
         if rows.num_rows > 1 and not _ascending(rows, key):
             if scanned_part.ordered:
                 raise ValueError(
@@ -3546,7 +3589,13 @@ def _let_go_job(context: JobContext, plan: _LetGoPlan) -> _Outcome:
         due = _pack_due(tables, files, result)
     parts, _ = _settled_parts(files, (), result.parts)
     return _Outcome(
-        parts=parts, rows=0, written_bytes=result.written_bytes, worker=os.getpid(), pack_due=due, lost=lost
+        parts=parts,
+        rows=0,
+        written_bytes=result.written_bytes,
+        worker=os.getpid(),
+        pack_due=due,
+        lost=lost,
+        tables=result.figures(),
     )
 
 
@@ -3652,6 +3701,33 @@ def _place_of(placed: tuple[int, str, str, pa.Table]) -> int:
     return placed[0]
 
 
+def _by_table(figures: Sequence[tuple[str, int, int, int, int]]) -> dict[str, dict[str, int]]:
+    """a job's per-table figures (:meth:`_Result.figures`) as a log field: a table, a few dozen at most."""
+    return {
+        table: {"bytes": wrote, "rows_written": rows, "parts": parts, "rows_carried": carried}
+        for table, wrote, rows, parts, carried in figures
+    }
+
+
+def _log_let_go(version: str, outcome: _Outcome) -> None:
+    """a change's let-go job's writes (published as the version after ``version``), per table.
+
+    WHY (reports, 2026-12-06): a let-go rewrites each part its rows sit in, every other row of it carried; the change's
+    line timed it and no line said what it wrote."""
+    log.info(
+        "a change's let-go written",
+        extra={
+            "extra_data": {
+                "after_version": version,
+                "written_bytes": outcome.written_bytes,
+                "parts": len(outcome.parts),
+                "rows_lost": dict(outcome.lost),
+                "written_by_table": _by_table(outcome.tables),
+            }
+        },
+    )
+
+
 def apply_job(context: JobContext, plan: ApplyPlan) -> _Outcome:
     """a change applied in the apply worker (:class:`SharedCopyBackend`): its pages mapped from the hand-off, the
     version it applies to mapped, and each part it rewrites written into the job's result, then the hooks' derived
@@ -3694,6 +3770,7 @@ def apply_job(context: JobContext, plan: ApplyPlan) -> _Outcome:
             began = time.monotonic()
             derived = _derived(plan.hooks.derive(applied))
             hooked = time.monotonic()
+            ahead = result.counts()  # the change's own writes, taken off the derived pages' figures
             pages_derived = [(p.kind, p.table, p.rows) for p in derived.pages if p.table not in settled]
             replaced = frozenset(derived.whole) - frozenset(settled)
             if pages_derived or replaced:
@@ -3721,6 +3798,7 @@ def apply_job(context: JobContext, plan: ApplyPlan) -> _Outcome:
                         "pages": len(pages_derived),
                         "page_rows": sum(page.num_rows for _kind, _table, page in pages_derived),
                         "replaced": sorted(replaced),
+                        "written_by_table": _by_table(result.figures(ahead)),
                     }
                 },
             )
@@ -3736,6 +3814,8 @@ def apply_job(context: JobContext, plan: ApplyPlan) -> _Outcome:
         let_go=let_go,
         resorted=result.resorted,
         adopted=result.adopted,
+        tables=result.figures(),
+        held_bytes=result.held_bytes,
     )
 
 
@@ -4734,6 +4814,9 @@ class SharedCopyBackend:
                     "parts_adopted": outcome.adopted,
                     "parts_written": len(outcome.parts) + len(outcome.staged),
                     "written_bytes": outcome.written_bytes + landed_bytes,
+                    # the job's own writes (no landed bytes): with held_bytes they sum to its written bytes
+                    "written_by_table": _by_table(outcome.tables),
+                    "held_bytes": outcome.held_bytes,
                     "files": files,
                     # states a whole change landed a publish each before this one (_land_by_state)
                     "states_landed": sum(len(parts) for _, parts in landed),
@@ -4920,6 +5003,7 @@ class SharedCopyBackend:
             )
             return None, False
         outcome: _Outcome = done.value
+        _log_let_go(version, outcome)
         published: str | None = None
         over = False
         try:
