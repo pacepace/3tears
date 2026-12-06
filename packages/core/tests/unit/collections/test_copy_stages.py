@@ -27,6 +27,7 @@ import math
 import os
 import sys
 import threading
+import time
 import weakref
 from collections.abc import Callable, Iterator, Sequence
 from contextlib import contextmanager
@@ -45,7 +46,12 @@ from threetears.core.cache.duckdb_binds import run_bound  # noqa: E402
 from threetears.core.collections import CollectionRegistry  # noqa: E402
 from threetears.core.collections.complete_copy import Unsettled  # noqa: E402
 from threetears.core.collections.copy_checkpoint import CopyCheckpoints  # noqa: E402
-from threetears.core.collections.copy_follower import CopyFollower, FollowedTable, is_reload_stage  # noqa: E402
+from threetears.core.collections.copy_follower import (  # noqa: E402
+    CopyFollower,
+    FollowedTable,
+    is_reload_stage,
+    record_window,
+)
 from threetears.core.collections.copy_reads import QueriedReads  # noqa: E402
 from threetears.core.collections.epoch_change import ChangedRow, EpochChange, EpochWalk, walk_by_count  # noqa: E402
 from threetears.core.collections.schema_backed import BIGINT_TYPE, STRING_TYPE, Column  # noqa: E402
@@ -1169,3 +1175,47 @@ async def test_a_replica_started_from_the_first_checkpoint_after_a_whole_read_ho
     assert await replica.start()  # wholly from the checkpoint: no whole settle, nothing derived again
     assert await replica.catch_up()
     assert second.rows(copy_hooks.VOTE_TOTALS) == held
+
+
+async def test_the_record_window_never_goes_down_and_a_quiet_tables_record_keeps_its_buckets(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Flips if the record window (``copy_follower.record_window``) goes down when an older change applies after a
+    newer one (its trim then staged from the older epoch's floor), a staged trim lets a bucket go that is not wholly
+    below the floor's minute, or a quiet table's record loses a bucket while a clock runs a year ahead: the window is
+    the table's own newest applied epoch, never a clock (owner's ruling, 2026-12-05)."""
+    l3, log, lock, objects, pointers = _L3(), _Log(), _Seqlock(), _Objects(), _Pointers()
+    l3.put([("VA", i, 1) for i in range(3)])
+    log.commit(None)
+    shared = await SharedCopy([_FOLLOWED], records=(_TABLE,)).started()
+    shared, follower = await _replica(l3, log, lock, objects, pointers, "a", shared=shared)
+    assert not await follower.start()
+    assert await follower.catch_up()
+    copy = shared.copy
+    record = copy.backend.record_table(_TABLE)
+    base = 29_480_000
+    for minute in range(base + 1, base + 23):
+        await copy.backend.apply([ChangePage(ROWS, record, _record_entries(shared, minute, [("VA", minute, 2)]))])
+    held = _record_parts(shared, record)
+    newer, older = _minute_stamp(base + 22, 5), _minute_stamp(base + 5, 5)
+    rows = f"{STAGE_PREFIX}{_TABLE}__rows"
+    window: int | None = None
+    for at, newest in enumerate((newer, older)):
+        window, minute = record_window(window, None, newest)
+        assert (window, minute) == (newer, base + 2)
+        await _staged(shared, copy.stage_rows, rows, _TABLE, _rows(("VA", 1, 50 + at)), _KEY)
+        await _staged(shared, copy.stage_record_trim, rows, _TABLE, minute)
+        await copy.apply_staged([StagedChange(table=_TABLE, key=_KEY, rows=rows)])
+    # a stage of two passes names the higher of its own and the table's
+    assert record_window(older, newer, older) == (newer, base + 2)
+    # the newer change let minute 1 go (wholly below its floor, minute 2); the older one's trim was the newer's floor
+    trimmed = {part: inode for part, inode in held.items() if part != str(base + 1)}
+    assert _record_parts(shared, record) == trimmed
+    # a quiet table: a clock a year ahead, passes with nothing heard, and the record keeps every bucket it held
+    ahead = 365 * 24 * 3600.0
+    real = time.time
+    monkeypatch.setattr(time, "time", lambda: real() + ahead)
+    for _ in range(3):
+        await follower.catch_up()
+    assert _record_parts(shared, record) == trimmed
+    assert follower.newest_applied(_TABLE) is None

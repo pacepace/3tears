@@ -103,7 +103,7 @@ from itertools import chain
 from operator import attrgetter
 from datetime import UTC, datetime
 from decimal import Decimal
-from collections.abc import AsyncIterator, Awaitable, Callable, Iterable, Mapping, Sequence
+from collections.abc import AsyncIterator, Awaitable, Callable, Collection, Iterable, Mapping, Sequence
 from collections.abc import Set as AbstractSet
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, field, replace
@@ -187,6 +187,7 @@ from threetears.core.collections.delta_files import (
     read_delta_file_keys,
 )
 from threetears.core.frozen_state import frozen, with_chunk, with_entries, with_entry, without_entries, without_entry
+from threetears.core.ddl.row_epoch import cleanup_floor, epoch_wall_ms
 from threetears.core.collections.epoch_change import (
     EVERY_STATE,
     RECORD_DROPPED,
@@ -672,6 +673,9 @@ async def require_generation_by_epoch(l3: Any) -> None:
 #: the column of a batch of keys heard naming the epoch each key was heard at (null: heard with none)
 _EPOCH: Final = "__epoch"
 
+#: the wall milliseconds a minute bucket of a record of recent deletes spans (``copy_key_work.RECORD_BUCKET``)
+_MINUTE_MS: Final = 60_000
+
 #: the column of a batch of staged keys naming the scope of a row of each (null: a table of no scope)
 _SCOPE: Final = "__scope"
 
@@ -927,6 +931,26 @@ class _Take:
     later: bool = False
 
 
+def record_window(held: int | None, staged: int | None, newest: int) -> tuple[int, int]:
+    """a record of recent deletes' window moved by a change naming ``newest`` (its highest row epoch): the table's
+    newest applied epoch after it, the highest of ``held`` (the table's), ``staged`` (an earlier pass of the same
+    stage's) and ``newest``, never lowered; and the minute its trim lets every bucket wholly below go, the wall minute
+    of ``cleanup_floor`` of that epoch. Plain arithmetic on its arguments: no clock is read (owner's ruling,
+    2026-12-05: the window moves only when the table applies a change).
+
+    :param held: the table's newest applied epoch; None for none yet
+    :ptype held: int | None
+    :param staged: the newest epoch its stage already names; None for none
+    :ptype staged: int | None
+    :param newest: the change's highest row epoch
+    :ptype newest: int
+    :return: the newest applied epoch with the change, and the trim's minute
+    :rtype: tuple[int, int]
+    """
+    moved = max((newest, *(epoch for epoch in (held, staged) if epoch is not None)))
+    return moved, epoch_wall_ms(cleanup_floor(moved)) // _MINUTE_MS
+
+
 def _scope_at(table: FollowedTable) -> tuple[str, int] | None:
     """a table's scope prefix and the key column naming its scope, when its key names it (:func:`taken_of`).
 
@@ -1140,6 +1164,11 @@ class _StagesRecords(Protocol):
         """add ``table``'s record rows to ``stage`` (a stage of ``table``), after its pages; the rows staged."""
         ...
 
+    def stage_record_trim(self, stage: str, table: str, minute: int) -> None:
+        """add to ``stage`` the trim of ``table``'s record: its buckets wholly below ``minute`` let go whole in the
+        same change."""
+        ...
+
 
 @dataclass(frozen=True, slots=True)
 class _FromFiles:
@@ -1157,6 +1186,8 @@ class _FromFiles:
         page too (:class:`_StagesCopyDrops`); None for none
     :ivar record: the rows of the table's record of recent deletes the merge built (:class:`_StagesRecords`); None
         for none
+    :ivar newest: the highest row epoch the pass's change records name (their ``s_max``), one a commit: what moves the
+        record's window (:attr:`_TableState.newest_applied`); None when none names one
     """
 
     rows: Any
@@ -1167,6 +1198,7 @@ class _FromFiles:
     as_is: tuple[tuple[str, tuple[int, int, int, int, int, bytes] | None, int], ...] = ()
     dropped: Any = None
     record: Any = None
+    newest: int | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -2098,6 +2130,11 @@ class _TableState:
     parked: Any = None
     emptied: str | None = None
     listed: Mapping[str, tuple[str, bool]] = field(default_factory=frozen)
+    #: for a table the copy keeps a record of recent deletes of: the highest row epoch a change applied to it named
+    #: (its records' ``s_max``), never lowered. The record's window is ``cleanup_floor`` of it, so the window moves only
+    #: when the table applies a change, and a quiet table keeps its record (owner's ruling, 2026-12-05): no clock is
+    #: read, no timer runs. None until a change names one
+    newest_applied: int | None = None
 
     @property
     def waiting(self) -> bool:
@@ -2648,6 +2685,9 @@ class CopyFollower:
         #: keys are staged onto nothing (never the copy's old rows), and a forgotten stage puts the reset back due
         #: (:attr:`_TableState.emptied`), never a whole read
         self._staged_emptied: Mapping[str, str] = frozen()
+        #: for a table whose record of recent deletes its stage trims, the highest row epoch the stage's changes name:
+        #: its :attr:`_TableState.newest_applied` once the change applies, dropped with a forgotten stage
+        self._staged_newest: Mapping[str, int] = frozen()
         #: each table's working state (:class:`_TableState`): its keys and partitions heard, its whole read due, its
         #: prefixes cleared, what it waits for, and the scopes its staged whole read left out; replaced whole, one
         #: record a table, in one assignment (:meth:`_put`)
@@ -5848,6 +5888,7 @@ class CopyFollower:
             self._stamp(mark, label, self._current_marks)
             # why each table read whole was: the situation a checkpoint writing it whole again is in
             whole_whys = {name: why for name, why in self._staged_whole.items() if name in touched}
+            self._newest_applied(touched)
             self._staged = frozen()
             self._staged_heard = frozen()
             self._staged_scope_rows = frozen()
@@ -7132,6 +7173,7 @@ class CopyFollower:
                 state = replace(state, whole=why if state.whole is None else state.whole, whole_left_out=frozen())
             self._put(name, state)
             self._staged_heard = without_entry(self._staged_heard, name)
+            self._staged_newest = without_entry(self._staged_newest, name)
             self._partitions_staged = without_entry(self._partitions_staged, name)
             self._staged_whole = without_entry(self._staged_whole, name)
             self._staged_emptied = without_entry(self._staged_emptied, name)
@@ -7556,9 +7598,69 @@ class CopyFollower:
             backend = self._backend
             assert isinstance(backend, _StagesRecords)  # noqa: S101 -- the merge builds a record only for such a backend
             await asyncio.to_thread(backend.stage_record, rows_stage, table.name, from_files.record)
+        if from_files is not None and from_files.newest is not None and (staged.any() or from_files.as_is):
+            await self._stage_trim(table, rows_stage, from_files.newest)
         if fallbacks:
             self._fell_back(table, fallbacks)
         return await self._staged_now(table, take, staged, left_out, row_scopes)
+
+    async def _stage_trim(self, table: FollowedTable, rows_stage: str, newest: int) -> None:
+        """move ``table``'s record window to ``newest`` (the pass's highest row epoch) and stage its trim in the same
+        change: every minute bucket of the record wholly below ``cleanup_floor`` of the newest epoch applied is let go
+        whole by the apply (``copy_stages.SharedCopyStages.stage_record_trim``). A table the copy keeps no record of is
+        staged nothing.
+
+        **Why no clock** (owner's ruling, 2026-12-05): the window is the table's own newest applied epoch, never lowered
+        (an older change applied after a newer one leaves it), so it moves only when the table applies a change, and a
+        quiet table keeps its record until its next change. The floor is quiet cleanup's (``cleanup_floor``, 20
+        minutes behind): an entry below it reaches no row a late file could still bring back. The epoch becomes the
+        table's once the change applies (:meth:`_newest_applied`); a forgotten stage drops it.
+
+        :param table: the table
+        :ptype table: FollowedTable
+        :param rows_stage: the rows' stage
+        :ptype rows_stage: str
+        :param newest: the highest row epoch the pass's change records name
+        :ptype newest: int
+        :return: nothing
+        :rtype: None
+        """
+        backend = self._backend
+        if not isinstance(backend, _StagesRecords) or backend.record_spec(table.name) is None:
+            return
+        name = table.name
+        moved, minute = record_window(self._states[name].newest_applied, self._staged_newest.get(name), newest)
+        self._staged_newest = with_entry(self._staged_newest, name, moved)
+        await asyncio.to_thread(backend.stage_record_trim, rows_stage, name, minute)
+
+    def newest_applied(self, table: str) -> int | None:
+        """the highest row epoch a change applied to ``table`` named (:attr:`_TableState.newest_applied`): what its
+        record of recent deletes' window is behind; None until a change names one.
+
+        :param table: the table
+        :ptype table: str
+        :return: the epoch, or None
+        :rtype: int | None
+        :raises KeyError: for a table the follower does not follow
+        """
+        return self._states[table].newest_applied
+
+    def _newest_applied(self, applied: Collection[str]) -> None:
+        """each applied table's staged newest epoch (:meth:`_stage_trim`) made its own: the higher of it and the one
+        held, never lowered. A table held aside from this change keeps its staged one for the change that applies it.
+
+        :param applied: the tables the change applied
+        :ptype applied: Collection[str]
+        :return: nothing
+        :rtype: None
+        """
+        done = [name for name in self._staged_newest if name in applied]
+        for name in done:
+            state = self._states[name]
+            staged = self._staged_newest[name]
+            held = state.newest_applied
+            self._put(name, replace(state, newest_applied=staged if held is None else max(held, staged)))
+        self._staged_newest = without_entries(self._staged_newest, done)
 
     async def _stage_drops(self, table: FollowedTable, rows_stage: str, chunk: Any, flags: Any) -> None:
         """the page's keys a writer's copy-only drop removed (``flags``, the merge's ``HeldDeltaRows.dropped``),
@@ -7967,6 +8069,11 @@ class CopyFollower:
             else:
                 named[epoch] = record.delta_file
         root = delta_files_root()
+        # the highest row epoch the pass's commits stamped, one a commit (never one a key): the record's window
+        # (:meth:`_stage_trim`). An epoch a catch-up took from the durable list has no record read, so names none
+        newest = max(
+            (record.s_max for record in records if record is not None and record.s_max is not None), default=None
+        )
         # the files applied as they are, and the keys they hold: no held row read for them, and no merge
         flags, as_is = await self._as_is(table, take, plan, named, whys, root)
         if flags is not None and bool(flags.all()):
@@ -7978,6 +8085,7 @@ class CopyFollower:
                 fallbacks=frozen(),
                 applied=sum(rows for _, _, rows in as_is),
                 as_is=as_is,
+                newest=newest,
             )
         # the copy's rows of every other key (a local read, IO): a key read from L3 instead is held and left out at
         # the end
@@ -8028,6 +8136,7 @@ class CopyFollower:
             as_is=as_is,
             dropped=dropped if dropped is not None and dropped.any() else None,
             record=kept,
+            newest=newest,
         )
 
     async def _as_is(
