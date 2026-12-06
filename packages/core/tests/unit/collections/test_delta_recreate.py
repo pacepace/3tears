@@ -39,6 +39,7 @@ from sqlalchemy import BigInteger, Column as SaColumn, DateTime, MetaData, Strin
 pa = pytest.importorskip("pyarrow")
 duckdb = pytest.importorskip("duckdb")
 pa_ipc = pytest.importorskip("pyarrow.ipc")
+np = pytest.importorskip("numpy")
 
 from nats.errors import NoRespondersError  # noqa: E402
 from prometheus_client import REGISTRY  # noqa: E402
@@ -1841,7 +1842,9 @@ async def test_a_failed_loads_copy_only_drop_is_not_read_from_l3_nor_confirmed_a
     world = _world()
     await _warmed(world)
     name, epoch = _failed_load(world, _volume, landed=5, lost="kept", drops=[{"state": "IL", "geo_id": 102}])
-    assert len(delta_files.read_delta_file_keys(_volume / name, table=_RESULTS).prefixes) == 2, "the drop is in the file"
+    assert len(delta_files.read_delta_file_keys(_volume / name, table=_RESULTS).prefixes) == 2, (
+        "the drop is in the file"
+    )
     writer_l3 = _RowsL3(world.db)
     recreator = DeltaRecreator(_tables(), writer_l3, world.log, recovery=world.recovery, page_size=1_000)
 
@@ -1924,6 +1927,103 @@ async def test_a_resets_lost_file_is_never_rebuilt_without_its_clear(_volume: Pa
     if outcome == "recreated":
         rebuilt = read_delta_file(_volume / name, table=_RESULTS)
         assert {} in [dict(prefix) for prefix in rebuilt.prefixes], f"rebuilt with clears {rebuilt.prefixes}"
+
+
+def _lost_reset(volume: Path, log: _Log, rows: Sequence[dict[str, Any]], **fields: Any) -> tuple[str, str]:
+    """a reset's commit as ``reset_table`` leaves it: its file (the clear, then the rows the transaction wrote after
+    it) and its record (whole table, reason reset, naming the file and no rows), the file then lost."""
+    delta = TableDelta(name=_RESULTS, types=_TYPES, key=_KEY)
+    delta.clears_table()
+    delta.rows(list(rows), list(_NAMES))
+    name = write_delta_file(volume, delta, "reset")
+    log.counts[_RESULTS] += 1
+    epoch = f"{_RESULTS}-inc:{log.counts[_RESULTS]}"
+    log.records[(_RESULTS, epoch)] = EpochChange(
+        table=_RESULTS, token=epoch, whole_table=True, reason="reset", delta_file=name, part=(0, 1), **fields
+    )
+    (volume / name).unlink()
+    return name, epoch
+
+
+async def test_a_resets_lost_file_is_rebuilt_as_its_clear_and_its_commits_own_rows_read_by_its_bracket(
+    _volume: Path,
+) -> None:
+    """Flips if a reset's lost file is rebuilt without the clear, without a row its own commit wrote after the clear
+    (the red test's ``VA,1,11`` among them), or by reading more of the table than the commit's rows: the rows are read
+    back by the commit's bracket ``[s_min, s_max]`` (one range no wider than its milliseconds), then by key, never the
+    table's other rows. A record built before any reset stamp (the only kind today) is the one rebuilt here, from its
+    ``s_min``."""
+    db, log, recovery = _Db(), _Log(), _Recovery()
+    older = [_row("IL", geo, geo) for geo in range(1, 41)]
+    commit = [_row("VA", 1, 11), _row("VA", 2, 12)]
+    db.insert(_RESULTS, [*older, *commit])
+    stamped = {("VA", 1): _S_MIN + 2, ("VA", 2): _S_MIN + 5}
+    stamped |= {("IL", geo): _S_MIN - (3 << 15) for geo in range(1, 41)}
+    bracket = _Bracket(stamped)
+    writer_l3 = _L3(db)
+    recreator = DeltaRecreator(_tables(), writer_l3, log, recovery=recovery, page_size=50, notes=bracket)
+    name, epoch = _lost_reset(_volume, log, commit, s_min=_S_MIN, s_max=_S_MAX)
+    read_before = _counted("delta_file_recreate_keys_read_total", {"table": _RESULTS})
+
+    assert await recreator.recreate(_RESULTS, name, epoch) == "recreated"
+
+    rebuilt = read_delta_file(_volume / name, table=_RESULTS)
+    assert [dict(prefix) for prefix in rebuilt.prefixes] == [{}], "the whole table's clear, alone"
+    assert sorted(
+        (change.row["state"], change.row["geo_id"], change.row["votes"], change.deleted) for change in rebuilt.changes
+    ) == [("VA", 1, 11, False), ("VA", 2, 12, False)]
+    assert _counted("delta_file_recreate_keys_read_total", {"table": _RESULTS}) - read_before == 2, (
+        "the commit's two rows read by key, none of the table's 40 others"
+    )
+    [asked] = bracket.asked
+    floor, ceiling = epoch_range(asked)
+    assert floor <= _S_MIN and _S_MAX <= ceiling and ceiling - floor < 1 << 15, (floor, ceiling)
+    assert delta_files.read_delta_key_rows(_volume / name, state_column="state").recreated
+    assert recovery.handed == []
+
+
+async def test_a_resets_lost_file_whose_record_names_no_bracket_is_never_rebuilt_as_the_clear_alone(
+    _volume: Path,
+) -> None:
+    """Flips if a reset's lost file whose record names no bracket (a broker built before ``s_max``) is rebuilt as the
+    clear alone: its commit's rows (``VA,1,11``) exist only in the lost file and in L3, so every copy applying a bare
+    clear would lose them. A copy's ask hands the table to decision 28's recovery; a reader's named ask is answered
+    ``no_bracket`` and starts none; nothing is written either way."""
+    db, log, recovery = _Db(), _Log(), _Recovery()
+    db.insert(_RESULTS, [_row("VA", 1, 11)])
+    writer_l3 = _L3(db)
+    bracket = _Bracket({("VA", 1): _S_MIN + 2})
+    recreator = DeltaRecreator(_tables(), writer_l3, log, recovery=recovery, page_size=50, notes=bracket)
+    name, epoch = _lost_reset(_volume, log, [_row("VA", 1, 11)], s_min=_S_MIN)
+
+    assert await recreator.recreate_named(_RESULTS, name, epoch) == "no_bracket"
+    assert recovery.handed == [] and not (_volume / name).exists()
+    assert await recreator.recreate(_RESULTS, name, epoch) == "recovering"
+    assert recovery.handed == [(_RESULTS, epoch, name)] and not (_volume / name).exists()
+    assert writer_l3.statements == 0 and bracket.asked == [], "nothing read from L3 for a bare guess"
+
+
+async def test_a_rebuilt_reset_file_applied_drops_the_held_rows_and_lands_its_commits_rows(_volume: Path) -> None:
+    """Flips if a copy applying a reset's rebuilt file (the Arrow apply, ``HeldDeltaRows``) keeps a row it held from
+    before the reset, or lacks a row the reset's own commit wrote: the clear first, then the commit's rows."""
+    db, log = _Db(), _Log()
+    commit = [_row("VA", 1, 11), _row("VA", 2, 12)]
+    db.insert(_RESULTS, commit)
+    bracket = _Bracket({("VA", 1): _S_MIN + 2, ("VA", 2): _S_MIN + 5})
+    recreator = DeltaRecreator(_tables(), _L3(db), log, recovery=_Recovery(), page_size=50, notes=bracket)
+    name, epoch = _lost_reset(_volume, log, commit, s_min=_S_MIN, s_max=_S_MAX)
+    assert await recreator.recreate(_RESULTS, name, epoch) == "recreated"
+
+    keys = [("VA", "1"), ("VA", "2"), ("IL", "3")]
+    held = delta_files.HeldDeltaRows(_KEY, keys, _TYPES)
+    before = [_row("VA", 1, 1, "old"), _row("IL", 3, 3, "old")]
+    held.hold(pa.Table.from_pylist(before, schema=pa.schema(list(_TYPES.items()))))
+    held.apply(delta_files.read_delta_table(_volume / name, table=_RESULTS), np.arange(len(keys), dtype=np.int64))
+    table, _ = held.rows()
+    assert sorted((row["state"], row["geo_id"], row["votes"]) for row in table.to_pylist()) == [
+        ("VA", 1, 11),
+        ("VA", 2, 12),
+    ]
 
 
 async def test_a_recreation_failing_after_every_copy_gave_up_is_retrieved_and_logged(

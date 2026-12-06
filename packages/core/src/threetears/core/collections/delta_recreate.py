@@ -270,6 +270,40 @@ _TIMEOUT: Final = timedelta(seconds=60)
 _RUN_WINDOW: Final = 64
 
 
+#: :meth:`DeltaRecreator._commit_reach`'s word for a record naming neither its keys nor a bracket
+_NO_BRACKET: Final = "no_bracket"
+
+
+@dataclass(frozen=True, slots=True)
+class _CommitReach:
+    """what a commit's file is rebuilt from, by its record alone (:meth:`DeltaRecreator._commit_reach`).
+
+    :ivar prefixes: the prefixes it cleared, a reset's empty one first
+    :ivar keys: its keys, text key columns named as the key's
+    :ivar bracket: the keys were read from L3 by the commit's bracket, not named by its records
+    :ivar partial: the bracket may lack a key the commit wrote (quiet-time cleanup's floor above its ``s_min``)
+    """
+
+    prefixes: tuple[dict[str, str], ...]
+    keys: Any
+    bracket: bool
+    partial: bool
+
+
+def _reach_prefixes(record: EpochChange) -> tuple[dict[str, str], ...]:
+    """the prefixes a record's file cleared: those it names, a reset's whole-table clear (the empty prefix) first.
+
+    :param record: the record
+    :ptype record: EpochChange
+    :return: the prefixes
+    :rtype: tuple[dict[str, str], ...]
+    """
+    prefixes = [dict(prefix) for prefix in record.prefixes or ()]
+    if record.whole_table and record.reason == RESET_REASON and {} not in prefixes:
+        prefixes.insert(0, {})
+    return tuple(prefixes)
+
+
 @dataclass(frozen=True, slots=True)
 class _Run:
     """every record of one commit naming one file, oldest first (:meth:`DeltaRecreator._run_of`).
@@ -950,6 +984,9 @@ class DeltaRecreator:
                 return RecreateOutcome.PRESENT
             # it reads, and holds no change of a key its record names: a copy cannot apply that key from it
             why = f"key_not_in_file: {lacking} of the record's keys"
+        if record.whole_table and record.reason == RESET_REASON:
+            # its clear and its rows are named by no record: rebuilt from the reset's bracket (_reset_lost)
+            return await self._reset_lost(table, request, root, record, why)
         if run.keys_unknown:
             return await self._recover(table, request, why)
         delta, keys = await self._delta_from_l3(table, run.rows, run.prefixes, run.copy_prefixes)
@@ -1547,41 +1584,28 @@ class DeltaRecreator:
             keys = pa.table({column: pa.array([], pa.string()) for column in table.key})
             prefixes: list[dict[str, str]] = [{}]
         else:
-            prefixes = [dict(prefix) for prefix in record.prefixes or ()]
-            if record.whole_table and record.reason == RESET_REASON and {} not in prefixes:
-                prefixes.insert(0, {})
-            if record.rows:
-                # every record of the change naming the file (a change too large for one is several): its keys, exact
-                run = await self._run_of(table.name, record)
-                if not run.bounded:
-                    log.info(
-                        "an owed file's change has records not appended yet: it is written once every part is held",
-                        extra={"extra_data": {"table": table.name, "epoch": record.token, "file": file}},
-                    )
-                    return RecreateOutcome.PENDING
-                keys = _record_keys(run.rows, table.key)
-            elif record.s_min is not None and record.s_max is not None:
-                if self._notes is None:
+            reach = await self._commit_reach(table, record)
+            if isinstance(reach, RecreateOutcome):
+                return reach  # pending: a part of the change not appended yet
+            if isinstance(reach, str):
+                if reach != _NO_BRACKET:
                     return self._not_rebuilt(
                         table,
                         _Request(table=table.name, file=file, epoch=record.token),
                         RecreateOutcome.NO_BRACKET,
-                        "no epoch-range reader wired for an owed file's bracket",
+                        reach,
                     )
-                partial = not await self._bracket_whole(record.s_min)
-                found = await _bracket_keys(self._notes, table, record.s_min, record.s_max)
-                if isinstance(found, str):
-                    return self._not_rebuilt(
-                        table,
-                        _Request(table=table.name, file=file, epoch=record.token),
-                        RecreateOutcome.NO_BRACKET,
-                        f"range read: {found}",
-                    )
-                keys = found
+                # a record naming neither its keys nor a bracket: its prefixes' clears alone, as before
+                reach = _CommitReach(
+                    prefixes=_reach_prefixes(record),
+                    keys=pa.table({column: pa.array([], pa.string()) for column in table.key}),
+                    bracket=False,
+                    partial=False,
+                )
+            prefixes, keys, partial = list(reach.prefixes), reach.keys, reach.partial
+            if reach.bracket:
                 read = int(keys.num_rows)
                 _KEYS_READ.labels(table=table.name).inc(read)
-            else:
-                keys = pa.table({column: pa.array([], pa.string()) for column in table.key})
         written = (
             await asyncio.to_thread(
                 write_keys_file,
@@ -1631,6 +1655,131 @@ class DeltaRecreator:
             # exactly the files the hub holds cleanup for (lost_writes holds a bracket's keys file, never a clear or a
             # file with no bracket): the owner reports this one written, and the hub removes its hold
             self._owed_written(OwedHold(table=table.name, s_min=record.s_min, file=file), record.token)
+        return RecreateOutcome.RECREATED
+
+    async def _commit_reach(self, table: FollowedTable, record: EpochChange) -> _CommitReach | RecreateOutcome | str:
+        """what a commit's file is rebuilt from, by its record alone: the prefixes it cleared (a reset's whole-table
+        clear first), and its keys, exact from its records or read back from L3 by its bracket ``[s_min, s_max]``. The
+        one reading shared by an owed file (:meth:`_confirm_owed`) and a reset's lost plain file (:meth:`_reset_lost`).
+
+        WHY (2026-12-05, owner's ruling "a reset's lost file is rebuilt as the clear plus its commit's own rows"): a
+        reset's record names the whole table and no rows, yet its file carries the rows its transaction wrote after the
+        clear, which exist nowhere else but L3. The owed path already read them by the bracket; the plain path rebuilt
+        the file with neither the clear nor the rows, and a copy applying it kept every row from before the reset. One
+        reading for both, so the two never drift apart.
+
+        **The read's key**: the bracket read (:func:`_bracket_keys`) is the restore index's range read, ``(scope,
+        epoch, key...)`` one range a scope touched since ``s_min``; never the table. For a reset that wrote 5 rows into
+        a large table it touches those 5 versions, any other commit's rows of the table stamped in the same
+        milliseconds, and one scope epochs row a scope touched since ``s_min``.
+
+        **A later run delete in the same transaction** (a prefix the original file names beside the empty one, kept
+        only with its own newer stamp, ``TableDelta.clears``) is not named by the record (a reset names no prefix,
+        ``check_whole_reach``) and is not rebuilt: a file read back from L3 claims no stamps, so a reader reads that
+        entry as one more prefix inside the whole table's clear, which removes nothing more. Its effect is in the rows:
+        the bracket's gone versions of the run come back as delete markers. The owed path does the same.
+
+        **The clear's stamp**: none. A file read back from L3 never claims stamps (``TableDelta.table``), so a reader
+        orders the rebuilt clear by the files, as before. Which stamp would be right is the reset marker's own; a
+        record carries only the transaction's ``s_min``, which is below the reset's when the transaction wrote another
+        table first, and a clear stamped there would keep held rows the reset hid.
+
+        :param table: the table
+        :ptype table: FollowedTable
+        :param record: the commit's record naming its file
+        :ptype record: EpochChange
+        :return: the reach; ``pending`` while a part of the change is not appended yet; :data:`_NO_BRACKET` when the
+            record names neither keys nor a bracket; else why the bracket could not be read
+        :rtype: _CommitReach | RecreateOutcome | str
+        """
+        prefixes = _reach_prefixes(record)
+        if record.rows:
+            # every record of the change naming the file (a change too large for one is several): its keys, exact
+            run = await self._run_of(table.name, record)
+            if not run.bounded:
+                log.info(
+                    "a change rebuilt from its record has records not appended yet: it is written once every part is "
+                    "held",
+                    extra={"extra_data": {"table": table.name, "epoch": record.token, "file": record.delta_file}},
+                )
+                return RecreateOutcome.PENDING
+            return _CommitReach(prefixes=prefixes, keys=_record_keys(run.rows, table.key), bracket=False, partial=False)
+        if record.s_min is None or record.s_max is None:
+            return _NO_BRACKET
+        if self._notes is None:
+            return "no epoch-range reader wired for the record's bracket"
+        partial = not await self._bracket_whole(record.s_min)
+        found = await _bracket_keys(self._notes, table, record.s_min, record.s_max)
+        if isinstance(found, str):
+            return f"range read: {found}"
+        return _CommitReach(prefixes=prefixes, keys=found, bracket=True, partial=partial)
+
+    async def _reset_lost(
+        self, table: FollowedTable, request: _Request, root: Path, record: EpochChange, why: str
+    ) -> RecreateOutcome:
+        """a reset's plain file lost (missing, unreadable): rebuilt as the whole table's clear, then the rows its own
+        commit wrote, read from L3 by the commit's bracket (:meth:`_commit_reach`), marked recreated (and partial when
+        quiet-time cleanup may have taken a version in the bracket).
+
+        WHY (2026-12-05, owner's ruling "a reset's lost file is rebuilt as the clear plus its commit's own rows"): see
+        :meth:`_commit_reach`. A record naming no bracket (a broker built before ``s_max``) is never rebuilt as the clear
+        alone, which would drop the commit's rows from every copy: a copy's ask hands the table to decision 28's
+        recovery, a reader's named ask is answered ``no_bracket``.
+
+        :param table: the table
+        :ptype table: FollowedTable
+        :param request: the ask
+        :ptype request: _Request
+        :param root: the delta files' directory
+        :ptype root: Path
+        :param record: the reset's record naming the file
+        :ptype record: EpochChange
+        :param why: how the file was lost, for the log
+        :ptype why: str
+        :return: ``recreated``, ``pending``, ``recovering``, or ``no_bracket`` for a named ask
+        :rtype: RecreateOutcome
+        """
+        reach = await self._commit_reach(table, record)
+        if isinstance(reach, RecreateOutcome):
+            return reach
+        if isinstance(reach, str):
+            said = "the record names no bracket" if reach == _NO_BRACKET else reach
+            if request.named:
+                return self._not_rebuilt(table, request, RecreateOutcome.NO_BRACKET, f"a reset: {said}")
+            return await self._recover(table, request, f"{why}; a reset: {said}")
+        delta = TableDelta(name=table.name, types=rail_arrow_types(table.columns), key=tuple(table.key))
+        # the whole table's clear first, as the original file named it (a reset names no other prefix)
+        delta.clears_table()
+        read = await self._keys_from_l3(table, delta, reach.keys)
+        written = await asyncio.to_thread(
+            write_delta_file,
+            root,
+            delta,
+            Path(request.file).stem,
+            recreated_at=datetime.now(UTC),
+            recreated_partial=reach.partial,
+        )
+        if written != request.file:
+            raise ValueError(f"{table.name}: the recreated file was named {written!r}, not {request.file!r}")
+        if reach.partial:
+            _RECREATED_PARTIAL.labels(table=table.name, why="reset_bracket").inc()
+        log.warning(
+            "the writer rebuilt a reset's lost delta file as the whole table's clear and its commit's own rows, read "
+            "from L3 by the commit's bracket",
+            extra={
+                "extra_data": {
+                    "table": table.name,
+                    "epoch": request.epoch,
+                    "file": request.file,
+                    "why": why,
+                    "s_min": record.s_min,
+                    "s_max": record.s_max,
+                    "keys": read,
+                    "entries": delta.entries,
+                    "partial": reach.partial,
+                }
+            },
+        )
         return RecreateOutcome.RECREATED
 
     async def _bracket_whole(self, s_min: int) -> bool:

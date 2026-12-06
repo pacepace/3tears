@@ -1963,7 +1963,8 @@ class CollectionRegistry:
         :ptype known: DeltaKeys | None
         :return: the file's reach; ``None`` when the file cannot be had or does not say the clear, for the reset to be
             applied as one naming no file (the table read again as on a first start): a lost reset file is one of the
-            allowed whole reloads, never a wait for a recreate (nothing recreates a clear)
+            allowed whole reloads, never a wait for a recreate (the writer rebuilds a reset's lost file since 2026-12-05,
+            ``DeltaRecreator._reset_lost``, but this path does not ask for it)
         :rtype: DeltaKeys | None
         :raises OSError: when the volume itself fails the read (an errno): the pass fails and is tried again
         """
