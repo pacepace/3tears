@@ -26,8 +26,9 @@ from prometheus_client import REGISTRY
 
 from packages.core.tests.unit.collections import copy_hooks
 from threetears.core import arrow_keys
+from threetears.core.collections.copy_key_work import record_floors
 from threetears.core.collections.copy_parts import WHOLE_PART, Locator, PartRule, part_name, scope_of_part, tier_part
-from threetears.core.collections.delta_files import ORDERED_METADATA
+from threetears.core.collections.delta_files import NO_FLOOR, ORDERED_METADATA
 from threetears.core.collections.shared_copy import (
     KEYS,
     ByCount,
@@ -2137,3 +2138,41 @@ class TestTheRecordWindowLetsOldBucketsGo:
             assert _files(store, record) == {part: held for part, held in kept.items() if int(part) >= _MINUTE + 6}
         finally:
             await backend.close()
+
+
+class TestARecordedKeyIsFoundInAnySpelling:
+    """A table's instant and one-spelling text key columns are held in one spelling (``instants=``, ``canonical=``):
+    a record entry is respelled so as it is written, and a pass's keys so as they probe the record and are matched
+    against its entries (``copy_key_work._record_keys``, one rule), so a delete recorded under one spelling of a key
+    reaches a later upsert of the same key spelled another way."""
+
+    async def test_a_delete_recorded_in_one_spelling_floors_the_same_key_spelled_another_way(
+        self, tmp_path: Path
+    ) -> None:
+        """Flips if a delete recorded for a key written ``07.50`` (a NUMERIC held as text) or ``...Z`` (an instant)
+        is not found by the keyed probe for the same key spelled ``7.500`` or with another offset, or does not floor
+        it at the delete's stamp: a later upsert of the key below that stamp would then come back."""
+        cases: tuple[tuple[dict[str, Any], str, str], ...] = (
+            ({"canonical": {"results": {"office_key": "numeric"}}}, "07.50", "7.500"),
+            ({"instants": {"results": ("office_key",)}}, "2026-11-03T23:59:00Z", "2026-11-03T18:59:00-05:00"),
+        )
+        for at, (kept, written, asked) in enumerate(cases):
+            store = SharedArrowStore(tmp_path / f"spelling-{at}", max_bytes=1 << 28)
+            backend = await _backend(store, ("results", SCHEMA, BY_STATE), records=("results",), **kept)
+            try:
+                spec = backend.record_spec("results")
+                assert spec is not None
+                stamp = _stamp(_MINUTE, 7)
+                page = backend.record_page(
+                    "results", _cleared([("VA", written, 4, 3)]), pa.array([stamp], pa.int64()), pa.array([False])
+                )
+                await backend.apply([ChangePage(ROWS, spec.name, page)])
+                current = store.current
+                assert current is not None
+                keys = pa.table({"state": ["VA", "VA"], "office_key": [asked, "other"], "candidate_id": ["4", "4"]})
+                spelled = {**dict.fromkeys(spec.instants, "timestamptz"), **dict(spec.canonical)}
+                entries = record_version_entries(store.root, current.name, spec.name, keys, spelled=spelled).rows
+                assert entries.num_rows == 1, (written, asked)
+                assert record_floors(spec, keys, entries).tolist() == [stamp, NO_FLOOR]
+            finally:
+                await backend.close()
