@@ -300,6 +300,95 @@ async def test_a_copy_only_drop_saved_with_no_row_epoch_named_leaves_the_file_un
     assert file_prefix_epochs(table.schema) is None
 
 
+# -- every clear is within its commit's bracket ----------------------------------------------------------------------
+
+
+def _commit_s_max(hub: _Hub) -> int:
+    """the highest row epoch the one transaction's commit named (``tx.commit``'s ``s_max``): the ``s_max`` every epoch
+    record of the commit carries."""
+    [commit] = _bodies(hub, "tx.commit")
+    s_max = commit.get("s_max")
+    assert isinstance(s_max, int), commit
+    return s_max
+
+
+async def _run_delete_alone(collection: Any, conn: Any) -> None:
+    """a run delete of two prefixes and nothing else (rows of the table go after it, never before): its markers' epoch
+    is the only one the transaction draws."""
+    await collection.delete_prefixes([{"office_key": "sn_NC1"}, {"office_key": "sn_NC3"}], conn=conn)
+
+
+async def _run_delete_then_rows(collection: Any, conn: Any) -> None:
+    """a run delete, then rows appended after its markers."""
+    await collection.delete_prefixes([{"office_key": "sn_NC1"}], conn=conn)
+    await collection.save_rows([{"office_key": "sn_NC1", "geo_id": "00001", "votes": 1}], conn=conn)
+
+
+async def _reset_alone(collection: Any, conn: Any) -> None:
+    """a reset and nothing else: its marker's epoch is the only one the transaction draws."""
+    assert await collection.reset_table(conn=conn) == 1
+
+
+async def _copy_only_beside_rows(collection: Any, conn: Any) -> None:
+    """rows, a copy-only drop, more rows: the drop sends no statement and draws nothing."""
+    await collection.save_rows([{"office_key": "sn_NC1", "geo_id": "00001", "votes": 1}], conn=conn)
+    CallerTransaction.join(conn, writer="test").record_copy_only_prefixes(collection, [{"office_key": "sn_NC1"}])
+    await collection.save_rows([{"office_key": "sn_NC2", "geo_id": "00002", "votes": 2}], conn=conn)
+
+
+async def _reset_run_and_rows(collection: Any, conn: Any) -> None:
+    """a reset, a run delete and rows in one transaction: two clears, each its own marker's epoch."""
+    await collection.reset_table(conn=conn)
+    await collection.delete_prefixes([{"office_key": "sn_NC1"}], conn=conn)
+    await collection.save_rows([{"office_key": "sn_NC2", "geo_id": "00001", "votes": 1}], conn=conn)
+
+
+@pytest.mark.parametrize(
+    "step",
+    [_run_delete_alone, _run_delete_then_rows, _reset_alone, _copy_only_beside_rows, _reset_run_and_rows],
+    ids=["run_delete_alone", "run_delete_then_rows", "reset_alone", "copy_only_drop", "reset_run_and_rows"],
+)
+async def test_every_clear_a_transaction_files_is_at_or_below_the_s_max_its_commit_names(root: Path, step: Any) -> None:
+    """Flips if a clear a caller's transaction files (a run delete's, a reset's, a copy-only drop's) carries a stamp
+    above the ``s_max`` its commit names, or the commit names none: the fast path's range rule (``copy_key_work
+    .as_is_routed_of``) takes a record's ``s_max`` as at or above every stamp of its commit's file, its clears' among
+    them, so a clear above it would let a later file whose rows sit between the two go as it is, past a newer clear.
+
+    Why each holds (2026-12-05): a run delete's and a reset's marker epoch is drawn through the transaction
+    (``SchemaBackedCollection._epoch_stamp`` -> ``CallerTransaction.row_epoch``), which raises its ``s_max`` to it, and
+    the process clock only rises; a copy-only drop draws nothing and takes ``s_max`` itself (``save_delta_files``)."""
+    hub = _Hub(write_arrow=True)
+    table, _ = await _written(root, step, hub=hub)
+    stamps = _stamps(table)
+    assert stamps, "the file names no stamped clear"
+    s_max = _commit_s_max(hub)
+    assert max(stamps) <= s_max, (stamps, s_max)
+    # the last epoch the transaction drew is its s_max: a clear drawn last is exactly it
+    if step in (_run_delete_alone, _reset_alone):
+        assert max(stamps) == s_max
+
+
+async def test_a_load_s_replaced_prefixes_are_at_or_below_their_transaction_s_s_max(root: Path) -> None:
+    """Flips if the prefixes a load replaces (cleared in a transaction of their own before the load's requests) carry a
+    stamp above the ``s_max`` that transaction's commit names, or it names none: the record of the replace's commit
+    names its file, and the range rule reads that ``s_max`` as covering its clears."""
+    hub = _Hub(write_arrow=True)
+    collection = _collection(_STAMPED)
+    collection.l3_pool = hub.proxy()
+    handed: list[dict[str, str]] = []
+    await collection.load_files(
+        [],
+        columns=["office_key", "geo_id", "votes"],
+        delta=LoadDelta(rows=[], replaces=[{"office_key": "sn_NC1"}, {"office_key": "sn_NC2"}]),
+        on_commit=lambda files, _generations: handed.append(dict(files)),
+        write_version=17,
+    )
+    [files] = handed
+    stamps = _stamps(read_volume_file(root / files[_STAMPED.name]))
+    assert stamps
+    assert max(stamps) <= _commit_s_max(hub)
+
+
 # -- a clear inside another of one delta -----------------------------------------------------------------------------
 
 
