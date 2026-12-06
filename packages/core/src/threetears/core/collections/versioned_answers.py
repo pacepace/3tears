@@ -209,14 +209,38 @@ class AnswerOutcome(StrEnum):
 
 @dataclass(frozen=True)
 class GivenAnswer:
-    """an answer, and how it was given.
+    """an answer, and how it was given: its gzip bytes as base64 text, exactly as its row holds them, so a caller that
+    sends it on as base64 (a tool result's gzip content) sends it as it is, nothing decoded and encoded again.
 
-    :ivar body: the answer, gzip bytes
+    Why: every read and compute decoded the row's base64 body to gzip bytes here, and the reports pod then encoded those
+    bytes to base64 again for its tool result, on its event loop (2026-12-06). :attr:`body` still gives the gzip bytes,
+    decoded only when read.
+
+    :ivar base64_body: the answer, gzip bytes as base64 text (``base64.b64encode``'s, the row's ``body``)
     :ivar outcome: how it was given
+    :ivar gzipped: the gzip bytes, when this process holds them already (computed here); None otherwise
     """
 
-    body: bytes
+    base64_body: str
     outcome: AnswerOutcome
+    gzipped: bytes | None = None
+
+    @property
+    def body(self) -> bytes:
+        """the answer, gzip bytes: :attr:`gzipped`, or :attr:`base64_body` decoded here, on the calling thread, at each
+        read: a large one a slice at a time with a pause between slices (:func:`_unbase64`), so read it off the event
+        loop.
+
+        :return: the gzip bytes
+        :rtype: bytes
+        """
+        if self.gzipped is not None:
+            gzipped = self.gzipped
+        elif len(self.base64_body) > _BASE64_TEXT_SLICE:
+            gzipped = _unbase64(self.base64_body)
+        else:
+            gzipped = base64.b64decode(self.base64_body)
+        return gzipped
 
 
 @dataclass(frozen=True)
@@ -999,6 +1023,44 @@ def _check_key(answer: EncodedAnswer, version: str, digest: str) -> None:
         )
 
 
+async def _received(answer: EncodedAnswer, version: str, digest: str) -> _EncodedRow:
+    """:func:`_received_row`: a large answer's on a worker thread, never the event loop.
+
+    :param answer: the encoded answer
+    :ptype answer: EncodedAnswer
+    :param version: the version asked
+    :ptype version: str
+    :param digest: the request's digest asked
+    :ptype digest: str
+    :return: the row's encodings
+    :rtype: _EncodedRow
+    :raises ValueError: when the answer was encoded for another key
+    """
+    if len(answer.stored) > _LARGE_ROW:
+        row = await asyncio.to_thread(_received_row, answer, version, digest)
+    else:
+        row = _received_row(answer, version, digest)
+    return row
+
+
+async def _body_text(body: str | bytes) -> str:
+    """a row's ``body`` as the base64 text it is: as it stands, or, held as bytes, read as ASCII (a copy, no decode of
+    the base64), a large one on a worker thread.
+
+    :param body: the row's body
+    :ptype body: str | bytes
+    :return: the base64 text
+    :rtype: str
+    """
+    if isinstance(body, str):
+        text = body
+    elif len(body) > _LARGE_ROW:
+        text = await asyncio.to_thread(str, body, "ascii")
+    else:
+        text = str(body, "ascii")
+    return text
+
+
 def _answers_schema(table_name: str) -> TableSchema:
     """the L1 table of the answers: every column either tier writes (the row's, and the times a swap stamps).
 
@@ -1279,7 +1341,8 @@ class VersionedAnswers(DerivedCollection[VersionedAnswer]):
         :raises ValueError: when ``version`` cannot be a key segment, or ``compute`` gave an answer encoded for
             another key
         """
-        return (await self.answer_with_outcome(version, request, compute, order=order, scope=scope)).body
+        given = await self.answer_with_outcome(version, request, compute, order=order, scope=scope)
+        return given.gzipped if given.gzipped is not None else await _given_body(given.base64_body)
 
     async def answer_with_outcome(
         self,
@@ -1322,16 +1385,17 @@ class VersionedAnswers(DerivedCollection[VersionedAnswer]):
         if held is not None:
             record_tier_read(self.table_name, ReadTier.L1)
             # the row is read: an eviction from here on takes nothing this answer needs
-            return GivenAnswer(await _given_body(held["body"]), AnswerOutcome.READ)
+            return GivenAnswer(await _body_text(held["body"]), AnswerOutcome.READ)
         refused = await self._recorded(version, key[1], order, scope)
         if refused is not None:
             # retired, older than what was retired, or the index unreachable: answered, not stored
             given = await compute()
             if isinstance(given, EncodedAnswer):
-                # encoded where it was computed: its gzip bytes are the answer
-                _check_key(given, *key)
-                return GivenAnswer(given.gzipped, refused)
-            return GivenAnswer(await asyncio.to_thread(_gzipped, given), refused)
+                # encoded where it was computed: its body is read out of its L2 bytes, no encoding here
+                encoded = await _received(given, *key)
+            else:
+                encoded = await asyncio.to_thread(_encoded_row, *key, given)
+            return GivenAnswer(encoded.body, refused, encoded.gzipped)
         pending = _Pending(compute)
         token = _PENDING.set(pending)
         try:
@@ -1346,13 +1410,13 @@ class VersionedAnswers(DerivedCollection[VersionedAnswer]):
                 outcome = AnswerOutcome.RETIRED
             else:
                 outcome = AnswerOutcome.PEER_FALLBACK if pending.after_peer else AnswerOutcome.COMPUTED
-        encoded = pending.encoded
-        if encoded is not None and row["body"] is encoded.body:
-            # computed here: the gzip bytes are in hand
-            body = encoded.gzipped
+        computed = pending.encoded
+        if computed is not None and row["body"] is computed.body:
+            # computed here: the gzip bytes are in hand beside the body
+            given_answer = GivenAnswer(computed.body, outcome, computed.gzipped)
         else:
-            body = await _given_body(row["body"])
-        return GivenAnswer(body, outcome)
+            given_answer = GivenAnswer(await _body_text(row["body"]), outcome)
+        return given_answer
 
     def _in_background(self, work: Coroutine[Any, Any, None]) -> None:
         """run ``work`` off the read path, keeping a reference until it ends.
@@ -1981,13 +2045,11 @@ class VersionedAnswers(DerivedCollection[VersionedAnswer]):
         pending.after_peer = self.deriving_after_peer()
         version, digest = self.normalize_pk(entity_id)
         given = await pending.compute()
-        if not isinstance(given, EncodedAnswer):
-            encoded = await asyncio.to_thread(_encoded_row, version, digest, given)
-        elif len(given.stored) > _LARGE_ROW:
-            # encoded where it was computed (EncodedAnswer: why); only its body is read out here, a copy, on a thread
-            encoded = await asyncio.to_thread(_received_row, given, version, digest)
+        if isinstance(given, EncodedAnswer):
+            # encoded where it was computed (EncodedAnswer: why); only its body is read out here, a copy
+            encoded = await _received(given, version, digest)
         else:
-            encoded = _received_row(given, version, digest)
+            encoded = await asyncio.to_thread(_encoded_row, version, digest, given)
         pending.encoded = encoded
         return {"version": version, "request": digest, "body": encoded.body}
 

@@ -12,10 +12,14 @@ from __future__ import annotations
 import base64
 import gzip
 import json
+import uuid
 from collections.abc import Awaitable, Callable
 from typing import Any
 
 import pytest
+from sqlalchemy import MetaData
+
+from threetears.core.cache.sqlite import SQLiteBackend
 
 from threetears.core.collections.registry import CollectionRegistry
 from threetears.core.collections.versioned_answers import (
@@ -36,9 +40,13 @@ _LARGE = {"rows": [{"id": n, "name": f"row {n}", "share": n / 7} for n in range(
 _SMALL = {"rows": [1, 2, 3]}
 
 
-def _answers(nats: FakeNatsClient) -> VersionedAnswers:
+def _answers(nats: FakeNatsClient, *, l1: bool = False) -> VersionedAnswers:
     registry = CollectionRegistry()
-    registry.configure(l1_backend=None, l2_client=nats, l3_pool=None, kv_key_scope=_SCOPE)
+    backend: Any = None
+    if l1:
+        backend = SQLiteBackend(db_name=f"encoded-l1-{uuid.uuid4().hex}")
+        backend.initialize(MetaData())
+    registry.configure(l1_backend=backend, l2_client=nats, l3_pool=None, kv_key_scope=_SCOPE)
     return VersionedAnswers(registry, DefaultCoreConfig(), nats, table_name=_TABLE)
 
 
@@ -60,12 +68,13 @@ def _giving(value: Any) -> Callable[[], Awaitable[Any]]:
 
 
 class _Spies:
-    """counts every gzip compress and base64 encode made while installed."""
+    """counts every gzip compress, base64 encode and base64 decode made while installed."""
 
     def __init__(self, monkeypatch: pytest.MonkeyPatch) -> None:
         self.gzips = 0
         self.encodes = 0
-        compress, b64encode = gzip.compress, base64.b64encode
+        self.decodes = 0
+        compress, b64encode, b64decode = gzip.compress, base64.b64encode, base64.b64decode
 
         def counted_compress(*args: Any, **kwargs: Any) -> bytes:
             self.gzips += 1
@@ -75,8 +84,13 @@ class _Spies:
             self.encodes += 1
             return b64encode(*args, **kwargs)
 
+        def counted_decode(*args: Any, **kwargs: Any) -> bytes:
+            self.decodes += 1
+            return b64decode(*args, **kwargs)
+
         monkeypatch.setattr(gzip, "compress", counted_compress)
         monkeypatch.setattr(base64, "b64encode", counted_encode)
+        monkeypatch.setattr(base64, "b64decode", counted_decode)
 
 
 @pytest.mark.parametrize("answer", [_SMALL, _LARGE], ids=["small", "large"])
@@ -162,3 +176,59 @@ class TestAnAnswerEncodedForAnotherKey:
         await answers.retire_older_than(5)
         with pytest.raises(ValueError, match="was given for"):
             await answers.answer("v2", "page", _giving(encode_answer("v3", "page", "{}")), order=2)
+
+
+def _wire(gzipped: bytes) -> str:
+    """the tool result's gzip content as ``threetears.agent.tools.content_encoding.gzipped_content`` writes it."""
+    return base64.b64encode(gzipped).decode("ascii")
+
+
+@pytest.mark.parametrize("answer", [_SMALL, _LARGE], ids=["small", "large"])
+class TestTheAnswerIsGivenAsItsStoredBase64:
+    """the answer is given as its row's base64 text, so a caller sending it on as base64 neither decodes nor encodes it
+    again: every read and compute decoded the row's body here, and the reports pod encoded it again (2026-12-06)."""
+
+    async def test_a_worker_encoded_compute_is_given_with_no_base64_here(
+        self, answer: Any, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        encoded = encode_answer("v1", "page", answer_json(answer))
+        wire = _wire(encoded.gzipped)
+        spies = _Spies(monkeypatch)
+        given = await _answers(FakeNatsClient()).answer_with_outcome("v1", "page", _giving(encoded), order=1)
+        assert (spies.gzips, spies.encodes, spies.decodes) == (0, 0, 0)
+        assert given.outcome is AnswerOutcome.COMPUTED
+        assert given.base64_body == wire
+
+    @pytest.mark.parametrize("l1", [False, True], ids=["l2", "l1"])
+    async def test_a_cached_read_is_given_with_no_base64_here(
+        self, answer: Any, l1: bool, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        nats = FakeNatsClient()
+        encoded = encode_answer("v1", "page", answer_json(answer))
+        reader = _answers(nats, l1=l1)
+        await _answers(nats).answer("v1", "page", _giving(encoded), order=1)
+        if l1:
+            # read once from L2 into this replica's L1, so the read below is its L1's
+            await reader.answer("v1", "page", _giving(encoded), order=1)
+        wire = _wire(encoded.gzipped)
+        spies = _Spies(monkeypatch)
+        given = await reader.answer_with_outcome("v1", "page", _giving(encoded), order=1)
+        assert (spies.gzips, spies.encodes, spies.decodes) == (0, 0, 0)
+        assert given.outcome is AnswerOutcome.READ
+        assert given.base64_body == wire
+
+    async def test_an_answer_computed_here_is_given_as_the_wire_text_of_its_gzip(self, answer: Any) -> None:
+        given = await _answers(FakeNatsClient()).answer_with_outcome(
+            "v1", "page", _giving(answer_json(answer)), order=1
+        )
+        assert given.base64_body == _wire(given.body)
+        assert given.base64_body == _wire(encode_answer("v1", "page", answer_json(answer)).gzipped)
+
+    async def test_one_given_uncached_is_given_as_the_wire_text_of_its_gzip(self, answer: Any) -> None:
+        answers = _answers(FakeNatsClient())
+        await answers.retire_older_than(5)
+        given = await answers.answer_with_outcome(
+            "v2", "page", _giving(encode_answer("v2", "page", answer_json(answer))), order=2
+        )
+        assert given.outcome is AnswerOutcome.RETIRED
+        assert given.base64_body == _wire(given.body)
