@@ -34,6 +34,7 @@ from threetears.core.collections.delta_files import (  # noqa: E402
     under_prefix,
     write_delta_file,
 )
+from packages.core.tests.copy_workers_support import as_the_pool  # noqa: E402
 from threetears.core.arrow_keys import PREFIX_WIDTH  # noqa: E402
 from threetears.core.collections.copy_key_work import (  # noqa: E402
     PlainRecord,
@@ -637,11 +638,12 @@ def test_the_merge_job_hands_back_the_record_rows_of_what_it_applied(tmp_path: P
         schema=pa.schema(list(_STAMPED_TYPES.items())),
     )
     pairs = pa.table({"__epoch": ["a:1", "a:2"], "__at": pa.array([0, 1], pa.int64())})
-    plan = epoch_plan_job(ipc_bytes(pairs), 2)
+    plan = as_the_pool(epoch_plan_job, ipc_bytes(pairs), 2)
 
     def merged(record: PlainRecord | None) -> Any:
         return merged_answer(
-            merged_job(
+            as_the_pool(
+                merged_job,
                 "results",
                 _KEY,
                 frozenset(),
@@ -683,7 +685,7 @@ async def test_the_merge_job_takes_its_record_through_a_worker_process(tmp_path:
             frozenset(),
             ipc_bytes(keys),
             ipc_bytes(held),
-            epoch_plan_job(ipc_bytes(pairs), 1),
+            as_the_pool(epoch_plan_job, ipc_bytes(pairs), 1),
             (("a:1", stamped),),
             (),
             str(tmp_path),
@@ -697,6 +699,32 @@ async def test_the_merge_job_takes_its_record_through_a_worker_process(tmp_path:
     assert wait is None and rows.num_rows == 0 and applied == 1
     assert [tuple(row.values()) for row in kept.to_pylist()] == [(_MINUTE_A, 2, "VA", 1, stamp, False)]
     assert kept.schema == _RECORD.schema
+
+
+def test_a_direct_call_of_the_merge_job_refuses_a_record_spec_as_its_pool_does(tmp_path: Path) -> None:
+    """Flips if a test's direct call of a worker job (``copy_workers_support.as_the_pool``) lets through an argument the
+    job's pool (``ProcessWorkers``) refuses: the merge job handed the table's ``RecordSpec`` (an object holding a
+    ``pyarrow.Schema``), not its plain form, which every follower pass over a ``records=`` table once did."""
+    stamped = write_delta_file(tmp_path, _delta_of(deletes=[(("VA", 1), _at(_MINUTE_A, 3))]), "w1")
+    keys = pa.table({"state": ["VA"], "geo_id": ["1"]})
+    held = pa.schema(list(_STAMPED_TYPES.items())).empty_table()
+    pairs = pa.table({"__epoch": ["a:1"], "__at": pa.array([0], pa.int64())})
+    with pytest.raises(TypeError, match="the arguments of merged_job holds a RecordSpec"):
+        as_the_pool(
+            merged_job,
+            "results",
+            _KEY,
+            frozenset(),
+            ipc_bytes(keys),
+            ipc_bytes(held),
+            as_the_pool(epoch_plan_job, ipc_bytes(pairs), 1),
+            (("a:1", stamped),),
+            (),
+            str(tmp_path),
+            b"",
+            _RECORD,
+            b"",
+        )
 
 
 def _delta_of(*, stamps: bool = True, deletes: Sequence[tuple[tuple[str, int], int]] = ()) -> Any:
@@ -737,13 +765,14 @@ def _merge_pass(
     heard = [(epoch, at) for epoch, (_, reach) in zip(epochs, files, strict=True) for at in reach]
     pairs = pa.table({"__epoch": [e for e, _ in heard], "__at": pa.array([at for _, at in heard], pa.int64())})
     wait, rows, _, _, _, _, _, kept, _ = merged_answer(
-        merged_job(
+        as_the_pool(
+            merged_job,
             "results",
             _KEY,
             frozenset(),
             ipc_bytes(key_table),
             ipc_bytes(held_table),
-            epoch_plan_job(ipc_bytes(pairs), len(keys)),
+            as_the_pool(epoch_plan_job, ipc_bytes(pairs), len(keys)),
             tuple((epoch, name) for epoch, (name, _) in zip(epochs, files, strict=True)),
             (),
             str(tmp_path),

@@ -26,7 +26,7 @@ import numpy as np  # noqa: E402
 
 import threetears.core.collections.copy_follower as copy_follower  # noqa: E402
 import threetears.core.collections.copy_key_work as copy_key_work  # noqa: E402
-from packages.core.tests.copy_workers_support import COPY_WORKERS  # noqa: E402
+from packages.core.tests.copy_workers_support import COPY_WORKERS, as_the_pool  # noqa: E402
 from packages.core.tests.copy_start_world_support import (  # noqa: E402
     FIRST_RUN,
     FULL_VERSION,
@@ -466,13 +466,14 @@ def _merged(volume: Path, named: list[tuple[str, str]], flags: list[bool]) -> di
         {"__epoch": [epoch for epoch, _ in _HEARD], "__at": pa.array([at for _, at in _HEARD], pa.int64())}
     )
     wait, rows, _, _, _, _, _, _, _ = copy_key_work.merged_answer(
-        copy_key_work.merged_job(
+        as_the_pool(
+            copy_key_work.merged_job,
             "results",
             _ROW_KEY,
             frozenset(),
             copy_key_work.ipc_bytes(_TWO_KEYS),
             copy_key_work.ipc_bytes(held),
-            copy_key_work.epoch_plan_job(copy_key_work.ipc_bytes(pairs), 2),
+            as_the_pool(copy_key_work.epoch_plan_job, copy_key_work.ipc_bytes(pairs), 2),
             tuple(named),
             (),
             str(volume),

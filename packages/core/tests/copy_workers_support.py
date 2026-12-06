@@ -1,4 +1,5 @@
-"""the one worker process a test process's copy followers share, each job sent to it named.
+"""the one worker process a test process's copy followers share, each job sent to it named; and a direct call of a
+worker job held to the pool's own rule (:func:`as_the_pool`).
 
 Why one: a follower's pass sends its key work to its worker process (:mod:`threetears.core.collections.copy_key_work`),
 and a pool a test module, beside the process's own, put a whole interpreter more in every test process that ran
@@ -11,7 +12,7 @@ from __future__ import annotations
 from collections.abc import Callable
 from typing import Any
 
-from threetears.core.process_workers import ProcessWorkers
+from threetears.core.process_workers import ProcessWorkers, require_plain
 
 
 class CountedWorkers(ProcessWorkers):
@@ -29,3 +30,25 @@ class CountedWorkers(ProcessWorkers):
 
 #: made at its first job, joined at the interpreter's exit, never one a test
 COPY_WORKERS = CountedWorkers()
+
+
+def as_the_pool(job: Callable[..., Any], *args: Any) -> Any:
+    """``job(*args)`` called here, held to what ``ProcessWorkers`` holds it to: its arguments, then its answer, refused
+    unless plain data, by the pool's own check (``process_workers.require_plain``) and in its words.
+
+    Why (2026-12-05): a test calling a worker job directly skipped that check, so a job handed an object (a
+    ``RecordSpec`` given to ``copy_key_work.merged_job``) passed every such test and raised on every pass of the
+    follower. A test that calls a ``ProcessWorkers`` job directly calls it through this.
+
+    :param job: the job, a module function a ``ProcessWorkers`` pool runs
+    :ptype job: Callable[..., Any]
+    :param args: its arguments
+    :ptype args: Any
+    :return: its answer
+    :rtype: Any
+    :raises TypeError: when an argument or the answer is not plain data, as the pool raises it
+    """
+    require_plain(args, what=f"the arguments of {job.__qualname__}")
+    answer = job(*args)
+    require_plain(answer, what=f"the answer of {job.__qualname__}")
+    return answer
