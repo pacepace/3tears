@@ -17,7 +17,8 @@ and the flags as numpy ``bool`` bytes. Each ``*_job`` is the worker's entry; its
 from __future__ import annotations
 
 from collections import Counter
-from collections.abc import Collection, Iterable, Sequence
+from collections.abc import Collection, Iterable, Mapping, Sequence
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Final
 
@@ -31,6 +32,7 @@ from threetears.core.collections.delta_files import (
     read_delta_table_checked,
 )
 from threetears.core.collections.generation import split_generation_token
+from threetears.core.shared_arrow import PiecedSlot
 from threetears.core.utils.cpu_quota import bound_native_threads
 
 try:
@@ -75,7 +77,14 @@ __all__ = [
     "leaving_keys_job",
     "leaving_keys_of",
     "merged_answer",
+    "merged_flags",
     "merged_job",
+    "merged_rows_files",
+    "merged_slot_of",
+    "merged_slot_plain",
+    "MERGED_KEYS",
+    "MERGED_PIECE_BYTES",
+    "MERGED_SCOPES",
     "newest_by_scope_job",
     "newest_by_scope_of",
     "page_scopes_answer",
@@ -1323,9 +1332,21 @@ def merged_job(
     whys: tuple[tuple[str, str], ...],
     root: str | None,
     excluded: bytes = b"",
+    staging: _Staging | None = None,
 ) -> tuple[tuple[str, str, str, str] | None, bytes, bytes, bytes, tuple[tuple[str, int, tuple[str, ...]], ...], int]:
     """:func:`_merged_of`: the worker's job. The files are read here, off the volume, as the merge needs them; the keys
     ``excluded`` flags (:func:`as_is_job`'s) are neither merged nor answered.
+
+    With ``staging`` (a backend whose stage can hold the store's tables, ``copy_stages.SharedCopyStages``), the pass's
+    stage is cut here too, a page at a time (:func:`_staged_pages_of`), and written into the store's slot
+    (:func:`merged_slot_plain`): the answer then holds no row, key or flag (its rows, positions and flags empty), and
+    the serving process claims the slot and stages its tables by reference.
+
+    Why (cobalt prod 2026-12-06, a whole load, ``diagnosis-serving-cold-start-memory-2026-12-06``): the answer was every
+    merged row of the table as one pickled ``bytes``, read zero-copy over those bytes in the serving process, then cut
+    a page of 999 keys at a time on its event loop (scopes, a filter copy, the stage). One pass staged 1.44M rows: the
+    serving process rose 2.9 to 4.96 GiB for three minutes, with 19 event-loop stalls, and the stage's join at the
+    apply held the loop 590 ms.
 
     :param table: the table
     :ptype table: str
@@ -1345,8 +1366,14 @@ def merged_job(
     :ptype whys: tuple[tuple[str, str], ...]
     :param root: the delta files' directory; None for none
     :ptype root: str | None
+    :param excluded: the keys applied as they are (:func:`as_is_job`'s flags); empty for none
+    :ptype excluded: bytes
+    :param staging: the slot (:func:`merged_slot_plain`), the keys of a page, the scope column and its prefix for a
+        table whose scope is in its rows alone (else None), the copy's rows of the keys for it (key and scope columns,
+        IPC; else empty), and the scopes a write in progress holds (None for none); None answers the rows
+    :ptype staging: tuple | None
     :return: the wait or None; the rows, IPC; their positions, int64 bytes; the keys read from L3, bool bytes; the
-        fallbacks; the changes applied (each empty on a wait)
+        fallbacks; the changes applied (each empty on a wait; the rows, positions and flags empty with ``staging``)
     :rtype: tuple[tuple[str, str, str, str] | None, bytes, bytes, bytes,
         tuple[tuple[str, int, tuple[str, ...]], ...], int]
     """
@@ -1365,7 +1392,278 @@ def merged_job(
     )
     if wait is not None:
         return wait, b"", b"", b"", (), 0
+    if staging is not None:
+        # the stage is cut here and written to the store: the answer holds no row, key or flag of it
+        slot, page_size, scope, mine, held_scopes = staging
+        among = None if held_scopes is None else pa.array(held_scopes, pa.string())
+        pages = _staged_pages_of(
+            key,
+            instants,
+            scope,
+            page_size,
+            from_ipc(keys),
+            rows,
+            at,
+            from_l3,
+            from_ipc(mine) if scope is not None else None,
+            among,
+        )
+        _write_staged(merged_slot_of(slot), key, pages)
+        return None, b"", b"", b"", fell_back, applied
     return None, ipc_bytes(rows), at.tobytes(), _flags(from_l3), fell_back, applied
+
+
+#: a pass's merged rows the worker writes to the store (:func:`merged_job` with ``staging``) are cut into files of
+#: about this many bytes, each a rows page of the stage: a piece of the slot holds a file whole
+#: (``SharedArrowStore.reserve_pieces``), so no file needs the room of a whole table's pass
+_MERGED_FILE_BYTES: Final = 64 << 20
+
+#: the bytes each piece of a merged slot is reserved at: two files' worth, so a file a page past the cut fits
+MERGED_PIECE_BYTES: Final = 2 * _MERGED_FILE_BYTES
+
+#: the tables of a merged slot beside its rows files: the keys staged, the flags (a row a key of the take) and, for a
+#: table whose scope is in its rows, each staged key with its rows' scopes
+MERGED_KEYS: Final = "keys"
+_MERGED_FLAGS: Final = "flags"
+MERGED_SCOPES: Final = "scopes"
+#: each rows file's name: this prefix and its place, in order
+_MERGED_ROWS_PREFIX: Final = "rows-"
+
+#: the flags' columns, per key of the take: staged; left pending for a held scope; kept for the serving process to
+#: read from L3 by key and stage (the worker reads no L3)
+_STAGED: Final = "staged"
+_LEFT_OUT: Final = "left_out"
+_BY_L3: Final = "by_l3"
+
+#: a merged slot as plain data (:func:`merged_slot_plain`)
+_PlainSlot = tuple[str, str, int, int, str, bytes, int]
+
+#: :func:`merged_job`'s ``staging``: the slot, a page's keys, the scope column and prefix of a table whose scope is in
+#: its rows (else None), the copy's rows of the keys for it (IPC, else empty), the scopes a write holds (None for none)
+_Staging = tuple[_PlainSlot, int, tuple[str, str] | None, bytes, tuple[str, ...] | None]
+
+
+def merged_slot_plain(slot: PiecedSlot) -> _PlainSlot:
+    """a merged slot as plain data, what crosses to the copy's worker (``process_workers`` hands nothing else).
+
+    :param slot: the slot (``SharedArrowStore.reserve_pieces``)
+    :ptype slot: PiecedSlot
+    :return: its fields
+    :rtype: tuple[str, str, int, int, str, bytes, int]
+    """
+    return (slot.root, slot.slot_id, slot.piece_bytes, slot.first_bytes, slot.address, slot.authkey, slot.grow_to)
+
+
+def merged_slot_of(plain: _PlainSlot) -> PiecedSlot:
+    """:func:`merged_slot_plain`'s slot again, in the worker.
+
+    :param plain: its fields
+    :ptype plain: tuple[str, str, int, int, str, bytes, int]
+    :return: the slot
+    :rtype: PiecedSlot
+    """
+    root, slot_id, piece_bytes, first_bytes, address, authkey, grow_to = plain
+    return PiecedSlot(
+        root=root,
+        slot_id=slot_id,
+        piece_bytes=piece_bytes,
+        first_bytes=first_bytes,
+        address=address,
+        authkey=authkey,
+        grow_to=grow_to,
+    )
+
+
+@dataclass(frozen=True, slots=True)
+class _StagedPages:
+    """a pass's stage of one table, cut a page at a time from its merge (:func:`_staged_pages_of`).
+
+    :ivar keys: each page's keys staged, in order (key columns as text)
+    :ivar rows: each page's rows staged, in order
+    :ivar scopes: for a table whose scope is in its rows, each page's keys with their rows' scopes; empty otherwise
+    :ivar staged: per key of the take, whether it was staged
+    :ivar left_out: per key of the take, whether it was left pending for a held scope
+    :ivar by_l3: per key of the take, whether it is left to the serving process to read from L3 and stage
+    """
+
+    keys: tuple[Any, ...]
+    rows: tuple[Any, ...]
+    scopes: tuple[Any, ...]
+    staged: Any
+    left_out: Any
+    by_l3: Any
+
+
+def _staged_pages_of(
+    key: Sequence[str],
+    instants: Collection[str],
+    scope: tuple[str, str] | None,
+    page_size: int,
+    keys: Any,
+    merged: Any,
+    at: Any,
+    from_l3: Any,
+    mine: Any,
+    held_scopes: Any,
+) -> _StagedPages:
+    """a pass's stage of one table that opts in to delta files, cut from its merge a page of keys at a time as the
+    serving process's page loop cuts it (``CopyFollower._stage_keyed``): for a table whose scope is in its rows, a key
+    whose held row (:func:`held_scopes_of`) or new row (:func:`page_scopes_of`) is of a scope a write holds is left
+    out; every other key staged, its merged rows with it. A key read from L3 instead is left to the serving process
+    (``by_l3``), which reads it by key and stages it as before.
+
+    :param key: the table's key columns
+    :ptype key: Sequence[str]
+    :param instants: its timestamp key columns
+    :ptype instants: Collection[str]
+    :param scope: the scope column and its prefix, for a table whose scope is in its rows alone; None otherwise
+    :ptype scope: tuple[str, str] | None
+    :param page_size: the keys of a page
+    :ptype page_size: int
+    :param keys: the pass's keys, key columns as text
+    :ptype keys: pyarrow.Table
+    :param merged: the merge's rows, in key position order (:func:`_merged_of`)
+    :ptype merged: pyarrow.Table
+    :param at: each row's key's position, ascending
+    :ptype at: numpy.ndarray
+    :param from_l3: per key, whether it is read from L3 instead
+    :ptype from_l3: numpy.ndarray
+    :param mine: with ``scope``, the copy's rows of the keys (key and scope columns as the copy holds them); None
+        otherwise
+    :ptype mine: pyarrow.Table | None
+    :param held_scopes: the scopes a write in progress holds; None for none
+    :ptype held_scopes: pyarrow.Array | None
+    :return: the stage
+    :rtype: _StagedPages
+    """
+    count = keys.num_rows
+    staged = np.zeros(count, dtype=bool)
+    left_out = np.zeros(count, dtype=bool)
+    by_l3 = np.zeros(count, dtype=bool)
+    # function-local: the pages staged, in order (slices and filters of the take and the merge, never a row object)
+    key_pages: list[Any] = []
+    row_pages: list[Any] = []
+    scope_pages: list[Any] = []
+    held_at: Any = None
+    if scope is not None:
+        # the copy's rows of each page, as the serving process read them a page at a time: its rows of the pass's keys
+        # in key position order, a page's rows one run of them
+        found_at = HeldDeltaRows(key, keys, {}, instants=instants).positions_of(mine.select(list(key)))
+        order = np.argsort(found_at, kind="stable")
+        mine, held_at = mine.take(pa.array(order)), found_at[order]
+    for start in range(0, count, page_size):
+        page = keys.slice(start, page_size)
+        positions = np.arange(start, start + page.num_rows, dtype=np.int64)
+        keep: Any = None
+        mine_page: Any = None
+        if scope is not None:
+            low, high = (int(edge) for edge in np.searchsorted(held_at, [start, start + page.num_rows]))
+            mine_page, keep = held_scopes_of(key, instants, scope, page, mine.slice(low, high - low), held_scopes)
+        chunk = page if keep is None else page.filter(pa.array(keep))
+        chunk_positions = positions if keep is None else positions[keep]
+        if keep is not None:
+            left_out[positions[~keep]] = True
+        if not chunk.num_rows:
+            continue
+        low, high = (int(edge) for edge in np.searchsorted(at, [start, start + page.num_rows]))
+        rows = merged.slice(low, high - low)
+        page_l3 = from_l3[start : start + page.num_rows]
+        if keep is not None:
+            rows = rows.filter(pa.array(keep[at[low:high] - start]))
+            page_l3 = page_l3[keep]
+        if page_l3.any():
+            by_l3[chunk_positions[page_l3]] = True
+            chunk, chunk_positions = chunk.filter(pa.array(~page_l3)), chunk_positions[~page_l3]
+        if scope is not None:
+            found = rows.select([*key, scope[0]])
+            scopes, stays, rows_stay = page_scopes_of(key, instants, scope, chunk, found, mine_page, held_scopes)
+            scope_pages.append(scopes)
+            if stays is not None:
+                left_out[chunk_positions[~stays]] = True
+                chunk_positions = chunk_positions[stays]
+                chunk, rows = chunk.filter(pa.array(stays)), rows.filter(pa.array(rows_stay))
+        if not chunk.num_rows:
+            continue
+        key_pages.append(chunk)
+        row_pages.append(rows)
+        staged[chunk_positions] = True
+    return _StagedPages(
+        keys=tuple(key_pages),
+        rows=tuple(row_pages),
+        scopes=tuple(scope_pages),
+        staged=staged,
+        left_out=left_out,
+        by_l3=by_l3,
+    )
+
+
+def _write_staged(slot: PiecedSlot, key: Sequence[str], pages: _StagedPages) -> None:
+    """a pass's stage written into its slot, a step a file so the slot grows a piece at a time: its rows in files of
+    about :data:`_MERGED_FILE_BYTES` (none when no row is staged), then its keys, its flags and its scopes (each
+    written, empty or not).
+
+    :param slot: the slot
+    :ptype slot: PiecedSlot
+    :param key: the table's key columns
+    :ptype key: Sequence[str]
+    :param pages: the stage
+    :ptype pages: _StagedPages
+    :return: nothing
+    :rtype: None
+    """
+    key_schema = pa.schema([(column, pa.string()) for column in key])
+    scope_schema = pa.schema([*key_schema, (_SCOPE, pa.string())])
+    flags = pa.table({_STAGED: pages.staged, _LEFT_OUT: pages.left_out, _BY_L3: pages.by_l3})
+    with slot.writing() as step:
+        # function-local: the pages of the file being cut
+        held: list[Any] = []
+        size = 0
+        files = 0
+        for rows in pages.rows:
+            if not rows.num_rows:
+                continue
+            held.append(rows)
+            size += rows.nbytes
+            if size >= _MERGED_FILE_BYTES:
+                step({f"{_MERGED_ROWS_PREFIX}{files:05d}": pa.concat_tables(held)})
+                held, size, files = [], 0, files + 1
+        if held:
+            step({f"{_MERGED_ROWS_PREFIX}{files:05d}": pa.concat_tables(held)})
+        step(
+            {
+                MERGED_KEYS: joined(pages.keys, key_schema),
+                _MERGED_FLAGS: flags,
+                MERGED_SCOPES: joined(pages.scopes, scope_schema),
+            }
+        )
+
+
+def merged_rows_files(tables: Mapping[str, Any]) -> list[Any]:
+    """a claimed merged slot's rows files, in order (:func:`_write_staged`).
+
+    :param tables: the slot's tables
+    :ptype tables: Mapping[str, pyarrow.Table]
+    :return: the rows files' tables
+    :rtype: list[pyarrow.Table]
+    """
+    return [tables[name] for name in sorted(tables) if name.startswith(_MERGED_ROWS_PREFIX)]
+
+
+def merged_flags(tables: Mapping[str, Any]) -> tuple[Any, Any, Any]:
+    """a claimed merged slot's flags as numpy, per key of the take: staged, left pending for a held scope, left to the
+    serving process to read from L3. A copy (Arrow's booleans are bits): a byte a key.
+
+    :param tables: the slot's tables
+    :ptype tables: Mapping[str, pyarrow.Table]
+    :return: the flags
+    :rtype: tuple[numpy.ndarray, numpy.ndarray, numpy.ndarray]
+    """
+    flags = tables[_MERGED_FLAGS]
+    staged, left_out, by_l3 = (
+        np.asarray(flags.column(name).to_numpy(zero_copy_only=False), dtype=bool)
+        for name in (_STAGED, _LEFT_OUT, _BY_L3)
+    )
+    return staged, left_out, by_l3
 
 
 def merged_answer(

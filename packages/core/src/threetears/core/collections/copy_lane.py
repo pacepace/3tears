@@ -524,6 +524,9 @@ class ApplyLane:
                     else:
                         await self._merge_once()
                 finally:
+                    # the change applied is let go now, not when the next arrives: its pages (a pass's store files,
+                    # ``copy_stages.SharedCopyStages.merged_rows``) were held while the lane waited, idle
+                    step = None
                     async with self._changed:
                         self._busy = False
                         self._changed.notify_all()
