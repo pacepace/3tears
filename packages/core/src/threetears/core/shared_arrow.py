@@ -4866,11 +4866,47 @@ class _PrivatePeak:
         return max(self._seen, private_bytes())
 
 
+#: how much more private memory a worker may hold after a job than after its last release in place (its first job's
+#: end, before one) before it releases again (:func:`_release_private`), bytes: past it the release runs after the job
+#: whatever its peak (:func:`_run_job`).
+#:
+#: Why (2026-12-06): the release ran only after a job whose peak passed its pool's bound (2 GiB for report computes),
+#: so what a worker's jobs freed stayed resident. In a live load each compute worker grew from 383 MiB to 1.0-1.3 GiB
+#: private, swinging 150-250 MiB a minute: by allocator 566-730 MiB glibc's main heap (an idle worker's 83 MiB),
+#: pyarrow's pool 17-24 MiB, DuckDB's 65-172 MiB. Measured in a pool worker on Linux (``test_shared_arrow_worker_heap``:
+#: 60 jobs each turning 50,000-200,000 mapped rows into Python rows, JSON text and pickles, tens of MiB, all freed but a
+#: small kept answer): the main heap grew 18 -> 50-75 MiB with 1 MiB more in use, the rest (33-58 MiB) freed, held
+#: and resident; one release put it back to 16-18 MiB. A release is a full collection and costs 40-390 ms on that
+#: worker on a busy machine (gc most of it, ``malloc_trim`` 0.2-14 ms), 71 ms median on an M4 laptop
+#: (2026-12-03), so it runs only once the worker grew past this mark: a point query frees little and pays nothing.
+#: Growth, not glibc's free count (``mallinfo2``'s ``fordblks``): that count keeps chunks the trim already gave back
+#: (19 MiB "free" with the heap resident at its base), so it would release after every job with nothing to give.
+#: 16 MiB: under one compute's transients, over a point query's. Not handed back by this: Python's small-object
+#: arenas (pymalloc, 1 MiB each), freed but each pinned by one live block (27 -> 84 arenas over 20 such jobs with live
+#: bytes unchanged), which no call returns; their growth only moves the mark up with each release.
+_HAND_BACK_PAST: Final = 16 << 20
+
+
+class _Released:
+    """what this worker held after its last release in place (:func:`_release_private`), or at its first job's end
+    before one: the base :data:`_HAND_BACK_PAST` is counted from. Written only by :func:`_run_job`, which a worker runs
+    one job at a time; None in the serving process and before a worker's first job ends.
+    """
+
+    def __init__(self) -> None:
+        self.held: int | None = None
+
+
+#: this worker's :class:`_Released`
+_RELEASED = _Released()
+
+
 def _release_private() -> int:
     """hand back to the system what this worker freed and still holds, in place: Python's cycles collected, Arrow's
     default pool's unused pages released, and glibc's heap trimmed (``malloc_trim(0)``, where the C library has it);
     then what it holds after (:func:`private_bytes`). Run in a worker after a job that peaked past its pool's bound,
-    before the pool judges it.
+    before the pool judges it, and after a job that left it holding more than :data:`_HAND_BACK_PAST` over what it held
+    after its last release (its why).
 
     Why (2026-12-03): a worker judged only by its peak had its pool replaced after every job that
     peaked, every back-fill step of a copy's start among them, and the fresh worker mapped the version again. A
@@ -4958,9 +4994,21 @@ def _run_job(
     after_hits, after_misses = _KEPT_VERSIONS.counts()
     # the job's peak, sampled while it ran (_PrivatePeak's why). One past the bound has what it freed handed back in
     # place first, and the pool judges the worker by what it holds after that (_release_private's why); one under the
-    # bound is judged by its peak, which is under it
+    # bound is judged by its peak, which is under it, and has what it freed handed back once it holds more than
+    # _HAND_BACK_PAST over what it held after its last release (its why). A worker being replaced (no limit) is judged
+    # no more, and released no more
     peak = watch.peak()
-    holds = _release_private() if private_limit is not None and peak > private_limit else peak
+    holds = peak
+    if private_limit is not None:
+        if peak > private_limit:
+            holds = _release_private()
+            _RELEASED.held = holds
+        else:
+            now = private_bytes()
+            if _RELEASED.held is None:
+                _RELEASED.held = now
+            elif now > _RELEASED.held + _HAND_BACK_PAST:
+                _RELEASED.held = _release_private()
     return value, error, peak, holds, os.getpid(), (after_hits - hits, after_misses - misses)
 
 
