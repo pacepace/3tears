@@ -93,6 +93,7 @@ from threetears.core.collections.schema_backed import (  # noqa: E402
     rail_arrow_types,
 )
 from threetears.core.testing.l1_tables import L1_EVICTION_INFO, TEST_L1_TABLE  # noqa: E402
+from packages.core.tests.copy_workers_support import as_the_pool  # noqa: E402
 
 _RESULTS, _TALLIES = "results", "tallies"
 _KEY = ("state", "geo_id")
@@ -1368,7 +1369,7 @@ def _listed(volume: Path, *changes: EpochChange, gap: tuple[str, str] | None = N
     entries = [delta_list_entry(index, change) for index, change in enumerate(changes, 1)]
     if gap is not None:
         entries.append(delta_list_gap(len(entries) + 1, *gap))
-    append_delta_list_job(str(volume), _RESULTS, _LISTED, f"{_LISTED}:0", tuple(entries))
+    as_the_pool(append_delta_list_job, str(volume), _RESULTS, _LISTED, f"{_LISTED}:0", tuple(entries))
 
 
 def _aged(token: str, file: str, keys: Sequence[tuple[str, int]], **fields: Any) -> EpochChange:

@@ -61,7 +61,7 @@ from threetears.core.collections.change_notes import NotedKeysPage  # noqa: E402
 from threetears.core.collections.copy_checkpoint import Checkpoint, CopyCheckpoints  # noqa: E402
 from threetears.core.collections.copy_parts import PartRule  # noqa: E402
 from packages.core.tests.unit.collections import copy_hooks  # noqa: E402
-from packages.core.tests.copy_workers_support import COPY_WORKERS  # noqa: E402
+from packages.core.tests.copy_workers_support import COPY_WORKERS, as_the_pool  # noqa: E402
 from threetears.core.collections.copy_key_work import INLINE_KEYS  # noqa: E402
 from threetears.core.collections.copy_follower import (  # noqa: E402
     CopyFollower,
@@ -3311,7 +3311,7 @@ async def test_a_start_from_the_volume_serves_every_derived_row_whatever_its_che
 def _list(world: _World, tokens: Sequence[str], *, starts_after: str = "inc:1", table: str = _RESET) -> None:
     """the writer's durable list of ``table``: an entry a record, in log order, from position 1."""
     entries = tuple(delta_list_entry(k, world.log.records[(table, token)]) for k, token in enumerate(tokens, 1))
-    append_delta_list_job(str(world.volume), table, "inc", starts_after, entries)
+    as_the_pool(append_delta_list_job, str(world.volume), table, "inc", starts_after, entries)
 
 
 def _wrote(world: _World, rows: list[tuple[str, int, int]], table: str = _RESET) -> str:
@@ -3485,7 +3485,8 @@ async def test_an_aged_out_copy_whose_list_cannot_answer_still_waits_for_the_ful
     else:
         tokens.append(_wrote(world, [("VA", 3, 333)]))
     if case == "before_list":
-        append_delta_list_job(
+        as_the_pool(
+            append_delta_list_job,
             str(_volume),
             _RESET,
             "inc",
@@ -3494,7 +3495,7 @@ async def test_an_aged_out_copy_whose_list_cannot_answer_still_waits_for_the_ful
         )
     elif case == "list_gap":
         gap = (delta_list_gap(1, "inc:1", tokens[1]), delta_list_entry(2, world.log.records[(_RESET, tokens[2])]))
-        append_delta_list_job(str(_volume), _RESET, "inc", "inc:1", gap)
+        as_the_pool(append_delta_list_job, str(_volume), _RESET, "inc", "inc:1", gap)
     elif case == "list_behind_log":
         _list(world, tokens[:1])
     elif case != "no_list":
@@ -3752,7 +3753,7 @@ async def test_an_aged_out_copy_whose_list_is_thinned_of_another_log_or_disagree
         # 128 records: block 0 (positions 1 to 127) full, block 1 holding the newest; the fold took block 0's files
         tokens = [world.log.commit(_RESET, [("VA", n)], delta_file=f"{_RESET}/gone{n}.arrow") for n in range(1, 129)]
         _list(world, tokens)
-        assert thin_delta_list_job(str(_volume), _RESET, "inc") == (1, 1)
+        assert as_the_pool(thin_delta_list_job, str(_volume), _RESET, "inc") == (1, 1)
     else:
         tokens = [_wrote(world, [("VA", 1, 111)]), _wrote(world, [("IL", 2, 222)]), _wrote(world, [("VA", 3, 333)])]
         _list(world, tokens)

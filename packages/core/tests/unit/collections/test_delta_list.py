@@ -94,6 +94,7 @@ from threetears.core.exceptions import GenerationUnavailableError  # noqa: E402
 from threetears.core.process_workers import JobCost, MemoryMeasure, ProcessWorkers, job_cost, job_costs  # noqa: E402
 from threetears.core.testing.l1_tables import TEST_L1_TABLE  # noqa: E402
 from threetears.nats.change_log import ChangeLogState  # noqa: E402
+from packages.core.tests.copy_workers_support import as_the_pool  # noqa: E402
 
 _T, _OTHER, _INC = "votes", "tallies", "inc"
 #: the entries a block holds, as the list declares it (``delta_list``'s module docstring)
@@ -179,7 +180,7 @@ def _listed(log: _Log, table: str = _T) -> list[tuple[Any, ...]]:
 
 
 def _write(root: Path, entries: Sequence[tuple[Any, ...]], starts_after: str = f"{_INC}:0") -> tuple[int, int]:
-    return append_delta_list_job(str(root), _T, _INC, starts_after, tuple(entries))
+    return as_the_pool(append_delta_list_job, str(root), _T, _INC, starts_after, tuple(entries))
 
 
 def _entries_on_disk(root: Path, table: str = _T) -> list[tuple[Any, ...]]:
@@ -418,7 +419,7 @@ def _restored(log: _RestoredLog, count: int) -> list[str]:
 
 
 def _write_new(root: Path, log: _Log, starts_after: str = f"{_NEW}:0") -> None:
-    append_delta_list_job(str(root), _T, _NEW, starts_after, tuple(_listed(log)))
+    as_the_pool(append_delta_list_job, str(root), _T, _NEW, starts_after, tuple(_listed(log)))
 
 
 async def test_a_reader_of_a_lost_log_is_carried_onto_the_restored_list_once_its_label_vouches_for_it(
@@ -456,7 +457,7 @@ async def test_a_reader_of_a_lost_log_is_carried_onto_the_restored_list_once_its
     assert from_log.reached == DeltaListPosition(tokens[-1], 5) and log.walks == 1
 
     late = tmp_path / "late"
-    append_delta_list_job(str(late), _T, _NEW, tokens[1], ())
+    as_the_pool(append_delta_list_job, str(late), _T, _NEW, tokens[1], ())
     started_late = await _at(log, late, workers, DeltaListPosition(f"{_INC}:41", 3), tokens[-1])
     assert (started_late.span.outcome, started_late.span.reason) == ("incomplete", "before_list")
 
@@ -900,7 +901,8 @@ async def test_a_list_its_writer_has_not_begun_is_a_wait_and_a_table_no_writer_l
     assert delta_range_keys(never.span, {}).outcome == "unknown"
     assert (await delta_list_position(log, tmp_path, _T, tokens[0], workers=workers)).reason == "no_list"
 
-    append_delta_list_job(str(tmp_path), _T, "before", "before:0", ())  # the writer lists it: a former log's list
+    # the writer lists it: a former log's list
+    as_the_pool(append_delta_list_job, str(tmp_path), _T, "before", "before:0", ())
     waiting = await _at(log, tmp_path, workers, cut, tokens[3])
     assert (waiting.span.outcome, waiting.span.reason, waiting.reached) == ("incomplete", LIST_NOT_STARTED, None)
     keys = delta_range_keys(waiting.span, {})
@@ -972,7 +974,7 @@ async def test_the_writer_lists_every_record_of_the_table_in_log_order_numbered_
     publish_full_manifest(tmp_path, term=1, tables={_T: FullTable(version=f"{_INC}:0")})
     log = _Log()
     folds = await _started(tmp_path, log, workers)
-    assert _entries_on_disk(tmp_path) == [] and delta_list_head_job(str(tmp_path), _T, _INC) == (
+    assert _entries_on_disk(tmp_path) == [] and as_the_pool(delta_list_head_job, str(tmp_path), _T, _INC) == (
         0,
         f"{_INC}:0",
         f"{_INC}:0",
@@ -1344,7 +1346,9 @@ def test_a_begun_list_is_its_directory_alone_so_an_older_reader_reads_it_as_abse
     assert (tmp_path / _T / "records").is_dir()
     assert list((tmp_path / _T / "records").iterdir()) == []
     assert not delta_list_block_path(tmp_path, _T, _INC, 0).exists()
-    assert delta_list_head_job(str(tmp_path), _T, _INC) is None, "the writer's own round starts the list as before"
+    assert as_the_pool(delta_list_head_job, str(tmp_path), _T, _INC) is None, (
+        "the writer's own round starts the list as before"
+    )
     assert not (tmp_path / "not.plain").exists()
     assert begin_delta_list_job(str(tmp_path), (_T,)) == (), "begun once: a later call checks by name and makes nothing"
 
@@ -1365,15 +1369,15 @@ async def test_deleting_removes_the_blocks_whose_every_file_is_gone_and_a_read_b
     kept = files[_BLOCK + 5]
     (tmp_path / kept).parent.mkdir(parents=True, exist_ok=True)
     (tmp_path / kept).write_bytes(b"x")
-    removed, floor = thin_delta_list_job(str(tmp_path), _T, _INC)
+    removed, floor = as_the_pool(thin_delta_list_job, str(tmp_path), _T, _INC)
     assert (removed, floor) == (1, 1), "block 0 named only gone files; block 1 names a kept one"
     assert not delta_list_block_path(tmp_path, _T, _INC, 0).exists()
     thinned = await _at(log, tmp_path, workers, DeltaListPosition(f"{_INC}:1", 1), f"{_INC}:9")
     assert thinned.span.reason == "thinned"
     (tmp_path / kept).unlink()
-    removed, floor = thin_delta_list_job(str(tmp_path), _T, _INC)
+    removed, floor = as_the_pool(thin_delta_list_job, str(tmp_path), _T, _INC)
     assert (removed, floor) == (1, 2) and delta_list_block_path(tmp_path, _T, _INC, 2).exists()
-    head = delta_list_head_job(str(tmp_path), _T, _INC)
+    head = as_the_pool(delta_list_head_job, str(tmp_path), _T, _INC)
     assert head is not None and head[0] == len(files)
 
 

@@ -49,6 +49,7 @@ from threetears.core.collections.volume_fulls import (  # noqa: E402
     write_full_part,
 )
 from threetears.core.testing.published_copy import SharedCopy  # noqa: E402
+from packages.core.tests.copy_workers_support import as_the_pool  # noqa: E402
 
 _TABLE = "proj"
 _KEY = ("state", "run", "race")
@@ -140,7 +141,9 @@ async def _part_runs(table: FollowedTable, part: FullPart, path: Path) -> Any:
     """the follower's part_runs (``CopyFollower._part_runs``), in a thread: a part of no pieces only."""
     assert not part.pieces, "a pieced part is planned from its manifest, never read for its runs"
     assert table.runs is not None
-    checked, found = await asyncio.to_thread(part_runs_job, str(path), part.rows, tuple(table.key), *table.runs)
+    checked, found = await asyncio.to_thread(
+        as_the_pool, part_runs_job, str(path), part.rows, tuple(table.key), *table.runs
+    )
     return None if checked is None else CheckedFile.from_plain(checked), None if found is None else from_ipc(found)
 
 

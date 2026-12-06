@@ -55,6 +55,7 @@ from threetears.langgraph import (
 )
 from threetears.langgraph.anonymize_workers import ANONYMIZE_WORKERS, anonymize_blobs, close_anonymize_workers
 from threetears.langgraph.serde import UUIDSafeSerializer
+from packages.core.tests.copy_workers_support import as_the_pool
 
 _UNSCOPED = CheckpointScope.unscoped(reason="tests drive a single-tenant saver")
 _THREAD = "thread-erase"
@@ -967,7 +968,9 @@ class TestAFailedErasureCanBeFound:
         classification = metadata_key_classification()
 
         with pytest.raises(type(fault)) as raised:
-            anonymize_blobs(UUIDSafeSerializer, classification.identifying, classification.kept, [(*blob, False)])
+            as_the_pool(
+                anonymize_blobs, UUIDSafeSerializer, classification.identifying, classification.kept, [(*blob, False)]
+            )
 
         assert raised.value is fault
 
@@ -1336,7 +1339,7 @@ class TestARealSizedErasure:
         classification = metadata_key_classification()
 
         def anonymized_here() -> None:
-            anonymize_blobs(UUIDSafeSerializer, classification.identifying, classification.kept, blobs)
+            as_the_pool(anonymize_blobs, UUIDSafeSerializer, classification.identifying, classification.kept, blobs)
 
         # the in-process and bare passes are timed on a thread, one take a call: the test's own CPU work, three takes
         # in one turn held the loop 0.3-0.4 s (the loop-stall guard, 2026-11-30)

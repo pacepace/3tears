@@ -22,6 +22,7 @@ from threetears.core.collections.delta_list import (
 from threetears.core.collections.epoch_change import ChangedRow, EpochChange, EpochWalk
 from threetears.core.collections.moved_keys import CutRule, position_text
 from threetears.core.collections.schema_backed import BIGINT_TYPE, STRING_TYPE, Column, rail_arrow_types
+from packages.core.tests.copy_workers_support import as_the_pool
 
 INCARNATION: Final = "inc"
 #: the cut a key of no scope, or of the scope ``US``, is filed under; a shared table's keys go to ``shared``
@@ -97,7 +98,7 @@ class MovedLog:
                     entries.append(delta_list_entry(position, record))
                     self.places[record.token] = position
                 done = seq
-            append_delta_list_job(str(root), table, INCARNATION, f"{INCARNATION}:{starts_after}", entries)
+            as_the_pool(append_delta_list_job, str(root), table, INCARNATION, f"{INCARNATION}:{starts_after}", entries)
             self.folded[table] = (last, position)
 
     def at(self, token: str) -> str:

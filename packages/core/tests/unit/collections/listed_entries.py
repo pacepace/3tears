@@ -23,6 +23,7 @@ from threetears.core.collections.delta_list import (
 )
 from threetears.core.collections.epoch_change import DeltaFileRecord, EpochChange, EpochWalk
 from threetears.core.process_workers import ProcessWorkers
+from packages.core.tests.copy_workers_support import as_the_pool
 
 #: the log's incarnation every listed record's token names (``inc:<n>``)
 INCARNATION: Final = "inc"
@@ -54,7 +55,9 @@ def list_alone(root: Path, change: EpochChange) -> dict[str, Any]:
     :return: the entry as the list's block holds it
     :rtype: dict[str, Any]
     """
-    append_delta_list_job(str(root), change.table, INCARNATION, f"{INCARNATION}:0", [delta_list_entry(1, change)])
+    as_the_pool(
+        append_delta_list_job, str(root), change.table, INCARNATION, f"{INCARNATION}:0", [delta_list_entry(1, change)]
+    )
     (stored,) = json.loads(_block_path(root, change.table).read_bytes())["entries"]
     return dict(stored)
 

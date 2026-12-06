@@ -52,6 +52,7 @@ from threetears.core.process_workers import JobCost, ProcessWorkers  # noqa: E40
 from threetears.core.testing.change_costs import calibrated_in  # noqa: E402
 from threetears.core.testing.l1_tables import TEST_L1_TABLE  # noqa: E402
 from threetears.nats.change_log import ChangeLogState  # noqa: E402
+from packages.core.tests.copy_workers_support import as_the_pool  # noqa: E402
 
 _INC = "inc"
 _QUIET, _BUSY, _UNFOLDED = "votes", "tallies", "elsewhere"
@@ -413,7 +414,7 @@ async def test_a_list_an_older_fold_wrote_reads_as_before_and_an_older_reader_ne
     def older_fold_s_list(root: Path) -> tuple[_Log, str]:
         log = _Log()
         token = log.commit(_QUIET, f"{_QUIET}/v1-a1.arrow")
-        append_delta_list_job(str(root), _QUIET, _INC, f"{_INC}:0", (delta_list_entry(1, log.records[1]),))
+        as_the_pool(append_delta_list_job, str(root), _QUIET, _INC, f"{_INC}:0", (delta_list_entry(1, log.records[1]),))
         log.others(4)
         return log, token
 
@@ -429,13 +430,13 @@ async def test_a_list_an_older_fold_wrote_reads_as_before_and_an_older_reader_ne
     new_root = tmp_path / "newer"
     log, token = older_fold_s_list(new_root)
     blocks = _records_files(new_root, (_QUIET,))
-    head = delta_list_head_job(str(new_root), _QUIET, _INC)
+    head = as_the_pool(delta_list_head_job, str(new_root), _QUIET, _INC)
     folds = await _started(new_root, log, workers, (_QUIET, _BUSY), version=6, at=f"{_INC}:{log.seq}")
     await _told(folds, log, new_root, _BUSY, "w0001")
     assert _reach_path(new_root, _QUIET).is_file()
     after = _records_files(new_root, (_QUIET,))
     assert {path: body for path, body in after.items() if not path.endswith("reached.json")} == blocks
-    assert delta_list_head_job(str(new_root), _QUIET, _INC) == head
+    assert as_the_pool(delta_list_head_job, str(new_root), _QUIET, _INC) == head
     await folds.close()
 
 
@@ -444,7 +445,7 @@ async def test_a_point_ahead_of_the_list_the_reader_sees_is_not_trusted(tmp_path
     written before the point but not visible to this reader yet): the range is read as if there were no point."""
     log = _Log()
     token = log.commit(_QUIET, f"{_QUIET}/v1-a1.arrow")
-    append_delta_list_job(str(tmp_path), _QUIET, _INC, f"{_INC}:0", (delta_list_entry(1, log.records[1]),))
+    as_the_pool(append_delta_list_job, str(tmp_path), _QUIET, _INC, f"{_INC}:0", (delta_list_entry(1, log.records[1]),))
     log.others(4)
     _reach_path(tmp_path, _QUIET).write_text(json.dumps({"format": 1, "reached": f"{_INC}:{log.seq}", "position": 2}))
     log.age_out()

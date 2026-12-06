@@ -38,6 +38,7 @@ from threetears.core.collections.generation import advance_for_write  # noqa: E4
 from threetears.core.tenancy import PodTenants, tenant_column, value_tenant  # noqa: E402
 from threetears.core.testing.kv import FakeNatsClient  # noqa: E402
 from threetears.epoch import EPOCH_CHANGES_BUCKET, EpochGenerationReader, EpochGenerationSource  # noqa: E402
+from packages.core.tests.copy_workers_support import as_the_pool  # noqa: E402
 
 from packages.core.tests.unit.collections.listed_entries import list_alone, read_back  # noqa: E402
 
@@ -382,7 +383,7 @@ async def test_an_owed_clear_past_the_log_is_written_from_its_list_entry_alone(t
     record = read_epoch_change_body(
         epoch_change_body(_TABLE, None, reason="reset", owed_delta_file=_OWED, owed_kind="cleared"), _TABLE, "gone:7"
     )
-    append_delta_list_job(str(tmp_path), _TABLE, "gone", "gone:0", (delta_list_entry(1, record),))
+    as_the_pool(append_delta_list_job, str(tmp_path), _TABLE, "gone", "gone:0", (delta_list_entry(1, record),))
     workers = ProcessWorkers(workers=1, name="test owed files")
     try:
         lister = DeltaRecreator([_followed()], _NoL3(), source, root=tmp_path, generations=source, workers=workers)
