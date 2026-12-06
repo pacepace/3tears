@@ -148,6 +148,26 @@ before as well; one needless prefix read per drop per confirm is gone.
 **Added:** `DeltaKeys.copy_only`, the positions of the copy-only clears among `DeltaKeys.prefixes`
 (`read_delta_file_keys` fills it from the file's metadata).
 
+### core: the copy's as-it-is check can order whole files by their range of row stamps (switch, no caller yet)
+
+`copy_key_work.as_is_routed_of(..., ranges=..., keep_newer=True)`: for a copy holding `epoch`, a whole file is applied
+as it is only when, for every one of its keys an earlier epoch of the pass names, that epoch's highest row stamp is at
+or below the file's lowest; otherwise it goes to the merge, which compares row epochs (counted `out_of_order`). Each
+epoch's range is its record's or list entry's (`s_min`, `s_max`). A record that says no range (every writer before
+`s_max`, all 0.96.x releases) has it worked out from the file's own `epoch` column and clear stamps, one min and max of
+the file already read in the worker (counted `worked_out`); a file whose rows carry no stamp goes to the merge (counted
+`unstamped`). Equal stamps apply. Cost: no read added (one file read a pass, as before) and no Python value a row.
+
+The switch is off by default and no production caller sets it, so a copy holding `epoch` still merges every file and a
+copy holding none still applies whole files as before. The copy follower now hands the check each epoch's range (from
+the log's records, and from the list entries a catch-up from the durable list applied) with the switch off; the
+follower wiring that turns it on with the apply's compare is the fast path's order 3, after the catch-up speed is
+measured on a quiet machine.
+
+**Added:** `copy_key_work.as_is_routed_of`, `AsIsRoutes`, `row_epoch_range`; `as_is_job` takes `ranges` and
+`keep_newer` and answers the routes; `ListCatchUp.ranges`; `DeltaFileRecord.s_min` and `s_max` (filled from the log's
+records and from list entries).
+
 ### core: the shared copy's apply can keep the newer row (flag, no caller yet)
 
 `SharedCopyBackend.apply(..., keep_newer=True)` turns away a written row whose `epoch` is below the held row's of its
