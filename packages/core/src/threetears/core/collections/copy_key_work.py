@@ -2162,13 +2162,11 @@ def _record_page(
     if count and (pc.min(stamp).as_py() < 0 or pc.min(depth).as_py() < 0 or pc.max(depth).as_py() > len(key)):
         raise ValueError(f"a record entry's stamp is an epoch and its depth names 0 to {len(key)} key columns")
     columns = []
-    for at, column in enumerate(key):
+    # each named value cast and respelled by the one rule a probe of the record is (:func:`_record_keys`)
+    for at, (column, values) in enumerate(
+        zip(key, _record_keys(schema, key, prefixes, instants, canonical), strict=True)
+    ):
         typed = schema.field(column)
-        values = pc.cast(_one_array(prefixes.column(column)), typed.type)
-        if column in instants:
-            values = stored_instants(values)
-        elif column in canonical:
-            values = _one_array(canonical_texts(values, canonical[column]))
         named = pc.greater(depth, at)
         if pc.any(pc.and_(named, pc.is_null(values))).as_py():
             raise ValueError(f"a record entry names {column!r} by its depth and holds a null there")
