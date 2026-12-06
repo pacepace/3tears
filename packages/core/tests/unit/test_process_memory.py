@@ -8,6 +8,7 @@ import asyncio
 import itertools
 import os
 import time
+from pathlib import Path
 
 import pytest
 
@@ -19,6 +20,7 @@ from threetears.core.process_memory import (
     unregister_duckdb,
 )
 from threetears.core.process_workers import ProcessWorkers
+from threetears.core.shared_arrow import JobContext, SharedArrowPool, SharedArrowStore
 
 _STATUS = """Name:\tpython3
 VmPeak:\t 6000000 kB
@@ -231,3 +233,36 @@ def test_a_pool_worker_reports_under_its_pools_role() -> None:
     # the pool marked the job (the nested mark inside it marks nothing over it)
     assert job_now is not None and job_now.endswith("_reported")
     assert largest is None or largest.endswith("_reported")
+
+
+def _reported_in_store_worker(context: JobContext) -> tuple[str, str | None]:
+    """a shared Arrow pool's job: its worker's reporter's role, and the job a report made now names.
+
+    :param context: the job's context
+    :ptype context: JobContext
+    :return: the role, and the job named
+    :rtype: tuple[str, str | None]
+    """
+    reporter = start_memory_report("unused")
+    return reporter.role, reporter.report().job_now
+
+
+def test_a_shared_arrow_pool_worker_reports_under_its_pools_role(tmp_path: Path) -> None:
+    async def run() -> tuple[str, str | None]:
+        pool = SharedArrowPool(
+            SharedArrowStore(str(tmp_path / "shm"), max_bytes=16 << 20),
+            workers=1,
+            private_bytes=1 << 40,
+            name="memory test computes",
+            memory_report_seconds=0.1,
+        )
+        try:
+            answer: tuple[str, str | None] = (await pool.run(_reported_in_store_worker, read=False)).value
+        finally:
+            await pool.close()
+        return answer
+
+    role, job_now = asyncio.run(run())
+    # no process name given: the pool's name is the role
+    assert role == "memory test computes"
+    assert job_now is not None and job_now.endswith("_reported_in_store_worker")
