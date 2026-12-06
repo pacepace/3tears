@@ -36,6 +36,7 @@ from concurrent.futures import Future, ProcessPoolExecutor
 from concurrent.futures.process import BrokenProcessPool
 from typing import Any
 
+from threetears.core.process_memory import REPORT_SECONDS, job_running
 from threetears.core.processes import start_pool_worker, start_worker_server
 from threetears.core.utils.cpu_quota import arrow_io_threads, effective_cpu_count
 from threetears.observe import get_logger
@@ -104,7 +105,22 @@ def _measured_call(job: Callable[..., Any], args: tuple[Any, ...]) -> tuple[Any,
     :return: its answer, and the worker's private bytes after it
     :rtype: tuple[Any, int]
     """
-    return _plain_call(job, args), _private_bytes()
+    return _pooled_call(job, args), _private_bytes()
+
+
+def _pooled_call(job: Callable[..., Any], args: tuple[Any, ...]) -> Any:
+    """:func:`_plain_call` in a worker, marked as the job its memory report names
+    (:func:`~threetears.core.process_memory.job_running`).
+
+    :param job: the job, a module function
+    :ptype job: Callable[..., Any]
+    :param args: its arguments
+    :ptype args: tuple[Any, ...]
+    :return: its answer
+    :rtype: Any
+    """
+    with job_running(job.__qualname__):
+        return _plain_call(job, args)
 
 
 def _plain_call(job: Callable[..., Any], args: tuple[Any, ...]) -> Any:
@@ -138,10 +154,19 @@ class ProcessWorkers:
         the next: the pool is let go (its jobs running end first) and a fresh one made, so what a job's scratch
         allocated goes back to the system. None judges none
     :ptype private_bytes: int | None
+    :param memory_report_seconds: seconds between each worker's memory reports
+        (:func:`~threetears.core.process_memory.start_memory_report`, labelled by ``process_name``, else ``name``)
+    :ptype memory_report_seconds: float
     """
 
     def __init__(
-        self, *, workers: int, name: str, process_name: str | None = None, private_bytes: int | None = None
+        self,
+        *,
+        workers: int,
+        name: str,
+        process_name: str | None = None,
+        private_bytes: int | None = None,
+        memory_report_seconds: float = REPORT_SECONDS,
     ) -> None:
         if workers < 1:
             raise ValueError("a pool needs a worker")
@@ -149,6 +174,7 @@ class ProcessWorkers:
         self._name = name
         self._process_name = process_name
         self._private_bytes = private_bytes
+        self._memory_report_seconds = memory_report_seconds
         #: held while a thread makes, replaces or shuts the pool: never by the event loop
         self._lock = threading.Lock()
         self._pool: ProcessPoolExecutor | None = None
@@ -257,11 +283,18 @@ class ProcessWorkers:
                     max_workers=self._workers,
                     mp_context=start_worker_server(),
                     initializer=start_pool_worker,
-                    initargs=(os.getpid(), self._process_name, cpus, arrow_io_threads(cpus)),
+                    initargs=(
+                        os.getpid(),
+                        self._process_name,
+                        cpus,
+                        arrow_io_threads(cpus),
+                        self._process_name or self._name,
+                        self._memory_report_seconds,
+                    ),
                 )
                 self._broken = False
             pool = self._pool
-            call = _plain_call if self._private_bytes is None else _measured_call
+            call = _pooled_call if self._private_bytes is None else _measured_call
             return [pool.submit(call, job, args) for args in argument_sets]
 
     async def close(self, *, wait: bool = True) -> None:
