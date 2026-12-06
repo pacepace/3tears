@@ -36,6 +36,7 @@ from threetears.core.collections.delta_files import (  # noqa: E402
 )
 from threetears.core.arrow_keys import PREFIX_WIDTH  # noqa: E402
 from threetears.core.collections.copy_key_work import (  # noqa: E402
+    PlainRecord,
     RecordSpec,
     epoch_plan_job,
     from_ipc,
@@ -45,6 +46,7 @@ from threetears.core.collections.copy_key_work import (  # noqa: E402
     record_rows,
 )
 from threetears.core.ddl.row_epoch import epoch_wall_ms  # noqa: E402
+from threetears.core.process_workers import ProcessWorkers  # noqa: E402
 from threetears.core.testing.delta_files import apply_delta_key, apply_delta_row, read_delta_file
 
 _KEY = ("state", "geo_id")
@@ -637,7 +639,7 @@ def test_the_merge_job_hands_back_the_record_rows_of_what_it_applied(tmp_path: P
     pairs = pa.table({"__epoch": ["a:1", "a:2"], "__at": pa.array([0, 1], pa.int64())})
     plan = epoch_plan_job(ipc_bytes(pairs), 2)
 
-    def merged(record: RecordSpec | None) -> Any:
+    def merged(record: PlainRecord | None) -> Any:
         return merged_answer(
             merged_job(
                 "results",
@@ -654,11 +656,47 @@ def test_the_merge_job_hands_back_the_record_rows_of_what_it_applied(tmp_path: P
             )
         )
 
-    wait, rows, _, _, _, applied, _, kept = merged(_RECORD)
+    wait, rows, _, _, _, applied, _, kept = merged(_RECORD.plain())
     assert wait is None and rows.num_rows == 0 and applied == 2
     assert [tuple(row.values()) for row in kept.to_pylist()] == [(_MINUTE_A, 2, "VA", 1, stamp, False)]
     assert from_ipc(ipc_bytes(kept)).schema == _RECORD.schema
     assert merged(None)[7] is None
+
+
+async def test_the_merge_job_takes_its_record_through_a_worker_process(tmp_path: Path) -> None:
+    """Flips if the copy's merge job cannot be handed a table's record of recent deletes through the worker process it
+    runs in (``ProcessWorkers``, which refuses any argument that is not plain data), or the record rows it hands back
+    from there differ from the record's columns: the follower's every pass over a ``records=`` table goes this way."""
+    stamp = _at(_MINUTE_A, 3)
+    stamped = write_delta_file(tmp_path, _delta_of(deletes=[(("VA", 1), stamp)]), "w1")
+    keys = pa.table({"state": ["VA"], "geo_id": ["1"]})
+    held = pa.Table.from_pylist(
+        [{"state": "VA", "geo_id": 1, "votes": 5, "epoch": 5}], schema=pa.schema(list(_STAMPED_TYPES.items()))
+    )
+    pairs = pa.table({"__epoch": ["a:1"], "__at": pa.array([0], pa.int64())})
+    workers = ProcessWorkers(workers=1, name="test merge record")
+    try:
+        answer = await workers.run(
+            merged_job,
+            "results",
+            _KEY,
+            frozenset(),
+            ipc_bytes(keys),
+            ipc_bytes(held),
+            epoch_plan_job(ipc_bytes(pairs), 1),
+            (("a:1", stamped),),
+            (),
+            str(tmp_path),
+            b"",
+            _RECORD.plain(),
+            b"",
+        )
+    finally:
+        await workers.close()
+    wait, rows, _, _, _, applied, _, kept = merged_answer(answer)
+    assert wait is None and rows.num_rows == 0 and applied == 1
+    assert [tuple(row.values()) for row in kept.to_pylist()] == [(_MINUTE_A, 2, "VA", 1, stamp, False)]
+    assert kept.schema == _RECORD.schema
 
 
 def _delta_of(*, stamps: bool = True, deletes: Sequence[tuple[tuple[str, int], int]] = ()) -> Any:
@@ -710,7 +748,7 @@ def _merge_pass(
             (),
             str(tmp_path),
             b"",
-            _RECORD,
+            _RECORD.plain(),
             b"" if recorded is None else ipc_bytes(recorded),
         )
     )

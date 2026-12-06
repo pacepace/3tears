@@ -8110,7 +8110,7 @@ class CopyFollower:
                 tuple(sorted(whys.items())),
                 None if root is None else str(root),
                 b"" if flags is None else np.asarray(flags, dtype=bool).tobytes(),
-                spec,
+                None if spec is None else spec.plain(),
                 recorded,
             )
         )

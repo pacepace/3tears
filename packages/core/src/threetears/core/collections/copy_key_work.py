@@ -52,6 +52,7 @@ except ImportError:  # NOSILENT: the snapshot extra is optional; a copy follower
 __all__ = [
     "RECORD_BUCKET",
     "RECORD_DEPTH",
+    "PlainRecord",
     "RecordSpec",
     "record_fill",
     "record_floors",
@@ -1391,7 +1392,7 @@ def merged_job(
     whys: tuple[tuple[str, str], ...],
     root: str | None,
     excluded: bytes = b"",
-    record: RecordSpec | None = None,
+    record: PlainRecord | None = None,
     recorded: bytes = b"",
 ) -> tuple[
     tuple[str, str, str, str] | None,
@@ -1426,8 +1427,9 @@ def merged_job(
     :ptype root: str | None
     :param excluded: per key, whether a file applied as it is holds it, bool bytes; empty for none
     :ptype excluded: bytes
-    :param record: the table's record of recent deletes; None keeps none
-    :ptype record: RecordSpec | None
+    :param record: the table's record of recent deletes, plain (:meth:`RecordSpec.plain`: a worker process is handed
+        plain data alone); None keeps none
+    :ptype record: PlainRecord | None
     :param recorded: the record's entries reaching the pass's keys (``shared_copy.record_version_entries``), IPC;
         empty for none
     :ptype recorded: bytes
@@ -1449,7 +1451,7 @@ def merged_job(
         whys,
         root,
         _unflags(excluded),
-        record,
+        None if record is None else RecordSpec.of_plain(record),
         from_ipc(recorded) if recorded else None,
     )
     if wait is not None:
@@ -2086,11 +2088,18 @@ def record_fill(table: str, typed: pa.Field) -> pa.Scalar:
     )
 
 
+#: a :class:`RecordSpec` as it crosses into a worker process (:meth:`RecordSpec.plain`): the table, the record table,
+#: the record's columns as an Arrow IPC schema, the key, the instant key columns, the one-spelling key columns and
+#: their SQL types. Plain data (``process_workers.require_plain``)
+PlainRecord = tuple[str, str, bytes, tuple[str, ...], frozenset[str], tuple[tuple[str, str], ...]]
+
+
 @dataclass(frozen=True, slots=True)
 class RecordSpec:
-    """what a worker builds a table's record rows by (:func:`record_rows`), picklable: the record's columns and the
-    table's key, and the key columns the copy holds in one spelling (``instants=``, ``canonical=``), so an entry's key
-    is spelled as the copy holds the table's rows.
+    """what a worker builds a table's record rows by (:func:`record_rows`): the record's columns and the table's key,
+    and the key columns the copy holds in one spelling (``instants=``, ``canonical=``), so an entry's key is spelled as
+    the copy holds the table's rows. It crosses into a worker process as :meth:`plain`, rebuilt there by
+    :meth:`of_plain`.
 
     :ivar table: the table the record is of
     :ivar name: its record table (``shared_copy.SharedCopyBackend.record_table``)
@@ -2106,6 +2115,45 @@ class RecordSpec:
     key: tuple[str, ...]
     instants: frozenset[str] = frozenset()
     canonical: tuple[tuple[str, str], ...] = ()
+
+    def plain(self) -> PlainRecord:
+        """the spec as plain data, for a worker process's job (:meth:`of_plain` rebuilds it there).
+
+        Why (2026-12-05): a worker process is handed plain data alone (``ProcessWorkers`` refuses anything else), and
+        the spec holds an Arrow schema; handed as it was, every follower pass merging a table the copy keeps a record
+        of was refused before its job ran. The schema crosses as Arrow IPC bytes, the rest as the text, tuples and
+        frozensets it already is.
+
+        :return: the spec, plain
+        :rtype: PlainRecord
+        """
+        return (
+            self.table,
+            self.name,
+            self.schema.serialize().to_pybytes(),
+            self.key,
+            self.instants,
+            self.canonical,
+        )
+
+    @classmethod
+    def of_plain(cls, plain: PlainRecord) -> RecordSpec:
+        """the spec :meth:`plain` gave, rebuilt in the worker.
+
+        :param plain: the spec as it crossed
+        :ptype plain: PlainRecord
+        :return: the spec
+        :rtype: RecordSpec
+        """
+        table, name, schema, key, instants, canonical = plain
+        return cls(
+            table=table,
+            name=name,
+            schema=pa_ipc.read_schema(pa.py_buffer(schema)),
+            key=tuple(key),
+            instants=frozenset(instants),
+            canonical=tuple((column, kind) for column, kind in canonical),
+        )
 
 
 def record_rows(spec: RecordSpec, prefixes: pa.Table, stamps: pa.Array, copy_only: pa.Array) -> pa.Table:
