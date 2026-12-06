@@ -975,6 +975,39 @@ def _scope_at(table: FollowedTable) -> tuple[str, int] | None:
     return None if table.scope is None or at is None else (table.scope[1], at)
 
 
+def _write_parked(state: _TableState, held: frozenset[str] | None) -> Any:
+    """the batch a table parked behind a write (:meth:`CopyFollower._park_behind_write`) that stays parked while a
+    write holds ``held``: one still among its keys heard, every scope it was parked under still held, the table waiting
+    for no file and no full. Taken again, each of its keys would only be put back (its scope is held). Once any of
+    those scopes is released (the write committed or was abandoned) it is taken as any other batch is.
+
+    :param state: the table's state
+    :ptype state: _TableState
+    :param held: the scopes a write in progress holds now; None when the caller judges every key heard as to read
+    :ptype held: frozenset[str] | None
+    :return: the batch; None when none stays parked
+    :rtype: pyarrow.Table | None
+    """
+    parked, under = state.write_parked, state.write_parked_under
+    if held is None or parked is None or not under or not under <= held or state.waiting:
+        return None
+    return parked if any(batch is parked for batch in state.heard) else None
+
+
+def _unparked(state: _TableState, held: frozenset[str] | None) -> tuple[Any, ...]:
+    """a table's batches heard, less the one parked behind a write while it holds ``held`` (:func:`_write_parked`).
+
+    :param state: the table's state
+    :ptype state: _TableState
+    :param held: the scopes a write in progress holds now; None for every batch heard
+    :ptype held: frozenset[str] | None
+    :return: the batches, in the order heard
+    :rtype: tuple[pyarrow.Table, ...]
+    """
+    parked = _write_parked(state, held)
+    return state.heard if parked is None else tuple(batch for batch in state.heard if batch is not parked)
+
+
 def _take_of(answer: tuple[Any, Any, Any, int, bool]) -> _Take:
     """a take from :func:`taken_of`'s answer: the pairs' positions read as numpy (the column's own buffer).
 
@@ -2056,6 +2089,14 @@ class _TableState:
         from it and reads no file for them. Why (2026-12-06): read again every pass, a 1.8M-key backlog cut at 250,000
         keys read every remaining file eight times. A pair whose batch is no longer heard is let go when the batches
         are replaced (:meth:`heard_now`)
+    :ivar write_parked: the keys a pass put back because a write in progress holds their scope, as one batch of
+        ``heard`` (by its identity): no pass takes it again while every scope of ``write_parked_under`` is still held
+        (:func:`_write_parked`, :meth:`CopyFollower._park_behind_write`). They stay heard keys at their epochs:
+        nothing is timed, capped or forgotten. Why (2026-12-06, a load from empty,
+        ``diagnosis-serving-cold-start-memory``): every pass while a write held a scope took its keys and put them
+        back, 136.7M keys taken and 2,813 s of the follower in one load, for 1.7M keys held. None: none parked
+    :ivar write_parked_under: the write's scopes ``write_parked`` was parked under: every key of it is of one of them.
+        Empty when none is parked
     """
 
     heard: tuple[Any, ...] = ()
@@ -2069,6 +2110,8 @@ class _TableState:
     whole_left_out: Mapping[str, int] = field(default_factory=frozen)
     parked: Any = None
     heard_scopes: tuple[tuple[Any, Any], ...] = ()
+    write_parked: Any = None
+    write_parked_under: frozenset[str] = frozenset()
 
     @property
     def waiting(self) -> bool:
@@ -2125,7 +2168,35 @@ class _TableState:
         # the batches' identities, each batch alive in ``heard`` while it is used
         still = {id(batch) for batch in heard}
         scopes = tuple(pair for pair in self.heard_scopes if id(pair[0]) in still)
-        return replace(self, heard=heard, heard_count=sum(batch.num_rows for batch in heard), heard_scopes=scopes)
+        # a batch parked behind a write that is no longer heard is let go with it
+        parked = self.write_parked if id(self.write_parked) in still else None
+        return replace(
+            self,
+            heard=heard,
+            heard_count=sum(batch.num_rows for batch in heard),
+            heard_scopes=scopes,
+            write_parked=parked,
+            write_parked_under=self.write_parked_under if parked is not None else frozenset(),
+        )
+
+    def parked_behind_write(self, parked: Any, under: frozenset[str], rest: tuple[Any, ...]) -> _TableState:
+        """this state with ``parked`` first among its batches heard, parked behind a write holding ``under``, and
+        ``rest`` heard after it. The keys heard are the same keys: their count stays.
+
+        :param parked: the keys put back for the write's scopes, one batch
+        :ptype parked: pyarrow.Table
+        :param under: the write's scopes they were put back for
+        :ptype under: frozenset[str]
+        :param rest: every other batch heard, in order
+        :ptype rest: tuple[pyarrow.Table, ...]
+        :return: the next state
+        :rtype: _TableState
+        """
+        heard = (parked, *rest)
+        # function-local: the batches' identities, each batch alive in ``heard`` while it is used
+        still = {id(batch) for batch in heard}
+        scopes = tuple(pair for pair in self.heard_scopes if id(pair[0]) in still)
+        return replace(self, heard=heard, heard_scopes=scopes, write_parked=parked, write_parked_under=under)
 
     def with_heard_scopes(self, pairs: tuple[tuple[Any, Any], ...]) -> _TableState:
         """this state with ``pairs`` (a batch heard and its keys' states) added to :attr:`heard_scopes`, those of a
@@ -2151,7 +2222,15 @@ class _TableState:
         :rtype: _TableState
         """
         whole = None if why is None else (why if self.whole is None else self.whole)
-        return replace(self, heard=(), heard_count=0, partitions=(), whole=whole)
+        return replace(
+            self,
+            heard=(),
+            heard_count=0,
+            partitions=(),
+            whole=whole,
+            write_parked=None,
+            write_parked_under=frozenset(),
+        )
 
 
 def _held_by_full(epoch: str | None, floor: tuple[str, int] | None, after: FullWait) -> bool:
@@ -3319,6 +3398,40 @@ class CopyFollower:
         parked = state.heard[0] if keys and state.heard else None
         self._put(table, replace(state, parked=parked, held_count=keys))
         _HELD_WHILE_WAITING.labels(table=table).set(keys)
+
+    def _park_behind_write(self, table: str, held: frozenset[str], put: int) -> None:
+        """a pass put back ``table``'s keys whose scope a write in progress holds (``held``: every scope the pass
+        held), just now as its ``put`` newest-put-back batches: they are parked as one batch, joined after any batch
+        parked before and untaken this pass (:func:`_write_parked`), under ``held``. No pass takes them again while the
+        write holds every scope of ``held``. The write's commit or abandon releases its scopes: the stamp's row moves
+        and pokes a pass (:meth:`_on_stamp_moved`), and that pass, the write holding fewer scopes, takes them.
+
+        Nothing is timed, capped or forgotten: they stay heard keys at their epochs (the status's ``pending`` counts
+        them), read once and applied with every later key of theirs, which the same write holds and this joins to them.
+
+        Never called for a pass that also held scopes back for the bound (its put-back keys may be theirs, and those
+        are due the next pass), nor for one that put back a key heard past the generation read before its stamp (due
+        the next pass's stamp, not a write): such a pass leaves what it put back to be taken again, as before.
+
+        :param table: the table
+        :ptype table: str
+        :param held: the write's scopes, every scope the pass held
+        :ptype held: frozenset[str]
+        :param put: how many batches the pass just put back, at the head of the table's batches heard
+        :ptype put: int
+        :return: nothing
+        :rtype: None
+        """
+        state = self._states[table]
+        if not put or state.waiting:
+            return
+        before = _write_parked(state, held)
+        new = state.heard[:put]
+        # oldest first, as they were heard; one batch: the Arrow tables' chunks joined, nothing copied
+        batches = new if before is None else (before, *new)
+        parked = batches[0] if len(batches) == 1 else joined(batches, _heard_schema(self._tables[table].key))
+        rest = tuple(batch for batch in state.heard[put:] if batch is not before)
+        self._put(table, state.parked_behind_write(parked, held, rest))
 
     def _end_held_count(self, table: str) -> None:
         """``table`` holds nothing heard while waiting for a file any more: its count and gauge are zero.
@@ -6302,10 +6415,11 @@ class CopyFollower:
             # the scopes waiting tables' keys heard name, found in the worker; it ends with a drain and no await after
             known = await self._heard_scopes(first)
             label = self._label(first, held, known=known)
-            if self._nothing_to_read() and not self._staged and label == self._status.stamp:
+            # keys parked behind a write that still holds their scopes are not this pass's to read (_write_parked)
+            if self._nothing_to_read(held) and not self._staged and label == self._status.stamp:
                 self._say(FollowerPhase.FOLLOWING, _current_said(label, held))
                 return True
-            if self._nothing_to_read() and not self._staged and self._applied_mark in self._stamps:
+            if self._nothing_to_read(held) and not self._staged and self._applied_mark in self._stamps:
                 return await self._relabel(first, label, held=held)
             # a backlog past the pass's bound is taken a few whole scopes at a time, the rest held (PASS_STAGE_KEYS);
             # a scope past it alone is staged a slice a pass and applied once whole (only under a stamp naming scopes,
@@ -6314,6 +6428,8 @@ class CopyFollower:
             deferred = deferral.scopes
             part = deferral.cut
             self._part_staged = part
+            # the write's own scopes: what is parked behind it is judged by these alone, never the backlog bound's
+            writes = held
             if deferred:
                 held = held | deferred
             # the keys a cleared prefix reaches join the keys heard; none is left queued past the last drain, so the
@@ -6329,7 +6445,7 @@ class CopyFollower:
             self._wait_held = frozen(
                 {name: states for name in self._tables if (states := self._light_holds(name)) is not None}
             )
-            pending, whole, partitions = self._take(held, writing=writing, splits=deferral.splits)
+            pending, whole, partitions = self._take(held, writing=writing, splits=deferral.splits, writes=writes)
             # each phase's seconds and what it moved, said on the pass's line (why: replay run 20's passes took 50-70 s,
             # 23-47 s staging and 20-36 s applying, and the logs could not say where)
             staging = time.monotonic()
@@ -6340,7 +6456,8 @@ class CopyFollower:
                 "staged_before": sum(batch.num_rows for pairs in self._staged_heard.values() for batch in pairs),
             }
             try:
-                await self._stage(pending, whole, held, bars)
+                # a pass that held scopes back for the bound parks nothing: the keys it puts back may be theirs
+                await self._stage(pending, whole, held, bars, park=None if deferred else writes)
                 await self._stage_partitions(partitions, held)
             except LookupError as exc:
                 # stages were lost while this pass staged: what it had not staged is put back, and the stage of each
@@ -6566,31 +6683,36 @@ class CopyFollower:
         """
         return any(state.cleared and not state.waiting for state in self._states.values())
 
-    def _nothing_to_read(self) -> bool:
+    def _nothing_to_read(self, held: frozenset[str] | None = None) -> bool:
         """whether nothing heard is left for a pass to read: a table waiting for a delta file or its full holds what was
-        heard of it, which is not a pass's to apply.
+        heard of it, which is not a pass's to apply; nor are keys parked behind a write while it holds ``held``
+        (:func:`_write_parked`).
 
+        :param held: the scopes a write in progress holds now; None judges every key heard as to read
+        :ptype held: frozenset[str] | None
         :return: whether nothing is
         :rtype: bool
         """
-        return not any(self._to_read(name, state) for name, state in self._states.items())
+        return not any(self._to_read(name, state, held) for name, state in self._states.items())
 
-    def _to_read(self, name: str, state: _TableState) -> bool:
-        """whether a pass has something of a table to read: anything heard of a table not waiting; of one whose loads'
-        waits hold only their own states (:meth:`_light_holds`), a batch heard since its parked one, a partition, or a
-        prefix of another state cleared.
+    def _to_read(self, name: str, state: _TableState, held: frozenset[str] | None = None) -> bool:
+        """whether a pass has something of a table to read: anything heard of a table not waiting, less a batch parked
+        behind a write while it holds ``held``; of one whose loads' waits hold only their own states
+        (:meth:`_light_holds`), a batch heard since its parked one, a partition, or a prefix of another state cleared.
 
         :param name: the table
         :ptype name: str
         :param state: its state
         :ptype state: _TableState
+        :param held: the scopes a write in progress holds now; None for every key heard
+        :ptype held: frozenset[str] | None
         :return: whether it has
         :rtype: bool
         """
         if state.whole is not None:
             return True
         if not state.waiting:
-            return bool(state.heard or state.partitions or state.cleared)
+            return bool(_unparked(state, held) or state.partitions or state.cleared)
         light = self._light_holds(name)
         if light is None:
             return False
@@ -7220,18 +7342,21 @@ class CopyFollower:
                 continue
             if state.file_waits and self._light_holds(name) is None:
                 continue
+            # keys parked behind a write that still holds their scopes are not this pass's (_take leaves them, by the
+            # same judgment): they count once a pass takes them
+            batches = _unparked(state, held)
             if table.scope is None:
                 if not writing:
-                    always += sum(batch.num_rows for batch in state.heard)
+                    always += sum(batch.num_rows for batch in batches)
                 continue
             if table.scope_in_key is None:
-                if state.heard:
-                    rowed[name] = state.heard
+                if batches:
+                    rowed[name] = batches
                 continue
             column = table.key[table.scope_in_key]
-            columns.extend((table.scope[1], batch.column(column)) for batch in state.heard)
-            if not state.file_waits and state.heard:
-                heard[name] = state.heard
+            columns.extend((table.scope[1], batch.column(column)) for batch in batches)
+            if not state.file_waits and batches:
+                heard[name] = batches
         newly = sum(len(column) for _, column in columns) + sum(
             batch.num_rows for batches in rowed.values() for batch in batches
         )
@@ -7368,7 +7493,12 @@ class CopyFollower:
         return from_ipc(answer).column(_SCOPE).combine_chunks()
 
     def _take(
-        self, held: frozenset[str], *, writing: bool, splits: Mapping[str, _HeardSplit] = _NO_SPLITS
+        self,
+        held: frozenset[str],
+        *,
+        writing: bool,
+        splits: Mapping[str, _HeardSplit] = _NO_SPLITS,
+        writes: frozenset[str] | None = None,
     ) -> tuple[dict[str, tuple[Any, ...]], dict[str, str], dict[str, list[Mapping[str, str]]]]:
         """take what was heard for this pass (the owner's snapshot), leaving pending what a write in progress holds.
 
@@ -7387,6 +7517,10 @@ class CopyFollower:
         :param splits: each table's batches heard split by the scopes this pass holds back (:meth:`_deferred_scopes`):
             the held-back ones stay heard, untaken, while the table's batches still begin with those split
         :ptype splits: Mapping[str, _HeardSplit]
+        :param writes: the scopes the write itself holds (``held`` less those held back for the bound): a batch parked
+            behind a write stays heard, untaken, while it holds every scope the batch was parked under
+            (:func:`_write_parked`); None parks nothing
+        :ptype writes: frozenset[str] | None
         :return: each table's batches taken, the tables read whole and why, and the partitions taken
         :rtype: tuple[dict[str, tuple[Any, ...]], dict[str, str], dict[str, list[Mapping[str, str]]]]
         """
@@ -7417,7 +7551,10 @@ class CopyFollower:
             # a table whose loads' waits hold only their own states: those states' keys stay held, as a write in
             # progress's scopes do (_stage), and every other state's are taken; a batch parked for those states alone
             # is taken again only beside something heard since
-            batches = state.heard
+            # keys parked behind a write stay heard, untaken, while it holds every scope they were parked under:
+            # taken, each would only be put back (never a waiting table's: _write_parked)
+            parked = _write_parked(state, writes)
+            batches = _unparked(state, writes)
             kept: tuple[Any, ...] = ()
             kept_scopes: tuple[tuple[Any, Any], ...] = ()
             split = splits.get(name)
@@ -7448,6 +7585,8 @@ class CopyFollower:
             if batches or go:
                 # what this pass takes leaves the table's state in one replacement
                 left = tuple(p for p in parts if p not in go) if go else parts
+                if parked is not None:
+                    kept = (parked, *kept)
                 taken = state.heard_now(kept).with_heard_scopes(kept_scopes) if batches else state
                 self._put(name, replace(taken, partitions=left))
         return pending, whole, partitions
@@ -8147,6 +8286,8 @@ class CopyFollower:
         whole: dict[str, str],
         held: frozenset[str],
         bars: Mapping[str, str | None] = _NO_BARS,
+        *,
+        park: frozenset[str] | None = None,
     ) -> None:
         """stage each table's change beside the copy, a page at a time, onto what earlier passes staged. Each table's
         entry leaves ``pending`` or ``whole`` once its stage is complete.
@@ -8157,6 +8298,11 @@ class CopyFollower:
         :ptype whole: dict[str, str]
         :param held: the scopes a write in progress holds
         :ptype held: frozenset[str]
+        :param bars: each table's generation as read before the pass's stamp
+        :ptype bars: Mapping[str, str | None]
+        :param park: the write's scopes, when they are every scope this pass holds: the keys it puts back for them are
+            parked behind the write (:meth:`_park_behind_write`); None parks nothing
+        :ptype park: frozenset[str] | None
         :return: nothing
         :rtype: None
         """
@@ -8269,6 +8415,12 @@ class CopyFollower:
                 # commit: poked now, since the commit may have nothing more to tell this copy
                 self._poked.set()
             self._put_back(name, staged.late, staged.late_keys)
+            if park and name not in self._wait_held and not take.later:
+                # how many batches this pass just put back, at the head of the table's batches heard (_put_back)
+                put = int(take.left is not None and take.left.num_rows > 0) + int(
+                    staged.late is not None and staged.late.num_rows > 0
+                )
+                self._park_behind_write(name, park, put)
             if staged.pairs.num_rows:
                 self._staged_more(table, staged, keys_stage, rows_stage)
             del pending[name]
