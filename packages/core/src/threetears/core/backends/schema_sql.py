@@ -104,6 +104,7 @@ __all__ = [
     "transport_param",
     "upsert_set_columns",
     "transport_params_bytes",
+    "versioned_write_set",
 ]
 
 # column type tags (string-duplicated here so this module stays import-cycle-free;
@@ -812,10 +813,12 @@ def _named_set(mutable: Sequence[Column], named: Collection[str] | None) -> list
 def upsert_set_columns(schema: TableSchema, data: Mapping[str, Any], *, fenced: bool = False) -> list[str]:
     """the columns a single-row write of ``data`` sets in a row L3 already holds: every other keeps its held value.
 
-    What a delta file records for each row (:mod:`~threetears.core.collections.delta_files`), so a copy applies the
-    write as L3 merged it. Read off the statements themselves: a single-row upsert's ``DO UPDATE SET``
-    (:func:`build_insert_sql`, :func:`build_cas_upsert_sql`, :func:`build_ordered_upsert_sql`: the mutable columns
-    the row names) and the fenced ``UPDATE`` (``fenced``: :func:`cas_mutable_columns_for_data`). A bulk statement's
+    What a delta file records for each row of a table that keeps no versions
+    (:mod:`~threetears.core.collections.delta_files`), so a copy applies the write as L3 merged it; a versioned table's
+    file records every column (:func:`versioned_write_set`). Read off the statements themselves: a single-row
+    upsert's ``DO UPDATE SET`` (:func:`build_insert_sql`, :func:`build_cas_upsert_sql`,
+    :func:`build_ordered_upsert_sql`: the mutable columns the row names) and the fenced ``UPDATE`` (``fenced``:
+    :func:`cas_mutable_columns_for_data`). A bulk statement's
     is :func:`bulk_update_columns` (every mutable column emitted, named by the row or not). A key or immutable column
     (``date_created``) is never set; a table that ignores conflicts, or raises on them, sets none in a held row.
 
@@ -835,6 +838,41 @@ def upsert_set_columns(schema: TableSchema, data: Mapping[str, Any], *, fenced: 
         return [c.name for c in cas_mutable_columns_for_data(schema, row)]
     mutable = _mutable_emitted(schema, insert_columns_for_data(schema, row))
     return [c.name for c in _named_set(mutable, row)]
+
+
+def versioned_write_set(schema: TableSchema) -> list[str] | None:
+    """the columns a delta file records as written by any write of a versioned table (``TableSchema.versioned``): every
+    one of its columns, in declared order. None for any other table, whose file records what its statement sets
+    (:func:`upsert_set_columns`, :func:`bulk_update_columns`). The one rule every writer of a delta file asks: a single
+    row (``SchemaBackedCollection._record_one``), a bulk or copied write (``_bulk_written``), an Arrow write
+    (``save_arrow``) and a load from files (``_save_load_delta``).
+
+    Why (owner's ruling, 2026-12-05): every write of a versioned table is a plain ``INSERT`` of the key's whole new
+    version (:func:`_with_conflict_clause`: no conflict clause, never an update in place), so L3's newest row of the key
+    holds, in every column, what that ``INSERT`` stored: the value the write sent, NULL for a nullable column it left
+    out, the fixed default for a ``server_default`` column it left out (a default the database computes is refused
+    where the table opts in, ``TableSchema._refuse_undecided``), the ``date_created`` and ``epoch`` it was sent with,
+    the gone flag false. Nothing carries the earlier version's values forward. The file's row already holds those same
+    values (the row as sent; a column left out is its fixed default or null, ``delta_files._rows_table`` and
+    ``_typed``), so it records every column as written, and a copy or the fold applying it over a held row ends with
+    L3's row. A set read off ``mutable_columns()`` (as upserts record) left out the key, ``date_created``, ``epoch``,
+    the gone flag and, for a single row, every column the row did not name, so the copy kept the held row's values
+    there while L3 held NULL, the default or the new ``date_created`` (reports design-delta-save-overlaps-the-copy.md,
+    "Diagnosis: on a versioned table a write's file can say less than L3 stored").
+
+    **What it costs.** Nothing a row: a row names its set by an int32 index into the file's distinct sets, one set a
+    kind of write, listed once in the file's metadata. A versioned table's writes now share this one set, so a file
+    lists one set of every column's name where it listed one or more sets of most of them; a load's file lists it in
+    place of the empty set.
+
+    :param schema: table schema
+    :ptype schema: TableSchema
+    :return: every column's name, or None for a table that keeps no versions
+    :rtype: list[str] | None
+    """
+    if not getattr(schema, "versioned", False):
+        return None
+    return [column.name for column in schema.columns]
 
 
 def _mutable_emitted(schema: TableSchema, cols: Sequence[Column]) -> list[Column]:

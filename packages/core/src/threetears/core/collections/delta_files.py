@@ -40,13 +40,26 @@ Applied as L3 merged each row (:class:`HeldDeltaRows`, :func:`fold_delta_tables`
 :func:`~threetears.core.testing.delta_files.apply_delta_row`, the tests' reference), a copy or a fold ends exactly as L3
 does.
 
+**A versioned table's write sets every column** (owner's ruling, 2026-12-05). Its every write is a plain ``INSERT`` of
+the key's whole new version, never a merge, so L3's newest row is the file's row in every column: those the write
+named, a nullable one it left out (null), a fixed default it left out (the default), the key, ``date_created`` and
+``epoch`` as sent, the gone flag false. Its rows record every column as written
+(:func:`~threetears.core.backends.schema_sql.versioned_write_set`, the one rule its writers ask, a load's included), so
+a copy holding an older version takes the new one whole, as L3 does, and such a file is whole for any copy's columns
+(:meth:`DeltaTable.whole_rows`). Before, its rows recorded the upsert's ``SET`` list, and a copy kept the held version's
+values where L3 held null, the default or the new ``date_created`` (reports
+design-delta-save-overlaps-the-copy.md, "Diagnosis: on a versioned table a write's file can say less than L3 stored").
+The format is unchanged: only the sets are fuller, so a reader of either age reads a file of either age (a file written
+before keeps its narrower sets, read as they say).
+
 **A fixed default is written in; anything the database decides is refused** (decision 20). A column with a
 ``server_default`` that a write leaves out is left out of its ``INSERT``, so a new row takes the default. When the
 default is a fixed value (``'active'``, ``0``, ``false``), the writer puts that value in the file's row
 (:attr:`TableDelta.defaults`), as the database fills it; it is not among the columns the write set, so a row L3
-already held keeps its value, as the ``DO UPDATE`` that never names the column keeps it. The file never says whether a
-row was new: the copy and the fold tell, by whether they hold the key, which is how L3 told (the conflict). A default
-the database computes (``now()``, a sequence) or a guarded write (one the database may skip) cannot be known before
+already held keeps its value, as the ``DO UPDATE`` that never names the column keeps it (on a versioned table it is: the
+new version holds the default, above). The file never says whether a row was new: the copy and the fold tell, by
+whether they hold the key, which is how L3 told (the conflict). A default the database computes (``now()``, a
+sequence) or a guarded write (one the database may skip) cannot be known before
 the commit, so such a table is refused where it opts in
 (:class:`~threetears.core.collections.schema_backed.TableSchema`).
 
@@ -562,8 +575,9 @@ class TableDelta:
     :ivar name: the table
     :ivar types: each column's Arrow type, in the table's column order (``rail_arrow_types``)
     :ivar key: the key columns, in key order
-    :ivar parts: each write's part, ``("rows", rows, written)``, ``("arrow", table, written)`` or
-        ``("deletes", keys, ())``; ``written`` is one set of columns for every row, or a list of one a row. An
+    :ivar parts: each write's part, ``("rows", rows, written)``, ``("arrow", table, written)``,
+        ``("load", given, counts, constants, written)`` or ``("deletes", keys, ())``; ``written`` is one set of columns
+        for every row, or a list of one a row (every column for a versioned table, ``versioned_write_set``). An
         append-only log of immutable chunks, replaced whole (:func:`~threetears.core.frozen_state.with_chunk`): read it
         in order with ``itertools.chain.from_iterable``
     :ivar entries: rows written and keys deleted so far: one a key the transaction enrolled
@@ -903,11 +917,15 @@ class TableDelta:
             self.parts = with_chunk(self.parts, (("deletes", keys, (), scope, epoch),))
             self.entries += len(keys)
 
-    def load(self, given: Sequence[Any], counts: Sequence[int], constants: Mapping[str, Any]) -> None:
+    def load(
+        self, given: Sequence[Any], counts: Sequence[int], constants: Mapping[str, Any], written: Sequence[str] = ()
+    ) -> None:
         """add one request of a load from files: each file's rows the caller gave (:attr:`LoadDelta.rows`: an Arrow
-        table or record batch, or a parquet file's path), the rows each file holds, and the load's constants. A copy
-        inserts and sets no column of a row already held (it fails the load instead), so its rows name no column
-        written. Joined and checked against the counts where the file is made (:func:`_load_delta_rows`).
+        table or record batch, or a parquet file's path), the rows each file holds, the load's constants, and the
+        columns its rows write. A copy inserts and sets no column of a row already held (it fails the load instead), so
+        on a table that keeps no versions its rows name no column written; on a versioned table each row is the key's
+        whole new version, every column written (``schema_sql.versioned_write_set``). Joined and checked against the
+        counts where the file is made (:func:`_load_delta_rows`).
 
         :param given: the request's files' rows, one entry a file
         :ptype given: Sequence[Any]
@@ -915,11 +933,13 @@ class TableDelta:
         :ptype counts: Sequence[int]
         :param constants: column -> the value every row takes for it
         :ptype constants: Mapping[str, Any]
+        :param written: the columns every row of the load writes; none for a table that keeps no versions
+        :ptype written: Sequence[str]
         :return: nothing
         :rtype: None
         """
         if given:
-            self.parts = with_chunk(self.parts, (("load", list(given), list(counts), dict(constants)),))
+            self.parts = with_chunk(self.parts, (("load", list(given), list(counts), dict(constants), tuple(written)),))
             self.entries += sum(counts)
 
     def segments(self) -> list[tuple[Any, ...]]:
@@ -928,7 +948,7 @@ class TableDelta:
         it was handed. Blocking: run it on a thread.
 
         :return: each segment: ``("typed", table, written)``, ``("arrow", table, written)``, ``("deleted", table)``
-            or ``("load", given, counts, constants)``
+            or ``("load", given, counts, constants, written)``
         :rtype: list[tuple]
         :raises ImportError: without pyarrow
         """
@@ -1277,8 +1297,11 @@ def build_file_table(
         elif kind == "arrow":
             segment, written = _typed(part, types, defaults), rest[0]
         elif kind == "load":
-            # a COPY inserts and sets no column of a row already held: none written
+            # a COPY inserts and sets no column of a row already held: none written, but on a versioned table, whose
+            # rows are each key's whole new version: every column (TableDelta.load). A segment of four (one made
+            # before the written columns rode with it) names none
             segment = _typed(_load_delta_rows(part, rest[0], rest[1]), types, defaults)
+            written = rest[2] if len(rest) > 2 else ()
         else:
             segment = part
         if written and not isinstance(written[0], str):
@@ -3190,7 +3213,9 @@ class HeldDeltaRows:
                 # every write leaves a new version at its own epoch in L3. A held key kept its first epoch when a later
                 # file rewrote it, and a reader comparing epochs compared against a stale one. Every applied row's
                 # epoch is taken, a null one too (a file of an older writer, or one lacking the column): the row is then
-                # of an unknown version, and the next file's row wins it by order, never turned away by a stale epoch
+                # of an unknown version, and the next file's row wins it by order, never turned away by a stale epoch.
+                # A versioned table's file names it in every set now (schema_sql.versioned_write_set); this still
+                # covers a file written before
                 from_file = np.ones(len(keys), dtype=bool)
             if not from_file.any():
                 continue

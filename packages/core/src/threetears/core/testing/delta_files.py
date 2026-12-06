@@ -97,7 +97,9 @@ def apply_delta_row(held: Mapping[str, Any] | None, change: DeltaChange) -> dict
     it (a column it left out is its fixed database default, or null). A row L3 held keeps every column the write did not set, its key and its ``date_created``
     (immutable, never set by an upsert) among them, and takes the file's value of each column the write set
     (:func:`~threetears.core.backends.schema_sql.upsert_set_columns`); a write that set none (a table that ignores
-    conflicts) leaves it as it was. Pure: the rule the copy and the fold apply a file by, in Arrow
+    conflicts) leaves it as it was. A versioned table's write names every column, its key and ``date_created`` among
+    them (:func:`~threetears.core.backends.schema_sql.versioned_write_set`): the held row becomes the file's row, as
+    L3's newest version is the one the write appended. Pure: the rule the copy and the fold apply a file by, in Arrow
     (:class:`~threetears.core.collections.delta_files.HeldDeltaRows`), here a row at a time as the tests' reference.
 
     :param held: the row held before the change, keyed by column; None when there was none

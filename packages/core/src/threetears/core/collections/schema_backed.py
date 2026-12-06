@@ -118,6 +118,7 @@ from threetears.core.backends.schema_sql import (
     json_default as _json_default,
     sql_cast,
     upsert_set_columns,
+    versioned_write_set,
 )
 from threetears.core.backends.sql import SqlL3Backend
 from threetears.core.cache.l1_lru import L1_EVICTION_INFO, declare_l1_table
@@ -3541,8 +3542,10 @@ class SchemaBackedCollection(BaseCollection[EntityT], Generic[EntityT]):
 
     def _record_one(self, data: dict[str, Any], conn: Any, writer: str, *, fenced: bool = False) -> None:
         """record one row a store write sends, and the columns its statement sets in a row already held
-        (:func:`~threetears.core.backends.schema_sql.upsert_set_columns`), for the delta file of a table that opts
-        in: on the caller's transaction, or refused when there is none to save the file before.
+        (:func:`~threetears.core.backends.schema_sql.upsert_set_columns`; every column for a versioned table, whose
+        write appends a whole new version, :func:`~threetears.core.backends.schema_sql.versioned_write_set`), for the
+        delta file of a table that opts in: on the caller's transaction, or refused when there is none to save the file
+        before.
 
         :param data: the row as sent
         :ptype data: dict[str, Any]
@@ -3562,13 +3565,17 @@ class SchemaBackedCollection(BaseCollection[EntityT], Generic[EntityT]):
         if transaction is None:
             self._refuse_unfiled(writer)
         else:
-            transaction.record_rows(self, [data], upsert_set_columns(self.schema, data, fenced=fenced))
+            whole = versioned_write_set(self.schema)
+            written = upsert_set_columns(self.schema, data, fenced=fenced) if whole is None else whole
+            transaction.record_rows(self, [data], written)
 
     def _bulk_written(
         self, rows: Sequence[Mapping[str, Any]], store: Any, *, copy: bool
     ) -> list[str] | list[list[str]]:
         """the columns :meth:`save_rows`' statements set in a row already held, for a table that opts in to delta
-        files: a bulk statement's one ``SET`` list (every mutable column its first row's columns emit,
+        files: every column for a versioned table, whichever way its rows go (each is a whole new version,
+        :func:`~threetears.core.backends.schema_sql.versioned_write_set`); otherwise a bulk statement's one ``SET``
+        list (every mutable column its first row's columns emit,
         :func:`~threetears.core.backends.schema_sql.bulk_update_columns`), none for a copy (it inserts and never
         updates), or each row's own when the store upserts a row at a time.
 
@@ -3581,7 +3588,13 @@ class SchemaBackedCollection(BaseCollection[EntityT], Generic[EntityT]):
         :return: one list for every row, or one a row
         :rtype: list[str] | list[list[str]]
         """
-        if not self.writes_delta_files or not rows or copy:
+        if not self.writes_delta_files or not rows:
+            return []
+        whole = versioned_write_set(self.schema)
+        if whole is not None:
+            # one list for every row, never one a row: a row-at-a-time store's rows share it too
+            return whole
+        if copy:
             return []
         if isinstance(store, BulkDurableStore):
             return bulk_update_columns(self.schema, insert_columns_for_data(self.schema, dict(rows[0]))) or []
@@ -4208,14 +4221,10 @@ class SchemaBackedCollection(BaseCollection[EntityT], Generic[EntityT]):
         # enrolled before the write, so a write whose outcome is unknown is settled with the rest; a versioned table's
         # append names its epoch, which the transaction checks against its run markers of the table (enroll_all)
         transaction.enroll_all(enrollments, epoch=self._appended_epoch(stamps))
-        # an append (a versioned table's new version) replaces the key's row whole, as the upsert it stands for set every
-        # mutable column: its delta file records that SET list, never the append's empty one
-        written = (
-            bulk_update_columns(self.schema, insert_columns_for_data(self.schema, dict.fromkeys(stamped.column_names)))
-            or []
-            if plan.kind == "append"
-            else plan.update_columns
-        )
+        # a versioned table's write (an append, or a copy) is a whole new version: its file records every column, as
+        # the INSERT stored it (versioned_write_set: why); any other table's, the SET list its upsert names
+        whole = versioned_write_set(self.schema)
+        written: Sequence[str] = plan.update_columns if whole is None else whole
         transaction.record_arrow(self, stamped, written)
         # every key leaves L1 in one write before the store's, not one write a key
         await self._evict_l1_many_off_loop(keys)
@@ -4958,7 +4967,8 @@ class SchemaBackedCollection(BaseCollection[EntityT], Generic[EntityT]):
         drops: LoadDelta | None = None,
     ) -> dict[str, str]:
         """save one request's delta file before the request is sent: its files' rows the caller gave, with the load's
-        constants, written as a copy writes them (inserted, never merged onto a row held).
+        constants, written as a copy writes them (inserted, never merged onto a row held; a versioned table's rows are
+        whole new versions, every column written).
 
         :param request: the request's files
         :ptype request: Sequence[LoadFile]
@@ -4977,8 +4987,15 @@ class SchemaBackedCollection(BaseCollection[EntityT], Generic[EntityT]):
         :raises DeltaFileRefusedError: when no delta files directory is configured
         """
         table_delta = self.table_delta()
-        # joined, typed, checked against the files' counts and saved in the worker process the save runs in
-        table_delta.load([given[id(file)] for file in request], [file.rows for file in request], constants)
+        # joined, typed, checked against the files' counts and saved in the worker process the save runs in; a versioned
+        # table's load appends whole new versions, so its rows record every column written (versioned_write_set: why),
+        # any other's none (a COPY sets no column of a row held)
+        table_delta.load(
+            [given[id(file)] for file in request],
+            [file.rows for file in request],
+            constants,
+            versioned_write_set(self.schema) or (),
+        )
         if drops is not None:
             # applied after the request's rows, its own under them too: no statement, L3 keeps them
             table_delta.copy_clears(drops.copy_only_prefixes, scope=drops.copy_only_scope)
