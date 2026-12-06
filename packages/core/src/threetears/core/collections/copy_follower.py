@@ -187,7 +187,7 @@ from threetears.core.collections.delta_files import (
     read_delta_file_keys,
 )
 from threetears.core.frozen_state import frozen, with_chunk, with_entries, with_entry, without_entries, without_entry
-from threetears.core.ddl.row_epoch import cleanup_floor, epoch_wall_ms
+from threetears.core.ddl.row_epoch import EPOCH_COLUMN, cleanup_floor, epoch_wall_ms
 from threetears.core.collections.epoch_change import (
     EVERY_STATE,
     RECORD_DROPPED,
@@ -8094,8 +8094,21 @@ class CopyFollower:
         newest = max(
             (record.s_max for record in records if record is not None and record.s_max is not None), default=None
         )
+        # the table's record of recent deletes, for a backend keeping one of it; its new rows built where the merge runs
+        backend = self._backend
+        spec = backend.record_spec(table.name) if isinstance(backend, _StagesRecords) else None
+        # Why read before the as-is check (record build order step 4, 2026-12-05): for a copy holding the row epoch the
+        # as-is check routes a whole file holding a key the record floors above its row to the merge, so it needs the
+        # entries first. Read ONCE for the pass's keys, by key, and handed to both jobs: the merge never reads it again.
+        # No probe is added: such a copy merges every key while the range rule is off (as_is_routed_of's guard), so the
+        # keys merged were the pass's keys already. A copy holding no epoch keeps today's read, after the check, for the
+        # keys merged alone (the check applies its files whatever the record says, and records nothing)
+        early = spec is not None and EPOCH_COLUMN in self._reads[table.name].types
+        recorded = await self._recorded(table, spec, take.keys) if early else b""
         # the files applied as they are, and the keys they hold: no held row read for them, and no merge
-        flags, as_is = await self._as_is(table, take, plan, named, whys, root, ranges)
+        flags, as_is, cleared = await self._as_is(
+            table, take, plan, named, whys, root, ranges, spec if early else None, recorded
+        )
         if flags is not None and bool(flags.all()):
             empty = pa.schema(list(self._reads[table.name].types.items())).empty_table()
             return _FromFiles(
@@ -8106,17 +8119,18 @@ class CopyFollower:
                 applied=sum(rows for _, _, rows in as_is),
                 as_is=as_is,
                 newest=newest,
+                # no merge runs: the clears of the files applied as they are are each judged by one keyed lookup of
+                # their own record key, as the merge's unprobed clears are
+                record=await self._judged(table, spec, None, from_ipc(cleared) if cleared else None),
             )
         # the copy's rows of every other key (a local read, IO): a key read from L3 instead is held and left out at
         # the end
         merging = take.keys if flags is None else take.keys.filter(pa.array(~flags))
         held = await self._held_arrow(table, merging)
         keys_ipc, held_ipc, plan_bytes = await asyncio.to_thread(_merge_ipc, take.keys, held, plan)
-        # the table's record of recent deletes, for a backend keeping one of it: read by key beside the held rows for
-        # the keys merged, and its new rows built where the merge runs
-        backend = self._backend
-        spec = backend.record_spec(table.name) if isinstance(backend, _StagesRecords) else None
-        recorded = await self._recorded(table, spec, merging)
+        if not early:
+            # read by key beside the held rows for the keys merged
+            recorded = await self._recorded(table, spec, merging)
         wait, rows, at, from_l3, fell_back, applied, dropped, kept, unjudged = merged_answer(
             await self._workers.run(
                 merged_job,
@@ -8132,6 +8146,7 @@ class CopyFollower:
                 b"" if flags is None else np.asarray(flags, dtype=bool).tobytes(),
                 None if spec is None else spec.plain(),
                 recorded,
+                cleared,
             )
         )
         if wait is not None:
@@ -8168,7 +8183,9 @@ class CopyFollower:
         whys: Mapping[str, str],
         root: Path | None,
         ranges: Mapping[str, tuple[int | None, int | None]],
-    ) -> tuple[Any, tuple[tuple[str, tuple[int, int, int, int, int, bytes] | None, int], ...]]:
+        spec: RecordSpec | None = None,
+        recorded: bytes = b"",
+    ) -> tuple[Any, tuple[tuple[str, tuple[int, int, int, int, int, bytes] | None, int], ...], bytes]:
         """the pass's files applied as they are and the keys they hold (``copy_key_work.as_is_routed_of``), found in
         the copy's worker process: none for a backend whose apply worker does not read a file by name, a table whose
         scope is in its rows alone (its held scopes are read off each key's row), or an epoch naming no file.
@@ -8176,9 +8193,12 @@ class CopyFollower:
         Each named epoch's range of row stamps (``ranges``) goes with it; the range rule stays off (``keep_newer``
         False) until the follower wiring switches it on with the apply's compare (fast-path order 3, after the
         catch-up speed is measured on a quiet machine, owner's ruling of 2026-12-05). Off, its routes count nothing.
+        The table's record (``spec``) and its entries read for the pass's keys (``recorded``) go with it too, for the
+        check's record route (record build order step 4); off, the check reads neither.
 
-        :return: per key, whether a file applied as it is holds it (None: none is), and those files
-        :rtype: tuple[numpy.ndarray | None, tuple[tuple[str, tuple | None, int], ...]]
+        :return: per key, whether a file applied as it is holds it (None: none is), those files, and the record's
+            rows of the clears of the files the merge will not read, IPC (empty for none)
+        :rtype: tuple[numpy.ndarray | None, tuple[tuple[str, tuple | None, int], ...], bytes]
         """
         if (
             root is None
@@ -8187,9 +8207,9 @@ class CopyFollower:
             or not isinstance(self._backend, _StagesDeltaFiles)
             or (table.scope is not None and table.scope_in_key is None)
         ):
-            return None, ()
+            return None, (), b""
         keys_ipc, _, plan_bytes = await asyncio.to_thread(_merge_ipc, take.keys, take.keys.slice(0, 0), plan)
-        flags, as_is, _ = as_is_answer(
+        flags, as_is, _, cleared = as_is_answer(
             await self._workers.run(
                 as_is_job,
                 table.name,
@@ -8202,11 +8222,14 @@ class CopyFollower:
                 str(root),
                 tuple((epoch, *ranges.get(epoch, (None, None))) for epoch in sorted(named)),
                 False,
+                None if spec is None else spec.plain(),
+                recorded,
             )
         )
         if not as_is or flags is None:
-            return None, ()
-        return flags, as_is
+            # no file applied as it is: the merge reads every file, and records their clears itself
+            return None, (), b""
+        return flags, as_is, cleared
 
     async def _epoch_plan(self, take: _Take) -> _EpochPlan:
         """which keys each epoch names, and which keys no epoch orders
@@ -8244,7 +8267,8 @@ class CopyFollower:
         :ptype table: FollowedTable
         :param spec: its record; None for none
         :ptype spec: RecordSpec | None
-        :param keys: the keys merged, key columns as text
+        :param keys: the keys read for, key columns as text: the pass's keys for a copy holding the row epoch (read
+            once before the as-is check, record build order step 4), else the keys merged
         :ptype keys: pyarrow.Table
         :return: the entries, IPC; empty for none
         :rtype: bytes

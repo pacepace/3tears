@@ -6,6 +6,24 @@ packages (bumped in lock-step).
 
 ## Unreleased
 
+### core: the copy's as-is route honours the record of recent deletes (still switched off)
+
+With the range rule on (`as_is_job(..., keep_newer=True)`), a whole delta file was applied as it is even when one of
+its keys had been deleted or cleared by an earlier pass: no held row was left to compare it with, so a late older
+upsert brought the key back. And a stamped clear inside a file applied as it is, reaching no key the merge read, was
+never recorded. Now, for a table the copy keeps a record of and whose rows hold `epoch`, the follower reads the record
+once a pass by key for the pass's keys, before the as-is check, and hands the same entries to the check and the merge
+(the merge no longer reads it; no probe is added, as such a copy merged every key while the rule is off). The check
+sends a whole file holding a key whose record floor is above its row epoch (or whose row has no epoch) to the merge,
+counted on the new route `AsIsRoutes.recorded`; and hands back the record rows of the stamped clears of every file the
+merge will not read, which the merge joins with its own (each record key its newest) before judging them, or which are
+judged by key when no merge runs. A whole file carries no delete marker, so its clears (prefix, reset, copy-only with
+no row under it) are all it can add; an unstamped clear is never recorded. The follower still passes
+`keep_newer=False`, so nothing changes until the switch.
+
+**Changed:** `as_is_job` takes `record` and `recorded` and answers a fourth item (the clears' record rows, IPC);
+`as_is_answer` answers it too; `merged_job` takes `beside`; `AsIsRoutes` gains `recorded`.
+
 ### core: a versioned table's delta file records every column its write stored
 
 Every write of a versioned table (`row_versions`) appends the key's whole new version to L3, yet its delta file
