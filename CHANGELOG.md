@@ -289,6 +289,23 @@ refuses.
 
 ## v0.96.6 -- 2026-12-03
 
+### core: a DuckDB answer made Arrow holds buffers sized by its rows, not a million-row batch
+
+**Fixed:** `query_arrow` and `DuckDBBackend.execute_arrow` asked DuckDB for one Arrow batch of 1,000,000 rows, and
+DuckDB sizes every column's buffers for the rows a batch is asked for. A 50-row answer held 21.6 MB of glibc heap while
+Arrow reported `nbytes` 1,325, so nothing bounding Arrow bytes saw it; a reports page memo and an LSF load worker
+keeping such answers held 5-16 GiB of it (Linux aarch64, DuckDB 1.5.5, memray, 2026-12-06). Answers are now read a
+vector (2,048 rows) a piece: the same pass held 216 MiB of heap in use where it held 5,404 (resident 212 MiB where
+641), in the same time (6.10 s against 6.19 s), with identical answers. The same reader now serves every other DuckDB
+answer made one table without a known row count: a keyed DuckDB read given no `size` (`keyed.threaded.duckdb_arrow`,
+so `read_step_arrow` and point reads on DuckDB), a copy job's answer (`copy_reads`), `volume_fulls.row_digests`, a
+checkpoint's patched part and its handed keys, and the published-copy test helper. Streaming reads whose batches are
+written and dropped at once (`shared_arrow.query_batches`, a copy query's answer, a checkpoint's whole and scope reads)
+keep their larger batches, each with its reason beside it.
+
+**Consumers:** nothing to change. A large answer now arrives as many 2,048-row chunks rather than one; its rows,
+schema and types are unchanged. A caller that needs one chunk calls `combine_chunks()`.
+
 ### core: a state's live probe seeks its run markers, so a rebuild on a full L3 stays under the read limit
 
 **Fixed:** `keyset_scope_values` judged each state's run markers by a join, which YugabyteDB ran as a batched anti join

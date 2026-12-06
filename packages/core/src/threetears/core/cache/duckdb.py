@@ -236,13 +236,19 @@ _ARROW_PIECE_ROWS: Final = 2048
 
 
 def _fetch_arrow_pieces(result: Any) -> Any:
-    """a DuckDB result as one Arrow table read a vector's rows a piece, for a result whose size is not known.
+    """a DuckDB result as one Arrow table read a vector's rows a piece, for a result whose size is not known: the one
+    reader every DuckDB answer made one Arrow table goes through, unless its caller knows its rows (:func:`fetch_arrow`).
 
     :func:`fetch_arrow` sizes each batch for the rows it is told the result holds, which a caller would have to count
     first; asked for one vector a piece, DuckDB's buffers never hold more than a piece's spare rows past the result.
+    DuckDB sizes every column's buffers for the rows a batch is asked for and fills only the rows the answer has: one
+    batch asked for a million rows (its default) held 21.6 MB of glibc heap for a 50-row answer whose Arrow
+    ``nbytes`` said 1,325, invisible to anything bounding Arrow bytes; a report's page memo and an LSF load worker
+    keeping such answers held 5-16 GiB of it (Linux aarch64, DuckDB 1.5.5, memray, 2026-12-06). Read a vector a
+    piece, the same pass held 216 MiB of heap in use where it held 5,404, in the same time (6.10 s against 6.19 s).
 
-    :param result: an executed DuckDB statement (a connection or cursor after ``execute``)
-    :ptype result: duckdb.DuckDBPyConnection
+    :param result: an executed DuckDB statement (a connection or cursor after ``execute``), or a relation
+    :ptype result: duckdb.DuckDBPyConnection | duckdb.DuckDBPyRelation
     :return: the rows
     :rtype: pyarrow.Table
     """
@@ -348,7 +354,8 @@ def query_arrow(connection: Any, sql: str, params: Sequence[Any] = ()) -> Any:
 
 def _typed_arrow(result: Any) -> Any:
     described = [(str(column[0]), str(column[1])) for column in result.description]
-    return _typed_answer(fetch_arrow(result, _ARROW_BATCH_ROWS), described)
+    # a vector a piece, never one million-row batch: an answer's buffers sized by its rows (_fetch_arrow_pieces)
+    return _typed_answer(_fetch_arrow_pieces(result), described)
 
 
 def _described_rows(result: Any) -> tuple[list[str], list[tuple[Any, ...]]]:

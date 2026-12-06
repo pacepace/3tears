@@ -361,7 +361,9 @@ def _batches(answer: Any) -> pa.RecordBatchReader:
         return answer
     if isinstance(answer, pa.Table):
         return answer.to_reader(max_chunksize=_BATCH_ROWS)
-    # to_arrow_reader from DuckDB 1.4; fetch_record_batch before it (deprecated since)
+    # to_arrow_reader from DuckDB 1.4; fetch_record_batch before it (deprecated since). Batches of _BATCH_ROWS (64k),
+    # not a vector a piece (cache.duckdb._fetch_arrow_pieces): the answer streams into the job's result slot a file at
+    # a time (_write_answer) and each file's batches are dropped once written, so no batch's buffers outlive the write
     reader = getattr(answer, "to_arrow_reader", None) or getattr(answer, "fetch_record_batch", None)
     if reader is None:
         raise TypeError(f"a query answers a pyarrow Table or RecordBatchReader, not {type(answer).__name__}")
