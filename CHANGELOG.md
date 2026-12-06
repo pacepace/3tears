@@ -303,8 +303,13 @@ checkpoint's patched part and its handed keys, and the published-copy test helpe
 written and dropped at once (`shared_arrow.query_batches`, a copy query's answer, a checkpoint's whole and scope reads)
 keep their larger batches, each with its reason beside it.
 
-**Consumers:** nothing to change. A large answer now arrives as many 2,048-row chunks rather than one; its rows,
-schema and types are unchanged. A caller that needs one chunk calls `combine_chunks()`.
+The pieces are joined into chunks with the old row boundaries (one up to 1,000,000 rows, then 1,000,000 a chunk),
+copied into buffers sized by the rows, so tables published or written from these answers keep the batches their
+readers were measured on. A 2,000,000-row read costs about one chunk's extra copy while it is joined (macOS, best of
+7: 0.157 s against 0.133-0.142 s; peak RSS 293 MiB against 230 MiB). The scope export
+(`DuckDBBackend.export_partition`) now answers those chunks too, where it gave one per 2,048 rows.
+
+**Consumers:** nothing to change: rows, schema, types and chunk boundaries are as before.
 
 ### core: a state's live probe seeks its run markers, so a rebuild on a full L3 stays under the read limit
 

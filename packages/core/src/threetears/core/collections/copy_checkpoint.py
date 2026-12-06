@@ -1658,9 +1658,7 @@ def _patched_part(cursor: Any, table: FollowedTable, old: Any, keys: Any) -> Any
         _fetch_arrow_pieces,
     )
     if old is None:
-        # one batch, as the part was written when DuckDB answered it in one million-row batch: read a vector a piece,
-        # the part (written a batch at a time, each compressed alone: _encode_part) would hold a batch per 2,048 rows
-        return fresh.combine_chunks()
+        return fresh
     # the old part's rows no touched key names: keyed.anti over the part and the touched keys, each staged on the
     # cursor (the keys as text, cast to each key column's type as the read above casts them)
     named_keys = {f"k{place}": keys.column(column) for place, column in enumerate(table.key)}
@@ -1680,9 +1678,7 @@ def _patched_part(cursor: Any, table: FollowedTable, old: Any, keys: Any) -> Any
     finally:
         cursor.unregister(_PART_KEYS_STAGE)
         cursor.unregister(_PART_STAGE)
-    # one batch: the kept rows are read a vector a piece too (keyed.read_step_arrow), and the part is written a batch
-    # at a time, each compressed alone (_encode_part)
-    return pa.concat_tables([kept, fresh.cast(kept.schema)]).combine_chunks()
+    return pa.concat_tables([kept, fresh.cast(kept.schema)])
 
 
 def _next_batch(reader: Any) -> Any:

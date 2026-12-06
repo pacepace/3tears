@@ -197,6 +197,24 @@ def test_row_digests_are_the_digests_they_were_before(rows: int) -> None:
     assert row_digests(table, kinds).equals(before)
 
 
+def _chunk_rows(table: Any) -> list[list[int]]:
+    return [[len(chunk) for chunk in column.chunks] for column in table.columns]
+
+
+@pytest.mark.parametrize("rows", [0, 50, 2_049, 5_000, 2_500_000])
+def test_an_answer_keeps_the_chunks_a_million_row_batch_gave(rows: int) -> None:
+    """Flips if an answer read a vector a piece is handed back as one chunk per 2,048 rows: a table published or
+    written from it would hold that many batches, a shape no reader of its files was measured on. Each column's chunks
+    are the old reads': one up to a million rows, then a million a chunk."""
+    connection = duckdb.connect()
+    sql = "SELECT i, 'x' || i AS s FROM range($1) AS r(i)"
+    before = run_bound(connection, sql, [rows], lambda result: fetch_arrow(result, _ARROW_BATCH_ROWS))
+    expected = _chunk_rows(before)
+    assert _chunk_rows(query_arrow(connection, sql, [rows])) == expected
+    assert _chunk_rows(threaded.duckdb_arrow(connection, sql, [rows], None)) == expected
+    assert _chunk_rows(_table_of(connection.sql(f"SELECT i, 'x' || i AS s FROM range({rows}) AS r(i)"))) == expected
+
+
 def test_an_empty_answer_keeps_its_declared_schema() -> None:
     connection = duckdb.connect()
     answer = query_arrow(connection, _SHAPED, [0])

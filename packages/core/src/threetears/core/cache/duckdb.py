@@ -247,6 +247,12 @@ def _fetch_arrow_pieces(result: Any) -> Any:
     keeping such answers held 5-16 GiB of it (Linux aarch64, DuckDB 1.5.5, memray, 2026-12-06). Read a vector a
     piece, the same pass held 216 MiB of heap in use where it held 5,404, in the same time (6.10 s against 6.19 s).
 
+    The pieces are then joined into chunks of :data:`_ARROW_BATCH_ROWS` rows, the last one shorter: the row boundaries
+    one million-row batch at a time gave, so a table published or written from an answer keeps the batches every
+    reader of its files was measured on, never one per 2,048 rows. The join copies into buffers sized by the rows,
+    from Arrow's own pool (seen by ``nbytes``); each chunk's pieces are let go once it is joined, so a read holds at
+    most one chunk's pieces beside the chunks made, about the one extra copy the million-row batch cost a large result.
+
     :param result: an executed DuckDB statement (a connection or cursor after ``execute``), or a relation
     :ptype result: duckdb.DuckDBPyConnection | duckdb.DuckDBPyRelation
     :return: the rows
@@ -255,7 +261,26 @@ def _fetch_arrow_pieces(result: Any) -> Any:
     # ``to_arrow_reader`` replaced ``fetch_record_batch`` (deprecated in 1.4); older releases have only the latter
     read = getattr(result, "to_arrow_reader", None) or result.fetch_record_batch
     reader = read(_ARROW_PIECE_ROWS)
-    return pa.Table.from_batches(list(reader), schema=reader.schema)
+    chunks: list[Any] = []
+    group: list[Any] = []
+    held = 0
+    for piece in reader:
+        while piece.num_rows:
+            # a piece past a chunk's boundary is cut there (zero-copy slices), so chunks end where the old batches did
+            taken = min(piece.num_rows, _ARROW_BATCH_ROWS - held)
+            group.append(piece.slice(0, taken))
+            held += taken
+            piece = piece.slice(taken)
+            if held == _ARROW_BATCH_ROWS:
+                chunks.append(pa.Table.from_batches(group, schema=reader.schema).combine_chunks())
+                group, held = [], 0
+    if group:
+        chunks.append(pa.Table.from_batches(group, schema=reader.schema).combine_chunks())
+    if not chunks:
+        return pa.Table.from_batches([], schema=reader.schema)
+    # each chunk one batch already (combine_chunks; pa.concat_batches needs pyarrow 19, the floor is 17); concat_tables
+    # copies nothing
+    return pa.concat_tables(chunks)
 
 
 #: the field metadata key :meth:`DuckDBBackend.execute_arrow` names each column's DuckDB type under
