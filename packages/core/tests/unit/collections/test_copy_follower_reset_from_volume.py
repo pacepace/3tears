@@ -3372,6 +3372,31 @@ async def test_an_aged_out_copy_catches_up_from_the_list_with_no_whole_reload_an
     world.follower.stop()
 
 
+async def test_a_catch_up_from_the_list_keeps_each_entry_s_range_of_row_stamps_beside_its_file(
+    _volume: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Flips if a catch-up from the list does not answer each applied entry's range of row stamps as the entry says it
+    (``s_min``, ``s_max``; None for an entry from a writer before ``s_max``), beside its file: the copy keeps it with
+    the epoch's file for the as-it-is check's range rule (fast-path order 2, 2026-12-05), the log no longer holding
+    the record."""
+    world = _World(_volume)
+    await world.started()
+    tokens = [_wrote(world, [("VA", 1, 111)]), _wrote(world, [("VA", 2, 222)])]
+    said = {tokens[0]: (5_000, 5_004), tokens[1]: (6_000, None)}
+    for token, (low, high) in said.items():
+        record = world.log.records[(_RESET, token)]
+        world.log.records[(_RESET, token)] = record.model_copy(update={"s_min": low, "s_max": high})
+    _list(world, tokens)
+    world.log.age_out(_RESET)
+    answers = _from_list_answers(monkeypatch, world)
+    assert await world.follower.catch_up()
+    (answer,) = answers
+    assert [epoch for epoch, _, _ in answer.files] == tokens
+    assert answer.ranges == tuple((token, *said[token]) for token in tokens), answer
+    assert world.same()
+    world.follower.stop()
+
+
 async def test_the_list_s_files_are_applied_in_its_order_so_the_later_write_and_the_write_after_a_clear_win(
     _volume: Path,
 ) -> None:
