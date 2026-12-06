@@ -77,6 +77,8 @@ table's columns: a whole run, inside a pack too), published as a version of thei
 same apply turn. :class:`WholeHooks` adds ``derive_whole``: after a start that read L3 whole,
 :meth:`SharedCopyBackend.defer_hooks_until_whole` applies changes with no ``derive`` until
 :meth:`SharedCopyBackend.settle_whole` derives every scope at once, its let-go in the same publish.
+:class:`LeaveOutHooks` adds ``leave_out``: before a change is written, the change's own rows its ``derive`` would let
+go in that same change, never written (a backfill's older runs).
 :class:`MergePolicy` picks a per-run table's tier merge (:class:`ByCount` by default; reports merges its LSF runs by
 their retention's ages), seeing each run's time and model from the table :class:`RunTimes` names. :class:`ColumnHooks`
 (``compute``) runs in the worker before a change is written: it computes columns of a table's rows the copy holds and
@@ -212,6 +214,7 @@ __all__ = [
     "ColumnHooks",
     "ComputedRows",
     "DerivedPages",
+    "LeaveOutHooks",
     "LetGoRows",
     "LetGone",
     "MergePolicy",
@@ -478,7 +481,8 @@ class AppliedTables:
 
     :ivar root: the store's directory
     :ivar version: the version the change applied to; None for the first
-    :ivar rows: each changed table's rows the change upserted (a key once, its last row)
+    :ivar rows: each changed table's rows the change upserted (a key once, its last row); rows
+        :class:`LeaveOutHooks` left out are among them, in no part of the version
     :ivar deleted: each changed table's keys the change deleted
     :ivar parts: each changed table's parts as the change leaves them, by name (held parts mapped, rewritten parts as
         written, mapped back from the result); a part the change dropped is absent
@@ -613,6 +617,40 @@ class WholeHooks(ApplyHooks, Protocol):
         :ptype applied: AppliedTables
         :return: the derived tables' pages, those replaced whole, and what is let go (in the same publish)
         :rtype: DerivedPages
+        """
+        ...
+
+
+@runtime_checkable
+class LeaveOutHooks(ApplyHooks, Protocol):
+    """hooks that also name, before a change is written, the change's own rows its ``derive`` would let go in that
+    same change (a retention letting go an older run a backfill brings): those rows are never written.
+
+    WHY (reports, a whole LSF load newest first, 2026-12-06): a backfill's older feed rows were written by the change
+    and let go by retention in the very next step, published as a version of its own. 8.54M rows written then let go
+    (1.58 GiB of their own bytes), the let-go version itself ~3 GiB and 105 s; on the 13 changes that derived nothing,
+    2,017 MiB written for 286 MiB of rows, every one let go in the same change; in the live load the let-go step's time
+    grew ~30x from the first third to the last. L3 keeps every run all the same: only the copy leaves them out.
+
+    Run in the apply worker on each change ``derive`` runs on (never a reload's publish), after its rows are settled and
+    their columns computed (:class:`ColumnHooks`), before anything is written. ``change`` is as
+    :meth:`ColumnHooks.compute` sees it, every table at once: ``rows`` the change's upserted rows (computed), ``deleted``
+    its deleted keys, ``touched`` the scopes they write or name, ``whole`` the tables it replaces whole, and
+    ``table(name, scopes=)`` the version as it is before the change (``parts`` and ``deleted_rows`` are empty).
+
+    The rows named are left out of the write, their keys still named by the change: a held row of such a key goes, as
+    it would when the change's row replaced it and was let go. So the copy holds after the change exactly what the
+    write and its let-go would leave. ``derive`` still sees every row the change brought in ``AppliedTables.rows``; the
+    version it reads (:meth:`AppliedTables.table`) holds none of the rows left out.
+    """
+
+    def leave_out(self, change: AppliedTables) -> Sequence[LetGoRows]:
+        """the change's own rows never to write, by each table's whole key.
+
+        :param change: the change settled, and the version before it (:meth:`AppliedTables.table`)
+        :ptype change: AppliedTables
+        :return: each table's rows left out, matched on the table's key columns; none for none
+        :rtype: Sequence[LetGoRows]
         """
         ...
 
@@ -2453,9 +2491,11 @@ def _apply_pages(
     *,
     root: str = "",
     version: str | None = None,
+    leave_out: LeaveOutHooks | None = None,
 ) -> tuple[Mapping[str, _Settled], Mapping[str, _TableApplied]]:
     """each table's pages settled, its computed columns computed (:class:`ColumnHooks`), and applied into the result.
-    ``root`` and ``version`` name the store and the version ``files`` are, as the column hooks see them.
+    ``root`` and ``version`` name the store and the version ``files`` are, as the column hooks see them. Given
+    ``leave_out`` (:class:`LeaveOutHooks`), the rows it names are not written; the changes returned hold them still.
 
     A table a whole change loads from a full's part files (:data:`PARTS`) is loaded as they are, a part at a time
     (:func:`_loaded_as_is`), never settled; one that cannot be (:func:`_loads_as_is`) has its files read into rows
@@ -2502,6 +2542,7 @@ def _apply_pages(
     )
     if tables.columns is not None:
         settled = _computing(tables, tables.columns, files, settled, locators, root, version)
+    writing = settled if leave_out is None else _left_out(tables, leave_out, files, settled, locators, root, version)
     scans = frozen((table, _scanned(tables, table, by_table[table], adopting=adopting)) for table in sorted(as_is))
     routes = _routes_whole_runs(tables, files, settled) or any(tables.rules[table].run_column for table in as_is)
     if tables.run_times is not None and tables.times is None and routes:
@@ -2515,7 +2556,7 @@ def _apply_pages(
         ]
     )
     applied = frozen(
-        (table, _apply_table(tables, table, change, files, result, locators)) for table, change in settled.items()
+        (table, _apply_table(tables, table, change, files, result, locators)) for table, change in writing.items()
     )
     pieced = frozen((table, _added_as_is(tables, table, scanned, result)) for table, (scanned, _) in added.items())
     after = frozen(
@@ -3230,6 +3271,81 @@ def _computing(
     return frozen(done)
 
 
+def _left_out(
+    tables: _Tables,
+    hooks: LeaveOutHooks,
+    files: Mapping[str, Any],
+    settled: Mapping[str, _Settled],
+    locators: Mapping[str, Locator],
+    root: str,
+    version: str | None,
+) -> Mapping[str, _Settled]:
+    """each settled change without the rows the hooks leave out (:class:`LeaveOutHooks`), the version before the change
+    seen. A row left out is dropped from the change's rows; its key stays named, so a held row of it goes as the write
+    and its let-go would leave it. Arrow alone: one hash match a table named.
+
+    :raises ValueError: for rows of a table the change does not write, or not matched on its key
+    """
+    if not any(change.rows.num_rows for change in settled.values()):
+        return settled
+    touched: set[str] = set()
+    for table, change in settled.items():
+        named = change.named if change.named.num_rows else None
+        touched |= _touched(tables.rules[table], change.rows, named, _locator_of(files, table, locators))
+    view = AppliedTables(
+        root=root,
+        version=version,
+        rows=frozen((table, change.rows) for table, change in settled.items()),
+        deleted=frozen((table, change.deleted) for table, change in settled.items()),
+        parts=EMPTY,
+        whole=tables.whole,
+        touched=frozenset(touched),
+        files=files,
+        rules=tables.rules,
+        schemas=tables.schemas,
+    )
+    began = time.monotonic()
+    named_out = hooks.leave_out(view)
+    if not named_out:
+        return settled
+    out: dict[str, list[pa.Table]] = {}  # function-local: each table's rows left out, Arrow
+    for gone in named_out:
+        if gone.table not in settled:
+            raise ValueError(f"rows left out of {gone.table!r}, a table the change does not write")
+        key = list(tables.rules[gone.table].key)
+        if sorted(gone.rows.column_names) != sorted(key):
+            raise ValueError(
+                f"rows left out of {gone.table} are matched on its key {key}, not {gone.rows.column_names}"
+            )
+        out.setdefault(gone.table, []).append(gone.rows)
+    left: dict[str, int] = {}  # function-local: rows left out a table, for the line
+    done: list[tuple[str, _Settled]] = []
+    for table, change in settled.items():
+        if table not in out or not change.rows.num_rows:
+            done.append((table, change))
+            continue
+        key = list(tables.rules[table].key)
+        keep = np.ones(change.rows.num_rows, dtype=np.bool_)
+        for gone_rows in out[table]:
+            keep[rows_named(change.rows, gone_rows, key)] = False
+        if keep.all():
+            done.append((table, change))
+            continue
+        left[table] = int(change.rows.num_rows - int(keep.sum()))
+        done.append((table, replace(change, rows=change.rows.filter(pa.array(keep)))))
+    log.info(
+        "a change's rows its hooks would let go at once were left out of its write",
+        extra={
+            "extra_data": {
+                "version": version,
+                "left_out": dict(sorted(left.items())),
+                "seconds": round(time.monotonic() - began, 3),
+            }
+        },
+    )
+    return frozen(done)
+
+
 def _with_computed(
     table: str, schema: pa.Schema, key: Sequence[str], change: _Settled, computed: ComputedRows
 ) -> _Settled:
@@ -3761,8 +3877,17 @@ def apply_job(context: JobContext, plan: ApplyPlan) -> _Outcome:
         result = _Result(step, [], base)
         view = _reloaded(tables, base, plan.reloads, result)
         files = view.files
+        # the change's own rows its hooks would let go at once, never written (a reload's publish settles whole)
+        leave_out = plan.hooks if isinstance(plan.hooks, LeaveOutHooks) and not plan.reloads else None
         settled, after = _apply_pages(
-            tables, files, [*view.pages, *pages], result, view.locators, root=plan.root, version=version
+            tables,
+            files,
+            [*view.pages, *pages],
+            result,
+            view.locators,
+            root=plan.root,
+            version=version,
+            leave_out=leave_out,
         )
         rows += sum(change.rows.num_rows for change in settled.values())
         if plan.hooks is not None:

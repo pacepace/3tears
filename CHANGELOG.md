@@ -48,6 +48,17 @@ judgment and a worker being replaced (released no more) are unchanged. Where the
 peak is what is read, so the release runs only as that peak grows. Python's own small-object arenas, freed but pinned
 by a live block, are not handed back by this. No API or wire change.
 
+### core: a change's own rows its hooks would let go at once are never written to the shared copy
+
+**Added:** `threetears.core.collections.shared_copy.LeaveOutHooks`, an `ApplyHooks` with `leave_out(change)`: run in
+the apply worker before a change is written (never on a reload's publish), it names, by key, the change's own rows its
+`derive` would let go in that same change; they are dropped from the write, their keys still named (a held row of such
+a key goes, as the write and its let-go would leave it). `derive` still sees every row the change brought in
+`AppliedTables.rows`; the version it reads holds none of the rows left out. **Why:** in reports' whole LSF load newest
+first, a backfill's older feed rows were written and let go in the very next step, a version of its own: 8.54M rows,
+1.58 GiB of their own bytes, the let-go version ~3 GiB and 105 s. The copy's content after each change is unchanged;
+L3 keeps every row. Consumer change: reports' `ReportSettle` implements `leave_out`. No wire change.
+
 ### core: a lost write's runs deleted are split across records within the record bound
 
 **Fixed:** the lost-writes repair (`WriteBackstop`: a dead writer's window, a migration run's) recorded a window's
