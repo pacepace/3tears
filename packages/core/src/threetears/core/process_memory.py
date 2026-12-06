@@ -636,10 +636,10 @@ class MemoryReporter:
         with self._lock:
             since = self._since
             running_growth = _growth(since, resident) if since.job is not None else None
-            if running_growth is not None and (since.largest_growth is None or running_growth > since.largest_growth):
+            largest: str | None = since.largest_job
+            growth: int | None = since.largest_growth
+            if running_growth is not None and (growth is None or running_growth > growth):
                 largest, growth = since.job, running_growth
-            else:
-                largest, growth = since.largest_job, since.largest_growth
             self._since = replace(since, high_water=None, largest_job=None, largest_growth=None)
         made = MemoryReport(
             role=self.role,
