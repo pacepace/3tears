@@ -120,7 +120,12 @@ from threetears.observe.metrics import counter, gauge
 
 from threetears.core.cache.duckdb import STAGE_PREFIX, StagedChange, WholeKind
 from threetears.core.process_memory import ArrowHeld, HolderSize, register_holder, unregister_holders
-from threetears.core.collections.complete_copy import DEFAULT_PAGE_SIZE, Unsettled, rail_arrow_types
+from threetears.core.collections.complete_copy import (
+    DEFAULT_PAGE_SIZE,
+    Unsettled,
+    committed_bounds,
+    rail_arrow_types,
+)
 from threetears.core.collections.copy_rail import rail_typed
 from threetears.core.collections.copy_key_work import (
     HEARD_INLINE_TEXT_KEYS,
@@ -821,6 +826,12 @@ def _ipcs(tables: Sequence[Any]) -> tuple[bytes, ...]:
 
 #: no table's generation read: no key is held back for being newer than the stamp
 _NO_BARS: Final[Mapping[str, str | None]] = frozen()
+
+#: no change taken for some states alone (:meth:`CopyFollower._take_files_of`)
+_NO_ONLY: Final[Mapping[str, frozenset[str]]] = frozen()
+
+#: no state's committed bound: nothing is taken under a write (:func:`_finished_bounds`)
+_NO_BOUNDS: Final[Mapping[str, int]] = frozen()
 
 
 def _joined(batches: Sequence[Any], schema: Any) -> Any:
@@ -2227,6 +2238,29 @@ def _current_said(label: Any, held: frozenset[str], deferred: frozenset[str] = f
     if not why:
         why.append("a write in progress, holding none of them")
     return f"current to every scope but {len(label.held)}: {'; '.join(why)}"
+
+
+def _finished_bounds(stamp: Any, held: frozenset[str]) -> Mapping[str, int]:
+    """each state a write in progress holds whose finished loads a pass may apply under it, with its committed bound
+    (:func:`~threetears.core.collections.complete_copy.committed_bounds`): a change file of version ``V`` is finished
+    for the state when ``V`` is at most the bound. Empty at a settled stamp (nothing is held by a write) and for a
+    state no version applies to (today's rule: it waits for the commit). One entry a state, never one a key.
+
+    :param stamp: what ``settled`` answered at the pass's start
+    :ptype stamp: Any
+    :param held: the scopes the write holds
+    :ptype held: frozenset[str]
+    :return: the bounds, read-only
+    :rtype: Mapping[str, int]
+    """
+    if not isinstance(stamp, Unsettled) or not held:
+        return _NO_BOUNDS
+    table = committed_bounds(stamp)
+    scopes = table.column("scope").to_pylist()  # one a state, never one a key
+    values = table.column("bound").to_pylist()
+    return frozen(
+        {scope: int(bound) for scope, bound in zip(scopes, values, strict=True) if bound is not None and scope in held}
+    )
 
 
 def _scoped(stamp: Any) -> tuple[Mapping[str, int], frozenset[str]] | None:
@@ -5274,8 +5308,14 @@ class CopyFollower:
         return _files_settled(replace(state, files_heard=files, files_judge=judge))
 
     async def _take_held_files(
-        self, held: frozenset[str], *, writing: bool, bars: Mapping[str, str | None] = _NO_BARS
-    ) -> None:
+        self,
+        held: frozenset[str],
+        *,
+        writing: bool,
+        bars: Mapping[str, str | None] = _NO_BARS,
+        bounds: Mapping[str, int] = _NO_BOUNDS,
+        before: Mapping[str, frozenset[str]] | None = None,
+    ) -> tuple[frozenset[str], frozenset[int]]:
         """as the owner (under the pass lock), turn the oldest changes the tables hold by file name (decision 58 and
         its 2026-12-07 amendment: every change heard of a table on delta files) into keys heard, a pass's bound at a
         time: whole files, oldest epoch first across the tables, while their keys and the keys heard already sum within
@@ -5290,6 +5330,11 @@ class CopyFollower:
         the write or the wait ends (:meth:`_files_due`). When that is is not changed: as before, a held state applies
         once the write commits or the wait reads.
 
+        Except a finished load's (order B4 of design "the copy applies finished loads under a write"): first, a state a
+        write in progress holds is taken in every change of it whose load has finished (:meth:`_finished_plan`), across
+        every table at once, and the pass then applies it as a state no write holds (the states answered). Only its
+        finished changes are read, from the files their writes saved; the running load's stay in their files.
+
         Why here, after the stamp is read: which states a write holds is known only then. Why left in the file (local
         run 16, 2026-12-07): read and put back, the keys of every state an LSF load held were taken each pass, handed
         back as reply bytes and parked behind the write as one joined batch, some 7.8-11.9M keys in the serving process
@@ -5302,14 +5347,44 @@ class CopyFollower:
         :ptype writing: bool
         :param bars: each table's generation as read before the pass's stamp: a change past it waits for the next pass
         :ptype bars: Mapping[str, str | None]
-        :return: nothing
-        :rtype: None
+        :param bounds: each held state's committed bound at the pass's stamp (:func:`_finished_bounds`); empty takes
+            nothing of a held state
+        :ptype bounds: Mapping[str, int]
+        :param before: each table's epochs held by file name before the pass's stamp was read: only those are judged
+            finished; None for none
+        :ptype before: Mapping[str, frozenset[str]] | None
+        :return: the held states this pass takes finished changes of (applied as if no write held them), and the
+            batches the take added to the keys heard (by identity)
+        :rtype: tuple[frozenset[str], frozenset[int]]
         """
         # the keys heard already count against the bound: a pass's keys from files are what room they leave
         room = PASS_STAGE_KEYS - sum(
             batch.num_rows for state in self._states.values() if not state.waiting for batch in _unparked(state, held)
         )
         took = room < PASS_STAGE_KEYS
+        added: list[int] = []  # function-local: the batches this take adds to the keys heard, by identity
+        ready: frozenset[str] = frozenset()
+        if writing and bounds and before is not None:
+            ready, plan = self._finished_plan(held, bounds, before, bars, room)
+            spoiled: set[str] = set()  # function-local: the states a change of which stayed in its file, one a state
+            for name, chosen in plan.items():
+                only = {epoch: states - spoiled for epoch, states in chosen}  # function-local: one an epoch taken
+                reads = [(epoch, frozenset[str]()) for epoch, states in only.items() if states]
+                if not reads:
+                    continue
+                heard, batch = await self._take_files_of(name, reads, frozen(only))
+                if batch is not None:
+                    added.append(id(batch))
+                took = True
+                room -= heard
+                # a state a change of which stayed in its file (rewritten from L3, an older writer's, or not had) is
+                # not finished this pass: in every table, as one state applies whole or not at all
+                after = self._states[name].files_heard
+                for epoch, states in only.items():
+                    entry = after.get(epoch)
+                    if entry is not None and states:
+                        spoiled.update(states if entry.states is None else states & entry.states)
+            ready = ready - spoiled
         names = sorted(
             (name for name, state in self._states.items() if state.files_heard),
             key=lambda name: min(map(_epoch_order, self._states[name].files_heard)),
@@ -5330,7 +5405,9 @@ class CopyFollower:
                 # past the bound: the next pass takes them, poked so it comes at once
                 self._poked.set()
                 break
-            heard = await self._take_files_of(name, fit)
+            heard, batch = await self._take_files_of(name, fit)
+            if batch is not None:
+                added.append(id(batch))
             took = True
             room -= heard
             if len(fit) < len(due):
@@ -5348,6 +5425,180 @@ class CopyFollower:
             )
             - held
         )
+        return ready, frozenset(added)
+
+    def _unfinishable(self, held: frozenset[str], added: frozenset[int] = frozenset()) -> frozenset[str] | None:
+        """the held states whose finished changes a pass may not take under the write (:meth:`_finished_plan`): those
+        the copy holds anything of but changes held by file name, whose rows it would read from L3 or that is older
+        than those changes; None for every state (a table holds something of states not known).
+
+        Each judged by what names it, never by reading a key: the scopes a parked batch was parked under, a
+        partition's or a cleared prefix's state, a stage's scopes; keys heard as keys (other than ``added``), keys heard
+        with no epoch, a whole read, a wait for a full, or a table not on delta files holding anything, may name any
+        state. Why (design "the copy applies finished loads under a write", 2.2): a held state is applied only from
+        files its finished writes saved; any other source of its rows is L3's, where the running write's rows are
+        committed part way. Stale, never mixed: such a state keeps today's rule this pass.
+
+        :param held: the scopes the write in progress holds
+        :ptype held: frozenset[str]
+        :param added: the batches this pass's take added to the keys heard, by identity: only finished files' keys
+        :ptype added: frozenset[int]
+        :return: the states, or None for every one
+        :rtype: frozenset[str] | None
+        """
+        out: set[str] = set()  # function-local: one a state
+        for name, state in self._states.items():
+            table = self._tables[name]
+            if table.scope is None:
+                # a table of no state is never taken while a write is in progress (_take): it holds no state's rows
+                continue
+            if state.whole is not None or state.full_after is not None or (state.file_waits and state.heard):
+                # a whole read, or keys a wait holds back while other tables apply theirs: no state is whole this pass
+                return None
+            parked = _write_parked(state, held)
+            unknown = any(batch is not parked and id(batch) not in added for batch in state.heard) or bool(
+                state.after_files
+            )
+            if not self._names_files(name) and (unknown or state.partitions or state.cleared or name in self._staged):
+                return None
+            if unknown:
+                return None
+            if parked is not None:
+                out.update(state.write_parked_under)
+            column = table.scope[0]
+            for part in state.partitions:
+                if column not in part:
+                    return None
+                out.add(table.scope_of(part[column]))
+            for _, prefixes in state.cleared:
+                named = _prefix_states(table, prefixes)
+                if named is None:
+                    return None
+                out.update(named)
+            if state.file_waits:
+                for entry in state.files_heard.values():
+                    if entry.states is None:
+                        return None
+                    out.update(entry.states)
+            staged = self._staged_scopes.get(name)
+            if name in self._staged and staged is None:
+                return None
+            if staged:
+                if None in staged:
+                    return None
+                out.update(scope for scope in staged if scope is not None)
+            light = self._light_holds(name) if state.file_waits else None
+            if light:
+                out.update(light)
+        return frozenset(out)
+
+    def _finished_plan(
+        self,
+        held: frozenset[str],
+        bounds: Mapping[str, int],
+        before: Mapping[str, frozenset[str]],
+        bars: Mapping[str, str | None],
+        room: int,
+    ) -> tuple[frozenset[str], dict[str, list[tuple[str, frozenset[str]]]]]:
+        """which held states a pass takes the finished changes of under the write, and, by table, each change it reads
+        for them (oldest first) with the states it is read for: order B4 of design "the copy applies finished loads
+        under a write" (2.3).
+
+        A change held by file name is finished for state S when it was held before the pass's stamp was read
+        (``before``), it is no later than its table's generation read before the stamp, and its write's version is
+        known and at most S's committed bound (``bounds``,
+        :func:`~threetears.core.collections.complete_copy.committed_bounds`). S is taken only when every change of it
+        held, in every table, is either finished or of a version past its bound (a write still running, or one its
+        bound cannot yet tell finished), and in each table no finished change of it comes after one past its bound:
+        then the changes taken are exactly the writes of S up to its bound, the same point in every table, and S is
+        never shown one table at a load and another before it. Any other change of S (one of no version known, heard
+        after the stamp, or past the generation read) keeps S out this pass, as today. A change of states not known
+        counts for every state; one of them not judged keeps every state out.
+
+        A state is taken whole, all its finished changes in every table in this pass, while the states taken fit
+        ``room``, oldest first; one that does not waits for a later pass, and one larger than :data:`PASS_STAGE_KEYS`
+        alone waits for the commit (today's rule). A state the copy holds anything else of (:meth:`_unfinishable`) is
+        not taken. A change's keys are counted as its share of the states it names (its keys over its states).
+
+        Why only changes held before the stamp was read (B1's correction): a write that began before another lane's
+        commit has a lower version than that commit; one that first touches a state after the stamp was read is not
+        in that stamp, so the bound alone would pass its half-written file. Why judged by version across tables and
+        not by epoch: each table's epochs are its own log's, never comparable across tables; versions are one counter.
+
+        Serving-process work: one compare a change and state named, metadata only, never a key. Function-local.
+
+        :param held: the scopes the write in progress holds
+        :ptype held: frozenset[str]
+        :param bounds: each held state's committed bound
+        :ptype bounds: Mapping[str, int]
+        :param before: each table's epochs held by file name when the stamp was read
+        :ptype before: Mapping[str, frozenset[str]]
+        :param bars: each table's generation read before the stamp
+        :ptype bars: Mapping[str, str | None]
+        :param room: the keys the pass may still take
+        :ptype room: int
+        :return: the states taken, and by table each change read and the states it is read for
+        :rtype: tuple[frozenset[str], dict[str, list[tuple[str, frozenset[str]]]]]
+        """
+        blocked = self._unfinishable(held)
+        if blocked is None:
+            return frozenset(), {}
+        candidates = {scope: bound for scope, bound in bounds.items() if scope in held and scope not in blocked}
+        if not candidates:
+            return frozenset(), {}
+        names = frozenset(candidates)
+        out: set[str] = set()  # function-local: the states kept out this pass, one a state
+        # function-local: each state's finished changes, (table, epoch, its keys' share), and its oldest version
+        carries: dict[str, list[tuple[str, str, float]]] = {}
+        oldest: dict[str, int] = {}
+        for name, state in self._states.items():
+            if not state.files_heard or self._tables[name].scope is None:
+                continue
+            seen = before.get(name, frozenset())
+            bar = bars.get(name)
+            top = _epoch_order(bar) if bar is not None else None
+            above: set[str] = set()  # function-local: the states a change past its bound was seen of in this table
+            for epoch in sorted(state.files_heard, key=_epoch_order):
+                entry = state.files_heard[epoch]
+                version = entry.version
+                judged = version is not None and epoch in seen and (top is None or _epoch_order(epoch) <= top)
+                if entry.states is None and (version is None or not judged):
+                    # it may hold any state and cannot be judged: every state keeps today's rule this pass
+                    return frozenset(), {}
+                named = names if entry.states is None else entry.states & names
+                share = float(entry.keys) if entry.states is None else entry.keys / max(len(entry.states), 1)
+                for scope in named:
+                    if version is None or not judged:
+                        out.add(scope)
+                    elif version > candidates[scope]:
+                        above.add(scope)
+                    elif scope in above:
+                        # a finished change after one past the bound, in the table's own order: kept out, never ahead
+                        out.add(scope)
+                    else:
+                        carries.setdefault(scope, []).append((name, epoch, share))
+                        oldest[scope] = min(oldest.get(scope, version), version)
+        chosen: dict[str, dict[str, set[str]]] = {}  # function-local: by table, each epoch read and its states
+        used = 0.0
+        ready: set[str] = set()
+        for scope in sorted(set(carries) - out, key=lambda one: (oldest[one], one)):
+            cost = sum(share for _, _, share in carries[scope])
+            if used + cost > room:
+                if cost <= PASS_STAGE_KEYS:
+                    # it fits a pass alone: the next, poked so it comes at once
+                    self._poked.set()
+                continue
+            used += cost
+            ready.add(scope)
+            for name, epoch, _ in carries[scope]:
+                chosen.setdefault(name, {}).setdefault(epoch, set()).add(scope)
+        plan = {
+            name: sorted(
+                ((epoch, frozenset(states)) for epoch, states in epochs.items()), key=lambda one: _epoch_order(one[0])
+            )
+            for name, epochs in chosen.items()
+        }
+        return frozenset(ready), plan
 
     def _files_due(
         self, name: str, state: _TableState, held: frozenset[str], *, writing: bool, bar: str | None
@@ -5430,7 +5681,9 @@ class CopyFollower:
             due.append((epoch, left & states, count))
         return due
 
-    async def _take_files_of(self, name: str, due: Sequence[tuple[str, frozenset[str]]]) -> int:
+    async def _take_files_of(
+        self, name: str, due: Sequence[tuple[str, frozenset[str]]], only: Mapping[str, frozenset[str]] = _NO_ONLY
+    ) -> tuple[int, Any]:
         """one table's part of :meth:`_take_held_files`: ``due``'s files read, oldest first, each less the states left
         in it, which stay held by its name.
 
@@ -5438,8 +5691,12 @@ class CopyFollower:
         :ptype name: str
         :param due: each epoch taken and the states left in its file
         :ptype due: Sequence[tuple[str, frozenset[str]]]
-        :return: the keys heard
-        :rtype: int
+        :param only: of a finished load's change taken under a write, by epoch, the states it is taken for alone: every
+            other state stays in its file, and so do these unless its write saved the file
+            (:func:`~threetears.core.collections.copy_key_work.held_files_job`)
+        :ptype only: Mapping[str, frozenset[str]]
+        :return: the keys heard, and the batch of them added to the table's keys heard (None for none)
+        :rtype: tuple[int, pyarrow.Table | None]
         :raises GenerationUnavailableError: when the log cannot be read (the pass fails and is tried again)
         """
         state = self._states[name]
@@ -5447,7 +5704,8 @@ class CopyFollower:
         followed = self._tables[name]
         epochs = [epoch for epoch, _ in due]
         records = await read_changes(self._changes, name, epochs)
-        files: list[tuple[str, str, tuple[str, ...]]] = []  # function-local: each file read, its epoch, states left
+        # function-local: each file read, its epoch, the states left, and those taken alone (None: every one not left)
+        files: list[tuple[str, str, tuple[str, ...], tuple[str, ...] | None]] = []
         unread: list[str] = []  # function-local: the epochs whose record says every state is left
         named: dict[str, _HeldFile] = {}  # function-local: an epoch's states, its record's
         # function-local: each epoch's write version, as its entry holds it or its record's file names it (the record
@@ -5473,16 +5731,23 @@ class CopyFollower:
                 # never read from L3: no record names a file, so the writer recovers the table (as a pass's wait)
                 stop = (epoch, _no_record(name, epoch), "record_missing", states)
                 break
+            alone = only.get(epoch)
             if record.scopes is not None:
                 states = frozenset(record.scopes)
                 if held.states is None:
                     named[epoch] = _HeldFile(states, held.keys, version)
                 leave = leave & states
-                if followed.scope is not None and states and states <= leave:
+                if (
+                    followed.scope is not None
+                    and states
+                    and (states <= leave or (alone is not None and not states & alone))
+                ):
                     # every state its record names is left: it stays held by name, unread
                     unread.append(epoch)
                     continue
-            files.append((record.delta_file, epoch, tuple(sorted(leave))))
+            files.append(
+                (record.delta_file, epoch, tuple(sorted(leave)), None if alone is None else tuple(sorted(alone)))
+            )
             # a wait names the states its record names (a commit too big to list, decision 31), never its keys'
             stop = (epoch, record.delta_file, "file_missing", None if record.scopes is None else states)
         taken: list[str] = []  # function-local: the epochs heard as keys, every state of them
@@ -5500,7 +5765,7 @@ class CopyFollower:
                 by_state = judge is not None and judge.by_state and followed.scope is not None
                 scope = followed.scope
                 at = followed.scope_in_key
-                leaves = scope is not None and any(leave for _, _, leave in files)
+                leaves = scope is not None and any(leave or alone is not None for _, _, leave, alone in files)
                 blob, read, answer, left = await self._workers.run(
                     held_files_job,
                     name,
@@ -5517,13 +5782,13 @@ class CopyFollower:
                 )
                 heard = from_ipc(blob)
                 why = answer or why
-                for (_, epoch, _), (states_left, keys_left) in zip(files[:read], left, strict=True):
+                for (_, epoch, _, _), (states_left, keys_left) in zip(files[:read], left, strict=True):
                     if keys_left:
                         partly[epoch] = _HeldFile(frozenset(states_left), keys_left, versions.get(epoch))
                     else:
                         taken.append(epoch)
             if read < len(files):
-                file, epoch, _ = files[read]
+                file, epoch, _, _ = files[read]
                 record = records[epochs.index(epoch)]
                 stop = (epoch, file, why, None if record is None or record.scopes is None else frozenset(record.scopes))
             elif stop is not None and stop[2] != "record_missing":
@@ -5533,7 +5798,7 @@ class CopyFollower:
         await self._drained()
         state = self._states[name]
         if state.whole is not None:
-            return 0
+            return 0, None
         kept = without_entries(state.files_heard, [epoch for epoch in taken if epoch in state.files_heard])
         # an epoch read less the states left keeps only those, with their keys; one named by its record now, its states
         renamed = {epoch: entry for epoch, entry in (*named.items(), *partly.items()) if epoch in kept}
@@ -5554,6 +5819,7 @@ class CopyFollower:
             self._wait_for_file(name, file, epoch, why, reach="keys", watch=why != "record_missing", scopes=states)
         self._say_held(name)
         count = 0 if heard is None else heard.num_rows
+        added = heard if heard is not None and heard.num_rows else None
         (log.info if stop is not None or state.full_after is not None or state.files_judge is not None else log.debug)(
             "a copy's table heard a pass's share of the changes it held by file name",
             extra={
@@ -5564,10 +5830,11 @@ class CopyFollower:
                     "files_left": len(kept),
                     "states_left_in_files": len(partly) + len(unread),
                     "waits": None if stop is None else stop[2],
+                    "finished_under_write": len(only),
                 }
             },
         )
-        return count
+        return count, added
 
     async def _past_start_parts(self) -> None:
         """as the owner (under the pass lock), on the first pass after a start loaded the full: of each table whose key
@@ -7524,6 +7791,9 @@ class CopyFollower:
             # stamp holds (a write's scopes settle in its own commit). Read first, a record committed after it reached
             # the pass, was read, then left out when the stamp moved, and read again: two L3 reads of one changed row
             # (reports' test_one_changed_row_reaches_the_other_replica_by_its_key_alone, 3 runs in 13, 2026-11-25)
+            # the changes held by file name before the stamp is read: only these may be judged finished under a write
+            # (complete_copy.committed_bounds holds only for them). One frozenset of epochs a table, never of keys
+            before = frozen({name: frozenset(state.files_heard) for name, state in self._states.items()})
             first = await self._settled()
             scoped = _scoped(first)
             writing = isinstance(first, Unsettled)
@@ -7532,8 +7802,11 @@ class CopyFollower:
                 return False
             held = scoped[1] if scoped is not None else frozenset()
             # the oldest changes held by file name (decision 58), a pass's bound of keys, read and judged in the worker:
-            # after the stamp, so the states a write holds are left in their files, never read to be put back
-            await self._take_held_files(held, writing=writing, bars=bars)
+            # after the stamp, so the states a write holds are left in their files, never read to be put back -- but
+            # for a held state's finished loads, read from their own files and applied under the write (order B4)
+            ready, added = await self._take_held_files(
+                held, writing=writing, bars=bars, bounds=_finished_bounds(first, held), before=before
+            )
             # a stage holding a scope the write now holds (or a table of no scope, while any write is) is read again;
             # a keyed stage loses only that scope's keys, once this pass has read (_still)
             await self._forget_tables(
@@ -7555,7 +7828,7 @@ class CopyFollower:
             # a backlog past the pass's bound is taken a few whole scopes at a time, the rest held (PASS_STAGE_KEYS);
             # a scope past it alone is staged a slice a pass and applied once whole (only under a stamp naming scopes,
             # which can leave it out of the change)
-            deferral = await self._deferred_scopes(held, cut=scoped is not None, writing=writing)
+            deferral = await self._deferred_scopes(held - ready, cut=scoped is not None, writing=writing)
             deferred = deferral.scopes
             part = deferral.cut
             self._part_staged = part
@@ -7576,7 +7849,15 @@ class CopyFollower:
             self._wait_held = frozen(
                 {name: states for name in self._tables if (states := self._light_holds(name)) is not None}
             )
-            pending, whole, partitions = self._take(held, writing=writing, splits=deferral.splits, writes=writes)
+            # the held states whose finished changes alone are heard of them, judged again after every drain of the
+            # pass (no await from here to the take): one anything else of reached meanwhile keeps today's rule, its
+            # finished keys put back with the rest of it. A state held back for the bound is not taken either
+            blocked = self._unfinishable(writes, added) if ready else frozenset()
+            ready = frozenset() if blocked is None else ready - blocked - deferred - part
+            # what the take leaves pending: the write's states less those whose finished changes this pass applies
+            taking = held - ready
+            parking = writes - ready
+            pending, whole, partitions = self._take(taking, writing=writing, splits=deferral.splits, writes=parking)
             # each phase's seconds and what it moved, said on the pass's line (why: replay run 20's passes took 50-70 s,
             # 23-47 s staging and 20-36 s applying, and the logs could not say where)
             staging = time.monotonic()
@@ -7588,8 +7869,8 @@ class CopyFollower:
             }
             try:
                 # a pass that held scopes back for the bound parks nothing: the keys it puts back may be theirs
-                await self._stage(pending, whole, held, bars, park=None if deferred else writes)
-                await self._stage_partitions(partitions, held)
+                await self._stage(pending, whole, taking, bars, park=None if deferred else parking)
+                await self._stage_partitions(partitions, taking)
             except LookupError as exc:
                 # stages were lost while this pass staged: what it had not staged is put back, and the stage of each
                 # table the backend no longer holds is forgotten, to be read again; the rest keep theirs
@@ -7605,7 +7886,7 @@ class CopyFollower:
             second = await self._settled()
             # judged before the stamp is: a table reset while this pass read has its stage forgotten here
             await self._drained()
-            still = await self._still(first, second, bound=part)
+            still = await self._still(first, second, bound=part, ready=ready)
             judged_at = time.monotonic()
             if not still:
                 log.info(
@@ -8745,7 +9026,9 @@ class CopyFollower:
                 self._put(name, replace(taken, partitions=left))
         return pending, whole, partitions
 
-    async def _still(self, first: Any, second: Any, *, bound: frozenset[str] = frozenset()) -> bool:
+    async def _still(
+        self, first: Any, second: Any, *, bound: frozenset[str] = frozenset(), ready: frozenset[str] = frozenset()
+    ) -> bool:
         """whether a change is left to apply at ``first``: every stage, less the keys of each scope the stamp did not
         hold still for.
 
@@ -8772,6 +9055,10 @@ class CopyFollower:
             (:meth:`_deferred_scopes`): left out of the change as a scope that only moved is, its keys kept staged
             beside the copy, so the state applies once, whole. Never a write's: its keys are never put back pending
         :ptype bound: frozenset[str]
+        :param ready: the held states whose finished changes alone this pass staged, from the files their writes saved
+            (:meth:`_take_held_files`): fixed when staged, so neither a commit nor the write still holding them moves
+            them; never left out for that. Order B4 of design "the copy applies finished loads under a write" (2.4)
+        :ptype ready: frozenset[str]
         :return: whether to apply
         :rtype: bool
         """
@@ -8788,7 +9075,8 @@ class CopyFollower:
         whole_moved = bool(moved) or (unsettled != isinstance(first, Unsettled))
         # held_b at a settled stamp: the scopes a commit withheld, never applied until a later commit moves them; a
         # state staged in part (bound) is left out as one that only moved is, its slices kept staged
-        blocked = moved | held_b | bound
+        held_b = held_b - ready
+        blocked = (moved - ready) | held_b | bound
         forget: list[str] = []
         every_left: set[str] = set()
         left: set[str] = set()

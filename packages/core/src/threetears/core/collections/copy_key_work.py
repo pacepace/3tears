@@ -2215,11 +2215,13 @@ def _left_in_file(
     batch: Any,
     leave: Collection[str],
     scope: tuple[str, str | None, str] | None,
+    only: Collection[str] | None = None,
 ) -> tuple[Any, tuple[str, ...], int]:
     """one file's keys read for a pass, less those of a state the pass leaves in the file (a write in progress holds
     it, a load's wait holds it, or an older change of it is not read yet): those stay held by the file's name, never as
     keys (decision 58, its 2026-12-07 amendment). A key whose state is not known (its row left the state out) is
-    taken, as before: its row's state is judged as it is read.
+    taken, as before: its row's state is judged as it is read. With ``only``, every state but those is left instead
+    (a finished load's file taken under a write for the states it finished, :func:`_held_files_of`).
 
     :param table: the table
     :ptype table: str
@@ -2239,17 +2241,23 @@ def _left_in_file(
     :ptype leave: Collection[str]
     :param scope: the state column, the key column naming it (None: only the row names it) and the scopes' prefix
     :ptype scope: tuple[str, str | None, str] | None
+    :param only: the states taken, every other left; None to leave ``leave``
+    :ptype only: Collection[str] | None
     :return: the keys taken, the states left (one a state, never one a key) and how many keys were left
     :rtype: tuple[pyarrow.Table, tuple[str, ...], int]
     """
-    if not leave or scope is None or not batch.num_rows:
+    if (not leave and only is None) or scope is None or not batch.num_rows:
         return batch, (), 0
     column, at, prefix = scope
     if at is not None:
         scopes = _scope_texts(prefix, batch.column(at))
     else:
         scopes = heard_row_scopes_of(table, key, instants, (column, prefix), batch, ((epoch, file),), root)
-    left = pc.fill_null(pc.is_in(scopes, value_set=pa.array(sorted(leave), pa.string())), False)
+    if only is not None:
+        # a key of no known state is taken, as above: its row's state is judged as the pass reads it
+        left = pc.fill_null(pc.invert(pc.is_in(scopes, value_set=pa.array(sorted(only), pa.string()))), False)
+    else:
+        left = pc.fill_null(pc.is_in(scopes, value_set=pa.array(sorted(leave), pa.string())), False)
     count = pc.sum(left).as_py() or 0
     if not count:
         return batch, (), 0
@@ -2262,7 +2270,7 @@ def _held_files_of(
     key: Sequence[str],
     instants: Collection[str],
     root: str,
-    files: Sequence[tuple[str, str, Collection[str]]],
+    files: Sequence[tuple[str, str, Collection[str], Collection[str] | None]],
     scope: tuple[str, str] | None,
     versions: Sequence[tuple[str | None, str]] | None,
     incarnation: str | None,
@@ -2275,6 +2283,14 @@ def _held_files_of(
     leave are left in it (:func:`_left_in_file`): the copy keeps holding them by the file's name. With ``versions``, the
     keys of a reloaded state at an epoch its part holds are dropped (:func:`_past_states_of`), as held keys were.
 
+    A file given states to take alone (its fourth item, not None) is a finished load's, taken under a write in progress
+    for the states that load finished (``CopyFollower._take_held_files``): only those states' keys are taken, and only
+    from a file its write saved (:attr:`~threetears.core.collections.delta_files.DeltaKeys.origin` ``"write"``). A
+    file rewritten from L3 (``"l3"``: its rows are L3's now, which may hold the running write's half-written rows) or
+    of an older writer (None: not known) leaves every state, and every later file of this read leaves those states too,
+    so no change of a state is taken ahead of an older one of it. Why (design "the copy applies finished loads under a
+    write", 2.2): only a file the write itself saved is fixed at its commit.
+
     :param table: the table whose files they must be
     :ptype table: str
     :param key: the table's key columns
@@ -2283,8 +2299,9 @@ def _held_files_of(
     :ptype instants: Collection[str]
     :param root: the delta files' directory
     :ptype root: str
-    :param files: each file, under ``root``, its epoch and the states to leave in it, oldest first
-    :ptype files: Sequence[tuple[str, str, Collection[str]]]
+    :param files: each file, under ``root``, its epoch, the states to leave in it, and the states to take alone (None:
+        every state not left), oldest first
+    :ptype files: Sequence[tuple[str, str, Collection[str], Collection[str] | None]]
     :param scope: the state column and its scopes' prefix, when the keys are judged by state; else None
     :ptype scope: tuple[str, str] | None
     :param versions: each reloaded state's version, when judged by state; else None
@@ -2301,8 +2318,9 @@ def _held_files_of(
     """
     batches: list[Any] = []  # function-local: one batch a file
     left: list[tuple[tuple[str, ...], int]] = []  # function-local: one a file
+    spoiled: set[str] = set()  # function-local: the states a rewritten file stopped, one a state
     why: str | None = None
-    for file, epoch, leave in files:
+    for file, epoch, leave, only in files:
         try:
             reach = read_delta_file_keys(Path(root) / file, table=table)
         except FileNotFoundError:
@@ -2311,8 +2329,13 @@ def _held_files_of(
         except DeltaFileUnreadableError:
             why = "file_unreadable"  # NOSILENT: returned; the copy waits for the writer to recreate it (decision 29)
             break
+        taken: Collection[str] | None = None
+        if only is not None:
+            if reach.origin != "write":
+                spoiled.update(only)
+            taken = frozenset(only) - spoiled
         batch, named, count = _left_in_file(
-            table, key, instants, root, file, epoch, heard_of(key, instants, reach.keys, epoch), leave, states
+            table, key, instants, root, file, epoch, heard_of(key, instants, reach.keys, epoch), leave, states, taken
         )
         batches.append(batch)
         left.append((named, count))
@@ -2327,7 +2350,7 @@ def held_files_job(
     key: tuple[str, ...],
     instants: frozenset[str],
     root: str,
-    files: tuple[tuple[str, str, tuple[str, ...]], ...],
+    files: tuple[tuple[str, str, tuple[str, ...], tuple[str, ...] | None], ...],
     scope: tuple[str, str] | None,
     versions: tuple[tuple[str | None, str], ...] | None,
     incarnation: str | None,
@@ -2343,8 +2366,9 @@ def held_files_job(
     :ptype instants: frozenset[str]
     :param root: the delta files' directory
     :ptype root: str
-    :param files: each file, its epoch and the states to leave in it, oldest first
-    :ptype files: tuple[tuple[str, str, tuple[str, ...]], ...]
+    :param files: each file, its epoch, the states to leave in it, and the states to take alone (None: every state not
+        left; :func:`_held_files_of`), oldest first
+    :ptype files: tuple[tuple[str, str, tuple[str, ...], tuple[str, ...] | None], ...]
     :param scope: the state column and its prefix when judged by state; else None
     :ptype scope: tuple[str, str] | None
     :param versions: each reloaded state's version when judged by state; else None
