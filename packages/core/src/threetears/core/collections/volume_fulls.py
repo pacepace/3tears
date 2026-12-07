@@ -828,12 +828,15 @@ class FullPart:
     @property
     def cut_by_run(self) -> bool:
         """whether the part is cut by run in its pieces: a store's layout whose every piece is a run range (a tier), so a
-        copy plans any of its runs from the manifest alone (``VolumeFulls.part_plan``), nothing read.
+        copy plans any of its runs from the manifest alone (``VolumeFulls.part_plan``), nothing read. A
+        :data:`PIECES_2_LAYOUT` part is too: it has no whole file to fall back to, so a start, a back fill and the
+        writer's cut-by-run ask take its store pieces (order 8b).
 
         :return: whether it is
         :rtype: bool
         """
-        return self.layout in (STORE_LAYOUT, PIECES_LAYOUT) and bool(self.pieces) and all(p.tier for p in self.pieces)
+        layouts = (STORE_LAYOUT, PIECES_LAYOUT, PIECES_2_LAYOUT)
+        return self.layout in layouts and bool(self.pieces) and all(p.tier for p in self.pieces)
 
     def own_files(self) -> tuple[str, ...]:
         """every file the part names: its own, its pieces' and their side files, and its keep and newest indexes.
@@ -2623,10 +2626,30 @@ class VolumeFulls:
         manifest says, raising as this does), its hash skipped while the file is still the one the start's plan
         verified (``checked``).
 
+        A :data:`PIECES_2_LAYOUT` part has no whole file: its rows are staged from its pieces' side files, one at a
+        time, each as an old part's whole file (the fold's columns, converted the same way; never adopted as a store
+        part), and nothing else of it. Why (build plan "a full is the previous full plus what was added", order 8b):
+        the side files are the same rows in the same columns the whole file held, so an asked reload stages exactly
+        the asked states' side files and gives the copy the same rows, and no file of another state is named.
+
         :return: the rows staged
-        :raises ValueError: when the part holds other than the rows its manifest says
+        :raises ValueError: when the part holds other than the rows its manifest says; ranges of a
+            :data:`PIECES_2_LAYOUT` part (a start plans its store pieces instead, :meth:`part_plan`)
         :raises FileNotFoundError: when it is not on the volume
         """
+        if part.layout == PIECES_2_LAYOUT:
+            if starts is not None:
+                raise ValueError(f"part {part.scope!r} of layout {PIECES_2_LAYOUT} is staged whole, never by ranges")
+            # one call a piece (a few to tens a state), each its side file alone, its rows the manifest's count
+            return sum(
+                self._stage_part(
+                    backend,
+                    stage,
+                    table,
+                    FullPart(scope=part.scope, file=str(piece.side), version=part.version, rows=piece.rows),
+                )
+                for piece in part.pieces
+            )
         if starts is None:
             part = _as_staged(part)
         if isinstance(backend, _StagesPartFiles):
