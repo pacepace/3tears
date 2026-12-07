@@ -1272,9 +1272,7 @@ async def test_a_callers_version_number_and_time_are_the_ones_written(
     at = _at(pool, lists, volume, copy)
     standing = standing_of(await writer.live_positions(spec.set_name, spec.cut))
     with copy.store.lease(at.copy.version):
-        done = await write_cut_update(
-            at, writer, spec, standing, choice=VersionChoice(version=41, data_time=data_time)
-        )
+        done = await write_cut_update(at, writer, spec, standing, choice=VersionChoice(version=41, data_time=data_time))
     assert done.wrote is Wrote.WRITTEN and done.version is not None
     assert int(done.version.live["version"]) == 41
     assert asked == [(RESULTS_TABLE,)]
