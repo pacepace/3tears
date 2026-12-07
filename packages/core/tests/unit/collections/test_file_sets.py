@@ -369,7 +369,8 @@ def test_a_write_that_loses_the_race_to_its_record_says_it_found_it(
 ) -> None:
     """Flips if a writer that read no record, wrote its files, then found another writer's record under the version's
     name as it went to write its own (the replicas' race, past the early check), answers as one that wrote it: a full
-    and a delta, the jobs run in this process with the early check made to miss."""
+    and a delta, the jobs run in this process. The other writer's record lands while this one gzips its files, after
+    its early check read no record and before it writes its own."""
     won = _spec("race-won")
     plans = won.plans()
     won_dir = _files(root, won)
@@ -387,11 +388,25 @@ def test_a_write_that_loses_the_race_to_its_record_says_it_found_it(
         won.full_share,
         None,
     )
-    monkeypatch.setattr(file_set_files, "_already", lambda directory, version: None)
-    # a full: the other writer's record is there, no live chain yet (it died before moving live)
+    # the other writer's record, landed under the version's name the first time this writer gzips a file: past its
+    # early check, before its record (the gzip is made between the two, for every file a job saves)
+    landing: dict[Path, bytes] = {}
+
+    class _RecordLandsWhileGzipping:
+        @staticmethod
+        def compress(data: Any, *args: Any, **kwargs: Any) -> bytes:
+            for path, record in list(landing.items()):
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_bytes(record)
+                del landing[path]
+            return gzip.compress(data, *args, **kwargs)
+
+    monkeypatch.setattr(file_set_files, "gzip", _RecordLandsWhileGzipping())
+    # a full: the other writer's record lands, no live chain yet (it died before moving live)
     lost_full = _spec("race-lost-full")
-    (_files(root, lost_full) / "versions").mkdir(parents=True)
-    (_files(root, lost_full) / "versions" / "0.json").write_bytes((won_dir / "versions" / "0.json").read_bytes())
+    landed_full = _files(root, lost_full) / "versions" / "0.json"
+    assert not landed_full.exists()
+    landing[landed_full] = (won_dir / "versions" / "0.json").read_bytes()
     answer = json.loads(
         write_file_set_full_job(str(root), lost_full.set_name, lost_full.cut, 0, file_set_time(_at(0)), plans, (), None)
     )
@@ -400,7 +415,9 @@ def test_a_write_that_loses_the_race_to_its_record_says_it_found_it(
     # a delta: live at 0 when read, the other writer's record for 1 landing before this one's
     lost_delta = _spec("race-lost-delta")
     write_file_set_full_job(str(root), lost_delta.set_name, lost_delta.cut, 0, file_set_time(_at(0)), plans, (), None)
-    (_files(root, lost_delta) / "versions" / "1.json").write_bytes((won_dir / "versions" / "1.json").read_bytes())
+    landed_delta = _files(root, lost_delta) / "versions" / "1.json"
+    assert not landed_delta.exists()
+    landing[landed_delta] = (won_dir / "versions" / "1.json").read_bytes()
     answer = json.loads(
         write_file_set_version_job(
             str(root),
@@ -417,6 +434,7 @@ def test_a_write_that_loses_the_race_to_its_record_says_it_found_it(
         )
     )
     assert answer["already_existed"] is True
+    assert not landing, "the other writer's record never landed"
     # the winner's own answers (no record there before) said it wrote
     raw = write_file_set_full_job(str(root), "race-fresh", won.cut, 0, file_set_time(_at(0)), plans, (), None)
     assert "already_existed" not in json.loads(raw)
