@@ -13,6 +13,7 @@ two names; today's names read as before; and no name :func:`tier_part` makes pas
 from __future__ import annotations
 
 import io
+from collections.abc import Buffer
 from pathlib import Path
 
 import numpy as np
@@ -72,7 +73,8 @@ def _scanned(rows: pa.Table) -> dict[str, list[object]]:
         held, newest = found.get(run, (0, -np.inf))
         found[run] = (held + 1, max(newest, at))
     ordered = sorted(found)
-    return {"run": ordered, "rows": [found[r][0] for r in ordered], "at": [found[r][1] for r in ordered]}
+    runs: list[object] = list(ordered)
+    return {"run": runs, "rows": [found[r][0] for r in ordered], "at": [found[r][1] for r in ordered]}
 
 
 def _write(path: Path, rows: pa.Table) -> Path:
@@ -145,8 +147,8 @@ class TestTheListIsReadFromTheFooterAlone:
                 Counted.read_bytes += len(found)
                 return found
 
-            def readinto(self, buffer: object) -> int:  # type: ignore[override]
-                found = super().readinto(buffer)  # type: ignore[arg-type]
+            def readinto(self, buffer: Buffer) -> int:
+                found = super().readinto(buffer)
                 Counted.read_bytes += found or 0
                 return found or 0
 
