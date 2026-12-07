@@ -232,7 +232,7 @@ from threetears.core.collections.owed_holds import OwedHold
 from threetears.core.collections.schema_backed import rail_arrow_types, sql_cast
 from threetears.core.collections.volume_fulls import current_full_manifest
 from threetears.core.ddl.row_epoch import EPOCH_COLUMN, epoch_wall_ms
-from threetears.core.ddl.run_markers import TABLE_RESET_SCOPE
+from threetears.core.ddl.run_markers import RUN_MARKERS_TABLE, TABLE_RESET_SCOPE
 from threetears.core.keyed import AnyOf, Fragment, KeyBatch, Sort, keyset_page, read_keyed_arrow
 from threetears.core.keyset import keyset_arrow_pages
 from threetears.core.sql_fragments import quote_identifier
@@ -1865,24 +1865,38 @@ class DeltaRecreator:
             texts = groups.setdefault(marker[:2], [])
             if marker[2] not in texts:
                 texts.append(marker[2])
-        schema = table.name.rsplit(".", 1)[0] + "." if "." in table.name else ""
+        # the marker table beside the followed one: its schema's, or the search path's when the name is bare; two
+        # calls so each names its table as written (keyed by table_name, scope, prefix; epoch bracketed; one row each)
+        owner = table.name.rpartition(".")[0]
         found: dict[tuple[str, str, str], int] = {}
         for (markers, scope), texts in groups.items():
             one = len(texts) == 1
-            page = await keyset_page(
-                self._l3,
-                schema + markers,
-                columns=(EPOCH_COLUMN,) if one else ("prefix", EPOCH_COLUMN),
-                by={"table_name": versioned.name, "scope": scope, "prefix": texts[0] if one else AnyOf(texts)},
-                order=[Sort(EPOCH_COLUMN, cast="bigint")]
-                if one
-                else [Sort("prefix"), Sort(EPOCH_COLUMN, cast="bigint")],
-                limit=len(texts),
-                where=[
-                    Fragment(f't."{EPOCH_COLUMN}" >= $1', (record.s_min,)),
-                    Fragment(f't."{EPOCH_COLUMN}" <= $1', (record.s_max,)),
-                ],
-            )
+            if owner:
+                page = await keyset_page(
+                    self._l3,
+                    f"{owner}.{RUN_MARKERS_TABLE}",
+                    columns=("prefix", EPOCH_COLUMN),
+                    by={"table_name": versioned.name, "scope": scope, "prefix": AnyOf(texts)},
+                    order=[Sort("prefix"), Sort("epoch", cast="bigint")],
+                    limit=len(texts),
+                    where=[
+                        Fragment(f't."{EPOCH_COLUMN}" >= $1', (record.s_min,)),
+                        Fragment(f't."{EPOCH_COLUMN}" <= $1', (record.s_max,)),
+                    ],
+                )
+            else:
+                page = await keyset_page(
+                    self._l3,
+                    RUN_MARKERS_TABLE,
+                    columns=("prefix", EPOCH_COLUMN),
+                    by={"table_name": versioned.name, "scope": scope, "prefix": AnyOf(texts)},
+                    order=[Sort("prefix"), Sort("epoch", cast="bigint")],
+                    limit=len(texts),
+                    where=[
+                        Fragment(f't."{EPOCH_COLUMN}" >= $1', (record.s_min,)),
+                        Fragment(f't."{EPOCH_COLUMN}" <= $1', (record.s_max,)),
+                    ],
+                )
             answered = [texts[0] if one else str(row["prefix"]) for row in page.rows]
             if page.next_cursor is not None or sorted(answered) != sorted(texts):
                 return self._unstamped(
@@ -1990,20 +2004,29 @@ class DeltaRecreator:
                 texts = groups.setdefault(marker[:2], [])
                 if marker[2] not in texts:
                     texts.append(marker[2])
-            schema = table.name.rsplit(".", 1)[0] + "." if "." in table.name else ""
-            for (markers, scope), texts in groups.items():
-                one = len(texts) == 1
-                page = await keyset_page(
-                    self._l3,
-                    schema + markers,
-                    columns=(EPOCH_COLUMN,),
-                    by={"table_name": versioned.name, "scope": scope, "prefix": texts[0] if one else AnyOf(texts)},
-                    order=[Sort(EPOCH_COLUMN, cast="bigint")]
-                    if one
-                    else [Sort("prefix"), Sort(EPOCH_COLUMN, cast="bigint")],
-                    limit=1,
-                    where=[Fragment(f't."{EPOCH_COLUMN}" >= $1', (stamp,))],
-                )
+            # the marker table beside the followed one, named as written in each call (as in _marker_stamps)
+            owner = table.name.rpartition(".")[0]
+            for (_markers, scope), texts in groups.items():
+                if owner:
+                    page = await keyset_page(
+                        self._l3,
+                        f"{owner}.{RUN_MARKERS_TABLE}",
+                        columns=("prefix", EPOCH_COLUMN),
+                        by={"table_name": versioned.name, "scope": scope, "prefix": AnyOf(texts)},
+                        order=[Sort("prefix"), Sort("epoch", cast="bigint")],
+                        limit=1,
+                        where=[Fragment(f't."{EPOCH_COLUMN}" >= $1', (stamp,))],
+                    )
+                else:
+                    page = await keyset_page(
+                        self._l3,
+                        RUN_MARKERS_TABLE,
+                        columns=("prefix", EPOCH_COLUMN),
+                        by={"table_name": versioned.name, "scope": scope, "prefix": AnyOf(texts)},
+                        order=[Sort("prefix"), Sort("epoch", cast="bigint")],
+                        limit=1,
+                        where=[Fragment(f't."{EPOCH_COLUMN}" >= $1', (stamp,))],
+                    )
                 if page.rows:
                     return self._unstamped(table, record, len(prefixes), "a_marker_at_or_after_the_load", markers=1)
         return tuple(stamp for _ in prefixes)

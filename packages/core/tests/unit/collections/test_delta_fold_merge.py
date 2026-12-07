@@ -25,16 +25,17 @@ np = pytest.importorskip("numpy")
 import threetears.core.collections.delta_files as delta_files  # noqa: E402
 from threetears.core.collections.delta_files import (  # noqa: E402
     DeltaChange,
+    DeltaFileUnreadableError,
     TableDelta,
     fold_delta_tables,
     read_delta_table,
     under_prefix,
     write_delta_file,
 )
-from threetears.core.collections.delta_files import read_volume_file  # noqa: E402
-from threetears.core.collections.delta_fold import Folding, _fold_state  # noqa: E402
-from threetears.core.collections.volume_fulls import FullPart, write_full_part  # noqa: E402
+from threetears.core.collections.volume_fulls import write_full_part  # noqa: E402
 from threetears.core.testing.delta_files import apply_delta_row, read_delta_file  # noqa: E402
+
+from packages.core.tests.fold_round_support import folded_part_rows  # noqa: E402
 
 _KEY = ("state", "geo_id")
 _NAMES = ("state", "geo_id", "votes", "note", "kind")
@@ -243,23 +244,29 @@ def test_a_late_upsert_older_than_a_delete_folded_in_one_fold_stays_deleted(tmp_
     assert fold_delta_tables(_KEY, held, deltas, _STAMPED_TYPES).to_pylist() == []
 
 
-_FOLDING = Folding(
-    name="results",
-    key=_KEY,
-    columns=tuple(_STAMPED_TYPES),
-    scope_column=None,
-    scope_prefix=None,
-    keep=None,
-    instants=frozenset(),
-)
-
-
 def _folded_part(tmp_path: Path, part: Any, files: Sequence[str]) -> list[tuple[int, int, int]]:
-    """one fold of the table's deltas ``files`` (in log order) over ``part``; the part's rows, (geo, votes, epoch)."""
-    shares = [("results", None, file, f"inc:{at + 2}", 1) for at, file in enumerate(files)]
-    new, _ = _fold_state(tmp_path, _FOLDING, None, part, shares)
-    rows = read_volume_file(tmp_path / new.file).to_pylist()
+    """one fold round of the table's deltas ``files`` (in log order) over ``part``, through the writer's own entry
+    (``fold_round``); the part's rows, (geo, votes, epoch)."""
+    rows = folded_part_rows(tmp_path, "results", _KEY, tuple(_STAMPED_TYPES), part, files)
     return sorted((row["geo_id"], row["votes"], row["epoch"]) for row in rows)
+
+
+def _unreadable_part(tmp_path: Path) -> Any:
+    """a part whose file is there (a round sizes it) but damaged: its first byte flipped, so its checksum fails the
+    moment anything reads it."""
+    part = write_full_part(
+        tmp_path,
+        "results",
+        None,
+        pa.Table.from_pylist([{"state": "VA", "geo_id": 9, "votes": 9, "epoch": 3}], schema=_STAMPED_SCHEMA),
+        "inc:1",
+        key=_KEY,
+    )
+    path = tmp_path / part.file
+    damaged = bytearray(path.read_bytes())
+    damaged[0] ^= 0xFF
+    path.write_bytes(bytes(damaged))
+    return part
 
 
 def test_a_reset_older_by_stamp_than_a_delta_before_it_in_the_log_keeps_that_delta_s_newer_rows(tmp_path: Path) -> None:
@@ -291,15 +298,21 @@ def test_a_reset_older_by_stamp_than_a_delta_before_it_in_the_log_keeps_that_del
 def test_a_reset_newer_by_stamp_than_every_delta_before_it_is_folded_from_its_own_file_alone(tmp_path: Path) -> None:
     """Flips if a reset whose stamp is above every row, delete and clear of each delta before it in the log stops being
     folded from its own rows alone (the part read, the deltas before it applied): the shortcut stays for it (study of
-    unknown keys, 2026-12-02, cause 2). The part here names a file that is not there: reading it would raise."""
-    missing = FullPart(scope=None, file="results/not-there.arrow", version="inc:1", rows=5)
+    unknown keys, 2026-12-02, cause 2).
+
+    What it proves: when the reset is newer by stamp than every delta before it, the part is never read. The part's
+    file is there but damaged, so any read of it raises ``DeltaFileUnreadableError``; the round folds the reset's rows
+    alone and raises nothing. With a delete before it stamped above the reset, the shortcut is unsound, the part is
+    read, and the same damaged file raises."""
+    unreadable = _unreadable_part(tmp_path)
     before = _stamped_file(tmp_path, "d1", rows=[("VA", 2, 2, 25)], deletes=[(("VA", 7), 29)])
     reset = _stamped_file(tmp_path, "r1", reset=30, rows=[("VA", 3, 3, 31)])
-    assert _folded_part(tmp_path, missing, [before, reset]) == [(3, 3, 31)]
-    # a delete before it stamped above the reset: no longer sound, so the part is read (here: it is not there)
+    assert _folded_part(tmp_path, unreadable, [before, reset]) == [(3, 3, 31)]
+    # a delete before it stamped above the reset: no longer sound, so the part is read (here: it is damaged)
+    unreadable = _unreadable_part(tmp_path)
     newer_delete = _stamped_file(tmp_path, "d2", rows=[("VA", 2, 2, 25)], deletes=[(("VA", 7), 35)])
-    with pytest.raises(FileNotFoundError):
-        _folded_part(tmp_path, missing, [newer_delete, reset])
+    with pytest.raises(DeltaFileUnreadableError):
+        _folded_part(tmp_path, unreadable, [newer_delete, reset])
 
 
 #: a night-size part: a million rows of one state

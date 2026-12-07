@@ -46,7 +46,15 @@ try:
     import pyarrow.ipc as pa_ipc
 
     # Arrow's own key kernels: a module of the Arrow extra, so imported with it
-    from threetears.core.arrow_keys import PREFIX_WIDTH, canonical_texts, distinct_keys, key_codes, stored_instants
+    from threetears.core.arrow_keys import (
+        PREFIX_WIDTH,
+        canonical_texts,
+        distinct_keys,
+        greatest_at_keys,
+        key_codes,
+        rows_named,
+        stored_instants,
+    )
 except ImportError:  # NOSILENT: the snapshot extra is optional; a copy follower says so when built
     pa = None
 
@@ -2423,25 +2431,16 @@ def _record_page(
     if count < 2:
         return page
     # each record key once, its newest entry: a pass may apply a key's delete in two files, or one prefix's clear
-    # twice, inside one minute. A sort and a first a group, Arrow's kernels alone
+    # twice, inside one minute. A sort, then each key's first row by its code (:func:`key_codes`), no row as Python
     named = [RECORD_BUCKET, RECORD_DEPTH, *key]
     newest = page.sort_by(
         [(column, "ascending") for column in named] + [(RECORD_STAMP, "descending"), (RECORD_COPY_ONLY, "descending")]
     )
-    once = newest.group_by(named, use_threads=False).aggregate([(RECORD_STAMP, "first"), (RECORD_COPY_ONLY, "first")])
-    if once.num_rows == count:
+    (codes,) = key_codes([newest], named)
+    _, first = np.unique(codes, return_index=True)
+    if len(first) == count:
         return page
-    once = once.rename_columns(
-        [
-            RECORD_STAMP
-            if name == f"{RECORD_STAMP}_first"
-            else RECORD_COPY_ONLY
-            if name == f"{RECORD_COPY_ONLY}_first"
-            else name
-            for name in once.column_names
-        ]
-    )
-    return once.select(schema.names).cast(schema)
+    return newest.take(pa.array(np.sort(first))).select(schema.names).cast(schema)
 
 
 def _one_array(values: pa.Array | pa.ChunkedArray) -> pa.Array:
@@ -2517,7 +2516,7 @@ def record_probes(
     for depth in range(len(key) + 1):
         if depth:
             named = pa.Table.from_arrays(typed[:depth], names=list(key[:depth]))
-            distinct = named.group_by(list(key[:depth]), use_threads=False).aggregate([])
+            distinct = distinct_keys(named, list(key[:depth]))
             count = distinct.num_rows
         else:
             distinct, count = None, 1 if keys.num_rows else 0
@@ -2543,13 +2542,6 @@ def record_probes(
     return pa.Table.from_arrays([bucket, *probes.columns], names=names).cast(probe_schema)
 
 
-#: a record entry's floor beside its keys while floors are worked out (:func:`_record_floors`): never a key column, as a
-#: table's key column never takes the record's reserved prefix
-_RECORD_BAR: Final = "_3tears_bar"
-#: the pass key's position beside its key columns while floors are worked out (:func:`_record_floors`)
-_RECORD_AT: Final = "_3tears_at"
-
-
 def _record_bars(entries: pa.Table) -> pa.Array:
     """each record entry's floor: the stamp an upsert of a key it reaches must reach, its stamp (a copy-only clear's
     plus one, as it removes rows at or below its stamp: ``HeldDeltaRows``' bars)."""
@@ -2563,7 +2555,8 @@ def _record_floors(spec: RecordSpec, keys: pa.Table, entries: pa.Table) -> Any:
     """each of a pass's keys' floor from the record's entries reaching it (``HeldDeltaRows.seed``): the newest bar
     (:func:`_record_bars`) of its own delete, of a clear of one of its leading parts, and of a reset; ``NO_FLOOR`` for a
     key none reaches. Matched by the record's own key columns, the pass's keys cast and respelled as the record holds
-    them (:func:`_record_keys`): one hash join a depth, the work of the keys and the entries, never of the record.
+    them (:func:`_record_keys`): one keyed match a depth (:func:`~threetears.core.arrow_keys.greatest_at_keys`), the
+    work of the keys and the entries, never of the record.
 
     :param spec: the record
     :ptype spec: RecordSpec
@@ -2590,23 +2583,11 @@ def _record_floors(spec: RecordSpec, keys: pa.Table, entries: pa.Table) -> Any:
             np.maximum(floors, int(pc.max(bar).as_py()), out=floors)
             continue
         named = list(key[: int(depth)])
-        newest = (
-            pa.Table.from_arrays(
-                [*(_one_array(entries.column(column)).filter(pa.array(mine)) for column in named), bar],
-                names=[*named, _RECORD_BAR],
-            )
-            .group_by(named, use_threads=False)
-            .aggregate([(_RECORD_BAR, "max")])
-            .rename_columns([*named, _RECORD_BAR])
+        held = pa.Table.from_arrays(
+            [_one_array(entries.column(column)).filter(pa.array(mine)) for column in named], names=named
         )
-        mine_keys = pa.Table.from_arrays(
-            [*typed[: int(depth)], pa.array(np.arange(count, dtype=np.int64))], names=[*named, _RECORD_AT]
-        )
-        met = mine_keys.join(newest, keys=named, join_type="inner", use_threads=False)
-        if met.num_rows:
-            at = np.asarray(met.column(_RECORD_AT).to_numpy(), dtype=np.int64)
-            value = np.asarray(met.column(_RECORD_BAR).to_numpy(), dtype=np.int64)
-            np.maximum.at(floors, at, value)
+        newest, met = greatest_at_keys(held, bar, pa.Table.from_arrays(typed[: int(depth)], names=named), named)
+        np.maximum(floors, newest, out=floors, where=met)
     return floors
 
 
@@ -2624,7 +2605,8 @@ def record_above(schema: pa.Schema, key: Sequence[str], page: pa.Table, entries:
     **Why** (2026-12-05): the apply replaces a record row by its key (bucket, depth, the table's key), so a later
     change's entry with a lower stamp in the same minute replaced the higher one, and a late upsert between the two
     came back. An entry not above the record's adds nothing in any bucket: a higher one is in its minute or a later one,
-    so it outlives the lower. In Arrow, one hash join of the page and the entries.
+    so it outlives the lower. In Arrow, one keyed match of the page and the entries
+    (:func:`~threetears.core.arrow_keys.greatest_at_keys`).
 
     :param schema: the record's columns
     :ptype schema: pa.Schema
@@ -2638,22 +2620,13 @@ def record_above(schema: pa.Schema, key: Sequence[str], page: pa.Table, entries:
     :rtype: pa.Table | None
     """
     named = [RECORD_DEPTH, *key]
-    held = (
-        pa.Table.from_arrays(
-            [*(entries.column(column) for column in named), _record_bars(entries)], names=[*named, _RECORD_BAR]
-        )
-        .group_by(named, use_threads=False)
-        .aggregate([(_RECORD_BAR, "max")])
-        .rename_columns([*named, _RECORD_BAR])
-    )
-    page = page.append_column(_RECORD_AT, pa.array(np.arange(page.num_rows, dtype=np.int64)))
-    met = page.join(held, keys=named, join_type="left outer", use_threads=False)
-    above = pc.fill_null(pc.greater(_record_bars(met), met.column(_RECORD_BAR)), True)
-    kept = met.filter(above)
+    held, met = greatest_at_keys(entries.select(named), _record_bars(entries), page.select(named), named)
+    # a row no held entry meets is above; a null bar compares as none (kept), as the join's null did
+    above = pc.or_(pa.array(~met), pc.fill_null(pc.greater(_record_bars(page), pa.array(held)), True))
+    kept = page.filter(above)
     if not kept.num_rows:
         return None
-    order = pc.sort_indices(kept.column(_RECORD_AT))
-    return kept.take(order).select(schema.names).cast(schema)
+    return kept.select(schema.names).cast(schema)
 
 
 def _unprobed(spec: RecordSpec, page: pa.Table, keys: pa.Table) -> tuple[pa.Table | None, pa.Table | None]:
@@ -2666,7 +2639,7 @@ def _unprobed(spec: RecordSpec, page: pa.Table, keys: pa.Table) -> tuple[pa.Tabl
     prefix leads none of them (a commit clearing one state and writing another's rows) was never compared, and its row
     could replace a higher-stamped entry of its bucket, depth and prefix. The rows split here are judged by one keyed
     lookup of their own record keys (``shared_copy.record_version_above``), only when there are any. In Arrow, one
-    hash join of the page and the probes.
+    keyed match of the page and the probes (:func:`~threetears.core.arrow_keys.rows_named`).
 
     :param spec: the record
     :ptype spec: RecordSpec
@@ -2681,13 +2654,8 @@ def _unprobed(spec: RecordSpec, page: pa.Table, keys: pa.Table) -> tuple[pa.Tabl
     probed = record_probes(
         spec.schema, spec.key, keys, np.zeros(1, dtype=np.int64), spec.instants, dict(spec.canonical)
     ).select(named)
-    found = (
-        page.append_column(_RECORD_AT, pa.array(np.arange(page.num_rows, dtype=np.int64)))
-        .join(probed, keys=named, join_type="left semi", use_threads=False)
-        .column(_RECORD_AT)
-    )
     met = np.zeros(page.num_rows, dtype=bool)
-    met[np.asarray(found.to_numpy(), dtype=np.int64)] = True
+    met[rows_named(page, probed, named)] = True
     if met.all():
         return page, None
     if not met.any():
