@@ -879,7 +879,7 @@ class DeltaRecreator:
         :return: the delta, and the keys read by key
         :rtype: tuple[TableDelta, int]
         """
-        delta = TableDelta(name=table.name, types=rail_arrow_types(table.columns), key=tuple(table.key))
+        delta = TableDelta(name=table.name, types=rail_arrow_types(table.columns), key=tuple(table.key), from_l3=True)
         # function-local: the file's few prefixes, as text
         cleared = [dict(prefix) for prefix in held.prefixes]
         await self._prefixes_from_l3(table, delta, cleared)
@@ -915,7 +915,7 @@ class DeltaRecreator:
             held = None  # NOSILENT: as a lost one: written empty below, logged at WARNING
         if held is not None and held.confirmed:
             return _Outcome.PRESENT
-        delta = TableDelta(name=table.name, types=rail_arrow_types(table.columns), key=tuple(table.key))
+        delta = TableDelta(name=table.name, types=rail_arrow_types(table.columns), key=tuple(table.key), from_l3=True)
         write_id = Path(request.file).stem
         written = await asyncio.to_thread(write_delta_file, root, delta, write_id, confirmed=True)
         if written != request.file:
@@ -962,7 +962,7 @@ class DeltaRecreator:
         :return: the delta, and the keys read by key
         :rtype: tuple[TableDelta, int]
         """
-        delta = TableDelta(name=table.name, types=rail_arrow_types(table.columns), key=tuple(table.key))
+        delta = TableDelta(name=table.name, types=rail_arrow_types(table.columns), key=tuple(table.key), from_l3=True)
         await self._prefixes_from_l3(table, delta, [dict(prefix) for prefix in record.prefixes or ()])
         # the record's keys (their text, ``key_text``'s spelling) as Arrow key columns, each once in the order named;
         # what L3 answers is matched against them in Arrow, never a key held as a Python object
