@@ -4512,6 +4512,27 @@ async def test_a_change_held_by_file_whose_file_is_gone_when_the_full_lands_wait
     world.follower.stop()
 
 
+def _big_commit(world: _World, rows: list[tuple[str, int, int]]) -> str:
+    """a commit too big to list its rows (decision 21): L3 changed, its delta file saved, its record naming the file
+    with its keys unknown, as the writer records a commit past a record's bound. Its epoch."""
+    world.l3.put(_RESET, rows)
+    world.writes += 1
+    delta = TableDelta(name=_RESET, types=_TYPES, key=_KEY)
+    delta.rows([dict(zip(_NAMES, row, strict=True)) for row in rows], list(_NAMES))
+    file = write_delta_file(world.volume, delta, f"w{world.writes}")
+    world.log.count[_RESET] += 1
+    token = f"{world.log.incarnation[_RESET]}:{world.log.count[_RESET]}"
+    world.log.records[(_RESET, token)] = EpochChange(
+        table=_RESET,
+        token=token,
+        keys_unknown=True,
+        noted_between=(datetime.now(UTC), datetime.now(UTC)),
+        delta_file=file,
+    )
+    world.lock.commit(*{f"state:{row[0]}" for row in rows})
+    return token
+
+
 async def test_files_held_past_the_full_are_read_a_pass_bound_at_a_time_in_epoch_order_each_once(
     _volume: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -4529,9 +4550,9 @@ async def test_files_held_past_the_full_are_read_a_pass_bound_at_a_time_in_epoch
     epochs: list[str] = []
     va: list[tuple[str, int, int]] = []
     for n in range(40):
-        # the writer's side, off the loop: a commit of 100,000 rows built and recorded is the test's, not the copy's
-        await asyncio.to_thread(world.write, _RESET, [("VA", geo, 10_000 + n) for geo in range(100_000)])
-        epochs.append(f"inc:{world.log.count[_RESET]}")
+        # the writer's side, off the loop: a commit of 100,000 rows, too big to list (decision 21), its keys in its
+        # delta file as the writer records such a commit
+        epochs.append(await asyncio.to_thread(_big_commit, world, [("VA", geo, 10_000 + n) for geo in range(100_000)]))
         if n == 4:
             va = [row for row in await asyncio.to_thread(world.l3.held, _RESET) if row[0] == "VA"]
         await world.follower.catch_up()
