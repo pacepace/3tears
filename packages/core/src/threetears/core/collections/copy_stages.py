@@ -82,6 +82,7 @@ from threetears.core.collections.shared_copy import (
     part_files_page,
 )
 from threetears.core.frozen_state import EMPTY, frozen, with_entry, without_entries
+from threetears.core.process_memory import ArrowHeld, HolderSize, register_holder, unregister_holders
 from threetears.core.shared_arrow import SharedLease
 from threetears.interfaces.keyed.rows import DeclaredKey
 from threetears.observe import get_logger
@@ -158,6 +159,27 @@ class SharedCopyStages:
         #: the next place a change's first page takes (``ChangePage.places``): rising, so the changes a reload's watch
         #: keeps stay in order when applied over it together. On the loop alone
         self._places = 0
+        #: what the stages' pages keep alive, measured on the memory report's thread alone (:meth:`_pages_size`)
+        self._measure = ArrowHeld()
+        register_holder(self, "copy_stages.pages", SharedCopyStages._pages_size)
+
+    def _pages_size(self) -> HolderSize:
+        """the stages' pages held until their change is applied: the bytes they keep alive (each root buffer once:
+        a page over a file of the shared store keeps its mapping, a page over a worker's answer keeps the answer), the
+        pages, and the table holding most. One lookup a page seen before, never a walk of its rows.
+
+        :return: its size
+        :rtype: HolderSize
+        """
+        stages = self._stages
+        tables = {stage.table for stage in stages.values()}
+        found = self._measure.measure_by(
+            (table, tuple(page.rows for stage in stages.values() if stage.table == table for page in stage.pages))
+            for table in tables
+        )
+        pages = sum(len(stage.pages) for stage in stages.values())
+        best = max(found.items(), key=lambda item: (item[1], item[0]), default=None)
+        return HolderSize(nbytes=sum(found.values()), count=pages, top=None if best is None or not best[1] else best[0])
 
     @property
     def backend(self) -> SharedCopyBackend:
@@ -757,6 +779,7 @@ class SharedCopyStages:
         await self._reloads.close()
         await self._lane.close()
         await self._backend.close()
+        unregister_holders(self)
 
 
 def _joined(pages: Sequence[ChangePage], first: int) -> tuple[ChangePage, ...]:
