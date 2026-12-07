@@ -20,6 +20,7 @@ import pytest
 from threetears.core.shared_arrow import (
     COLUMN_TOKENS_KEY,
     RUN_LIST_KEY,
+    RUN_LIST_SCHEMA,
     MappedTables,
     MappedVersion,
     Parts,
@@ -32,7 +33,7 @@ TABLE = "t"
 
 
 def _run_list(runs: list[int]) -> pa.Table:
-    """a run list of ``runs``, ten rows each, ``at`` the run's number.
+    """a run list of ``runs``, one row each, ``at`` the run's number.
 
     :return: the list
     :rtype: pa.Table
@@ -40,9 +41,10 @@ def _run_list(runs: list[int]) -> pa.Table:
     return pa.table(
         {
             "run": pa.array(runs, pa.int64()),
-            "rows": pa.array([10] * len(runs), pa.int64()),
+            "rows": pa.array([1] * len(runs), pa.int64()),
             "at": pa.array([float(run) for run in runs], pa.float64()),
-        }
+        },
+        schema=RUN_LIST_SCHEMA,
     )
 
 
@@ -162,13 +164,13 @@ def test_run_lists_are_decoded_once_a_mapping(directory: Path) -> None:
 def test_a_footer_that_is_not_a_run_list_fails_the_mapping(tmp_path: Path) -> None:
     """bytes under the key that are not a run list are refused, never read as no list."""
     _write(tmp_path / f"{TABLE}@a.arrow", pa.schema([("a", pa.int64())]).with_metadata({RUN_LIST_KEY: b"no"}), [1])
-    with pytest.raises(ValueError, match="not an Arrow IPC stream"):
+    with pytest.raises(ValueError, match="not Arrow"):
         MappedTables("v", tmp_path, lock=False)
     wrong = pa.table({"run": pa.array([1], pa.int32())})
     _write(
         tmp_path / f"{TABLE}@a.arrow", pa.schema([("a", pa.int64())]).with_metadata({RUN_LIST_KEY: _footer(wrong)}), [1]
     )
-    with pytest.raises(ValueError, match="not a run list"):
+    with pytest.raises(ValueError, match="holds"):
         MappedTables("v", tmp_path, lock=False)
 
 
@@ -200,8 +202,8 @@ def test_a_part_given_as_rows_keeps_its_own_footer(tmp_path: Path) -> None:
     plain = pa.schema([("a", pa.int64())])
     footers = {"s1": _footer(_run_list([1, 2])), "s2": _footer(_run_list([3]))}
     parts = {
-        part: pa.table({"a": pa.array([1], pa.int64())}).replace_schema_metadata({RUN_LIST_KEY: footer})
-        for part, footer in footers.items()
+        part: pa.table({"a": pa.array(values, pa.int64())}).replace_schema_metadata({RUN_LIST_KEY: footers[part]})
+        for part, values in {"s1": [1, 2], "s2": [3]}.items()
     }
     store.publish("v1", {TABLE: Parts(schema=plain, parts=parts)})
     files = version_files(store.root, "v1")
@@ -234,3 +236,24 @@ def test_a_part_without_a_footer_writes_what_it_wrote_before(tmp_path: Path) -> 
     expected = sink.getvalue().to_pybytes()
     for part in ("bare", "tokened"):
         assert files[f"{TABLE}@{part}.arrow"].path.read_bytes() == expected
+
+
+def test_rows_cut_from_a_part_never_carry_its_list(tmp_path: Path) -> None:
+    """rows filtered from a part keep its run list in their metadata; published with it, the part is refused by
+    name, and the publish keeps nothing. With a list of its own rows, it is published."""
+    store = SharedArrowStore(tmp_path / "store", max_bytes=64 << 20)
+    plain = pa.schema([("a", pa.int64())])
+    old = pa.table({"a": pa.array([1, 2, 3], pa.int64())}).replace_schema_metadata(
+        {RUN_LIST_KEY: _footer(_run_list([1, 2, 3]))}
+    )
+    cut = old.filter(pa.array([True, False, True]))
+    assert (cut.schema.metadata or {})[RUN_LIST_KEY] == (old.schema.metadata or {})[RUN_LIST_KEY]
+    with pytest.raises(ValueError, match=r"table 't' part 's1': its run list counts 3 rows and it holds 2"):
+        store.publish("v1", {TABLE: Parts(schema=plain, parts={"s1": cut})})
+    assert store.versions() == ()
+    own = pa.table({"a": pa.array([1, 3], pa.int64())}).replace_schema_metadata(
+        {RUN_LIST_KEY: _footer(_run_list([1, 3]))}
+    )
+    store.publish("v2", {TABLE: Parts(schema=plain, parts={"s1": own})})
+    with MappedVersion(store.root, "v2") as mapped:
+        assert mapped.parts[TABLE].runs["s1"].equals(_run_list([1, 3]))

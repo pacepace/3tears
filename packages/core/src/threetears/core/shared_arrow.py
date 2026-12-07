@@ -174,6 +174,7 @@ __all__ = [
     "MappedVersion",
     "Parts",
     "RUN_LIST_KEY",
+    "RUN_LIST_SCHEMA",
     "TableParts",
     "PiecedSlot",
     "SegmentSlot",
@@ -1352,6 +1353,37 @@ def _part_file_schema(schema: Any, part_schema: Any) -> Any:
     return schema.with_metadata({**(schema.metadata or {}), **carried})
 
 
+def _rows_as_listed(batches: Iterator[Any], listed: Any, what: str) -> Iterator[Any]:
+    """``batches``, refused at their end unless they hold exactly the rows their run list counts.
+
+    WHY: rows filtered or taken from a part keep its schema metadata, and so its run list (pyarrow keeps a table's
+    metadata through ``filter``, ``take`` and ``slice``). A part published from them with that list would carry
+    another part's runs in its footer, and every reader routes by the footer. A list whose rows do not sum to the
+    part's is such a stale list. The count is one sum over the list (one value a run) and one add a batch, never a
+    look at a row.
+
+    :param batches: the part's record batches
+    :ptype batches: Iterator[pa.RecordBatch]
+    :param listed: the part's run list (:data:`RUN_LIST_SCHEMA`)
+    :ptype listed: pa.Table
+    :param what: the table and part, for the error
+    :ptype what: str
+    :return: the same batches
+    :rtype: Iterator[pa.RecordBatch]
+    :raises ValueError: once they are spent, when they hold other than the list's rows
+    """
+    expected = pc.sum(listed.column("rows")).as_py() or 0
+    held = 0
+    for batch in batches:
+        held += batch.num_rows
+        yield batch
+    if held != expected:
+        raise ValueError(
+            f"{what}: its run list counts {expected} rows and it holds {held}: a list kept from the rows it was cut"
+            " from; give the part its own list (copy_parts.with_run_list)"
+        )
+
+
 def _write_parts(
     part_dir: Path,
     tables: Mapping[str, Any],
@@ -1444,6 +1476,9 @@ def _write_parts(
                 part_schema, batches = _batches(rows)
                 if not part_schema.equals(source.schema):
                     raise ValueError(f"table {name!r} part {part!r}: its columns are not the table's")
+                listed = run_list_of(part_schema.metadata)
+                if listed is not None:
+                    batches = _rows_as_listed(batches, listed, f"table {name!r} part {part!r}")
                 stat = _write_file(
                     path,
                     _part_file_schema(source.schema, part_schema),
@@ -1617,36 +1652,54 @@ def _free_in_turns(held: list[Any]) -> None:
 
 
 #: the schema metadata key a part of a per-run table carries its run list under, in its own file's footer
-#: (design-copy-writes-only-what-changed.md 2.1): the bytes of an Arrow IPC stream holding one table
-#: ``(run int64, rows int64, at float64)``, one row per run the part holds, by run; ``at`` is the run's newest time
-#: in seconds. Written once with the part and never apart from it, so a part and its list cannot disagree
+#: (design-copy-writes-only-what-changed.md 2.1): the bytes of an Arrow IPC stream of one :data:`RUN_LIST_SCHEMA`
+#: table. Written once with the part and never apart from it, so a part and its list cannot disagree. The one key:
+#: ``copy_parts`` writes it (``with_run_list``) and re-exports it under its own name
 RUN_LIST_KEY: Final = b"threetears.runs"
 
-#: the run list's columns, by name and Arrow type name, in order (:data:`RUN_LIST_KEY`)
-_RUN_LIST_COLUMNS: Final = (("run", "int64"), ("rows", "int64"), ("at", "double"))
+#: a part's run list: each run the part holds, once, by run; its rows in the part; its newest time (seconds since the
+#: epoch, ``-inf`` for none, as ``shared_copy.part_runs_job``). None only in a process without pyarrow, which maps
+#: nothing
+RUN_LIST_SCHEMA: Final[Any] = (
+    None
+    if _ARROW_EXTRA is not None
+    else pa.schema(
+        [
+            pa.field("run", pa.int64(), nullable=False),
+            pa.field("rows", pa.int64(), nullable=False),
+            pa.field("at", pa.float64(), nullable=False),
+        ]
+    )
+)
 
 
 def run_list_of(metadata: Mapping[bytes, bytes] | None) -> Any:
-    """the run list a part's file carries in its footer (:data:`RUN_LIST_KEY`), decoded: what a mapping decodes once
-    for each part it maps (:class:`MappedTables`, ``runs=``).
+    """a part's run list from its file's footer (:data:`RUN_LIST_KEY`): the schema metadata of the opened file
+    (``ipc.open_file(...).schema.metadata``, which reads the footer and no page of rows). What a mapping decodes once
+    for each part it maps (:class:`MappedTables`, ``runs=``). None for a part written without one (today's parts, a
+    writer's piece before the list, a part under the tier floor): never an error here.
 
-    :param metadata: the part's schema metadata, as its mapped file gives it
+    :param metadata: the schema's metadata, or None for none
     :ptype metadata: Mapping[bytes, bytes] | None
-    :return: the run list ``(run, rows, at)``, one row per run; None when the part carries none
+    :return: the run list (:data:`RUN_LIST_SCHEMA`), one chunk a column; None when the part carries none
     :rtype: pa.Table | None
-    :raises ValueError: when the bytes under the key are not a run list
+    :raises ValueError: when the key holds no run list as ``copy_parts.with_run_list`` writes it (not Arrow, other
+        columns, types or nullability, or runs not distinct and in order)
     """
-    raw = (metadata or {}).get(RUN_LIST_KEY)
+    raw = None if metadata is None else metadata.get(RUN_LIST_KEY)
     if raw is None:
         return None
     try:
-        runs = ipc.open_stream(pa.py_buffer(raw)).read_all()
-    except pa.ArrowInvalid as exc:
-        raise ValueError(f"a part's {RUN_LIST_KEY!r} footer is not an Arrow IPC stream: {exc}") from exc
-    columns = tuple((column.name, str(column.type)) for column in runs.schema)
-    if columns != _RUN_LIST_COLUMNS:
-        raise ValueError(f"a part's {RUN_LIST_KEY!r} footer holds {columns}, not a run list {_RUN_LIST_COLUMNS}")
-    return runs
+        held = ipc.open_stream(pa.py_buffer(raw)).read_all()
+    except pa.ArrowInvalid as error:
+        raise ValueError(f"a part's run list ({len(raw)} bytes) is not Arrow: {error}") from error
+    if not held.schema.equals(RUN_LIST_SCHEMA):
+        raise ValueError(f"a part's run list holds {held.schema}, not {RUN_LIST_SCHEMA}")
+    held = held.combine_chunks()
+    runs = held.column("run").combine_chunks()
+    if len(runs) > 1 and not pc.all(pc.greater(runs.slice(1), runs.slice(0, len(runs) - 1))).as_py():
+        raise ValueError("a part's run list holds its runs out of order or twice")
+    return held
 
 
 @dataclass(frozen=True)
