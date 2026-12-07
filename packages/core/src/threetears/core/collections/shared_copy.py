@@ -2121,8 +2121,8 @@ def _placed(
     )
     arriving = np.zeros(count, dtype=bool) if arrival is None else arrival
     if not hit.any() and not arriving.any():
-        names, renamed = _row_parts(rule, rows, held, None, index)
-        return _sliced(rows, names), renamed
+        names, by_range = _row_parts(rule, rows, held, None, index)
+        return _sliced(rows, names), by_range
     rest = ~(hit | arriving)
     pieces: list[pa.Array] = []  # function-local: three arrays at most
     where = np.empty(count, dtype=np.int64)
@@ -2147,8 +2147,8 @@ def _placed(
         elif kind == "arrival":
             raise ValueError(f"{rule.table}: arrival rows of a table with no run column")
         else:
-            piece, by_range = _row_parts(rule, rows.take(pa.array(rows_at)), held, None, index)
-            renamed.update(by_range)
+            piece, placed_by_range = _row_parts(rule, rows.take(pa.array(rows_at)), held, None, index)
+            renamed.update(placed_by_range)
         where[rows_at] = taken + np.arange(len(rows_at))
         taken += len(rows_at)
         pieces.append(piece.cast(pa.string()))
