@@ -303,7 +303,8 @@ class _Volume:
     def __init__(self, monkeypatch: pytest.MonkeyPatch, root: Path) -> None:
         self.reads: list[str] = []
         self.writes: list[str] = []
-        read, rename = delta_fold.read_volume_file, os.rename
+        # the fold reads through the name it imported (delta_fold binds delta_files.read_volume_file): spied there
+        read, rename = read_volume_file, os.rename
 
         def reading(path: Path, *args: Any, **kwargs: Any) -> Any:
             if Path(path).is_relative_to(root / ".fulls" / "parts"):
