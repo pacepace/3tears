@@ -9,6 +9,24 @@ packages (bumped in lock-step).
 This patch line (0.96.x) takes new public API by the project owner's standing decision for the line, which is why the
 API-growth version check is red on it.
 
+### core: a table waiting for its full holds the files it hears, never their keys
+
+**Fixed:** once a copy follower's table waited for the writer's full (past its held cap, a reset, a lost or covered
+file), every key batch heard for it was kept in the serving process with no bound and no count, and every state swap
+from the full sent the whole held set to the worker and back. In a local replay (run 15, 2026-12-07) two LSF tables
+waited 9-12 minutes for fulls with 0.85-3.8M keys heard; the serving process's live mmapped blocks went from 4 MiB to
+2,998 MiB and the pod was killed for memory. Now, from the moment a table waits for its full, a change heard is held by
+what names it: its epoch (whose record names its delta file) and the states its keys name, one entry an epoch; the keys
+are let go (states named in the copy's worker past 2,000 keys). When the full lands, each state swaps in as before; an
+epoch the full holds is let go unread, and every other one has its keys read from its delta file (one read of the log,
+then the file off the volume), judged against the reloaded states as held keys were, and applied by the next passes
+from its file by key. A file that cannot be had then is waited for by the existing path (the writer asked to recreate
+it); nothing is read from L3 and nothing is read whole. The label still holds every state the held changes name. A key
+heard with no epoch stays a key, as before. The held pile is countable again: `copy_follower_held_while_waiting_changes`
+counts the keys the held files name, and `FollowerStatus` gains `held_files` (files a table holds by name) and
+`held_keys` (keys a table waiting for its full still holds as keys). Design: decision 58 of
+`docs/design-pod-delta-files.md`. Consumers: nothing to do.
+
 ### core: what a job holds over a mapped version goes with the mapping
 
 **Fixed:** a worker moved off a superseded version while idle (the kept-version move, 0.96.x) closed its old mapping,
