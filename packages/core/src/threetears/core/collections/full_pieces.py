@@ -29,8 +29,9 @@ never the state's size.
    never takes part.
 
 **Young and settled.** A piece is young when its newest run's time (``at``) lies within the young horizon of the
-state's newest time (``H``, the product's keep rule's ``young_seconds``: for lsf_projections 120 + 15 min = 8,100 s,
-for the 30-minute window feeds 1,800 s), else settled. Young pieces are what the keep rule still thins, so they are
+state's newest time (``H``, the product's keep rule's ``young_seconds``: for lsf_projections 120 + 60 min =
+10,800 s, its County thinning's first tier being 60 minutes; for lsf_feed_race and lsf_feed_county 8,100 s; for the
+30-minute window feeds 1,800 s), else settled. Young pieces are what the keep rule still thins, so they are
 kept small (a thinning step rewrites them); settled ones change rarely, so they may be bigger and fewer. A table with
 no keep rule has no horizon: its newest piece is young and every other settled. The class is judged each fold from
 ``at``, never from a name: a piece nothing touches keeps its file, name and level forever, even as it ages.
@@ -49,8 +50,8 @@ by run, never splitting one, and only the fold knows each run's size after the c
 as wide as the time since the state's last fold); at most three young caps of other rows (the piece at each edge of
 the band, and the newest piece, which new runs fill only up to its cap); and at most one merge (one class's cap).
 None of it grows with the state (``test_full_pieces``: the same change writes the same bytes in a state ten times
-bigger). The band's edges are young while a state folds at least every 15 minutes (the band then lies between 120
-and 135 minutes old, inside lsf_projections' 8,100 s horizon); a longer gap may make an edge settled, a settled cap.
+bigger). The band's edges are young while a state folds at least every 60 minutes (the band then lies between 120
+and 180 minutes old, inside lsf_projections' 10,800 s horizon); a longer gap may make an edge settled, a settled cap.
 
 Pure: no file is read or written here. Runs are Arrow or NumPy arrays, never a Python object per row or per run; one
 small immutable object per piece.

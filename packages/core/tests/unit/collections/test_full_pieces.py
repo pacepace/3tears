@@ -358,7 +358,7 @@ _RUN15_SECONDS = 8_880.0  # 01:00 to 03:28
 _SIX_HOURS = 21_600.0  # the same night run on to 07:00
 #: lsf_projections' keep rule: every run for 120 minutes, then 15-minute buckets (about 25% of a run's bytes kept)
 _RECENT_SECONDS = 7_200.0
-_YOUNG_SECONDS = 8_100.0
+_YOUNG_SECONDS = 10_800.0  # lsf_projections: (120 + 60) min, its County thinning's first tier 60 minutes
 _STATE_SHARE = ((np.arange(1, _STATES + 1) / _STATES) ** 1.7) / float(
     ((np.arange(1, _STATES + 1) / _STATES) ** 1.7).mean()
 )
@@ -473,8 +473,8 @@ def _said(night: _Night) -> str:
 #: - thinning reaches the pieces holding its let-go runs. Run numbers follow time, so those runs are one contiguous
 #:   run range, the band, as wide as the time since the state's last fold (so, the change). Every piece reached by
 #:   it lies inside the band but for at most the two pieces at its edges; an inside piece holds only band rows; each
-#:   edge piece holds at most one young cap of rows outside the band (the band lies between 120 and 135 minutes old
-#:   while a state folds at least every 15 minutes, so its edges are young: under ``_YOUNG_SECONDS``);
+#:   edge piece holds at most one young cap of rows outside the band (the band lies between 120 and 180 minutes old
+#:   while a state folds at least every 60 minutes, so its edges are young: under ``_YOUNG_SECONDS``);
 #: - the holding rule reaches the piece of the previous run, the newest; it holds at most a young cap besides the
 #:   change (new runs fill it only up to that cap; the rest are cut on their own, the change's bytes again);
 #: - a merge writes at most one class's cap, and a fold makes at most one.
@@ -487,7 +487,8 @@ class TestTheNightAtRun15Size:
     def test_store_files_stay_under_todays_count_at_run_15(self) -> None:
         """Flips if at any load of run 15's night the table holds more store files than today's cut gives (file
         count bounds a copy's start: 8,300 files made it 5 times slower, 2026-11-29), or the night is not run 15's
-        size. Measured 2026-12-07: at most 12 files in a state, 239 in the table at 03:28 against today's 347."""
+        size. Measured 2026-12-07 (10,800 s horizon): at most 12 files in a state, 239 in the table at 03:28 against
+        today's 347."""
         night = _night(_RUN15_SECONDS)
         said = _said(night)
         print(said)
@@ -499,8 +500,8 @@ class TestTheNightAtRun15Size:
     def test_store_files_stay_under_the_copys_merge_threshold_over_six_hours(self) -> None:
         """Flips if, the night run on to six hours (old runs aging into settled pieces and merging), any state holds
         ``TIER_MERGE_AT`` store files or more (the copy would merge it at once), or the table more than today's cut.
-        Measured 2026-12-07: past 162 minutes the most in a state is 13-16 (12 at run 15's 03:28), the table 332
-        at six hours against today's 368."""
+        Measured 2026-12-07 at lsf_projections' 10,800 s horizon: past 162 minutes the most in a state is 12-17 (12
+        at run 15's 03:28, 17 at 333 minutes), the table 356 at six hours against today's 368."""
         night = _night(_SIX_HOURS)
         said = _said(night)
         print(said)
