@@ -113,6 +113,7 @@ from threetears.core.collections.registry import WantedFile  # noqa: E402
 from threetears.core.config import DefaultCoreConfig  # noqa: E402
 from packages.core.tests.copy_workers_support import COPY_WORKERS as _WORKERS  # noqa: E402
 from threetears.core.process_workers import ProcessWorkers  # noqa: E402
+from threetears.core.process_memory import MemoryReporter  # noqa: E402
 from threetears.core.entities.base import BaseEntity  # noqa: E402
 from threetears.core.testing.l1_tables import TEST_L1_TABLE as _TEST_L1_TABLE  # noqa: E402
 
@@ -2736,3 +2737,221 @@ async def test_a_delta_file_copy_not_started_from_the_volume_reads_a_restored_re
     assert latest - timedelta(minutes=11) < since <= earliest - timedelta(minutes=9)
     assert follower.status().behind == {}
     assert await _same_now(backend, l3)
+
+
+# --- every change heard is held by file name; a write's states stay in their files (decision 58, 2026-12-07) ---------
+
+#: keys a commit of the held-by-file tests changes: the diagnosis's 100,000 a load (local run 16, 2026-12-07)
+_HELD_ROWS = 100_000
+
+
+def _commit_votes(world: tuple[_L3, _Log, _Scopes, DuckDBBackend, CopyFollower], volume: Path, n: int) -> str:
+    """the writer's commit ``n``: VA's ``_HELD_ROWS`` keys' votes set to ``n``, its file saved and L3 written before the
+    record, keys unknown (too many to list), as a bulk load's. Its file's name. A test's own setup, run on a thread."""
+    l3, log, _lock, _backend, _follower = world
+    rows = pa.table(
+        {
+            "state": pa.array(["VA"] * _HELD_ROWS, pa.string()),
+            "geo_id": pa.array(range(_HELD_ROWS), pa.int64()),
+            "votes": pa.repeat(pa.scalar(n, pa.int64()), _HELD_ROWS),
+            "note": pa.nulls(_HELD_ROWS, pa.string()),
+            "date_created": pa.nulls(_HELD_ROWS, pa.string()),
+        }
+    )
+    name = _save_arrow(volume, f"held{n}", rows, ["state", "geo_id", "votes"])
+    l3.db.execute(f"UPDATE {_TABLE} SET votes = ? WHERE state = 'VA' AND geo_id < ?", [n, _HELD_ROWS])  # noqa: S608
+    log.too_large(name, scopes=["state:VA"])
+    return name
+
+
+async def _held_world(volume: Path) -> tuple[_L3, _Log, _Scopes, DuckDBBackend, CopyFollower]:
+    """a copy current at L3's ``_HELD_ROWS`` rows of VA and none of IL."""
+    world = _world()
+    l3, log, _lock, _backend, follower = world
+    await asyncio.to_thread(_born, l3, log, [("VA", i) for i in range(5)])
+    await follower.warm()
+    assert await follower.catch_up()
+    l3.statements = 0
+    return world
+
+
+#: the copy follower's holders of keys heard as Arrow (the process's memory report): heard, put back, parked behind a
+#: write, parked for a load's wait, and heard with no epoch behind the changes held by file name
+_KEY_HOLDERS = (
+    "copy_follower.heard",
+    "copy_follower.put_back",
+    "copy_follower.write_parked",
+    "copy_follower.light_parked",
+    "copy_follower.after_files",
+)
+
+
+def _report_holders() -> dict[str, Any]:
+    reporter = MemoryReporter("serving", read=lambda path: "", heap=lambda: None)
+    return dict(reporter.report().holders)
+
+
+async def _holders() -> dict[str, Any]:
+    """the process's holders as its memory report reads them now, off the loop as the reporter's thread does (no
+    /proc here: the holders alone)."""
+    return await asyncio.to_thread(_report_holders)
+
+
+async def _held_bytes(since: Mapping[str, Any]) -> int:
+    """the bytes the process's copy followers keep alive as keys heard, past what they held at ``since`` (an earlier
+    test's follower, never stopped, keeps what it held), as the memory report measures them."""
+    now = await _holders()
+    return sum(_bytes_of(now, name) - _bytes_of(since, name) for name in _KEY_HOLDERS)
+
+
+def _bytes_of(holders: Mapping[str, Any], name: str) -> int:
+    size = holders.get(name)
+    return 0 if size is None else size.nbytes or 0
+
+
+async def _until_current(follower: CopyFollower, passes: int = 40) -> None:
+    """catch up until nothing of the table is pending, the passes a backlog past the bound takes."""
+    for _ in range(passes):
+        await follower.catch_up()
+        await asyncio.sleep(0.02)  # a file waited for is looked for every poll
+        if not follower.status().pending and not follower.status().waiting_for_file:
+            return
+    raise AssertionError(f"still pending after {passes} passes: {follower.status()}")
+
+
+async def test_a_write_holding_every_state_keeps_the_changes_heard_in_their_files_and_no_key_in_memory(
+    _volume: Path,
+) -> None:
+    """Flips if a copy holds the keys it hears while a write in progress holds every state (local run 16, 2026-12-07:
+    the copy fell behind back-to-back LSF loads, each holding all 560 scopes, and every key heard and not applied stayed
+    in the serving process, put back after each take and parked behind each write, some 7.8M keys at 08:40 and 11.9M at
+    08:55; its large-block floor rose from 48 MiB to 861 MiB and the pod was killed for memory). Twenty commits of
+    100,000 keys heard over twenty passes under the write: the bytes held as keys stay what they were after the first,
+    the changes are held as one entry a commit, and none is read. Once the write ends the copy reads them a pass's bound
+    at a time and equals L3, with no L3 statement."""
+    since = await _holders()
+    world = await _held_world(_volume)
+    l3, log, lock, backend, follower = world
+    lock.held = frozenset({"state:VA", "state:IL"})
+    jobs = len(_WORKERS.jobs)
+    held: list[int] = []
+    for n in range(20):
+        await asyncio.to_thread(_commit_votes, world, _volume, 100 + n)
+        await follower.catch_up()
+        held.append(await _held_bytes(since))
+    assert held == [held[0]] * 20, f"the bytes held as keys grew with the commits heard: {held}"
+    assert held[0] == 0, f"a key was held while the write held its state: {held[0]} bytes"
+    assert follower.status().pending == {_TABLE: 20 * _HELD_ROWS}
+    assert follower.status().held_files == {_TABLE: 20}
+    assert "held_files_job" not in _WORKERS.jobs[jobs:], "a file of a held state was read to be put back"
+    assert all(row[2] == row[1] for row in _copy(backend) if row[0] == "VA"), "a held state was applied"
+    lock.held = None
+    lock.commit("state:VA")
+    await _until_current(follower)
+    assert await _same_now(backend, l3)
+    assert l3.statements == 0
+    assert follower.status().held_files == {}
+
+
+async def test_changes_held_in_their_files_apply_in_epoch_order_once_the_write_ends(_volume: Path) -> None:
+    """Flips if the changes a write held in their files apply out of epoch order once it ends, or are held as keys
+    meanwhile: the first sets a key's votes, the second its note alone, so applying only the newest, or the two in the
+    wrong order, leaves a value L3 does not hold."""
+    since = await _holders()
+    world = _world()
+    l3, log, lock, backend, follower = world
+    await _warmed(world)
+    lock.held = frozenset({"state:VA"})
+    first = _save(_volume, "w1", ("rows", [_row("VA", 1, 40, None, _LATER)], ["state", "geo_id", "votes"]))
+    l3.update(("VA", 1), votes=40)
+    log.commit([("VA", 1)], delta_file=first)
+    await follower.catch_up()
+    second = _save(_volume, "w2", ("rows", [_row("VA", 1, 0, "late", _LATER)], ["state", "geo_id", "note"]))
+    l3.update(("VA", 1), note="late")
+    log.commit([("VA", 1)], delta_file=second)
+    await follower.catch_up()
+    assert await _held_bytes(since) == 0, "a key of a held state was held as a key"
+    assert follower.status().held_files == {_TABLE: 2}
+    lock.held = None
+    lock.commit("state:VA")
+    assert await follower.catch_up()
+    with backend.read_snapshot() as cursor:
+        assert cursor.execute(
+            f"SELECT votes, note FROM {_TABLE} WHERE state = 'VA' AND geo_id = 1"  # noqa: S608
+        ).fetchone() == (40, "late")
+    assert await _same_now(backend, l3)
+    assert l3.statements == 0
+
+
+async def test_a_change_held_in_a_gone_file_stops_the_take_and_waits_for_the_file(
+    _volume: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Flips if a change held by file name whose file is gone once the write ends is read around, read from L3, or
+    applied ahead of: the take stops at it, nothing newer of the table applies, and the table waits for the file
+    (decision 29); once the file is back every change applies in order, with no L3 statement."""
+    monkeypatch.setattr(copy_follower, "FILE_POLL_SECONDS", 0.01, raising=False)
+    since = await _holders()
+    world = _world()
+    l3, log, lock, backend, follower = world
+    await _warmed(world)
+    before = [row for row in _copy(backend) if row[0] == "VA"]
+    lock.held = frozenset({"state:VA"})
+    gone_rows = [_row("VA", 1, 41, None, _LATER)]
+    gone = _save(_volume, "w1", ("rows", gone_rows, ["state", "geo_id", "votes"]))
+    l3.update(("VA", 1), votes=41)
+    log.commit([("VA", 1)], delta_file=gone)
+    later = _save(_volume, "w2", ("rows", [_row("VA", 2, 42, None, _LATER)], ["state", "geo_id", "votes"]))
+    l3.update(("VA", 2), votes=42)
+    log.commit([("VA", 2)], delta_file=later)
+    await follower.catch_up()
+    assert await _held_bytes(since) == 0, "a key of a held state was held as a key"
+    (_volume / gone).unlink()
+    lock.held = None
+    lock.commit("state:VA")
+    await follower.catch_up()
+    assert gone in follower.status().waiting_for_file[_TABLE]
+    assert [row for row in _copy(backend) if row[0] == "VA"] == before, "a change was applied past a gone file"
+    assert _save(_volume, "w1", ("rows", gone_rows, ["state", "geo_id", "votes"])) == gone
+    await _until_current(follower)
+    assert await _same_now(backend, l3)
+    assert l3.statements == 0
+
+
+def _held_gauge() -> float:
+    return REGISTRY.get_sample_value("copy_follower_held_while_waiting_changes", {"table": _TABLE}) or 0.0
+
+
+async def test_the_held_cap_trips_on_keys_heard_in_a_wait_and_never_on_the_backlog_held_by_file_name(
+    _volume: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    """Flips if the changes held by file name count toward HELD_WHILE_WAITING_CAP before a wait began, if keys heard
+    in a wait stop counting toward it, or if any of them is held as a key: 600,000 keys held in their files under a
+    write, then a wait for IL's gone file begins (it holds the whole table) and 100,000 keys are heard: the cap counts
+    100,000 and does not trip; 500,000 more: it counts 600,000, past the cap (no full to wait for here: it says so and
+    keeps holding). No key is held as a key throughout."""
+    since = await _holders()
+    world = await _held_world(_volume)
+    l3, log, lock, backend, follower = world
+    lock.held = frozenset({"state:VA"})
+    for n in range(6):
+        await asyncio.to_thread(_commit_votes, world, _volume, 200 + n)
+        await follower.catch_up()
+    assert follower.status().pending == {_TABLE: 600_000}
+    gone = _save(_volume, "il", ("rows", [_row("IL", 1, 1, None, _LATER)], ["state", "geo_id", "votes"]))
+    (_volume / gone).unlink()
+    log.commit([("IL", 1)], delta_file=gone)
+    await follower.catch_up()
+    assert gone in follower.status().waiting_for_file[_TABLE]
+    caplog.set_level(logging.WARNING, logger=copy_follower.__name__)
+    await asyncio.to_thread(_commit_votes, world, _volume, 300)
+    await follower.catch_up()
+    assert _held_gauge() == 100_000, "the backlog held before the wait counted toward the cap"
+    assert not [r for r in caplog.records if "past its cap" in r.getMessage()]
+    assert await _held_bytes(since) == 0
+    for n in range(5):
+        await asyncio.to_thread(_commit_votes, world, _volume, 301 + n)
+        await follower.catch_up()
+        assert await _held_bytes(since) == 0, "a key heard in the wait was held as a key"
+    assert _held_gauge() == 600_000 > copy_follower.HELD_WHILE_WAITING_CAP, "keys heard in a wait stopped counting"
+    assert [r for r in caplog.records if "past its cap" in r.getMessage()], "the cap's trip was not said"
+    assert l3.statements == 0

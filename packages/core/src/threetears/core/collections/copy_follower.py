@@ -3990,7 +3990,10 @@ class CopyFollower:
         self._put(table, replace(state, held_count=held))
         _HELD_WHILE_WAITING.labels(table=table).set(held)
         if held > HELD_WHILE_WAITING_CAP:
-            self._held_past_cap(table, held, crossed=held // HELD_WHILE_WAITING_CAP != before // HELD_WHILE_WAITING_CAP)
+            # past a multiple of the cap now and not before: a count landing on a multiple (500,000) is not past it,
+            # so its next count is the crossing (by floor division alone, 500,000 then 600,000 never said it)
+            cap = HELD_WHILE_WAITING_CAP
+            self._held_past_cap(table, held, crossed=before <= cap or (held - 1) // cap != (before - 1) // cap)
 
     def _held_past_cap(self, table: str, count: int, *, crossed: bool) -> None:
         """a table waiting for a delta file holds more changes than :data:`HELD_WHILE_WAITING_CAP`: it waits for the

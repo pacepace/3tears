@@ -640,6 +640,40 @@ taken from the notes) is no longer needed once this lands, since nothing expires
     anything heard since) and judged by the next full. A wait that forgets (a reset, past the held cap) forgets the
     record with the keys; past the cap, the record's states join the states reloaded (an unnamed state reloads the
     whole table), as the forgotten keys' do.
+    **Amended 2026-12-07 (Pace, option A of the run-16 diagnosis): every change heard is held by file name, waiting
+    or not.** **Why:** in local run 16 no table waited for a full, yet the serving process grew until the pod was
+    killed. From 07:00 the copy fell behind back-to-back LSF loads (640-720k rows every 1.5-2.4 min, about 330k a
+    minute, against about 280k a minute applied; each load holding all 560 scopes for 80-100 s of each 100-140 s
+    cycle). Every key heard and not applied stayed in `_TableState.heard` as Arrow batches, put back after each take
+    (`_put_back(take.left)`, a select over the worker's reply bytes) and parked behind each write as one joined batch.
+    The backlog reached some 7.8M keys at 08:40 and 11.9M at 08:55; the large-block floor rose 48, 126, 269, 386, 448
+    MiB per 10 minutes from 07:50, then sat at 861 MiB while nothing applied for the last 14 minutes; the time a pass
+    spent before staging grew from 0.1-0.6 s to 2.8-5.4 s with the pile.
+    **What changes:** `_hear` of a table on delta files whose epochs' records name their files keeps one entry an
+    epoch (states, key count) for every change heard, never the keys. The pass reads files after the stamp (so it
+    knows which states a write holds), oldest epoch first across the tables, whole files while their keys and the keys
+    heard already sum within `PASS_STAGE_KEYS` (a file past it alone when nothing else is taken). A state a write in
+    progress holds, or a load's wait holds (`_light_holds`), is left in its file: an epoch every state of which is left
+    is not read at all; one read in part keeps an entry for the states left and their key count (the worker reports
+    them, `held_files_job`'s per-file answer). So no key of a held state is read to be put back or parked. When such a
+    state may apply is unchanged: once the write commits or the wait reads. A change past the generation read before
+    the stamp waits for the next pass (poked), as `later` keys did. Files are read beside a stage kept or topped up, as
+    heard keys always were: one take merges them, each key at its newest epoch.
+    **Clears** order by state: a clear waits only while an older entry may write its states (or an older clear of them
+    waits), and an entry waits only behind a clear that itself waits; a clear named this pass is merged by epoch with
+    what is read beside it, as before. **Keys of no epoch** heard while entries are held wait for the entries at or
+    before the newest held when they were heard (`after_files` keeps that epoch with each batch), not for a moment none
+    is held, which back-to-back loads never give.
+    **The cap** (`HELD_WHILE_WAITING_CAP`, 500,000) still counts keys heard since a wait for a file began
+    (`held_count`, raised in `_hear` whether held by file name or not), never the backlog before it; for a load's
+    wait, a pass lowers it to the keys left of the wait's states (put back, plus the entries that may name them). Its
+    gauge adds the entries' keys only while the table waits for its full. The status's `pending` counts the entries'
+    keys; the pass line names each table's entries and their keys.
+    **What still holds keys:** one pass's keys between the take and the apply; the keys of a file larger than the bound,
+    held back a slice at a time by the deferral (one file); keys a pass put back for a reason the take could not see
+    ahead (a write that began between the pass's two stamp reads, a key whose state is only in its row and not named
+    there, keys of no epoch, a clear's keys of a held state, a failed pass), at most a pass's keys and parked as before;
+    and a waiting table's keys read up to its missing file. None grows with the epochs behind.
 
 ## How it works
 
