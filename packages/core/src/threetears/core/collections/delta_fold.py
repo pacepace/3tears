@@ -207,7 +207,7 @@ from threetears.core.collections.copy_follower import typed_text
 from threetears.core.collections.retry_waits import RETRY_WAITS
 from threetears.core.collections.volume_lookup import directory_on_volume, file_on_volume, files_on_volume
 from threetears.core.collections.copy_parts import PartRule
-from threetears.core.collections.shared_copy import AppliedTables, ColumnHooks
+from threetears.core.collections.shared_copy import AppliedTables, ColumnHooks, computed_reach
 from threetears.core.ddl.row_epoch import GONE_COLUMN
 from threetears.core.collections.delta_keep import DeltaKeepRule
 from threetears.core.collections.epoch_change import (
@@ -233,17 +233,23 @@ from threetears.core.backends.protocol import ArrowL3Reader
 from threetears.core.sql_fragments import quote_identifier
 from threetears.interfaces.keyed.rows import DeclaredScope
 from threetears.core.collections.volume_fulls import (
+    PIECES_2_LAYOUT,
     FullManifest,
     FullPart,
+    FullPiece,
     FullTable,
     StaleTermError,
     current_full_manifest,
     deletable_full_files,
     other_columns_parts,
+    pieces_of,
     publish_full_manifest,
     rows_fingerprint,
     write_full_part,
+    write_state_pieces,
 )
+from threetears.core.collections import full_pieces
+from threetears.core.collections.full_newest import PIECES_SCHEMA, renew_newest
 from threetears.core.process_workers import ProcessWorkers
 
 import numpy as np
@@ -251,7 +257,7 @@ import pyarrow as pa
 import pyarrow.compute as pc
 import pyarrow.ipc as pa_ipc
 
-from threetears.core.arrow_keys import key_codes
+from threetears.core.arrow_keys import instant_seconds, key_codes
 
 __all__ = ["DeltaFolds", "FoldedTable", "RebuildConcurrency"]
 
@@ -855,6 +861,19 @@ class FoldedTable:
                 f"{self.name}: runs is a scoped table's run column (a key column), its time column, then any newest by"
                 f" (its columns all); not {self.runs!r}"
             )
+        if self.computed is not None and self.runs is not None:
+            # decision 59: a per-run state is folded by its pieces, and each written piece's store rows are computed
+            # from that piece's rows alone (``_fold_pieces``). A computed value over a partition that spans pieces
+            # (one without the run column) would see part of its rows and come out wrong, so such a table is refused
+            # here, at its declaration. A table not cut by run (reports' AP snapshots: no run column, computed across
+            # uploads) is never folded by pieces and keeps its whole part (the build plan's corrections, order 9a)
+            reach = computed_reach(column_hooks(self.computed), self.name, self.runs[0])
+            if not reach.per_piece:
+                raise ValueError(
+                    f"{self.name}: its computed columns are computed over {list(reach.partition)}, which does not hold"
+                    f" its run column {self.runs[0]!r}: a per-run state is folded a piece at a time, so they must be"
+                    " row-local or computed within a run"
+                )
         missing = [column for column in self.key if column not in self.columns]
         if missing:
             raise ValueError(f"{self.name}: key columns {missing} are not among its columns")
@@ -1912,7 +1931,7 @@ class DeltaFolds:
         if part is None:
             _RANGE_ASKS.labels(table=table, outcome="unranged").inc()
             return "unranged"
-        if part.cut_by_run:
+        if _cut_by_run(part):
             # a rewrite another copy asked for has published, or the part was written cut: its result is shared
             _RANGE_ASKS.labels(table=table, outcome="shared").inc()
             return "ranged"
@@ -5320,7 +5339,10 @@ def recovery_round(
         held = None if scope in replaced else next((part for part in entry.parts if part.scope == scope), None)
         new_part, how = _fold_state(base, table, scope, held, shares, across=True)
         if how == "written":
-            written.extend(new_part.own_files())
+            # only the files this fold wrote: a pieces-2 part names its untouched pieces' files as the held part did,
+            # and a stale publish must never unlink what the current full still names
+            kept = frozenset(held.own_files()) if held is not None else frozenset()
+            written.extend(file for file in new_part.own_files() if file not in kept)
         parts.append(new_part)
     # the parts the recovery does not reach hold no change since their version: current to the recovery's, their
     # rows and so their fingerprint as they were (decision 32: a copy still compares them)
@@ -5956,7 +5978,7 @@ def fold_round(
             if part is None:
                 unranged.append((table, scope, _SKIPPED_NO_PART, 0))
                 continue
-            if part.cut_by_run:
+            if _cut_by_run(part):
                 unranged.append((table, scope, _CUT_ALREADY, part.rows))
                 continue
             cut = _ranged_part(base, config[table], part)
@@ -6518,11 +6540,15 @@ def _fold_state(
                 prefixes=tuple(_cleared_prefixes(delta)),
             )
         )
-    held = schema.empty_table() if part is None else _held_rows(root / part.whole_file, table.columns).cast(schema)
     version = shares[-1][3]
     if part is not None and not across:
         # refused across a reset: the part and the delta must be of one incarnation
         _newest(table.name, [part.version, version])
+    if part is not None and part.layout == PIECES_2_LAYOUT:
+        # decision 59: a state written as pieces is folded by the pieces its change reaches, never whole (it has no
+        # whole file). An old-form state keeps the whole-state fold below until its conversion (order 9d)
+        return _fold_pieces(root, table, scope, part, deltas, schema, version), "written"
+    held = schema.empty_table() if part is None else _held_rows(root / part.whole_file, table.columns).cast(schema)
     folded = fold_delta_tables(
         table.key, held, deltas, {field.name: field.type for field in schema}, instants=table.instants
     )
@@ -6551,6 +6577,333 @@ def _fold_state(
         stored=table.stored,
     )
     return part, "written"
+
+
+def _fold_pieces(
+    root: Path,
+    table: Folding,
+    scope: str | None,
+    part: FullPart,
+    deltas: Sequence[DeltaTable],
+    schema: Any,
+    version: str,
+) -> FullPart:
+    """one state written as pieces (``volume_fulls.PIECES_2_LAYOUT``) folded by the pieces its change reaches
+    (decision 59, a full is the previous full plus what was added; the stable cut, ``full_pieces``). In the round's
+    worker process.
+
+    **Why.** Run 15 (2026-12-07): an asked fold rewrote every whole state of ``lsf_projections``, 33-45 s per million
+    rows, 8-11 minutes at 10-12 million rows, and nothing else was published meanwhile: the cost followed the state,
+    not the change. Here it follows the change:
+
+    1. the change's runs (its rows' and delete markers', and each run a cleared prefix names; a prefix naming no run
+       reaches every piece, its own reach) are mapped to the state's pieces (``full_pieces.reach``);
+    2. only the reached pieces' side files are read, and the deltas folded onto their rows (``fold_delta_tables``);
+    3. each run's rows, store bytes and newest time after the change are planned (``full_pieces.plan``); a piece the
+       plan's merge takes is read too (its side file only);
+    4. the state's newest index is renewed from the change (``full_newest.renew_newest``: rows put in and taken out,
+       and a look only for a group whose newest was taken out);
+    5. the written pieces' side and store files are written (``volume_fulls.write_state_pieces``, each piece's store
+       rows computed from its own rows: computed columns are row-local or within a run, held at configuration), and
+       every other piece is named as it was, its files untouched.
+
+    One log line a state says what it cost: pieces and bytes read and written, and the seconds.
+
+    Only for a table whose keep rule keeps every row (no keep index): a rule that lets rows go is applied per change
+    from its index in order 9b; such a table's state is never written as pieces before then, and is refused here
+    rather than folded whole. A state the change leaves no row of becomes an empty part, as an emptied state was
+    before.
+
+    :param root: the delta files' root
+    :ptype root: Path
+    :param table: the table
+    :ptype table: Folding
+    :param scope: the state
+    :ptype scope: str | None
+    :param part: the state's part, of layout ``pieces-2``
+    :ptype part: FullPart
+    :param deltas: the state's changes since its part, in commit order
+    :ptype deltas: Sequence[DeltaTable]
+    :param schema: the fold's columns and types
+    :ptype schema: pyarrow.Schema
+    :param version: the generation the state is current to after the change
+    :ptype version: str
+    :return: the new part
+    :rtype: FullPart
+    :raises ValueError: for a table not cut by run or of no store schema, a part naming no newest index, or a keep rule
+        that lets rows go
+    """
+    started = time.monotonic()
+    if table.runs is None or table.store is None or scope is None or part.part is None or part.newest_index is None:
+        raise ValueError(
+            f"{table.name} {scope}: a {PIECES_2_LAYOUT} part is folded only for a per-run table of a store schema, its "
+            "part and newest index named"
+        )
+    if not _keeps_every_row(table.keep):
+        raise ValueError(
+            f"{table.name} {scope}: a {PIECES_2_LAYOUT} part of a table whose keep rule lets rows go is folded by its "
+            "keep index (order 9b), never whole"
+        )
+    run, time_column = table.runs[0], table.runs[1]
+    columns = list(table.columns)
+    pieces = pieces_of(part)  # lowest range first: one small object a piece
+    sides = {piece.file: piece for piece in part.pieces}  # function-local, read-only: a store file onto its piece
+    place = {piece.file: at for at, piece in enumerate(pieces)}  # function-local, read-only
+    read: dict[int, Any] = {}  # function-local: each piece read (its place in ``pieces``), read once
+
+    def side_rows(at: int) -> Any:
+        if at not in read:
+            read[at] = _side_rows(root, sides[str(pieces[at].file)], columns, schema)
+        return read[at]
+
+    reached = full_pieces.reach(pieces, _change_runs(table, scope, deltas, pieces))
+    held_pieces = [side_rows(at) for at in reached.touched]
+    held = pa.concat_tables(held_pieces) if held_pieces else schema.empty_table()
+    folded = fold_delta_tables(
+        table.key, held, deltas, {field.name: field.type for field in schema}, instants=table.instants
+    )
+    # a run's store bytes judged from the part's own store bytes a row (its manifest, nothing read): the scale the
+    # kept pieces' bytes are on (``pieces_of``: their store files' bytes), so the planner compares like with like
+    per_row = part.store_bytes(root) / max(part.rows, 1)
+    young = None if table.keep is None else table.keep.young_seconds
+    planned = full_pieces.plan(part.part, reached, _held_runs(folded, run, time_column, per_row), young)
+    merged = [side_rows(place[piece.file]) for piece in planned.merged_in]
+    added, removed = _added_removed(table, held, folded, deltas)
+    renewal = renew_newest(
+        _read_ipc(root / part.newest_index).replace_schema_metadata(None),
+        added,
+        removed,
+        _pieces_table(pieces),
+        lambda at, _groups: side_rows(at),
+        table.key,
+        table.runs,
+    )
+    new_part = write_state_pieces(
+        root,
+        table.name,
+        scope,
+        version,
+        pa.concat_tables([folded, *merged]) if merged else folded,
+        planned,
+        part=part.part,
+        previous=part,
+        key=table.key,
+        runs=table.runs,
+        stored=table.stored,
+        newest=renewal.index,
+    )
+    if new_part is None:
+        # the change left the state no row: an empty part, as an emptied state's was before
+        new_part = write_full_part(
+            root,
+            table.name,
+            scope,
+            folded.select(columns),
+            version,
+            key=table.key,
+            scope_column=table.scope_column,
+            runs=table.runs,
+            stored=table.stored,
+        )
+    before = frozenset(piece.file for piece in part.pieces)
+    fresh = [piece for piece in new_part.pieces if piece.file not in before]
+    log.info(
+        "a state was folded by the pieces its change reaches",
+        extra={
+            "extra_data": {
+                "table": table.name,
+                "scope": scope,
+                "pieces": len(new_part.pieces),
+                "pieces_read": len(read),
+                "bytes_read": sum(int(sides[str(pieces[at].file)].side_bytes or 0) for at in read),
+                "looks": renewal.reads,
+                "pieces_written": len(fresh),
+                "bytes_written": sum(int(piece.bytes or 0) + int(piece.side_bytes or 0) for piece in fresh),
+                "rows_written": sum(piece.rows for piece in fresh),
+                "pieces_kept": len(planned.kept),
+                "pieces_dropped": len(planned.dropped),
+                "pieces_merged": len(planned.merged_in),
+                "seconds": round(time.monotonic() - started, 3),
+            }
+        },
+    )
+    return new_part
+
+
+def _keeps_every_row(rule: type[DeltaKeepRule] | None) -> bool:
+    """whether a table's keep rule keeps every row: none, or one that overrides none of ``keep``, ``index`` and
+    ``settle`` (the base's answers: no index, nothing let go).
+
+    :param rule: the rule
+    :ptype rule: type[DeltaKeepRule] | None
+    :return: whether it does
+    :rtype: bool
+    """
+    if rule is None:
+        return True
+    return not any(
+        name in vars(base)
+        for base in rule.__mro__
+        if base is not DeltaKeepRule and base is not object
+        for name in ("keep", "index", "settle")
+    )
+
+
+def _cut_by_run(part: FullPart) -> bool:
+    """whether a part is cut by run in its pieces: an old-form part whose every piece is a run range
+    (``FullPart.cut_by_run``), or a ``pieces-2`` part, cut by run by construction (it has no whole file to cut).
+
+    :param part: the part
+    :ptype part: FullPart
+    :return: whether it is
+    :rtype: bool
+    """
+    return part.cut_by_run or part.layout == PIECES_2_LAYOUT
+
+
+def _side_rows(root: Path, piece: FullPiece, columns: Sequence[str], schema: Any) -> Any:
+    """one piece's rows in the fold's columns: its side file, read whole (one piece, at most its cap), its checksum
+    verified first.
+
+    :param root: the delta files' root
+    :ptype root: Path
+    :param piece: the piece, of a ``pieces-2`` part
+    :ptype piece: FullPiece
+    :param columns: the table's columns
+    :ptype columns: Sequence[str]
+    :param schema: the fold's columns and types
+    :ptype schema: pyarrow.Schema
+    :return: its rows
+    :rtype: pyarrow.Table
+    """
+    return _read_ipc(root / str(piece.side)).select(list(columns)).replace_schema_metadata(None).cast(schema)
+
+
+def _change_runs(table: Folding, scope: str, deltas: Sequence[DeltaTable], pieces: Sequence[Any]) -> Any:
+    """the runs one state's change reaches: its rows' and delete markers' runs (the run column is in the key), each
+    run a prefix it clears names, and, for a prefix of this state naming no run, every piece's first run (such a
+    prefix reaches the whole state). NumPy, never a Python object a row.
+
+    :param table: the table, cut by run
+    :ptype table: Folding
+    :param scope: the state
+    :ptype scope: str
+    :param deltas: the state's changes
+    :ptype deltas: Sequence[DeltaTable]
+    :param pieces: the state's pieces (``full_pieces.Piece``)
+    :ptype pieces: Sequence[Piece]
+    :return: the runs, repeats and all
+    :rtype: numpy.ndarray
+    """
+    assert table.runs is not None  # noqa: S101 -- asked only of a table cut by run
+    run = table.runs[0]
+    found: list[Any] = []  # function-local: one array a delta or prefix
+    for delta in deltas:
+        column = delta.rows.column(run)
+        values = column.combine_chunks() if isinstance(column, pa.ChunkedArray) else column
+        found.append(np.asarray(values.to_numpy(zero_copy_only=False), dtype=np.int64))
+        for prefix in delta.prefixes:
+            if table.scope_column in prefix and table.scope_of(prefix[str(table.scope_column)]) != scope:
+                continue  # another state's
+            if run in prefix:
+                found.append(np.asarray([int(prefix[run])], dtype=np.int64))
+            else:
+                found.append(np.fromiter((piece.first for piece in pieces), np.int64, len(pieces)))
+    return np.concatenate(found) if found else np.empty(0, dtype=np.int64)
+
+
+def _held_runs(folded: Any, run: str, time_column: str, per_row: float) -> Any:
+    """the runs a fold holds after its change, as the planner takes them (``full_pieces.HELD_COLUMNS``): one row a
+    run, its rows, its store bytes (its rows times ``per_row``) and its newest time in seconds (a null time as -inf,
+    as the piece writer reads it). NumPy over the run column, never a Python object a row.
+
+    :param folded: the reached pieces' rows after the change, and the new runs'
+    :ptype folded: pyarrow.Table
+    :param run: the run column
+    :ptype run: str
+    :param time_column: the run's time column
+    :ptype time_column: str
+    :param per_row: the store bytes a row
+    :ptype per_row: float
+    :return: the runs
+    :rtype: pyarrow.Table
+    """
+    column = folded.column(run)
+    values = column.combine_chunks() if isinstance(column, pa.ChunkedArray) else column
+    numbers = np.asarray(values.to_numpy(zero_copy_only=False), dtype=np.int64)
+    distinct, inverse = np.unique(numbers, return_inverse=True)
+    inverse = np.asarray(inverse, dtype=np.int64).reshape(-1)
+    counts = np.bincount(inverse, minlength=len(distinct)).astype(np.int64)
+    seconds = np.array(
+        pc.fill_null(instant_seconds(folded.column(time_column)), -np.inf).to_numpy(zero_copy_only=False),
+        dtype=np.float64,
+    )
+    seconds[np.isnan(seconds)] = -np.inf
+    at = np.full(len(distinct), -np.inf)
+    np.maximum.at(at, inverse, seconds)
+    return pa.table(
+        {
+            "run": pa.array(distinct, pa.int64()),
+            "rows": pa.array(counts, pa.int64()),
+            "bytes": pa.array(np.ceil(counts * per_row).astype(np.int64), pa.int64()),
+            "at": pa.array(at, pa.float64()),
+        }
+    )
+
+
+def _added_removed(table: Folding, held: Any, folded: Any, deltas: Sequence[DeltaTable]) -> tuple[Any, Any]:
+    """the rows a change puts in and takes out of a state, as its newest index is renewed from them
+    (``full_newest.renew_newest``): put in, the folded rows of every key the change writes; taken out, the held rows
+    of every key it writes or deletes and every held row under a prefix it clears. A key in both is a rewrite. Keys
+    matched by their texts, as the fold matches them (``fold_delta_tables``).
+
+    :param table: the table
+    :ptype table: Folding
+    :param held: the reached pieces' rows before the change
+    :ptype held: pyarrow.Table
+    :param folded: the same rows after it, with the new runs'
+    :ptype folded: pyarrow.Table
+    :param deltas: the change
+    :ptype deltas: Sequence[DeltaTable]
+    :return: ``(added, removed)``
+    :rtype: tuple[pyarrow.Table, pyarrow.Table]
+    """
+    key = table.key
+    changed = [key_text_table(delta.rows, key, table.instants) for delta in deltas if delta.rows.num_rows]
+    prefixes = [prefix for delta in deltas for prefix in delta.prefixes]
+    hit = np.zeros(held.num_rows, dtype=bool)
+    added = folded.slice(0, 0)
+    held_keys = key_text_table(held, key, table.instants)
+    if changed:
+        written = pc.unique(joined_key_texts(pa.concat_tables(changed), key))
+        named = pc.is_in(joined_key_texts(held_keys, key), value_set=written)
+        hit |= np.asarray(named.to_numpy(zero_copy_only=False), dtype=bool)
+        put = pc.is_in(joined_key_texts(key_text_table(folded, key, table.instants), key), value_set=written)
+        added = folded.filter(put)
+    if prefixes and held.num_rows:
+        hit |= _under_texts(
+            {column: held_keys.column(column) for column in key}, held.num_rows, prefixes, table.instants
+        )
+    return added, held.filter(pa.array(hit))
+
+
+def _pieces_table(pieces: Sequence[Any]) -> Any:
+    """a state's pieces as the newest index's renewal reads them (``full_newest.PIECES_SCHEMA``), one row a piece in
+    the order given: a row's number is the piece's place.
+
+    :param pieces: the pieces (``full_pieces.Piece``)
+    :ptype pieces: Sequence[Piece]
+    :return: the table
+    :rtype: pyarrow.Table
+    """
+    return pa.table(
+        {
+            "first": pa.array([piece.first for piece in pieces], pa.int64()),
+            "last": pa.array([piece.last for piece in pieces], pa.int64()),
+            "at": pa.array([piece.at for piece in pieces], pa.float64()),
+        },
+        schema=PIECES_SCHEMA,
+    )
 
 
 def _ranged_part(root: Path, table: Folding, part: FullPart) -> FullPart | None:
