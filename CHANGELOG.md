@@ -6,6 +6,15 @@ packages (bumped in lock-step).
 
 ## Unreleased
 
+### core: the record of recent deletes matches keys in Arrow's kernels, no Acero plan
+
+`copy_key_work`'s record work (a page's newest entry a key, the probes' distinct leading parts, a pass's keys' floors,
+the rows above the record, the rows a probe reached) matched keys by Acero `group_by` and hash joins; it now matches
+them by `arrow_keys`' key codes, the same rows as before (a null key matches nothing; a null value is never the
+greatest).
+
+**Added:** `greatest_at_keys` in `threetears.core.arrow_keys`.
+
 ### core: a load request's rebuilt rows file stamps its reach clear with the load's own stamp
 
 A load request's own file holds rows only; rebuilt from L3 (`DeltaRecreator`, `_recreate` and `_confirm_lost`) it

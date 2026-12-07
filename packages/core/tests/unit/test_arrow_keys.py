@@ -17,6 +17,7 @@ from threetears.core.arrow_keys import (
     KEY_ORDER_MARK,
     PartNotInKeyOrderError,
     distinct_keys,
+    greatest_at_keys,
     greatest_rows,
     key_codes,
     last_rows,
@@ -147,6 +148,42 @@ def test_greatest_rows_keep_every_tie_and_skip_a_key_of_nulls_alone() -> None:
     held = pa.table({"k": ["a", "a", "a", "b", "c", "c"]})
     values = pa.array([2.0, 5.0, 5.0, None, float("nan"), 1.0])
     assert greatest_rows(held, ("k",), values).tolist() == [1, 2, 5]
+
+
+@pytest.mark.parametrize("seed", range(10))
+def test_greatest_at_keys_is_acero_s_max_joined_onto_the_keys(seed: int) -> None:
+    """each asked key's greatest value among the held rows of its key: what the record of recent deletes took from an
+    Acero ``group_by(key).aggregate(max)`` hash-joined onto the keys (copy_key_work's floors and bars), with a null
+    key matching nothing and a null value never the greatest."""
+    rng = np.random.default_rng(seed)
+    held = _rows(rng, 300, chunks=3)
+    asked = _rows(rng, 120, chunks=2).select(list(KEY))
+    values = pa.array(rng.integers(0, 1 << 40, held.num_rows), pa.int64(), mask=rng.random(held.num_rows) < 0.1)
+    newest = (
+        held.select(list(KEY))
+        .append_column("__v", values)
+        .group_by(list(KEY), use_threads=False)
+        .aggregate([("__v", "max")])
+    )
+    met = asked.append_column("__row", pa.array(np.arange(asked.num_rows))).join(
+        newest, list(KEY), join_type="inner", use_threads=False
+    )
+    met = met.filter(pc.is_valid(met["__v_max"]))
+    expected = dict(zip(met["__row"].to_pylist(), met["__v_max"].to_pylist(), strict=True))
+    greatest, found = greatest_at_keys(held, values, asked, KEY)
+    assert np.flatnonzero(found).tolist() == sorted(expected)
+    assert greatest[found].tolist() == [expected[row] for row in sorted(expected)]
+
+
+def test_greatest_at_keys_match_no_null_key_and_skip_a_key_of_null_values() -> None:
+    held = pa.table({"k": ["a", "a", None, "b", "c"], "n": [1, 1, 1, 1, 1]})
+    values = pa.array([3, 7, 9, None, 2], pa.int64())
+    asked = pa.table({"k": ["c", None, "a", "b", "z", "a"], "n": [1, 1, 1, 1, 1, 2]})
+    greatest, found = greatest_at_keys(held, values, asked, ("k", "n"))
+    assert found.tolist() == [True, False, True, False, False, False]
+    assert greatest[found].tolist() == [2, 7]
+    nothing, none = greatest_at_keys(held.slice(0, 0), values.slice(0, 0), asked, ("k", "n"))
+    assert not none.any() and nothing.tolist() == [0] * asked.num_rows
 
 
 #: instants as the rail, change records, files and hand-typed keys spell them, and text that is no instant: each held
