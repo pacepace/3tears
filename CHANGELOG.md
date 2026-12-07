@@ -9,6 +9,19 @@ packages (bumped in lock-step).
 This patch line (0.96.x) takes new public API by the project owner's standing decision for the line, which is why the
 API-growth version check is red on it.
 
+### core: an ask a published full already answers is not folded again
+
+**Fixed:** a copy past its held cap asks the writer's fold for some states at every look until it has reloaded, and its
+bar (`at`, the generation it needs them current to) stopped at the writer's `DeltaRecreator.full_of_states`, only
+logged. So an ask posted while a round folded those very states joined the next round, which rewrote them again for
+no one. Run 15 (2026-12-07): lsf_projections' 51 asked states took a 521 s round; the copy's last ask, posted 0.1 s
+before the next round began, had that round rewrite all 51 again, 473 s of its 686 s, while every other table's states
+waited. Now the bar reaches the fold (`DeltaFolds.fold_states(table, states, at=...)`), each asked state keeps the
+newest bar asked, and a round leaves out a state whose published part is past the bar, or at it with nothing of its
+table newer (a fold would not move it). Nothing is lost: a left-out ask is one a published full answers, and a copy
+whose wait it does not end asks again. An ask with no bar (the quiet fold's, the quiet pass's, a copy older than
+0.96.6's) folds as before. No timer, no L3 read. Consumers: nothing to do.
+
 ### core: what a job holds over a mapped version goes with the mapping
 
 **Fixed:** a worker moved off a superseded version while idle (the kept-version move, 0.96.x) closed its old mapping,

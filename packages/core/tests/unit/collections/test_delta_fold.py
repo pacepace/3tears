@@ -440,6 +440,134 @@ async def test_a_copys_ask_for_every_state_of_a_table_folds_every_state_now(
     await writer.folds.close()
 
 
+class _RoundsSeen:
+    """the fold's worker processes, each fold round's answer kept with the full current once it returned (what it
+    published, or the one it left); the round after :meth:`hold` held in the worker until the test lets it go."""
+
+    def __init__(self, inner: ProcessWorkers, root: Path) -> None:
+        self.inner = inner
+        self.root = root
+        self.rounds: list[tuple[tuple[Any, ...], FullManifest | None]] = []
+        self.entered = asyncio.Event()
+        self.gate: asyncio.Future[None] | None = None
+
+    def hold(self) -> asyncio.Future[None]:
+        self.entered = asyncio.Event()
+        self.gate = asyncio.get_running_loop().create_future()
+        return self.gate
+
+    async def run(self, job: Any, *args: Any, inline: bool = False) -> Any:
+        if job is not delta_fold.fold_round:
+            return await self.inner.run(job, *args, inline=inline)
+        gate, self.gate = self.gate, None
+        if gate is not None:
+            self.entered.set()
+            await gate
+        answer = await self.inner.run(job, *args, inline=inline)
+        self.rounds.append((answer, current_full_manifest(self.root)))
+        return answer
+
+    async def close(self, *, wait: bool = True) -> None:
+        await self.inner.close(wait=wait)
+
+
+def _folded_of(answer: tuple[Any, ...], table: str) -> list[str]:
+    """the states of ``table`` a round's answer says it folded: written or reused (no ask to cut a part is made here)."""
+    return [scope for name, scope, how, _ in answer[4] if name == table and how in {"written", "reused"}]
+
+
+def _seen_writer(tmp_path: Path, workers: ProcessWorkers, *schemas: TableSchema) -> tuple[_RoundsSeen, DeltaFolds]:
+    seen = _RoundsSeen(workers, tmp_path)
+    _first_full(tmp_path, *(schema.name for schema in schemas))
+    folds = DeltaFolds(
+        tmp_path,
+        [FoldedTable.of(schema, scope=_SCOPE) for schema in schemas],
+        retention="delete",
+        workers=seen,  # type: ignore[arg-type]
+        copies=NO_COPIES,
+    )
+    return seen, folds
+
+
+async def test_an_ask_the_running_round_answers_is_not_folded_again_but_one_past_the_full_is(
+    tmp_path: Path, workers: ProcessWorkers
+) -> None:
+    """Flips if a copy's ask (``fold_states`` with its wait's bar ``at``) that a published full already answers is
+    folded again, or if one the full does not answer is left out. Run 15 (2026-12-07): the copy asks at every look until
+    it has reloaded; its last ask for lsf_projections' 51 states was posted 0.1 s before the round that folded them for
+    it ended, and the next round rewrote all 51 again (473 s of its 686 s) for no one. Here the round folding TX and VA
+    for an ask is held while the same ask comes again, its bar one that round covers, and a small TX change (not due)
+    is told: the next round folds no state of votes and writes no part of it. Then an ask past the full folds TX."""
+    seen, folds = _seen_writer(tmp_path, workers, _votes_schema())
+    writer = _Writer(tmp_path, _votes_schema(), folds)
+    writer.write_open = False
+    await writer.commit(_votes("TX", range(5000), 7, "a part of many rows"))  # inc:1
+    await writer.commit(_votes("VA", range(5000), 7, "a part of many rows"))  # inc:2
+    writer.tell(writer.save(_votes("TX", range(1), 99)))  # inc:3, not due
+    writer.tell(writer.save(_votes("VA", range(1), 99)))  # inc:4, not due
+    await folds.wait()
+    gate = seen.hold()
+    assert folds.fold_states("votes", frozenset({"state:TX", "state:VA"}), at="inc:3")
+    await asyncio.wait_for(seen.entered.wait(), 10.0)
+    # while that round runs: the copy asks again, its bar the same, and a small TX change is told
+    assert folds.fold_states("votes", frozenset({"state:TX", "state:VA"}), at="inc:3")
+    writer.tell(writer.save(_votes("TX", range(1, 2), 98)))  # inc:5, not due
+    asked = len(seen.rounds)
+    gate.set_result(None)
+    await folds.wait()
+
+    answered, full = seen.rounds[asked]
+    assert sorted(_folded_of(answered, "votes")) == ["state:TX", "state:VA"], "the held round folded the ask"
+    assert full is not None
+    parts = {part.scope: part for part in full.tables["votes"].parts}
+    assert {scope: part.version for scope, part in parts.items()} == {"state:TX": "inc:4", "state:VA": "inc:4"}
+    after = seen.rounds[asked + 1 :]
+    assert after, "the told change ran a round after it"
+    assert not [_folded_of(answer, "votes") for answer, _ in after if _folded_of(answer, "votes")], (
+        "an ask the published full answers is folded again"
+    )
+    assert _part(tmp_path, "votes", "state:TX") == parts["state:TX"], "no new part of TX"
+    assert _part(tmp_path, "votes", "state:VA") == parts["state:VA"], "no new part of VA"
+    assert writer.files[4] in folds.unfolded, "the change not due stays pending"
+
+    # an ask whose bar the full does not meet (TX at inc:4, asked at inc:5) is folded, its part current to it
+    assert folds.fold_states("votes", frozenset({"state:TX"}), at="inc:5")
+    await folds.wait()
+    tx = _part(tmp_path, "votes", "state:TX")
+    assert tx is not None and tx != parts["state:TX"] and tx.version == "inc:5", tx
+    assert {"state": "TX", "geo_id": 1, "votes": 98, "note": "n"} in _part_rows(tmp_path, tx)
+    await folds.close()
+
+
+async def test_an_ask_at_the_full_s_own_version_folds_when_a_newer_change_is_told_and_not_when_none_is(
+    tmp_path: Path, workers: ProcessWorkers
+) -> None:
+    """Flips if a round leaves out an ask whose bar is the part's own version while a newer change of the table is told
+    (a copy whose wait is not inclusive, a slice stage past its bound, needs a full past its bar, and only that fold
+    moves the part there), or folds or moves one when nothing of the table is newer (the fold would leave the part
+    where it is). A guard of the rule's edge (0.96.6): "at or past" alone would leave the first copy waiting."""
+    seen, folds = _seen_writer(tmp_path, workers, _votes_schema())
+    writer = _Writer(tmp_path, _votes_schema(), folds)
+    writer.write_open = False
+    await writer.commit(_votes("TX", range(5000), 7, "a part of many rows"))  # inc:1
+    await writer.commit(_votes("VA", range(5000), 7, "a part of many rows"))  # inc:2
+    va = _part(tmp_path, "votes", "state:VA")
+    assert va is not None and va.version == "inc:2"
+
+    rounds = len(seen.rounds)
+    assert folds.fold_states("votes", frozenset({"state:VA"}), at="inc:2")
+    await folds.wait()
+    assert len(seen.rounds) > rounds and not any(_folded_of(answer, "votes") for answer, _ in seen.rounds[rounds:])
+    assert _part(tmp_path, "votes", "state:VA") == va, "met, nothing of the table newer: nothing folded or moved"
+
+    writer.tell(writer.save(_votes("VA", range(1), 99)))  # inc:3, not due
+    assert folds.fold_states("votes", frozenset({"state:VA"}), at="inc:2")
+    await folds.wait()
+    now = _part(tmp_path, "votes", "state:VA")
+    assert now is not None and now.version == "inc:3", f"folded past the bar: {now}"
+    await folds.close()
+
+
 def _unfolded(metric: str, table: str = "votes") -> float | None:
     return REGISTRY.get_sample_value(f"delta_fold_unfolded_{metric}", {"table": table})
 
