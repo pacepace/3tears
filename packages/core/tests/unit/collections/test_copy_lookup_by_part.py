@@ -312,7 +312,7 @@ class TestQueriedReadsByPart:
         pool = CopyQueries(store, workers=1)
         try:
             asked = pa.table({"office_key": ["S14-2"], "run_id": [str(_FIRST_RUN)], "candidate_id": ["2"]})
-            with pytest.raises(ValueError, match="give CopyQueries the table's locator column"):
+            with pytest.raises(ValueError, match="races.*gives CopyQueries its locator column"):
                 await QueriedReads(pool).rows_of_keys(
                     _followed("races", _RACES_KEY, office=True), _RACES_KEY, asked, ["state"]
                 )

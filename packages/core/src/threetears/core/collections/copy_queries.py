@@ -625,11 +625,16 @@ def _lookup_in_worker(context: JobContext, lookup: _Lookup) -> tuple[int, _Probe
         probed = _Probed((), rows.num_rows)
     else:
         if lookup.scope not in lookup.key and (lookup.locator is None or lookup.locator not in lookup.key):
+            # refused, never read whole (the owner's ruling, 2026-12-07): a clear or a load's partition by a prefix of
+            # the key that leaves out the scope (key ``(geo_id, state)``, prefix ``geo_id``) reached every state's
+            # parts, the whole table, on every pass that read it. The pass that asks it fails loudly and keeps what
+            # it asked queued; nothing is read in its place
             raise ValueError(
-                f"a lookup of {lookup.table!r} by {list(lookup.key)} names neither its scope column "
-                f"{lookup.scope!r} nor a locator column ({lookup.locator!r}), so no part can be told from its keys "
-                "and the table is never read whole in their place: give CopyQueries the table's locator column "
-                "(locators=), or ask by its scope"
+                f"a read of {lookup.table!r} by {list(lookup.key)} names neither its scope column {lookup.scope!r} "
+                f"nor its locator column ({lookup.locator!r}), so no part can be told from its keys, and the table "
+                f"is never read whole in their place: a clear or a load's partition on a table split by "
+                f"{lookup.scope!r} names {lookup.scope!r}; a table keyed without {lookup.scope!r} gives CopyQueries "
+                "its locator column (locators=)"
             )
         parts = version.parts[lookup.table]
         names = _probed_parts(version, lookup, keys, rows.schema)
