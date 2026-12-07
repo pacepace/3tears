@@ -660,10 +660,16 @@ class _Quiet:
 @dataclass(frozen=True, slots=True)
 class _FoldNow:
     """a copy past its held cap asked for some states of a table (:meth:`DeltaFolds.fold_states`): the next round folds
-    them whatever their share of their parts, and marks their parts current."""
+    them whatever their share of their parts, and marks their parts current; unless the full a round reads already
+    holds them at or past ``at`` (:func:`_unmet_asks`).
+
+    :ivar at: the generation the copy needs their parts current to; empty for an ask that folds whatever the full
+        holds (the quiet fold's, the quiet pass's, a copy older than 0.96.6's)
+    """
 
     table: str
     states: frozenset[str]
+    at: str = ""
 
 
 @dataclass(frozen=True, slots=True)
@@ -693,6 +699,49 @@ _SKIPPED: Final = frozenset({_SKIPPED_REBUILD_OWED, _SKIPPED_NOT_FOLDED, _SKIPPE
 _ASK_ANSWERS: Final = frozenset({_UNRANGED, _CUT_ALREADY, *_SKIPPED})
 
 _Command = _Told | _Started | _Fresh | _LostFile | _Confirmed | _Recheck | _Quiet | _FoldNow | _RangeNow
+
+
+def _with_asks(
+    forced: Mapping[str, Mapping[str, str]], table: str, asks: Mapping[str, str]
+) -> Mapping[str, Mapping[str, str]]:
+    """``forced`` (the owner's :attr:`DeltaFolds._forced`) with ``asks``, each asked state of ``table`` and its bar,
+    joined: a new read-only snapshot, the table's own map replaced whole. Each state keeps the stricter bar of the two
+    (:func:`_stricter_ask`).
+
+    :param forced: each table's asked states and their bars
+    :ptype forced: Mapping[str, Mapping[str, str]]
+    :param table: the table
+    :ptype table: str
+    :param asks: each state asked and its bar (empty: folded whatever the full holds)
+    :ptype asks: Mapping[str, str]
+    :return: the new snapshot
+    :rtype: Mapping[str, Mapping[str, str]]
+    """
+    held = forced.get(table, MappingProxyType({}))
+    joined = dict(held)  # function-local: built, then frozen below
+    for scope, at in asks.items():
+        joined[scope] = _stricter_ask(held[scope], at) if scope in held else at
+    return with_entry(forced, table, MappingProxyType(joined))
+
+
+def _stricter_ask(held: str, new: str) -> str:
+    """the stricter of two bars asked of one state: the newer generation; empty (fold whatever the full holds) over
+    any bar, and over two bars no count orders (unparsed, or of two incarnations), so a join never lets a round leave
+    out a state either ask needed folded.
+
+    :param held: the bar held
+    :ptype held: str
+    :param new: the bar asked now
+    :ptype new: str
+    :return: the bar kept
+    :rtype: str
+    """
+    if not held or not new:
+        return ""
+    first, second = split_generation_token(held), split_generation_token(new)
+    if first is None or second is None or first[0] != second[0]:
+        return ""
+    return new if second[1] > first[1] else held
 
 
 class _Unconfirmed(NamedTuple):
@@ -1131,9 +1180,14 @@ class DeltaFolds:
         self._quiet_asked: frozenset[str] = frozenset()
         #: the quiet pass's interval, from the writer's start over a log that reads its newest epochs; None until then
         self._quiet_task: asyncio.Task[None] | None = None
-        #: each table's states copies asked to be folded now (:meth:`fold_states`), for the next round: a read-only
-        #: snapshot replaced whole by the owner
-        self._forced: Mapping[str, frozenset[str]] = MappingProxyType({})
+        #: each table's states copies asked to be folded now (:meth:`fold_states`), for the next round, each with the
+        #: newest generation asked of it (empty: folded whatever the full holds, :func:`_with_asks`): a read-only
+        #: snapshot replaced whole by the owner, each table's own map too
+        self._forced: Mapping[str, Mapping[str, str]] = MappingProxyType({})
+        #: whether the round that just ended folded only asked states (:meth:`_owned_rounds`, 0.96.6) and left shares
+        #: unfolded: the ordinary round of the due states runs next, before any other asked round. Replaced whole by
+        #: the owner
+        self._due_left = False
         #: the tables the quiet pass asked a fold of their stale states for (:meth:`_advance_quiet`) since the last
         #: commit told or quiet pass interval: never asked again before then, so a fold that could not move a part (a
         #: file outside the round) never loops the round. A frozenset replaced whole by the owner
@@ -1779,11 +1833,20 @@ class DeltaFolds:
             )
         return True
 
-    def fold_states(self, table: str, states: frozenset[str]) -> bool:
+    def fold_states(self, table: str, states: frozenset[str], *, at: str = "") -> bool:
         """a copy's ask for some states of ``table`` (0.96.1): its next round folds their changes whatever their share
         of their parts (decision 10's half is waived for them) and marks their parts current to the table's version
         once nothing of them is left unfolded and no file of the table is outside the round (:func:`_current_parts`).
         Never waits, never reads L3: the copy looks for the full and asks again until it holds them.
+
+        An ask the full already answers is not folded again (0.96.6, :func:`_unmet_asks`): each asked state keeps the
+        newest ``at`` asked of it, and a round leaves out a state whose published part is past ``at``, or at it with no
+        newer change of its table told. Why: the copy asks at every look until it has reloaded, so an ask posted
+        while a round folded the same states joined the next round and rewrote them again for no one. Run 15
+        (2026-12-07): lsf_projections' 51 asked states took round 1 (521 s); the copy's wait ended with its full, but
+        its last ask, posted 0.1 s before round 2 began, had round 2 rewrite all 51 again (473 s of its 686 s), and
+        every other table's states waited for them. Nothing is lost: a dropped ask is one a published full answers,
+        and a copy whose wait it does not end asks again.
 
         Why: a copy past its held cap forgets what it held and waits for these states' parts at or past the newest
         change it heard (``CopyFollower._held_past_cap``). The fold folds a state only once its changes reach half its
@@ -1794,6 +1857,9 @@ class DeltaFolds:
         :ptype table: str
         :param states: the states, as scopes
         :ptype states: frozenset[str]
+        :param at: the generation the copy needs their parts current to (its wait's bar); empty folds them whatever
+            the full holds
+        :ptype at: str
         :return: whether a round folds them (False: the fold has no commit told yet; the writer's start rebuilds)
         :rtype: bool
         :raises KeyError: when the writer does not fold the table
@@ -1802,7 +1868,7 @@ class DeltaFolds:
             raise KeyError(table)
         if not states:
             return False
-        self._post(_FoldNow(table=table, states=frozenset(states)))
+        self._post(_FoldNow(table=table, states=frozenset(states), at=at))
         return self._term is not None or any(isinstance(command, _Told) for command in self._inbox)
 
     async def range_part(self, table: str, scope: str) -> str:
@@ -2028,9 +2094,7 @@ class DeltaFolds:
                 if command.table is not None:
                     self._quiet_asked = self._quiet_asked | {command.table}
             elif isinstance(command, _FoldNow):
-                self._forced = with_entry(
-                    self._forced, command.table, self._forced.get(command.table, frozenset()) | command.states
-                )
+                self._forced = _with_asks(self._forced, command.table, dict.fromkeys(command.states, command.at))
             elif isinstance(command, _RangeNow):
                 self._ranging = self._ranging | {(command.table, command.scope)}
             else:
@@ -2281,7 +2345,11 @@ class DeltaFolds:
                 self._drain()
                 if self._relearning:
                     continue
-            if not self._queued and not ((self._forced or self._ranging) and self._term is not None):
+            if (
+                not self._queued
+                and not self._due_left
+                and not ((self._forced or self._ranging) and self._term is not None)
+            ):
                 if self._marked and self._reader is not None and not self._recheck_waiting:
                     continue  # a table marked fresh during that rebuild is rebuilt now, not at the next commit
                 if self._quiet_due and self._reader is not None:
@@ -2294,9 +2362,19 @@ class DeltaFolds:
                 # a failed round's wait runs: what was told meanwhile joins the round tried once it ends
                 # (:data:`_ROUND_RETRY_WAITS` says why a poke never ends it)
                 return
+            # asked states first, in a round of their own (0.96.6): when copies asked, the round folds only the
+            # asked states, with their shares, and publishes; the ordinary round of the due states (and the parts asked
+            # to be cut by run) runs right after it, before any other asked round, so asks never starve it. Split by
+            # what was asked, never by time, and a running round is never cut short. Why: an ask joined the next
+            # ordinary round and was published only at its end, whatever else it folded. Run 15 (2026-12-07):
+            # lsf_feed_why_sources asked at 03:11:34; its 45 states were folded by 03:19:58, but the round also
+            # rewrote lsf_projections' 51 states, 473 s (an ask the full already answered, now left out:
+            # _unmet_asks), and published at 03:28:22. Asks posted during an asked round join the ordinary round after
+            # it (it starts first, and its publish is the sooner of the two)
+            asked_round = bool(self._forced) and not self._due_left
             taken, self._queued = self._queued, ()
             forced, self._forced = self._forced, MappingProxyType({})
-            ranging, self._ranging = self._ranging, frozenset()
+            ranging, self._ranging = (frozenset(), self._ranging) if asked_round else (self._ranging, frozenset())
             self._ranging_taken = ranging
             self._taken = tuple(taken)
             pending = self._pending
@@ -2319,11 +2397,18 @@ class DeltaFolds:
                     self.retention,
                     self._folded_below(),
                     tuple((name, tuple(sorted(self._outside_round(name)))) for name in sorted(self.tables)),
-                    tuple((name, tuple(sorted(states))) for name, states in sorted(forced.items())),
+                    tuple((name, tuple(sorted(asks))) for name, asks in sorted(forced.items())),
                     # read before the round publishes: a copy that pins after this read judges its manifest itself
                     # (CopyFollower._taken_full), so no round sweeps a part a pinned read still needs
                     await self._pinned_fulls(),
                     _by_table(ranging),
+                    # each asked state's bar: a round leaves out an ask the full it reads already answers (_unmet_asks)
+                    tuple(
+                        (name, tuple(sorted((scope, at) for scope, at in asks.items() if at)))
+                        for name, asks in sorted(forced.items())
+                    ),
+                    # positional: a worker job takes its arguments by position
+                    asked_round,
                 )
             except BaseException as error:  # prawduct:allow prawduct/broad-except -- a fold never fails a write: logged, counted, retried after its wait
                 self._queued = (*taken, *self._queued)
@@ -2332,8 +2417,8 @@ class DeltaFolds:
                 # its own wait, and its ask joins this one (range_part)
                 self._ranging, self._ranging_taken = self._ranging | ranging, frozenset()
                 # a copy's ask is kept with the files: the copy asks again too, and the asks join
-                for name, states in forced.items():
-                    self._forced = with_entry(self._forced, name, self._forced.get(name, frozenset()) | states)
+                for name, asks in forced.items():
+                    self._forced = _with_asks(self._forced, name, asks)
                 if isinstance(error, asyncio.CancelledError):
                     raise
                 _ROUNDS.labels(outcome="failed").inc()
@@ -2377,7 +2462,10 @@ class DeltaFolds:
             self._retry(None)
             _ROUND_SECONDS.labels(outcome=answer[3]).observe(time.monotonic() - began)
             self._answered_ranging(ranging, answer[3], answer[4])
-            self._took(answer)
+            self._took(answer, asked_round=asked_round)
+            # after an asked round, the ordinary round of what it left; after an ordinary round, asks come first again.
+            # A round that published nothing (stale, no full) leaves nothing to fold after it
+            self._due_left = asked_round and answer[3] in {"folded", "nothing_due"} and bool(self._pending)
             self._quiet_due = True
             # each folded file's epoch, as told: what every copy must be past before it goes (decision 54)
             self._doom((), {file: token for _, file, token in taken} | {share[2]: share[3] for share in pending})
@@ -2646,7 +2734,7 @@ class DeltaFolds:
         if not asked:
             return
         for name, scopes in asked:
-            self._forced = with_entry(self._forced, name, self._forced.get(name, frozenset()) | scopes)
+            self._forced = _with_asks(self._forced, name, dict.fromkeys(scopes, ""))
             _QUIET_REFOLDS.labels(table=name).inc()
         self._refolded = self._refolded | {name for name, _ in asked}
         log.info(
@@ -2849,11 +2937,13 @@ class DeltaFolds:
         self._backing_off = False
         self._run_rounds()
 
-    def _took(self, answer: tuple[Any, ...]) -> None:
+    def _took(self, answer: tuple[Any, ...], *, asked_round: bool = False) -> None:
         """keep what a round answered, and count and log it.
 
         :param answer: :func:`fold_round`'s answer
         :ptype answer: tuple
+        :param asked_round: whether the round folded only asked states (:meth:`_owned_rounds`), for the log
+        :ptype asked_round: bool
         :return: nothing
         :rtype: None
         """
@@ -2896,6 +2986,7 @@ class DeltaFolds:
                         "deleted": deleted,
                         "swept": len(swept),
                         "pending": len(pending),
+                        "asked_round": asked_round,
                         "worker": pid,
                     }
                 },
@@ -5676,13 +5767,18 @@ def fold_round(
     forced: tuple[tuple[str, tuple[str, ...]], ...] = (),
     pinned: tuple[str, ...] | None = (),
     ranging: tuple[tuple[str, tuple[str, ...]], ...] = (),
+    asked_at: tuple[tuple[str, tuple[tuple[str, str], ...]], ...] = (),
+    only_asked: bool = False,
 ) -> tuple[Any, ...]:
     """one round of folds, in a worker process: note the commits' files, fold each state due, publish, delete the
     fulls' old files, and the covered delta files when ``retention`` is ``"delete"``.
 
     A state a copy asked for (``forced``, :meth:`DeltaFolds.fold_states`) is folded whatever its share of its part, and
     its part is marked current to the table's version once nothing of it is left unfolded and no file of the table is
-    outside the round (:func:`_current_parts`).
+    outside the round (:func:`_current_parts`); unless the full the round reads already answers the ask at its bar
+    (``asked_at``, :func:`_unmet_asks`): then it is left to decision 10 like any state. With ``only_asked`` (the
+    owner's asked round, 0.96.6) only the asked states fold: a state due but not asked keeps its shares, unfolded and
+    listed open, for the ordinary round right after.
 
     Plain data in and out (:mod:`~threetears.core.process_workers`): names, versions and counts, never rows.
 
@@ -5724,6 +5820,11 @@ def fold_round(
         version as they are (:func:`_ranged_part`); one that cannot be cut is answered back as folded ``unranged``,
         never published
     :ptype ranging: tuple
+    :param asked_at: each table's asked states that carry a bar (a copy's wait's generation), and the bar; an asked
+        state not named here is folded whatever the full holds
+    :ptype asked_at: tuple
+    :param only_asked: fold the asked states alone, whatever else is due
+    :ptype only_asked: bool
     :return: ``(pending, reused, doomed, outcome, folded, deleted, swept, manifest, pid, renewed, full_bytes)``: the
         state for the next round, the round's outcome (:data:`_ROUNDS`), each state folded as ``(table, scope, how,
         rows)``, the files deleted, the orphans swept (by name), the manifest published (or the current one), this
@@ -5799,7 +5900,9 @@ def fold_round(
             by_state.setdefault((share[0], share[1]), []).append(share)
     tables_now = dict(current.tables)
     outside_of = dict(outside)
-    forced_of = {table: frozenset(scopes) for table, scopes in forced}
+    # an ask the full read above already answers is left out (0.96.6): asked again while a round folded the same
+    # states, it would rewrite them a second time for no one (run 15: 473 s of a 686 s round, _unmet_asks)
+    forced_of = _unmet_asks(current, forced, asked_at, shares)
     folded: list[tuple[str, str | None, str, int]] = []
     folded_shares: set[_Share] = set()
     named_parts: list[str] = []
@@ -5809,7 +5912,8 @@ def fold_round(
         held_bytes = (base / part.file).stat().st_size if part is not None else 0
         due = sum(share[4] for share in state_shares) * _DUE_OF >= held_bytes * _DUE_AT
         asked = forced_of.get(table, frozenset())
-        if not due and scope not in asked and _EVERY_STATE not in asked:
+        was_asked = scope in asked or _EVERY_STATE in asked
+        if not was_asked and (only_asked or not due):
             continue
         new_part, how = _fold_state(base, config[table], scope, part, state_shares)
         if how == "reused":
@@ -5948,6 +6052,97 @@ def _outside_reach(base: Path, table: Folding, files: Sequence[str], entry: Full
                 return None
             reached.add(share[1])
     return frozenset(reached)
+
+
+def _unmet_asks(
+    current: FullManifest,
+    forced: Sequence[tuple[str, Sequence[str]]],
+    asked_at: Sequence[tuple[str, Sequence[tuple[str, str]]]],
+    shares: Sequence[_Share],
+) -> dict[str, frozenset[str]]:
+    """each table's asked states the current full does not already answer (0.96.6, :meth:`DeltaFolds.fold_states`):
+    a state asked with no bar always; one asked with a bar unless :func:`_ask_met`. Function-local to the round.
+
+    :param current: the full the round read
+    :ptype current: FullManifest
+    :param forced: each table's asked states, as scopes
+    :ptype forced: Sequence
+    :param asked_at: each table's asked states with a bar, and the bar
+    :ptype asked_at: Sequence
+    :param shares: the shares the round carries, the full's own already left out: the changes told it does not hold
+    :ptype shares: Sequence
+    :return: each table's states the round folds whatever their share
+    :rtype: dict[str, frozenset[str]]
+    """
+    bar_of = {(table, scope): at for table, held in asked_at for scope, at in held}
+    unmet: dict[str, frozenset[str]] = {}
+    for table, scopes in forced:
+        entry = current.tables.get(table)
+        # what a fold of the ask would mark its part current to (_current_parts): the table's version, or a newer
+        # change of it told
+        told = (entry.version, *(share[3] for share in shares if share[0] == table)) if entry is not None else ()
+        kept = frozenset(
+            scope
+            for scope in scopes
+            if entry is None or not _ask_met(entry, scope, bar_of.get((table, scope), ""), told)
+        )
+        if kept:
+            unmet[table] = kept
+    return unmet
+
+
+def _ask_met(entry: FullTable, scope: str, at: str, told: Sequence[str]) -> bool:
+    """whether the full's ``entry`` already answers an ask for ``scope`` at ``at``: its part (the table's version for
+    a state with no part; every part and the table's for :data:`_EVERY_STATE`, the floor a copy judges the table's
+    full by) is past ``at``, or at ``at`` with neither the table's version nor a change of it told past it.
+
+    Why not "at or past" alone: a copy whose wait is not inclusive (a slice stage past its bound,
+    ``CopyFollower._wait_for_reload`` with no token) needs a full past its bar, and the fold marks an asked part current
+    to the table's version or its newest change told, whichever is newer (:func:`_current_parts`): with either past
+    the bar, folding the ask moves the part past it, and leaving it out would leave that copy waiting. With neither, a
+    fold would leave the part where it is, so leaving the ask out loses nothing. An empty bar, or one no count orders
+    against the full's, is never met.
+
+    :param entry: the table's entry in the current full
+    :ptype entry: FullTable
+    :param scope: the state asked, as a scope, or :data:`_EVERY_STATE`
+    :ptype scope: str
+    :param at: the ask's bar
+    :ptype at: str
+    :param told: the table's version in the full and the generations of its changes told and not yet in the full
+    :ptype told: Sequence[str]
+    :return: whether it is met
+    :rtype: bool
+    """
+    asked = split_generation_token(at) if at else None
+    if asked is None:
+        return False
+    if scope == _EVERY_STATE:
+        versions = [entry.version, *(part.version for part in entry.parts)]
+    else:
+        part = next((p for p in entry.parts if p.scope == scope), None)
+        versions = [part.version if part is not None else entry.version]
+    for version in versions:
+        held = split_generation_token(version)
+        if held is None or held[0] != asked[0] or held[1] < asked[1]:
+            return False
+        if held[1] == asked[1] and any(not _counted_by(token, held) for token in told):
+            return False
+    return True
+
+
+def _counted_by(token: str, held: tuple[str, int]) -> bool:
+    """whether ``token`` is of ``held``'s incarnation and at or before its count (one that is not orders past it).
+
+    :param token: a generation token
+    :ptype token: str
+    :param held: an (incarnation, count)
+    :ptype held: tuple[str, int]
+    :return: whether it is
+    :rtype: bool
+    """
+    parsed = split_generation_token(token)
+    return parsed is not None and parsed[0] == held[0] and parsed[1] <= held[1]
 
 
 def _current_parts(

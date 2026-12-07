@@ -416,13 +416,16 @@ class _StatesFolds(Protocol):
     :meth:`~threetears.core.collections.delta_fold.DeltaFolds.fold_states` is the fold's own.
     """
 
-    def fold_states(self, table: str, states: frozenset[str]) -> bool:
-        """set the next round to fold the states and mark their parts current; never waits.
+    def fold_states(self, table: str, states: frozenset[str], *, at: str = "") -> bool:
+        """set the next round to fold the states and mark their parts current; never waits. A round leaves out a
+        state the full it reads already holds at or past ``at`` (0.96.6).
 
         :param table: the table
         :ptype table: str
         :param states: the states, as scopes
         :ptype states: frozenset[str]
+        :param at: the generation the copy needs their parts current to; empty folds them whatever the full holds
+        :ptype at: str
         :return: whether a round folds them
         :rtype: bool
         """
@@ -585,14 +588,20 @@ class DeltaRecreator:
         :ptype table: str
         :param states: the states, as scopes
         :ptype states: frozenset[str]
-        :param at: the generation the copy needs them current to, for the log
+        :param at: the generation the copy needs them current to: handed to the fold, which leaves out an ask the
+            full it reads already answers (0.96.6; before, only logged, and an ask posted while a round folded the same
+            states had the next round rewrite them again: run 15, 2026-12-07, 473 s of lsf_projections for no one)
         :ptype at: str
         :return: ``recovering`` (the fold folds them; the copy waits for them), or :meth:`full`'s answer
         :rtype: str
         :raises ValueError: when the ask is refused (:meth:`full`)
         """
         folds = self._folds if isinstance(self._folds, _StatesFolds) else self._recovery
-        if table not in self._tables or not isinstance(folds, _StatesFolds) or not folds.fold_states(table, states):
+        if (
+            table not in self._tables
+            or not isinstance(folds, _StatesFolds)
+            or not folds.fold_states(table, states, at=at)
+        ):
             return await self.full(table)
         _FULL_ASKS.labels(table=table, outcome=_Outcome.RECOVERING.value).inc()
         log.warning(

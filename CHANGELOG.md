@@ -9,6 +9,30 @@ packages (bumped in lock-step).
 This patch line (0.96.x) takes new public API by the project owner's standing decision for the line, which is why the
 API-growth version check is red on it.
 
+### core: asked states fold and publish in a round of their own, first
+
+**Fixed:** a copy's ask for some states joined the writer's next ordinary fold round and was published only at its
+end, after every due state of every other table. Run 15 (2026-12-07): lsf_feed_why_sources asked at 03:11:34, its 45
+states were folded by 03:19:58, and its full came at 03:28:22, behind lsf_projections' rewrite. Now, when copies have
+asked, the fold runs a round of only the asked states (with their shares) and publishes it, then the ordinary round of
+the due states, and the parts asked to be cut by run, right after it, before any other asked round, so a stream of asks
+never starves the due states. Asks posted during an asked round join that ordinary round. A running round is still never
+cut short; the split is by what was asked, never by time. The "delta files folded into a new full" line now says
+`asked_round`. No API change. Consumers: nothing to do.
+
+### core: an ask a published full already answers is not folded again
+
+**Fixed:** a copy past its held cap asks the writer's fold for some states at every look until it has reloaded, and its
+bar (`at`, the generation it needs them current to) stopped at the writer's `DeltaRecreator.full_of_states`, only
+logged. So an ask posted while a round folded those very states joined the next round, which rewrote them again for
+no one. Run 15 (2026-12-07): lsf_projections' 51 asked states took a 521 s round; the copy's last ask, posted 0.1 s
+before the next round began, had that round rewrite all 51 again, 473 s of its 686 s, while every other table's states
+waited. Now the bar reaches the fold (`DeltaFolds.fold_states(table, states, at=...)`), each asked state keeps the
+newest bar asked, and a round leaves out a state whose published part is past the bar, or at it with nothing of its
+table newer (a fold would not move it). Nothing is lost: a left-out ask is one a published full answers, and a copy
+whose wait it does not end asks again. An ask with no bar (the quiet fold's, the quiet pass's, a copy older than
+0.96.6's) folds as before. No timer, no L3 read. Consumers: nothing to do.
+
 ### core: what a job holds over a mapped version goes with the mapping
 
 **Fixed:** a worker moved off a superseded version while idle (the kept-version move, 0.96.x) closed its old mapping,
