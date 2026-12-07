@@ -278,8 +278,8 @@ async def test_an_asked_reload_names_only_the_asked_states_side_files(tmp_path: 
     for path, rows, nbytes, adopted in stages.named:
         assert adopted is None, "a side file is converted as the whole file was, never adopted as a store part"
         assert rows == by_side[path].rows and nbytes == by_side[path].side_bytes
-    rows = _state_rows()
-    expected = pa.concat_tables([rows["VA"], rows["IL"]]).select(["state", "race", "run_id", "votes"])
+    by_state = _state_rows()
+    expected = pa.concat_tables([by_state["VA"], by_state["IL"]]).select(["state", "race", "run_id", "votes"])
     assert [row for row in held if row[0] in ("VA", "IL")] == sorted(
         zip(*(expected.column(name).to_pylist() for name in expected.column_names), strict=True)
     )
