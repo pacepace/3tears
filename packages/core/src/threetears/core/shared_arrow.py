@@ -1332,6 +1332,26 @@ def column_print(path: Path, columns: Collection[str]) -> str:
     return printed
 
 
+def _part_file_schema(schema: Any, part_schema: Any) -> Any:
+    """the schema a part given as rows is written with: the table's columns, and the table's metadata with every key
+    the part's own schema carries over it (a part's run list, :data:`RUN_LIST_KEY`, is in its own footer, as a part
+    linked as a file keeps its). A part carrying no metadata is written with the table's schema exactly, as before.
+    Column tokens (:data:`COLUMN_TOKENS_KEY`) are never carried: they are minted for one file's columns
+    (:func:`stamped`), and a part cut from a stamped table holds other rows.
+
+    :param schema: the table's schema (:attr:`Parts.schema`)
+    :ptype schema: pa.Schema
+    :param part_schema: the part's rows' schema, the same columns
+    :ptype part_schema: pa.Schema
+    :return: the schema to write the part's file with
+    :rtype: pa.Schema
+    """
+    carried = {key: value for key, value in (part_schema.metadata or {}).items() if key != COLUMN_TOKENS_KEY}
+    if not carried:
+        return schema
+    return schema.with_metadata({**(schema.metadata or {}), **carried})
+
+
 def _write_parts(
     part_dir: Path,
     tables: Mapping[str, Any],
@@ -1425,7 +1445,12 @@ def _write_parts(
                 if not part_schema.equals(source.schema):
                     raise ValueError(f"table {name!r} part {part!r}: its columns are not the table's")
                 stat = _write_file(
-                    path, source.schema, batches, left, what=f"table {name!r} part {part!r}", reclaim=reclaim
+                    path,
+                    _part_file_schema(source.schema, part_schema),
+                    batches,
+                    left,
+                    what=f"table {name!r} part {part!r}",
+                    reclaim=reclaim,
                 )
                 written += stat.st_size
                 size += recorded(table_lines, file_name, stat)
@@ -1601,17 +1626,17 @@ RUN_LIST_KEY: Final = b"threetears.runs"
 _RUN_LIST_COLUMNS: Final = (("run", "int64"), ("rows", "int64"), ("at", "double"))
 
 
-def run_list_of(schema: Any) -> Any:
+def run_list_of(metadata: Mapping[bytes, bytes] | None) -> Any:
     """the run list a part's file carries in its footer (:data:`RUN_LIST_KEY`), decoded: what a mapping decodes once
     for each part it maps (:class:`MappedTables`, ``runs=``).
 
-    :param schema: the part's schema, as its mapped file gives it
-    :ptype schema: pa.Schema
+    :param metadata: the part's schema metadata, as its mapped file gives it
+    :ptype metadata: Mapping[bytes, bytes] | None
     :return: the run list ``(run, rows, at)``, one row per run; None when the part carries none
     :rtype: pa.Table | None
     :raises ValueError: when the bytes under the key are not a run list
     """
-    raw = (schema.metadata or {}).get(RUN_LIST_KEY)
+    raw = (metadata or {}).get(RUN_LIST_KEY)
     if raw is None:
         return None
     try:
@@ -1670,9 +1695,9 @@ class MappedTables:
         over its files is freed, not only until :meth:`close`; each file's buffers then rest on its map and the pin
         together (:func:`_map_pinned`), zero-copy as ever
     :ptype pin: bool
-    :param runs: decodes a part's run list from its schema (:func:`run_list_of`, the footer the copy writes),
-        called once for each part this maps that ``reuse_runs`` does not hold already, never per read
-    :ptype runs: Callable[[pa.Schema], pa.Table | None]
+    :param runs: decodes a part's run list from its file's schema metadata (:func:`run_list_of`, the footer the copy
+        writes), called once for each part this maps that ``reuse_runs`` does not hold already, never per read
+    :ptype runs: Callable[[Mapping[bytes, bytes] | None], pa.Table | None]
     :param reuse_runs: another mapping's decoded run lists by file identity (:attr:`runs_by_inode`), taken for the
         same files as they are, never decoded again
     :ptype reuse_runs: Mapping[Any, pa.Table | None] | None
@@ -1690,7 +1715,7 @@ class MappedTables:
         lock: bool,
         reuse: Mapping[Any, Any] | None = None,
         pin: bool = False,
-        runs: Callable[[Any], Any] = run_list_of,
+        runs: Callable[[Mapping[bytes, bytes] | None], Any] = run_list_of,
         reuse_runs: Mapping[Any, Any] | None = None,
     ) -> None:
         self.name = name
@@ -1759,7 +1784,7 @@ class MappedTables:
                         part = split[1]
                         if part:
                             # decoded once a file: taken from the mapping this one reuses when it decoded it already
-                            run_list = held_runs[identity] if identity in held_runs else runs(piece.schema)
+                            run_list = held_runs[identity] if identity in held_runs else runs(piece.schema.metadata)
                             runs_by_inode[identity] = run_list
                             table_parts[part] = piece
                             if run_list is not None:
@@ -1925,8 +1950,8 @@ class MappedVersion(MappedTables):
     :param reuse: another version's mapped files by identity (:attr:`MappedTables.by_inode`), taken where they are the
         same files
     :ptype reuse: Mapping[Any, pa.Table] | None
-    :param runs: decodes a part's run list from its schema, once a part (:class:`MappedTables`)
-    :ptype runs: Callable[[pa.Schema], pa.Table | None]
+    :param runs: decodes a part's run list from its file's schema metadata, once a part (:class:`MappedTables`)
+    :ptype runs: Callable[[Mapping[bytes, bytes] | None], pa.Table | None]
     :param reuse_runs: another version's decoded run lists by identity (:attr:`MappedTables.runs_by_inode`)
     :ptype reuse_runs: Mapping[Any, pa.Table | None] | None
     :raises LookupError: when the version is gone
@@ -1938,7 +1963,7 @@ class MappedVersion(MappedTables):
         version: str,
         *,
         reuse: Mapping[Any, Any] | None = None,
-        runs: Callable[[Any], Any] = run_list_of,
+        runs: Callable[[Mapping[bytes, bytes] | None], Any] = run_list_of,
         reuse_runs: Mapping[Any, Any] | None = None,
     ) -> None:
         name = _valid_name(version, "version")

@@ -18,12 +18,14 @@ import pyarrow.ipc as ipc
 import pytest
 
 from threetears.core.shared_arrow import (
+    COLUMN_TOKENS_KEY,
     RUN_LIST_KEY,
     MappedTables,
     MappedVersion,
     Parts,
     SharedArrowStore,
     run_list_of,
+    version_files,
 )
 
 TABLE = "t"
@@ -84,9 +86,9 @@ def _counting(calls: list[int]) -> Callable[[Any], Any]:
     :rtype: Callable[[pa.Schema], pa.Table | None]
     """
 
-    def runs(schema: Any) -> Any:
+    def runs(metadata: Any) -> Any:
         calls.append(1)
-        return run_list_of(schema)
+        return run_list_of(metadata)
 
     return runs
 
@@ -189,3 +191,46 @@ def test_published_version_maps_its_parts_by_name(tmp_path: Path) -> None:
         assert mapped.parts[TABLE].names == ("s1", "s2")
         assert mapped.parts[TABLE].runs["s2"].equals(_run_list([9]))
         assert mapped.tables[TABLE].num_rows == 2
+
+
+def test_a_part_given_as_rows_keeps_its_own_footer(tmp_path: Path) -> None:
+    """a part's own run list, set on its rows, reaches its written file with the same bytes, and a mapping of the
+    version decodes it once a part."""
+    store = SharedArrowStore(tmp_path / "store", max_bytes=64 << 20)
+    plain = pa.schema([("a", pa.int64())])
+    footers = {"s1": _footer(_run_list([1, 2])), "s2": _footer(_run_list([3]))}
+    parts = {
+        part: pa.table({"a": pa.array([1], pa.int64())}).replace_schema_metadata({RUN_LIST_KEY: footer})
+        for part, footer in footers.items()
+    }
+    store.publish("v1", {TABLE: Parts(schema=plain, parts=parts)})
+    files = version_files(store.root, "v1")
+    for part, footer in footers.items():
+        with pa.memory_map(str(files[f"{TABLE}@{part}.arrow"].path), "r") as source:
+            written = ipc.open_file(source).schema
+        assert (written.metadata or {})[RUN_LIST_KEY] == footer
+    calls: list[int] = []
+    with MappedVersion(store.root, "v1", runs=_counting(calls)) as mapped:
+        assert len(calls) == 2
+        assert mapped.parts[TABLE].runs["s1"].equals(_run_list([1, 2]))
+        assert mapped.parts[TABLE].runs["s2"].equals(_run_list([3]))
+        assert mapped.parts[TABLE].runs["s1"] is mapped.parts[TABLE].runs["s1"]
+        assert len(calls) == 2
+
+
+def test_a_part_without_a_footer_writes_what_it_wrote_before(tmp_path: Path) -> None:
+    """a part's rows carrying no metadata (or only column tokens, which are never carried) are written byte for
+    byte as the table's schema with the part's batches, as every publish wrote them before."""
+    store = SharedArrowStore(tmp_path / "store", max_bytes=64 << 20)
+    schema = pa.schema([("a", pa.int64())]).with_metadata({b"table": b"meta"})
+    bare = pa.table({"a": pa.array([1, 2, 3], pa.int64())})
+    tokened = bare.replace_schema_metadata({COLUMN_TOKENS_KEY: b'{"rows": "r", "columns": {}}'})
+    store.publish("v1", {TABLE: Parts(schema=schema, parts={"bare": bare, "tokened": tokened})})
+    files = version_files(store.root, "v1")
+    sink = pa.BufferOutputStream()
+    with ipc.new_file(sink, schema, options=ipc.IpcWriteOptions(compression=None)) as writer:
+        for batch in bare.to_batches():
+            writer.write_batch(batch)
+    expected = sink.getvalue().to_pybytes()
+    for part in ("bare", "tokened"):
+        assert files[f"{TABLE}@{part}.arrow"].path.read_bytes() == expected
