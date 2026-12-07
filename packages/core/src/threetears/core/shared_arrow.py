@@ -173,6 +173,9 @@ __all__ = [
     "MappedTables",
     "MappedVersion",
     "Parts",
+    "RUN_LIST_KEY",
+    "RUN_LIST_SCHEMA",
+    "TableParts",
     "PiecedSlot",
     "SegmentSlot",
     "SharedArrowFullError",
@@ -192,6 +195,7 @@ __all__ = [
     "private_bytes",
     "query_batches",
     "read_version",
+    "run_list_of",
     "stamped",
     "stamping",
     "version_files",
@@ -1329,6 +1333,57 @@ def column_print(path: Path, columns: Collection[str]) -> str:
     return printed
 
 
+def _part_file_schema(schema: Any, part_schema: Any) -> Any:
+    """the schema a part given as rows is written with: the table's columns, and the table's metadata with every key
+    the part's own schema carries over it (a part's run list, :data:`RUN_LIST_KEY`, is in its own footer, as a part
+    linked as a file keeps its). A part carrying no metadata is written with the table's schema exactly, as before.
+    Column tokens (:data:`COLUMN_TOKENS_KEY`) are never carried: they are minted for one file's columns
+    (:func:`stamped`), and a part cut from a stamped table holds other rows.
+
+    :param schema: the table's schema (:attr:`Parts.schema`)
+    :ptype schema: pa.Schema
+    :param part_schema: the part's rows' schema, the same columns
+    :ptype part_schema: pa.Schema
+    :return: the schema to write the part's file with
+    :rtype: pa.Schema
+    """
+    carried = {key: value for key, value in (part_schema.metadata or {}).items() if key != COLUMN_TOKENS_KEY}
+    if not carried:
+        return schema
+    return schema.with_metadata({**(schema.metadata or {}), **carried})
+
+
+def _rows_as_listed(batches: Iterator[Any], listed: Any, what: str) -> Iterator[Any]:
+    """``batches``, refused at their end unless they hold exactly the rows their run list counts.
+
+    WHY: rows filtered or taken from a part keep its schema metadata, and so its run list (pyarrow keeps a table's
+    metadata through ``filter``, ``take`` and ``slice``). A part published from them with that list would carry
+    another part's runs in its footer, and every reader routes by the footer. A list whose rows do not sum to the
+    part's is such a stale list. The count is one sum over the list (one value a run) and one add a batch, never a
+    look at a row.
+
+    :param batches: the part's record batches
+    :ptype batches: Iterator[pa.RecordBatch]
+    :param listed: the part's run list (:data:`RUN_LIST_SCHEMA`)
+    :ptype listed: pa.Table
+    :param what: the table and part, for the error
+    :ptype what: str
+    :return: the same batches
+    :rtype: Iterator[pa.RecordBatch]
+    :raises ValueError: once they are spent, when they hold other than the list's rows
+    """
+    expected = pc.sum(listed.column("rows")).as_py() or 0
+    held = 0
+    for batch in batches:
+        held += batch.num_rows
+        yield batch
+    if held != expected:
+        raise ValueError(
+            f"{what}: its run list counts {expected} rows and it holds {held}: a list kept from the rows it was cut"
+            " from; give the part its own list (copy_parts.with_run_list)"
+        )
+
+
 def _write_parts(
     part_dir: Path,
     tables: Mapping[str, Any],
@@ -1421,8 +1476,16 @@ def _write_parts(
                 part_schema, batches = _batches(rows)
                 if not part_schema.equals(source.schema):
                     raise ValueError(f"table {name!r} part {part!r}: its columns are not the table's")
+                listed = run_list_of(part_schema.metadata)
+                if listed is not None:
+                    batches = _rows_as_listed(batches, listed, f"table {name!r} part {part!r}")
                 stat = _write_file(
-                    path, source.schema, batches, left, what=f"table {name!r} part {part!r}", reclaim=reclaim
+                    path,
+                    _part_file_schema(source.schema, part_schema),
+                    batches,
+                    left,
+                    what=f"table {name!r} part {part!r}",
+                    reclaim=reclaim,
                 )
                 written += stat.st_size
                 size += recorded(table_lines, file_name, stat)
@@ -1588,6 +1651,77 @@ def _free_in_turns(held: list[Any]) -> None:
         turns.take()
 
 
+#: the schema metadata key a part of a per-run table carries its run list under, in its own file's footer
+#: (design-copy-writes-only-what-changed.md 2.1): the bytes of an Arrow IPC stream of one :data:`RUN_LIST_SCHEMA`
+#: table. Written once with the part and never apart from it, so a part and its list cannot disagree. The one key:
+#: ``copy_parts`` writes it (``with_run_list``) and re-exports it under its own name
+RUN_LIST_KEY: Final = b"threetears.runs"
+
+#: a part's run list: each run the part holds, once, by run; its rows in the part; its newest time (seconds since the
+#: epoch, ``-inf`` for none, as ``shared_copy.part_runs_job``). None only in a process without pyarrow, which maps
+#: nothing
+RUN_LIST_SCHEMA: Final[Any] = (
+    None
+    if _ARROW_EXTRA is not None
+    else pa.schema(
+        [
+            pa.field("run", pa.int64(), nullable=False),
+            pa.field("rows", pa.int64(), nullable=False),
+            pa.field("at", pa.float64(), nullable=False),
+        ]
+    )
+)
+
+
+def run_list_of(metadata: Mapping[bytes, bytes] | None) -> Any:
+    """a part's run list from its file's footer (:data:`RUN_LIST_KEY`): the schema metadata of the opened file
+    (``ipc.open_file(...).schema.metadata``, which reads the footer and no page of rows). What a mapping decodes once
+    for each part it maps (:class:`MappedTables`, ``runs=``). None for a part written without one (today's parts, a
+    writer's piece before the list, a part under the tier floor): never an error here.
+
+    :param metadata: the schema's metadata, or None for none
+    :ptype metadata: Mapping[bytes, bytes] | None
+    :return: the run list (:data:`RUN_LIST_SCHEMA`), one chunk a column; None when the part carries none
+    :rtype: pa.Table | None
+    :raises ValueError: when the key holds no run list as ``copy_parts.with_run_list`` writes it (not Arrow, other
+        columns, types or nullability, or runs not distinct and in order)
+    """
+    raw = None if metadata is None else metadata.get(RUN_LIST_KEY)
+    if raw is None:
+        return None
+    try:
+        held = ipc.open_stream(pa.py_buffer(raw)).read_all()
+    except pa.ArrowInvalid as error:
+        raise ValueError(f"a part's run list ({len(raw)} bytes) is not Arrow: {error}") from error
+    if not held.schema.equals(RUN_LIST_SCHEMA):
+        raise ValueError(f"a part's run list holds {held.schema}, not {RUN_LIST_SCHEMA}")
+    held = held.combine_chunks()
+    runs = held.column("run").combine_chunks()
+    if len(runs) > 1 and not pc.all(pc.greater(runs.slice(1), runs.slice(0, len(runs) - 1))).as_py():
+        raise ValueError("a part's run list holds its runs out of order or twice")
+    return held
+
+
+@dataclass(frozen=True)
+class TableParts:
+    """one table's parts in a mapping (:attr:`MappedTables.parts`), each by its name, with the run list its footer
+    carries (:data:`RUN_LIST_KEY`), decoded once as the mapping was made. Read-only: a mapping holds one per table
+    held in parts, built whole and never changed.
+
+    What it holds is bounded by the table's parts, never by its rows or keys: one name, one reference to the part's
+    mapped table (the same table the mapping's :attr:`MappedTables.tables` concatenates, no buffer of its own), and
+    one small run list a part (about 24 bytes a run). A table's schema file (part ``""``, no rows) is not a part here.
+
+    :ivar names: every part's name, sorted, so a caller finds a scope's parts by bisecting
+    :ivar rows: part name -> the part's mapped rows
+    :ivar runs: part name -> its decoded run list ``(run, rows, at)``; a part that carries none is absent
+    """
+
+    names: tuple[str, ...]
+    rows: Mapping[str, Any]
+    runs: Mapping[str, Any]
+
+
 class MappedTables:
     """Arrow tables memory-mapped read-only from a directory: every process mapping it shares its pages, and no row
     is copied into this one. Close it when done; a table kept past :meth:`close` keeps its pages mapped, and, mapped
@@ -1614,8 +1748,16 @@ class MappedTables:
         over its files is freed, not only until :meth:`close`; each file's buffers then rest on its map and the pin
         together (:func:`_map_pinned`), zero-copy as ever
     :ptype pin: bool
+    :param runs: decodes a part's run list from its file's schema metadata (:func:`run_list_of`, the footer the copy
+        writes), called once for each part this maps that ``reuse_runs`` does not hold already, never per read
+    :ptype runs: Callable[[Mapping[bytes, bytes] | None], pa.Table | None]
+    :param reuse_runs: another mapping's decoded run lists by file identity (:attr:`runs_by_inode`), taken for the
+        same files as they are, never decoded again
+    :ptype reuse_runs: Mapping[Any, pa.Table | None] | None
     :ivar name: the directory's name
-    :ivar tables: table name -> the mapped table
+    :ivar tables: table name -> the mapped table (a table in parts: its parts' rows side by side, in file-name order)
+    :ivar parts: table name -> its parts by name with their run lists (:class:`TableParts`), for each table held in
+        parts; a table held whole has none
     """
 
     def __init__(
@@ -1626,6 +1768,8 @@ class MappedTables:
         lock: bool,
         reuse: Mapping[Any, Any] | None = None,
         pin: bool = False,
+        runs: Callable[[Mapping[bytes, bytes] | None], Any] = run_list_of,
+        reuse_runs: Mapping[Any, Any] | None = None,
     ) -> None:
         self.name = name
         self._path = path
@@ -1633,7 +1777,9 @@ class MappedTables:
         # and raises its own error; unset, the unmap raised AttributeError in its place (a runner out of descriptors
         # mapping a version's 2240 files was reported as a missing attribute, 2026-11-21)
         self.tables: Mapping[str, Any] = EMPTY
+        self.parts: Mapping[str, TableParts] = EMPTY
         self._by_inode: Mapping[Any, Any] = EMPTY
+        self._runs_by_inode: Mapping[Any, Any] = EMPTY
         self._maps: list[Any] = []
         self._descriptor: int | None = None
         #: guards :attr:`_connections`, :attr:`_states` and :attr:`_closed` against a job's own threads and the
@@ -1662,8 +1808,13 @@ class MappedTables:
         #: each file's table, by the file's identity (:func:`_mapped_files`), for a later version's mapping to take
         #: (``reuse``): ``_by_inode``, set above
         held = reuse or EMPTY
+        held_runs = reuse_runs or EMPTY
         by_inode: dict[Any, Any] = {}
+        runs_by_inode: dict[Any, Any] = {}
         pieces: dict[str, list[Any]] = {}
+        # function-local while built; each table's turns read-only in its TableParts below
+        named: dict[str, dict[str, Any]] = {}
+        named_runs: dict[str, dict[str, Any]] = {}
         try:
             # sorted, so a table's schema file (``{table}@.arrow``) comes before its parts, and parts in name order
             for name, file, identity in _mapped_files(path):
@@ -1678,15 +1829,36 @@ class MappedTables:
                         piece = ipc.open_file(mapped).read_all()
                     by_inode[identity] = piece
                     pieces.setdefault(table, []).append(piece)
+                    split = name[: -len(_TABLE_SUFFIX)].split(_PART_SEPARATOR, 1)
+                    if len(split) == 2:
+                        # a table in parts; its schema file (part "") marks it so, and holds no part
+                        table_parts = named.setdefault(table, {})
+                        table_runs = named_runs.setdefault(table, {})
+                        part = split[1]
+                        if part:
+                            # decoded once a file: taken from the mapping this one reuses when it decoded it already
+                            run_list = held_runs[identity] if identity in held_runs else runs(piece.schema.metadata)
+                            runs_by_inode[identity] = run_list
+                            table_parts[part] = piece
+                            if run_list is not None:
+                                table_runs[part] = run_list
         except BaseException:
             self._by_inode = MappingProxyType(by_inode)
             self._unmap()
             raise
         # read-only once built, never changed in place: a later version's mapping takes it (:attr:`by_inode`)
         self._by_inode = MappingProxyType(by_inode)
+        self._runs_by_inode = MappingProxyType(runs_by_inode)
         # a table in parts is its parts' chunks side by side: concatenating tables copies no buffer
         tables = {name: held[0] if len(held) == 1 else pa.concat_tables(held) for name, held in pieces.items()}
         self.tables = MappingProxyType(tables)
+        # file-name order is not part-name order ("a.arrow" sorts after "a-x.arrow"): the names are sorted again
+        self.parts = MappingProxyType(
+            {
+                table: TableParts(tuple(sorted(rows)), MappingProxyType(rows), MappingProxyType(named_runs[table]))
+                for table, rows in named.items()
+            }
+        )
 
     @property
     def by_inode(self) -> Mapping[Any, Any]:
@@ -1698,6 +1870,16 @@ class MappedTables:
         :rtype: Mapping[Any, pa.Table]
         """
         return self._by_inode
+
+    @property
+    def runs_by_inode(self) -> Mapping[Any, Any]:
+        """each mapped part's decoded run list (None for a part carrying none) by the file's identity, as
+        :attr:`by_inode` keys it: what a later version's mapping takes (``reuse_runs``) so a file is decoded once.
+
+        :return: file identity -> its run list or None; empty once closed
+        :rtype: Mapping[Any, pa.Table | None]
+        """
+        return self._runs_by_inode
 
     def connect(self, *, schema: str | None = None, config: Mapping[str, Any] | None = None) -> Any:
         """a new in-memory DuckDB connection with every table as a view over its mapped Arrow, no row copied.
@@ -1781,6 +1963,9 @@ class MappedTables:
         # joined table still holds its arrays frees nothing, and the joined table freed last would free them all at once
         held = [*self._by_inode.values(), *self.tables.values()]
         self.tables = EMPTY
+        # the parts by name hold the same mapped tables: dropped with them, so none keeps a file mapped past the close
+        self.parts = EMPTY
+        self._runs_by_inode = EMPTY
         self._by_inode = EMPTY
         _free_in_turns(held)
         for mapped in self._maps:
@@ -1818,12 +2003,26 @@ class MappedVersion(MappedTables):
     :param reuse: another version's mapped files by identity (:attr:`MappedTables.by_inode`), taken where they are the
         same files
     :ptype reuse: Mapping[Any, pa.Table] | None
+    :param runs: decodes a part's run list from its file's schema metadata, once a part (:class:`MappedTables`)
+    :ptype runs: Callable[[Mapping[bytes, bytes] | None], pa.Table | None]
+    :param reuse_runs: another version's decoded run lists by identity (:attr:`MappedTables.runs_by_inode`)
+    :ptype reuse_runs: Mapping[Any, pa.Table | None] | None
     :raises LookupError: when the version is gone
     """
 
-    def __init__(self, root: Path | str, version: str, *, reuse: Mapping[Any, Any] | None = None) -> None:
+    def __init__(
+        self,
+        root: Path | str,
+        version: str,
+        *,
+        reuse: Mapping[Any, Any] | None = None,
+        runs: Callable[[Mapping[bytes, bytes] | None], Any] = run_list_of,
+        reuse_runs: Mapping[Any, Any] | None = None,
+    ) -> None:
         name = _valid_name(version, "version")
-        super().__init__(name, Path(root) / _VERSIONS_DIR / name, lock=True, reuse=reuse)
+        super().__init__(
+            name, Path(root) / _VERSIONS_DIR / name, lock=True, reuse=reuse, runs=runs, reuse_runs=reuse_runs
+        )
 
     def park(self) -> bool:
         """hold the version as a cache between reads: its cached lock taken, then its read lock let go. A sweep then
@@ -1963,7 +2162,7 @@ class _KeptVersions:
             if kept is not None and kept.name != version:
                 # the new version's files that are the kept one's are taken from it, never mapped again
                 try:
-                    return MappedVersion(root, version, reuse=kept.by_inode)
+                    return MappedVersion(root, version, reuse=kept.by_inode, reuse_runs=kept.runs_by_inode)
                 finally:
                     kept.close()
             if kept is not None:
@@ -2125,7 +2324,7 @@ class _KeptVersions:
                 if current is None or current == old.name:
                     break
                 try:
-                    moved = MappedVersion(root, current, reuse=old.by_inode)
+                    moved = MappedVersion(root, current, reuse=old.by_inode, reuse_runs=old.runs_by_inode)
                     break
                 except LookupError:
                     # NOSILENT: superseded again and retired between the name's read and its map: read the newer one

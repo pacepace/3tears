@@ -69,6 +69,10 @@ import pyarrow.ipc as ipc
 from threetears.core.arrow_keys import greatest_rows, instant_seconds
 from threetears.core.frozen_state import EMPTY, frozen
 
+# the run list's one key, schema and reader live with the mappings that decode it (core never imports collections);
+# re-exported here, where the lists are built and written
+from threetears.core.shared_arrow import RUN_LIST_KEY, RUN_LIST_SCHEMA, run_list_of
+
 __all__ = [
     "DeclaredTable",
     "TableShape",
@@ -136,20 +140,6 @@ def newest_runs(rows: pa.Table, key: Sequence[str], run: str, at: pa.Array, newe
         holding = runs.filter(pc.equal(at, pc.max(at)))
     distinct: pa.Array = pc.unique(holding)
     return distinct
-
-
-#: the schema metadata key a per-run part's run list is held under, in its file's footer (:func:`with_run_list`)
-RUN_LIST_KEY: Final = b"threetears.runs"
-
-#: a part's run list (``design-copy-writes-only-what-changed.md`` 2.1): each run the part holds, once, by run; its
-#: rows in the part; its newest time (seconds since the epoch, ``-inf`` for none, as ``shared_copy.part_runs_job``)
-RUN_LIST_SCHEMA: Final = pa.schema(
-    [
-        pa.field("run", pa.int64(), nullable=False),
-        pa.field("rows", pa.int64(), nullable=False),
-        pa.field("at", pa.float64(), nullable=False),
-    ]
-)
 
 
 def _by_run(runs: np.ndarray, rows: np.ndarray, at: np.ndarray) -> pa.Table:
@@ -246,33 +236,6 @@ def with_run_list(rows: pa.Table, runs: pa.Table) -> pa.Table:
     metadata = dict(rows.schema.metadata or {})
     metadata[RUN_LIST_KEY] = sink.getvalue().to_pybytes()
     return rows.replace_schema_metadata(metadata)
-
-
-def run_list_of(metadata: Mapping[bytes, bytes] | None) -> pa.Table | None:
-    """a part's run list from its file's footer: the schema metadata of the opened file (``ipc.open_file(...)
-    .schema.metadata``, which reads the footer and no page of rows). None for a part written without one (today's
-    parts, a writer's piece before the list, a part under the tier floor): never an error here.
-
-    :param metadata: the schema's metadata, or None for none
-    :ptype metadata: Mapping[bytes, bytes] | None
-    :return: the run list (:data:`RUN_LIST_SCHEMA`), or None
-    :rtype: pyarrow.Table | None
-    :raises ValueError: when the key holds no run list as :func:`with_run_list` writes it (not Arrow, other columns,
-        or runs not distinct and in order)
-    """
-    raw = None if metadata is None else metadata.get(RUN_LIST_KEY)
-    if raw is None:
-        return None
-    try:
-        held = ipc.open_stream(pa.py_buffer(raw)).read_all()
-    except pa.ArrowInvalid as error:
-        raise ValueError(f"a part's run list ({len(raw)} bytes) is not Arrow: {error}") from error
-    if not held.schema.equals(RUN_LIST_SCHEMA):
-        raise ValueError(f"a part's run list holds {held.schema}, not {RUN_LIST_SCHEMA}")
-    runs = np.asarray(held.column("run").to_numpy(), dtype=np.int64)
-    if len(runs) > 1 and not bool(np.all(runs[1:] > runs[:-1])):
-        raise ValueError("a part's run list holds its runs out of order or twice")
-    return held.combine_chunks()
 
 
 #: the one part a table with no scope column is held as
