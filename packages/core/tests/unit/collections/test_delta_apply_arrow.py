@@ -37,7 +37,6 @@ from threetears.core.collections.delta_files import (  # noqa: E402
 from packages.core.tests.copy_workers_support import as_the_pool  # noqa: E402
 from threetears.core.arrow_keys import PREFIX_WIDTH  # noqa: E402
 from threetears.core.collections.copy_key_work import (  # noqa: E402
-    PlainRecord,
     RecordSpec,
     epoch_plan_job,
     from_ipc,
@@ -640,7 +639,7 @@ def test_the_merge_job_hands_back_the_record_rows_of_what_it_applied(tmp_path: P
     pairs = pa.table({"__epoch": ["a:1", "a:2"], "__at": pa.array([0, 1], pa.int64())})
     plan = as_the_pool(epoch_plan_job, ipc_bytes(pairs), 2)
 
-    def merged(record: PlainRecord | None) -> Any:
+    def merged(record: tuple[Any, ...] | None) -> Any:
         return merged_answer(
             as_the_pool(
                 merged_job,

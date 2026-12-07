@@ -29,8 +29,8 @@ The harness, exhaustive and small, at the copy's apply level (``HeldDeltaRows``)
 - **Orders**: EVERY permutation (``itertools.permutations``) of {the rebuilt file, each other commit's file}: 7! = 5,040
   orders from empty, 6! = 720 from the state before the load.
 - **Modes**: one pass of the copy's merge applying every file in the order (one ``HeldDeltaRows``), and a pass a file
-  (a fresh ``HeldDeltaRows`` a file, the copy's record of recent deletes carried between passes and seeding each pass's
-  floors, ``record_rows`` / ``record_floors``, as the follower's merge does): the late file in a later pass.
+  (the copy's merge job a file, ``copy_key_work.merged_job``, the copy's record of recent deletes carried between
+  passes and handed to each as the follower hands it, seeding the pass's floors): the late file in a later pass.
 - **The check**: after every order, the copy's rows under the prefix equal L3's live rows at the end of the history, in
   values and row epochs.
 
@@ -54,10 +54,16 @@ pa = pytest.importorskip("pyarrow")
 duckdb = pytest.importorskip("duckdb")
 np = pytest.importorskip("numpy")
 
-from threetears.core.arrow_keys import PREFIX_WIDTH  # noqa: E402
+from packages.core.tests.copy_workers_support import as_the_pool  # noqa: E402
 from threetears.core.cache.duckdb_binds import run_bound  # noqa: E402
 from threetears.core.collections.copy_follower import FollowedTable  # noqa: E402
-from threetears.core.collections.copy_key_work import RecordSpec, record_floors, record_rows  # noqa: E402
+from threetears.core.collections.copy_key_work import (  # noqa: E402
+    RecordSpec,
+    epoch_plan_job,
+    ipc_bytes,
+    merged_answer,
+    merged_job,
+)
 from threetears.core.collections.delta_files import (  # noqa: E402
     RECORD_COPY_ONLY,
     RECORD_STAMP,
@@ -387,32 +393,71 @@ class _OnePass:
 
 
 class _PassAFile:
-    """each file its own pass, as a late file comes in a later pass: a fresh ``HeldDeltaRows`` a file, holding the
-    copy's rows, its floors seeded from the copy's record of recent deletes, which takes what the pass applied."""
+    """each file its own pass, as a late file comes in a later pass: the copy's merge job a file
+    (``copy_key_work.merged_job``, the worker's), handed the copy's rows of the keys and, as the follower hands them,
+    the table's record of recent deletes (plain) and the record's entries for the keys, which seed the pass's floors;
+    the record takes the record rows the job hands back (judged, and unjudged: an entry not above another of its key
+    raises no floor).
 
-    def __init__(self, start: Mapping[tuple[str, int], tuple[int, int]]) -> None:
-        empty = HeldDeltaRows(_KEY, _TEXTS, _TYPES, record=True).recorded()
-        self.start = (dict(start), empty)
+    :param start: the copy's rows at the start
+    :param files: by write id, each file's (delta-file root, name under it)
+    """
+
+    def __init__(self, start: Mapping[tuple[str, int], tuple[int, int]], files: Mapping[str, tuple[Path, str]]) -> None:
+        self.start = (dict(start), _RECORD.schema.empty_table())
+        self.files = files
+        # by write id, the keys its pass takes and the pass's epoch plan, worked out once
+        self.passes: dict[str, tuple[list[tuple[str, int]], Any]] = {}
+
+    def _pass(self, file: DeltaTable) -> tuple[list[tuple[str, int]], Any]:
+        """the keys a file's pass takes, as its record names them (every key under a prefix it clears, else each key
+        it holds a row or delete marker of), and the pass's one epoch plan: every one of them heard at it."""
+        if file.write not in self.passes:
+            if file.prefixes is not None and file.prefixes.num_rows:
+                keys = list(_KEYS)
+            else:
+                held = set(
+                    zip(file.rows.column("state").to_pylist(), file.rows.column("geo_id").to_pylist(), strict=True)
+                )
+                keys = [key for key in _KEYS if key in held]
+            pairs = pa.table({"__epoch": ["a:1"] * len(keys), "__at": pa.array(range(len(keys)), pa.int64())})
+            self.passes[file.write] = (keys, as_the_pool(epoch_plan_job, ipc_bytes(pairs), len(keys)))
+        return self.passes[file.write]
 
     @staticmethod
     def key(state: tuple[Any, Any]) -> tuple[Any, ...]:
         rows, entries = state
-        # a set: an entry's key columns past its width are null, so entries do not sort
+        # a set: an entry's key columns past its depth are filled, never sorted on
         return (tuple(sorted(rows.items())), frozenset(tuple(entry.values()) for entry in entries.to_pylist()))
 
-    @staticmethod
-    def step(state: tuple[Any, Any], file: DeltaTable) -> tuple[Any, Any]:
+    def step(self, state: tuple[Any, Any], file: DeltaTable) -> tuple[Any, Any]:
         rows, entries = state
-        held = HeldDeltaRows(_KEY, _TEXTS, _TYPES, record=True)
-        held.hold(_held_of(rows))
-        if entries.num_rows:
-            record = record_rows(
-                _RECORD, entries.select([*_KEY, PREFIX_WIDTH]), entries[RECORD_STAMP], entries[RECORD_COPY_ONLY]
+        root, name = self.files[file.write]
+        keys, plan = self._pass(file)
+        texts = pa.table({"state": [state for state, _ in keys], "geo_id": [str(geo) for _, geo in keys]})
+        wait, after, *_, kept, unjudged = merged_answer(
+            as_the_pool(
+                merged_job,
+                _TABLE,
+                _KEY,
+                frozenset(),
+                ipc_bytes(texts),
+                ipc_bytes(_held_of({key: rows[key] for key in keys if key in rows})),
+                plan,
+                (("a:1", name),),
+                (),
+                str(root),
+                b"",
+                _RECORD.plain(),
+                ipc_bytes(entries) if entries.num_rows else b"",
             )
-            held.seed(record_floors(_RECORD, _KEY_TABLE, record))
-        held.apply(file, _ALL)
-        kept = held.recorded()
-        return _rows_of(held), pa.concat_tables([entries, kept]) if kept.num_rows else entries
+        )
+        assert wait is None, wait
+        # the pass's keys take the job's rows; every other key keeps the copy's
+        held = {key: row for key, row in rows.items() if key not in keys}
+        held.update({(row["state"], row["geo_id"]): (row["votes"], row[EPOCH_COLUMN]) for row in after.to_pylist()})
+        new = [page for page in (kept, unjudged) if page is not None and page.num_rows]
+        return held, pa.concat_tables([entries, *new]) if new else entries
 
     @staticmethod
     def rows(state: tuple[Any, Any]) -> dict[tuple[str, int], tuple[int, int]]:
@@ -454,6 +499,12 @@ _STARTS: dict[str, dict[tuple[str, int], tuple[int, int]]] = {
 }
 
 
+def _on_volume(root: Path, file: DeltaTable) -> tuple[Path, str]:
+    """where a file read from ``root`` lies: the root, and its name under it as an epoch record names it."""
+    (path,) = (root / _TABLE).glob(f"{file.write}.*")
+    return root, path.relative_to(root).as_posix()
+
+
 async def _harness(root: Path) -> dict[tuple[str, bool], tuple[int, list[Any]]]:
     """run every point, start, mode and order for both variants; answer (mode, rule) -> (orders run, orders wrong,
     each with its point and start)."""
@@ -469,7 +520,11 @@ async def _harness(root: Path) -> dict[tuple[str, bool], tuple[int, list[Any]]]:
             for start_name, start in _STARTS.items():
                 files = {name: file for name, file in ordinary.items() if start_name == "empty" or name != "earlier"}
                 files["rebuilt"] = rebuilt
-                for mode_name, mode in (("one_pass", _OnePass(start)), ("pass_a_file", _PassAFile(start))):
+                on_volume = {
+                    file.write: _on_volume(root / point / "variants" if name == "rebuilt" else root / "ordinary", file)
+                    for name, file in files.items()
+                }
+                for mode_name, mode in (("one_pass", _OnePass(start)), ("pass_a_file", _PassAFile(start, on_volume))):
                     # tens of thousands of orders a mode: seconds of CPU, walked off the loop (the stall limit)
                     count, wrong = await asyncio.to_thread(_orders, mode, files)
                     before = results.get((mode_name, rule), (0, []))

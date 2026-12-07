@@ -53,18 +53,13 @@ except ImportError:  # NOSILENT: the snapshot extra is optional; a copy follower
 __all__ = [
     "RECORD_BUCKET",
     "RECORD_DEPTH",
-    "PlainRecord",
     "RecordSpec",
     "record_above",
     "record_fill",
-    "record_floors",
     "record_probes",
     "record_rows",
-    "AsIsRoutes",
     "as_is_answer",
     "as_is_job",
-    "as_is_routed_of",
-    "row_epoch_range",
     "HEARD_INLINE_TEXT_KEYS",
     "heard_scope_counts",
     "heard_split",
@@ -1147,7 +1142,7 @@ def _merged_of(
 
     **The record read for the pass** (``recorded``, 2026-12-05): the record's entries reaching the pass's keys, read by
     key by the follower before the job (``shared_copy.record_version_entries``), seed each key's floor (the newest
-    stamp of an entry reaching it, :func:`record_floors`), so a later file's upsert below a delete or clear an earlier
+    stamp of an entry reaching it, :func:`_record_floors`), so a later file's upsert below a delete or clear an earlier
     pass applied is turned away as one below this pass's own. And a record row this pass would hand back that is not
     above the entry the record already holds for its depth and key is left out (:func:`_above_recorded`): the apply
     replaces a record row by its key, so a later change's lower stamp would otherwise replace a higher one in its
@@ -1221,7 +1216,7 @@ def _merged_of(
     rows.hold(held)
     entries = recorded if record is not None and recorded is not None and recorded.num_rows else None
     if record is not None and entries is not None:
-        rows.seed(record_floors(record, keys, entries))
+        rows.seed(_record_floors(record, keys, entries))
     # function-local: by file, the keys its changes were applied to (a commit of several records names one file: its
     # changes of a key are applied once, at its first record)
     applied: dict[str, Any] = {}
@@ -1289,14 +1284,14 @@ def _merged_of(
     )
 
 
-#: the range rule's per-key marks (:func:`as_is_routed_of`): no earlier epoch names the key; an earlier epoch naming
+#: the range rule's per-key marks (:func:`_as_is_routed_of`): no earlier epoch names the key; an earlier epoch naming
 #: it says no range and none could be worked out, so no file's stamps are above it
 _NOT_NAMED: Final = -1
 _UNSTAMPED: Final = (1 << 63) - 1
 
 
-class AsIsRoutes(NamedTuple):
-    """how the range rule routed a pass's whole files (:func:`as_is_routed_of`), counted a file: plain ints, so the
+class _AsIsRoutes(NamedTuple):
+    """how the range rule routed a pass's whole files (:func:`_as_is_routed_of`), counted a file: plain ints, so the
     worker's answer carries them.
 
     :ivar out_of_order: whole files sent to the merge because an earlier epoch of the pass naming one of their keys
@@ -1311,7 +1306,7 @@ class AsIsRoutes(NamedTuple):
     unstamped: int = 0
 
 
-def row_epoch_range(delta: DeltaTable) -> tuple[int, int] | None:
+def _row_epoch_range(delta: DeltaTable) -> tuple[int, int] | None:
     """the range of row stamps a delta file's rows hold, worked out from the file itself: the lowest and highest of
     its rows' ``epoch`` column. None when any row carries no stamp, or the file has no rows or no such column: its
     rows' order against another commit's is then unknown. Its clears are not in it (:func:`_clears_high`).
@@ -1340,7 +1335,7 @@ def _clears_high(delta: DeltaTable) -> int | None:
     """the highest stamp of a delta file's clears: :data:`_NOT_NAMED` for a file clearing nothing, None when any clear
     carries no stamp (an older writer's, or a rebuilt load's reach prefix).
 
-    Why apart from :func:`row_epoch_range` (2026-12-05): a file's own clears apply before its rows in its own commit,
+    Why apart from :func:`_row_epoch_range` (2026-12-05): a file's own clears apply before its rows in its own commit,
     so only its rows' lowest stamp orders it after an earlier commit, and a file whose rows carry stamps keeps the
     quick route whatever its clears say (owner's ruling: the careful route is for a file with no stamps at all). As the
     earlier commit its clears count: one at C hides every later file's row below C, as L3's marker does.
@@ -1367,17 +1362,17 @@ def as_is_of(
     named: Sequence[tuple[str, str]],
     root: str | None,
 ) -> tuple[Any, tuple[tuple[str, tuple[int, int, int, int, int, bytes] | None, int], ...]]:
-    """:func:`as_is_routed_of` with the range rule off: today's route for every caller.
+    """:func:`_as_is_routed_of` with the range rule off: today's route for every caller.
 
     :return: per key, whether a file applied as it is holds it; each such file (its name, as it was verified, its
         rows), in epoch order
     :rtype: tuple[numpy.ndarray, tuple[tuple[str, tuple | None, int], ...]]
     """
-    flags, found, _ = as_is_routed_of(table, key, instants, columns, keys, plan, named, root)
+    flags, found, _ = _as_is_routed_of(table, key, instants, columns, keys, plan, named, root)
     return flags, found
 
 
-def as_is_routed_of(
+def _as_is_routed_of(
     table: str,
     key: Sequence[str],
     instants: Collection[str],
@@ -1389,7 +1384,7 @@ def as_is_routed_of(
     *,
     ranges: Sequence[tuple[str, int | None, int | None]] = (),
     keep_newer: bool = False,
-) -> tuple[Any, tuple[tuple[str, tuple[int, int, int, int, int, bytes] | None, int], ...], AsIsRoutes]:
+) -> tuple[Any, tuple[tuple[str, tuple[int, int, int, int, int, bytes] | None, int], ...], _AsIsRoutes]:
     """the epochs' files a pass applies as they are, and the keys they hold: a file whose rows are whole
     (``DeltaTable.whole_rows``: in key order each key once, no delete marker, every row's write set every column) and
     every one of whose keys this pass takes with its epoch the key's last. Each such key's row after the change is the
@@ -1410,7 +1405,7 @@ def as_is_routed_of(
     the row epoch held, a whole file is applied as it is only when, for every one of its keys an earlier epoch of the
     pass names, that epoch's highest stamp is at or below the file's lowest; otherwise it goes to the merge, which
     compares row epochs, counted ``out_of_order``. Each epoch's range is its record's (``ranges``: ``s_min`` and
-    ``s_max``); a record that says no range has it worked out from the file's own rows (:func:`row_epoch_range`, the
+    ``s_max``); a record that says no range has it worked out from the file's own rows (:func:`_row_epoch_range`, the
     file read here anyway), and a file whose rows carry no stamp goes to the merge, counted ``unstamped``. Equal
     stamps apply, as the held compare does. The held row is not compared here: the apply worker's compare does that
     (``SharedCopyBackend.apply(keep_newer=...)``, order 1). Off, a copy holding the row epoch applies nothing as it is
@@ -1439,13 +1434,13 @@ def as_is_routed_of(
     :ptype keep_newer: bool
     :return: per key, whether a file applied as it is holds it; each such file (its name, as it was verified, its
         rows), in epoch order; how the range rule routed the files
-    :rtype: tuple[numpy.ndarray, tuple[tuple[str, tuple | None, int], ...], AsIsRoutes]
+    :rtype: tuple[numpy.ndarray, tuple[tuple[str, tuple | None, int], ...], _AsIsRoutes]
     """
     order, positions, bounds, no_epoch = plan
     count = keys.num_rows
     flags = np.zeros(count, dtype=bool)
     if root is None or not count:
-        return flags, (), AsIsRoutes()
+        return flags, (), _AsIsRoutes()
     ranged = keep_newer and EPOCH_COLUMN in columns
     if EPOCH_COLUMN in columns and not ranged:
         # Why (2026-12-05): a copy holding the row epoch keeps the newer row by it (the owner's ruling of 2026-12-04,
@@ -1454,7 +1449,7 @@ def as_is_routed_of(
         # the file row with the held row it already reads by key. A copy holding no epoch keeps the file order, so
         # applying a whole file as it is stays exact there. The range rule (keep_newer) lifts this for the files it
         # proves in order, once the follower wires it with the apply's compare (fast-path order 3)
-        return flags, (), AsIsRoutes()
+        return flags, (), _AsIsRoutes()
     files_of = dict(named)
     # function-local and read-only: how many epochs name each file (a commit of several records names one file: its
     # changes are applied once, by the merge)
@@ -1490,7 +1485,7 @@ def as_is_routed_of(
                 delta = None
         if delta is not None:
             if ranged and bracket is None:
-                bracket = row_epoch_range(delta)
+                bracket = _row_epoch_range(delta)
                 worked_out += bracket is not None
                 clears = _clears_high(delta)
                 # unknown when a clear or a row carries no stamp, or the file stamps nothing at all
@@ -1517,7 +1512,7 @@ def as_is_routed_of(
         if earlier is not None:
             run = positions[int(bounds[at]) : int(bounds[at + 1])]
             earlier[run] = np.maximum(earlier[run], _UNSTAMPED if high is None else high)
-    return flags, tuple(found), AsIsRoutes(out_of_order, worked_out, unstamped)
+    return flags, tuple(found), _AsIsRoutes(out_of_order, worked_out, unstamped)
 
 
 def as_is_job(
@@ -1532,13 +1527,13 @@ def as_is_job(
     ranges: tuple[tuple[str, int | None, int | None], ...] = (),
     keep_newer: bool = False,
 ) -> tuple[bytes, tuple[tuple[str, tuple[int, int, int, int, int, bytes] | None, int], ...], tuple[int, int, int]]:
-    """:func:`as_is_routed_of`: the worker's job (the files read and checked here, off the volume).
+    """:func:`_as_is_routed_of`: the worker's job (the files read and checked here, off the volume).
 
-    :return: the keys' flags, bool bytes; the files applied as they are; the routes (:class:`AsIsRoutes`) as plain ints
+    :return: the keys' flags, bool bytes; the files applied as they are; the routes (:class:`_AsIsRoutes`) as plain ints
     :rtype: tuple[bytes, tuple[tuple[str, tuple | None, int], ...], tuple[int, int, int]]
     """
     _one_cpu()
-    flags, found, routes = as_is_routed_of(
+    flags, found, routes = _as_is_routed_of(
         table,
         key,
         instants,
@@ -1557,10 +1552,10 @@ def as_is_answer(
     answer: tuple[
         bytes, tuple[tuple[str, tuple[int, int, int, int, int, bytes] | None, int], ...], tuple[int, int, int]
     ],
-) -> tuple[Any, tuple[tuple[str, tuple[int, int, int, int, int, bytes] | None, int], ...], AsIsRoutes]:
+) -> tuple[Any, tuple[tuple[str, tuple[int, int, int, int, int, bytes] | None, int], ...], _AsIsRoutes]:
     """:func:`as_is_job`'s answer read back: the keys' flags as numpy, the files, and the routes."""
     flags, found, routes = answer
-    return _unflags(flags), found, AsIsRoutes(*routes)
+    return _unflags(flags), found, _AsIsRoutes(*routes)
 
 
 def merged_job(
@@ -1574,7 +1569,7 @@ def merged_job(
     whys: tuple[tuple[str, str], ...],
     root: str | None,
     excluded: bytes = b"",
-    record: PlainRecord | None = None,
+    record: _PlainRecord | None = None,
     recorded: bytes = b"",
 ) -> tuple[
     tuple[str, str, str, str] | None,
@@ -1612,7 +1607,7 @@ def merged_job(
     :ptype excluded: bytes
     :param record: the table's record of recent deletes, plain (:meth:`RecordSpec.plain`: a worker process is handed
         plain data alone); None keeps none
-    :ptype record: PlainRecord | None
+    :ptype record: _PlainRecord | None
     :param recorded: the record's entries reaching the pass's keys (``shared_copy.record_version_entries``), IPC;
         empty for none
     :ptype recorded: bytes
@@ -2294,7 +2289,7 @@ def record_fill(table: str, typed: pa.Field) -> pa.Scalar:
 #: a :class:`RecordSpec` as it crosses into a worker process (:meth:`RecordSpec.plain`): the table, the record table,
 #: the record's columns as an Arrow IPC schema, the key, the instant key columns, the one-spelling key columns and
 #: their SQL types. Plain data (``process_workers.require_plain``)
-PlainRecord = tuple[str, str, bytes, tuple[str, ...], frozenset[str], tuple[tuple[str, str], ...]]
+_PlainRecord = tuple[str, str, bytes, tuple[str, ...], frozenset[str], tuple[tuple[str, str], ...]]
 
 
 @dataclass(frozen=True, slots=True)
@@ -2319,7 +2314,7 @@ class RecordSpec:
     instants: frozenset[str] = frozenset()
     canonical: tuple[tuple[str, str], ...] = ()
 
-    def plain(self) -> PlainRecord:
+    def plain(self) -> _PlainRecord:
         """the spec as plain data, for a worker process's job (:meth:`of_plain` rebuilds it there).
 
         Why (2026-12-05): a worker process is handed plain data alone (``ProcessWorkers`` refuses anything else), and
@@ -2328,7 +2323,7 @@ class RecordSpec:
         frozensets it already is.
 
         :return: the spec, plain
-        :rtype: PlainRecord
+        :rtype: _PlainRecord
         """
         return (
             self.table,
@@ -2340,11 +2335,11 @@ class RecordSpec:
         )
 
     @classmethod
-    def of_plain(cls, plain: PlainRecord) -> RecordSpec:
+    def of_plain(cls, plain: _PlainRecord) -> RecordSpec:
         """the spec :meth:`plain` gave, rebuilt in the worker.
 
         :param plain: the spec as it crossed
-        :ptype plain: PlainRecord
+        :ptype plain: _PlainRecord
         :return: the spec
         :rtype: RecordSpec
         """
@@ -2548,10 +2543,10 @@ def record_probes(
     return pa.Table.from_arrays([bucket, *probes.columns], names=names).cast(probe_schema)
 
 
-#: a record entry's floor beside its keys while floors are worked out (:func:`record_floors`): never a key column, as a
+#: a record entry's floor beside its keys while floors are worked out (:func:`_record_floors`): never a key column, as a
 #: table's key column never takes the record's reserved prefix
 _RECORD_BAR: Final = "_3tears_bar"
-#: the pass key's position beside its key columns while floors are worked out (:func:`record_floors`)
+#: the pass key's position beside its key columns while floors are worked out (:func:`_record_floors`)
 _RECORD_AT: Final = "_3tears_at"
 
 
@@ -2564,7 +2559,7 @@ def _record_bars(entries: pa.Table) -> pa.Array:
     return bars
 
 
-def record_floors(spec: RecordSpec, keys: pa.Table, entries: pa.Table) -> Any:
+def _record_floors(spec: RecordSpec, keys: pa.Table, entries: pa.Table) -> Any:
     """each of a pass's keys' floor from the record's entries reaching it (``HeldDeltaRows.seed``): the newest bar
     (:func:`_record_bars`) of its own delete, of a clear of one of its leading parts, and of a reset; ``NO_FLOOR`` for a
     key none reaches. Matched by the record's own key columns, the pass's keys cast and respelled as the record holds

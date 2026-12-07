@@ -86,8 +86,8 @@ Only a pass handing back such a clear asks for that lookup; its rows are counted
 Not yet: a pass applied wholly as it is skips the merge and so neither reads nor writes the record (only a copy whose
 rows hold no row epoch applies files as they are).
 
-**Added:** `HeldDeltaRows.seed`, `NO_FLOOR` in `threetears.core.collections.delta_files`; `record_probes` and
-`record_floors` in `threetears.core.collections.copy_key_work`; `record_version_entries` in
+**Added:** `HeldDeltaRows.seed`, `NO_FLOOR` in `threetears.core.collections.delta_files`; `record_probes` in
+`threetears.core.collections.copy_key_work`; `record_version_entries` in
 `threetears.core.collections.shared_copy`; `CopyQueries.record_entries`; `CopyReads.record_of_keys` and
 `QueriedReads.record_of_keys`; `KeyedCounts.probes`; `record_above` in `threetears.core.collections.copy_key_work`;
 `record_version_above` in `threetears.core.collections.shared_copy`; `CopyQueries.record_above`;
@@ -125,7 +125,7 @@ The merge reads the record (the entry above), so a late upsert of a key whose de
 
 **Added:** `SharedCopyBackend.records`, `SharedCopyBackend.record_spec`, `SharedCopyStages.record_spec`,
 `SharedCopyStages.stage_record`, `HeldDeltaRows(record=)` and `HeldDeltaRows.recorded`, `RecordSpec` (with
-`RecordSpec.plain` and `RecordSpec.of_plain`), `PlainRecord` and `record_rows` in
+`RecordSpec.plain` and `RecordSpec.of_plain`), `record_rows` in
 `threetears.core.collections.copy_key_work`, `HIDDEN_PREFIXES` in `threetears.core.collections.shared_copy`.
 
 **Changed:** `copy_key_work.merged_job` takes a `record` spec as plain data (`RecordSpec.plain`: its schema as Arrow IPC
@@ -181,7 +181,7 @@ before as well; one needless prefix read per drop per confirm is gone.
 
 ### core: the copy's as-it-is check can order whole files by their range of row stamps (switch, no caller yet)
 
-`copy_key_work.as_is_routed_of(..., ranges=..., keep_newer=True)`: for a copy holding `epoch`, a whole file is applied
+`copy_key_work.as_is_job(..., ranges, keep_newer=True)`: for a copy holding `epoch`, a whole file is applied
 as it is only when, for every one of its keys an earlier epoch of the pass names, that epoch's highest row stamp is at
 or below the file's lowest; otherwise it goes to the merge, which compares row epochs (counted `out_of_order`). Each
 epoch's range is its record's or list entry's (`s_min`, `s_max`). A record that says no range (every writer before
@@ -196,9 +196,9 @@ the log's records, and from the list entries a catch-up from the durable list ap
 follower wiring that turns it on with the apply's compare is the fast path's order 3, after the catch-up speed is
 measured on a quiet machine.
 
-**Added:** `copy_key_work.as_is_routed_of`, `AsIsRoutes`, `row_epoch_range`; `as_is_job` takes `ranges` and
-`keep_newer` and answers the routes; `ListCatchUp.ranges`; `DeltaFileRecord.s_min` and `s_max` (filled from the log's
-records and from list entries).
+**Added:** `as_is_job` takes `ranges` and `keep_newer` and answers the routes (`as_is_answer` reads them back as
+`out_of_order`, `worked_out`, `unstamped`); `ListCatchUp.ranges`; `DeltaFileRecord.s_min` and `s_max` (filled from the
+log's records and from list entries).
 
 ### core: the shared copy's apply can keep the newer row (flag, no caller yet)
 
@@ -317,8 +317,7 @@ stamps from this release's later entry ("readers keep the newer row against stam
 - New schema metadata `threetears.delta.stamped = b"1"`: every marker and prefix in the file is stamped. Absent on every
   older file, on a file the writer recreated or confirmed from L3, on an operator's `TRUNCATE` reset, and on any table
   that is not versioned. Readers fall back to the file's order for those, for good.
-- New readers beside `file_prefixes`: `file_prefix_epochs(schema)` (an int64 array, or None for an unstamped file) and
-  `file_stamped(metadata)`.
+- New reader beside `file_prefixes`: `file_prefix_epochs(schema)` (an int64 array, or None for an unstamped file).
 - Cost: no L3 statement added. No byte a row; 38 bytes a prefix and about 230 a file (an Arrow IPC file writes its
   schema metadata twice), measured in `test_delta_file_stamps`.
 

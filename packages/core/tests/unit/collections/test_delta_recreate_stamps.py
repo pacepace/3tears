@@ -39,7 +39,6 @@ from threetears.core.collections.delta_files import (  # noqa: E402
     HeldDeltaRows,
     TableDelta,
     file_prefix_epochs,
-    file_stamped,
     read_delta_key_rows,
     read_delta_table,
     read_volume_file,
@@ -204,7 +203,7 @@ def _original(root: Path, rows: Sequence[dict[str, Any]], *, reset: int | None =
         delta.deletes([key], epoch=epoch)
     name = write_delta_file(root, delta, "commit")
     table = read_volume_file(root / name)
-    assert file_stamped(table.schema.metadata), "the original is stamped, as its writer saves it"
+    assert file_prefix_epochs(table.schema) is not None, "the original is stamped, as its writer saves it"
     return name
 
 
@@ -254,7 +253,7 @@ async def test_a_rebuilt_keyed_file_is_stamped_and_equals_the_original_in_rows_e
     assert await _recreator(l3, log, tmp_path).recreate(_TABLE, name, token) == "recreated"
 
     table = read_volume_file(tmp_path / name)
-    assert file_stamped(table.schema.metadata), "every row carries its epoch and nothing else needs one"
+    assert file_prefix_epochs(table.schema) is not None, "every row carries its epoch and nothing else needs one"
     assert _contents(tmp_path / name) == before
     assert before == ([("VA", 1, 11, _S_MIN + 1, False), ("VA", 2, 12, _S_MIN + 2, False)], [])
     assert read_delta_key_rows(tmp_path / name, state_column="state").recreated, "still marked recreated"
@@ -296,7 +295,7 @@ async def test_a_rebuilt_resets_clear_carries_the_reset_markers_stamp_read_as_on
     after = _contents(tmp_path / name)
     assert after[1] == [reset] and after[1] != [_S_MIN], "the reset marker's stamp, never the transaction's lowest"
     assert after == before
-    assert file_stamped(read_volume_file(tmp_path / name).schema.metadata)
+    assert file_prefix_epochs(read_volume_file(tmp_path / name).schema) is not None
     assert [rows for _, rows in l3.marker_reads()] == [1], l3.marker_reads()
 
 
@@ -347,7 +346,7 @@ async def test_a_rebuilt_file_with_a_delete_marker_stays_unstamped(tmp_path: Pat
     assert await _recreator(l3, log, tmp_path).recreate(_TABLE, name, token) == "recreated"
 
     table = read_volume_file(tmp_path / name)
-    assert not file_stamped(table.schema.metadata)
+    assert file_prefix_epochs(table.schema) is None
     assert file_prefix_epochs(table.schema) is None
     assert _contents(tmp_path / name)[0] == [("VA", 1, 11, _S_MIN + 1, False), ("VA", 3, None, None, True)]
 
@@ -362,7 +361,7 @@ async def test_a_rebuilt_reset_whose_marker_is_gone_from_l3_stays_unstamped(tmp_
     assert await _recreator(l3, log, tmp_path).recreate(_TABLE, name, token) == "recreated"
 
     table = read_volume_file(tmp_path / name)
-    assert not file_stamped(table.schema.metadata)
+    assert file_prefix_epochs(table.schema) is None
     assert read_delta_key_rows(tmp_path / name, state_column="state").prefixes.num_rows == 1, "the clear stays"
     assert [rows for _, rows in l3.marker_reads()] == [0]
 
@@ -377,7 +376,7 @@ async def test_a_rebuilt_reset_with_two_markers_in_its_bracket_stays_unstamped(t
 
     assert await _recreator(l3, log, tmp_path).recreate(_TABLE, name, token) == "recreated"
 
-    assert not file_stamped(read_volume_file(tmp_path / name).schema.metadata)
+    assert file_prefix_epochs(read_volume_file(tmp_path / name).schema) is None
     assert len(l3.marker_reads()) == 1
 
 
@@ -397,7 +396,7 @@ async def test_a_failed_loads_rebuilt_file_clearing_its_prefix_stays_unstamped(t
     assert await _recreator(l3, log, tmp_path).recreate(_TABLE, name, token) == "recreated"
 
     table = read_volume_file(tmp_path / name)
-    assert not file_stamped(table.schema.metadata)
+    assert file_prefix_epochs(table.schema) is None
     assert _contents(tmp_path / name)[0] == [("IL", 100, 1, _S_MIN + 1, False)]
 
 
@@ -437,7 +436,7 @@ def _load_commit(
         delta.copy_clears(dropped)
         delta.stamp_copy_clears(s_max)
     name = write_delta_file(root, delta, "load")
-    assert file_stamped(read_volume_file(root / name).schema.metadata), "the original is stamped"
+    assert file_prefix_epochs(read_volume_file(root / name).schema) is not None, "the original is stamped"
     token = log.record(
         whole_table=True,
         prefixes=[{"state": "IL"}],
@@ -463,7 +462,7 @@ async def test_a_rebuilt_load_file_carries_its_run_markers_stamp_read_as_one_row
     after = _contents(tmp_path / name)
     assert after == before, (after, before)
     assert after[1] == [stamp]
-    assert file_stamped(read_volume_file(tmp_path / name).schema.metadata)
+    assert file_prefix_epochs(read_volume_file(tmp_path / name).schema) is not None
     assert [rows for _, rows in l3.marker_reads()] == [1], l3.marker_reads()
 
 
@@ -500,7 +499,7 @@ async def test_a_rebuilt_load_file_with_a_copy_only_drop_carries_both_stamps_as_
 
     assert before[1] == [stamp, s_max]
     assert _contents(tmp_path / name) == before
-    assert file_stamped(read_volume_file(tmp_path / name).schema.metadata)
+    assert file_prefix_epochs(read_volume_file(tmp_path / name).schema) is not None
 
 
 async def test_a_rebuilt_run_delete_of_two_prefixes_reads_both_markers_in_one_statement(tmp_path: Path) -> None:
@@ -526,7 +525,7 @@ async def test_a_rebuilt_run_delete_of_two_prefixes_reads_both_markers_in_one_st
 
     assert before == ([], [stamp, stamp])
     assert _contents(tmp_path / name) == before
-    assert file_stamped(read_volume_file(tmp_path / name).schema.metadata)
+    assert file_prefix_epochs(read_volume_file(tmp_path / name).schema) is not None
     assert [rows for _, rows in l3.marker_reads()] == [2], l3.marker_reads()
 
 
@@ -544,7 +543,7 @@ async def test_a_rebuilt_load_file_without_exactly_one_marker_in_its_bracket_sta
     assert await _recreator(l3, log, tmp_path).recreate(_TABLE, name, token) == "recreated"
 
     table = read_volume_file(tmp_path / name)
-    assert not file_stamped(table.schema.metadata)
+    assert file_prefix_epochs(table.schema) is None
     assert file_prefix_epochs(table.schema) is None
     assert read_delta_key_rows(tmp_path / name, state_column="state").prefixes.num_rows == 1, "the clear stays"
     assert len(l3.marker_reads()) == 1, l3.marker_reads()
@@ -579,6 +578,6 @@ async def test_a_failed_loads_file_clearing_its_prefix_is_stamped_when_its_marke
     assert await _recreator(l3, log, tmp_path).recreate(_TABLE, name, token) == "recreated"
 
     table = read_volume_file(tmp_path / name)
-    assert file_stamped(table.schema.metadata)
+    assert file_prefix_epochs(table.schema) is not None
     assert _contents(tmp_path / name) == ([("IL", 100, 1, stamp + 1, False)], [stamp])
     assert [rows for _, rows in l3.marker_reads()] == [1], l3.marker_reads()
