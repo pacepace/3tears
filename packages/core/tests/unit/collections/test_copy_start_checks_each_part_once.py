@@ -40,6 +40,7 @@ from threetears.core.collections.volume_fulls import (  # noqa: E402
     take_segment,
     write_full_part,
 )
+from packages.core.tests.copy_workers_support import as_the_pool  # noqa: E402
 
 _KEY = ("state", "run_id", "geo_id")
 _RUNS = 6
@@ -131,7 +132,7 @@ def test_a_start_hashes_each_part_once_and_reverifies_a_part_replaced_between_st
     part = write_full_part(tmp_path, _TABLE.name, "state:AK", _rows("AK", "1"), "inc:1", key=_KEY)
     path = tmp_path / part.file
     hashed = _hashes(monkeypatch)
-    plain, runs = part_runs_job(str(path), part.rows, _KEY, "run_id", "at")
+    plain, runs = as_the_pool(part_runs_job, str(path), part.rows, _KEY, "run_id", "at")
     assert plain is not None and runs is not None
     checked = delta_files.CheckedFile.from_plain(plain)
     assert len(hashed) == 1, f"the plan's job hashes the part once, not {len(hashed)} times"
@@ -206,7 +207,7 @@ async def test_a_starts_plan_carries_each_parts_identity_to_every_step(
 
     async def part_runs(table: FollowedTable, part: FullPart, path: Path) -> tuple[Any, Any]:
         assert table.runs is not None
-        plain, found = part_runs_job(str(path), part.rows, tuple(table.key), *table.runs)
+        plain, found = as_the_pool(part_runs_job, str(path), part.rows, tuple(table.key), *table.runs)
         checked = None if plain is None else delta_files.CheckedFile.from_plain(plain)
         return checked, None if found is None else pa.ipc.open_stream(found).read_all()
 
@@ -237,7 +238,7 @@ async def test_a_starts_plan_carries_a_part_whose_inode_is_above_the_signed_rang
 
     async def part_runs(table: FollowedTable, part: FullPart, path: Path) -> tuple[Any, Any]:
         assert table.runs is not None
-        plain, found = part_runs_job(str(path), part.rows, tuple(table.key), *table.runs)
+        plain, found = as_the_pool(part_runs_job, str(path), part.rows, tuple(table.key), *table.runs)
         assert plain is not None and found is not None
         checked = dataclasses.replace(delta_files.CheckedFile.from_plain(plain), inode=high, device=high - 1)
         return checked, pa.ipc.open_stream(found).read_all()

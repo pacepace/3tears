@@ -92,17 +92,20 @@ from threetears.observe.metrics import counter, histogram
 from threetears.core.cache.duckdb import STAGE_PREFIX, StagedChange, WholeKind
 from threetears.core.collections.delta_files import (
     CHECKED_FILE_TYPE,
+    FULL_TABLE_METADATA,
     ORDERED_METADATA,
     CheckedFile,
     DeltaFileUnreadableError,
     delta_file_version,
     in_key_order,
     one_batch,
+    part_epochs_unknown,
     read_volume_file,
     write_volume_file,
 )
 from threetears.core.collections.generation import split_generation_token
 from threetears.core.collections.schema_backed import rail_arrow_types
+from threetears.core.ddl.row_epoch import EPOCH_COLUMN
 from threetears.core.keyed import InlineDuckDB, read_state_arrow, run_inline
 
 if TYPE_CHECKING:
@@ -239,7 +242,7 @@ STORE_LAYOUT: Final = "store-1"
 #: ``parts_adopted`` 0 for every table). The file stays the fold's: the fold, its fingerprint and older copies read it
 PIECES_LAYOUT: Final = "pieces-1"
 #: a part's schema metadata: its table, its state and the version it is current to
-_TABLE_METADATA: Final = b"threetears.full.table"
+_TABLE_METADATA: Final = FULL_TABLE_METADATA
 _SCOPE_METADATA: Final = b"threetears.full.scope"
 _VERSION_METADATA: Final = b"threetears.full.version"
 
@@ -1995,7 +1998,9 @@ class VolumeFulls:
         began = time.monotonic()
         outcome = "ok"
         try:
-            rows = read_full_part(self.root, part).select([column.name for column in table.columns])
+            # a copy holding the row epoch loads a full's as unknown (delta_files.part_epochs_unknown, 2026-12-05)
+            held = rail_arrow_types(table.columns)
+            rows = part_epochs_unknown(read_full_part(self.root, part), held.get(EPOCH_COLUMN)).select(list(held))
             if rows.num_rows != part.rows:
                 outcome = "rows_differ"
                 raise ValueError(f"part {part.file} holds {rows.num_rows} rows, its manifest says {part.rows}")

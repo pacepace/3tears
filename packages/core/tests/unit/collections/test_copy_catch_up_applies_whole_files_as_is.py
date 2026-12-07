@@ -12,7 +12,7 @@ budget``), for files that held new runs and whole replaced offices.
 from __future__ import annotations
 
 import asyncio
-from collections.abc import Iterator
+from collections.abc import Iterator, Sequence
 from pathlib import Path
 from typing import Any
 
@@ -22,8 +22,11 @@ pa = pytest.importorskip("pyarrow")
 pc = pytest.importorskip("pyarrow.compute")
 pytest.importorskip("duckdb")
 
+import numpy as np  # noqa: E402
+
 import threetears.core.collections.copy_follower as copy_follower  # noqa: E402
-from packages.core.tests.copy_workers_support import COPY_WORKERS  # noqa: E402
+import threetears.core.collections.copy_key_work as copy_key_work  # noqa: E402
+from packages.core.tests.copy_workers_support import COPY_WORKERS, as_the_pool  # noqa: E402
 from packages.core.tests.copy_start_world_support import (  # noqa: E402
     FIRST_RUN,
     FULL_VERSION,
@@ -44,7 +47,11 @@ from packages.core.tests.copy_start_world_support import (  # noqa: E402
 )
 from threetears.core.collections import CollectionRegistry  # noqa: E402
 from threetears.core.collections.copy_follower import CopyFollower, PartialStamp  # noqa: E402
-from threetears.core.collections.delta_files import TableDelta, write_delta_file  # noqa: E402
+from threetears.core.collections.delta_files import (  # noqa: E402
+    TableDelta,
+    read_delta_table_checked,
+    write_delta_file,
+)
 from threetears.core.collections.schema_backed import rail_arrow_types  # noqa: E402
 from threetears.core.collections.volume_fulls import (  # noqa: E402
     FullTable,
@@ -379,3 +386,324 @@ async def test_a_file_staged_by_name_that_leaves_the_volume_before_the_apply_is_
         for state, rows in by_state(version).items():
             assert rows.equals(old[state]) or rows.equals(new[state]), f"{state}: a new run served partly applied"
     assert seen[-1].equals(after), "the copy holds other rows than L3"
+
+
+def test_a_copy_holding_the_row_epoch_merges_every_whole_file_rather_than_apply_it_as_it_is(_volume: Path) -> None:
+    """Flips if a copy holding the row epoch applies a whole file as it is: that replaces each key's row whatever the
+    copy held, so a late record's older row (a lower row epoch) would land over the newer one unread. Such a copy
+    keeps the newer row by its epoch (the owner's ruling of 2026-12-04), which only the merge compares; a copy holding
+    no epoch still applies the same file as it is (2026-12-05)."""
+    types = {"state": pa.string(), "geo_id": pa.int64(), "votes": pa.int64(), "epoch": pa.int64()}
+    delta = TableDelta(name="results", types=types, key=("state", "geo_id"))
+    delta.rows([{"state": "VA", "geo_id": 1, "votes": 11, "epoch": 12}], list(types))
+    name = write_delta_file(_volume, delta, "w1")
+    keys = pa.table({"state": ["VA"], "geo_id": ["1"]})
+    plan = copy_key_work.epoch_plan_of(pa.table({"__epoch": ["inc:2"], "__at": pa.array([0], pa.int64())}), 1)
+
+    def as_is(columns: tuple[str, ...]) -> tuple[list[bool], int]:
+        flags, files = copy_key_work.as_is_of(
+            "results", ("state", "geo_id"), (), columns, keys, plan, [("inc:2", name)], str(_volume)
+        )
+        return flags.tolist(), len(files)
+
+    assert as_is(("state", "geo_id", "votes")) == ([True], 1), "the file is whole: a copy holding no epoch takes it"
+    assert as_is(tuple(types)) == ([False], 0), "a copy holding the row epoch applied a file as it is"
+
+
+# the pass-level range rule (fast-path order 2, ruled 2026-12-05): with the row epoch held and the rule switched on
+# (``keep_newer``), a whole file is applied as it is only when every earlier epoch of the pass naming one of its keys
+# stamped nothing above the file's lowest stamp; any other goes to the merge, which compares row epochs
+_ROW_TYPES = {"state": pa.string(), "geo_id": pa.int64(), "votes": pa.int64(), "epoch": pa.int64()}
+_ROW_KEY = ("state", "geo_id")
+
+
+def _rows_file(volume: Path, label: str, rows: Sequence[tuple[str, int, int, int | None]]) -> str:
+    """a whole-rows delta file of ``results`` (every column written, key order): each row (state, geo, votes, epoch)."""
+    delta = TableDelta(name="results", types=_ROW_TYPES, key=_ROW_KEY)
+    delta.rows(
+        [{"state": s, "geo_id": g, "votes": v, "epoch": e} for s, g, v, e in sorted(rows)],
+        list(_ROW_TYPES),
+    )
+    return write_delta_file(volume, delta, label)
+
+
+def _pass(heard: list[tuple[str, int]], count: int) -> Any:
+    """the epoch plan of a pass of ``count`` keys: each (epoch, key position) heard."""
+    pairs = pa.table({"__epoch": [epoch for epoch, _ in heard], "__at": pa.array([at for _, at in heard], pa.int64())})
+    return copy_key_work.epoch_plan_of(pairs, count)
+
+
+_TWO_KEYS = pa.table({"state": ["VA", "VA"], "geo_id": ["1", "2"]})
+#: key 1 heard at the earlier epoch and the later; key 2 at the later alone
+_HEARD = [("inc:2", 0), ("inc:3", 0), ("inc:3", 1)]
+
+
+def _routed(
+    volume: Path,
+    named: list[tuple[str, str]],
+    ranges: tuple[tuple[str, int | None, int | None], ...],
+    *,
+    keys: Any = _TWO_KEYS,
+    heard: list[tuple[str, int]] = _HEARD,
+    keep_newer: bool = True,
+    columns: tuple[str, ...] = tuple(_ROW_TYPES),
+) -> tuple[list[bool], list[str], Any]:
+    """the pass through the copy's as-is job (``copy_key_work.as_is_job``, the worker's, as the follower hands it), its
+    answer read back as the follower reads it (``as_is_answer``): per key the flag, the files applied as they are, and
+    the routes."""
+    pairs = pa.table({"__epoch": [epoch for epoch, _ in heard], "__at": pa.array([at for _, at in heard], pa.int64())})
+    flags, found, routes = copy_key_work.as_is_answer(
+        as_the_pool(
+            copy_key_work.as_is_job,
+            "results",
+            _ROW_KEY,
+            frozenset(),
+            columns,
+            copy_key_work.ipc_bytes(keys),
+            as_the_pool(copy_key_work.epoch_plan_job, copy_key_work.ipc_bytes(pairs), keys.num_rows),
+            tuple(named),
+            str(volume),
+            ranges,
+            keep_newer,
+        )
+    )
+    return flags.tolist(), [name for name, _, _ in found], routes
+
+
+def _merged(volume: Path, named: list[tuple[str, str]], flags: list[bool]) -> dict[tuple[str, int], tuple[int, int]]:
+    """the pass merged as the copy's worker merges it, the keys applied as they are left out: each key's (votes,
+    epoch). The copy held no row of either key."""
+    held = pa.schema(list(_ROW_TYPES.items())).empty_table()
+    pairs = pa.table(
+        {"__epoch": [epoch for epoch, _ in _HEARD], "__at": pa.array([at for _, at in _HEARD], pa.int64())}
+    )
+    wait, rows, _, _, _, _, _, _, _ = copy_key_work.merged_answer(
+        as_the_pool(
+            copy_key_work.merged_job,
+            "results",
+            _ROW_KEY,
+            frozenset(),
+            copy_key_work.ipc_bytes(_TWO_KEYS),
+            copy_key_work.ipc_bytes(held),
+            as_the_pool(copy_key_work.epoch_plan_job, copy_key_work.ipc_bytes(pairs), 2),
+            tuple(named),
+            (),
+            str(volume),
+            np.asarray(flags, dtype=bool).tobytes(),
+        )
+    )
+    assert wait is None, wait
+    return {(s, g): (v, e) for s, g, v, e in zip(*(rows.column(c).to_pylist() for c in _ROW_TYPES), strict=True)}
+
+
+@pytest.mark.parametrize("earlier", [10, 20], ids=["below", "equal"])
+def test_a_whole_file_above_every_earlier_epoch_of_its_keys_in_the_pass_is_applied_as_it_is(
+    _volume: Path, earlier: int
+) -> None:
+    """Flips if, with the row epoch held and the range rule on, a whole file whose lowest stamp is at or above the
+    highest stamp of every earlier epoch of the pass naming one of its keys is not applied as it is (counted neither
+    out of order nor unstamped), or if its range was worked out from its rows though its record said it."""
+    early = _rows_file(_volume, "early", [("VA", 1, 1, earlier)])
+    late = _rows_file(_volume, "late", [("VA", 1, 2, 20), ("VA", 2, 3, 21)])
+    named = [("inc:2", early), ("inc:3", late)]
+    flags, found, routes = _routed(_volume, named, (("inc:2", earlier, earlier), ("inc:3", 20, 21)))
+    assert (flags, found) == ([True, True], [late])
+    assert (routes.out_of_order, routes.worked_out, routes.unstamped) == (0, 0, 0), routes
+
+
+@pytest.mark.parametrize(
+    ("earlier", "later"),
+    [((50, 50), [("VA", 1, 4, 40), ("VA", 2, 5, 41)]), ((30, 45), [("VA", 1, 4, 50), ("VA", 2, 5, 41)])],
+    ids=["below", "overlapping"],
+)
+def test_a_whole_file_below_or_overlapping_an_earlier_epoch_of_its_keys_goes_to_the_merge_and_the_newer_row_stays(
+    _volume: Path, earlier: tuple[int, int], later: list[tuple[str, int, int, int]]
+) -> None:
+    """Flips if a whole file whose lowest stamp is below the highest stamp of an earlier epoch of the pass naming one
+    of its keys is applied as it is (its keys' earlier rows are then never applied, so an older row would land over
+    the newer one the earlier commit wrote), or is not counted out of order; or if the merge it goes to does not end
+    each key at its newest row."""
+    early = _rows_file(_volume, "early", [("VA", 1, 1, earlier[1])])
+    late = _rows_file(_volume, "late", later)
+    named = [("inc:2", early), ("inc:3", late)]
+    stamps = [epoch for *_, epoch in later]
+    flags, found, routes = _routed(_volume, named, (("inc:2", *earlier), ("inc:3", min(stamps), max(stamps))))
+    assert (flags, found) == ([False, False], []), "a file below an earlier commit's row was applied as it is"
+    assert (routes.out_of_order, routes.unstamped) == (1, 0), routes
+    newest = max([(earlier[1], 1), (later[0][3], later[0][2])])
+    assert _merged(_volume, named, flags) == {("VA", 1): (newest[1], newest[0]), ("VA", 2): (5, 41)}
+
+
+@pytest.mark.parametrize(
+    ("said", "earlier", "applied"),
+    [
+        ((None, None), 10, True),
+        ((None, None), 50, False),
+        ((15, None), 10, True),
+        ((15, None), 50, False),
+    ],
+    ids=["no-range-above", "no-range-below", "s_min-only-above", "s_min-only-below"],
+)
+def test_a_file_whose_record_says_no_range_has_it_worked_out_from_its_epoch_column(
+    _volume: Path, said: tuple[int | None, int | None], earlier: int, applied: bool
+) -> None:
+    """Flips if a file whose record does not say its range of row stamps (a writer from before ``s_max``: none, or
+    ``s_min`` alone) but whose rows carry their stamps does not have the range worked out as the lowest and highest
+    of its ``epoch`` column (counted ``worked_out``), or if the route then differs from a file whose record said that
+    range: as it is above every earlier epoch of its keys, the merge below one."""
+    early = _rows_file(_volume, "early", [("VA", 1, 1, earlier)])
+    late = _rows_file(_volume, "late", [("VA", 1, 2, 21), ("VA", 2, 3, 20)])
+    named = [("inc:2", early), ("inc:3", late)]
+    delta, _ = read_delta_table_checked(_volume / late, table="results")
+    column = delta.rows.column("epoch")
+    low, high = pc.min(column).as_py(), pc.max(column).as_py()
+    assert (low, high) == (20, 21)
+    # the range worked out is exactly (lowest, highest), seen through the route at each bound: after an earlier epoch
+    # stamped at its lowest the file goes as it is, after one a step above to the merge; as the earlier epoch itself, a
+    # later file starting at its highest goes as it is, one starting a step below to the merge
+    for top, taken in ((low, True), (low + 1, False)):
+        probe = _rows_file(_volume, f"probe-{top}", [("VA", 1, 1, top)])
+        assert (_routed(_volume, [("inc:2", probe), ("inc:3", late)], (("inc:2", top, top),))[1] == [late]) is taken
+    for start, taken in ((high, True), (high - 1, False)):
+        after = _rows_file(_volume, f"after-{start}", [("VA", 1, 9, start), ("VA", 2, 9, start + 1)])
+        routed = _routed(_volume, [("inc:2", late), ("inc:3", after)], (("inc:3", start, start + 1),))
+        assert (routed[1] == [after]) is taken, (start, routed)
+    flags, found, routes = _routed(_volume, named, (("inc:2", *said), ("inc:3", *said)))
+    assert (flags, found) == (([True, True], [late]) if applied else ([False, False], []))
+    assert (routes.worked_out, routes.out_of_order, routes.unstamped) == (2, 0 if applied else 1, 0), routes
+
+
+def test_a_file_whose_rows_carry_no_stamps_takes_the_careful_route(_volume: Path) -> None:
+    """Flips if, with the row epoch held and the range rule on, a whole file whose rows carry no stamp (its ``epoch``
+    all null) and whose record says no range is applied as it is (counted ``unstamped``), or if a whole file after an
+    earlier epoch of its keys that says no range and stamps nothing is: its rows' order against that commit's is
+    unknown, so both go to the merge."""
+    alone = _rows_file(_volume, "alone", [("VA", 1, 1, None), ("VA", 2, 2, None)])
+    flags, found, routes = _routed(_volume, [("inc:3", alone)], (), heard=[("inc:3", 0), ("inc:3", 1)])
+    assert (flags, found) == ([False, False], [])
+    assert (routes.unstamped, routes.out_of_order, routes.worked_out) == (1, 0, 0), routes
+    early = _rows_file(_volume, "early", [("VA", 1, 1, None)])
+    late = _rows_file(_volume, "late", [("VA", 1, 2, 20), ("VA", 2, 3, 21)])
+    flags, found, routes = _routed(_volume, [("inc:2", early), ("inc:3", late)], ())
+    assert (flags, found) == ([False, False], [])
+    assert (routes.out_of_order, routes.unstamped, routes.worked_out) == (1, 0, 1), routes
+
+
+def test_the_range_rule_is_off_unless_asked_and_a_copy_holding_no_epoch_never_meets_it(_volume: Path) -> None:
+    """Flips if the range rule applies a file as it is to a copy holding the row epoch when no caller switched it on
+    (the guard of 2026-12-05 stands until the follower wiring, fast-path order 3), or if it changes the route of a copy
+    holding no epoch, which keeps the file order."""
+    early = _rows_file(_volume, "early", [("VA", 1, 1, 50)])
+    late = _rows_file(_volume, "late", [("VA", 1, 2, 40), ("VA", 2, 3, 41)])
+    named = [("inc:2", early), ("inc:3", late)]
+    ranges = (("inc:2", 50, 50), ("inc:3", 40, 41))
+    assert _routed(_volume, named, ranges, keep_newer=False)[:2] == ([False, False], [])
+    flags, found = copy_key_work.as_is_of(
+        "results", _ROW_KEY, (), ("state", "geo_id", "votes"), _TWO_KEYS, _pass(_HEARD, 2), named, str(_volume)
+    )
+    assert (flags.tolist(), [name for name, _, _ in found]) == ([True, True], [late])
+    routed_flags, routed_found, routes = _routed(_volume, named, ranges, columns=("state", "geo_id", "votes"))
+    assert (routed_flags, len(routed_found), tuple(routes)) == ([True, True], 1, (0, 0, 0))
+
+
+def test_the_range_rule_adds_no_read_and_works_a_range_out_once_a_file_over_its_rows(
+    _volume: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Flips if the range rule reads a file more than today's as-it-is check does (one read a file a pass, none
+    added), or works a file's range out other than once, over its own rows' ``epoch`` column (a 5-row file: 5
+    values): the copy's table, however large, is never read for it."""
+    keys = pa.table({"state": ["VA"] * 5, "geo_id": [str(geo) for geo in range(5)]})
+    heard = [("inc:3", at) for at in range(5)]
+    late = _rows_file(_volume, "late", [("VA", geo, geo, 100 + geo) for geo in range(5)])
+    reads: list[str] = []
+    real_read = read_delta_table_checked
+
+    def counted_read(path: Path, **kwargs: Any) -> Any:
+        reads.append(path.name)
+        return real_read(path, **kwargs)
+
+    monkeypatch.setattr(copy_key_work, "read_delta_table_checked", counted_read)
+    # a range is worked out as one vectorised min and max over a file's epoch column: each such pass over a column is
+    # counted by its length, through the compute module the job calls it on
+    worked: list[int] = []
+
+    class _CountedCompute:
+        def __getattr__(self, name: str) -> Any:
+            return getattr(pc, name)
+
+        @staticmethod
+        def min_max(values: Any, *args: Any, **kwargs: Any) -> Any:
+            worked.append(len(values))
+            return pc.min_max(values, *args, **kwargs)
+
+    monkeypatch.setattr(copy_key_work, "pc", _CountedCompute())
+    today = copy_key_work.as_is_of(
+        "results", _ROW_KEY, (), ("state", "geo_id", "votes"), keys, _pass(heard, 5), [("inc:3", late)], str(_volume)
+    )
+    assert len(today[1]) == 1 and len(reads) == 1
+    reads.clear()
+    flags, found, routes = _routed(_volume, [("inc:3", late)], (), keys=keys, heard=heard)
+    assert flags == [True] * 5 and found == [late] and routes.worked_out == 1
+    assert reads == [Path(late).name], "the range rule read a file more than once"
+    assert worked == [5], worked
+
+
+async def test_the_follower_hands_the_as_is_check_each_records_range_and_leaves_the_rule_off(
+    _volume: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Flips if the copy's follower does not hand the as-it-is check each epoch's range of row stamps as its record
+    says it (``s_min``, ``s_max``; none for a record that says none), or switches the range rule on: no production
+    caller does until the follower wiring (fast-path order 3) and the speed measurement before it."""
+    night = await asyncio.to_thread(_Night, _volume)
+    night.new_runs()
+    said = {}
+    for (table, token), record in list(night.log.records.items()):
+        stamp = 1_000 + int(token.split(":")[1])
+        bracket = (stamp, stamp + 5) if token != "inc:2" else (stamp, None)
+        night.log.records[(table, token)] = record.model_copy(update={"s_min": bracket[0], "s_max": bracket[1]})
+        said[(table, token)] = bracket
+    calls: list[tuple[Any, ...]] = []
+    real_run = COPY_WORKERS.run
+
+    async def seen(job: Any, *args: Any, inline: bool = False) -> Any:
+        if job.__name__ == "as_is_job":
+            calls.append(args)
+        return await real_run(job, *args, inline=inline)
+
+    monkeypatch.setattr(COPY_WORKERS, "run", seen)
+    held, jobs, _ = await _caught_up(night)
+    assert held[LSF].equals(_sorted(night.truth[LSF], LSF))
+    assert calls, jobs
+    for args in calls:
+        table, named, ranges, keep_newer = args[0], args[6], args[8], args[9]
+        assert keep_newer is False, "a production caller switched the range rule on"
+        assert {epoch for epoch, _ in named} == {epoch for epoch, _, _ in ranges}
+        assert all(said[(table, epoch)] == (low, high) for epoch, low, high in ranges), (ranges, said)
+
+
+def test_a_whole_file_with_stamped_rows_and_unstamped_clears_orders_by_its_rows_and_holds_back_later_files(
+    _volume: Path,
+) -> None:
+    """Flips if a whole file whose rows carry their stamps but whose clears carry none (a load file rebuilt from L3,
+    its reach prefixes cleared unstamped) takes the careful route when it is the later file (only its rows' lowest
+    stamp orders it; its own clears come before its rows in its own commit), or if, as the earlier file, a later whole
+    file of its keys is applied as it is (a clear of unknown stamp could hide that file's rows, as L3's marker does)."""
+
+    def cleared_file(label: str, rows: list[tuple[str, int, int, int]]) -> str:
+        delta = TableDelta(name="results", types=_ROW_TYPES, key=_ROW_KEY)
+        delta.clears([{"state": "VA"}])
+        delta.rows([{"state": s, "geo_id": g, "votes": v, "epoch": e} for s, g, v, e in sorted(rows)], list(_ROW_TYPES))
+        return write_delta_file(_volume, delta, label)
+
+    early = _rows_file(_volume, "early", [("VA", 1, 1, 10)])
+    late = cleared_file("late", [("VA", 1, 2, 20), ("VA", 2, 3, 21)])
+    delta, _ = read_delta_table_checked(_volume / late, table="results")
+    assert delta.prefixes is not None and delta.prefixes.num_rows and delta.prefix_epochs is None
+    flags, found, routes = _routed(_volume, [("inc:2", early), ("inc:3", late)], ())
+    assert (flags, found) == ([True, True], [late]), routes
+    assert (routes.out_of_order, routes.unstamped) == (0, 0), routes
+    first = cleared_file("first", [("VA", 1, 1, 10)])
+    after = _rows_file(_volume, "after", [("VA", 1, 2, 20), ("VA", 2, 3, 21)])
+    flags, found, routes = _routed(_volume, [("inc:2", first), ("inc:3", after)], ())
+    assert (flags, found) == ([False, False], []), "a file after an unstamped clear of its keys was applied as it is"
+    assert (routes.out_of_order, routes.unstamped) == (1, 0), routes

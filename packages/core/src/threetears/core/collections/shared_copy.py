@@ -209,17 +209,30 @@ from threetears.core.collections.keyed_parts import (
 )
 from threetears.core.collections.delta_files import (
     CHECKED_FILE_TYPE,
+    RECORD_COPY_ONLY,
+    RECORD_STAMP,
     ORDERED_METADATA,
     CheckedFile,
     DeltaFileUnreadableError,
     checked_volume_body,
     checked_volume_file,
     in_key_order,
+    part_epochs_unknown,
     part_rows_of,
     unverified_volume_body,
 )
+from threetears.core.collections.copy_key_work import (
+    RECORD_BUCKET,
+    RECORD_DEPTH,
+    RecordSpec,
+    record_above,
+    record_fill,
+    record_probes,
+    record_rows,
+)
 from threetears.core.collections.delta_keep import KeepNewestUnits
 from threetears.core.collections.keep_units import check_rule, held_units_of, held_units_schema
+from threetears.core.ddl.row_epoch import EPOCH_COLUMN
 from threetears.core.declared import whole_read
 from threetears.core.frozen_state import EMPTY, frozen
 from threetears.core.shared_arrow import (
@@ -244,12 +257,15 @@ from threetears.observe.metrics import counter, gauge
 
 __all__ = [
     "DROPS",
+    "HIDDEN_PREFIXES",
     "INDEX_PREFIXES",
     "KEYED_PREFIX_TABLES",
     "KEYED_READ_TABLES",
     "KEYS",
     "LEAVE",
+    "RecordSpec",
     "MARK_TABLE",
+    "record_rows",
     "PARTS",
     "ROWS",
     "RUNS_SCHEMA",
@@ -291,6 +307,8 @@ __all__ = [
     "keyed_version_rows",
     "part_files_page",
     "part_runs_job",
+    "record_version_above",
+    "record_version_entries",
     "recorded_rule",
     "ruled_schema",
 ]
@@ -356,6 +374,12 @@ LEAVE: Final = "leave"
 #: (:attr:`SharedCopyBackend.let_go`). Why a kind of its own: the apply alone knows which held rows a change removed,
 #: so the count is taken there, from rows it already found (the owner's ruling of 2026-12-03)
 DROPS: Final = "drops"
+#: a page of a record of recent deletes (:meth:`SharedCopyBackend.record_table`) naming a minute bucket, its
+#: ``_3tears_bucket`` column: every bucket of the record wholly below it is let go whole in the change, as a per-scope
+#: reload staging no part lets a scope go (:func:`_trimmed`). Why a kind of its own (2026-12-05): the window of the
+#: record moves only when its table applies a change, so its trim rides that change's apply; the buckets are read off
+#: the version's manifest in the apply worker, never the volume listed, and no row of a dropped bucket is read
+TRIM: Final = "trim"
 
 #: between a table and its part in a version's file name, and the files' suffix: ``{table}@{part}.arrow``
 #: (``shared_arrow.version_files``' contract)
@@ -375,6 +399,25 @@ _PACKED_PREFIX: Final = "__packed__"
 
 #: the prefixes of the tables a version holds beside the copy's own (a locator, a packs index): no query sees them
 INDEX_PREFIXES: Final = (_LOCATED_PREFIX, _PACKED_PREFIX)
+
+#: a delta-file table's record of recent deletes is held beside it as this prefix and its name
+#: (:meth:`SharedCopyBackend.record_table`), declared by the backend itself (``records=``), never by a product.
+#: **Why** (2026-12-05, the record of recent deletes): a copy must judge a row older than a delete or clear it already
+#: applied, so it keeps each table's deletes and clears of the last minutes by key. Declared by the backend, the record
+#: is in no product's table list, so the checkpoint and the start's whole settle of the derived tables never see it
+#: with no code of their own
+_RECORD_PREFIX: Final = "__record__"
+
+#: the prefixes of every table a version holds that is 3tears' own, not a product's: the index tables and the records
+#: of recent deletes. **Why** (2026-12-05): a product's SQL over the copy sees its own tables alone; a record table
+#: holds keys filled past a depth, not rows, so a query that read it as rows would read nonsense
+HIDDEN_PREFIXES: Final = (*INDEX_PREFIXES, _RECORD_PREFIX)
+
+#: a record table's own columns (``copy_key_work``)
+_RECORD_BUCKET: Final = RECORD_BUCKET
+_RECORD_DEPTH: Final = RECORD_DEPTH
+_RECORD_STAMP: Final = RECORD_STAMP
+_RECORD_COPY_ONLY: Final = RECORD_COPY_ONLY
 
 #: the name a keyed read's asked keys are handed to its worker under (:func:`keyed_rows_job`), and the names of its
 #: answer's tables in the job's result: the rows found, then the absent keys
@@ -462,7 +505,8 @@ class ChangePage:
     :ivar kind: :data:`ROWS` (upsert its rows), :data:`KEYS` (delete its keys), :data:`DROPS` (delete its keys, a
         writer's copy-only drop's: each held row deleted counted as let go), :data:`LEAVE` (leave its keys as held: the
         change's earlier pages of them are void) or :data:`PARTS` (a full's part files, :data:`_PART_FILES`: their rows
-        upserted, read by the apply worker itself, :func:`part_files_page`)
+        upserted, read by the apply worker itself, :func:`part_files_page`) or :data:`TRIM` (a record of recent
+        deletes' minute: its buckets wholly below let go whole)
     :ivar table: the table
     :ivar rows: its rows (every column of the table) or its keys (the key's columns, as text or typed)
     :ivar places: for a page joining several of its change's pages, each run of its rows, in row order: its place and
@@ -481,9 +525,9 @@ class ChangePage:
     places: tuple[tuple[int, int], ...] = ()
 
     def __post_init__(self) -> None:
-        if self.kind not in (ROWS, KEYS, DROPS, LEAVE, PARTS):
+        if self.kind not in (ROWS, KEYS, DROPS, LEAVE, PARTS, TRIM):
             raise ValueError(
-                f"a change's page is {ROWS!r}, {KEYS!r}, {DROPS!r}, {LEAVE!r} or {PARTS!r}, not {self.kind!r}"
+                f"a change's page is {ROWS!r}, {KEYS!r}, {DROPS!r}, {LEAVE!r}, {PARTS!r} or {TRIM!r}, not {self.kind!r}"
             )
         if self.kind == PARTS and not self.rows.schema.equals(_PART_FILES):
             raise ValueError(f"a page of part files holds {_PART_FILES.names}, not {self.rows.schema.names}")
@@ -936,6 +980,18 @@ class Applied:
     held_parts_read: int = 0
     #: the held-units rows it wrote: each changed unit's row of each group (and the rows its keys page names)
     held_rows_written: int = 0
+    #: the written rows whose ``epoch`` the apply compared with the held row's of their key, a change applied with
+    #: ``keep_newer`` (:meth:`SharedCopyBackend.apply`): one a written row replacing a held row in its part, never a
+    #: held row read beyond the epoch at its place. 0 unflagged, or for a table holding no ``epoch``. Counted, never
+    #: timed
+    compared: int = 0
+    #: of those, the rows turned away: written below the held row's epoch (both known), so the copy kept the held row
+    #: and no one heard of the written one
+    turned_away: int = 0
+    #: the held parts of the changed tables the apply's rewrite (``_apply_table``) mapped to rewrite or search, each
+    #: once, its locator's aside: the parts the change's rows land in and its keys are held in, never another.
+    #: Counted, never timed
+    mapped: int = 0
 
 
 @dataclass(frozen=True, slots=True)
@@ -1059,7 +1115,8 @@ class ApplyPlan:
     :ivar pack_below: a split table's scope value under this many bytes is packed (the copy's ``pack_below``,
         :class:`SharedCopyBackend`, when it asks for packs); 0 packs none
     :ivar pack_target: a pack is filled to this many bytes (``copy_parts.PACK_TARGET_BYTES``)
-    :ivar unpacked: tables cut without packs (a per-scope reload's staging: its parts swap in by scope)
+    :ivar unpacked: tables cut without packs: a per-scope reload's staging (its parts swap in by scope), and every
+        record table (:meth:`SharedCopyBackend.record_table`), whose buckets are let go whole by scope
     :ivar canonical: each table and its key columns held as text in one spelling, with their SQL types
         (``arrow_keys.canonical_texts``)
     :ivar run_times: where the runs' times the merges see are held (:class:`RunTimes`); None for none
@@ -1094,6 +1151,12 @@ class ApplyPlan:
     landing: frozenset[str] = frozenset()
     landed: tuple[tuple[str, frozenset[str]], ...] = ()
     keeps: tuple[tuple[str, KeepNewestUnits], ...] = ()
+    #: whether the change's own rows keep the newer row: a written row below the held row's ``epoch`` is turned away
+    #: (:meth:`SharedCopyBackend.apply`'s ``keep_newer``); off for every change but the ones its caller flags
+    keep_newer: bool = False
+    #: each record of recent deletes the change trims (:data:`TRIM`), and the minute bucket every bucket wholly below
+    #: is let go whole
+    trims: tuple[tuple[str, int], ...] = ()
 
 
 @dataclass(frozen=True, slots=True)
@@ -1139,6 +1202,12 @@ class _Outcome:
     held_read: int = 0
     held_parts: int = 0
     held_written: int = 0
+    #: written rows whose epoch was compared with the held row's, and those turned away (:attr:`Applied.compared`,
+    #: :attr:`Applied.turned_away`)
+    compared: int = 0
+    turned_away: int = 0
+    #: held parts the rewrite mapped (:attr:`Applied.mapped`)
+    mapped: int = 0
 
 
 @dataclass(frozen=True, slots=True)
@@ -1151,6 +1220,8 @@ class _MergePlan:
     pack_target: int = PACK_TARGET_BYTES
     max_files: int = _MAX_VERSION_FILES
     run_times: RunTimes | None = None
+    #: tables never packed (:attr:`ApplyPlan.unpacked`): the packing pass leaves their parts as they are
+    unpacked: frozenset[str] = frozenset()
 
 
 @dataclass(frozen=True, slots=True)
@@ -1166,6 +1237,8 @@ class _LetGoPlan:
     let_go: tuple[tuple[str, str], ...]
     pack_below: int = 0
     pack_target: int = PACK_TARGET_BYTES
+    #: tables never packed (:attr:`ApplyPlan.unpacked`)
+    unpacked: frozenset[str] = frozenset()
 
 
 @dataclass(frozen=True, slots=True)
@@ -1217,6 +1290,8 @@ class _Tables:
     landing: frozenset[str] = frozenset()
     #: tables earlier jobs landed a state at a time, and the parts they wrote (:attr:`ApplyPlan.landed`)
     landed: Mapping[str, frozenset[str]] = EMPTY
+    #: whether a written row below the held row's epoch is turned away (:attr:`ApplyPlan.keep_newer`)
+    keep_newer: bool = False
 
     def unread(self, table: str) -> Collection[str]:
         """``table``'s columns computed in the worker (:class:`ColumnHooks`), which a rows page may lack."""
@@ -1419,6 +1494,112 @@ def keyed_version_rows(
         packs=_index_of(files, rule.table) if rule.split else None,
         casts=casts,
     )
+
+
+def record_version_entries(
+    root: Path | str,
+    version: str,
+    record: str,
+    keys: pa.Table,
+    *,
+    spelled: Mapping[str, str] = EMPTY,
+    files: Mapping[str, VersionFile] | None = None,
+) -> KeyedRows:
+    """the entries of a record of recent deletes (``SharedCopyBackend.record_table``) in ``version`` that reach any of
+    ``keys`` (a table's keys): each key's own delete, a clear of each of its leading parts and a reset, in every minute
+    bucket the record holds, found by the copy's keyed read (:func:`keyed_version_rows`) of the exact record keys
+    ``copy_key_work.record_probes`` builds. Blocking and CPU: in a query worker (``copy_queries``), the version leased.
+
+    **The buckets are the version's own** (2026-12-05): the record's parts, one a minute bucket, named in the version's
+    manifest (``version_files``, read anyway for the read), never the volume listed. A record holding no part answers
+    nothing, reading nothing more and probing nothing.
+
+    **Cost.** ``keys * (width + 1)`` probes a bucket at most (fewer when keys share a leading part), each a binary
+    search in its bucket's part: a bucket's part is mapped, never read whole, and no part of the table itself is
+    touched. :attr:`KeyedCounts.probes` counts the probes.
+
+    :param root: the store's directory
+    :ptype root: Path | str
+    :param version: the version, leased by the caller
+    :ptype version: str
+    :param record: the record table
+    :ptype record: str
+    :param keys: the table's keys (its key columns, as text)
+    :ptype keys: pa.Table
+    :param spelled: the table's key columns the copy holds in one spelling: ``timestamptz`` for an instant, else the
+        column's SQL type (``RecordSpec``'s ``instants`` and ``canonical``)
+    :ptype spelled: Mapping[str, str]
+    :param files: the version's files when the caller has read them; None reads them
+    :ptype files: Mapping[str, VersionFile] | None
+    :return: the entries found (the record's rows), the probes not found, what the read cost
+    :rtype: KeyedRows
+    :raises LookupError: when the record holds parts and records no rule for them
+    """
+    files = version_files(root, version) if files is None else files
+    parts = _parts_of(files, record)
+    if not parts or not keys.num_rows:
+        none = pa.table({})
+        return KeyedRows(none, none, KeyedCounts(0, 0, 0))
+    rule = recorded_rule(files, record)
+    _, schema = _keyed_table(root, version, rule, files)
+    # a bucket's part is named by its minute's digits (part_name of an int64's text), read back as the value
+    buckets = np.array(sorted(int(scope) for scope in map(part_scope, parts) if scope is not None), dtype=np.int64)
+    instants = frozenset(column for column, kind in spelled.items() if kind == _INSTANT_CAST)
+    canonical = {column: kind for column, kind in spelled.items() if kind != _INSTANT_CAST}
+    probes = record_probes(schema, rule.key[2:], keys, buckets, instants, canonical)
+    read = keyed_version_rows(root, version, rule, probes, files=files)
+    return KeyedRows(read.rows, read.absent, replace(read.counts, probes=probes.num_rows))
+
+
+def record_version_above(
+    root: Path | str,
+    version: str,
+    record: str,
+    rows: pa.Table,
+    *,
+    files: Mapping[str, VersionFile] | None = None,
+) -> KeyedRows:
+    """the rows of ``rows`` (a record's own rows, as ``copy_key_work.record_rows`` makes them) above what the record
+    holds in ``version`` for their bucket, depth and key (``copy_key_work.record_above``): each looked up by its own
+    record key, so only in its own minute bucket's part, by the copy's keyed read (:func:`keyed_version_rows`).
+    Blocking and CPU: in a query worker (``copy_queries``), the version leased.
+
+    **Why** (2026-12-05): a clear a pass applies whose prefix leads none of the pass's keys is never among the entries
+    :func:`record_version_entries` finds for those keys, so the merge hands its row back unjudged
+    (``copy_key_work._unprobed``). The apply replaces a record row by its key, so the only row it could replace is
+    the one of its own bucket, depth and key: one exact search a row, never a bucket read whole or another bucket.
+
+    :param root: the store's directory
+    :ptype root: Path | str
+    :param version: the version, leased by the caller
+    :ptype version: str
+    :param record: the record table
+    :ptype record: str
+    :param rows: the record rows judged
+    :ptype rows: pa.Table
+    :param files: the version's files when the caller has read them; None reads them
+    :ptype files: Mapping[str, VersionFile] | None
+    :return: the rows kept (the record's columns; empty for none), the held rows' keys not found, what the read cost
+        (one probe a row; none when the record holds no part)
+    :rtype: KeyedRows
+    :raises LookupError: when the record holds parts and records no rule for them
+    """
+    files = version_files(root, version) if files is None else files
+    none = pa.table({})
+    if not rows.num_rows or not _parts_of(files, record):
+        return KeyedRows(rows, none, KeyedCounts(0, 0, 0))
+    rule = recorded_rule(files, record)
+    _, schema = _keyed_table(root, version, rule, files)
+    probes = rows.select(list(rule.key)).cast(pa.schema([schema.field(name) for name in rule.key]))
+    read = keyed_version_rows(root, version, rule, probes, files=files)
+    kept = record_above(schema, rule.key[2:], rows.cast(schema), read.rows)
+    return KeyedRows(
+        schema.empty_table() if kept is None else kept, read.absent, replace(read.counts, probes=probes.num_rows)
+    )
+
+
+#: the SQL type ``record_version_entries``' ``spelled`` names an instant key column by
+_INSTANT_CAST: Final = "timestamptz"
 
 
 def _keyed_table(
@@ -3160,6 +3341,92 @@ def _in_place(held: pa.Table, hits: np.ndarray, written: pa.Table, key: Sequence
     return found
 
 
+@dataclass(slots=True)
+class _Newer:
+    """one table's compare of its written rows' ``epoch`` with the held rows' of their keys (:attr:`ApplyPlan.
+    keep_newer`), local to its apply in the worker: the written rows compared, and the keys of those turned away.
+
+    **Why** (2026-12-05): the copy's fast path for whole delta files lands a file's rows without the merge that
+    keeps each key's newer row, so a file row older than the row the copy already holds (a late file, a commit
+    applied out of order) would overwrite it. The apply already finds every written row's held row by key to splice
+    it in; comparing the epoch at that place costs one 8-byte gather and one compare a written row, and the turned-away
+    row is never written and never reported. Turning one away is the fault case: only then is anything filtered or
+    spliced again.
+    """
+
+    compared: int = 0
+    #: the turned-away written rows' keys, a table a part that turned any away
+    turned: list[pa.Table] = field(default_factory=list)
+
+    def below(self, written: pa.Table, held_epochs: pa.Array | pa.ChunkedArray, at: np.ndarray) -> np.ndarray:
+        """which written rows are below their held rows' epoch, both known: ``at`` marks the written rows that have
+        a held row, ``held_epochs`` their held rows' epochs in the same order. Counted here; Arrow, never a row a
+        Python object.
+
+        :param written: the written rows, holding ``epoch``
+        :ptype written: pa.Table
+        :param held_epochs: the held epochs of the rows ``at`` marks
+        :ptype held_epochs: pa.Array | pa.ChunkedArray
+        :param at: a written row's flag, true where it replaces a held row
+        :ptype at: np.ndarray
+        :return: a flag a written row, true where it is turned away
+        :rtype: np.ndarray
+        """
+        below = np.zeros(written.num_rows, dtype=bool)
+        count = int(at.sum())
+        self.compared += count
+        if count:
+            written_epochs = written.column(EPOCH_COLUMN).filter(pa.array(at))
+            less = pc.fill_null(pc.less(written_epochs, held_epochs), False)
+            below[at] = np.asarray(less.to_numpy(), dtype=bool)
+        return below
+
+    def keys(self, key: Sequence[str]) -> pa.Table | None:
+        """the turned-away rows' keys, every part's together; None for none."""
+        if not self.turned:
+            return None
+        return pa.concat_tables([turned.select(list(key)) for turned in self.turned])
+
+
+def _compares(written: pa.Table | None, held: pa.Table | None, newer: _Newer | None) -> bool:
+    """whether a part's written rows are compared with its held rows by epoch: flagged, and both hold ``epoch`` (a
+    part written before the copy carried it holds none, and applies as before)."""
+    return (
+        newer is not None
+        and written is not None
+        and held is not None
+        and EPOCH_COLUMN in written.column_names
+        and EPOCH_COLUMN in held.column_names
+    )
+
+
+def _newer_joined(
+    held: pa.Table, hits: np.ndarray, written: pa.Table, key: Sequence[str], newer: _Newer
+) -> tuple[pa.Table | None, np.ndarray | None]:
+    """a part's written rows and its held rows the change names (``hits``, the join :func:`_part_rows` already did)
+    with the written rows below their held rows' epoch left out, and those held rows kept (taken out of ``hits``).
+    Matched by key among the named held rows and the written ones alone: the change's size, never the part's.
+
+    :return: the written rows kept (None for none) and the held rows still replaced or deleted (None for none)
+    :rtype: tuple[pa.Table | None, np.ndarray | None]
+    """
+    named = held.take(pa.array(hits))
+    held_codes, written_codes = key_codes([named.select(list(key)), written.select(list(key))], key)
+    order = np.argsort(held_codes, kind="stable")
+    ranked = held_codes[order]
+    place = np.minimum(np.searchsorted(ranked, written_codes), len(ranked) - 1)
+    at = ranked[place] == written_codes
+    below = newer.below(written, named.column(EPOCH_COLUMN).take(pa.array(order[place[at]])), at)
+    if not below.any():
+        return written, hits
+    newer.turned.append(written.filter(pa.array(below)).select(list(key)))
+    # the turned-away key's held row stays: it is no longer one the change replaces
+    kept = np.ones(len(hits), dtype=bool)
+    kept[order[place[below]]] = False
+    kept_written = written.filter(pa.array(~below))
+    return (kept_written if kept_written.num_rows else None), (hits[kept] if kept.any() else None)
+
+
 def _part_rows(
     schema: pa.Schema,
     held: pa.Table | None,
@@ -3167,6 +3434,8 @@ def _part_rows(
     key: Sequence[str],
     named: pa.Table | None,
     result: _Result | None = None,
+    newer: _Newer | None = None,
+    found: np.ndarray | None = None,
 ) -> pa.Table | None:
     """a part's rows with a change applied: its held rows but those whose keys the change names, and the rows it
     writes, in key order; written in place when the change replaces held rows one for one (:func:`_in_place`).
@@ -3183,15 +3452,27 @@ def _part_rows(
     :ptype named: pa.Table | None
     :param result: the job's result, its counts of the work (:attr:`Applied.ordered`, :attr:`Applied.matched`)
     :ptype result: _Result | None
+    :param newer: flagged (:attr:`ApplyPlan.keep_newer`), where a written row below its held row's epoch is turned
+        away, the held row kept; None applies every written row
+    :ptype newer: _Newer | None
+    :param found: the held rows the change names, found (and counted) before (:func:`_moved_newer`), the rows of
+        keys it turned away left out; None finds them here
+    :ptype found: np.ndarray | None
     :return: the rows; None for a held part the change leaves as it is
     :rtype: pa.Table | None
     """
     hits = None
-    if held is not None and named is not None and held.num_rows and named.num_rows:
+    if found is not None:
+        hits = found if len(found) else None
+    elif held is not None and named is not None and held.num_rows and named.num_rows:
         found = rows_named(held, named, key)
         if result is not None:
             result.matched += held.num_rows
         hits = found if len(found) else None
+    if held is not None and hits is not None and written is not None and newer is not None:
+        if _compares(written, held, newer):
+            # the same rule as the keyed splice's (2026-12-05), in the join this path already did
+            written, hits = _newer_joined(held, hits, written, key, newer)
     rows: pa.Table | None = None
     if held is not None and hits is not None and written is not None:
         rows = _in_place(held, hits, written, key)
@@ -3233,6 +3514,148 @@ def _no_null_key(rows: pa.Table | None, key: Sequence[str]) -> bool:
     return rows is None or not any(rows.column(column).null_count for column in key)
 
 
+def _splices(
+    own: pa.Table, written: pa.Table | None, named: pa.Table | None, deleted: pa.Table | None, key: Sequence[str]
+) -> bool:
+    """whether a held part is rewritten by key (:func:`_spliced_part`): it says it is in key order, and the change
+    names no null key in it; otherwise by its join (:func:`_part_rows`)."""
+    return states_key_order(own.schema, key) and all(_no_null_key(t, key) for t in (written, named, deleted))
+
+
+def _leaving(
+    named: pa.Table | None, written: pa.Table | None, deleted: pa.Table | None, key: Sequence[str]
+) -> pa.Table | None:
+    """the keys a part holds that the change moves out of it: those it names there (``named``) but neither writes
+    there (``written``) nor deletes (``deleted``); for a located table, keys written into another scope's part. One
+    hash of the change's own keys a side; None for none."""
+    leaving = named.select(list(key)) if named is not None and named.num_rows else None
+    if leaving is not None and written is not None and written.num_rows:
+        leaving = leaving.take(rows_not_named(leaving, written, key))
+    if leaving is not None and leaving.num_rows and deleted is not None and deleted.num_rows:
+        leaving = leaving.take(rows_not_named(leaving, deleted, key))
+    return leaving if leaving is not None and leaving.num_rows else None
+
+
+@dataclass(frozen=True, slots=True)
+class _Moving:
+    """a held part the change moves keys out of, mapped and searched once before any part is rewritten
+    (:func:`_moved_newer`), so the rewrite of each part takes what was found here and searches nothing again.
+
+    :ivar own: the part as mapped (its order mark)
+    :ivar held: the same part under the table's schema
+    :ivar leaving: the part's rows whose keys move out of it, and stay out: a key turned away is left in place
+    :ivar hits: a part rewritten by its join (:func:`_splices` false), the rows of every key the change names
+        (``rows_named``), those of keys turned away left out; None for a part rewritten by key
+    """
+
+    own: pa.Table
+    held: pa.Table
+    leaving: np.ndarray
+    hits: np.ndarray | None
+
+
+def _moved_newer(
+    held: Mapping[str, Path],
+    schema: pa.Schema,
+    key: Sequence[str],
+    change: _Settled,
+    targets_of: Mapping[str, str],
+    by_part: Mapping[str, pa.Table],
+    named_by_part: Mapping[str, pa.Table],
+    deleted_by_part: Mapping[str, pa.Table],
+    result: _Result,
+    newer: _Newer,
+) -> tuple[Mapping[str, _Moving], pa.Table | None]:
+    """a flagged change's rows that move between parts compared by epoch with the held rows they move from: each part
+    a key leaves is mapped and searched for its leaving keys once, here, where the rewrite of that part would search
+    them anyway, and the held epoch is gathered at each place found. A written row below its held row's (both known)
+    is turned away: its key stays where it was held, and its row lands nowhere.
+
+    **Why** (2026-12-05): the compare in a part's own rewrite (:func:`_spliced_part`, :func:`_newer_joined`) sees a
+    written row's held row only in the part it is written to. A located table's change that moves a key to another
+    scope's part holds the older row in the part it leaves, which the rewrite of that part finds only to remove it,
+    and the parts are rewritten one after another, so the part a row lands in may be written before the part it
+    leaves is read. Finding the leaving keys before any part is rewritten decides both parts first; the search is the
+    one the rewrite did, done earlier and handed to it, so a row that stays in its part costs nothing more, and a
+    moved one its epoch's gather (the key and epoch columns at its place, no other held value) and one compare.
+
+    :param held: the table's held parts, by name
+    :ptype held: Mapping[str, Path]
+    :param schema: the table's columns
+    :ptype schema: pa.Schema
+    :param key: the table's key
+    :ptype key: Sequence[str]
+    :param change: the table's change settled
+    :ptype change: _Settled
+    :param targets_of: each held part a held tier's rename names anew, by its held name
+    :ptype targets_of: Mapping[str, str]
+    :param by_part: the change's rows by the part they land in
+    :ptype by_part: Mapping[str, pa.Table]
+    :param named_by_part: the keys the change names by the held part holding them
+    :ptype named_by_part: Mapping[str, pa.Table]
+    :param deleted_by_part: the keys the change deletes by the held part holding them
+    :ptype deleted_by_part: Mapping[str, pa.Table]
+    :param result: the job's result: the parts mapped and the values searched, counted
+    :ptype result: _Result
+    :param newer: the table's compare, counting the rows compared and taking the keys turned away
+    :ptype newer: _Newer
+    :return: each part keys leave, as found, by its held name; and the keys turned away (None for none)
+    :rtype: tuple[Mapping[str, _Moving], pa.Table | None]
+    """
+    found: dict[str, _Moving] = {}
+    taken: list[tuple[str, pa.Table]] = []
+    written = change.rows
+    named = change.named
+    for source, named_here in named_by_part.items():
+        written_here = by_part.get(targets_of.get(source, source))
+        deleted_here = deleted_by_part.get(source)
+        leaving = _leaving(named_here, written_here, deleted_here, key)
+        if source not in held or leaving is None:
+            continue
+        own = _map(held[source])
+        result.mapped += 1
+        rows = _under(own, schema)
+        hits = None
+        if _splices(own, written_here, named_here, deleted_here, key):
+            places = key_places(own, _key_sorted_rows(leaving, key), key)
+            result.matched += places.compared
+            at = places.places[places.held]
+        else:
+            # the join's own search (:func:`_part_rows`), done here and handed to it
+            hits = rows_named(rows, named, key)
+            result.matched += rows.num_rows
+            at = hits[rows_named(rows.take(pa.array(hits)), leaving, key)]
+        found[source] = _Moving(own, rows, at, hits)
+        if len(at) and EPOCH_COLUMN in rows.column_names and EPOCH_COLUMN in written.column_names:
+            taken.append((source, rows.select([*key, EPOCH_COLUMN]).take(pa.array(at))))
+    if not taken or not written.num_rows:
+        return found, None
+    moved = pa.concat_tables([rows for _, rows in taken])
+    held_codes, written_codes = key_codes([moved.select(list(key)), written.select(list(key))], key)
+    order = np.argsort(written_codes, kind="stable")
+    ranked = written_codes[order]
+    place = np.minimum(np.searchsorted(ranked, held_codes), len(ranked) - 1)
+    at = ranked[place] == held_codes
+    below = np.zeros(moved.num_rows, dtype=bool)
+    if at.any():
+        epochs = written.select([EPOCH_COLUMN]).take(pa.array(order[place[at]]))
+        below[at] = newer.below(epochs, moved.column(EPOCH_COLUMN).filter(pa.array(at)), np.ones(int(at.sum()), bool))
+    if not below.any():
+        return found, None
+    turned = moved.filter(pa.array(below)).select(list(key))
+    newer.turned.append(turned)
+    # a turned-away key is no leaving key: its held row stays in its part
+    start = 0
+    for source, rows in taken:
+        stays = below[start : start + rows.num_rows]
+        start += rows.num_rows
+        if stays.any():
+            moving = found[source]
+            kept_hits = None if moving.hits is None else np.setdiff1d(moving.hits, moving.leaving[stays])
+            found[source] = replace(moving, leaving=moving.leaving[~stays], hits=kept_hits)
+    return found, turned
+
+
 @dataclass(frozen=True, slots=True)
 class _Spliced:
     """a held part rewritten by key (:func:`_spliced_part`).
@@ -3257,6 +3680,8 @@ def _spliced_part(
     deleted: pa.Table | None,
     key: Sequence[str],
     result: _Result,
+    newer: _Newer | None = None,
+    leaving_at: np.ndarray | None = None,
 ) -> _Spliced | None:
     """a held part in key order with a change applied by key: its rows of the keys the change names found by search
     (``arrow_keys.key_places``, the keys held in this part alone), the rows it writes spliced in at their places
@@ -3285,18 +3710,22 @@ def _spliced_part(
     :param result: the job's result: the values the searches compared, counted (:attr:`Applied.matched`,
         :attr:`Applied.stamped`)
     :ptype result: _Result
+    :param newer: flagged (:attr:`ApplyPlan.keep_newer`), where a written row below its held row's epoch is turned
+        away, the held row kept; None applies every written row
+    :ptype newer: _Newer | None
+    :param leaving_at: the part's rows of the keys the change moves out of it, found before (:func:`_moved_newer`);
+        None finds them here
+    :ptype leaving_at: np.ndarray | None
     :return: the part rewritten; None for a part not saying it is in key order, or a change naming a null key, which
         the caller rewrites as before (:func:`_part_rows`), that part alone
     :rtype: _Spliced | None
     """
-    if not states_key_order(own.schema, key) or not all(_no_null_key(t, key) for t in (written, named, deleted)):
+    if not _splices(own, written, named, deleted, key):
         return None
     # the named keys the change does not write into this part (deleted, or for a located table moved to another
     # scope's part) are searched here; a key it writes here is found by the splice itself, searched once. One hash of
     # the change's own keys tells them apart
-    leaving = named.select(list(key)) if named is not None and named.num_rows else None
-    if leaving is not None and written is not None and written.num_rows:
-        leaving = leaving.take(rows_not_named(leaving, written, key))
+    leaving = _leaving(named, written, deleted, key) if leaving_at is None else None
     gone = None
     found_rows: list[np.ndarray] = []
     if deleted is not None and deleted.num_rows:
@@ -3305,9 +3734,9 @@ def _spliced_part(
         found_rows.append(found.places[found.held])
         if found.held.any():
             gone = held.take(pa.array(found.places[found.held]))
-        if leaving is not None and leaving.num_rows:
-            leaving = leaving.take(rows_not_named(leaving, deleted, key))
-    if leaving is not None and leaving.num_rows:
+    if leaving_at is not None:
+        found_rows.append(leaving_at)
+    elif leaving is not None:
         found = key_places(own, _key_sorted_rows(leaving, key), key)
         result.matched += found.compared
         found_rows.append(found.places[found.held])
@@ -3319,6 +3748,23 @@ def _spliced_part(
         return _Spliced(_without(held, dropped), gone, frozenset(), 0)
     ordered = _key_sorted_rows(written, key)
     spliced: SplicedOrder = spliced_order(own, ordered, dropped, key)
+    compared = spliced.compared
+    if newer is not None and _compares(ordered, held, newer):
+        # the held epoch at each replaced row's place, gathered from the mapped part: one 8-byte value and one compare
+        # a written row that replaces a held one, no search and no other held value read (2026-12-05)
+        at = spliced.replaced >= 0
+        below = newer.below(ordered, held.column(EPOCH_COLUMN).take(pa.array(spliced.replaced[at])), at)
+        if below.any():
+            # the fault case alone: the older rows left out and the part spliced again. ``dropped`` was found before
+            # (the keys the change deletes or moves away), so a turned-away key is no leaving key: its held row stays
+            newer.turned.append(ordered.filter(pa.array(below)).select(list(key)))
+            ordered = ordered.filter(pa.array(~below))
+            if not ordered.num_rows:
+                if not len(dropped):
+                    return _Spliced(None, gone, frozenset(), compared)
+                return _Spliced(_without(held, dropped), gone, frozenset(), compared)
+            spliced = spliced_order(own, ordered, dropped, key)
+            compared += spliced.compared
     count = ordered.num_rows
     if len(spliced.dropped) == count and bool((spliced.replaced >= 0).all()):
         # each written row in the place of the held row of its key: a column the change leaves as held is the held
@@ -3339,9 +3785,9 @@ def _spliced_part(
                 index[spliced.replaced] = held.num_rows + np.arange(count, dtype=np.int64)
             columns.append(pa.concat_arrays([*values.chunks, *ordered.column(name).chunks]).take(pa.array(index)))
         rows = pa.Table.from_arrays(columns, schema=held.schema)
-        return _Spliced(rows, gone, frozenset(same), spliced.compared)
+        return _Spliced(rows, gone, frozenset(same), compared)
     joined = pa.concat_tables([held, ordered.select(held.schema.names).cast(held.schema)])
-    return _Spliced(joined.take(pa.array(spliced.order)), gone, frozenset(), spliced.compared)
+    return _Spliced(joined.take(pa.array(spliced.order)), gone, frozenset(), compared)
 
 
 # -- the apply, in the worker --------------------------------------------------------------------------------------
@@ -3391,6 +3837,11 @@ class _Result:
     stamped: int = 0
     #: part files of a full taken as the parts they are written as (:meth:`adopt`)
     adopted: int = 0
+    #: written rows whose epoch was compared with the held row's, and those turned away (:attr:`Applied.compared`)
+    compared: int = 0
+    turned_away: int = 0
+    #: held parts the rewrite mapped (:attr:`Applied.mapped`)
+    mapped: int = 0
 
     def adopt(self, table: str, part: str, file: str, body: pa.Buffer, digest: bytes) -> pa.Table:
         """take a full's part file, written as the store holds ``part``, as that part: its IPC bytes copied into the
@@ -3558,6 +4009,22 @@ class _TableApplied:
     parts: Mapping[str, pa.Table]
     deleted_rows: pa.Table
     touched: frozenset[str]
+    #: the keys of the written rows turned away, below their held rows' epoch (:attr:`ApplyPlan.keep_newer`): left
+    #: out of what the hooks hear (:func:`_landed_only`); None for none
+    turned: pa.Table | None = None
+
+
+def _landed_only(change: _Settled, turned: pa.Table | None, key: Sequence[str]) -> _Settled:
+    """a table's change settled as it landed: the rows turned away (and their keys among those named) left out, so a
+    change that did not happen is reported to no one. One hash of the change's own rows against the turned-away keys,
+    paid only when any was turned away."""
+    if turned is None or not turned.num_rows:
+        return change
+    return replace(
+        change,
+        rows=change.rows.take(rows_not_named(change.rows, turned, key)),
+        named=change.named.take(rows_not_named(change.named, turned, key)),
+    )
 
 
 def _touched(rule: PartRule, rows: pa.Table, keys: pa.Table | None, located: pa.Array | None) -> frozenset[str]:
@@ -3647,6 +4114,32 @@ def _deleted_of(
     return held.take(pa.array(found)) if len(found) else None
 
 
+def _turned(result: _Result, newer: _Newer | None, key: Sequence[str]) -> pa.Table | None:
+    """a table's compare of epochs counted in ``result`` (:attr:`Applied.compared`, :attr:`Applied.turned_away`), and
+    the keys it turned away; None for none."""
+    if newer is None:
+        return None
+    result.compared += newer.compared
+    turned = newer.keys(key)
+    if turned is not None:
+        result.turned_away += turned.num_rows
+    return turned
+
+
+def _touched_landed(rule: PartRule, change: _Settled, named_names: pa.Array | None, turned: pa.Table) -> frozenset[str]:
+    """the scopes a change touched with its turned-away rows left out (a scope only they wrote was not touched), each
+    named key's part (``named_names``, its locator's, when found so) kept beside its key."""
+    key = rule.key
+    named = change.named if change.named.num_rows else None
+    kept_names = named_names
+    if named is not None:
+        kept = rows_not_named(named, turned, key)
+        named = named.take(kept)
+        kept_names = None if named_names is None else named_names.take(kept)
+    rows = change.rows.take(rows_not_named(change.rows, turned, key))
+    return _touched(rule, rows, named if named is not None and named.num_rows else None, kept_names)
+
+
 def _apply_table(
     tables: _Tables,
     table: str,
@@ -3669,10 +4162,15 @@ def _apply_table(
     written = change.rows if change.rows.num_rows else None
     after: dict[str, pa.Table] = {}
     gone: list[pa.Table] = []
+    # flagged, each written row is compared with its held row by epoch where both hold it (2026-12-05: _Newer's why);
+    # a whole change has no held row to compare with
+    newer = _Newer() if tables.keep_newer and EPOCH_COLUMN in schema.names and table not in tables.whole else None
     afresh = table in tables.whole or _misshapen(rule, held)
+    named_names: pa.Array | None = None
     if afresh:
         # the whole table is read (or written) anyway: its keys' parts by the whole locator, hashed
-        touched = _touched(rule, change.rows, named, _whole_key_names(rule, named, locator, result))
+        named_names = _whole_key_names(rule, named, locator, result)
+        touched = _touched(rule, change.rows, named, named_names)
     if table in tables.whole and rule.split:
         # a whole change of a split table: cut and written a scope value at a time (_whole_by_scope)
         cut_whole, fresh_index = _whole_by_scope(tables, table, change.rows, result)
@@ -3688,9 +4186,12 @@ def _apply_table(
         before = None
         if held and table not in tables.whole:
             before = pa.concat_tables([_map(path, schema) for _, path in sorted(held.items())])
+            result.mapped += len(held)
             if (found := _deleted_of(before, change.deleted, key)) is not None:
                 gone.append(found)
-        rows = change.rows if before is None else (_part_rows(schema, before, written, key, named) or before)
+        rows = (
+            change.rows if before is None else (_part_rows(schema, before, written, key, named, newer=newer) or before)
+        )
         # a per-run table's runs land in the tiers the merges would leave them in, never a part a run; small scopes
         # land in packs
         if tables.packing(table):
@@ -3706,7 +4207,10 @@ def _apply_table(
         located_rows = rows if rule.locator is not None and rule.split else None
         fresh = Locator() if located_rows is None else Locator().extended(rule, located_rows)
         _write_locator(result, table, located, Locator(), fresh, whole=True)
-        return _TableApplied(frozen(after), _concat(schema, gone), touched)
+        turned = _turned(result, newer, key)
+        if turned is not None:
+            touched = _touched_landed(rule, change, named_names, turned)
+        return _TableApplied(frozen(after), _concat(schema, gone), touched, turned)
     # a change of a table keyed without its scope column finds its values in the locator by key, each once: the
     # parts its keys name, and the locator parts its moved values leave and land in
     by_value = _change_located(rule, change, locator, result) if _by_locator(rule, change.named) else None
@@ -3715,6 +4219,30 @@ def _apply_table(
     # a held tier the change's new runs land in past copy_parts.TIER_LIMIT is renamed to cover them: its rows are
     # read under its held name, written under its new one, and the held name dropped
     by_part, renamed = _placed(rule, change.rows, held, index)
+    #: the change's named keys and its deleted keys by the part holding them (a held part's name), each part's
+    #: searched in that part alone
+    named_by_part: Mapping[str, pa.Table] = EMPTY
+    deleted_by_part: Mapping[str, pa.Table] = EMPTY
+    named_parts: pa.Array | None = None
+    if named is not None:
+        named_parts = _key_parts(rule, named, held, named_names, index)
+        named_by_part = _by_part(named, named_parts)
+        if change.deleted.num_rows:
+            deleted_names = None if by_value is None else by_value.names_of(rule, change.deleted)
+            deleted_by_part = _by_part(change.deleted, _key_parts(rule, change.deleted, held, deleted_names, index))
+    #: flagged, each part a key moves out of, mapped and searched before any part is rewritten (2026-12-05:
+    #: :func:`_moved_newer`'s why); a row turned away there lands nowhere, so the change is placed again without it
+    #: (its rows alone, the fault case alone)
+    moving: Mapping[str, _Moving] = EMPTY
+    if newer is not None and named_by_part:
+        targets_of = {was: now for now, was in renamed.items()}
+        moving, moved_away = _moved_newer(
+            held, schema, key, change, targets_of, by_part, named_by_part, deleted_by_part, result, newer
+        )
+        if moved_away is not None:
+            by_part, renamed = _placed(
+                rule, change.rows.take(rows_not_named(change.rows, moved_away, key)), held, index
+            )
     #: the index pairs of packs this change made new or cut again
     recut: list[pa.Table] = []
     if tables.packing(table):
@@ -3722,32 +4250,39 @@ def _apply_table(
         if fresh.num_rows:
             recut.append(fresh)
     targets = set(by_part)
-    #: the change's named keys and its deleted keys by the part holding them (a held part's name), each part's
-    #: searched in that part alone
-    named_by_part: Mapping[str, pa.Table] = EMPTY
-    deleted_by_part: Mapping[str, pa.Table] = EMPTY
-    if named is not None:
-        named_parts = _key_parts(rule, named, held, named_names, index)
+    if named_parts is not None:
         moved = {was: now for now, was in renamed.items()}
         targets |= {moved.get(part, part) for part in set(pc.unique(named_parts.drop_null()).to_pylist()) & set(held)}
-        named_by_part = _by_part(named, named_parts)
-        if change.deleted.num_rows:
-            deleted_names = None if by_value is None else by_value.names_of(rule, change.deleted)
-            deleted_by_part = _by_part(change.deleted, _key_parts(rule, change.deleted, held, deleted_names, index))
     #: the packs this change emptied or cut again
     repacked: list[str] = []
     for part in sorted(targets):
         source = renamed.get(part, part)
-        own = _map(held[source]) if source in held else None
-        held_rows = None if own is None else _under(own, schema)
+        leaves = moving.get(source)
+        own: pa.Table | None = None
+        held_rows: pa.Table | None = None
+        if leaves is not None:
+            # mapped and its leaving keys searched once already (:func:`_moved_newer`)
+            own, held_rows = leaves.own, leaves.held
+        elif source in held:
+            own = _map(held[source])
+            held_rows = _under(own, schema)
+            result.mapped += 1
         if source != part:
             result.drop(table, source)
         proven: dict[str, Any] = {}
         spliced = (
             None
-            if own is None or held_rows is None
+            if own is None or held_rows is None or (leaves is not None and leaves.hits is not None)
             else _spliced_part(
-                own, held_rows, by_part.get(part), named_by_part.get(source), deleted_by_part.get(source), key, result
+                own,
+                held_rows,
+                by_part.get(part),
+                named_by_part.get(source),
+                deleted_by_part.get(source),
+                key,
+                result,
+                newer,
+                None if leaves is None else leaves.leaving,
             )
         )
         if spliced is None:
@@ -3755,7 +4290,8 @@ def _apply_table(
             # :meth:`_Result.write`) or naming a null key: its rows as before, hashed and sorted, that part alone
             if held_rows is not None and (found := _deleted_of(held_rows, change.deleted, key, result)) is not None:
                 gone.append(found)
-            rows = _part_rows(schema, held_rows, by_part.get(part), key, named, result)
+            hits = None if leaves is None else leaves.hits
+            rows = _part_rows(schema, held_rows, by_part.get(part), key, named, result, newer, hits)
         else:
             if spliced.gone is not None:
                 gone.append(spliced.gone)
@@ -3786,14 +4322,20 @@ def _apply_table(
     if repacked or recut:
         kept = index.filter(pc.invert(pc.is_in(index[_INDEX_PACK], value_set=pa.array(repacked, pa.string()))))
         _write_index(result, packed, pa.concat_tables([kept, *recut]))
-    if rule.locator is not None and rule.split and written is not None:
+    turned = _turned(result, newer, key)
+    landed = change
+    if turned is not None:
+        # the rows turned away never landed: the locator and the scopes touched are the landed rows' alone
+        landed = _landed_only(change, turned, key)
+        touched = _touched_landed(rule, change, named_names, turned)
+    if rule.locator is not None and rule.split and landed.rows.num_rows:
         if by_value is None or locator.reloaded is not None or WHOLE_PART in located:
             # a reload's locator in memory, or a locator held as one part: placed whole, as it was
             whole = locator.whole()
-            _write_locator(result, table, located, whole, whole.extended(rule, change.rows))
+            _write_locator(result, table, located, whole, whole.extended(rule, landed.rows))
         else:
-            _write_moved(result, table, rule, locator, change.rows, by_value)
-    return _TableApplied(frozen(after), _concat(schema, gone), touched)
+            _write_moved(result, table, rule, locator, landed.rows, by_value)
+    return _TableApplied(frozen(after), _concat(schema, gone), touched, turned)
 
 
 def _scope_tiers(
@@ -4077,14 +4619,17 @@ def _apply_pages(
         if tables.unread(table) and not _all_taken(tables, table, pieces, adopting):
             continue  # its computed columns are in no piece it cannot take as is: read and settled, so computed
         scanned = _scanned(tables, table, pieces, adopting=True)
-        rest = _files_read(others)
+        rest = _files_read(others, tables.schemas[table])
         if _adds_apart(tables, table, scanned, files, _row_scopes(tables.rules[table], rest)):
             added[table] = (scanned, rest)
     settled = frozen(
         (
             table,
             _settled_table(
-                tables, table, added[table][1] if table in added else _files_read(table_pages), table in tables.whole
+                tables,
+                table,
+                added[table][1] if table in added else _files_read(table_pages, tables.schemas[table]),
+                table in tables.whole,
             ),
         )
         for table, table_pages in sorted(by_table.items())
@@ -4106,6 +4651,12 @@ def _apply_pages(
     )
     applied = frozen(
         (table, _apply_table(tables, table, change, files, result, locators)) for table, change in settled.items()
+    )
+    # a row turned away as older than the copy's (:attr:`ApplyPlan.keep_newer`) did not land: the hooks, the counts and
+    # every reader of the settled change hear the rows that did
+    settled = frozen(
+        (table, _landed_only(change, applied[table].turned, tables.rules[table].key))
+        for table, change in settled.items()
     )
     pieced = frozen((table, _added_as_is(tables, table, scanned, result)) for table, (scanned, _) in added.items())
     after = frozen(
@@ -4347,21 +4898,28 @@ def _part_read(
     )
 
 
-def _files_read(pages: Sequence[tuple[str, pa.Table]]) -> list[tuple[str, pa.Table]]:
+def _files_read(pages: Sequence[tuple[str, pa.Table]], schema: pa.Schema) -> list[tuple[str, pa.Table]]:
     """the pages with each page of part files read into a rows page a file, in the worker: a change that is not loaded
-    as it is (a state's reload beside a keys stage, a table whose rows are computed or respelled)."""
+    as it is (a state's reload beside a keys stage, a table whose rows are computed or respelled). A full's part's row
+    epochs are loaded unknown in a copy holding them (``delta_files.part_epochs_unknown``)."""
     if all(kind != PARTS for kind, _ in pages):
         return list(pages)
+    epoch = _epoch_type(schema)
     read: list[tuple[str, pa.Table]] = []
     for kind, page in pages:
         if kind != PARTS:
             read.append((kind, page))
             continue
         read.extend(
-            (ROWS, _part_read(file, rows, ranges=ranges, checked=checked))
+            (ROWS, part_epochs_unknown(_part_read(file, rows, ranges=ranges, checked=checked), epoch))
             for file, rows, ranges, checked, _part in _part_files(page)
         )
     return read
+
+
+def _epoch_type(schema: pa.Schema) -> pa.DataType | None:
+    """the type of the row epoch column (``ddl/row_epoch.EPOCH_COLUMN``) in a copy's table, None when it holds none."""
+    return schema.field(EPOCH_COLUMN).type if EPOCH_COLUMN in schema.names else None
 
 
 @dataclass(frozen=True, slots=True)
@@ -4401,8 +4959,9 @@ class _Scanned:
 
 def _in_columns(rows: pa.Table, schema: pa.Schema) -> pa.Table:
     """a part's rows as the table's columns: selected, and cast only where a type differs (none for the writer's
-    rail types, so no column is copied)."""
-    rows = rows.select(schema.names)
+    rail types, so no column is copied); a full's part's row epochs unknown in a copy holding them
+    (``delta_files.part_epochs_unknown``)."""
+    rows = part_epochs_unknown(rows, _epoch_type(schema)).select(schema.names)
     return rows if rows.schema.equals(schema) else rows.cast(schema)
 
 
@@ -4448,6 +5007,12 @@ def _store_part_file(
         or batch.num_rows != rows
         or not rows
     ):
+        return None
+    if EPOCH_COLUMN in schema.names and batch.column(schema.get_field_index(EPOCH_COLUMN)).null_count != rows:
+        # Why (2026-12-05): a full's row epochs are the fold's, not known exact, and a copy holding the epoch loads them
+        # unknown (delta_files.part_epochs_unknown); a file taken byte for byte would serve them as they are. The
+        # writer writes the store's epoch null (delta_fold._as_stored), so its files are still taken; a file holding
+        # any epoch is converted. The count is the batch's own, from the file's footer: no row read
         return None
     # its first row alone is read (the writer held every row to one scope value, and a piece to its run range)
     first = pa.Table.from_batches([batch.slice(0, 1)])
@@ -5596,6 +6161,7 @@ def _tables_of(plan: ApplyPlan) -> _Tables:
         columns=plan.columns,
         landing=plan.landing,
         landed=frozen(plan.landed),
+        keep_newer=plan.keep_newer,
     )
 
 
@@ -5632,6 +6198,7 @@ def _let_go_job(context: JobContext, plan: _LetGoPlan) -> _Outcome:
         canonical=frozen((table, frozen(columns)) for table, columns in plan.canonical),
         pack_below=plan.pack_below,
         pack_target=plan.pack_target,
+        unpacked=plan.unpacked,
     )
     with context.result.writing() as step:
         result = _Result(step, [], files, tables.rules)
@@ -5807,7 +6374,7 @@ def apply_job(context: JobContext, plan: ApplyPlan) -> _Outcome:
         # stamped against the version itself, a reloaded table's parts too: a column the reload and the pages over it
         # leave as the version held it keeps the token its readers last saw
         result = _Result(step, [], base, tables.rules)
-        view = _reloaded(tables, base, plan.reloads, result)
+        view = _reloaded(tables, base, (*plan.reloads, *_trimmed(tables, base, plan.trims, plan.reloads)), result)
         files = view.files
         settled, after = _apply_pages(
             tables, files, [*view.pages, *pages], result, view.locators, root=plan.root, version=version
@@ -5833,7 +6400,8 @@ def apply_job(context: JobContext, plan: ApplyPlan) -> _Outcome:
             more: Mapping[str, _Settled] = EMPTY
             if pages_derived or replaced:
                 more, _ = _apply_pages(
-                    replace(tables, whole=replaced),
+                    # the hooks' derived pages are the product's own rows, not a writer's: never compared by epoch
+                    replace(tables, whole=replaced, keep_newer=False),
                     files,
                     pages_derived,
                     result,
@@ -5870,6 +6438,9 @@ def apply_job(context: JobContext, plan: ApplyPlan) -> _Outcome:
         matched=result.matched,
         stamped=result.stamped,
         adopted=result.adopted,
+        compared=result.compared,
+        turned_away=result.turned_away,
+        mapped=result.mapped,
     )
 
 
@@ -5911,10 +6482,22 @@ def _applied_tables(
     view: _ReloadView,
     result: _Result,
 ) -> AppliedTables:
-    """what a change did as the hooks see it, and the version with it applied (:class:`AppliedTables`)."""
-    left = {**dict.fromkeys(view.tables, EMPTY), **{table: done.parts for table, done in after.items()}}
+    """what a change did as the hooks see it, and the version with it applied (:class:`AppliedTables`).
+
+    **The records of recent deletes are left out** (2026-12-05): a record table (``records=``) is 3tears' own, written
+    in the same change as its table's rows; the hooks are a product's, which never named it. Its rows, its parts and
+    the minute buckets it touched are not a product table's, so the hooks hear of it nothing at all, and a scope name
+    the hooks hear in ``touched`` is a product table's alone.
+    """
+    after = frozen((table, done) for table, done in after.items() if not table.startswith(_RECORD_PREFIX))
+    settled = frozen((table, change) for table, change in settled.items() if not table.startswith(_RECORD_PREFIX))
+    # a record's buckets let go whole by its trim (:func:`_trimmed`) are a reload's swaps: never a product's reload
+    reloaded = frozenset(table for table in view.tables if not table.startswith(_RECORD_PREFIX))
+    left = {**dict.fromkeys(reloaded, EMPTY), **{table: done.parts for table, done in after.items()}}
     touched = set().union(*(done.touched for done in after.values())) if after else set()
     for table, part, _ in view.swaps:
+        if table.startswith(_RECORD_PREFIX):
+            continue
         if table in tables.rules and tables.rules[table].split and not is_pack(part):
             touched.add(_scope_part(part))
     whole = tables.whole | frozenset(reload.table for reload in plan.reloads if reload.scope is None)
@@ -5924,13 +6507,15 @@ def _applied_tables(
         rows=frozen((table, change.rows) for table, change in settled.items()),
         deleted=frozen((table, change.deleted) for table, change in settled.items()),
         parts=frozen((table, _as_left(_parts_of(files, table), parts, result, table)) for table, parts in left.items()),
-        reloaded=view.tables,
+        reloaded=reloaded,
         deleted_rows=frozen((table, done.deleted_rows) for table, done in after.items() if done.deleted_rows.num_rows),
         whole=whole,
         touched=frozenset(touched),
         files=files,
-        rules=tables.rules,
-        schemas=tables.schemas,
+        rules=frozen((table, rule) for table, rule in tables.rules.items() if not table.startswith(_RECORD_PREFIX)),
+        schemas=frozen(
+            (table, schema) for table, schema in tables.schemas.items() if not table.startswith(_RECORD_PREFIX)
+        ),
     )
 
 
@@ -6012,6 +6597,49 @@ def _scope_part(part: str) -> str:
     """the scope value's part name a part is of: a tier's scope, else the part's own name."""
     tier = tier_of(part)
     return part if tier is None else tier[0]
+
+
+def _trimmed(
+    tables: _Tables, files: Mapping[str, Any], trims: Sequence[tuple[str, int]], reloads: Sequence[Reloaded]
+) -> tuple[Reloaded, ...]:
+    """each record's buckets wholly below its trim's minute (:data:`TRIM`), as a per-scope reload staging no part: the
+    step that lets a scope go whole (:func:`_reloaded`), so each such bucket's part leaves the version and no row of it
+    is read, every other bucket's part kept as the version held it.
+
+    **The buckets are the version's own** (2026-12-05): the record's parts named in its manifest (``files``, read by
+    the apply anyway), never the volume listed. A bucket in the trim's own minute is not wholly below it and stays. A
+    record a reload of this change already replaces is left to that reload.
+
+    :param tables: the tables
+    :ptype tables: _Tables
+    :param files: the version's files
+    :ptype files: Mapping[str, Any]
+    :param trims: each record trimmed and its minute
+    :ptype trims: Sequence[tuple[str, int]]
+    :param reloads: the change's own reloads
+    :ptype reloads: Sequence[Reloaded]
+    :return: one per-scope reload a record with a bucket to let go
+    :rtype: tuple[Reloaded, ...]
+    """
+    reloading = {reload.table for reload in reloads}
+    let_go: list[Reloaded] = []
+    for record, minute in trims:
+        if record in reloading:
+            continue
+        below = frozenset(
+            scope for scope in map(part_scope, _parts_of(files, record)) if scope is not None and int(scope) < minute
+        )
+        if below:
+            let_go.append(
+                Reloaded(
+                    table=record,
+                    parts=(),
+                    located=None,
+                    scope=ReloadScope(_RECORD_BUCKET, below),
+                    rule=tables.rules[record],
+                )
+            )
+    return tuple(let_go)
 
 
 def _reloaded(tables: _Tables, files: Mapping[str, Any], reloads: Sequence[Reloaded], result: _Result) -> _ReloadView:
@@ -6360,7 +6988,7 @@ def _pack_job(context: JobContext, plan: _MergePlan, files: Mapping[str, Any]) -
     rules = frozen(plan.rules)
     best: tuple[int, str, tuple[str, ...]] | None = None
     for table, rule in sorted(rules.items()):
-        if not rule.split:
+        if not rule.split or table in plan.unpacked:
             continue
         sizes = frozen((part, files[file_name(table, part)].nbytes) for part in _parts_of(files, table))
         now, after, small = _packing_due(sizes, below, plan.pack_target)
@@ -6379,6 +7007,7 @@ def _pack_job(context: JobContext, plan: _MergePlan, files: Mapping[str, Any]) -
         merges=plan.policy,
         pack_below=below,
         pack_target=plan.pack_target,
+        unpacked=plan.unpacked,
         times=_run_times(files, plan.run_times) if rule.run_column is not None else None,
         run_times=plan.run_times,
     )
@@ -6539,9 +7168,14 @@ class SharedCopyBackend:
         key in the apply worker, in the change's own publish, and derives it from the copy at a whole settle. Its rows
         are then let go by the rule alone (a writer's copy-only drops): a hook letting them go is refused
     :ptype keeps: Mapping[str, KeepNewestUnits]
+    :param records: the delta-file tables that keep a record of recent deletes: the backend adds each one's record
+        table (:meth:`record_table`), its columns and its rule, a part a minute bucket, never packed, so a bucket is let
+        go whole by scope reading none of its rows. Products never name a record table; none by default
+    :ptype records: Collection[str]
     :raises ValueError: for a rule of a table with no schema, a schema missing a rule's column, an instant or canonical
-        column that is not a text key column of its table, a canonical type with no one spelling, or a computed column
-        that is not a non-key column of a table the copy holds
+        column that is not a text key column of its table, a canonical type with no one spelling, a computed column
+        that is not a non-key column of a table the copy holds, or a record of a table the copy does not hold, of one
+        keyed by a type with no fixed value to fill past a depth, or of one whose names clash with the record's
     """
 
     def __init__(
@@ -6563,11 +7197,19 @@ class SharedCopyBackend:
         declared: PartDeclaration | None = None,
         columns: ColumnHooks | None = None,
         keeps: Mapping[str, KeepNewestUnits] = EMPTY,
+        records: Collection[str] = (),
     ) -> None:
         if pack_below < 0 or pack_target <= 0 or max_files <= 0:
             raise ValueError(f"pack bounds and a file bound are positive: {pack_below}, {pack_target}, {max_files}")
-        self._schemas = frozen(schemas)
-        self._rules = _checked(self._schemas, rules)
+        declared_records = _declared_records(schemas, rules, records)
+        #: each record table's rule (:meth:`record_table`): kept through :meth:`use_rules`, whose rules a product gives
+        self._record_rules: Mapping[str, PartRule] = frozen(
+            (name, rule) for name, (_, rule) in sorted(declared_records.items())
+        )
+        #: the tables never packed: every record table, whose buckets are let go whole by scope
+        self._unpacked = frozenset(declared_records)
+        self._schemas = frozen({**schemas, **{name: schema for name, (schema, _) in declared_records.items()}})
+        self._rules = _checked(self._schemas, {**rules, **self._record_rules})
         self._instants = _instant_keys(self._schemas, self._rules, instants)
         self._canonical = _canonical_keys(self._schemas, self._rules, canonical)
         self._pack_below = pack_below
@@ -6656,6 +7298,68 @@ class SharedCopyBackend:
         """
         return self._rules
 
+    def record_table(self, table: str) -> str:
+        """the record table the copy keeps ``table``'s recent deletes and clears in (``records=``): held beside it in
+        each version, keyed by minute bucket, depth and ``table``'s key, a part a bucket, never packed.
+
+        :param table: a table the copy keeps a record of
+        :ptype table: str
+        :return: its record table's name
+        :rtype: str
+        :raises ValueError: for a table the copy keeps no record of
+        """
+        name = _record_name(table)
+        if name not in self._record_rules:
+            raise ValueError(f"the copy keeps no record of {table!r}: name it in records=")
+        return name
+
+    def record_page(self, table: str, prefixes: pa.Table, stamps: pa.Array, copy_only: pa.Array) -> pa.Table:
+        """the rows of ``table``'s record (:meth:`record_table`) naming these deletes and clears, in Arrow: each
+        entry's minute bucket from its stamp, its depth, its key columns filled past the depth with the type's fixed
+        value (:func:`~threetears.core.collections.copy_key_work.record_fill`), its stamp and its copy-only flag. Any order: the apply puts them in key order.
+
+        :param prefixes: the keys and prefixes, as ``arrow_keys.prefix_table_schema`` holds them (a full key's width
+            is the key's), one a row
+        :ptype prefixes: pa.Table
+        :param stamps: each entry's epoch, never null
+        :ptype stamps: pa.Array
+        :param copy_only: whether each entry is a writer's copy-only drop, never null
+        :ptype copy_only: pa.Array
+        :return: the record's rows
+        :rtype: pa.Table
+        :raises ValueError: for a table the copy keeps no record of, or entries :func:`~threetears.core.collections.copy_key_work.record_rows` refuses
+        """
+        spec = self.record_spec(table)
+        if spec is None:
+            raise ValueError(f"the copy keeps no record of {table!r}: name it in records=")
+        return record_rows(spec, prefixes, stamps, copy_only)
+
+    @property
+    def records(self) -> frozenset[str]:
+        """the tables the copy keeps a record of recent deletes of (``records=``).
+
+        :return: the tables
+        :rtype: frozenset[str]
+        """
+        return frozenset(name.removeprefix(_RECORD_PREFIX) for name in self._record_rules)
+
+    def record_spec(self, table: str) -> RecordSpec | None:
+        """what a worker builds ``table``'s record rows by (:func:`record_rows`): its record's columns, the table's key
+        and the key columns the copy holds in one spelling.
+
+        :param table: a table
+        :ptype table: str
+        :return: the spec; None for a table the copy keeps no record of
+        :rtype: RecordSpec | None
+        """
+        name = _record_name(table)
+        rule = self._record_rules.get(name)
+        if rule is None:
+            return None
+        instants = next((columns for named, columns in self._instants if named == table), frozenset())
+        canonical = next((columns for named, columns in self._canonical if named == table), ())
+        return RecordSpec(table, name, self._schemas[name], tuple(rule.key[2:]), frozenset(instants), tuple(canonical))
+
     @property
     def derives_whole(self) -> bool:
         """whether the hooks derive from the whole copy at once (:class:`WholeHooks`): a whole settle may be deferred
@@ -6686,7 +7390,7 @@ class SharedCopyBackend:
         :rtype: None
         :raises ValueError: as the constructor's
         """
-        self._rules = _checked(self._schemas, rules)
+        self._rules = _checked(self._schemas, {**rules, **self._record_rules})
 
     @property
     def store(self) -> SharedArrowStore:
@@ -6703,6 +7407,25 @@ class SharedCopyBackend:
         )
         if unknown:
             raise ValueError(f"a change to tables the copy does not hold: {unknown}")
+
+    def _trims(self, pages: Sequence[ChangePage]) -> tuple[tuple[tuple[str, int], ...], list[ChangePage]]:
+        """a change's trim pages (:data:`TRIM`) taken out of its pages: each record trimmed and its highest minute
+        named (a stage of several passes may name several, the window only moving up), and the other pages in order.
+        A trim page is a minute a row, a few rows: no row of a table read here.
+
+        :raises ValueError: for a trim page of a table that is no record of recent deletes
+        """
+        if not any(page.kind == TRIM for page in pages):
+            return (), list(pages)
+        minutes: dict[str, int] = {}
+        for page in pages:
+            if page.kind != TRIM or not page.rows.num_rows:
+                continue
+            if page.table not in self._record_rules:
+                raise ValueError(f"a trim of {page.table!r}, which is no record of recent deletes")
+            named = int(pc.max(page.rows.column(_RECORD_BUCKET)).as_py())
+            minutes[page.table] = max(named, minutes.get(page.table, named))
+        return tuple(sorted(minutes.items())), [page for page in pages if page.kind != TRIM]
 
     def _plan(
         self, pages: Sequence[ChangePage], whole: Collection[str], reloads: tuple[Reloaded, ...] = ()
@@ -6723,13 +7446,19 @@ class SharedCopyBackend:
             reloads=reloads,
             pack_below=self._pack_below,
             pack_target=self._pack_target,
+            unpacked=self._unpacked,
             canonical=self._canonical,
             run_times=self._run_times,
             columns=self._columns,
         )
 
     async def apply(
-        self, pages: Sequence[ChangePage], *, whole: Collection[str] = (), mark: int | None = None
+        self,
+        pages: Sequence[ChangePage],
+        *,
+        whole: Collection[str] = (),
+        mark: int | None = None,
+        keep_newer: bool = False,
     ) -> Applied:
         """apply a change in the apply worker and publish it: each part it lands in rewritten, every other part the
         version before's own file.
@@ -6740,13 +7469,18 @@ class SharedCopyBackend:
         :ptype whole: Collection[str]
         :param mark: the change's mark, published beside it (:data:`MARK_TABLE`); None for none
         :ptype mark: int | None
+        :param keep_newer: a written row whose ``epoch`` is below the held row's of its key (both known) is turned
+            away: the copy keeps the held row, and the hooks never hear the written one (:attr:`Applied.compared`,
+            :attr:`Applied.turned_away`). Equal applies; a null on either side, or a table with no ``epoch``, applies
+            as before. Off by default: every change applies as it always did
+        :ptype keep_newer: bool
         :return: what it published
         :rtype: Applied
         :raises Exception: what the apply raised; ``BrokenProcessPool`` when its worker died. Nothing is published
         """
         with self._measured():
             self._unknown(pages, whole)
-            return await self._applied(pages, whole, mark, ())
+            return await self._applied(pages, whole, mark, (), keep_newer=keep_newer)
 
     async def _tiered_before(self, pages: Sequence[ChangePage], whole: Collection[str]) -> None:
         """tier each per-run table this change takes over the tier floor (``declared``) before the change is cut, so
@@ -6839,8 +7573,15 @@ class SharedCopyBackend:
             _STORE_ROOM.set(self._store.max_bytes - int(self._store.status()["held_bytes"]))
 
     async def _applied(
-        self, pages: Sequence[ChangePage], whole: Collection[str], mark: int | None, reloads: tuple[Reloaded, ...]
+        self,
+        pages: Sequence[ChangePage],
+        whole: Collection[str],
+        mark: int | None,
+        reloads: tuple[Reloaded, ...],
+        *,
+        keep_newer: bool = False,
     ) -> Applied:
+        trims, pages = self._trims(pages)
         sent = [page for page in pages if page.rows.num_rows]
         let_gone: LetGone | None = None
         # each phase's seconds, said on one line once published (why: replay run 20's applies took 20-36 s a pass and
@@ -6854,7 +7595,7 @@ class SharedCopyBackend:
             landing = time.monotonic()
             current = self._store.current
             base = None if current is None else current.name
-            plan = replace(self._plan(sent, whole, reloads), landed=landed)
+            plan = replace(self._plan(sent, whole, reloads), landed=landed, keep_newer=keep_newer, trims=trims)
             done = await self._pool.run(
                 apply_job,
                 plan,
@@ -6952,6 +7693,9 @@ class SharedCopyBackend:
             held_rows_read=outcome.held_read,
             held_parts_read=outcome.held_parts,
             held_rows_written=outcome.held_written,
+            compared=outcome.compared,
+            turned_away=outcome.turned_away,
+            mapped=outcome.mapped,
         )
 
     async def _land_by_state(
@@ -7078,6 +7822,7 @@ class SharedCopyBackend:
             let_go=tuple((table, str(files[name])) for table, name in let_go),
             pack_below=self._pack_below,
             pack_target=self._pack_target,
+            unpacked=self._unpacked,
         )
         try:
             done = await self._pool.run(
@@ -7248,6 +7993,9 @@ class SharedCopyBackend:
             held_rows_read=outcome.held_read,
             held_parts_read=outcome.held_parts,
             held_rows_written=outcome.held_written,
+            compared=outcome.compared,
+            turned_away=outcome.turned_away,
+            mapped=outcome.mapped,
         )
 
     def _held_largest(self, base: str | None, pages: Sequence[ChangePage]) -> Mapping[str, int]:
@@ -7404,6 +8152,7 @@ class SharedCopyBackend:
                 pack_target=self._pack_target,
                 max_files=self._max_files,
                 run_times=self._run_times,
+                unpacked=self._unpacked,
             )
             done = await self._pool.run(
                 _merge_job,
@@ -7597,6 +8346,54 @@ def _check_computed(schemas: Mapping[str, pa.Schema], rules: Mapping[str, PartRu
     )
     if wrong:
         raise ValueError(f"computed columns must be non-key columns of tables the copy holds: {wrong}")
+
+
+def _record_name(table: str) -> str:
+    """the name of ``table``'s record of recent deletes (:data:`_RECORD_PREFIX`)."""
+    return f"{_RECORD_PREFIX}{table}"
+
+
+def _record_schema(table: str, schema: pa.Schema, key: Sequence[str]) -> pa.Schema:
+    """``table``'s record's columns, every one not null: bucket, depth, the key's columns as ``schema`` types them,
+    stamp, copy-only flag."""
+    fields = [schema.field(column) for column in key]
+    for typed in fields:
+        record_fill(table, typed)
+    return pa.schema(
+        [
+            pa.field(_RECORD_BUCKET, pa.int64(), nullable=False),
+            pa.field(_RECORD_DEPTH, pa.int32(), nullable=False),
+            *(typed.with_nullable(False) for typed in fields),
+            pa.field(_RECORD_STAMP, pa.int64(), nullable=False),
+            pa.field(_RECORD_COPY_ONLY, pa.bool_(), nullable=False),
+        ]
+    )
+
+
+def _declared_records(
+    schemas: Mapping[str, pa.Schema], rules: Mapping[str, PartRule], records: Collection[str]
+) -> Mapping[str, tuple[pa.Schema, PartRule]]:
+    """each record table the backend adds (``records=``), its columns and its rule: a part a minute bucket, its scope
+    in its key, no locator (a bucket let go whole leaves no locator entry behind)."""
+    named = sorted(table for table in schemas if table.startswith(_RECORD_PREFIX))
+    if named:
+        raise ValueError(f"tables named as a record table, which the backend declares itself: {named}")
+    unknown = sorted(set(records) - (set(schemas) & set(rules)))
+    if unknown:
+        raise ValueError(f"a record of tables the copy does not hold: {unknown}")
+    own = {_RECORD_BUCKET, _RECORD_DEPTH, _RECORD_STAMP, _RECORD_COPY_ONLY}
+    declared: dict[str, tuple[pa.Schema, PartRule]] = {}  # function-local: a few tables, read-only once returned
+    for table in sorted(records):
+        key = rules[table].key
+        clash = sorted(own & set(key))
+        if clash:
+            raise ValueError(f"{table}: its key columns {clash} clash with its record's own columns")
+        name = _record_name(table)
+        declared[name] = (
+            _record_schema(table, schemas[table], key),
+            PartRule(name, (_RECORD_BUCKET, _RECORD_DEPTH, *key), scope_column=_RECORD_BUCKET),
+        )
+    return frozen(declared)
 
 
 def _checked(schemas: Mapping[str, pa.Schema], rules: Mapping[str, PartRule]) -> Mapping[str, PartRule]:

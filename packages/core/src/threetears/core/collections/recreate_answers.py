@@ -49,8 +49,8 @@ class RecreateOutcome(StrEnum):
     #: nothing written, and no recovery of the table started for it
     RECORD_NOT_IN_LOG = "record_not_in_log"
     #: a reader's ask for a named file whose commit lists no keys (a commit too big to list, or a failed load's
-    #: request whose file is gone): its keys were only in the file, so it cannot be rebuilt by key; nothing written,
-    #: and no recovery of the table started for it (a copy's ask starts decision 28's)
+    #: request whose file is gone and whose record names no prefix): its keys were only in the file, so it cannot be
+    #: rebuilt by key; nothing written, and no recovery of the table started for it (a copy's ask starts decision 28's)
     KEYS_NOT_LISTED = "keys_not_listed"
     #: a reader's named ask for a file whose record has left the log, whose list entry names no bracket to read its
     #: rows back by: nothing written, and no recovery of the table started

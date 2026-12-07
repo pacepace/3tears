@@ -96,6 +96,7 @@ from threetears.core.collections.moved_keys import (
     moved_keys,
 )
 from threetears.core.collections.recreate_answers import RecreateAnswer, RecreateOutcome
+from packages.core.tests.copy_workers_support import as_the_pool
 
 _RACES: Final = "located"
 _BINS: Final = "bins"
@@ -1235,7 +1236,7 @@ async def test_a_list_its_writer_has_not_begun_is_a_wait_and_a_table_no_writer_l
     )
     log.commit(_RACES, written_file(root, located, "v1-located"))
     # the results' writer keeps lists: a former log's list is on the volume, this log's not begun. No writer lists locator values
-    append_delta_list_job(str(root), RESULTS_TABLE, "before", "before:0", [])
+    as_the_pool(append_delta_list_job, str(root), RESULTS_TABLE, "before", "before:0", [])
     start = {RESULTS_TABLE: start_results, _RACES: start_races}
     first = await _moved(pool, lists, log, root, [RESULTS, RACES], start, fold=False)
     try:

@@ -93,12 +93,19 @@ the leftover files name from L3 and publishes a full; the copy waits for that fu
 **A failed load request's file, named unconfirmed** (``EpochChange.delta_file_unconfirmed``, ruling C of 2026-11-23).
 A load commits a transaction per 50k rows, so a request that fails part way leaves a leading part of its rows in L3,
 and its record names its file unconfirmed: the file holds every row the request sent, some perhaps never taken. Copies
-wait and ask, as for a lost file. The writer reads that request's keys from the file itself (Arrow, on a thread; the
-record lists none), reads those keys' rows from L3 by key, once (:func:`~threetears.core.keyed.read_keyed_arrow`), a key
-L3 does not hold becoming a delete marker, and writes the file again under its name holding exactly that, marked
+wait and ask, as for a lost file. The writer reads that request's keys and clears from the file itself (Arrow, on a
+thread; the record lists none). Each prefix the file clears is kept, and the rows L3 holds under it are read by the
+prefix (2026-12-05: a load that replaced a prefix and failed part way had its clear committed, and a confirmed file
+saying none left every copy holding the prefix's old rows); the file's other keys' rows are read from L3 by key, once
+(:func:`~threetears.core.keyed.read_keyed_arrow`), a key L3 does not hold becoming a delete marker. It writes the file
+again under its name holding exactly that, marked
 confirmed (:attr:`~threetears.core.collections.delta_files.DeltaKeys.confirmed`); the copies then apply it, and the
 writer's fold is told it (:class:`_ConfirmedFolds`), so the fold holds the rows that did commit. A file already confirmed
-is answered ``present``; one lost or unreadable (its keys were only in it) goes to decision 28's recovery.
+is answered ``present``. One lost or unreadable before it was confirmed (its keys were only in it) is rebuilt from the
+part of the table its record names (owner's ruling of 2026-12-05): each of the load's prefixes cleared, then the rows L3
+holds under it, read by the prefix, written under its name marked confirmed, the fold told, answered ``recreated``: no
+recovery of the table, no full. Only a record naming no prefix (one no check lets through) goes to decision 28's
+recovery.
 
 **A load's intent record** (``EpochChange.unconfirmed_writer``, Pace's ruling of 2026-11-23). The hub names a load's
 file unconfirmed BEFORE its first commit, beside its own writer beat's key, so a crash after a commit leaves a record
@@ -195,6 +202,7 @@ from threetears.core.collections.complete_copy import DEFAULT_PAGE_SIZE
 from threetears.core.collections.copy_follower import FollowedTable, typed_text
 from threetears.core.collections.delta_files import (
     DeltaFileUnreadableError,
+    DeltaKeys,
     TableDelta,
     _first_written,
     _key_texts,
@@ -223,10 +231,12 @@ from threetears.core.collections.noted_keys import NotedKeysPage, NotedKeysReade
 from threetears.core.collections.owed_holds import OwedHold
 from threetears.core.collections.schema_backed import rail_arrow_types, sql_cast
 from threetears.core.collections.volume_fulls import current_full_manifest
-from threetears.core.ddl.row_epoch import epoch_wall_ms
-from threetears.core.keyed import KeyBatch, read_keyed_arrow
+from threetears.core.ddl.row_epoch import EPOCH_COLUMN, epoch_wall_ms
+from threetears.core.ddl.run_markers import RUN_MARKERS_TABLE, TABLE_RESET_SCOPE
+from threetears.core.keyed import AnyOf, Fragment, KeyBatch, Sort, keyset_page, read_keyed_arrow
 from threetears.core.keyset import keyset_arrow_pages
 from threetears.core.sql_fragments import quote_identifier
+from threetears.interfaces.keyed.keys import VersionedTable, versioned_table
 
 import numpy as np
 import pyarrow as pa
@@ -260,6 +270,44 @@ _TIMEOUT: Final = timedelta(seconds=60)
 #: record naming no place among them, before it) (:meth:`DeltaRecreator._run_of`), each next window twice the last: a
 #: commit's records are appended one after another, so the first window holds them unless other appends fell between
 _RUN_WINDOW: Final = 64
+
+
+#: what a run marker's ``prefix`` joins its values with, chr(31), as its write does (``threetears.core.ddl.run_markers``)
+_MARKER_SEPARATOR: Final = "\x1f"
+
+
+#: :meth:`DeltaRecreator._commit_reach`'s word for a record naming neither its keys nor a bracket
+_NO_BRACKET: Final = "no_bracket"
+
+
+@dataclass(frozen=True, slots=True)
+class _CommitReach:
+    """what a commit's file is rebuilt from, by its record alone (:meth:`DeltaRecreator._commit_reach`).
+
+    :ivar prefixes: the prefixes it cleared, a reset's empty one first
+    :ivar keys: its keys, text key columns named as the key's
+    :ivar bracket: the keys were read from L3 by the commit's bracket, not named by its records
+    :ivar partial: the bracket may lack a key the commit wrote (quiet-time cleanup's floor above its ``s_min``)
+    """
+
+    prefixes: tuple[dict[str, str], ...]
+    keys: Any
+    bracket: bool
+    partial: bool
+
+
+def _reach_prefixes(record: EpochChange) -> tuple[dict[str, str], ...]:
+    """the prefixes a record's file cleared: those it names, a reset's whole-table clear (the empty prefix) first.
+
+    :param record: the record
+    :ptype record: EpochChange
+    :return: the prefixes
+    :rtype: tuple[dict[str, str], ...]
+    """
+    prefixes = [dict(prefix) for prefix in record.prefixes or ()]
+    if record.whole_table and record.reason == RESET_REASON and {} not in prefixes:
+        prefixes.insert(0, {})
+    return tuple(prefixes)
 
 
 @dataclass(frozen=True, slots=True)
@@ -918,7 +966,7 @@ class DeltaRecreator:
                 held = await self._intent_held(table, request, record.unconfirmed_writer)
                 if held is not None:
                     return held
-            return await self._confirm(table, request, root)
+            return await self._confirm(table, request, root, record)
         # every record of the commit naming this file (a commit split over several, changed_row_runs), whichever was
         # asked: checked and rebuilt from all of their keys, once (module docstring, "Exactly the commit's keys")
         run = await self._run_of(table.name, record)
@@ -942,9 +990,19 @@ class DeltaRecreator:
                 return RecreateOutcome.PRESENT
             # it reads, and holds no change of a key its record names: a copy cannot apply that key from it
             why = f"key_not_in_file: {lacking} of the record's keys"
+        if record.whole_table and record.reason == RESET_REASON:
+            # its clear and its rows are named by no record: rebuilt from the reset's bracket (_reset_lost)
+            return await self._reset_lost(table, request, root, record, why)
         if run.keys_unknown:
             return await self._recover(table, request, why)
-        delta, keys = await self._delta_from_l3(table, run.rows, run.prefixes, run.copy_prefixes)
+        delta, keys = await self._delta_from_l3(
+            table,
+            run.rows,
+            run.prefixes,
+            run.copy_prefixes,
+            bracket=record,
+            load=_load_request_stamp(record) if len(run.tokens) == 1 else None,
+        )
         write_id = Path(request.file).stem
         # marked recreated (module docstring): a reader knows its delete flags are L3's at the rebuild; marked partial
         # too when the log could not show where the commit's records start or end
@@ -1034,7 +1092,7 @@ class DeltaRecreator:
         if isinstance(keys, str):
             # notes_unavailable: the table carries no row epoch, so no range read can name its rows
             return self._not_rebuilt(table, request, RecreateOutcome.NO_BRACKET, f"range read: {keys}")
-        delta = TableDelta(name=table.name, types=rail_arrow_types(table.columns), key=tuple(table.key))
+        delta = _rebuilt_delta(table)
         read = await self._keys_from_l3(table, delta, keys)
         # always partial (module docstring, "Past the log"): what L3 still holds in the bracket may lack a key the
         # commit wrote, so a keys reader treats the table's keys as unknown, never as the commit's
@@ -1339,9 +1397,13 @@ class DeltaRecreator:
         walk = await self._changes.changes_after(table, request.epoch, now)
         return names_file_after(walk.changes, request.file, request.epoch)
 
-    async def _confirm(self, table: FollowedTable, request: _Request, root: Path) -> RecreateOutcome:
-        """write a failed load request's file again from L3 (module docstring): its keys, read from the file, read from
-        L3 by key once; written under its name marked confirmed; the fold told.
+    async def _confirm(
+        self, table: FollowedTable, request: _Request, root: Path, record: EpochChange
+    ) -> RecreateOutcome:
+        """write a failed load request's file again from L3 (module docstring): each prefix it clears, then the rows L3
+        holds under it, read by the prefix; its other keys, read from the file, read from L3 by key once
+        (:meth:`_confirmed_delta`); written under its name marked confirmed; the fold told. A file missing or unreadable
+        is rebuilt from the load's prefixes instead (:meth:`_confirm_lost`).
 
         :param table: the table
         :ptype table: FollowedTable
@@ -1349,20 +1411,21 @@ class DeltaRecreator:
         :ptype request: _Request
         :param root: the delta files' directory
         :ptype root: Path
+        :param record: the record naming the file unconfirmed
+        :ptype record: EpochChange
         :return: ``recreated`` once confirmed, ``present`` when it was already, ``recovering`` when the file is lost
+            and its record names no prefix (the last resort)
         :rtype: RecreateOutcome
         """
         try:
             held = await asyncio.to_thread(read_delta_file_keys, root / request.file, table=table.name)
         except FileNotFoundError:
-            # the request's keys were only in its file: decision 28's recovery reads what the leftover files name
-            return await self._recover(table, request, "unconfirmed_file_missing")
+            return await self._confirm_lost(table, request, root, record, "unconfirmed_file_missing")
         except DeltaFileUnreadableError as exc:
-            return await self._recover(table, request, f"unconfirmed_file_unreadable: {exc}")
+            return await self._confirm_lost(table, request, root, record, f"unconfirmed_file_unreadable: {exc}")
         if held.confirmed:
             return RecreateOutcome.PRESENT
-        delta = TableDelta(name=table.name, types=rail_arrow_types(table.columns), key=tuple(table.key))
-        keys = await self._keys_from_l3(table, delta, held.keys)
+        delta, keys = await self._confirmed_delta(table, held, record)
         write_id = Path(request.file).stem
         written = await asyncio.to_thread(write_delta_file, root, delta, write_id, confirmed=True)
         if written != request.file:
@@ -1376,6 +1439,130 @@ class DeltaRecreator:
                     "epoch": request.epoch,
                     "file": request.file,
                     "keys": keys,
+                    "entries": delta.entries,
+                }
+            },
+        )
+        if self._folds is not None:
+            self._folds.confirmed(table.name, file=request.file, epoch=request.epoch)
+        return RecreateOutcome.RECREATED
+
+    async def _confirmed_delta(
+        self, table: FollowedTable, held: DeltaKeys, record: EpochChange
+    ) -> tuple[TableDelta, int]:
+        """what a failed load request's readable file is confirmed as: each prefix the file clears, then the rows L3
+        holds under it, read by the prefix (:meth:`_delta_from_l3`); its copy-only clears as the record names them; then
+        every key of the file under none of those, read from L3 by key, a key L3 does not hold a delete marker.
+
+        WHY (2026-12-05, a possible stale-rows case seen beside the lost file's rebuild, then shown by a copy-level
+        test): the confirm wrote only the file's keys, read by key, and no clear. A load that replaced a prefix (cleared
+        IL, then wrote its rows) and failed part way had its clear committed in L3; the confirmed file said none, and a
+        copy applies a file's own clears alone (the registry's ``_apply_file_prefixes`` tells a copy ``reach.prefixes``,
+        the file's, never the record's), so every copy kept the old IL rows L3 had deleted, with nothing that would ever
+        take them out. The file's clears are kept now, and what L3 holds under each is read by the prefix, as a lost
+        file's rebuild reads its load's prefixes (:meth:`_confirm_lost`): the key's leading columns, a range of the key's
+        index, a page at a time; rows read are the prefix's rows. The file's own clears rather than the record's
+        prefixes: they are what the load did to L3, and never wider, so a load that only upserted (it clears nothing) is
+        still confirmed by its keys alone, as before. A file key under a cleared prefix needs no read of its own (the
+        prefix's read answers it, and the clear removes it from a copy where L3 has none); a key under a copy-only clear
+        is not read (L3 keeps it, no copy holds it after the commit). Every other key is read by key, as before.
+
+        WHY the file's own copy-only clears are left out (2026-12-05, seen in the writer-gaps diagnosis): the load's
+        last request writes its drops into its file (``DeltaKeys.copy_only``), and its record, failed, names none. This
+        took them for ordinary clears: each read from L3 by its prefix (a needless read, one a drop a confirm; the
+        file's own clear above it had read those rows already) and written as a clear. A failed request's drops never
+        apply (``SchemaBackedCollection.load_files``), so they are neither cleared nor read under here, and a file key
+        under one alone is read by key as any other key the request sent.
+
+        :param table: the table
+        :ptype table: FollowedTable
+        :param held: the file's reach, as read from it
+        :ptype held: DeltaKeys
+        :param record: the record naming the file unconfirmed
+        :ptype record: EpochChange
+        :return: the delta, and the keys read by key
+        :rtype: tuple[TableDelta, int]
+        """
+        # function-local: the file's few prefixes and the record's few copy prefixes, as text
+        dropped = [dict(prefix) for prefix in record.copy_prefixes or ()]
+        cleared = [
+            dict(prefix)
+            for at, prefix in enumerate(held.prefixes)
+            if at not in held.copy_only and dict(prefix) not in dropped
+        ]
+        delta, _ = await self._delta_from_l3(table, (), cleared, dropped, bracket=record)
+        keys = held.keys
+        if keys.num_rows and (cleared or dropped):
+            under = _under_texts(
+                {column: keys.column(column) for column in table.key},
+                keys.num_rows,
+                [*cleared, *dropped],
+                table.instant_keys,
+            )
+            if under.any():
+                keys = keys.filter(pa.array(~under))
+        return delta, await self._keys_from_l3(table, delta, keys)
+
+    async def _confirm_lost(
+        self, table: FollowedTable, request: _Request, root: Path, record: EpochChange, why: str
+    ) -> RecreateOutcome:
+        """a failed load request's file lost (missing or unreadable) before it was confirmed: rebuilt from the part of
+        the table its record names, read from L3 by that part, written under its name marked confirmed, the fold told.
+
+        WHY (2026-12-05, owner's ruling "a failed load's missing file is rebuilt by its own part, not the whole table"):
+        the request's keys were only in its file, so this went to the whole-table recovery, which read every state of
+        the table from L3 (a load's record carries no scopes and no notes bracket) and published a full every waiting
+        copy reloaded: the whole table for one load's prefix, beside the commonest wait there is. The record names the
+        load's prefixes, so the file is rebuilt as a lost listed load's file is (:meth:`_delta_from_l3`): each prefix
+        cleared, then the rows L3 holds under it, read a page at a time by the prefix (the key's leading columns, a
+        range of the key's index). A load that failed part way may have cleared its prefix with only some rows landed;
+        what L3 holds under the prefix is then exactly what committed, and the clear makes a copy drop what L3 no longer
+        has. Answered ``recreated``, as a confirmed file: a waiting copy applies it as any load's, no full and no whole
+        reload. Not marked recreated: like the confirm from the file's keys, it is the request's reach as L3 holds it.
+
+        :param table: the table
+        :ptype table: FollowedTable
+        :param request: the copy's request
+        :ptype request: _Request
+        :param root: the delta files' directory
+        :ptype root: Path
+        :param record: the record naming the file unconfirmed
+        :ptype record: EpochChange
+        :param why: how the file was lost, for the log
+        :ptype why: str
+        :return: ``recreated``, or ``recovering`` for a record naming no prefix
+        :rtype: RecreateOutcome
+        """
+        if not record.prefixes:
+            # WHY (2026-12-05): the last resort, kept for exactly this case: a record naming no prefix leaves nothing to
+            # rebuild the file by, its keys having been only in the file. No checked record reaches here (an
+            # unconfirmed file is named only on a whole-table record of a load's prefixes, epoch_change's
+            # _check_unconfirmed; an owed one goes to _confirm_owed), so it guards an unchecked record alone
+            return await self._recover(table, request, why)
+        delta, _ = await self._delta_from_l3(
+            table,
+            (),
+            record.prefixes or (),
+            record.copy_prefixes or (),
+            bracket=record,
+            # an unconfirmed file is named only on a load's record (epoch_change._check_unconfirmed), so the record is
+            # a load request's by its form alone: no marker read is needed to tell it from a run delete's
+            load=_load_request_stamp(record),
+            load_proven=True,
+        )
+        written = await asyncio.to_thread(write_delta_file, root, delta, Path(request.file).stem, confirmed=True)
+        if written != request.file:
+            raise ValueError(f"{table.name}: the confirmed file was named {written!r}, not {request.file!r}")
+        log.warning(
+            "a failed load request's unconfirmed delta file was lost before it was confirmed: the writer rebuilt it "
+            "from L3 by the load's prefixes alone, marked confirmed; no recovery of the table and no full",
+            extra={
+                "extra_data": {
+                    "table": table.name,
+                    "epoch": request.epoch,
+                    "file": request.file,
+                    "why": why,
+                    "prefixes": len(delta.prefixes),
                     "entries": delta.entries,
                 }
             },
@@ -1420,41 +1607,28 @@ class DeltaRecreator:
             keys = pa.table({column: pa.array([], pa.string()) for column in table.key})
             prefixes: list[dict[str, str]] = [{}]
         else:
-            prefixes = [dict(prefix) for prefix in record.prefixes or ()]
-            if record.whole_table and record.reason == RESET_REASON and {} not in prefixes:
-                prefixes.insert(0, {})
-            if record.rows:
-                # every record of the change naming the file (a change too large for one is several): its keys, exact
-                run = await self._run_of(table.name, record)
-                if not run.bounded:
-                    log.info(
-                        "an owed file's change has records not appended yet: it is written once every part is held",
-                        extra={"extra_data": {"table": table.name, "epoch": record.token, "file": file}},
-                    )
-                    return RecreateOutcome.PENDING
-                keys = _record_keys(run.rows, table.key)
-            elif record.s_min is not None and record.s_max is not None:
-                if self._notes is None:
+            reach = await self._commit_reach(table, record)
+            if isinstance(reach, RecreateOutcome):
+                return reach  # pending: a part of the change not appended yet
+            if isinstance(reach, str):
+                if reach != _NO_BRACKET:
                     return self._not_rebuilt(
                         table,
                         _Request(table=table.name, file=file, epoch=record.token),
                         RecreateOutcome.NO_BRACKET,
-                        "no epoch-range reader wired for an owed file's bracket",
+                        reach,
                     )
-                partial = not await self._bracket_whole(record.s_min)
-                found = await _bracket_keys(self._notes, table, record.s_min, record.s_max)
-                if isinstance(found, str):
-                    return self._not_rebuilt(
-                        table,
-                        _Request(table=table.name, file=file, epoch=record.token),
-                        RecreateOutcome.NO_BRACKET,
-                        f"range read: {found}",
-                    )
-                keys = found
+                # a record naming neither its keys nor a bracket: its prefixes' clears alone, as before
+                reach = _CommitReach(
+                    prefixes=_reach_prefixes(record),
+                    keys=pa.table({column: pa.array([], pa.string()) for column in table.key}),
+                    bracket=False,
+                    partial=False,
+                )
+            prefixes, keys, partial = list(reach.prefixes), reach.keys, reach.partial
+            if reach.bracket:
                 read = int(keys.num_rows)
                 _KEYS_READ.labels(table=table.name).inc(read)
-            else:
-                keys = pa.table({column: pa.array([], pa.string()) for column in table.key})
         written = (
             await asyncio.to_thread(
                 write_keys_file,
@@ -1505,6 +1679,357 @@ class DeltaRecreator:
             # file with no bracket): the owner reports this one written, and the hub removes its hold
             self._owed_written(OwedHold(table=table.name, s_min=record.s_min, file=file), record.token)
         return RecreateOutcome.RECREATED
+
+    async def _commit_reach(self, table: FollowedTable, record: EpochChange) -> _CommitReach | RecreateOutcome | str:
+        """what a commit's file is rebuilt from, by its record alone: the prefixes it cleared (a reset's whole-table
+        clear first), and its keys, exact from its records or read back from L3 by its bracket ``[s_min, s_max]``. The
+        one reading shared by an owed file (:meth:`_confirm_owed`) and a reset's lost plain file (:meth:`_reset_lost`).
+
+        WHY (2026-12-05, owner's ruling "a reset's lost file is rebuilt as the clear plus its commit's own rows"): a
+        reset's record names the whole table and no rows, yet its file carries the rows its transaction wrote after the
+        clear, which exist nowhere else but L3. The owed path already read them by the bracket; the plain path rebuilt
+        the file with neither the clear nor the rows, and a copy applying it kept every row from before the reset. One
+        reading for both, so the two never drift apart.
+
+        **The read's key**: the bracket read (:func:`_bracket_keys`) is the restore index's range read, ``(scope,
+        epoch, key...)`` one range a scope touched since ``s_min``; never the table. For a reset that wrote 5 rows into
+        a large table it touches those 5 versions, any other commit's rows of the table stamped in the same
+        milliseconds, and one scope epochs row a scope touched since ``s_min``.
+
+        **A later run delete in the same transaction** (a prefix the original file names beside the empty one, kept
+        only with its own newer stamp, ``TableDelta.clears``) is not named by the record (a reset names no prefix,
+        ``check_whole_reach``) and is not rebuilt. Its effect is in the rows: every version the run hid lies in the
+        bracket (the run's stamp is inside it), so its key comes back as a delete marker, which carries no stamp, and
+        the rebuilt file then claims none (:meth:`_reset_lost`). The owed path does the same.
+
+        **The clear's stamp** (2026-12-05, owner's rulings "a rebuilt reset's stamp is read from its marker row" and
+        "files rebuilt from L3 are written with their stamps"): the reset marker's own, read by key
+        (:meth:`_marker_stamps`), never the record's ``s_min``, which is the whole transaction's lowest stamp and below
+        the reset's when the transaction wrote another table first: a clear stamped there would keep held rows the
+        reset hid.
+
+        :param table: the table
+        :ptype table: FollowedTable
+        :param record: the commit's record naming its file
+        :ptype record: EpochChange
+        :return: the reach; ``pending`` while a part of the change is not appended yet; :data:`_NO_BRACKET` when the
+            record names neither keys nor a bracket; else why the bracket could not be read
+        :rtype: _CommitReach | RecreateOutcome | str
+        """
+        prefixes = _reach_prefixes(record)
+        if record.rows:
+            # every record of the change naming the file (a change too large for one is several): its keys, exact
+            run = await self._run_of(table.name, record)
+            if not run.bounded:
+                log.info(
+                    "a change rebuilt from its record has records not appended yet: it is written once every part is "
+                    "held",
+                    extra={"extra_data": {"table": table.name, "epoch": record.token, "file": record.delta_file}},
+                )
+                return RecreateOutcome.PENDING
+            return _CommitReach(prefixes=prefixes, keys=_record_keys(run.rows, table.key), bracket=False, partial=False)
+        if record.s_min is None or record.s_max is None:
+            return _NO_BRACKET
+        if self._notes is None:
+            return "no epoch-range reader wired for the record's bracket"
+        partial = not await self._bracket_whole(record.s_min)
+        found = await _bracket_keys(self._notes, table, record.s_min, record.s_max)
+        if isinstance(found, str):
+            return f"range read: {found}"
+        return _CommitReach(prefixes=prefixes, keys=found, bracket=True, partial=partial)
+
+    async def _reset_lost(
+        self, table: FollowedTable, request: _Request, root: Path, record: EpochChange, why: str
+    ) -> RecreateOutcome:
+        """a reset's plain file lost (missing, unreadable): rebuilt as the whole table's clear, then the rows its own
+        commit wrote, read from L3 by the commit's bracket (:meth:`_commit_reach`), marked recreated (and partial when
+        quiet-time cleanup may have taken a version in the bracket).
+
+        WHY (2026-12-05, owner's ruling "a reset's lost file is rebuilt as the clear plus its commit's own rows"): see
+        :meth:`_commit_reach`. A record naming no bracket (a broker built before ``s_max``) is never rebuilt as the clear
+        alone, which would drop the commit's rows from every copy: a copy's ask hands the table to decision 28's
+        recovery, a reader's named ask is answered ``no_bracket``.
+
+        :param table: the table
+        :ptype table: FollowedTable
+        :param request: the ask
+        :ptype request: _Request
+        :param root: the delta files' directory
+        :ptype root: Path
+        :param record: the reset's record naming the file
+        :ptype record: EpochChange
+        :param why: how the file was lost, for the log
+        :ptype why: str
+        :return: ``recreated``, ``pending``, ``recovering``, or ``no_bracket`` for a named ask
+        :rtype: RecreateOutcome
+        """
+        reach = await self._commit_reach(table, record)
+        if isinstance(reach, RecreateOutcome):
+            return reach
+        if isinstance(reach, str):
+            said = "the record names no bracket" if reach == _NO_BRACKET else reach
+            if request.named:
+                return self._not_rebuilt(table, request, RecreateOutcome.NO_BRACKET, f"a reset: {said}")
+            return await self._recover(table, request, f"{why}; a reset: {said}")
+        delta = _rebuilt_delta(table)
+        # the whole table's clear first, as the original file named it (a reset names no other prefix), stamped with
+        # the reset marker's epoch when its one row is read (None leaves the file unstamped: the readers' fallback)
+        stamps = await self._marker_stamps(table, record, ({},)) if delta.stamps else None
+        delta.clears_table(epoch=stamps[0] if stamps else None)
+        read = await self._keys_from_l3(table, delta, reach.keys)
+        written = await asyncio.to_thread(
+            write_delta_file,
+            root,
+            delta,
+            Path(request.file).stem,
+            recreated_at=datetime.now(UTC),
+            recreated_partial=reach.partial,
+        )
+        if written != request.file:
+            raise ValueError(f"{table.name}: the recreated file was named {written!r}, not {request.file!r}")
+        if reach.partial:
+            _RECREATED_PARTIAL.labels(table=table.name, why="reset_bracket").inc()
+        log.warning(
+            "the writer rebuilt a reset's lost delta file as the whole table's clear and its commit's own rows, read "
+            "from L3 by the commit's bracket",
+            extra={
+                "extra_data": {
+                    "table": table.name,
+                    "epoch": request.epoch,
+                    "file": request.file,
+                    "why": why,
+                    "s_min": record.s_min,
+                    "s_max": record.s_max,
+                    "keys": read,
+                    "entries": delta.entries,
+                    "partial": reach.partial,
+                    "stamped": delta.stamped,
+                }
+            },
+        )
+        return RecreateOutcome.RECREATED
+
+    async def _marker_stamps(
+        self, table: FollowedTable, record: EpochChange, prefixes: Sequence[Mapping[str, str]]
+    ) -> tuple[int, ...] | None:
+        """the stamp of each clear a rebuilt file names, in ``prefixes``' order: its own marker's epoch in L3, read by
+        the run-marker table's key, or None for the whole file when any one cannot be told exactly. The one rule for
+        every rebuilt clear: a reset's (the empty prefix, its reset marker) and a load's or a run delete's (a prefix,
+        its run marker).
+
+        WHY (2026-12-05, owner's rulings "a rebuilt reset's stamp is read from its marker row, not carried in the
+        record" and "a rebuilt load file reads its load's marker row for the clear's stamp"): the original file's
+        clear carries exactly the epoch its marker row was written at (``reset_table``'s reset marker;
+        ``delete_prefixes``' run markers, one a prefix, every one at the delete's one epoch,
+        ``SchemaBackedCollection.delete_prefixes`` and ``SqlL3Backend._run_marker_statements``). That row is in L3
+        already, so no record field and no message crossing to the hub is needed. The record's ``s_min`` is not it:
+        that is the transaction's lowest stamp, below the marker's when the transaction wrote another table first.
+
+        **The read's key**: ``(table_name, scope, prefix, epoch)``, the first three bound and ``epoch`` the range
+        ``[s_min, s_max]``, the commit's own stamps, which hold its markers' (each is drawn in the transaction). A
+        reset: the reset scope chr(30) and the empty prefix. A prefix: its scope column's value and its values in key
+        order joined by chr(31), as the marker's write spells them; the record's text is Python's spelling of the
+        value, the marker's the database's cast, which agree for the text and integer columns a run is keyed by. A
+        prefix spelt otherwise (a timestamp, a numeric) finds no row and the file stays unstamped, never wrongly
+        stamped. One statement a scope, its prefixes bound as one set, asking one row more than it names prefixes;
+        rows touched: the markers of the named prefixes inside the commit's span, one each. A load of one state's
+        prefix is one statement answering one row.
+
+        **None, the whole file unstamped, with a warning** when any prefix answers no marker (quiet-time cleanup
+        removed it once the commit's record is older than the change log holds; or the prefix is a reach the commit
+        never cleared: a load request's own file clears nothing, the delete of what it replaces is a transaction of
+        its own, below its bracket) or more than one (another transaction's marker of the prefix stamped inside the
+        commit's span, or a prefix cleared twice in one transaction): which is the clear's cannot be told, and a
+        guessed stamp is worse than none. Also None, with no read, for a record naming no bracket, a table that is
+        not versioned, or a prefix no marker can name (one not leading the key, or not naming its scope).
+
+        :param table: the table
+        :ptype table: FollowedTable
+        :param record: the commit's record, its bracket ``[s_min, s_max]``
+        :ptype record: EpochChange
+        :param prefixes: the clears, as the rebuilt file names them (text); the empty prefix a reset's
+        :ptype prefixes: Sequence[Mapping[str, str]]
+        :return: each clear's stamp, or None
+        :rtype: tuple[int, ...] | None
+        """
+        versioned = versioned_table(table.name, l3=True)
+        if versioned is None or record.s_min is None or record.s_max is None:
+            return self._unstamped(table, record, len(prefixes), "no_bracket")
+        # function-local: each clear's marker as (marker table, scope, prefix text), in the clears' order
+        spelled = [_marker_of(versioned, prefix) for prefix in prefixes]
+        named = [marker for marker in spelled if marker is not None]
+        if len(named) != len(spelled):
+            return self._unstamped(table, record, len(prefixes), "no_marker_names_it")
+        groups: dict[tuple[str, str], list[str]] = {}
+        for marker in named:
+            texts = groups.setdefault(marker[:2], [])
+            if marker[2] not in texts:
+                texts.append(marker[2])
+        # the marker table beside the followed one: its schema's, or the search path's when the name is bare; two
+        # calls so each names its table as written (keyed by table_name, scope, prefix; epoch bracketed; one row each)
+        owner = table.name.rpartition(".")[0]
+        found: dict[tuple[str, str, str], int] = {}
+        for (markers, scope), texts in groups.items():
+            one = len(texts) == 1
+            if owner:
+                page = await keyset_page(
+                    self._l3,
+                    f"{owner}.{RUN_MARKERS_TABLE}",
+                    columns=("prefix", EPOCH_COLUMN),
+                    by={"table_name": versioned.name, "scope": scope, "prefix": AnyOf(texts)},
+                    order=[Sort("prefix"), Sort("epoch", cast="bigint")],
+                    limit=len(texts),
+                    where=[
+                        Fragment(f't."{EPOCH_COLUMN}" >= $1', (record.s_min,)),
+                        Fragment(f't."{EPOCH_COLUMN}" <= $1', (record.s_max,)),
+                    ],
+                )
+            else:
+                page = await keyset_page(
+                    self._l3,
+                    RUN_MARKERS_TABLE,
+                    columns=("prefix", EPOCH_COLUMN),
+                    by={"table_name": versioned.name, "scope": scope, "prefix": AnyOf(texts)},
+                    order=[Sort("prefix"), Sort("epoch", cast="bigint")],
+                    limit=len(texts),
+                    where=[
+                        Fragment(f't."{EPOCH_COLUMN}" >= $1', (record.s_min,)),
+                        Fragment(f't."{EPOCH_COLUMN}" <= $1', (record.s_max,)),
+                    ],
+                )
+            answered = [texts[0] if one else str(row["prefix"]) for row in page.rows]
+            if page.next_cursor is not None or sorted(answered) != sorted(texts):
+                return self._unstamped(
+                    table,
+                    record,
+                    len(prefixes),
+                    "not_one_marker_each",
+                    markers=len(page.rows) + (page.next_cursor is not None),
+                )
+            for text, row in zip(answered, page.rows, strict=True):
+                found[(markers, scope, text)] = int(row[EPOCH_COLUMN])
+        return tuple(found[marker] for marker in named)
+
+    @staticmethod
+    def _unstamped(
+        table: FollowedTable, record: EpochChange, clears: int, why: str, *, markers: int | None = None
+    ) -> None:
+        """log why a rebuilt file's clears are written unstamped (:meth:`_marker_stamps`), and answer None.
+
+        :param table: the table
+        :ptype table: FollowedTable
+        :param record: the commit's record
+        :ptype record: EpochChange
+        :param clears: the clears the file names
+        :ptype clears: int
+        :param why: why no stamp is given
+        :ptype why: str
+        :param markers: the marker rows answered, where read
+        :ptype markers: int | None
+        :return: None
+        :rtype: None
+        """
+        log.warning(
+            "a rebuilt delta file is written unstamped: a clear's marker could not be told by key in the commit's "
+            "bracket",
+            extra={
+                "extra_data": {
+                    "table": table.name,
+                    "epoch": record.token,
+                    "clears": clears,
+                    "why": why,
+                    "markers": markers,
+                }
+            },
+        )
+
+    async def _load_stamps(
+        self,
+        table: FollowedTable,
+        record: EpochChange,
+        prefixes: Sequence[Mapping[str, str]],
+        stamp: int,
+        *,
+        proven: bool,
+    ) -> tuple[int, ...] | None:
+        """the stamp of each reach clear a load request's rebuilt file names: the load's own newest stamp ``stamp``
+        (:func:`_load_request_stamp`), the same for every prefix; or None for the whole file, with a warning, when the
+        record may be a run delete's instead.
+
+        WHY (2026-12-05, owner's ruling "a rebuilt load rows file's clear is stamped with the load's newest stamp", on
+        the condition of the late-apply tests in ``test_delta_recreate_load_stamp_orders``): a load request's own file is
+        rows only, and its rebuild clears each reach prefix and re-lands every row L3 holds live under it now, so the
+        clear had no marker and the file went unstamped; a copy applying it late (the readers' fallback, file order)
+        removed held rows newer than the load that L3 still holds and the file did not carry. Stamped with the load's
+        stamp, the clear removes only held rows below it (``HeldDeltaRows``: a clear at C removes rows strictly below
+        C), and every one of those L3 still holds live under the prefix is in the file. The load's own commit removed
+        nothing (a load inserts only; what it replaces is a transaction of its own, with its own file and markers), so
+        no row the clear keeps is one the commit took away.
+
+        **Telling a load request's record from a run delete's.** A record of a released writer's transaction (before
+        ``s_max``, every 0.96 release) has the same form: whole table, prefixes, ``s_min`` and no ``s_max``. Its clear's
+        true stamp is its run marker's, at or above its ``s_min``, and a clear stamped lower would keep rows the delete
+        hid. So, unless the record's form proves it a load's (``proven``: an unconfirmed file is named only on a
+        load's record), the run markers of the prefixes are read by the run-marker table's key
+        ``(table_name, scope, prefix, epoch)``, epoch at or above ``stamp``, one row asked a scope: any marker there
+        leaves the file unstamped. Quiet-time cleanup removes a marker only once its commit's record is older than the
+        change log holds (:meth:`_marker_stamps`), so a run delete whose record is in the log still has its marker.
+        A later commit's clear of the prefix (a second load's replace, a run delete) also leaves the file unstamped:
+        safe, not exact. Rows touched: the markers of the prefixes from ``stamp`` on, at most one a scope.
+
+        :param table: the table
+        :ptype table: FollowedTable
+        :param record: the load request's record
+        :ptype record: EpochChange
+        :param prefixes: the reach clears, as the rebuilt file names them (text)
+        :ptype prefixes: Sequence[Mapping[str, str]]
+        :param stamp: the load's own newest stamp
+        :ptype stamp: int
+        :param proven: the record is a load request's by its form alone
+        :ptype proven: bool
+        :return: each clear's stamp, or None
+        :rtype: tuple[int, ...] | None
+        """
+        if not proven:
+            versioned = versioned_table(table.name, l3=True)
+            if versioned is None:
+                return self._unstamped(table, record, len(prefixes), "no_bracket")
+            # function-local: each clear's marker as (marker table, scope, prefix text), in the clears' order
+            spelled = [_marker_of(versioned, prefix) for prefix in prefixes]
+            named = [marker for marker in spelled if marker is not None]
+            if len(named) != len(spelled):
+                return self._unstamped(table, record, len(prefixes), "no_marker_names_it")
+            groups: dict[tuple[str, str], list[str]] = {}
+            for marker in named:
+                texts = groups.setdefault(marker[:2], [])
+                if marker[2] not in texts:
+                    texts.append(marker[2])
+            # the marker table beside the followed one, named as written in each call (as in _marker_stamps)
+            owner = table.name.rpartition(".")[0]
+            for (_markers, scope), texts in groups.items():
+                if owner:
+                    page = await keyset_page(
+                        self._l3,
+                        f"{owner}.{RUN_MARKERS_TABLE}",
+                        columns=("prefix", EPOCH_COLUMN),
+                        by={"table_name": versioned.name, "scope": scope, "prefix": AnyOf(texts)},
+                        order=[Sort("prefix"), Sort("epoch", cast="bigint")],
+                        limit=1,
+                        where=[Fragment(f't."{EPOCH_COLUMN}" >= $1', (stamp,))],
+                    )
+                else:
+                    page = await keyset_page(
+                        self._l3,
+                        RUN_MARKERS_TABLE,
+                        columns=("prefix", EPOCH_COLUMN),
+                        by={"table_name": versioned.name, "scope": scope, "prefix": AnyOf(texts)},
+                        order=[Sort("prefix"), Sort("epoch", cast="bigint")],
+                        limit=1,
+                        where=[Fragment(f't."{EPOCH_COLUMN}" >= $1', (stamp,))],
+                    )
+                if page.rows:
+                    return self._unstamped(table, record, len(prefixes), "a_marker_at_or_after_the_load", markers=1)
+        return tuple(stamp for _ in prefixes)
 
     async def _bracket_whole(self, s_min: int) -> bool:
         """whether quiet-time cleanup can have removed nothing stamped at or above ``s_min``: its floor F (the oldest
@@ -1563,6 +2088,10 @@ class DeltaRecreator:
         rows: Sequence[ChangedRow],
         prefixes: Sequence[Mapping[str, str]],
         copy_prefixes: Sequence[Mapping[str, str]] = (),
+        *,
+        bracket: EpochChange | None = None,
+        load: int | None = None,
+        load_proven: bool = False,
     ) -> tuple[TableDelta, int]:
         """the change's rows as L3 holds them now: its prefixes' rows a page at a time, then its keys by key; a key L3
         no longer holds a delete marker.
@@ -1584,20 +2113,50 @@ class DeltaRecreator:
         :ptype prefixes: Sequence[Mapping[str, str]]
         :param copy_prefixes: the key prefixes they name dropped from the copy only, each once
         :ptype copy_prefixes: Sequence[Mapping[str, str]]
+        :param bracket: the commit's record, whose ``[s_min, s_max]`` the clears' marker rows are read in
+            (:meth:`_marker_stamps`) and whose ``s_max`` stamps the copy-only clears; None leaves every clear unstamped
+        :ptype bracket: EpochChange | None
+        :param load: for a load request's record (:func:`_load_request_stamp`), the load's own newest stamp, which its
+            reach clears take (:meth:`_load_stamps`); None for any other record
+        :ptype load: int | None
+        :param load_proven: the record's form alone proves it a load request's (an unconfirmed file's), so no marker
+            is read to tell it from a run delete's
+        :ptype load_proven: bool
         :return: the delta, and the keys read by key
         :rtype: tuple[TableDelta, int]
         """
         types = rail_arrow_types(table.columns)
         every = [column.name for column in table.columns]
-        delta = TableDelta(name=table.name, types=types, key=tuple(table.key))
+        delta = _rebuilt_delta(table)
         prefixes = [dict(prefix) for prefix in prefixes]
         dropped = [dict(prefix) for prefix in copy_prefixes]
         if prefixes:
-            # cleared before its rows, as the original file cleared them (decision 23)
-            delta.clears(prefixes)
+            # cleared before its rows, as the original file cleared them (decision 23). Each stamped (2026-12-05, owner's
+            # ruling "a rebuilt load file reads its load's marker row for the clear's stamp") with its own run marker's
+            # epoch, read by key in the commit's bracket, the epoch the original's clear carries; when any one cannot
+            # be told (none in the bracket, as for a reach prefix the commit never cleared, or two), every clear goes
+            # unstamped and the file claims no stamps (the readers' fallback, file order), never a guess. A load
+            # request's reach clears (a clear its original never had) take the load's own newest stamp instead
+            # (owner's ruling of 2026-12-05, :meth:`_load_stamps`)
+            if load is not None and bracket is not None and delta.stamps:
+                stamps = await self._load_stamps(table, bracket, prefixes, load, proven=load_proven)
+            else:
+                stamps = (
+                    await self._marker_stamps(table, bracket, prefixes)
+                    if delta.stamps and bracket is not None
+                    else None
+                )
+            if stamps is None:
+                delta.clears(prefixes)
+            else:
+                for prefix, stamp in zip(prefixes, stamps, strict=True):
+                    delta.clears([prefix], epoch=stamp)
         if dropped:
-            # the copy's own drops, after its rows, as the original file named them
+            # the copy's own drops, after its rows, as the original file named them, stamped as its writer stamped
+            # them: the commit's s_max (save_delta_files, owner's ruling of 2026-12-05 on the copy-only stamp)
             delta.copy_clears(dropped)
+            if delta.stamps and bracket is not None and bracket.s_max is not None:
+                delta.stamp_copy_clears(bracket.s_max)
         selected = ", ".join(quote_identifier(name) for name in types)
         for prefix in prefixes:
             if any(all(prefix.get(column) == value for column, value in drop.items()) for drop in dropped):
@@ -1671,7 +2230,10 @@ class DeltaRecreator:
         held = pa.concat_arrays(found) if found else pa.array([], pa.string())
         gone = keys.filter(pc.invert(pc.is_in(joined_key_texts(keys, table.key), value_set=held)))
         if gone.num_rows:
-            # a key L3 no longer holds: a delete marker, its values typed as the column binds them
+            # a key L3 no longer holds: a delete marker, its values typed as the column binds them. With no epoch
+            # (2026-12-05): the keyed read answers each key's newest LIVE version, so the version that hid it (a gone
+            # marker, a run marker, a reset) and its stamp are never read, and a marker given a guessed stamp is worse
+            # than none; the file then claims no stamps (TableDelta.stamped), the readers' fallback
             delta.deletes(
                 pa.table(
                     {
@@ -1681,6 +2243,78 @@ class DeltaRecreator:
                 )
             )
         return int(keys.num_rows)
+
+
+def _load_request_stamp(record: EpochChange) -> int | None:
+    """the load's own newest stamp when ``record`` has a load request's form, else None.
+
+    A load stamps every row it loads with one epoch, its row constant (``SchemaBackedCollection.load_files``:
+    ``constants[EPOCH_COLUMN] = next_epoch()``), sends it as the request's stamp (``SqlL3Backend.load_files``,
+    ``stamping_write``), and its broker names that as the record's ``s_min``, with no ``s_max`` (the hub's
+    ``l3.load_files`` records, success, stop and intent alike). So the record's ``s_min`` is the load's only stamp, and
+    its newest. A load request's record: whole table, key prefixes (its reach), no rows, no reason, ``s_min`` named,
+    ``s_max`` not. A record naming no ``s_min`` (a direct pool's load notes no stamp) gives None: the file stays
+    unstamped. The same form is a released writer's transaction record (:meth:`DeltaRecreator._load_stamps` tells
+    them apart).
+
+    :param record: the record
+    :ptype record: EpochChange
+    :return: the stamp, or None
+    :rtype: int | None
+    """
+    if not record.whole_table or not record.prefixes or record.rows or record.reason is not None:
+        return None
+    if record.s_max is not None:
+        return None
+    return record.s_min
+
+
+def _rebuilt_delta(table: FollowedTable) -> TableDelta:
+    """an empty delta for a file rebuilt from L3, stamping (:attr:`TableDelta.stamps`) exactly when the table's own
+    writer does: a versioned table (``row_versions``), whose writer draws every write's epoch.
+
+    WHY (2026-12-05, owner's ruling "files rebuilt from L3 are written with their stamps"): a rebuilt file that claimed
+    no stamps sent every reader to the file-order fallback, under which a late rebuilt clear removed held rows newer
+    than it. Each row read back from a versioned table carries its own epoch; a clear or a delete is given its stamp
+    only where the rebuild reads it exactly (its marker row, :meth:`DeltaRecreator._marker_stamps`), and any left
+    without one keeps the whole file unstamped (:attr:`TableDelta.stamped`), so no file claims a stamp it guessed. A
+    copy that holds no ``epoch`` column gets an unstamped file, as an original's would be.
+
+    :param table: the table
+    :ptype table: FollowedTable
+    :return: the delta
+    :rtype: TableDelta
+    """
+    return TableDelta(
+        name=table.name,
+        types=rail_arrow_types(table.columns),
+        key=tuple(table.key),
+        stamps=versioned_table(table.name, l3=True) is not None,
+    )
+
+
+def _marker_of(versioned: VersionedTable, prefix: Mapping[str, str]) -> tuple[str, str, str] | None:
+    """where a rebuilt clear's marker row is found in L3 (:meth:`DeltaRecreator._marker_stamps`): its marker table,
+    its ``scope`` and its ``prefix`` as the marker's write spells them (``threetears.core.ddl.run_markers``); None for a
+    clear no marker can name.
+
+    :param versioned: the table's versioned declaration
+    :ptype versioned: VersionedTable
+    :param prefix: the clear, its key columns' text; the empty prefix a reset's
+    :ptype prefix: Mapping[str, str]
+    :return: (marker table, scope, prefix text), or None
+    :rtype: tuple[str, str, str] | None
+    """
+    if not prefix:
+        return None if versioned.resets is None else (versioned.resets, TABLE_RESET_SCOPE, "")
+    columns = versioned.key[: len(prefix)]
+    if versioned.markers is None or set(prefix) != set(columns) or len(prefix) <= versioned.scope_at:
+        return None
+    return (
+        versioned.markers,
+        prefix[versioned.key[versioned.scope_at]],
+        _MARKER_SEPARATOR.join(prefix[column] for column in columns),
+    )
 
 
 async def _bracket_keys(notes: NotedKeysReader, table: FollowedTable, s_min: int, s_max: int) -> Any:

@@ -109,6 +109,7 @@ from typing import Any, BinaryIO, Final, Literal
 
 from threetears.core.backends.arrow_reply import _rail_value
 from threetears.core.collections.epoch_change import key_text
+from threetears.core.ddl.row_epoch import EPOCH_COLUMN
 from threetears.core.frozen_state import frozen, with_chunk, with_entry
 from threetears.observe import get_logger
 
@@ -126,6 +127,7 @@ except ImportError:  # NOSILENT: the snapshot extra is optional; a delta file re
     _PYARROW = False
 
 __all__ = [
+    "FULL_TABLE_METADATA",
     "ORDERED_METADATA",
     "DeltaChange",
     "DeltaFileRefusedError",
@@ -138,6 +140,9 @@ __all__ = [
     "HeldDeltaRows",
     "LoadDelta",
     "OWN_DELTA_SAVES",
+    "NO_FLOOR",
+    "RECORD_COPY_ONLY",
+    "RECORD_STAMP",
     "TableDelta",
     "CHECKED_FILE_TYPE",
     "CheckedFile",
@@ -150,6 +155,7 @@ __all__ = [
     "delta_file_version",
     "delta_files_root",
     "entity_key_batch",
+    "file_prefix_epochs",
     "file_prefixes",
     "fold_delta_tables",
     "in_key_order",
@@ -159,6 +165,7 @@ __all__ = [
     "one_batch",
     "packed_entity_keys",
     "part_rows_of",
+    "part_epochs_unknown",
     "read_delta_file_keys",
     "read_delta_key_rows",
     "read_delta_table",
@@ -233,6 +240,32 @@ _PREFIX_SCOPES_METADATA: Final = b"threetears.delta.prefix_scopes"
 #: this key applies such a prefix before the file's rows, so it keeps the file's own rows under it; every reader of rows
 #: must be at this version before a writer names one (the CHANGELOG says so)
 _COPY_ONLY_METADATA: Final = b"threetears.delta.copy_only_prefixes"
+#: the file's schema metadata, on a file whose writer stamped every clear (:data:`_STAMPED_METADATA`): a JSON list of
+#: integers, one a prefix of :data:`_PREFIXES_METADATA` in the same order (the copy-only ones last, as there), each the
+#: row epoch of that clear. A run delete's (a load's replace among them) is its run markers' epoch, a reset's its reset
+#: marker's (``ddl/run_markers.py``): the stamp L3 holds for the clear, below which it hides a row. A copy-only clear
+#: sends no statement, so it takes its commit's highest row epoch (``s_max``; a load's row constant), covering exactly
+#: its commit's rows at or below it (owner's ruling, 2026-12-05). A prefix a run delete cleared after a reset in the same
+#: write is named beside the empty prefix with its own, newer stamp (:meth:`TableDelta.clears`). Absent from a file
+#: whose writer stamped not every clear (every file written before 2026-12-05; a recreated or confirmed file whose
+#: rebuild could not read a stamp exactly; an operator's ``TRUNCATE``, which L3 records no stamp for): a reader then
+#: orders its clears by the file, as before.
+#:
+#: Why (the owner's ruling of 2026-12-04; design "readers keep the row with the newer row epoch", 2026-12-05): a reader
+#: comparing row epochs needs each clear's, or a late file's older row lands under a clear L3 already hid it with. The
+#: format expands first (owner's ruling, 2026-12-05): the version stays 4, a reader built before reads the metadata by
+#: key and ignores this one, and old and new pods read each other's files through a rolling upgrade. Each stamp is
+#: about 18 digits a prefix (``test_delta_file_stamps`` measures the bytes)
+_PREFIX_EPOCHS_METADATA: Final = b"threetears.delta.prefix_epochs"
+#: the file's schema metadata, ``b"1"``, on a file whose every delete marker carries its delete's row epoch in the
+#: table's ``epoch`` column (the epoch of the gone version L3 appended, :meth:`TableDelta.deletes`) and whose every
+#: prefix is stamped (:data:`_PREFIX_EPOCHS_METADATA`). Absent: a marker's epoch and a prefix's stamp are not known,
+#: and a reader falls back to the file's order for them, for good (owner's ruling, 2026-12-05). Written only for a
+#: table whose writer draws each write's epoch (``row_versions``, :attr:`TableDelta.stamps`). A file the writer
+#: recreated or confirmed from L3 carries it only when the rebuild knew every stamp exactly (owner's ruling,
+#: 2026-12-05): every row read back carries its epoch, and it holds no delete marker (the keyed read answers live rows
+#: alone, so a gone version's epoch is not read) and no clear but a reset's whose marker row was read
+_STAMPED_METADATA: Final = b"threetears.delta.stamped"
 #: the file's schema metadata: the format's version
 _FORMAT_METADATA: Final = b"threetears.delta.format"
 #: the file's schema metadata, on a file the writer wrote again from L3 for a failed load request (ruling C of
@@ -291,6 +324,10 @@ _DELTA_FORMAT: Final = b"4"
 #: order as it loads, a part at a time. Here, beside the volume's file format, so a copy's apply worker reads it
 #: without the fulls' module (and its DuckDB)
 ORDERED_METADATA: Final = b"threetears.full.ordered"
+#: a full's part's schema metadata naming its table (``volume_fulls.write_full_part``: every full's file and every
+#: piece carries it, a delta file never): how a copy's apply worker tells a full's part from a delta file applied or
+#: named as a part (:func:`part_epochs_unknown`). Here, beside :data:`ORDERED_METADATA`, for the same reason
+FULL_TABLE_METADATA: Final = b"threetears.full.table"
 
 #: the mark that ends every file on the volume, after the sha256 of the IPC bytes before it (:func:`write_volume_file`)
 _CHECKSUM_MARK: Final = b"3tsha256"
@@ -415,6 +452,20 @@ def _prefix_text(prefix: Mapping[str, Any]) -> dict[str, str]:
     return {column: key_text(value) for column, value in prefix.items()}
 
 
+def _newer(held: int | None, epoch: int | None) -> int | None:
+    """the stamp one clear named twice in a delta keeps: the newer, the one L3's later marker hides rows below; None
+    when either is unknown, so the file claims no stamp it cannot vouch for (:attr:`TableDelta.stamped`).
+
+    :param held: the stamp already recorded, or None
+    :ptype held: int | None
+    :param epoch: the stamp named again, or None
+    :ptype epoch: int | None
+    :return: the stamp kept, or None
+    :rtype: int | None
+    """
+    return None if held is None or epoch is None else max(held, epoch)
+
+
 def under_prefix(row: Mapping[str, Any], prefixes: Sequence[Mapping[str, str]]) -> bool:
     """whether a row (or a key, keyed by column) lies under one of ``prefixes``: each of a prefix's columns holds its
     value, compared as text (:func:`_prefix_text`).
@@ -535,6 +586,15 @@ class TableDelta:
         under them
     :ivar copy_prefix_scopes: beside :attr:`copy_prefixes`, one a prefix, the scope its writer named, as
         :attr:`prefix_scopes` is beside :attr:`prefixes`; empty while none is named
+    :ivar stamps: the table's writer draws each write's row epoch (``row_versions``), so every delete marker and clear
+        of its file can carry the epoch L3 holds for it, and the file says so when every one does
+        (:attr:`stamped`, :data:`_STAMPED_METADATA`). False for any other delta. A delta rebuilt from L3 stamps when
+        its table's writer does (``delta_recreate``), and its file claims stamps only when every marker and clear it
+        holds was given one (2026-12-05)
+    :ivar prefix_epochs: beside :attr:`prefixes`, one a prefix, the row epoch of its clear (a run marker's or a reset
+        marker's), or None where none was named (:data:`_PREFIX_EPOCHS_METADATA`)
+    :ivar copy_prefix_epochs: beside :attr:`copy_prefixes`, one a prefix, the copy-only clears' stamp, their commit's
+        highest row epoch, given as the file is saved (:meth:`stamp_copy_clears`), or None until then
     """
 
     name: str
@@ -549,6 +609,44 @@ class TableDelta:
     prefix_scopes: tuple[str | None, ...] = ()
     copy_prefixes: tuple[dict[str, str], ...] = ()
     copy_prefix_scopes: tuple[str | None, ...] = ()
+    stamps: bool = False
+    prefix_epochs: tuple[int | None, ...] = ()
+    copy_prefix_epochs: tuple[int | None, ...] = ()
+
+    @property
+    def stamped(self) -> bool:
+        """whether the file says every delete marker and clear it holds carries its row epoch
+        (:data:`_STAMPED_METADATA`): the table's writer stamps (:attr:`stamps`), every delete named its epoch, every
+        prefix cleared named its, and the copy-only clears were stamped at the save (:meth:`stamp_copy_clears`).
+        Reads only what the delta holds, a few entries a write.
+
+        :return: whether it does
+        :rtype: bool
+        """
+        if not self.stamps or EPOCH_COLUMN not in self.types:
+            return False
+        if any(epoch is None for epoch in (*self.prefix_epochs, *self.copy_prefix_epochs)):
+            return False
+        if len(self.prefix_epochs) != len(self.prefixes) or len(self.copy_prefix_epochs) != len(self.copy_prefixes):
+            return False
+        # a delete's part: ("deletes", keys, (), scope, epoch)
+        return all(rest[2] is not None for kind, _, *rest in chain.from_iterable(self.parts) if kind == "deletes")
+
+    def stamp_copy_clears(self, epoch: int) -> None:
+        """stamp every copy-only clear (:attr:`copy_prefixes`) with ``epoch``, as the file is saved: its commit's
+        highest row epoch (``s_max``; a load's row constant). It sends no statement, so L3 holds no stamp for it to
+        take. Why that number (owner's ruling, 2026-12-05, correcting the one of the same day that drew a new stamp
+        above it): a reader removes rows at or below a copy-only clear's stamp, so ``s_max`` covers exactly its
+        commit's rows, and every later writer already stays above it (the commit raises its scopes' ``last_epoch`` to
+        it, and the next writer's begin moves its clock past that). A stamp drawn after ``s_max`` is above
+        ``last_epoch``, where another process's writer could stamp a row at or below it.
+
+        :param epoch: the stamp, the commit's highest row epoch
+        :ptype epoch: int
+        :return: nothing
+        :rtype: None
+        """
+        self.copy_prefix_epochs = (epoch,) * len(self.copy_prefixes)
 
     def named_states(self) -> frozenset[str] | None:
         """every state the delta's rows and delete markers are of, as scopes (``prefix + str(value)``, the form a
@@ -590,7 +688,7 @@ class TableDelta:
             return None
         return frozenset(f"{prefix}{value}" for value in values)
 
-    def clears(self, prefixes: Sequence[Mapping[str, Any]], *, scope: Any = None) -> None:
+    def clears(self, prefixes: Sequence[Mapping[str, Any]], *, scope: Any = None, epoch: int | None = None) -> None:
         """add key prefixes the write cleared: every row under each left L3 before the rows the delta holds went in,
         and, for a table keyed without its scope, the scope the write cleared them in (:attr:`prefix_scopes`).
 
@@ -603,11 +701,27 @@ class TableDelta:
         rows' scope, and its caller (a write of one scope's change) names it. None leaves it unknown: a reader then
         takes the prefix as of every scope, as before.
 
+        **The clear's epoch** (``epoch``, :attr:`prefix_epochs`): the stamp of the run markers the clear wrote in L3,
+        which hide every row of the prefix below it (2026-12-05, design "readers keep the row with the newer row
+        epoch"). A prefix cleared twice in one delta keeps the newer stamp: L3's newer marker is the one that hides,
+        and no row of the table lies between the two (a marker after the transaction's own rows is refused).
+
+        **A prefix cleared after the whole table's clear** (:meth:`clears_table`, a reset earlier in the write) lies
+        inside it. It is recorded as its own entry, beside the empty prefix, when its stamp is above the reset's;
+        otherwise (at or below it, unknown, or a writer that does not stamp) it is not recorded, and the reset's stamp
+        stands for the file's one clear, as before. Why (2026-12-05): the run's markers in L3 hide its rows below the
+        run's newer stamp, and a reader comparing row epochs that knew only the reset's would take a late row of the
+        run stamped between the two. A reader built before reads the extra entry as one more prefix to clear, inside
+        the whole table's clear it already applies first, so it reads the file to the same rows
+        (``test_delta_file_stamps``, today's reader's twin).
+
         :param prefixes: each prefix, the leading key columns and their values
         :ptype prefixes: Sequence[Mapping[str, Any]]
         :param scope: the scope the prefixes were cleared in, the value of :attr:`scope_column` in their rows; None for
             none named
         :ptype scope: Any
+        :param epoch: the clear's row epoch, as L3's run markers hold it; None for none
+        :ptype epoch: int | None
         :return: nothing
         :rtype: None
         :raises ValueError: when rows were recorded first, a prefix names a column that does not lead the key, or a
@@ -628,12 +742,18 @@ class TableDelta:
             named = _prefix_text(prefix)
             if not named or set(named) != set(self.key[: len(named)]):
                 raise ValueError(f"{self.name}: {dict(prefix)} is not a key prefix of {list(self.key)}")
-            if self.prefixes == ({},):
+            if self.prefixes[:1] == ({},) and not self._newer_than_reset(epoch):
                 continue  # within the whole table's clear (clears_table): a reset's run markers beside it
             scopes = self.prefix_scopes or (None,) * len(self.prefixes)
-            if (named, said) not in zip(self.prefixes, scopes, strict=True):
+            epochs = self.prefix_epochs or (None,) * len(self.prefixes)
+            held = list(zip(self.prefixes, scopes, strict=True))
+            if (named, said) not in held:
                 self.prefixes = (*self.prefixes, named)
                 self.prefix_scopes = (*scopes, said)
+                self.prefix_epochs = (*epochs, epoch)
+            else:
+                at = held.index((named, said))
+                self.prefix_epochs = (*epochs[:at], _newer(epochs[at], epoch), *epochs[at + 1 :])
 
     def copy_clears(self, prefixes: Sequence[Mapping[str, Any]], *, scope: Any = None) -> None:
         """add key prefixes the write dropped from the copy only: every copy and the fold take out every row they hold
@@ -666,10 +786,13 @@ class TableDelta:
                 raise ValueError(f"{self.name}: {dict(prefix)} is not a key prefix of {list(self.key)}")
             scopes = self.copy_prefix_scopes or (None,) * len(self.copy_prefixes)
             if (named, said) not in zip(self.copy_prefixes, scopes, strict=True):
+                # unstamped until the file is saved (stamp_copy_clears), with the commit's highest row epoch
+                epochs = self.copy_prefix_epochs or (None,) * len(self.copy_prefixes)
                 self.copy_prefixes = (*self.copy_prefixes, named)
                 self.copy_prefix_scopes = (*scopes, said)
+                self.copy_prefix_epochs = (*epochs, None)
 
-    def clears_table(self) -> None:
+    def clears_table(self, *, epoch: int | None = None) -> None:
         """record that the write cleared the whole table first: a reset (``reset_table``'s marker, ``reset``'s
         ``TRUNCATE``). Named as the one empty prefix, ``{}``, in the same list a prefix clear is named in
         (:data:`_PREFIXES_METADATA`): every key lies under it (:func:`under_prefix`, :func:`_under_texts`), so a copy and
@@ -680,18 +803,42 @@ class TableDelta:
         form every reader already reads; nothing about the row format changes, and the file's bytes are the rows the
         reset's transaction wrote after its clear plus a two-byte prefix entry.
 
+        **The reset's epoch** (``epoch``): its reset marker's stamp, below which L3 hides every row (2026-12-05, as
+        :meth:`clears` takes a run marker's); a table reset twice in one delta keeps the newer. None for a reset L3
+        records no stamp for (an operator's ``TRUNCATE``): the file then claims no stamps (:attr:`stamped`). A reset
+        again after a reset and a prefix kept beside it (:meth:`clears`) leaves the one empty prefix with the newest
+        stamp of them all: the newest reset hides every row below it, the prefix's among them.
+
+        :param epoch: the reset marker's row epoch; None for none
+        :ptype epoch: int | None
         :return: nothing
         :rtype: None
         :raises ValueError: when rows or other prefixes were recorded first: the clear would take them out too, which
             the transaction did not do
         """
-        if self.parts or (self.prefixes and self.prefixes != ({},)):
+        if self.parts or (self.prefixes and self.prefixes[0] != {}):
             raise ValueError(
                 f"{self.name}: the table was cleared whole after other writes in one delta; a reset clears first, "
                 f"before any row of its transaction"
             )
+        stamp = epoch
+        for held in self.prefix_epochs or (None,) * len(self.prefixes):
+            stamp = _newer(held, stamp)
+        self.prefix_epochs = (stamp,)
         self.prefixes = ({},)
         self.prefix_scopes = (None,)  # the whole table: every scope's rows
+
+    def _newer_than_reset(self, epoch: int | None) -> bool:
+        """whether a prefix cleared after the whole table's clear (:meth:`clears_table`) is kept as its own entry: the
+        writer stamps, and ``epoch`` and the reset's stamp are both known and ``epoch`` is above it (:meth:`clears`).
+
+        :param epoch: the prefix's clear's stamp, or None
+        :ptype epoch: int | None
+        :return: whether it is kept
+        :rtype: bool
+        """
+        reset = self.prefix_epochs[0] if self.prefix_epochs else None
+        return self.stamps and reset is not None and epoch is not None and epoch > reset
 
     def rows(self, rows: Sequence[Mapping[str, Any]], written: Written) -> None:
         """add rows written, each keyed by column, and the columns their write set.
@@ -722,25 +869,37 @@ class TableDelta:
             self.parts = with_chunk(self.parts, (("arrow", rows, written),))
             self.entries += int(rows.num_rows)
 
-    def deletes(self, keys: Sequence[Sequence[Any]] | Any, *, scope: Any = None) -> None:
+    def deletes(self, keys: Sequence[Sequence[Any]] | Any, *, scope: Any = None, epoch: int | None = None) -> None:
         """add keys deleted, each its values in key order (or an Arrow table of the key columns, typed as the table's,
         which no key leaves), and, for a table whose key does not name a row's state, the state of them all: each
         marker carries it in :attr:`scope_column`, so the fold files the delete under that state's part (decision 27).
+
+        **The delete's epoch** (``epoch``): the stamp the delete's gone versions were appended at in L3, which each
+        marker carries in the table's ``epoch`` column. Why (2026-12-05, design "readers keep the row with the newer row
+        epoch", gap 1): a reader comparing row epochs turns a late older row of a deleted key away only by the delete's
+        stamp, and the marker is the only place a copy can learn it. The writer draws it before recording the delete
+        (``SchemaBackedCollection.delete_rows``), so the marker's and L3's are one stamp. None leaves it null, as every
+        marker was before (a table with no row epoch, a recreated file).
 
         :param keys: the keys
         :ptype keys: Sequence[Sequence[Any]] | pyarrow.Table
         :param scope: the keys' state, the value of :attr:`scope_column` in each of their rows; None for a table whose
             key names it
         :ptype scope: Any
+        :param epoch: the delete's row epoch, as L3 holds it on each gone version; None for none
+        :ptype epoch: int | None
         :return: nothing
         :rtype: None
         :raises DeltaFileRefusedError: when the table's markers carry a state and none is given: the marker would be
             filed under no state's part, and the deleted row would stay in the full
-        :raises ValueError: when a state is given for a table whose markers carry none
+        :raises ValueError: when a state is given for a table whose markers carry none, or an epoch for a table whose
+            rows carry none
         """
         if len(keys):
             check_delta_scope(self.name, self.scope_column, scope)
-            self.parts = with_chunk(self.parts, (("deletes", keys, (), scope),))
+            if epoch is not None and EPOCH_COLUMN not in self.types:
+                raise ValueError(f"{self.name}: a delete's epoch was named, and the table's rows carry no row epoch")
+            self.parts = with_chunk(self.parts, (("deletes", keys, (), scope, epoch),))
             self.entries += len(keys)
 
     def load(self, given: Sequence[Any], counts: Sequence[int], constants: Mapping[str, Any]) -> None:
@@ -785,7 +944,8 @@ class TableDelta:
             else:
                 # a marker of a table keyed without its state carries the state the delete named (decision 27)
                 state = {} if self.scope_column is None else {self.scope_column: rest[1]}
-                segments.append(("deleted", _marker_table(part, self.key, state, self.types)))
+                # and the delete's row epoch, when its writer named one (deletes: why)
+                segments.append(("deleted", _marker_table(part, self.key, state, self.types, epoch=rest[2])))
         return segments
 
     def table(
@@ -829,7 +989,23 @@ class TableDelta:
             scope_column=self.scope_column,
             copy_prefixes=self.copy_prefixes,
             copy_prefix_scopes=self.copy_prefix_scopes,
+            # WHY (2026-12-05, owner's ruling "files rebuilt from L3 are written with their stamps"): a file read back
+            # from L3 is stamped exactly as an original is, when its delta says every marker and clear carries its
+            # stamp (stamped); the rebuild builds its delta stamping only where it knows each one exactly
+            # (delta_recreate), so a recreated or confirmed file claims none it cannot vouch for
+            prefix_epochs=self.stamped_epochs(),
         )
+
+    def stamped_epochs(self) -> tuple[int, ...] | None:
+        """every clear's stamp, in the order the file names its prefixes (the copy-only ones last), when the file says
+        it is stamped (:attr:`stamped`); None when it does not.
+
+        :return: the stamps, or None
+        :rtype: tuple[int, ...] | None
+        """
+        if not self.stamped:
+            return None
+        return tuple(epoch for epoch in (*self.prefix_epochs, *self.copy_prefix_epochs) if epoch is not None)
 
 
 def _rows_table(rows: Sequence[Mapping[str, Any]], types: Mapping[str, Any], defaults: Mapping[str, Any]) -> Any:
@@ -878,10 +1054,16 @@ def _rows_table(rows: Sequence[Mapping[str, Any]], types: Mapping[str, Any], def
 
 
 def _marker_table(
-    keys: Sequence[Sequence[Any]] | Any, key: Sequence[str], state: Mapping[str, Any], types: Mapping[str, Any]
+    keys: Sequence[Sequence[Any]] | Any,
+    key: Sequence[str],
+    state: Mapping[str, Any],
+    types: Mapping[str, Any],
+    *,
+    epoch: int | None = None,
 ) -> Any:
     """delete markers as the table's columns: the key columns set, the state a table keyed without it carries
-    (decision 27), every other column null; a column at a time, never a row made.
+    (decision 27), the delete's row epoch when its writer named one (:meth:`TableDelta.deletes`), every other column
+    null; a column at a time, never a row made.
 
     :param keys: the keys deleted, each its values in key order; or an Arrow table of the key columns, taken as it is
     :ptype keys: Sequence[Sequence[Any]] | pyarrow.Table
@@ -891,13 +1073,18 @@ def _marker_table(
     :ptype state: Mapping[str, Any]
     :param types: column name -> its Arrow type, in order
     :ptype types: Mapping[str, pyarrow.DataType]
+    :param epoch: the delete's row epoch, every marker's ``epoch``; None leaves the column null
+    :ptype epoch: int | None
     :return: the markers
     :rtype: pyarrow.Table
     """
     count = len(keys)
     columns = []
     for name, kind in types.items():
-        if name in key and isinstance(keys, pa.Table):
+        if name == EPOCH_COLUMN and epoch is not None:
+            # one stamp for every marker of the delete: laid out by Arrow, no Python value a marker
+            columns.append(pa.repeat(pa.scalar(epoch, kind), count))
+        elif name in key and isinstance(keys, pa.Table):
             columns.append(keys.column(name).combine_chunks().cast(kind))
         elif name in key:
             at = list(key).index(name)
@@ -991,6 +1178,7 @@ def build_file_table(
     scope_column: str | None = None,
     copy_prefixes: Sequence[Mapping[str, str]] = (),
     copy_prefix_scopes: Sequence[str | None] = (),
+    prefix_epochs: Sequence[int] | None = None,
 ) -> Any:
     """a delta file's table from its segments (:meth:`TableDelta.segments`): each typed as the table's columns, its
     rows marked deleted or not and each naming the columns its write set, joined, put in key order (a key's rows in the
@@ -1032,12 +1220,17 @@ def build_file_table(
     :param copy_prefix_scopes: beside ``copy_prefixes``, the scope each was named in as text, or None
         (:attr:`TableDelta.copy_prefix_scopes`); empty for none named
     :ptype copy_prefix_scopes: Sequence[str | None]
+    :param prefix_epochs: for a file whose every delete marker and clear is stamped (:meth:`TableDelta.stamped_epochs`),
+        each clear's stamp, ``prefixes`` then ``copy_prefixes``: written (:data:`_PREFIX_EPOCHS_METADATA`) with the
+        file's word that it is stamped (:data:`_STAMPED_METADATA`). None for a file that claims no stamps
+    :ptype prefix_epochs: Sequence[int] | None
     :return: the file's table
     :rtype: pyarrow.Table
     :raises ImportError: without pyarrow
     :raises ValueError: when a write names a column the table does not have, a load's rows are not as many as its
         files hold, ``recreated_at`` is naive, or ``recreated_partial`` is given without it; when ``prefix_scopes``
-        name a scope but are not one a prefix, or name no ``scope_column`` of the table outside its key
+        name a scope but are not one a prefix, or name no ``scope_column`` of the table outside its key; when
+        ``prefix_epochs`` are not one integer a prefix, or a delete marker of a file said stamped has no epoch
     """
     if not _PYARROW:
         raise ImportError("a delta file needs pyarrow: install 3tears[snapshot]")
@@ -1116,6 +1309,8 @@ def build_file_table(
         metadata[_PREFIX_SCOPES_METADATA] = json.dumps({"column": scope_column, "values": list(prefix_scopes)}).encode()
     if copy_prefixes:
         metadata[_COPY_ONLY_METADATA] = json.dumps(list(range(before, len(prefixes)))).encode()
+    if prefix_epochs is not None:
+        metadata.update(_stamped_metadata(name, joined, len(prefixes), prefix_epochs))
     if confirmed:
         metadata[_CONFIRMED_METADATA] = _CONFIRMED_FROM_L3
     if recreated_at is not None:
@@ -1125,6 +1320,35 @@ def build_file_table(
     if ordered:
         metadata[ORDERED_METADATA] = json.dumps(list(key)).encode()
     return joined.replace_schema_metadata(metadata)
+
+
+def _stamped_metadata(name: str, joined: Any, count: int, prefix_epochs: Sequence[int]) -> dict[bytes, bytes]:
+    """the metadata of a file whose writer stamped every delete marker and clear: each clear's stamp, one a prefix
+    (:data:`_PREFIX_EPOCHS_METADATA`), and the word that every one is stamped (:data:`_STAMPED_METADATA`). Checked
+    first, so a file never says it is stamped when it is not: one integer a prefix, and no delete marker with a null
+    ``epoch`` (one vectorised pass over two columns the file holds).
+
+    :param name: the table
+    :ptype name: str
+    :param joined: the file's rows and markers
+    :ptype joined: pyarrow.Table
+    :param count: how many prefixes the file names
+    :ptype count: int
+    :param prefix_epochs: each clear's stamp, in the file's order
+    :ptype prefix_epochs: Sequence[int]
+    :return: the two entries
+    :rtype: dict[bytes, bytes]
+    :raises ValueError: when the stamps are not one integer a prefix, or a marker carries no epoch
+    """
+    stamps = list(prefix_epochs)
+    if len(stamps) != count or any(not isinstance(stamp, int) or isinstance(stamp, bool) for stamp in stamps):
+        raise ValueError(f"{name}: a stamped file's clears carry one integer stamp a prefix: {stamps!r} for {count}")
+    if EPOCH_COLUMN not in joined.column_names:
+        raise ValueError(f"{name}: a stamped file's rows carry a row epoch, and the table has no {EPOCH_COLUMN!r}")
+    unstamped = pc.and_(joined.column(_DELETED_COLUMN), pc.is_null(joined.column(EPOCH_COLUMN)))
+    if pc.any(unstamped).as_py():
+        raise ValueError(f"{name}: a stamped file's delete marker carries no epoch")
+    return {_PREFIX_EPOCHS_METADATA: json.dumps(stamps).encode(), _STAMPED_METADATA: b"1"}
 
 
 def _build_keys_file_table(
@@ -1299,6 +1523,11 @@ class DeltaTable:
     :ivar copy_prefixes: the copy-only clears among :attr:`prefixes` (:data:`_COPY_ONLY_METADATA`), typed as they are;
         None for none. A copy's merge marks the keys they leave not held (:meth:`HeldDeltaRows.dropped`), so the rows
         a writer's copy-only drop removed are counted as let go where the copy removes them
+    :ivar prefix_epochs: beside :attr:`prefixes`, one a prefix in the same order, each clear's stamp
+        (:func:`file_prefix_epochs`), when the file says every delete marker and clear it holds is stamped
+        (:func:`_file_stamped`); None for a file that does not: its deletes and clears keep the order of the files
+    :ivar copy_only: the positions, among :attr:`prefixes`, of the copy-only clears (:data:`_COPY_ONLY_METADATA`): a
+        reader of stamps removes rows at or below a copy-only clear's stamp, and below any other clear's
     """
 
     table: str
@@ -1313,6 +1542,18 @@ class DeltaTable:
     ordered: bool = False
     copy_only_rows: int = 0
     copy_prefixes: Any = None
+    prefix_epochs: Any = None
+    copy_only: tuple[int, ...] = ()
+
+    @property
+    def stamped(self) -> bool:
+        """whether the file says every delete marker (its ``epoch``) and clear (:attr:`prefix_epochs`) carries its row
+        epoch (:func:`_file_stamped`).
+
+        :return: whether it does
+        :rtype: bool
+        """
+        return self.prefix_epochs is not None
 
     def whole_rows(self, columns: Collection[str]) -> bool:
         """whether applying this file leaves each key it holds exactly its row here, whatever a copy held of it: in key
@@ -1350,6 +1591,11 @@ class DeltaKeys:
         a record naming it unconfirmed may be applied from it
     :ivar keys_only: the file names keys without their rows (:data:`_KEYS_ONLY_METADATA`): a reader of rows reads
         these keys' current rows by key from the durable store
+    :ivar copy_only: the positions, among :attr:`prefixes`, of the copy-only clears (:data:`_COPY_ONLY_METADATA`), as
+        :attr:`DeltaTable.copy_only` names them. Why (2026-12-05): a failed load's unconfirmed file can carry its
+        load's drops, and the writer confirming it took every prefix here for an ordinary clear and read L3 under
+        each; a failed request's drops never apply, so the confirm leaves these out
+        (``DeltaRecreator._confirmed_delta``)
     """
 
     key: tuple[str, ...]
@@ -1358,6 +1604,7 @@ class DeltaKeys:
     table: str = ""
     confirmed: bool = False
     keys_only: bool = False
+    copy_only: tuple[int, ...] = ()
 
 
 @contextmanager
@@ -1483,6 +1730,47 @@ def file_prefixes(schema: Any, scope_column: str | None = None) -> Any:
     return pa.Table.from_arrays(
         [*columns[: len(key)], pa.array(widths, pa.int32()), *columns[len(key) :]], schema=declared
     )
+
+
+def _file_stamped(metadata: Mapping[bytes, bytes] | None) -> bool:
+    """whether a delta file says every delete marker and clear it holds carries its row epoch
+    (:data:`_STAMPED_METADATA`): a marker's in the table's ``epoch`` column, a clear's in :func:`file_prefix_epochs`.
+    False for every file written before 2026-12-05 and every file recreated or confirmed from L3: a reader orders their
+    deletes and clears by the file, as before (owner's ruling, 2026-12-05: that fallback stays).
+
+    :param metadata: the file's schema metadata
+    :ptype metadata: Mapping[bytes, bytes] | None
+    :return: whether it does
+    :rtype: bool
+    """
+    return metadata is not None and metadata.get(_STAMPED_METADATA) == b"1"
+
+
+def file_prefix_epochs(schema: Any) -> Any:
+    """each key prefix a delta file clears' row epoch, one a prefix in the order :func:`file_prefixes` answers them (the
+    copy-only clears last): a run delete's or a load's replace its run markers' epoch, a reset its reset marker's, a
+    copy-only clear its commit's highest row epoch (:data:`_PREFIX_EPOCHS_METADATA`). None for a file that is not
+    stamped (:func:`_file_stamped`): its clears are ordered by the file. Reads the metadata already decoded, no row.
+
+    :param schema: the file's schema, its metadata with it
+    :ptype schema: pyarrow.Schema
+    :return: the stamps, an int64 array (empty for a stamped file clearing nothing), or None
+    :rtype: pyarrow.Int64Array | None
+    :raises DeltaFileUnreadableError: when a file said stamped names no stamps, or not one integer a prefix
+    :raises KeyError: when the metadata names no prefixes (raised as unreadable by :func:`_decoding`)
+    """
+    metadata = schema.metadata or {}
+    if not _file_stamped(metadata):
+        return None
+    count = len(json.loads(metadata[_PREFIXES_METADATA]))
+    said = json.loads(metadata.get(_PREFIX_EPOCHS_METADATA, b"null"))
+    if (
+        not isinstance(said, list)
+        or len(said) != count
+        or any(not isinstance(stamp, int) or isinstance(stamp, bool) for stamp in said)
+    ):
+        raise DeltaFileUnreadableError(f"a stamped file's clears' stamps {said!r} are not one integer a prefix")
+    return pa.array(said, pa.int64())
 
 
 def _copy_only_positions(metadata: Mapping[bytes, bytes], count: int) -> list[int]:
@@ -1821,6 +2109,37 @@ def _checked_ipc(path: Path) -> tuple[Any, bytes]:
     return body, digest
 
 
+def part_epochs_unknown(rows: Any, epoch_type: Any) -> Any:
+    """a part file's rows as a copy holding the row epoch (``ddl/row_epoch.EPOCH_COLUMN``) loads them: a full's part
+    (:data:`FULL_TABLE_METADATA`) with every row's epoch null, a file with no epoch column given one, null; a delta
+    file's rows (applied as it is, or named as a part) as they are. Blocking: the copy's apply worker, or a thread.
+
+    **Why null** (2026-12-05, the owner's ruling that the copy keeps the row epoch): a full's rows are the fold's, and
+    the fold's epoch is not known exact. Until 2026-12-05 it kept a key's first epoch when a later file rewrote the
+    row (``HeldDeltaRows._changes``), and a part carries its held rows forward round after round, so a part written
+    today can still hold such an epoch. A copy loading it as exact would turn away a later file's row whose epoch lies
+    between the stale one and the true one. Null is "of an unknown version": the next file's row wins it by order, as
+    every copy applied before it held the epoch. Until a part says its epochs are exact (the fold's flag, not built),
+    every full's part loads so. A delta file's rows carry the epoch their writer stamped them with in L3: kept.
+
+    :param rows: the file's rows, its schema's metadata with them (``part_rows_of``, ``read_volume_file``)
+    :ptype rows: pyarrow.Table
+    :param epoch_type: the copy's type of the epoch column; None for a copy not holding it (the rows as they are)
+    :ptype epoch_type: pyarrow.DataType | None
+    :return: the rows
+    :rtype: pyarrow.Table
+    """
+    if epoch_type is None:
+        return rows
+    held = EPOCH_COLUMN in rows.column_names
+    if held and FULL_TABLE_METADATA not in (rows.schema.metadata or {}):
+        return rows
+    unknown = pa.nulls(rows.num_rows, epoch_type)
+    if held:
+        return rows.set_column(rows.schema.get_field_index(EPOCH_COLUMN), EPOCH_COLUMN, unknown)
+    return rows.append_column(EPOCH_COLUMN, unknown)
+
+
 def part_rows_of(body: Any) -> Any:
     """a part's rows from its checked IPC bytes (``delta_files.checked_volume_body``): mapped in place when the part is
     uncompressed, decoded when it is zstd (an older writer's part or delta), a delta's delete markers left out. Blocking: the copy's apply worker runs it, a part at a time.
@@ -1891,6 +2210,8 @@ def read_delta_table(path: Path, *, table: str | None = None) -> DeltaTable:
         # the copy-only clears among them: a few a file, named by position in the metadata already decoded
         copy_only = _copy_only_positions(metadata, prefixes.num_rows)
         copy_prefixes = prefixes.take(pa.array(copy_only, pa.int64())) if copy_only else None
+        # each clear's stamp, read off the metadata already decoded; None for a file that claims no stamps
+        prefix_epochs = file_prefix_epochs(read.schema)
         key = tuple(json.loads(metadata[_KEY_METADATA]))
         # as applied: a row under a copy-only clear left out, so every clear applies before the rows here
         read, left_out = _applied_rows(read)
@@ -1917,6 +2238,8 @@ def read_delta_table(path: Path, *, table: str | None = None) -> DeltaTable:
         ordered=ordered,
         copy_only_rows=left_out,
         copy_prefixes=copy_prefixes,
+        prefix_epochs=prefix_epochs,
+        copy_only=tuple(copy_only),
     )
 
 
@@ -1973,6 +2296,8 @@ def read_delta_file_keys(path: Path, *, table: str | None = None) -> DeltaKeys:
         keys.validate(full=True)
         texts = key_text_table(keys, key)
         confirmed = metadata.get(_CONFIRMED_METADATA) == _CONFIRMED_FROM_L3
+        # the copy-only clears among them, by position: the metadata already decoded, a few a file
+        copy_only = _copy_only_positions(metadata, len(prefixes))
     return DeltaKeys(
         key=key,
         keys=_first_written(texts, key),
@@ -1980,6 +2305,7 @@ def read_delta_file_keys(path: Path, *, table: str | None = None) -> DeltaKeys:
         table=named,
         confirmed=confirmed,
         keys_only=is_keys_only(metadata),
+        copy_only=tuple(copy_only),
     )
 
 
@@ -2417,6 +2743,17 @@ def _key_texts(columns: Sequence[Any]) -> Any:
     return columns[0] if len(columns) == 1 else pc.binary_join_element_wise(*columns, _KEY_SEPARATOR)
 
 
+#: a key no delete or clear of the pass has stamped (:class:`HeldDeltaRows`): the least int64, below every row epoch
+_NO_FLOOR: Final = -(2**63)
+#: :data:`_NO_FLOOR`, for the floors a copy seeds a pass with from its record (:meth:`HeldDeltaRows.seed`)
+NO_FLOOR: Final = _NO_FLOOR
+
+#: the columns :meth:`HeldDeltaRows.recorded` holds beside an entry's key and width: its stamp and whether it is a
+#: writer's copy-only drop, named as the copy's record names them (``shared_copy``'s record table)
+RECORD_STAMP: Final = "_3tears_stamp"
+RECORD_COPY_ONLY: Final = "_3tears_copy_only"
+
+
 class HeldDeltaRows:
     """some keys' rows as Arrow, each held or not, with delta files' changes applied in order exactly as
     :func:`~threetears.core.testing.delta_files.apply_delta_row` applies one, a column at a time over every key a file changes: never a Python row built.
@@ -2430,12 +2767,47 @@ class HeldDeltaRows:
     set and keeps every other (its ``date_created`` among them). A key under a prefix the file clears is not held
     before the file's own changes of it. A key's several changes in one file apply in the order written.
 
+    **Newer wins, for rows** (the owner's ruling of 2026-12-04): when the rows hold the row epoch (``epoch``), an
+    upsert whose epoch is below the row the key held before the file is turned away, as L3 keeps the newest; an equal
+    one applies; a null on either side, or a file lacking the column, applies as before. Every applied row's epoch is
+    taken, whatever its write set.
+
+    **Stamps of deletes and clears** (2026-12-05, build-order step 6), on rows holding the row epoch and a file that
+    says it is stamped (:attr:`DeltaTable.stamped`), as L3 hides a version only under a marker strictly newer than it
+    (``interfaces/keyed/keys.py``: a run marker hides rows with ``epoch < marker``; a reset passes rows with
+    ``epoch >= marker``; a key's gone version is its newest version only when it is above the row's):
+
+    - a delete marker at D removes the held row only when D is at or above its epoch (equal applies, by the files'
+      order, as an equal upsert does; L3 cannot hold two versions of a key at one epoch);
+    - a clear or reset at C removes the held rows under it strictly below C; a row at exactly C stays ("clears first,
+      then rows");
+    - a copy-only clear at C (its commit's highest row epoch) removes the held rows at or below C;
+    - in one pass of this instance, a later file's upsert of a key is turned away below the newest such stamp the pass
+      applied to the key: below a delete's D, below a clear's C, at or below a copy-only clear's C;
+    - a marker or clear of a file that claims no stamps, or a held row with no row epoch, applies in the files' order
+      as before, and an unstamped one is not remembered; within one file the written order holds (its clears, then its
+      rows), so a file's own clears and deletes never turn its own rows away.
+
+    **Across passes** (2026-12-05): a copy keeping a record of recent deletes seeds each key's floor from it before the
+    pass (:meth:`seed`), so a late upsert of a key whose delete or clear an earlier pass applied is turned away the same
+    way. A fold, and a copy keeping no record, remember the stamps for this instance alone.
+
     :ivar key: the table's key columns, in key order
     :ivar applied: how many changes were applied, each once
+    :ivar compared: how many file rows and markers were compared by row epoch with a held row or the pass's stamps,
+        and how many held rows a stamped clear compared with its stamp
+    :ivar turned_away: how many of those were not applied: a file row or marker older than the held row or the pass's
+        stamp, and a held row newer than a stamped clear
     """
 
     def __init__(
-        self, key: Sequence[str], keys: Any, types: Mapping[str, Any], *, instants: Collection[str] = ()
+        self,
+        key: Sequence[str],
+        keys: Any,
+        types: Mapping[str, Any],
+        *,
+        instants: Collection[str] = (),
+        record: bool = False,
     ) -> None:
         """the keys, none held yet.
 
@@ -2449,6 +2821,9 @@ class HeldDeltaRows:
         :param instants: the key columns of a ``timestamptz`` column: the keys and the rows' keys are matched by each
             instant's canonical text (:func:`key_text_table`), whichever spelling each holds
         :ptype instants: Collection[str]
+        :param record: keep the stamped deletes and clears this pass applies (:meth:`recorded`), for the copy's record
+            of recent deletes; False keeps nothing and does no more work than before
+        :ptype record: bool
         """
         self.key = tuple(key)
         self._instants = frozenset(instants)
@@ -2474,6 +2849,41 @@ class HeldDeltaRows:
         #: (:attr:`DeltaTable.copy_prefixes`): set by that clear, unset by any later change or clear of the key
         self._dropped = np.zeros(self._count, dtype=bool)
         self.applied = 0
+        #: the rows hold the row epoch: a file row is then compared with the held row by it (:meth:`_newer_or_unknown`)
+        self._stamped = EPOCH_COLUMN in self._types
+        self.compared = 0
+        self.turned_away = 0
+        #: per key, the stamp an upsert of a later file of this pass must reach (:data:`_NO_FLOOR` for none): the
+        #: newest delete's or clear's this pass applied to it (a copy-only clear's plus one, as it removes rows at or
+        #: below its stamp). Why one a key of this instance (2026-12-05): the instance already holds a value a column a
+        #: key, so the memory grows with the keys the pass changes or clears, never with the part
+        self._floor = np.full(self._count if self._stamped else 0, _NO_FLOOR, dtype=np.int64)
+        #: whether the stamped deletes and clears this pass applies are kept (:meth:`recorded`): only on rows holding
+        #: the row epoch, as only they are compared by stamp
+        self._record = record and self._stamped
+        #: the entries kept so far, one Arrow table a file's clears or a change's deletes (:meth:`recorded`): replaced
+        #: whole, a few a file the pass reads
+        self._entries: tuple[Any, ...] = ()
+        #: the writes whose clears are kept already: a file read again in the same pass is kept once
+        self._cleared_writes: frozenset[str] = frozenset()
+
+    def seed(self, floors: Any) -> None:
+        """raise each key's floor to ``floors`` before any file of the pass applies: the stamps of the deletes and
+        clears an earlier pass applied, read from the copy's record of recent deletes (``copy_key_work._record_floors``).
+        An upsert of a key below its floor is then turned away as one below a stamp this pass applied is
+        (:meth:`_newer_or_unknown`). Nothing on rows not holding the row epoch, which are never compared by stamp.
+
+        Why (2026-12-05): the floors were this pass's alone, so a late upsert of a key whose delete a copy applied in an
+        earlier pass brought the key back; the record keeps those stamps across passes, and seeding the same floors
+        keeps one rule for both.
+
+        :param floors: one stamp a key, in key position order (:data:`_NO_FLOOR` for none)
+        :ptype floors: numpy.ndarray
+        :return: nothing
+        :rtype: None
+        """
+        if self._stamped:
+            np.maximum(self._floor, np.asarray(floors, dtype=np.int64), out=self._floor)
 
     def positions_of(self, rows: Any) -> Any:
         """each row's key's position among the keys; -1 for a key not among them (:meth:`_positions`)."""
@@ -2571,9 +2981,15 @@ class HeldDeltaRows:
         reach = np.zeros(self._count, dtype=bool)
         reach[positions] = True
         cleared = np.zeros(self._count, dtype=bool)
+        # stamps are read only when the rows hold the row epoch and the file says every marker and clear is stamped
+        stamps = self._stamped and delta.stamped
+        floors = None
         if delta.prefixes is not None and delta.prefixes.num_rows:
-            cleared = self._under(delta.prefixes) & reach
-            self._held[cleared] = False
+            if stamps:
+                cleared, floors = self._stamped_clears(delta, reach)
+            else:
+                cleared = self._under(delta.prefixes) & reach
+                self._held[cleared] = False
         # a copy-only clear applies after the file's rows (its rows under one are left out of them): a key under one
         # ends this file not held, by the drop. Every other key the file reaches is the file's own word now
         dropped = (
@@ -2588,6 +3004,9 @@ class HeldDeltaRows:
         keys = at[rows]
         changed = np.zeros(self._count, dtype=bool)
         changed[keys] = True
+        # the keys holding a row from before this file (none under a prefix it clears): the rows a file row is compared
+        # with by row epoch. A key's own earlier change in this file unsets it, so its later ones apply in file order
+        before = self._held.copy() if self._stamped else None
         # each key's changes in the order written: every key's first change at once, then every second, ...
         order = np.lexsort((rows, keys))
         rows, keys = rows[order], keys[order]
@@ -2598,11 +3017,96 @@ class HeldDeltaRows:
             rank = np.arange(len(keys)) - np.repeat(starts, np.diff(np.append(starts, len(keys))))
             for nth in range(int(rank.max()) + 1):
                 this = rank == nth
-                self._changes(delta, keys[this], rows[this])
+                self._changes(delta, keys[this], rows[this], before)
+        if stamps and self._record and floors is not None and delta.write not in self._cleared_writes:
+            self._keep_clears(delta)
+        if stamps:
+            # remembered for the later files of this pass only after this file's own changes: within a file the
+            # written order holds, so its own clears and deletes never turn its own rows away
+            self._remember_markers(delta, keys, rows)
+            if floors is not None:
+                np.maximum(self._floor, floors, out=self._floor)
         return positions[~(changed[positions] | cleared[positions])]
 
-    def _changes(self, delta: DeltaTable, keys: Any, rows: Any) -> None:
-        """apply one change to each of ``keys``: the file's row at the same index of ``rows``.
+    def _stamped_clears(self, delta: DeltaTable, reach: Any) -> tuple[Any, Any]:
+        """a stamped file's clears of the keys in ``reach``: each held row under one is no longer held unless its row
+        epoch is at or above the clear's stamp (a copy-only clear's: above it); a held row with no row epoch is
+        cleared, as before. Counts the held rows compared and those a clear left (:attr:`compared`,
+        :attr:`turned_away`).
+
+        Why (2026-12-05, build-order step 6): a clear's stamp is its run or reset marker's in L3, which hides only rows
+        strictly older than itself; a late record's clear applied in log order removed rows L3 still holds. The keys
+        under a clear are those the clear already reached before (a hash lookup a prefix width, :meth:`_under`), one
+        lookup a distinct stamp (a file's clears share one or two), and their held epochs are already in hand: one
+        vectorised compare, no read.
+
+        :param delta: the file, stamped
+        :ptype delta: DeltaTable
+        :param reach: per key, whether it reaches the file
+        :ptype reach: numpy.ndarray
+        :return: per key, whether a clear of the file reaches it; per key, the stamp a later file's upsert of it must
+            reach (:data:`_NO_FLOOR` for a key no clear reaches)
+        :rtype: tuple[numpy.ndarray, numpy.ndarray]
+        """
+        # a copy-only clear removes rows at or below its stamp: as integers, below its stamp plus one
+        bars = np.asarray(delta.prefix_epochs.to_numpy(zero_copy_only=False), dtype=np.int64).copy()
+        if delta.copy_only:
+            bars[list(delta.copy_only)] += 1
+        cleared = np.zeros(self._count, dtype=bool)
+        floors = np.full(self._count, _NO_FLOOR, dtype=np.int64)
+        for bar in np.unique(bars):
+            under = self._under(delta.prefixes.filter(pa.array(bars == bar))) & reach
+            cleared |= under
+            floors[under] = np.maximum(floors[under], bar)
+        at = np.flatnonzero(cleared & self._held)
+        if len(at):
+            held = self._columns[EPOCH_COLUMN].take(pa.array(at))
+            older = pc.fill_null(pc.less(held, pa.array(floors[at], pa.int64())), True)
+            gone = np.asarray(older.to_numpy(zero_copy_only=False), dtype=bool)
+            self.compared += len(at)
+            self.turned_away += int(len(at) - np.count_nonzero(gone))
+            self._held[at[gone]] = False
+        return cleared, floors
+
+    def _remember_markers(self, delta: DeltaTable, keys: Any, rows: Any) -> None:
+        """remember, for the later files of this pass, each stamped delete marker of the file among ``rows`` (the
+        file's changes of the keys it reaches, each at its key's position in ``keys``): an upsert of its key below its
+        epoch is then turned away (:meth:`_newer_or_unknown`), applied or not, as L3's gone version hides it.
+
+        :param delta: the file, stamped
+        :ptype delta: DeltaTable
+        :param keys: the keys' positions, one a change
+        :ptype keys: numpy.ndarray
+        :param rows: each change, as the file's row index
+        :ptype rows: numpy.ndarray
+        :return: nothing
+        :rtype: None
+        """
+        if not len(rows) or EPOCH_COLUMN not in delta.rows.column_names:
+            return
+        index = pa.array(rows)
+        marked = np.asarray(delta.deleted.take(index).to_numpy(zero_copy_only=False), dtype=bool)
+        if not marked.any():
+            return
+        epochs = self._typed(delta.rows.column(EPOCH_COLUMN).take(index), EPOCH_COLUMN)
+        known = marked & np.asarray(pc.is_valid(epochs).to_numpy(zero_copy_only=False), dtype=bool)
+        if known.any():
+            values = np.asarray(pc.fill_null(epochs, _NO_FLOOR).to_numpy(zero_copy_only=False), dtype=np.int64)
+            np.maximum.at(self._floor, keys[known], values[known])
+
+    def _newer_or_unknown(self, delta: DeltaTable, keys: Any, rows: Any, deleted: Any, before: Any) -> Any:
+        """which of one change a key apply by the row epoch rule: every one but an upsert whose row epoch is below the
+        row the key held before the file or below the stamp this pass remembers for the key, and, of a stamped file, a
+        delete marker below the held row. Counts the changes compared and those turned away (:attr:`compared`,
+        :attr:`turned_away`).
+
+        Why (the owner's ruling of 2026-12-04, built 2026-12-05): L3 keeps the newest row epoch of a key whatever the
+        order its commits' records reach the epoch log, and a writer's ledger may append a lost record late, after a
+        later commit's of the same key. Applying files in log order then left a copy holding a row L3 does not. Equal
+        epochs apply (the same version, idempotent). A null on either side, or a file lacking the column, applies, as
+        every file did before: rows of an older writer or a copy holding no epoch keep the log's order. Delete markers
+        of a file that claims no stamps keep the file order. The compare is over the rows this pass already holds by
+        key and the file already read: one vectorised compare, no read.
 
         :param delta: the file
         :ptype delta: DeltaTable
@@ -2610,11 +3114,69 @@ class HeldDeltaRows:
         :ptype keys: numpy.ndarray
         :param rows: each one's change, as the file's row index
         :ptype rows: numpy.ndarray
+        :param deleted: per change, whether it is a delete marker
+        :ptype deleted: numpy.ndarray
+        :param before: per key, whether it holds a row from before this file and no earlier change of this file
+        :ptype before: numpy.ndarray
+        :return: one flag a change: it applies
+        :rtype: numpy.ndarray
+        """
+        if EPOCH_COLUMN not in delta.rows.column_names:
+            return np.ones(len(keys), dtype=bool)
+        # with the held row: an upsert, and a stamped file's delete marker; with the pass's stamps: an upsert
+        with_held = before[keys] & (~deleted | delta.stamped)
+        floors = self._floor[keys]
+        with_floor = ~deleted & (floors > _NO_FLOOR)
+        met = with_held | with_floor
+        if not met.any():
+            return np.ones(len(keys), dtype=bool)
+        at = np.flatnonzero(met)
+        filed = self._typed(delta.rows.column(EPOCH_COLUMN).take(pa.array(rows[at])), EPOCH_COLUMN)
+        older = np.zeros(len(at), dtype=bool)
+        held_at = with_held[at]
+        if held_at.any():
+            held = self._columns[EPOCH_COLUMN].take(pa.array(keys[at[held_at]]))
+            below = pc.fill_null(pc.less(filed.filter(pa.array(held_at)), held), False)
+            older[held_at] = np.asarray(below.to_numpy(zero_copy_only=False), dtype=bool)
+        floor_at = with_floor[at]
+        if floor_at.any():
+            bar = pa.array(floors[at[floor_at]], pa.int64())
+            below = pc.fill_null(pc.less(filed.filter(pa.array(floor_at)), bar), False)
+            older[floor_at] |= np.asarray(below.to_numpy(zero_copy_only=False), dtype=bool)
+        self.compared += len(at)
+        self.turned_away += int(np.count_nonzero(older))
+        applies = np.ones(len(keys), dtype=bool)
+        applies[at[older]] = False
+        return applies
+
+    def _changes(self, delta: DeltaTable, keys: Any, rows: Any, before: Any = None) -> None:
+        """apply one change to each of ``keys``: the file's row at the same index of ``rows``; on a table holding the
+        row epoch, an upsert older than the row the key held before the file is turned away (:meth:`_newer_or_unknown`).
+
+        :param delta: the file
+        :ptype delta: DeltaTable
+        :param keys: the keys' positions, each once
+        :ptype keys: numpy.ndarray
+        :param rows: each one's change, as the file's row index
+        :ptype rows: numpy.ndarray
+        :param before: per key, whether it holds a row from before this file and no earlier change of this file; None
+            on a table not holding the row epoch
+        :ptype before: numpy.ndarray | None
         :return: nothing
         :rtype: None
         """
         index = pa.array(rows)
         deleted = np.asarray(delta.deleted.take(index).to_numpy(zero_copy_only=False), dtype=bool)
+        if before is not None:
+            applies = self._newer_or_unknown(delta, keys, rows, deleted, before)
+            if not applies.all():
+                keys, rows, deleted = keys[applies], rows[applies], deleted[applies]
+                index = pa.array(rows)
+            before[keys] = False
+            if not len(keys):
+                return
+            if self._record and delta.stamped and deleted.any():
+                self._keep_deletes(delta, rows[deleted])
         written = np.asarray(delta.written.take(index).to_numpy(zero_copy_only=False), dtype=np.int64)
         held = self._held[keys]
         named = set(delta.rows.column_names)
@@ -2622,6 +3184,13 @@ class HeldDeltaRows:
             sets = np.fromiter((name in columns for columns in delta.sets), dtype=bool, count=len(delta.sets))
             # a key not held takes the file's row whole; a held one the columns its write set
             from_file = ~held | sets[written]
+            if name == EPOCH_COLUMN:
+                # Why (2026-12-05): the row epoch is immutable on versioned tables, so no write's set names it, yet
+                # every write leaves a new version at its own epoch in L3. A held key kept its first epoch when a later
+                # file rewrote it, and a reader comparing epochs compared against a stale one. Every applied row's
+                # epoch is taken, a null one too (a file of an older writer, or one lacking the column): the row is then
+                # of an unknown version, and the next file's row wins it by order, never turned away by a stale epoch
+                from_file = np.ones(len(keys), dtype=bool)
             if not from_file.any():
                 continue
             values = (
@@ -2632,6 +3201,73 @@ class HeldDeltaRows:
             self._columns = with_entry(self._columns, name, self._placed(self._columns[name], keys, values))
         self._held[keys] = ~deleted
         self.applied += len(keys)
+
+    def _entry(self, keys: Any, width: Any, stamps: Any, copy_only: Any) -> Any:
+        """one batch of record entries: the key columns typed as the rows hold them, the width, the stamps, the
+        flags (:meth:`recorded`'s columns)."""
+        columns = [self._typed(keys.column(name), name) for name in self.key]
+        fields = [pa.field(name, self._types[name]) for name in self.key]
+        schema = pa.schema(
+            [*fields, pa.field(PREFIX_WIDTH, pa.int32()), (RECORD_STAMP, pa.int64()), (RECORD_COPY_ONLY, pa.bool_())]
+        )
+        return pa.Table.from_arrays([*columns, width, stamps, copy_only], schema=schema)
+
+    def _keep_clears(self, delta: DeltaTable) -> None:
+        """keep a stamped file's clears for :meth:`recorded`, each with its stamp and whether it is a copy-only drop:
+        every prefix the file clears, once a write (a clear is applied whole, whichever keys reach it)."""
+        prefixes = delta.prefixes.combine_chunks()
+        stamps = pc.cast(delta.prefix_epochs, pa.int64())
+        flags = np.zeros(prefixes.num_rows, dtype=bool)
+        if delta.copy_only:
+            flags[list(delta.copy_only)] = True
+        known = pc.is_valid(stamps)
+        entry = self._entry(
+            prefixes.select(list(self.key)), prefixes.column(PREFIX_WIDTH), stamps, pa.array(flags, pa.bool_())
+        ).filter(known)
+        self._cleared_writes = self._cleared_writes | {delta.write}
+        if entry.num_rows:
+            self._entries = (*self._entries, entry)
+
+    def _keep_deletes(self, delta: DeltaTable, rows: Any) -> None:
+        """keep the delete markers of a stamped file this pass applied (``rows``: their row indexes in the file, none
+        turned away) for :meth:`recorded`, each at its epoch; a marker with no epoch is not kept."""
+        if EPOCH_COLUMN not in delta.rows.column_names:
+            return
+        index = pa.array(rows)
+        epochs = pc.cast(delta.rows.column(EPOCH_COLUMN).take(index), pa.int64())
+        known = pc.is_valid(epochs)
+        count = len(rows)
+        entry = self._entry(
+            delta.rows.select(list(self.key)).take(index),
+            pa.array(np.full(count, len(self.key), dtype=np.int32)),
+            epochs,
+            pa.array(np.zeros(count, dtype=bool)),
+        ).filter(known)
+        if entry.num_rows:
+            self._entries = (*self._entries, entry)
+
+    def recorded(self) -> Any:
+        """the stamped key deletes and prefix clears (copy-only clears and resets among them) this pass applied, for
+        the copy's record of recent deletes: one row an entry, the key's columns typed as the rows hold them (null
+        past an entry's width), then ``arrow_keys.PREFIX_WIDTH`` (the key's width for a delete, 0 for a reset), then
+        :data:`RECORD_STAMP` and :data:`RECORD_COPY_ONLY`. A delete turned away, and any of a file that claims no
+        stamps, is not among them. Empty unless made with ``record``.
+
+        **Why** (2026-12-05): a copy compares a late upsert with the deletes and clears it applied in this pass alone;
+        the record of recent deletes keeps them across passes, so the merge hands them back as it applied them, in
+        the worker where it runs, never a Python object an entry.
+
+        :return: the entries, in the order applied
+        :rtype: pyarrow.Table
+        """
+        if self._entries:
+            return pa.concat_tables(self._entries)
+        return self._entry(
+            pa.table({name: pa.nulls(0, self._types[name]) for name in self.key}),
+            pa.array([], pa.int32()),
+            pa.array([], pa.int64()),
+            pa.array([], pa.bool_()),
+        )
 
     def dropped(self) -> Any:
         """per key, whether a writer's copy-only drop (:attr:`DeltaTable.copy_prefixes`) left it not held: the last file

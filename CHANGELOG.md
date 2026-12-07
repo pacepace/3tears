@@ -6,6 +6,393 @@ packages (bumped in lock-step).
 
 ## Unreleased
 
+### core: the record of recent deletes matches keys in Arrow's kernels, no Acero plan
+
+`copy_key_work`'s record work (a page's newest entry a key, the probes' distinct leading parts, a pass's keys' floors,
+the rows above the record, the rows a probe reached) matched keys by Acero `group_by` and hash joins; it now matches
+them by `arrow_keys`' key codes, the same rows as before (a null key matches nothing; a null value is never the
+greatest).
+
+**Added:** `greatest_at_keys` in `threetears.core.arrow_keys`.
+
+### core: a load request's rebuilt rows file stamps its reach clear with the load's own stamp
+
+A load request's own file holds rows only; rebuilt from L3 (`DeltaRecreator`, `_recreate` and `_confirm_lost`) it
+clears each reach prefix its record names and re-lands every row L3 holds live under it, and that clear was written
+unstamped. It now takes the load's one stamp, its record's `s_min` (the hub's `l3.load_files` records name the load's
+row constant there, and no `s_max`), so a copy applying the file late removes only held rows under the prefix below
+the load's stamp and compares the file's rows one by one, as for any file (owner's ruling, 2026-12-05, on the
+condition of `test_delta_recreate_load_stamp_orders`: every order of the rebuilt file against the other commits'
+files leaves the copy equal to L3). `_confirm_lost` stamps it on the record's form alone (an unconfirmed file is named
+only on a load's record). `_recreate` cannot tell a load's confirmed record from a released writer's run-delete
+record by its fields (whole table, prefixes, `s_min`, no `s_max`), so it first reads the prefixes' run markers at or
+above the stamp by the run-marker table's key, one row a scope; any marker there leaves the file unstamped (a run
+delete's own marker, or a later replace's or run delete's). A record naming no `s_min` stays unstamped.
+`_confirmed_delta` is unchanged: its clears are the file's own, and a load request's file holds none.
+
+### core: a transaction's highest stamp is never lowered by a later in-place draw
+
+`CallerTransaction.in_place_epoch` now keeps the transaction's highest stamp (`s_max`) as the greater of what it held
+and the stamp it draws, as a stamped write's reported stamps already did. Before, it set `s_max` to its draw, so a
+draw made after a stamped write whose rows carried a stamp above this process's clock lowered it: the transaction's
+scopes were touched (`last_epoch`), and its `before_commit` steps told, with a stamp below one it wrote.
+
+### core: a delta file rebuilt from L3 carries its stamps where each is known exactly
+
+A file the writer recreates or confirms from L3 (`DeltaRecreator`) for a versioned table is now written stamped, as
+its original was, when every stamp it needs is known exactly: each row read back carries its own row epoch, and each
+clear carries its own marker's epoch, read from the run-marker table by its key (`table_name`, `scope`, `prefix`,
+`epoch` within the commit's `[s_min, s_max]`): a reset's clear its reset marker's (the reset scope, the empty prefix),
+a load's or a run delete's clear of a prefix its run marker's (the prefix's scope value, its values joined as the
+marker's write joins them). One statement a scope, a set of its prefixes bound at once, answering one row a prefix: a
+load of one state's prefix is one statement and one row. A copy-only clear beside them takes the commit's `s_max`, as
+its writer stamps it. Readers then compare stamps on it as on any original, so a rebuilt reset or load applied late no
+longer removes or overwrites a held row newer than it. A rebuild that cannot know a stamp exactly writes the file
+unstamped, and readers keep the file-order fallback for it, as before: a file holding a delete marker (the keyed read
+answers live rows only, so the gone version's epoch is not read), a clear whose marker is not exactly one in the
+commit's bracket (cleanup removed it; two lie there; or a load request's reach prefix, which its own file never
+cleared, rebuilt as a clear), a record naming no bracket, and a copy whose columns hold no `epoch`. Keys-only (owed)
+files stay unstamped.
+
+**Changed:** `TableDelta.table` (and so `write_delta_file`) writes a confirmed or recreated file stamped when its
+delta is stamped (`TableDelta.stamped`); it used to drop the stamps whatever the delta held.
+
+### core: the copy's record of recent deletes keeps a 20-minute window and lets older minutes go whole
+
+For a table in `records=`, the follower keeps the newest row epoch the table's applied changes named (their records'
+`s_max`), never lowered. Each change it applies to the table carries a trim: every minute bucket of the record wholly
+below the window's floor (`cleanup_floor` of that epoch, 20 minutes behind) leaves the version whole in the same apply,
+read off the version's manifest; no row of a dropped bucket is read and every other bucket keeps its file. A bucket in
+the floor's own minute stays. No clock is read: a table that goes quiet keeps its record until its next change. The
+product's hooks hear nothing of it. An epoch a catch-up took from the durable list names no `s_max`, so it does not
+move the window.
+
+**Added:** the change page kind `TRIM` in `threetears.core.collections.shared_copy`;
+`SharedCopyStages.stage_record_trim`; `record_window` and `CopyFollower.newest_applied` in
+`threetears.core.collections.copy_follower`.
+
+**Changed:** `AppliedTables.reloaded` and `touched` never name a record table or its buckets.
+
+### core: the copy's merge reads its record of recent deletes, so a late older upsert stays away across passes
+
+For a table the backend keeps a record of (`SharedCopyBackend(records=)`), the follower reads the record by key for the
+keys a pass merges, beside its read of their held rows, in a query worker: for each key, its own entry and each leading
+part of it down to the reset's, in every minute bucket the record holds (named by the copy's version, never by listing
+the volume). That is at most keys x (key width + 1) probes a bucket, each a binary search in that bucket's part; no part
+of the table and no whole bucket is read. The merge seeds each key's floor with the newest entry reaching it, so a later
+file's upsert below a delete, a clear or a reset an earlier pass applied is turned away, as one below this pass's own
+already was (below the stamp; at or below it for a copy-only clear). The merge also leaves out any record row it would
+hand back that is not above what the record already holds for its depth and key, so a later change's lower stamp no
+longer replaces a higher one in its minute. The probes are counted as `copy_follower_record_probes_total{table}`. A
+table not in `records=` reads nothing more and behaves as before.
+
+A clear the pass applies whose prefix leads none of the keys it merged is not among the entries that read finds, so the
+merge hands its record row back apart, and the follower judges it by one keyed lookup of its own record key (bucket,
+depth, prefix: only its own minute's part, in a query worker), writing it only when it is above what the record holds.
+Only a pass handing back such a clear asks for that lookup; its rows are counted as
+`copy_follower_record_clear_lookups_total{table}`.
+
+Not yet: a pass applied wholly as it is skips the merge and so neither reads nor writes the record (only a copy whose
+rows hold no row epoch applies files as they are).
+
+**Added:** `HeldDeltaRows.seed`, `NO_FLOOR` in `threetears.core.collections.delta_files`; `record_probes` in
+`threetears.core.collections.copy_key_work`; `record_version_entries` in
+`threetears.core.collections.shared_copy`; `CopyQueries.record_entries`; `CopyReads.record_of_keys` and
+`QueriedReads.record_of_keys`; `KeyedCounts.probes`; `record_above` in `threetears.core.collections.copy_key_work`;
+`record_version_above` in `threetears.core.collections.shared_copy`; `CopyQueries.record_above`;
+`CopyReads.record_above` and `QueriedReads.record_above`.
+
+**Changed:** `copy_key_work.merged_job` takes the record's entries read for the pass (`recorded`, IPC; empty for none).
+Its answer, and `merged_answer`'s, gains a ninth element: the record rows of clears leading none of the keys merged,
+not yet judged (IPC, empty for none; None once read back).
+
+### core: a reset's lost delta file is rebuilt with its clear and its commit's own rows
+
+When a `reset_table` commit's delta file goes missing or unreadable, the writer used to rebuild it with no clear and no
+rows, so a copy applying it kept every row from before the reset. It now rebuilds it as the whole table's clear, then
+the rows the reset's own transaction wrote, read from L3 by the commit's stamp range (the restore index's range read,
+then by key: the commit's rows, never the table's). The same reading builds an owed file, so the two stay alike. A
+reset's record that names no stamp range (a broker built before `s_max`) is never rebuilt as the clear alone: a copy's
+ask hands the table to the recovery, and a reader's named ask is answered `no_bracket`. The rebuilt file, like every
+file read back from L3, claims no stamps, so readers apply its clear in the files' order.
+
+### core: the copy writes its record of recent deletes as it applies a delta-file table's changes
+
+For a table the backend keeps a record of (`SharedCopyBackend(records=)`), the copy's merge of delta files hands back
+the stamped key deletes and stamped prefix clears (copy-only clears and resets among them) it applied in the pass, each
+with its stamp, as the record's rows, built in the copy's worker process where the merge runs. A delete the merge turned
+away (older than the held row) and any delete or clear of a file that claims no stamps are not recorded. The follower
+stages them in the same change as the table's own rows, so they publish together. Each entry's key is spelled as the
+copy holds the table's rows (its instant and one-spelling text key columns respelled before the fill); the record table
+itself is never registered for respelling, as its "" fill is no instant. Within one change, entries sharing a bucket,
+depth and key keep the newest stamp. A table not in `records=` writes nothing new and does no more work.
+
+Product hooks hear nothing of a record table: `AppliedTables` leaves it out of every field, and `touched` names no
+minute bucket. Product SQL over the copy (`CopyQueries`) no longer sees a record table as a view.
+
+The merge reads the record (the entry above), so a late upsert of a key whose delete an earlier pass applied stays away.
+
+**Added:** `SharedCopyBackend.records`, `SharedCopyBackend.record_spec`, `SharedCopyStages.record_spec`,
+`SharedCopyStages.stage_record`, `HeldDeltaRows(record=)` and `HeldDeltaRows.recorded`, `RecordSpec` (with
+`RecordSpec.plain` and `RecordSpec.of_plain`), `record_rows` in
+`threetears.core.collections.copy_key_work`, `HIDDEN_PREFIXES` in `threetears.core.collections.shared_copy`.
+
+**Changed:** `copy_key_work.merged_job` takes a `record` spec as plain data (`RecordSpec.plain`: its schema as Arrow IPC
+bytes, rebuilt in the worker, as a worker process is handed plain data alone) and answers the record's rows as an eighth
+item.
+
+### core: the copy can declare a record of recent deletes beside a delta-file table
+
+`SharedCopyBackend(records=)` names the delta-file tables the copy keeps a record of recent deletes and clears for. The
+backend adds each one's record table itself (`SharedCopyBackend.record_table` names it): the entry's minute bucket, its
+depth (how many key columns it names, 0 for a reset), the table's key columns, never null (filled past the depth with
+"", 0, False or the epoch's first instant), its stamp and its copy-only flag, a part a minute bucket, never packed.
+Products never name it, so it is in no checkpoint and the start's whole settle of the derived tables never touches it.
+`SharedCopyBackend.record_page` builds its rows in Arrow. The copy's merge writes it (the entry above); nothing reads it
+yet; a copy given no `records` is unchanged. A record of a table keyed by a type with no fixed value (a float) is refused as the backend is made.
+
+**Added:** `SharedCopyBackend(records=)`, `SharedCopyBackend.record_table`, `SharedCopyBackend.record_page`, and
+`SharedCopy(records=)` in `threetears.core.testing.published_copy`.
+
+### core: a waiting table whose epoch log is replaced waits for the new log's recovered full
+
+A copy's table already waiting for a full (after a missing record, a reset, a lost or covered file, or past its held
+cap) kept its wait when its epoch log was then replaced. Every full the writer published after that was under the new
+log, and the old wait's bar was never met by one: the table served its old rows for ever. The wait now moves to the
+writer's recovery under the log read now, for the whole table, keeping what it heard: any full of the new log ends it.
+
+### core: a list catch-up's wait for a failed load's file no longer holds its copy-only drops' states
+
+A copy catching up from the durable list that met a failed load request's unconfirmed file waited for it holding every
+prefix the file names, its copy-only drops included. A failed request's drops never apply, and the log's walk holds
+only the record's prefixes, so those states stayed held until the writer's confirm for nothing. The wait now leaves the
+drops out. A confirmed file's drops still apply from the list as before.
+
+### core: a copy waiting for a lost log's recovery keeps its incarnation when a file wait joins
+
+A copy whose table's epoch log was lost waits for the writer's recovered full under the new log. When a delta file the
+copy also waited for was then answered `recovering` or `covered`, the joined wait dropped the new log's incarnation. A
+file of the lost log past the copy's mark left a wait no full could meet: the table served its old rows for ever. A
+file of the new log let the full be taken, but no change heard under the lost log was judged held by it, so those were
+applied again over the full and the lost log's own file waits never ended. The joined wait now keeps the incarnation:
+a lost-log epoch is met by any full of the new log, and a new-log epoch still needs a full at or past it.
+
+### core: confirming a failed load's file leaves its copy-only drops out
+
+A failed load request's unconfirmed file can carry its load's copy-only drops. The writer confirming it took them for
+ordinary clears: it read L3 under each drop's prefix (rows its own clear had already read) and wrote the drop into the
+confirmed file as a clear. A failed request's drops never apply, so the confirm now neither clears nor reads under
+them; a file key under a drop alone is read by key like any other key the request sent. Copies ended equal to L3
+before as well; one needless prefix read per drop per confirm is gone.
+
+**Added:** `DeltaKeys.copy_only`, the positions of the copy-only clears among `DeltaKeys.prefixes`
+(`read_delta_file_keys` fills it from the file's metadata).
+
+### core: the copy's as-it-is check can order whole files by their range of row stamps (switch, no caller yet)
+
+`copy_key_work.as_is_job(..., ranges, keep_newer=True)`: for a copy holding `epoch`, a whole file is applied
+as it is only when, for every one of its keys an earlier epoch of the pass names, that epoch's highest row stamp is at
+or below the file's lowest; otherwise it goes to the merge, which compares row epochs (counted `out_of_order`). Each
+epoch's range is its record's or list entry's (`s_min`, `s_max`). A record that says no range (every writer before
+`s_max`, all 0.96.x releases) has it worked out from the file's own `epoch` column, one min and max of the file already
+read in the worker (counted `worked_out`); a file whose rows carry no stamp goes to the merge (counted `unstamped`). A
+file's own clears never hold it back (they come before its rows in its own commit), but as the earlier file a clear
+with no stamp holds back every later whole file of its keys. Equal stamps apply. Cost: no read added (one file read a pass, as before) and no Python value a row.
+
+The switch is off by default and no production caller sets it, so a copy holding `epoch` still merges every file and a
+copy holding none still applies whole files as before. The copy follower now hands the check each epoch's range (from
+the log's records, and from the list entries a catch-up from the durable list applied) with the switch off; the
+follower wiring that turns it on with the apply's compare is the fast path's order 3, after the catch-up speed is
+measured on a quiet machine.
+
+**Added:** `as_is_job` takes `ranges` and `keep_newer` and answers the routes (`as_is_answer` reads them back as
+`out_of_order`, `worked_out`, `unstamped`); `ListCatchUp.ranges`; `DeltaFileRecord.s_min` and `s_max` (filled from the
+log's records and from list entries).
+
+### core: the shared copy's apply can keep the newer row (flag, no caller yet)
+
+`SharedCopyBackend.apply(..., keep_newer=True)` turns away a written row whose `epoch` is below the held row's of its
+key, both known: the copy keeps the held row, and the hooks never hear the written row (it is left out of
+`AppliedTables.rows`, the scopes touched, the locator and the rows counted). Equal applies; a null on either side, or a
+table or part with no `epoch` column, applies as before. The compare runs in the apply worker: on the keyed splice it
+gathers the held epoch at each replaced row's place (one 8-byte value and one compare a written row, no extra search);
+on a part rewritten by its join (not saying it is in key order) and on a table cut afresh, among the held rows the join
+already found. Only when a row is turned away are the rows filtered and the part spliced again. The hooks' derived
+pages are never compared.
+
+A row a located table's change moves to another scope's part is compared too, with the held row in the part it
+leaves: that part is mapped and its leaving keys searched before any part is rewritten (the search its own rewrite
+did, done earlier and handed to it, never twice), and the held epoch gathered at each place found. A moved row turned
+away stays in its old part, never lands in the new one, keeps its locator value, and the hooks hear neither part of
+it. Change cost, 5 rows into a located million-row table, 2 of them moved (one turned away) and one more turned away
+in place: compared 5, turned away 2; matched 31, located 250 and stamped 8, as unflagged; ordered 65 against 114 and
+parts mapped 5 against 6 unflagged (the parts only the turned-away rows touched are left alone).
+
+The flag is off by default and no caller sets it yet, so every change applies exactly as before; the copy follower's
+delta-file passes will set it (reports `design-delta-save-overlaps-the-copy.md`, the fast path's order 3).
+
+**Added:** `Applied.compared` (written rows compared with their held row's epoch) and `Applied.turned_away`;
+`Applied.mapped` (the held parts of the changed tables the rewrite mapped, each once, the locator's aside);
+`ApplyPlan.keep_newer`, which `apply_job` reads (off by default: a plan built without it applies as before).
+
+### core: readers keep the newer row against stamped deletes and clears, within one pass
+
+The shared apply (`HeldDeltaRows`, used by the copy's merge and by `fold_delta_tables`) now reads the stamps of a
+stamped file's deletes and clears when the rows hold an `epoch` column, as L3 hides a version only under a marker
+strictly newer than it:
+
+- A delete marker at D removes the held row only when D is at or above its epoch; an older one is turned away.
+- A prefix clear or reset at C removes the held rows under it below C; a row at exactly C stays. A copy-only clear at C
+  (its commit's highest row epoch) removes the rows at or below C.
+- Within one apply pass (one copy merge pass, one fold), a later file's upsert of a key is turned away below the newest
+  delete or clear stamp the pass applied to it (at or below, for a copy-only clear). Within one file the written order
+  still holds: a file's own clears and deletes never turn its own rows away.
+- A file that claims no stamps (every file written before them, a recreated or confirmed one, an operator's
+  `TRUNCATE` reset), or a held row with no epoch, applies in file order exactly as before, and is not remembered.
+- The fold no longer drops the deltas before a reset (and the part) when the reset is stamped and a delta before it in
+  the log holds a row, delete or clear at or above the reset's stamp (the reset's record reached the log late): it
+  folds the part and every delta, and the reset's clear removes what is older than it. A reset newer than everything
+  before it is folded from its own file alone, as before.
+
+**Not yet:** the stamps are remembered within one pass only. A late upsert of a key whose delete a copy applied in an
+earlier pass still brings the key back, until the record of recent deletes and clears is built (reports
+`design-delta-save-overlaps-the-copy.md`, build order step 8). The fold's part carries no epochs it vouches for, so a
+part row newer than a reset is still dropped when every delta before the reset is older than it (step 10).
+
+**Added:** `HeldDeltaRows.turned_away` (file rows and markers turned away, and held rows a stamped clear left);
+`HeldDeltaRows.compared` now also counts markers and held rows under a stamped clear. `DeltaTable.prefix_epochs`,
+`DeltaTable.copy_only`, `DeltaTable.stamped`. In `threetears.core.testing.delta_files`: `apply_delta_key`, the tests'
+per-key reference of these rules.
+
+Cost: vectorised compares over rows already in hand; no read, no L3 statement. A fold of 3 rows, a delete and a clear of
+a 3-row prefix into a million-row part merges 7 keys and compares 6 rows (`test_delta_fold_merge`), as many keys as
+before the stamps.
+
+**Consumers:** nothing to change; roll in any order. A copy or fold whose rows hold no `epoch` column (reports' copy
+drops it today) behaves as before.
+
+### core: a copy may hold the row epoch; a full's epochs load unknown
+
+A copy keeps the row with the newer row epoch only when it holds the epoch (the owner's ruling of 2026-12-05: the copy
+keeps it, as L3 and every delta file do). Holding it is the consumer's choice of the copy's columns, as for any column:
+list `epoch` among `FollowedTable.columns` (`FollowedTable.of(schema, columns=...)`) and among the copy's store schema
+(the schema the copy's backend holds the table in, which the writer's fold is handed as `FoldedTable.store`), nullable.
+Every path now carries it:
+
+- Rows read from L3 by key (the first warm, keys-only files, records naming no file) hold L3's epoch; rows applied from
+  delta files hold each file row's, as merged since this release's earlier entry.
+- A full's part loads every row's epoch null ("of an unknown version": the next file's row wins it by order, as
+  before). The fold's epoch is not known exact (it kept a key's first epoch when a later file rewrote the row, and parts
+  carry rows forward), and a copy loading it as exact could turn away a newer file row. This holds until a part can say
+  its epochs are exact. A part with no `epoch` column (every store piece written before a copy held it) loads too.
+- The fold writes the store's `epoch` column null in each store piece, so a copy still takes the piece as its bytes; a
+  store-layout file that holds any epoch is converted instead, its epochs loaded null. The fold's own file keeps its
+  epochs.
+- A copy holding the epoch merges every delta file rather than applying a whole file as it is (this release's earlier
+  entry): a slower catch-up until that path compares epochs too.
+
+Cost: 8 bytes a row in the copy's store (one int64 column). A 5-row change on a million-row copy holding it reads 5 held
+rows of the copy and makes no L3 statement (`test_copy_follower_reset_from_volume`).
+
+**Rolling upgrade.** A copy holding no epoch meets a newer writer's piece holding one: the piece is not its schema, so it
+converts it, leaving the column out (a start cost while the roll runs). A copy holding the epoch meets an older piece
+without it: converted, epochs null.
+
+**Consumers:** nothing to change to keep today's behaviour. To have the copy keep the newer row, add `epoch` to the
+copy's columns and its store schema (nullable) for each versioned delta-file table, in one release with the writer.
+
+### core: delta files carry the row epochs of their deletes and clears (format addition, version stays 4)
+
+A delta file of a versioned table (`row_versions`) now records the row epoch of every delete and clear it holds, so a
+later reader can keep the row with the newer row epoch, as L3 does, even when files arrive out of order. Readers use the
+stamps from this release's later entry ("readers keep the newer row against stamped deletes and clears").
+
+- A delete marker carries its delete's epoch in the table's `epoch` column (null before): the same stamp `mark_gone`
+  appends the gone version at in L3. The delete draws its epoch before recording the delete; no other stamp is drawn
+  in between, so a transaction's epochs keep their order.
+- New schema metadata `threetears.delta.prefix_epochs`: a JSON list of integers, one a prefix of
+  `threetears.delta.prefixes`, in the same order (copy-only clears last). A run delete's and a load's replace carry
+  their run markers' epoch, a reset its reset marker's; a copy-only clear, which sends no statement, its commit's
+  highest row epoch (`s_max`, the value its record names and its scopes' `last_epoch` is raised to; for a load, the
+  load's row constant). A reader removes rows at or below that stamp, which covers exactly the commit's own rows, and
+  every later writer's clock is already past it (owner's ruling, 2026-12-05). A write that names no highest row epoch
+  leaves its copy-only clears unstamped, and its file is not marked stamped.
+- A run deleted after a reset in the same transaction keeps its own stamp: the file names the empty prefix with the
+  reset's stamp and, beside it, the run's prefix with its newer stamp. A reader built before reads the extra prefix as
+  one more clear inside the whole-table clear it already applies, so it reads the same rows. A run stamped at or below
+  the reset, or any unstamped file, names the empty prefix alone, as before. A second reset after both leaves the empty
+  prefix alone with the newest stamp. A reset after a run delete of the same table in one transaction is still refused
+  before its marker is sent.
+- New schema metadata `threetears.delta.stamped = b"1"`: every marker and prefix in the file is stamped. Absent on every
+  older file, on a file the writer recreated or confirmed from L3, on an operator's `TRUNCATE` reset, and on any table
+  that is not versioned. Readers fall back to the file's order for those, for good.
+- New reader beside `file_prefixes`: `file_prefix_epochs(schema)` (an int64 array, or None for an unstamped file).
+- Cost: no L3 statement added. No byte a row; 38 bytes a prefix and about 230 a file (an Arrow IPC file writes its
+  schema metadata twice), measured in `test_delta_file_stamps`.
+
+The format version stays "4": every reader reads the metadata by key, so an old pod reads a new file and a new pod an
+old one through a rolling upgrade (owner's ruling, 2026-12-05).
+
+**Consumers:** nothing to change; roll in any order.
+
+### core: a ROW_STAMPED table may not opt in to delta files
+
+`TableSchema(row_epoch=ROW_STAMPED, delta_files=True)` is now refused where it is declared. The database picks a
+stamped row's epoch at the write (`GREATEST(epoch + 1, <stamp>)`), so a delta file written before the commit would carry
+a different epoch than L3 ends with. Declare the table `row_versions(<scope>)` to keep delta files, or leave
+`delta_files` off. No table in 3tears declares the combination, and the owner's ruling (2026-12-05) records none
+elsewhere.
+
+**Consumers:** nothing to change.
+
+### core: a failed load that replaced a prefix no longer leaves copies holding the prefix's old rows
+
+When a load replaced a prefix (cleared it, then wrote its rows) and failed part way, its clear had committed in L3, but
+the writer confirmed the load's readable file from its keys alone, read by key, and wrote no clear. A copy applies a
+file's own clears only, so every copy waiting on that file kept the prefix's old rows that L3 had deleted, and nothing
+would ever remove them. The writer now keeps each prefix the file clears and writes the rows L3 holds under it, read a
+page at a time by the prefix; the file's keys under no clear are read by key as before, and a load that only upserted
+is confirmed by its keys as before. Cost: a load of 5 landed rows under one prefix on a million-row table reads those 5
+rows, in one statement.
+
+**Consumers:** nothing to change; roll in any order.
+
+### core: a failed load's lost file is rebuilt from its own prefix, not the whole table
+
+When a failed load request's unconfirmed delta file was missing or unreadable as the writer went to confirm it, the
+writer handed the table to the whole-table recovery: every state of the table read from L3 (a load's record names no
+scopes and no notes bracket), then a full every waiting copy reloaded. The writer now rebuilds that one file from the
+load's prefixes, as it rebuilds a lost load file the log lists: each prefix cleared, then the rows L3 holds under it,
+read a page at a time by the prefix; written under the file's name marked confirmed, the fold told, the copies
+answered `recreated` and applying it as any load's file, with no full and no whole reload. A load that failed part way
+gets exactly what L3 holds under its prefix. A copy catching up from the list that meets such a lost file ends the same
+way. Only a record naming no prefix, which no checked record is, still goes to the recovery. Owner's ruling
+2026-12-05. Cost: a load of 5 rows under one prefix on a million-row table reads those 5 rows, in one statement.
+Counted under the existing `delta_file_recreations_total{outcome="recreated"}`, apart from `outcome="recovering"`.
+
+**Consumers:** nothing to change; roll in any order.
+
+### core: readers keep the row with the newer row epoch, for upserts
+
+Two commits of one key whose records reached the epoch log out of row-epoch order (a lost advance appended again
+later by the writer's ledger) left a copy, and the fold, holding the older row while L3 holds the newer: every applier
+let the last file win. The shared apply (`HeldDeltaRows`, used by the copy's merge and by `fold_delta_tables`) now
+compares row epochs when the rows hold an `epoch` column: an upsert whose epoch is below the row the key held before
+the file is turned away; an equal one applies (the same version). A null on either side, or a table, part or file
+holding no `epoch` column, applies in file order as before. Every applied row's `epoch` is now taken from the file
+row, whatever the write's set of columns (it is immutable on versioned tables, so no write names it, and a held key
+kept its first epoch). Delete markers, prefix clears and resets kept the file order here; their stamps are read from
+this release's later entry. A copy
+whose columns hold `epoch` no longer applies a whole file as it is (`copy_key_work.as_is_of`): it merges it, since only
+the merge compares the file row with the held row. Owner's ruling 2026-12-04; reports
+`design-delta-save-overlaps-the-copy.md`, build order steps 4 and 5. Cost: the compare uses the rows already read by
+key for the changed keys; no read, no scan (a fold of 5 changed rows into a million-row part compares 5).
+
+**Added:** `HeldDeltaRows.compared` (how many file rows were compared by row epoch).
+
+**Consumers:** nothing to change; roll in any order. A copy or fold whose rows hold no `epoch` column (reports' copy
+drops it today) behaves as before.
+
 ### core: a file set write says its written files' total bytes and gzip bytes
 
 A caller tallying what a write wrote (the reports' browser files move line) summed `bytes` and `gzip_bytes` over

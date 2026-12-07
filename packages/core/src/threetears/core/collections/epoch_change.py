@@ -1228,6 +1228,9 @@ class DeltaFileRecord:
         a reader taking keys takes them from it; a reader taking rows reads those keys' rows by key
     :ivar owed: :attr:`file` is owed by the table's owning writer, of this kind (:attr:`EpochChange.delta_file_owed`):
         a reader waits until the owner writes it marked confirmed; None on every other record
+    :ivar s_min: the commit's lowest row epoch (:attr:`EpochChange.s_min`), or None
+    :ivar s_max: the commit's highest row epoch (:attr:`EpochChange.s_max`), or None (a writer built before the field):
+        with :attr:`s_min`, the range a copy's as-it-is check orders whole files by (2026-12-05)
     """
 
     token: str
@@ -1241,6 +1244,8 @@ class DeltaFileRecord:
     position: int | None = None
     keys_only: bool = False
     owed: str | None = None
+    s_min: int | None = None
+    s_max: int | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -1327,6 +1332,8 @@ async def _delta_file_range(reader: EpochChangeReader, table: str, after: str, u
                 cleanup=change.cleanup_floor is not None,
                 keys_only=change.delta_file_keys_only,
                 owed=change.delta_file_owed,
+                s_min=change.s_min,
+                s_max=change.s_max,
             )
             for change in walk.changes
         ),

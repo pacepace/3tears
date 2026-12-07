@@ -23,9 +23,11 @@ from __future__ import annotations
 
 import asyncio
 import gc
+import math
 import os
 import sys
 import threading
+import time
 import weakref
 from collections.abc import Callable, Iterator, Sequence
 from contextlib import contextmanager
@@ -44,11 +46,18 @@ from threetears.core.cache.duckdb_binds import run_bound  # noqa: E402
 from threetears.core.collections import CollectionRegistry  # noqa: E402
 from threetears.core.collections.complete_copy import Unsettled  # noqa: E402
 from threetears.core.collections.copy_checkpoint import CopyCheckpoints  # noqa: E402
-from threetears.core.collections.copy_follower import CopyFollower, FollowedTable, is_reload_stage  # noqa: E402
+from threetears.core.collections.copy_follower import (  # noqa: E402
+    CopyFollower,
+    FollowedTable,
+    is_reload_stage,
+    record_window,
+)
+from threetears.core.collections.copy_reads import QueriedReads  # noqa: E402
 from threetears.core.collections.epoch_change import ChangedRow, EpochChange, EpochWalk, walk_by_count  # noqa: E402
 from threetears.core.collections.schema_backed import BIGINT_TYPE, STRING_TYPE, Column  # noqa: E402
 from threetears.core.collections.copy_parts import PartRule  # noqa: E402
-from threetears.core.collections.shared_copy import MARK_TABLE, ROWS, ChangePage  # noqa: E402
+from threetears.core.collections.shared_copy import MARK_TABLE, ROWS, ChangePage, held_parts  # noqa: E402
+from threetears.core.arrow_keys import PREFIX_WIDTH, prefix_table_schema  # noqa: E402
 from threetears.core.testing.published_copy import SharedCopy  # noqa: E402
 from packages.core.tests.copy_workers_support import COPY_WORKERS  # noqa: E402
 from packages.core.tests.unit.collections import copy_hooks, copy_query_jobs  # noqa: E402
@@ -862,6 +871,159 @@ async def test_the_whole_settle_job_runs_once_at_a_start_not_wholly_from_a_check
     assert all(how != "whole" for _state, _votes, how in second.rows(copy_hooks.VOTE_TOTALS))
 
 
+def _record_parts(shared: SharedCopy, record: str) -> dict[str, int]:
+    """each part of the record table the current version holds, and its file's inode."""
+    current = shared.store.current
+    assert current is not None
+    return {part: os.stat(path).st_ino for part, path in held_parts(shared.store.root, current.name, record).items()}
+
+
+async def test_a_record_table_is_out_of_the_checkpoint_and_untouched_by_the_starts_whole_settle() -> None:
+    """Flips if the record of recent deletes the backend declares beside a table (``SharedCopyBackend(records=)``)
+    is written into a checkpoint, or rewritten, read or dropped by the start's whole settle of the derived tables:
+    the product never names it, so neither sees it."""
+    l3, log, lock, objects, pointers = _L3(), _Log(), _Seqlock(), _Objects(), _Pointers()
+    l3.put([("VA", i, 1) for i in range(10)] + [("IL", i, 2) for i in range(5)])
+    log.commit(None)
+    totals = (copy_hooks.VOTE_TOTALS_SCHEMA, PartRule(copy_hooks.VOTE_TOTALS, ("state",)))
+    shared = await SharedCopy(
+        [_FOLLOWED],
+        derived={copy_hooks.VOTE_TOTALS: totals},
+        hooks=copy_hooks.VoteTotals(),
+        preload=(copy_hooks.__name__,),
+        records=(_TABLE,),
+    ).started()
+    checkpoints = _checkpoints(shared, objects, pointers, "a")
+    shared, follower = await _replica(l3, log, lock, objects, pointers, "a", shared=shared, checkpoints=checkpoints)
+    backend = shared.copy.backend
+    assert not await follower.start()  # no checkpoint: L3 read whole, the whole settle due
+    assert backend.whole_settle_due
+    record = backend.record_table(_TABLE)
+    entries = pa.table(
+        {
+            "state": pa.array(["VA", "IL", None], pa.string()),
+            "geo_id": pa.array([3, None, None], pa.int64()),
+            PREFIX_WIDTH: pa.array([2, 1, 0], pa.int32()),
+        },
+        schema=prefix_table_schema([pa.field("state", pa.string()), pa.field("geo_id", pa.int64())]),
+    )
+    minute = 29_480_000
+    stamps = pa.array([((minute * 60_000 + at) << 15) + 1 for at in range(3)], pa.int64())
+    await backend.apply([ChangePage(ROWS, record, backend.record_page(_TABLE, entries, stamps, pa.array([False] * 3)))])
+    held, parts = shared.rows(record), _record_parts(shared, record)
+    assert len(held) == 3 and list(parts) == [str(minute)]
+    assert await follower.catch_up()  # the whole settle
+    assert not backend.whole_settle_due
+    assert shared.rows(copy_hooks.VOTE_TOTALS) == [("IL", 10, "whole"), ("VA", 10, "whole")]
+    assert shared.rows(record) == held
+    assert _record_parts(shared, record) == parts
+    written = await checkpoints.write(follower.current)
+    assert written is not None
+    assert set(written.tables) == {_TABLE}
+    assert not any(record in name for name in objects.objects)
+
+
+async def test_a_record_page_staged_beside_a_change_publishes_in_its_version_and_a_table_without_one_refuses_it() -> (
+    None
+):
+    """Flips if the record rows a merge built (``stage_record``) are not published in the same version as the change
+    to their table, or a table the backend keeps no record of takes them (it is staged nothing more, as today)."""
+    shared = await SharedCopy([_FOLLOWED], records=(_TABLE,)).started()
+    copy = shared.copy
+    keys, rows = f"{STAGE_PREFIX}k", f"{STAGE_PREFIX}r"
+    await _staged(shared, copy.stage_rows, rows, _TABLE, _rows(("VA", 1, 1), ("VA", 2, 2)), _KEY)
+    await copy.apply_staged([StagedChange(table=_TABLE, key=_KEY, rows=rows)], mark=1)
+    spec = copy.record_spec(_TABLE)
+    assert spec is not None and spec.name == copy.backend.record_table(_TABLE)
+    entries = pa.table(
+        {"state": pa.array(["VA"], pa.string()), "geo_id": pa.array([1], pa.int64()), PREFIX_WIDTH: [2]},
+        schema=prefix_table_schema([pa.field("state", pa.string()), pa.field("geo_id", pa.int64())]),
+    )
+    stamp = ((29_480_000 * 60_000) << 15) + 1
+    page = copy.backend.record_page(_TABLE, entries, pa.array([stamp], pa.int64()), pa.array([False]))
+    await _staged(shared, copy.stage_keys, keys, _TABLE, _KEY, _keys(("VA", 1)), rows_stage=rows)
+    assert await _staged(shared, copy.stage_record, rows, _TABLE, page) == 1
+    await copy.apply_staged([StagedChange(table=_TABLE, key=_KEY, keys=keys, rows=rows)], mark=2)
+    assert shared.rows(_TABLE) == [("VA", 2, 2)]
+    assert shared.rows(spec.name) == [(29_480_000, 2, "VA", 1, stamp, False)]
+    plain = await _copy()
+    assert plain.copy.record_spec(_TABLE) is None
+    with pytest.raises(ValueError, match="no record"):
+        await _staged(plain, plain.copy.stage_record, rows, _TABLE, page)
+
+
+def _minute_stamp(minute: int, at: int) -> int:
+    """an epoch in wall minute ``minute``, as a writer draws it: its wall milliseconds above the logical bits."""
+    return ((minute * 60_000 + at) << 15) + 1
+
+
+def _record_entries(shared: SharedCopy, minute: int, entries: Sequence[tuple[str | None, int | None, int]]) -> Any:
+    """record rows of ``entries`` (state, geo, depth) in ``minute``, stamped in order."""
+    prefixes = pa.table(
+        {
+            "state": pa.array([state for state, _, _ in entries], pa.string()),
+            "geo_id": pa.array([geo for _, geo, _ in entries], pa.int64()),
+            PREFIX_WIDTH: pa.array([depth for _, _, depth in entries], pa.int32()),
+        },
+        schema=prefix_table_schema([pa.field("state", pa.string()), pa.field("geo_id", pa.int64())]),
+    )
+    stamps = pa.array([_minute_stamp(minute, at) for at in range(len(entries))], pa.int64())
+    return shared.copy.backend.record_page(_TABLE, prefixes, stamps, pa.array([False] * len(entries)))
+
+
+async def test_the_record_read_for_a_passs_keys_probes_each_depth_in_each_bucket_and_reads_no_bucket_whole() -> None:
+    """Flips if the record of recent deletes read for a pass's keys (``QueriedReads.record_of_keys``) does not find
+    exactly the entries reaching them (a key's own delete, a clear of its state, a reset) in every minute bucket, or
+    costs more than 5 keys x (key width + 1) x buckets probes, each a keyed search: a bucket's part mapped, never read
+    whole (key values compared within the binary search's bound), and no part of the table itself. A record holding
+    no bucket yet probes nothing."""
+    shared = await SharedCopy([_FOLLOWED], records=(_TABLE,)).started()
+    backend = shared.copy.backend
+    reads = QueriedReads(shared.queries)
+    spec = shared.copy.record_spec(_TABLE)
+    assert spec is not None
+    keys = _keys(*(("VA", geo) for geo in range(1, 6)))
+    entries, counts = await reads.record_of_keys(spec, keys)
+    assert (entries.num_rows, counts.probes, counts.parts_mapped) == (0, 0, 0)
+    await backend.apply([ChangePage(ROWS, _TABLE, _rows(*(("VA", geo, 1) for geo in range(1_000))))])
+    minutes = [29_480_000 + at for at in range(4)]
+    filler = [("TX", geo, 2) for geo in range(1_000)]
+    reaching: list[list[tuple[str | None, int | None, int]]] = [
+        [("VA", 1, 2)],
+        [("VA", None, 1)],
+        [(None, None, 0)],
+        [("VA", 9, 2), ("IL", None, 1)],
+    ]
+    for minute, mine in zip(minutes, reaching, strict=True):
+        await backend.apply([ChangePage(ROWS, spec.name, _record_entries(shared, minute, [*filler, *mine]))])
+    entries, counts = await reads.record_of_keys(spec, keys)
+    found = sorted((row["_3tears_depth"], row["state"], row["geo_id"]) for row in entries.to_pylist())
+    assert found == [(0, "", 0), (1, "VA", 0), (2, "VA", 1)]
+    width, buckets = len(_KEY), len(minutes)
+    # 5 full keys, 1 state, 1 reset a bucket: within 5 x (width + 1) a bucket
+    assert counts.probes == (5 + 1 + 1) * buckets <= 5 * (width + 1) * buckets
+    # one part a bucket mapped, the table's own never (the read is of the record's rule alone)
+    assert counts.parts_mapped == buckets
+    # key values compared: the binary search's bound, a probe of the record's key (bucket, depth and the table's key)
+    rows_a_bucket = len(filler) + 2
+    assert counts.compared <= counts.probes * (width + 2) * (math.ceil(math.log2(rows_a_bucket + 1)) + 1)
+    assert counts.taken == 3
+    assert (counts.sampled, counts.located, counts.entries) == (0, 0, 0)
+
+
+async def test_a_table_the_copy_keeps_no_record_of_reads_no_record_and_probes_nothing() -> None:
+    """Flips if the record read for a table the copy keeps no record of (``record_spec`` None) asks a query worker
+    anything or counts a probe: it behaves exactly as before the record, with no extra read."""
+    plain = await _copy()
+    reads = QueriedReads(plain.queries)
+    assert plain.copy.record_spec(_TABLE) is None
+    answered = plain.queries.status().answered
+    entries, counts = await reads.record_of_keys(plain.copy.record_spec(_TABLE), _keys(("VA", 1), ("VA", 2)))
+    assert entries.num_rows == 0
+    assert (counts.probes, counts.parts_mapped, counts.compared) == (0, 0, 0)
+    assert plain.queries.status().answered == answered
+
+
 async def test_a_listener_is_told_once_the_whole_settle_after_a_start_ends_with_no_change_after_it() -> None:
     """Flips if the whole settle a start leaves due ends with no listener told (dev 2026-12-02: a copy started, its
     one catch-up pass told its listeners while the derived tables were still empty, then settled whole and told no
@@ -1018,3 +1180,47 @@ async def test_a_replica_started_from_the_first_checkpoint_after_a_whole_read_ho
     assert await replica.start()  # wholly from the checkpoint: no whole settle, nothing derived again
     assert await replica.catch_up()
     assert second.rows(copy_hooks.VOTE_TOTALS) == held
+
+
+async def test_the_record_window_never_goes_down_and_a_quiet_tables_record_keeps_its_buckets(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Flips if the record window (``copy_follower.record_window``) goes down when an older change applies after a
+    newer one (its trim then staged from the older epoch's floor), a staged trim lets a bucket go that is not wholly
+    below the floor's minute, or a quiet table's record loses a bucket while a clock runs a year ahead: the window is
+    the table's own newest applied epoch, never a clock (owner's ruling, 2026-12-05)."""
+    l3, log, lock, objects, pointers = _L3(), _Log(), _Seqlock(), _Objects(), _Pointers()
+    l3.put([("VA", i, 1) for i in range(3)])
+    log.commit(None)
+    shared = await SharedCopy([_FOLLOWED], records=(_TABLE,)).started()
+    shared, follower = await _replica(l3, log, lock, objects, pointers, "a", shared=shared)
+    assert not await follower.start()
+    assert await follower.catch_up()
+    copy = shared.copy
+    record = copy.backend.record_table(_TABLE)
+    base = 29_480_000
+    for minute in range(base + 1, base + 23):
+        await copy.backend.apply([ChangePage(ROWS, record, _record_entries(shared, minute, [("VA", minute, 2)]))])
+    held = _record_parts(shared, record)
+    newer, older = _minute_stamp(base + 22, 5), _minute_stamp(base + 5, 5)
+    rows = f"{STAGE_PREFIX}{_TABLE}__rows"
+    window: int | None = None
+    for at, newest in enumerate((newer, older)):
+        window, minute = record_window(window, None, newest)
+        assert (window, minute) == (newer, base + 2)
+        await _staged(shared, copy.stage_rows, rows, _TABLE, _rows(("VA", 1, 50 + at)), _KEY)
+        await _staged(shared, copy.stage_record_trim, rows, _TABLE, minute)
+        await copy.apply_staged([StagedChange(table=_TABLE, key=_KEY, rows=rows)])
+    # a stage of two passes names the higher of its own and the table's
+    assert record_window(older, newer, older) == (newer, base + 2)
+    # the newer change let minute 1 go (wholly below its floor, minute 2); the older one's trim was the newer's floor
+    trimmed = {part: inode for part, inode in held.items() if part != str(base + 1)}
+    assert _record_parts(shared, record) == trimmed
+    # a quiet table: a clock a year ahead, passes with nothing heard, and the record keeps every bucket it held
+    ahead = 365 * 24 * 3600.0
+    real = time.time
+    monkeypatch.setattr(time, "time", lambda: real() + ahead)
+    for _ in range(3):
+        await follower.catch_up()
+    assert _record_parts(shared, record) == trimmed
+    assert follower.newest_applied(_TABLE) is None

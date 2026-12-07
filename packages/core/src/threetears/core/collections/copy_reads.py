@@ -33,7 +33,9 @@ import pyarrow as pa
 
 from threetears.core.arrow_keys import CANONICAL_CASTS
 from threetears.core.cache.duckdb_binds import KEYS
+from threetears.core.collections.copy_key_work import RecordSpec
 from threetears.core.collections.copy_queries import CopyQueries, CopyVersion
+from threetears.core.collections.keyed_parts import KeyedCounts
 from threetears.core.collections.schema_backed import rail_text
 from threetears.core.collections.volume_fulls import rows_fingerprint
 from threetears.core.frozen_state import frozen
@@ -108,6 +110,16 @@ class CopyReads(Protocol):
     async def rows_of_keys(self, table: FollowedTable, columns: Sequence[str], keys: Any, out: Sequence[str]) -> Any:
         """the rows of ``table`` the copy holds now whose ``columns`` (a leading part of its key, or all of it) hold
         one of ``keys`` (those columns as text, a row a key): ``out`` of them, each row once."""
+        ...
+
+    async def record_of_keys(self, spec: RecordSpec | None, keys: Any) -> tuple[Any, KeyedCounts]:
+        """the entries of a table's record of recent deletes reaching any of ``keys`` (the table's key columns as
+        text), and what the read cost; for ``spec`` None (a table the copy keeps no record of) nothing, nothing read."""
+        ...
+
+    async def record_above(self, spec: RecordSpec, rows: Any) -> tuple[Any, KeyedCounts]:
+        """the rows of ``rows`` (the record's own rows) above what the record holds for their bucket, depth and key,
+        each looked up by its own record key, and what the read cost."""
         ...
 
     async def run_job(
@@ -407,6 +419,55 @@ class QueriedReads:
         found = answer.table.select(list(out))
         await answer.aclose()
         return found
+
+    async def record_of_keys(self, spec: RecordSpec | None, keys: Any) -> tuple[Any, KeyedCounts]:
+        """the entries of a table's record of recent deletes (``shared_copy.SharedCopyBackend(records=)``) reaching any
+        of ``keys``, read by key in a query worker (``CopyQueries.record_entries``), and what the read cost (its
+        probes among it). For a table the copy keeps no record of (``spec`` None), and for no keys, nothing is read
+        and no worker asked.
+
+        Why (2026-12-05): the merge's in-pass floors forgot a delete or clear once its pass ended, so a late upsert of
+        the key in a later pass brought it back; the record keeps them for the window, read beside the held rows, by
+        the same keyed read, never a table part or a whole bucket.
+
+        :param spec: the table's record (``SharedCopyStages.record_spec``); None for none
+        :ptype spec: RecordSpec | None
+        :param keys: the pass's keys, the table's key columns as text
+        :ptype keys: pa.Table
+        :return: the entries (the record's rows; an empty table for none), what the read cost
+        :rtype: tuple[pa.Table, KeyedCounts]
+        """
+        if spec is None or not keys.num_rows:
+            return pa.table({}), KeyedCounts(0, 0, 0)
+        spelled = {**dict.fromkeys(spec.instants, "timestamptz"), **dict(spec.canonical)}
+        answer = await self._queries.record_entries(spec.name, keys, spec.key, spelled=spelled)
+        found, counts = answer.table, answer.counts
+        await answer.aclose()
+        return found, KeyedCounts(0, 0, 0) if counts is None else counts
+
+    async def record_above(self, spec: RecordSpec, rows: Any) -> tuple[Any, KeyedCounts]:
+        """the rows of ``rows`` (a table's record rows, as ``copy_key_work.record_rows`` makes them) above what its
+        record of recent deletes holds for their bucket, depth and key, read by key in a query worker
+        (``CopyQueries.record_above``): each row's own record key, in its own minute bucket alone. For no rows nothing
+        is read and no worker asked.
+
+        Why (2026-12-05): a clear a pass applied whose prefix leads none of the pass's keys is not among the entries
+        :meth:`record_of_keys` reads for them, so its row could replace a higher one of its bucket; the only row it
+        can replace is the one of its own record key, so one keyed search a row judges it.
+
+        :param spec: the table's record
+        :ptype spec: RecordSpec
+        :param rows: the record rows judged
+        :ptype rows: pa.Table
+        :return: the rows kept (the record's columns; empty for none), what the read cost
+        :rtype: tuple[pa.Table, KeyedCounts]
+        """
+        if not rows.num_rows:
+            return rows, KeyedCounts(0, 0, 0)
+        answer = await self._queries.record_above(spec.name, rows)
+        kept, counts = answer.table, answer.counts
+        await answer.aclose()
+        return kept, KeyedCounts(0, 0, 0) if counts is None else counts
 
     async def run_job(
         self,

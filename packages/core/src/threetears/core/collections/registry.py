@@ -134,6 +134,9 @@ class ListCatchUp:
     :ivar reason: why the table is not caught up: a list wait, a recovery's list reason, or the behind reason a wait
         met while applying (an owed or unconfirmed file) or the log's tail left; None when caught up
     :ivar recover: nothing was applied and the table recovers from the writer's full, as before
+    :ivar ranges: beside :attr:`files`, each record's range of row stamps as its list entry says it: (its epoch, its
+        ``s_min``, its ``s_max``), None for a writer's from before the field. The copy's as-it-is check reads it
+        (``copy_key_work.as_is_routed_of``, 2026-12-05), since the log no longer holds the record
     :ivar position_blocks: the list blocks the lookup of the mark's list position opened
     :ivar range_blocks: the list blocks the read of the records after it opened
     """
@@ -141,6 +144,7 @@ class ListCatchUp:
     files: tuple[tuple[str, str, bool], ...] = ()
     reason: str | None = None
     recover: bool = False
+    ranges: tuple[tuple[str, int | None, int | None], ...] = ()
     position_blocks: int = 0
     range_blocks: int = 0
 
@@ -1548,6 +1552,7 @@ class CollectionRegistry:
                 return self._from_list_refused(table_name, "whole_table_clears_nothing", blocks)
             reaches[record.token] = reach
         applied: list[tuple[str, str, bool]] = []
+        ranges: list[tuple[str, int | None, int | None]] = []
         hole: tuple[str, str] | None = None
         reached: str | None = None
         for record in records:
@@ -1568,9 +1573,18 @@ class CollectionRegistry:
                 # a failed load request's file, not yet written again from L3 (missing or unreadable, or reading
                 # unconfirmed): the copy waits for it, as the walk tells it (_apply_unconfirmed_prefixes), with the
                 # prefixes the file clears when it reads (none known when it does not: the wait holds every state)
+                # WHY (2026-12-05): never the file's copy-only drops (DeltaKeys.copy_only). A failed request's drops
+                # never apply (the writer's confirm leaves them out, DeltaRecreator._confirmed_delta), and the walk's
+                # wait holds only the record's prefixes, which name none; held here, their states waited for the
+                # confirm for nothing. A confirmed file never comes here: its drops apply with it below
+                waited = (
+                    prefixes
+                    if isinstance(reach, str)
+                    else [prefix for at, prefix in enumerate(prefixes) if at not in reach.copy_only]
+                )
                 _unconfirmed_files_waited().labels(table=table_name).inc()
                 why = reach if isinstance(reach, str) else UNCONFIRMED_FILE_WAIT
-                if not await self._wanted(table_name, record.token, record.file, why, prefixes=prefixes):
+                if not await self._wanted(table_name, record.token, record.file, why, prefixes=waited):
                     hole = (record.token, UNCONFIRMED_FILE_WAIT)
                     break
             elif record.owed is not None and not reach.confirmed:
@@ -1604,6 +1618,7 @@ class CollectionRegistry:
                         )
                     await self._tell_keys(table_name, record.token, reach)
                 applied.append((record.token, record.file, reach.keys_only))
+                ranges.append((record.token, record.s_min, record.s_max))
             marks.applied(table_name, record.token)
             reached = record.token
             _epochs_applied().labels(table=table_name).inc()
@@ -1632,7 +1647,13 @@ class CollectionRegistry:
                 reason=hole[1],
                 detail={"epoch": hole[0], "read": token, "recorded": marks.recorded(table_name)},
             )
-            return ListCatchUp(files=tuple(applied), reason=hole[1], position_blocks=blocks[0], range_blocks=blocks[1])
+            return ListCatchUp(
+                files=tuple(applied),
+                reason=hole[1],
+                ranges=tuple(ranges),
+                position_blocks=blocks[0],
+                range_blocks=blocks[1],
+            )
         marks.advance_to(table_name, through)
         self._tell_caught_up(table_name)
         if walk is not None:
@@ -1642,6 +1663,7 @@ class CollectionRegistry:
         return ListCatchUp(
             files=tuple(applied),
             reason=self._behind.get(table_name),
+            ranges=tuple(ranges),
             position_blocks=blocks[0],
             range_blocks=blocks[1],
         )
@@ -1954,7 +1976,8 @@ class CollectionRegistry:
         :ptype known: DeltaKeys | None
         :return: the file's reach; ``None`` when the file cannot be had or does not say the clear, for the reset to be
             applied as one naming no file (the table read again as on a first start): a lost reset file is one of the
-            allowed whole reloads, never a wait for a recreate (nothing recreates a clear)
+            allowed whole reloads, never a wait for a recreate (the writer rebuilds a reset's lost file since 2026-12-05,
+            ``DeltaRecreator._reset_lost``, but this path does not ask for it)
         :rtype: DeltaKeys | None
         :raises OSError: when the volume itself fails the read (an errno): the pass fails and is tried again
         """

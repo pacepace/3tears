@@ -567,3 +567,87 @@ class MergesNone:
         :rtype: None
         """
         return None
+
+
+#: what the hooks heard of the last change to ``items`` (:class:`HeardRows`): its upserted rows, and its touched scopes
+HEARD = "heard"
+HEARD_SCHEMA = pa.schema(
+    [
+        pa.field("scope", pa.string()),
+        pa.field("item", pa.int64()),
+        pa.field("n", pa.int64()),
+        pa.field("epoch", pa.int64()),
+    ]
+)
+HEARD_TOUCHED = "heard_touched"
+HEARD_TOUCHED_SCHEMA = pa.schema([pa.field("scope", pa.string())])
+#: the ``items`` rows the last change deleted, as the hooks heard them (``AppliedTables.deleted_rows``)
+HEARD_GONE = "heard_gone"
+HEARD_GONE_SCHEMA = pa.schema([pa.field("scope", pa.string()), pa.field("item", pa.int64())])
+
+
+@dataclass(frozen=True, slots=True)
+class HeardRows:
+    """derives :data:`HEARD` (the ``items`` rows the change upserted, as the hooks hear them), :data:`HEARD_TOUCHED`
+    (the scopes it touched) and :data:`HEARD_GONE` (the rows it deleted), each replaced whole by every change: what
+    the last change told the hooks."""
+
+    def derive(self, applied: AppliedTables) -> DerivedPages:
+        """the rows and scopes the change reported.
+
+        :param applied: what the change did
+        :ptype applied: AppliedTables
+        :return: both tables, whole
+        :rtype: DerivedPages
+        """
+        rows = applied.rows.get("items", HEARD_SCHEMA.empty_table())
+        if "epoch" not in rows.column_names:
+            rows = rows.append_column("epoch", pa.nulls(rows.num_rows, pa.int64()))
+        heard = rows.select(HEARD_SCHEMA.names).cast(HEARD_SCHEMA)
+        touched = pa.table({"scope": pa.array(sorted(applied.touched or ()), pa.string())}, schema=HEARD_TOUCHED_SCHEMA)
+        gone = applied.deleted_rows.get("items", HEARD_GONE_SCHEMA.empty_table())
+        gone = gone.select(HEARD_GONE_SCHEMA.names).cast(HEARD_GONE_SCHEMA)
+        return DerivedPages(
+            pages=(
+                ChangePage(ROWS, HEARD, heard),
+                ChangePage(ROWS, HEARD_TOUCHED, touched),
+                ChangePage(ROWS, HEARD_GONE, gone),
+            ),
+            whole=frozenset({HEARD, HEARD_TOUCHED, HEARD_GONE}),
+        )
+
+
+#: every table and scope a change told the hooks of (:class:`HeardTables`): where it was named, and the name
+HEARD_TABLES = "heard_tables"
+HEARD_TABLES_SCHEMA = pa.schema([pa.field("where", pa.string()), pa.field("name", pa.string())])
+
+
+@dataclass(frozen=True, slots=True)
+class HeardTables:
+    """derives :data:`HEARD_TABLES`, replaced whole by every change: each table the change named to the hooks in any
+    of :class:`AppliedTables`' fields, and each scope it named in ``touched``."""
+
+    def derive(self, applied: AppliedTables) -> DerivedPages:
+        """every name the change told the hooks.
+
+        :param applied: what the change did
+        :ptype applied: AppliedTables
+        :return: the table, whole
+        :rtype: DerivedPages
+        """
+        named = [
+            ("rows", applied.rows),
+            ("deleted", applied.deleted),
+            ("parts", applied.parts),
+            ("deleted_rows", applied.deleted_rows),
+            ("whole", applied.whole),
+            ("reloaded", applied.reloaded),
+            ("rules", applied.rules),
+            ("schemas", applied.schemas),
+            ("touched", applied.touched or ()),
+        ]
+        pairs = [(where, name) for where, names in named for name in sorted(names) if name != HEARD_TABLES]
+        heard = pa.table(
+            {"where": [where for where, _ in pairs], "name": [name for _, name in pairs]}, schema=HEARD_TABLES_SCHEMA
+        )
+        return DerivedPages(pages=(ChangePage(ROWS, HEARD_TABLES, heard),), whole=frozenset({HEARD_TABLES}))

@@ -13,6 +13,8 @@ to one subscriber and its reply back. The contract this pins:
 - the writer reads only that change's keys from L3, by key, counted, a key L3 no longer holds written as a delete
   marker, and recreates the file once however many copies ask at once;
 - a load's or a clear's file (its key prefixes) is recreated with the rows L3 holds under them, and applied so;
+- a failed load request's unconfirmed file lost before the writer confirms it is rebuilt from the load's prefixes alone,
+  marked confirmed, never by a recovery of the whole table; the copy waiting on it ends equal to L3 with no full;
 - a commit too big to list its rows has its keys only in its file: the writer hands the table to decision 28's recovery
   and recreates nothing; the copy reads neither L3 nor the change notes;
 - only the replica serving under the write lease answers; with none, the copy hears ``no_writer``.
@@ -37,6 +39,7 @@ from sqlalchemy import BigInteger, Column as SaColumn, DateTime, MetaData, Strin
 pa = pytest.importorskip("pyarrow")
 duckdb = pytest.importorskip("duckdb")
 pa_ipc = pytest.importorskip("pyarrow.ipc")
+np = pytest.importorskip("numpy")
 
 from nats.errors import NoRespondersError  # noqa: E402
 from prometheus_client import REGISTRY  # noqa: E402
@@ -90,6 +93,7 @@ from threetears.core.collections.schema_backed import (  # noqa: E402
     rail_arrow_types,
 )
 from threetears.core.testing.l1_tables import L1_EVICTION_INFO, TEST_L1_TABLE  # noqa: E402
+from packages.core.tests.copy_workers_support import as_the_pool  # noqa: E402
 
 _RESULTS, _TALLIES = "results", "tallies"
 _KEY = ("state", "geo_id")
@@ -287,6 +291,18 @@ class _Log:
             delta_file=delta_file,
             delta_file_unconfirmed=True,
             unconfirmed_writer=writer,
+            part=(0, 1),
+        )
+
+    def failed_load(self, table: str, prefixes: Sequence[Mapping[str, str]], delta_file: str) -> str:
+        """the broker's record of a load request that failed after some rows committed: its file named unconfirmed on
+        the load's prefixes, naming no loading writer (the hub answered it)."""
+        return self._record(
+            table,
+            whole_table=True,
+            prefixes=[dict(prefix) for prefix in prefixes],
+            delta_file=delta_file,
+            delta_file_unconfirmed=True,
             part=(0, 1),
         )
 
@@ -1353,7 +1369,7 @@ def _listed(volume: Path, *changes: EpochChange, gap: tuple[str, str] | None = N
     entries = [delta_list_entry(index, change) for index, change in enumerate(changes, 1)]
     if gap is not None:
         entries.append(delta_list_gap(len(entries) + 1, *gap))
-    append_delta_list_job(str(volume), _RESULTS, _LISTED, f"{_LISTED}:0", tuple(entries))
+    as_the_pool(append_delta_list_job, str(volume), _RESULTS, _LISTED, f"{_LISTED}:0", tuple(entries))
 
 
 def _aged(token: str, file: str, keys: Sequence[tuple[str, int]], **fields: Any) -> EpochChange:
@@ -1642,6 +1658,373 @@ async def test_a_commit_too_big_to_list_whose_file_is_lost_goes_to_the_recovery_
     assert name in world.follower.status().waiting_for_file[_RESULTS]
     assert "recovering" in world.follower.status().waiting_for_file[_RESULTS]
     world.follower.stop()
+
+
+# --- a failed load's unconfirmed file lost before the writer confirms it (ruling of 2026-12-05) ------------------------
+
+
+class _RowsL3(_L3):
+    """the writer's L3, counting beside its statements the rows they answered, and keeping each statement and its parameters."""
+
+    def __init__(self, db: _Db) -> None:
+        super().__init__(db)
+        self.rows = 0
+        self.sent: list[tuple[str, tuple[Any, ...]]] = []
+
+    async def fetch(self, sql: str, *params: Any) -> list[dict[str, Any]]:
+        answered = await super().fetch(sql, *params)
+        if not sql.startswith("SELECT version()"):
+            self.rows += len(answered)
+            self.sent.append((sql, params))
+        return answered
+
+
+class _ConfirmedFolds:
+    """the writer's fold as the recreator tells it each confirmed file (``DeltaFolds.confirmed``)."""
+
+    def __init__(self) -> None:
+        self.told: list[tuple[str, str, str]] = []
+
+    def confirmed(self, table: str, *, file: str, epoch: str) -> None:
+        self.told.append((table, file, epoch))
+
+
+def _whole_reloads(table: str) -> float:
+    """every ``collection_whole_reloads_total`` of ``table``, whatever its why."""
+    return sum(
+        sample.value
+        for metric in REGISTRY.collect()
+        for sample in metric.samples
+        if sample.name == "collection_whole_reloads_total" and sample.labels.get("table") == table
+    )
+
+
+def _bulk(db: _Db, table: str, state: str, count: int, first: int = 0) -> None:
+    """``count`` rows of ``state`` put into L3 in one statement over Arrow arrays: no Python row a key."""
+    db.db.register(
+        "_bulk_rows",
+        pa.table(
+            {
+                "state": pa.array([state] * count, _TYPES["state"]),
+                "geo_id": pa.array(range(first, first + count), _TYPES["geo_id"]),
+                "votes": pa.array(range(count), _TYPES["votes"]),
+                "note": pa.array(["bulk"] * count, _TYPES["note"]),
+                "date_created": pa.array([_BORN] * count, _TYPES["date_created"]),
+            }
+        ),
+    )
+    try:
+        db.db.execute(
+            f"INSERT OR REPLACE INTO {table} ({', '.join(_NAMES)}) SELECT {', '.join(_NAMES)} FROM _bulk_rows"
+        )  # noqa: S608
+    finally:
+        db.db.unregister("_bulk_rows")
+
+
+def _failed_load(
+    world: _World, volume: Path, *, landed: int, lost: str, drops: Sequence[Mapping[str, Any]] = ()
+) -> tuple[str, str]:
+    """a load request replacing IL that failed part way: its clear and its first ``landed`` rows committed to L3, the
+    rest never did; the broker's record names its file unconfirmed on IL. Its file, holding every row the request sent,
+    is then ``lost``: ``missing`` from the volume or ``unreadable`` there, or ``kept`` (it reads, as most do). ``drops``:
+    the copy-only clears the file names (the load's last request carries them); the record names none, as a failed
+    request's never does. Answers the file's name and the epoch."""
+    sent = [_row("IL", 100 + i, i, "loaded") for i in range(landed + 3)]
+    world.db.delete_state(_RESULTS, "IL")
+    world.db.insert(_RESULTS, sent[:landed])
+    delta = TableDelta(name=_RESULTS, types=_TYPES, key=_KEY)
+    delta.clears([{"state": "IL"}])
+    delta.rows(sent, list(_NAMES))
+    if drops:
+        delta.copy_clears(drops)
+    name = write_delta_file(volume, delta, "failed-load")
+    if lost == "missing":
+        (volume / name).unlink()
+    elif lost == "unreadable":
+        (volume / name).write_bytes(b"not a delta file")
+    epoch = world.log.failed_load(_RESULTS, [{"state": "IL"}], name)
+    world.lock.commit("state:IL")
+    return name, epoch
+
+
+@pytest.mark.parametrize("lost", ["missing", "unreadable"])
+async def test_a_failed_loads_lost_unconfirmed_file_is_rebuilt_from_its_prefix_alone_never_the_whole_table(
+    _volume: Path, lost: str
+) -> None:
+    """Flips if a failed load request's unconfirmed file, missing or unreadable as the writer goes to confirm it, is
+    handed to the whole-table recovery (every state of the table read from L3, then a full every waiting copy reloads)
+    rather than rebuilt from the part of the table its record names: read from L3 by that prefix alone (rows read = the
+    prefix's rows, never the table's), written under its name marked confirmed with the prefix's clear and the rows L3
+    holds under it, the fold told it, answered ``recreated`` and counted so, never ``recovering``."""
+    world = _world()
+    await _warmed(world)
+    for index in range(20):
+        _bulk(world.db, _RESULTS, f"S{index:02d}", 50)
+    name, epoch = _failed_load(world, _volume, landed=4, lost=lost)
+    writer_l3, folds = _RowsL3(world.db), _ConfirmedFolds()
+    recreator = DeltaRecreator(_tables(), writer_l3, world.log, recovery=world.recovery, folds=folds, page_size=50)
+    labels = {"table": _RESULTS}
+    recreated = _counted("delta_file_recreations_total", {**labels, "outcome": "recreated"})
+    recovering = _counted("delta_file_recreations_total", {**labels, "outcome": "recovering"})
+
+    assert await recreator.recreate(_RESULTS, name, epoch) == "recreated"
+
+    assert world.recovery.handed == [], "the whole-table recovery, and its full, for one load's prefix"
+    assert writer_l3.rows == 4, f"read {writer_l3.rows} rows: the prefix holds 4, the table 1,014"
+    assert writer_l3.statements == 1 and all("'IL'" in repr(params) for _, params in writer_l3.sent), writer_l3.sent
+    keys = delta_files.read_delta_file_keys(_volume / name, table=_RESULTS)
+    assert keys.confirmed
+    rebuilt = read_delta_file(_volume / name, table=_RESULTS)
+    assert rebuilt.prefixes == ({"state": "IL"},), "a copy must drop what L3 no longer holds under the prefix"
+    assert sorted((change.row["state"], change.row["geo_id"], change.deleted) for change in rebuilt.changes) == [
+        ("IL", 100 + i, False) for i in range(4)
+    ]
+    assert folds.told == [(_RESULTS, name, epoch)]
+    assert _counted("delta_file_recreations_total", {**labels, "outcome": "recreated"}) - recreated == 1
+    assert _counted("delta_file_recreations_total", {**labels, "outcome": "recovering"}) == recovering
+    # asked again, the file now reads confirmed: nothing read, nothing written
+    assert await recreator.recreate(_RESULTS, name, epoch) == "present"
+    assert writer_l3.statements == 1
+
+
+async def test_a_failed_loads_lost_file_of_five_rows_on_a_million_row_table_reads_five_rows(_volume: Path) -> None:
+    """Flips if rebuilding a failed load's lost unconfirmed file reads from L3 more than the rows under the load's
+    prefix: a load of 5 rows under IL on a table of a million rows reads those 5 rows, by the prefix (the key's leading
+    column, ``state = 'IL'``, a range of the primary key), in one statement, and nothing else."""
+    world = _world()
+    await _warmed(world)
+    await asyncio.to_thread(_bulk, world.db, _RESULTS, "VA", 1_000_000, 1_000)
+    name, epoch = _failed_load(world, _volume, landed=5, lost="missing")
+    writer_l3 = _RowsL3(world.db)
+    recreator = DeltaRecreator(_tables(), writer_l3, world.log, recovery=world.recovery, page_size=1_000)
+
+    assert await recreator.recreate(_RESULTS, name, epoch) == "recreated"
+
+    assert (writer_l3.rows, writer_l3.statements) == (5, 1), writer_l3.sent
+    assert world.recovery.handed == []
+
+
+async def test_a_failed_loads_readable_file_that_cleared_a_prefix_is_confirmed_with_its_clear_reading_the_prefix_alone(
+    _volume: Path,
+) -> None:
+    """Flips if confirming a failed load request's readable unconfirmed file drops the prefix the load cleared (every
+    copy then keeps the prefix's old rows L3 deleted), or reads from L3 more than the rows under that prefix: a load
+    replacing IL that landed 5 of its 8 rows, on a table of a million rows, is confirmed as IL's clear and the 5 rows
+    L3 holds under IL, read by the prefix (``state = 'IL'``, a range of the primary key) in one statement, the 3 rows L3
+    never took absent, no key read apart."""
+    world = _world()
+    await _warmed(world)
+    await asyncio.to_thread(_bulk, world.db, _RESULTS, "VA", 1_000_000, 1_000)
+    name, epoch = _failed_load(world, _volume, landed=5, lost="kept")
+    writer_l3, folds = _RowsL3(world.db), _ConfirmedFolds()
+    recreator = DeltaRecreator(_tables(), writer_l3, world.log, recovery=world.recovery, folds=folds, page_size=1_000)
+
+    assert await recreator.recreate(_RESULTS, name, epoch) == "recreated"
+
+    assert (writer_l3.rows, writer_l3.statements) == (5, 1), writer_l3.sent
+    assert all("'IL'" in repr(params) for _, params in writer_l3.sent), writer_l3.sent
+    assert delta_files.read_delta_file_keys(_volume / name, table=_RESULTS).confirmed
+    confirmed = read_delta_file(_volume / name, table=_RESULTS)
+    assert confirmed.prefixes == ({"state": "IL"},), "a copy must drop what L3 no longer holds under the prefix"
+    assert sorted((change.row["state"], change.row["geo_id"], change.deleted) for change in confirmed.changes) == [
+        ("IL", 100 + i, False) for i in range(5)
+    ]
+    assert folds.told == [(_RESULTS, name, epoch)] and world.recovery.handed == []
+
+
+async def test_a_failed_loads_copy_only_drop_is_not_read_from_l3_nor_confirmed_as_an_ordinary_clear(
+    _volume: Path,
+) -> None:
+    """Flips if confirming a failed load request's readable file takes a copy-only drop it carries (the load's last
+    request names its drops in its file) for an ordinary clear: the drop's prefix read from L3 apart (a needless read:
+    the file's IL clear already reads every row under it) or written into the confirmed file as a clear. A failed
+    request's drops never apply, so the confirm reads IL's 5 rows in one statement and the confirmed file clears IL
+    alone, the dropped key's row kept as L3 holds it."""
+    world = _world()
+    await _warmed(world)
+    name, epoch = _failed_load(world, _volume, landed=5, lost="kept", drops=[{"state": "IL", "geo_id": 102}])
+    assert len(delta_files.read_delta_file_keys(_volume / name, table=_RESULTS).prefixes) == 2, (
+        "the drop is in the file"
+    )
+    writer_l3 = _RowsL3(world.db)
+    recreator = DeltaRecreator(_tables(), writer_l3, world.log, recovery=world.recovery, page_size=1_000)
+
+    assert await recreator.recreate(_RESULTS, name, epoch) == "recreated"
+
+    assert (writer_l3.rows, writer_l3.statements) == (5, 1), writer_l3.sent
+    confirmed = read_delta_file(_volume / name, table=_RESULTS)
+    assert confirmed.prefixes == ({"state": "IL"},), "a failed request's drop confirmed as a clear"
+    assert sorted((change.row["state"], change.row["geo_id"], change.deleted) for change in confirmed.changes) == [
+        ("IL", 100 + i, False) for i in range(5)
+    ]
+
+
+@pytest.mark.parametrize("lost", ["missing", "unreadable"])
+async def test_a_copy_waiting_on_a_failed_loads_lost_file_ends_equal_to_l3_with_no_whole_reload_or_full(
+    _volume: Path, lost: str
+) -> None:
+    """Flips if a copy waiting on a failed load request's unconfirmed file that is lost (missing or unreadable) is sent
+    to wait for a full and reload the table whole (the writer's whole-table recovery), reads L3 itself, or does not end
+    equal to L3 once the writer has rebuilt the file from the load's prefix."""
+    world = _world()
+    await _warmed(world)
+    _failed_load(world, _volume, landed=2, lost=lost)
+    reloads = _whole_reloads(_RESULTS)
+
+    async with serving_recreates(world.bus, _KEY_OF, world.recreator):
+        await world.follower.catch_up()
+        await asyncio.wait_for(_until(lambda: not world.follower.status().waiting_for_file), timeout=5)
+        assert await world.follower.catch_up()
+
+    assert _same(world, _RESULTS) and _same(world, _TALLIES)
+    assert ("IL", 100) in [row[:2] for row in _copy(world.backend, _RESULTS)]
+    assert ("IL", 0) not in [row[:2] for row in _copy(world.backend, _RESULTS)], "the prefix's clear was not applied"
+    assert world.copy_l3.statements == 0
+    assert world.recovery.handed == []
+    assert not world.follower.status().waiting_for_full
+    assert _whole_reloads(_RESULTS) == reloads, "a whole reload"
+    world.follower.stop()
+
+
+async def test_an_unconfirmed_record_naming_no_prefix_is_the_one_left_to_the_whole_table_recovery(
+    _volume: Path,
+) -> None:
+    """Flips if the last resort is lost: a failed load's record naming no prefix (one the record's own check refuses,
+    so only an unchecked record) has nothing to rebuild its lost file by, and the table goes to the recovery once."""
+    world = _world()
+    world.log.counts[_RESULTS] += 1
+    epoch = f"{_RESULTS}-inc:{world.log.counts[_RESULTS]}"
+    name = f"{_RESULTS}/no-prefix.arrow"
+    world.log.records[(_RESULTS, epoch)] = EpochChange.model_construct(
+        table=_RESULTS, token=epoch, whole_table=True, delta_file=name, delta_file_unconfirmed=True
+    )
+
+    assert await world.recreator.recreate(_RESULTS, name, epoch) == "recovering"
+
+    assert world.recovery.handed == [(_RESULTS, epoch, name)]
+    assert world.writer_l3.statements == 0
+
+
+async def test_a_resets_lost_file_is_never_rebuilt_without_its_clear(_volume: Path) -> None:
+    """Flips if the writer, asked for a reset's lost delta file (``reset_table``: the clear, the one empty prefix,
+    then the rows written after it), answers ``recreated`` with a file that does not say the clear. A reset's record
+    names no prefix and no rows, so a rebuild from the record's prefixes writes a file that says nothing: a reader
+    applying it keeps every row from before the reset. Whatever the writer does instead (refuse, recover, or write the
+    clear), it never hands back a reset's file without the clear."""
+    world = _world()
+    delta = TableDelta(name=_RESULTS, types=_TYPES, key=_KEY)
+    delta.clears_table()
+    delta.rows([_row("VA", 1, 11)], list(_NAMES))
+    name = write_delta_file(_volume, delta, "reset")
+    world.log.counts[_RESULTS] += 1
+    epoch = f"{_RESULTS}-inc:{world.log.counts[_RESULTS]}"
+    world.log.records[(_RESULTS, epoch)] = EpochChange(
+        table=_RESULTS, token=epoch, whole_table=True, reason="reset", delta_file=name, part=(0, 1)
+    )
+    (_volume / name).unlink()
+
+    outcome = await world.recreator.recreate(_RESULTS, name, epoch)
+
+    if outcome == "recreated":
+        rebuilt = read_delta_file(_volume / name, table=_RESULTS)
+        assert {} in [dict(prefix) for prefix in rebuilt.prefixes], f"rebuilt with clears {rebuilt.prefixes}"
+
+
+def _lost_reset(volume: Path, log: _Log, rows: Sequence[dict[str, Any]], **fields: Any) -> tuple[str, str]:
+    """a reset's commit as ``reset_table`` leaves it: its file (the clear, then the rows the transaction wrote after
+    it) and its record (whole table, reason reset, naming the file and no rows), the file then lost."""
+    delta = TableDelta(name=_RESULTS, types=_TYPES, key=_KEY)
+    delta.clears_table()
+    delta.rows(list(rows), list(_NAMES))
+    name = write_delta_file(volume, delta, "reset")
+    log.counts[_RESULTS] += 1
+    epoch = f"{_RESULTS}-inc:{log.counts[_RESULTS]}"
+    log.records[(_RESULTS, epoch)] = EpochChange(
+        table=_RESULTS, token=epoch, whole_table=True, reason="reset", delta_file=name, part=(0, 1), **fields
+    )
+    (volume / name).unlink()
+    return name, epoch
+
+
+async def test_a_resets_lost_file_is_rebuilt_as_its_clear_and_its_commits_own_rows_read_by_its_bracket(
+    _volume: Path,
+) -> None:
+    """Flips if a reset's lost file is rebuilt without the clear, without a row its own commit wrote after the clear
+    (the red test's ``VA,1,11`` among them), or by reading more of the table than the commit's rows: the rows are read
+    back by the commit's bracket ``[s_min, s_max]`` (one range no wider than its milliseconds), then by key, never the
+    table's other rows. A record built before any reset stamp (the only kind today) is the one rebuilt here, from its
+    ``s_min``."""
+    db, log, recovery = _Db(), _Log(), _Recovery()
+    older = [_row("IL", geo, geo) for geo in range(1, 41)]
+    commit = [_row("VA", 1, 11), _row("VA", 2, 12)]
+    db.insert(_RESULTS, [*older, *commit])
+    stamped = {("VA", 1): _S_MIN + 2, ("VA", 2): _S_MIN + 5}
+    stamped |= {("IL", geo): _S_MIN - (3 << 15) for geo in range(1, 41)}
+    bracket = _Bracket(stamped)
+    writer_l3 = _L3(db)
+    recreator = DeltaRecreator(_tables(), writer_l3, log, recovery=recovery, page_size=50, notes=bracket)
+    name, epoch = _lost_reset(_volume, log, commit, s_min=_S_MIN, s_max=_S_MAX)
+    read_before = _counted("delta_file_recreate_keys_read_total", {"table": _RESULTS})
+
+    assert await recreator.recreate(_RESULTS, name, epoch) == "recreated"
+
+    rebuilt = read_delta_file(_volume / name, table=_RESULTS)
+    assert [dict(prefix) for prefix in rebuilt.prefixes] == [{}], "the whole table's clear, alone"
+    assert sorted(
+        (change.row["state"], change.row["geo_id"], change.row["votes"], change.deleted) for change in rebuilt.changes
+    ) == [("VA", 1, 11, False), ("VA", 2, 12, False)]
+    assert _counted("delta_file_recreate_keys_read_total", {"table": _RESULTS}) - read_before == 2, (
+        "the commit's two rows read by key, none of the table's 40 others"
+    )
+    [asked] = bracket.asked
+    floor, ceiling = epoch_range(asked)
+    assert floor <= _S_MIN and _S_MAX <= ceiling and ceiling - floor < 1 << 15, (floor, ceiling)
+    assert delta_files.read_delta_key_rows(_volume / name, state_column="state").recreated
+    assert recovery.handed == []
+
+
+async def test_a_resets_lost_file_whose_record_names_no_bracket_is_never_rebuilt_as_the_clear_alone(
+    _volume: Path,
+) -> None:
+    """Flips if a reset's lost file whose record names no bracket (a broker built before ``s_max``) is rebuilt as the
+    clear alone: its commit's rows (``VA,1,11``) exist only in the lost file and in L3, so every copy applying a bare
+    clear would lose them. A copy's ask hands the table to decision 28's recovery; a reader's named ask is answered
+    ``no_bracket`` and starts none; nothing is written either way."""
+    db, log, recovery = _Db(), _Log(), _Recovery()
+    db.insert(_RESULTS, [_row("VA", 1, 11)])
+    writer_l3 = _L3(db)
+    bracket = _Bracket({("VA", 1): _S_MIN + 2})
+    recreator = DeltaRecreator(_tables(), writer_l3, log, recovery=recovery, page_size=50, notes=bracket)
+    name, epoch = _lost_reset(_volume, log, [_row("VA", 1, 11)], s_min=_S_MIN)
+
+    assert await recreator.recreate_named(_RESULTS, name, epoch) == "no_bracket"
+    assert recovery.handed == [] and not (_volume / name).exists()
+    assert await recreator.recreate(_RESULTS, name, epoch) == "recovering"
+    assert recovery.handed == [(_RESULTS, epoch, name)] and not (_volume / name).exists()
+    assert writer_l3.statements == 0 and bracket.asked == [], "nothing read from L3 for a bare guess"
+
+
+async def test_a_rebuilt_reset_file_applied_drops_the_held_rows_and_lands_its_commits_rows(_volume: Path) -> None:
+    """Flips if a copy applying a reset's rebuilt file (the Arrow apply, ``HeldDeltaRows``) keeps a row it held from
+    before the reset, or lacks a row the reset's own commit wrote: the clear first, then the commit's rows."""
+    db, log = _Db(), _Log()
+    commit = [_row("VA", 1, 11), _row("VA", 2, 12)]
+    db.insert(_RESULTS, commit)
+    bracket = _Bracket({("VA", 1): _S_MIN + 2, ("VA", 2): _S_MIN + 5})
+    recreator = DeltaRecreator(_tables(), _L3(db), log, recovery=_Recovery(), page_size=50, notes=bracket)
+    name, epoch = _lost_reset(_volume, log, commit, s_min=_S_MIN, s_max=_S_MAX)
+    assert await recreator.recreate(_RESULTS, name, epoch) == "recreated"
+
+    keys = [("VA", "1"), ("VA", "2"), ("IL", "3")]
+    held = delta_files.HeldDeltaRows(_KEY, keys, _TYPES)
+    before = [_row("VA", 1, 1, "old"), _row("IL", 3, 3, "old")]
+    held.hold(pa.Table.from_pylist(before, schema=pa.schema(list(_TYPES.items()))))
+    held.apply(delta_files.read_delta_table(_volume / name, table=_RESULTS), np.arange(len(keys), dtype=np.int64))
+    table, _ = held.rows()
+    assert sorted((row["state"], row["geo_id"], row["votes"]) for row in table.to_pylist()) == [
+        ("VA", 1, 11),
+        ("VA", 2, 12),
+    ]
 
 
 async def test_a_recreation_failing_after_every_copy_gave_up_is_retrieved_and_logged(

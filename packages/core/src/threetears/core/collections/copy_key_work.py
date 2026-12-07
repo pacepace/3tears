@@ -17,12 +17,17 @@ and the flags as numpy ``bool`` bytes. Each ``*_job`` is the worker's entry; its
 from __future__ import annotations
 
 from collections import Counter
-from collections.abc import Collection, Sequence
+from collections.abc import Collection, Mapping, Sequence
+from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Final
+from typing import Any, Final, NamedTuple
 
 from threetears.core.collections.delta_files import (
+    NO_FLOOR,
+    RECORD_COPY_ONLY,
+    RECORD_STAMP,
     DeltaFileUnreadableError,
+    DeltaTable,
     HeldDeltaRows,
     joined_key_texts,
     key_text_table,
@@ -30,6 +35,8 @@ from threetears.core.collections.delta_files import (
     read_delta_table_checked,
 )
 from threetears.core.collections.generation import split_generation_token
+from threetears.core.ddl.row_epoch import EPOCH_COLUMN, epoch_wall_ms
+from threetears.core.frozen_state import EMPTY
 from threetears.core.utils.cpu_quota import bound_native_threads
 
 try:
@@ -39,11 +46,26 @@ try:
     import pyarrow.ipc as pa_ipc
 
     # Arrow's own key kernels: a module of the Arrow extra, so imported with it
-    from threetears.core.arrow_keys import distinct_keys, key_codes
+    from threetears.core.arrow_keys import (
+        PREFIX_WIDTH,
+        canonical_texts,
+        distinct_keys,
+        greatest_at_keys,
+        key_codes,
+        rows_named,
+        stored_instants,
+    )
 except ImportError:  # NOSILENT: the snapshot extra is optional; a copy follower says so when built
     pa = None
 
 __all__ = [
+    "RECORD_BUCKET",
+    "RECORD_DEPTH",
+    "RecordSpec",
+    "record_above",
+    "record_fill",
+    "record_probes",
+    "record_rows",
     "as_is_answer",
     "as_is_job",
     "HEARD_INLINE_TEXT_KEYS",
@@ -1105,7 +1127,11 @@ def _merged_of(
     whys: Sequence[tuple[str, str]],
     root: str | None,
     excluded: Any = None,
-) -> tuple[tuple[str, str, str, str] | None, Any, Any, Any, tuple[tuple[str, int, tuple[str, ...]], ...], int, Any]:
+    record: RecordSpec | None = None,
+    recorded: Any = None,
+) -> tuple[
+    tuple[str, str, str, str] | None, Any, Any, Any, tuple[tuple[str, int, tuple[str, ...]], ...], int, Any, Any, Any
+]:
     """a pass's rows of one table that opts in to delta files: the rows the copy holds, each epoch's file read off the
     volume in turn (the one before let go first) and applied to the keys heard at it
     (:class:`~threetears.core.collections.delta_files.HeldDeltaRows`), as L3 merged them. A key one of whose epochs
@@ -1116,6 +1142,21 @@ def _merged_of(
     a writer's copy-only clear, flagged from the files the merge reads anyway, so the copy stages it as a drop
     (``shared_copy.DROPS``) and its apply counts the held row as let go. A key a later file writes again is not
     flagged; nor is one read from L3 or applied as it is.
+
+    **The record of recent deletes** (``record``, 2026-12-05): for a table the copy keeps one of, the stamped key
+    deletes and prefix clears the merge applied (``HeldDeltaRows.recorded``: a delete it turned away, and any of an
+    unstamped file, is not among them) are made the record's rows here, in this worker, each key spelled as the copy
+    holds the table's (:func:`record_rows`); the copy stages them in the same change as the table's rows.
+
+    **The record read for the pass** (``recorded``, 2026-12-05): the record's entries reaching the pass's keys, read by
+    key by the follower before the job (``shared_copy.record_version_entries``), seed each key's floor (the newest
+    stamp of an entry reaching it, :func:`_record_floors`), so a later file's upsert below a delete or clear an earlier
+    pass applied is turned away as one below this pass's own. And a record row this pass would hand back that is not
+    above the entry the record already holds for its depth and key is left out (:func:`_above_recorded`): the apply
+    replaces a record row by its key, so a later change's lower stamp would otherwise replace a higher one in its
+    minute. A clear the pass applies whose prefix leads none of the keys merged was never probed by that read: its
+    record row is handed back apart, unjudged (:func:`_unprobed`), for the follower to judge by one keyed lookup of its
+    own record key (2026-12-05).
 
     :param table: the table
     :ptype table: str
@@ -1135,12 +1176,21 @@ def _merged_of(
     :ptype whys: Sequence[tuple[str, str]]
     :param root: the delta files' directory; None when no volume is mounted
     :ptype root: str | None
+    :param record: the table's record of recent deletes (``shared_copy.SharedCopyBackend.record_spec``); None keeps
+        none
+    :ptype record: RecordSpec | None
+    :param recorded: the record's entries reaching the pass's keys, its rows as the record holds them; None or empty
+        for none (and always for a table the copy keeps no record of)
+    :ptype recorded: pyarrow.Table | None
     :return: what the table waits for instead (the file, its epoch, why, and the error) or None; the rows that exist
         after the change and each one's key's position, ascending; per key, whether it is read from L3 instead; the
         keys so read by why (their count and the files named); how many changes were applied; per key, whether a
-        copy-only drop removed it (None on a wait)
+        copy-only drop removed it (None on a wait); the record's rows judged against the record (None for none kept,
+        or on a wait); the record's rows of clears leading none of the keys merged, not yet judged (None for none, or
+        on a wait)
     :rtype: tuple[tuple[str, str, str, str] | None, pyarrow.Table | None, numpy.ndarray | None,
-        numpy.ndarray | None, tuple[tuple[str, int, tuple[str, ...]], ...], int, numpy.ndarray | None]
+        numpy.ndarray | None, tuple[tuple[str, int, tuple[str, ...]], ...], int, numpy.ndarray | None,
+        pyarrow.Table | None, pyarrow.Table | None]
     """
     order, positions, bounds, no_epoch = plan
     count = keys.num_rows
@@ -1164,8 +1214,17 @@ def _merged_of(
     for at, epoch in enumerate(order):
         if epoch in why_of:
             fell(why_of[epoch], positions[int(bounds[at]) : int(bounds[at + 1])])
-    rows = HeldDeltaRows(key, keys, dict(zip(held.schema.names, held.schema.types, strict=True)), instants=instants)
+    rows = HeldDeltaRows(
+        key,
+        keys,
+        dict(zip(held.schema.names, held.schema.types, strict=True)),
+        instants=instants,
+        record=record is not None,
+    )
     rows.hold(held)
+    entries = recorded if record is not None and recorded is not None and recorded.num_rows else None
+    if record is not None and entries is not None:
+        rows.seed(_record_floors(record, keys, entries))
     # function-local: by file, the keys its changes were applied to (a commit of several records names one file: its
     # changes of a key are applied once, at its first record)
     applied: dict[str, Any] = {}
@@ -1182,19 +1241,19 @@ def _merged_of(
         if file is None or file[0] != name:
             file = None  # the file before is let go first: one file's Arrow held at a time
             if root is None:
-                return (name, epoch, "file_missing", ""), None, None, None, (), 0, None
+                return (name, epoch, "file_missing", ""), None, None, None, (), 0, None, None, None
             try:
                 file = (name, read_delta_table(Path(root) / name, table=table))
             except FileNotFoundError:
                 # NOSILENT: answered as the wait it is; the serving process counts it and logs it at WARNING
-                return (name, epoch, "file_missing", ""), None, None, None, (), 0, None
+                return (name, epoch, "file_missing", ""), None, None, None, (), 0, None, None, None
             except DeltaFileUnreadableError as exc:
                 # NOSILENT: answered as the wait it is, with the error; the serving process logs it at WARNING
-                return (name, epoch, "file_unreadable", str(exc)), None, None, None, (), 0, None
+                return (name, epoch, "file_unreadable", str(exc)), None, None, None, (), 0, None, None, None
         # the record named the key at this epoch and its file holds no change of it, nor clears a prefix of it: never
         # guessed, and never read from L3 (decision 29): the writer is asked to recreate it from the record
         if len(rows.apply(file[1], mine)):
-            return (name, epoch, "key_not_in_file", ""), None, None, None, (), 0, None
+            return (name, epoch, "key_not_in_file", ""), None, None, None, (), 0, None, None, None
         done[mine] = True
     file = None
     merged, at_of = rows.rows()
@@ -1204,7 +1263,101 @@ def _merged_of(
     fell_back = tuple((why, keys_read, tuple(sorted(files))) for why, (keys_read, files) in sorted(fallbacks.items()))
     # a key read from L3 or applied as it is was never merged here: its flag is the files' word on no key of it
     dropped = rows.dropped() & ~from_l3 & ~skipped
-    return None, merged, np.asarray(at_of, dtype=np.int64), from_l3, fell_back, rows.applied, dropped
+    kept = unjudged = None
+    if record is not None:
+        applied_entries = rows.recorded()
+        if applied_entries.num_rows:
+            kept, unjudged = _unprobed(
+                record,
+                record_rows(
+                    record,
+                    applied_entries.select([*key, PREFIX_WIDTH]),
+                    applied_entries.column(RECORD_STAMP),
+                    applied_entries.column(RECORD_COPY_ONLY),
+                ),
+                keys if excluded is None else keys.filter(pa.array(~skipped)),
+            )
+            if kept is not None and entries is not None:
+                kept = _above_recorded(record, kept, entries)
+    return (
+        None,
+        merged,
+        np.asarray(at_of, dtype=np.int64),
+        from_l3,
+        fell_back,
+        rows.applied,
+        dropped,
+        kept,
+        unjudged,
+    )
+
+
+#: the range rule's per-key marks (:func:`_as_is_routed_of`): no earlier epoch names the key; an earlier epoch naming
+#: it says no range and none could be worked out, so no file's stamps are above it
+_NOT_NAMED: Final = -1
+_UNSTAMPED: Final = (1 << 63) - 1
+
+
+class _AsIsRoutes(NamedTuple):
+    """how the range rule routed a pass's whole files (:func:`_as_is_routed_of`), counted a file: plain ints, so the
+    worker's answer carries them.
+
+    :ivar out_of_order: whole files sent to the merge because an earlier epoch of the pass naming one of their keys
+        stamped a row above their lowest stamp, or said no range and stamped nothing it could be worked out from
+    :ivar worked_out: files whose range of row stamps was worked out from their own ``epoch`` column (their record
+        said none), each once
+    :ivar unstamped: whole files sent to the merge because they say no range and their rows carry no stamp
+    """
+
+    out_of_order: int = 0
+    worked_out: int = 0
+    unstamped: int = 0
+
+
+def _row_epoch_range(delta: DeltaTable) -> tuple[int, int] | None:
+    """the range of row stamps a delta file's rows hold, worked out from the file itself: the lowest and highest of
+    its rows' ``epoch`` column. None when any row carries no stamp, or the file has no rows or no such column: its
+    rows' order against another commit's is then unknown. Its clears are not in it (:func:`_clears_high`).
+
+    Why (owner's ruling of 2026-12-05, "a file that does not say its range of row stamps"): a record from a writer
+    before ``s_max`` (every 0.96.x release) says no range, yet every row of a versioned table's file carries its
+    stamp. One vectorised min and max over the column of the file already read, in the copy's worker; no extra read
+    and no Python value a row.
+
+    :param delta: the file, read
+    :ptype delta: DeltaTable
+    :return: (lowest, highest), or None
+    :rtype: tuple[int, int] | None
+    """
+    rows = delta.rows
+    if EPOCH_COLUMN not in rows.column_names or not rows.num_rows:
+        return None
+    column = rows.column(EPOCH_COLUMN)
+    if column.null_count:
+        return None
+    bounds = pc.min_max(column)
+    return int(bounds["min"].as_py()), int(bounds["max"].as_py())
+
+
+def _clears_high(delta: DeltaTable) -> int | None:
+    """the highest stamp of a delta file's clears: :data:`_NOT_NAMED` for a file clearing nothing, None when any clear
+    carries no stamp (an older writer's, or a rebuilt load's reach prefix).
+
+    Why apart from :func:`_row_epoch_range` (2026-12-05): a file's own clears apply before its rows in its own commit,
+    so only its rows' lowest stamp orders it after an earlier commit, and a file whose rows carry stamps keeps the
+    quick route whatever its clears say (owner's ruling: the careful route is for a file with no stamps at all). As the
+    earlier commit its clears count: one at C hides every later file's row below C, as L3's marker does.
+
+    :param delta: the file, read
+    :ptype delta: DeltaTable
+    :return: the highest clear stamp, :data:`_NOT_NAMED`, or None
+    :rtype: int | None
+    """
+    if delta.prefixes is None or not delta.prefixes.num_rows:
+        return _NOT_NAMED
+    if delta.prefix_epochs is None or delta.prefix_epochs.null_count:
+        return None
+    return int(pc.max(delta.prefix_epochs).as_py())
 
 
 def as_is_of(
@@ -1217,6 +1370,29 @@ def as_is_of(
     named: Sequence[tuple[str, str]],
     root: str | None,
 ) -> tuple[Any, tuple[tuple[str, tuple[int, int, int, int, int, bytes] | None, int], ...]]:
+    """:func:`_as_is_routed_of` with the range rule off: today's route for every caller.
+
+    :return: per key, whether a file applied as it is holds it; each such file (its name, as it was verified, its
+        rows), in epoch order
+    :rtype: tuple[numpy.ndarray, tuple[tuple[str, tuple | None, int], ...]]
+    """
+    flags, found, _ = _as_is_routed_of(table, key, instants, columns, keys, plan, named, root)
+    return flags, found
+
+
+def _as_is_routed_of(
+    table: str,
+    key: Sequence[str],
+    instants: Collection[str],
+    columns: Collection[str],
+    keys: Any,
+    plan: tuple[Sequence[str], Any, Any, Any],
+    named: Sequence[tuple[str, str]],
+    root: str | None,
+    *,
+    ranges: Sequence[tuple[str, int | None, int | None]] = (),
+    keep_newer: bool = False,
+) -> tuple[Any, tuple[tuple[str, tuple[int, int, int, int, int, bytes] | None, int], ...], _AsIsRoutes]:
     """the epochs' files a pass applies as they are, and the keys they hold: a file whose rows are whole
     (``DeltaTable.whole_rows``: in key order each key once, no delete marker, every row's write set every column) and
     every one of whose keys this pass takes with its epoch the key's last. Each such key's row after the change is the
@@ -1230,6 +1406,18 @@ def as_is_of(
     was hashed once a part): the catch-up of 2,295 delta files took 75.7 s over 51 passes, 31.9 s of it the copy's held
     rows read for the merge and 14.1 s the merge itself, though an LSF load's file holds new runs only and a results
     load's file every column of the rows it replaces.
+
+    **The range rule** (``keep_newer``; the design statement "the copy's fast path keeps the newer row", order 2, ruled
+    2026-12-05). A file applied as it is skips every earlier epoch's rows of its keys in the pass (the merge leaves
+    them out), so a copy holding the row epoch could lose a newer row an earlier commit wrote. With the rule on and
+    the row epoch held, a whole file is applied as it is only when, for every one of its keys an earlier epoch of the
+    pass names, that epoch's highest stamp is at or below the file's lowest; otherwise it goes to the merge, which
+    compares row epochs, counted ``out_of_order``. Each epoch's range is its record's (``ranges``: ``s_min`` and
+    ``s_max``); a record that says no range has it worked out from the file's own rows (:func:`_row_epoch_range`, the
+    file read here anyway), and a file whose rows carry no stamp goes to the merge, counted ``unstamped``. Equal
+    stamps apply, as the held compare does. The held row is not compared here: the apply worker's compare does that
+    (``SharedCopyBackend.apply(keep_newer=...)``, order 1). Off, a copy holding the row epoch applies nothing as it is
+    (the guard below), as before; a copy holding no epoch keeps the file order whatever the switch.
 
     :param table: the table
     :ptype table: str
@@ -1247,44 +1435,92 @@ def as_is_of(
     :ptype named: Sequence[tuple[str, str]]
     :param root: the delta files' directory; None for none
     :ptype root: str | None
+    :param ranges: each epoch's range of row stamps as its record or list entry says it, ``(epoch, s_min, s_max)``;
+        either None (or the epoch absent) when it says none
+    :ptype ranges: Sequence[tuple[str, int | None, int | None]]
+    :param keep_newer: the range rule is on (set by no production caller until the follower wiring, order 3)
+    :ptype keep_newer: bool
     :return: per key, whether a file applied as it is holds it; each such file (its name, as it was verified, its
-        rows), in epoch order
-    :rtype: tuple[numpy.ndarray, tuple[tuple[str, tuple | None, int], ...]]
+        rows), in epoch order; how the range rule routed the files
+    :rtype: tuple[numpy.ndarray, tuple[tuple[str, tuple | None, int], ...], _AsIsRoutes]
     """
     order, positions, bounds, no_epoch = plan
     count = keys.num_rows
     flags = np.zeros(count, dtype=bool)
     if root is None or not count:
-        return flags, ()
+        return flags, (), _AsIsRoutes()
+    ranged = keep_newer and EPOCH_COLUMN in columns
+    if EPOCH_COLUMN in columns and not ranged:
+        # Why (2026-12-05): a copy holding the row epoch keeps the newer row by it (the owner's ruling of 2026-12-04,
+        # HeldDeltaRows), and a file applied as it is replaces the key's row whatever the copy held: a late record's
+        # older row would land over the newer one, unread. Every such file goes through the merge, which compares
+        # the file row with the held row it already reads by key. A copy holding no epoch keeps the file order, so
+        # applying a whole file as it is stays exact there. The range rule (keep_newer) lifts this for the files it
+        # proves in order, once the follower wires it with the apply's compare (fast-path order 3)
+        return flags, (), _AsIsRoutes()
     files_of = dict(named)
     # function-local and read-only: how many epochs name each file (a commit of several records names one file: its
     # changes are applied once, by the merge)
     naming = Counter(name for _, name in named)
+    # function-local and read-only: each epoch's range as its record says it, both ends or none; one an epoch
+    said = {epoch: (int(low), int(high)) for epoch, low, high in ranges if low is not None and high is not None}
     # each key's last epoch in the pass (its index in order); a key no epoch orders never
     last = np.full(count, -1, dtype=np.int64)
     for at in range(len(order)):
         last[positions[int(bounds[at]) : int(bounds[at + 1])]] = at
     last[np.asarray(no_epoch, dtype=bool)] = -1
+    # per key, the highest stamp an epoch before the one at hand names it with (_UNSTAMPED when one of them says no
+    # range and none could be worked out; _NOT_NAMED for none): one int64 a pass key, raised an epoch at a time
+    earlier = np.full(count, _NOT_NAMED, dtype=np.int64) if ranged else None
+    out_of_order = worked_out = unstamped = 0
     index = HeldDeltaRows(key, keys, {}, instants=instants)
     found: list[tuple[str, tuple[int, int, int, int, int, bytes] | None, int]] = []
     for at, epoch in enumerate(order):
         name = files_of.get(epoch)
-        if name is None or naming[name] != 1:
-            continue
-        try:
-            delta, checked = read_delta_table_checked(Path(root) / name, table=table)
-        except FileNotFoundError, DeltaFileUnreadableError:
-            # NOSILENT: the merge reads it again and answers the wait it is (decision 29), counted and logged there
-            continue
-        if not delta.whole_rows(columns):
-            continue
-        mine = index.positions_of(delta.rows.select(list(key)))
-        if (mine < 0).any() or not (last[mine] == at).all():
-            # a key it holds that this pass does not take at it, or that a later epoch changes again: merged
-            continue
-        flags[mine] = True
-        found.append((name, None if checked is None else checked.as_plain(), int(delta.rows.num_rows)))
-    return flags, tuple(found)
+        bracket = said.get(epoch)
+        mine: Any = None
+        whole = False
+        delta: DeltaTable | None = None
+        checked = None
+        # the highest stamp this epoch names its keys with, for the later files of the pass: its record's, or its rows'
+        # and clears' worked out; None for unknown
+        high = None if bracket is None else bracket[1]
+        if name is not None and naming[name] == 1:
+            try:
+                delta, checked = read_delta_table_checked(Path(root) / name, table=table)
+            except FileNotFoundError, DeltaFileUnreadableError:
+                # NOSILENT: the merge reads it again and answers the wait it is (decision 29), counted and logged there
+                delta = None
+        if delta is not None:
+            if ranged and bracket is None:
+                bracket = _row_epoch_range(delta)
+                worked_out += bracket is not None
+                clears = _clears_high(delta)
+                # unknown when a clear or a row carries no stamp, or the file stamps nothing at all
+                rows_high = bracket[1] if bracket is not None else None if delta.rows.num_rows else _NOT_NAMED
+                high = None if clears is None or rows_high is None else max(clears, rows_high)
+                if high == _NOT_NAMED:
+                    high = None
+            if delta.whole_rows(columns):
+                mine = index.positions_of(delta.rows.select(list(key)))
+                # a key it holds that this pass does not take at it, or that a later epoch changes again: merged
+                whole = not ((mine < 0).any() or not (last[mine] == at).all())
+        if whole and earlier is not None:
+            if bracket is None:
+                # its rows carry no stamp: the careful route
+                unstamped += 1
+                whole = False
+            elif bool((earlier[mine] > bracket[0]).any()):
+                out_of_order += 1
+                whole = False
+        if whole:
+            assert delta is not None and name is not None  # noqa: S101 -- whole only for a file read above
+            flags[mine] = True
+            found.append((name, None if checked is None else checked.as_plain(), int(delta.rows.num_rows)))
+        if earlier is not None:
+            run = positions[int(bounds[at]) : int(bounds[at + 1])]
+            earlier[run] = np.maximum(earlier[run], _UNSTAMPED if high is None else high)
+    return flags, tuple(found), _AsIsRoutes(out_of_order, worked_out, unstamped)
 
 
 def as_is_job(
@@ -1296,23 +1532,38 @@ def as_is_job(
     plan: tuple[tuple[str, ...], bytes, bytes, bytes],
     named: tuple[tuple[str, str], ...],
     root: str | None,
-) -> tuple[bytes, tuple[tuple[str, tuple[int, int, int, int, int, bytes] | None, int], ...]]:
-    """:func:`as_is_of`: the worker's job (the files read and checked here, off the volume).
+    ranges: tuple[tuple[str, int | None, int | None], ...] = (),
+    keep_newer: bool = False,
+) -> tuple[bytes, tuple[tuple[str, tuple[int, int, int, int, int, bytes] | None, int], ...], tuple[int, int, int]]:
+    """:func:`_as_is_routed_of`: the worker's job (the files read and checked here, off the volume).
 
-    :return: the keys' flags, bool bytes; the files applied as they are
-    :rtype: tuple[bytes, tuple[tuple[str, tuple | None, int], ...]]
+    :return: the keys' flags, bool bytes; the files applied as they are; the routes (:class:`_AsIsRoutes`) as plain ints
+    :rtype: tuple[bytes, tuple[tuple[str, tuple | None, int], ...], tuple[int, int, int]]
     """
     _one_cpu()
-    flags, found = as_is_of(table, key, instants, columns, from_ipc(keys), epoch_plan_answer(plan), named, root)
-    return _flags(flags), found
+    flags, found, routes = _as_is_routed_of(
+        table,
+        key,
+        instants,
+        columns,
+        from_ipc(keys),
+        epoch_plan_answer(plan),
+        named,
+        root,
+        ranges=ranges,
+        keep_newer=keep_newer,
+    )
+    return _flags(flags), found, (routes.out_of_order, routes.worked_out, routes.unstamped)
 
 
 def as_is_answer(
-    answer: tuple[bytes, tuple[tuple[str, tuple[int, int, int, int, int, bytes] | None, int], ...]],
-) -> tuple[Any, tuple[tuple[str, tuple[int, int, int, int, int, bytes] | None, int], ...]]:
-    """:func:`as_is_job`'s answer read back: the keys' flags as numpy, and the files."""
-    flags, found = answer
-    return _unflags(flags), found
+    answer: tuple[
+        bytes, tuple[tuple[str, tuple[int, int, int, int, int, bytes] | None, int], ...], tuple[int, int, int]
+    ],
+) -> tuple[Any, tuple[tuple[str, tuple[int, int, int, int, int, bytes] | None, int], ...], _AsIsRoutes]:
+    """:func:`as_is_job`'s answer read back: the keys' flags as numpy, the files, and the routes."""
+    flags, found, routes = answer
+    return _unflags(flags), found, _AsIsRoutes(*routes)
 
 
 def merged_job(
@@ -1326,8 +1577,18 @@ def merged_job(
     whys: tuple[tuple[str, str], ...],
     root: str | None,
     excluded: bytes = b"",
+    record: _PlainRecord | None = None,
+    recorded: bytes = b"",
 ) -> tuple[
-    tuple[str, str, str, str] | None, bytes, bytes, bytes, tuple[tuple[str, int, tuple[str, ...]], ...], int, bytes
+    tuple[str, str, str, str] | None,
+    bytes,
+    bytes,
+    bytes,
+    tuple[tuple[str, int, tuple[str, ...]], ...],
+    int,
+    bytes,
+    bytes,
+    bytes,
 ]:
     """:func:`_merged_of`: the worker's job. The files are read here, off the volume, as the merge needs them; the keys
     ``excluded`` flags (:func:`as_is_job`'s) are neither merged nor answered.
@@ -1350,13 +1611,23 @@ def merged_job(
     :ptype whys: tuple[tuple[str, str], ...]
     :param root: the delta files' directory; None for none
     :ptype root: str | None
+    :param excluded: per key, whether a file applied as it is holds it, bool bytes; empty for none
+    :ptype excluded: bytes
+    :param record: the table's record of recent deletes, plain (:meth:`RecordSpec.plain`: a worker process is handed
+        plain data alone); None keeps none
+    :ptype record: _PlainRecord | None
+    :param recorded: the record's entries reaching the pass's keys (``shared_copy.record_version_entries``), IPC;
+        empty for none
+    :ptype recorded: bytes
     :return: the wait or None; the rows, IPC; their positions, int64 bytes; the keys read from L3, bool bytes; the
-        fallbacks; the changes applied; the keys a copy-only drop removed, bool bytes (each empty on a wait)
+        fallbacks; the changes applied; the keys a copy-only drop removed, bool bytes; the record's rows judged, IPC,
+        empty for none; the record's rows of clears leading none of the keys merged, unjudged, IPC, empty for none
+        (each empty on a wait)
     :rtype: tuple[tuple[str, str, str, str] | None, bytes, bytes, bytes,
-        tuple[tuple[str, int, tuple[str, ...]], ...], int, bytes]
+        tuple[tuple[str, int, tuple[str, ...]], ...], int, bytes, bytes, bytes]
     """
     _one_cpu()
-    wait, rows, at, from_l3, fell_back, applied, dropped = _merged_of(
+    wait, rows, at, from_l3, fell_back, applied, dropped, kept, unjudged = _merged_of(
         table,
         key,
         instants,
@@ -1367,10 +1638,22 @@ def merged_job(
         whys,
         root,
         _unflags(excluded),
+        None if record is None else RecordSpec.of_plain(record),
+        from_ipc(recorded) if recorded else None,
     )
     if wait is not None:
-        return wait, b"", b"", b"", (), 0, b""
-    return None, ipc_bytes(rows), at.tobytes(), _flags(from_l3), fell_back, applied, _flags(dropped)
+        return wait, b"", b"", b"", (), 0, b"", b"", b""
+    return (
+        None,
+        ipc_bytes(rows),
+        at.tobytes(),
+        _flags(from_l3),
+        fell_back,
+        applied,
+        _flags(dropped),
+        b"" if kept is None else ipc_bytes(kept),
+        b"" if unjudged is None else ipc_bytes(unjudged),
+    )
 
 
 def merged_answer(
@@ -1382,8 +1665,12 @@ def merged_answer(
         tuple[tuple[str, int, tuple[str, ...]], ...],
         int,
         bytes,
+        bytes,
+        bytes,
     ],
-) -> tuple[tuple[str, str, str, str] | None, Any, Any, Any, tuple[tuple[str, int, tuple[str, ...]], ...], int, Any]:
+) -> tuple[
+    tuple[str, str, str, str] | None, Any, Any, Any, tuple[tuple[str, int, tuple[str, ...]], ...], int, Any, Any, Any
+]:
     """:func:`merged_job`'s answer read back.
 
     :param answer: the answer
@@ -1391,10 +1678,20 @@ def merged_answer(
     :return: as :func:`_merged_of`
     :rtype: tuple
     """
-    wait, rows, at, from_l3, fell_back, applied, dropped = answer
+    wait, rows, at, from_l3, fell_back, applied, dropped, recorded, unjudged = answer
     if wait is not None:
-        return wait, None, None, None, (), 0, None
-    return None, from_ipc(rows), _positions(at), _bools(from_l3), fell_back, applied, _bools(dropped)
+        return wait, None, None, None, (), 0, None, None, None
+    return (
+        None,
+        from_ipc(rows),
+        _positions(at),
+        _bools(from_l3),
+        fell_back,
+        applied,
+        _bools(dropped),
+        from_ipc(recorded) if recorded else None,
+        from_ipc(unjudged) if unjudged else None,
+    )
 
 
 def stage_cut(key: Sequence[str], keys: Any, pairs: Any, staged: Any, left_out: Any) -> tuple[Any, Any, Any]:
@@ -1953,3 +2250,414 @@ def heard_scopes_job(prefix: str, column: bytes) -> tuple[str, ...]:
     """
     _one_cpu()
     return heard_scopes_of(prefix, from_ipc(column).column(0))
+
+
+# -- a copy's record of recent deletes and clears (2026-12-05) ----------------------------------------
+#
+# Its rows are built here, in the worker a merge runs in (merged_job), from the deletes and clears the merge applied;
+# shared_copy declares the record tables and imports these, so the worker imports nothing of the copy's backend.
+
+#: a record table's own columns. Their prefix is the one ``arrow_keys`` reserves for 3tears' own columns beside a
+#: table's (``PREFIX_WIDTH``), so a table with a key column named ``bucket``, ``depth`` or ``stamp`` cannot clash: the
+#: entry's wall minute (``epoch_wall_ms(stamp) // 60000``, int64), how many of the key's leading columns it names (0
+#: for a reset, the key's width for a delete), its epoch, and whether it is a writer's copy-only drop
+RECORD_BUCKET: Final = "_3tears_bucket"
+RECORD_DEPTH: Final = "_3tears_depth"
+
+#: the epochs a wall minute spans, read off the encoding ``epoch_wall_ms`` names (its wall part above the logical
+#: bits), so the record's bucket is computed in Arrow as one division with the encoding stated once:
+#: ``(stamp >> bits) // 60000 == stamp // (60000 << bits)`` for an epoch, never negative
+_EPOCHS_A_MINUTE: Final = 60_000 * ((1 << 62) // epoch_wall_ms(1 << 62))
+
+
+def record_fill(table: str, typed: pa.Field) -> pa.Scalar:
+    """the fixed value a record entry holds in key column ``typed`` past its depth: the type's zero ("" for text, 0
+    for an integer, False for a boolean, the epoch's first instant for a timestamp: the types a delta-file table's key
+    is held as, ``schema_backed.rail_arrow_types``).
+
+    **Why fill, not null** (2026-12-05, chosen while building): every part the copy writes refuses a null in a key
+    column, and keyed reads of a table holding one are refused. The depth is in the record's key, so a filled column
+    never makes an entry equal to a deeper one, and a probe is filled the same way.
+
+    :raises ValueError: for a type with no fixed value to fill with
+    """
+    kind = typed.type
+    if pa.types.is_string(kind) or pa.types.is_large_string(kind):
+        return pa.scalar("", kind)
+    if pa.types.is_integer(kind) or pa.types.is_timestamp(kind):
+        return pa.scalar(0, kind)
+    if pa.types.is_boolean(kind):
+        return pa.scalar(False, kind)
+    raise ValueError(
+        f"{table}: its key column {typed.name!r} is {kind}, a type the record of recent deletes has no fixed value to "
+        "fill past an entry's depth with (text, integers, booleans and timestamps have one)"
+    )
+
+
+#: a :class:`RecordSpec` as it crosses into a worker process (:meth:`RecordSpec.plain`): the table, the record table,
+#: the record's columns as an Arrow IPC schema, the key, the instant key columns, the one-spelling key columns and
+#: their SQL types. Plain data (``process_workers.require_plain``)
+_PlainRecord = tuple[str, str, bytes, tuple[str, ...], frozenset[str], tuple[tuple[str, str], ...]]
+
+
+@dataclass(frozen=True, slots=True)
+class RecordSpec:
+    """what a worker builds a table's record rows by (:func:`record_rows`): the record's columns and the table's key,
+    and the key columns the copy holds in one spelling (``instants=``, ``canonical=``), so an entry's key is spelled as
+    the copy holds the table's rows. It crosses into a worker process as :meth:`plain`, rebuilt there by
+    :meth:`of_plain`.
+
+    :ivar table: the table the record is of
+    :ivar name: its record table (``shared_copy.SharedCopyBackend.record_table``)
+    :ivar schema: the record's columns
+    :ivar key: the table's key columns
+    :ivar instants: its key columns holding an instant as text
+    :ivar canonical: its key columns held as text in one spelling, and their SQL types
+    """
+
+    table: str
+    name: str
+    schema: pa.Schema
+    key: tuple[str, ...]
+    instants: frozenset[str] = frozenset()
+    canonical: tuple[tuple[str, str], ...] = ()
+
+    def plain(self) -> _PlainRecord:
+        """the spec as plain data, for a worker process's job (:meth:`of_plain` rebuilds it there).
+
+        Why (2026-12-05): a worker process is handed plain data alone (``ProcessWorkers`` refuses anything else), and
+        the spec holds an Arrow schema; handed as it was, every follower pass merging a table the copy keeps a record
+        of was refused before its job ran. The schema crosses as Arrow IPC bytes, the rest as the text, tuples and
+        frozensets it already is.
+
+        :return: the spec, plain
+        :rtype: _PlainRecord
+        """
+        return (
+            self.table,
+            self.name,
+            self.schema.serialize().to_pybytes(),
+            self.key,
+            self.instants,
+            self.canonical,
+        )
+
+    @classmethod
+    def of_plain(cls, plain: _PlainRecord) -> RecordSpec:
+        """the spec :meth:`plain` gave, rebuilt in the worker.
+
+        :param plain: the spec as it crossed
+        :ptype plain: _PlainRecord
+        :return: the spec
+        :rtype: RecordSpec
+        """
+        table, name, schema, key, instants, canonical = plain
+        return cls(
+            table=table,
+            name=name,
+            schema=pa_ipc.read_schema(pa.py_buffer(schema)),
+            key=tuple(key),
+            instants=frozenset(instants),
+            canonical=tuple((column, kind) for column, kind in canonical),
+        )
+
+
+def record_rows(spec: RecordSpec, prefixes: pa.Table, stamps: pa.Array, copy_only: pa.Array) -> pa.Table:
+    """a table's record rows for these entries (``shared_copy.SharedCopyBackend.record_page``), each key once: where two
+    entries share a minute bucket, a depth and a key, the one with the newest stamp (a copy-only one at an equal
+    stamp, which reaches its stamp itself). For the worker a merge runs in (``copy_key_work.merged_job``).
+
+    :param spec: the record (``shared_copy.SharedCopyBackend.record_spec``)
+    :ptype spec: RecordSpec
+    :param prefixes: the keys and prefixes, as ``arrow_keys.prefix_table_schema`` holds them, one a row
+    :ptype prefixes: pa.Table
+    :param stamps: each entry's epoch, never null
+    :ptype stamps: pa.Array
+    :param copy_only: whether each entry is a writer's copy-only drop, never null
+    :ptype copy_only: pa.Array
+    :return: the record's rows
+    :rtype: pa.Table
+    :raises ValueError: for entries :func:`_record_page` refuses
+    """
+    return _record_page(spec.schema, spec.key, prefixes, stamps, copy_only, spec.instants, dict(spec.canonical))
+
+
+def _record_page(
+    schema: pa.Schema,
+    key: Sequence[str],
+    prefixes: pa.Table,
+    stamps: pa.Array,
+    copy_only: pa.Array,
+    instants: Collection[str] = frozenset(),
+    canonical: Mapping[str, str] = EMPTY,
+) -> pa.Table:
+    """a record's rows for these entries (``shared_copy.SharedCopyBackend.record_page``), in Arrow: no Python object a row.
+
+    **The key's spelling** (2026-12-05): the copy keeps a table's instant and one-spelling text key columns respelled
+    as each change is applied (``_respelled``), so an entry's named values are respelled here the same way, before the
+    fill. The record table itself is never registered for that respelling: its fill past an entry's depth ("" in a
+    text column) is no instant and no number, and is never respelled.
+
+    :raises ValueError: for entries of other lengths, a null stamp, depth or flag, a negative stamp, a depth outside
+        the key, or a null in a column an entry's depth names
+    """
+    count = prefixes.num_rows
+    if len(stamps) != count or len(copy_only) != count:
+        raise ValueError(
+            f"a record's entries, stamps and flags are one a row: {count}, {len(stamps)}, {len(copy_only)}"
+        )
+    # each column one array, so the columns line up row for row however their chunks were cut
+    prefixes = prefixes.combine_chunks()
+    depth = pc.cast(_one_array(prefixes.column(PREFIX_WIDTH)), pa.int32())
+    stamp = pc.cast(_one_array(stamps), pa.int64())
+    flag = pc.cast(_one_array(copy_only), pa.bool_())
+    if depth.null_count or stamp.null_count or flag.null_count:
+        raise ValueError("a record entry's depth, stamp and copy-only flag are never null")
+    if count and (pc.min(stamp).as_py() < 0 or pc.min(depth).as_py() < 0 or pc.max(depth).as_py() > len(key)):
+        raise ValueError(f"a record entry's stamp is an epoch and its depth names 0 to {len(key)} key columns")
+    columns = []
+    # each named value cast and respelled by the one rule a probe of the record is (:func:`_record_keys`)
+    for at, (column, values) in enumerate(
+        zip(key, _record_keys(schema, key, prefixes, instants, canonical), strict=True)
+    ):
+        typed = schema.field(column)
+        named = pc.greater(depth, at)
+        if pc.any(pc.and_(named, pc.is_null(values))).as_py():
+            raise ValueError(f"a record entry names {column!r} by its depth and holds a null there")
+        columns.append(pc.if_else(named, values, record_fill(column, typed)))
+    # an epoch is never negative, so its wall minute is one integer division (:data:`_EPOCHS_A_MINUTE`)
+    bucket = pc.divide(stamp, pa.scalar(_EPOCHS_A_MINUTE, pa.int64()))
+    page = pa.Table.from_arrays([bucket, depth, *columns, stamp, flag], schema=schema)
+    if count < 2:
+        return page
+    # each record key once, its newest entry: a pass may apply a key's delete in two files, or one prefix's clear
+    # twice, inside one minute. A sort, then each key's first row by its code (:func:`key_codes`), no row as Python
+    named = [RECORD_BUCKET, RECORD_DEPTH, *key]
+    newest = page.sort_by(
+        [(column, "ascending") for column in named] + [(RECORD_STAMP, "descending"), (RECORD_COPY_ONLY, "descending")]
+    )
+    (codes,) = key_codes([newest], named)
+    _, first = np.unique(codes, return_index=True)
+    if len(first) == count:
+        return page
+    return newest.take(pa.array(np.sort(first))).select(schema.names).cast(schema)
+
+
+def _one_array(values: pa.Array | pa.ChunkedArray) -> pa.Array:
+    """``values`` as one array (a combined table's column is one chunk, so this copies nothing then)."""
+    return values.combine_chunks() if isinstance(values, pa.ChunkedArray) else values
+
+
+def _record_keys(
+    schema: pa.Schema, key: Sequence[str], keys: pa.Table, instants: Collection[str], canonical: Mapping[str, str]
+) -> list[pa.Array]:
+    """``keys``' key columns as a record holds them: each cast to the record's type of it, an instant column and a
+    one-spelling text column respelled as the copy holds them (:func:`_record_page`'s spelling), before any fill.
+
+    :param schema: the record's columns
+    :ptype schema: pa.Schema
+    :param key: the table's key columns
+    :ptype key: Sequence[str]
+    :param keys: the keys (their key columns; text or typed)
+    :ptype keys: pa.Table
+    :param instants: the key columns holding an instant as text
+    :ptype instants: Collection[str]
+    :param canonical: the key columns held as text in one spelling, and their SQL types
+    :ptype canonical: Mapping[str, str]
+    :return: one array a key column, in key order
+    :rtype: list[pa.Array]
+    """
+    columns = []
+    for column in key:
+        values = pc.cast(_one_array(keys.column(column)), schema.field(column).type)
+        if column in instants:
+            values = stored_instants(values)
+        elif column in canonical:
+            values = _one_array(canonical_texts(values, canonical[column]))
+        columns.append(values)
+    return columns
+
+
+def record_probes(
+    schema: pa.Schema,
+    key: Sequence[str],
+    keys: pa.Table,
+    buckets: Any,
+    instants: Collection[str] = frozenset(),
+    canonical: Mapping[str, str] = EMPTY,
+) -> pa.Table:
+    """the record keys a pass's keys are looked up by (``shared_copy.record_version_entries``): for each depth from the
+    key's width down to 0, each distinct leading part of that many columns of ``keys`` (one at depth 0), filled past it
+    as an entry is (:func:`record_fill`), in each of ``buckets``. In Arrow: no Python object a key.
+
+    **Why every depth** (2026-12-05): an entry reaching a key is its own delete (the key's width), a clear of one of
+    its leading parts, or a reset (depth 0, the key filled whole). Each is one exact record key, so a key's entries are
+    found by ``width + 1`` keyed searches a bucket, never a range or a scan.
+
+    :param schema: the record's columns
+    :ptype schema: pa.Schema
+    :param key: the table's key columns
+    :ptype key: Sequence[str]
+    :param keys: the pass's keys (their key columns, as text)
+    :ptype keys: pa.Table
+    :param buckets: the minute buckets the record holds (int64)
+    :ptype buckets: numpy.ndarray
+    :param instants: the key columns holding an instant as text
+    :ptype instants: Collection[str]
+    :param canonical: the key columns held as text in one spelling, and their SQL types
+    :ptype canonical: Mapping[str, str]
+    :return: the probes: bucket, depth, the key columns; at most ``keys * (width + 1) * buckets`` rows
+    :rtype: pa.Table
+    """
+    typed = _record_keys(schema, key, keys, instants, canonical)
+    names = [RECORD_BUCKET, RECORD_DEPTH, *key]
+    probe_schema = pa.schema([schema.field(name) for name in names])
+    pieces = []
+    for depth in range(len(key) + 1):
+        if depth:
+            named = pa.Table.from_arrays(typed[:depth], names=list(key[:depth]))
+            distinct = distinct_keys(named, list(key[:depth]))
+            count = distinct.num_rows
+        else:
+            distinct, count = None, 1 if keys.num_rows else 0
+        if not count:
+            continue
+        columns = [
+            _one_array(distinct.column(column))
+            if distinct is not None and at < depth
+            else pa.repeat(record_fill(column, schema.field(column)), count)
+            for at, column in enumerate(key)
+        ]
+        pieces.append((depth, count, columns))
+    held = np.asarray(buckets, dtype=np.int64)
+    if not pieces or not len(held):
+        return probe_schema.empty_table()
+    depth_of = pa.array(np.concatenate([np.full(count, depth, dtype=np.int32) for depth, count, _ in pieces]))
+    columns = [pa.concat_arrays([piece[2][at] for piece in pieces]) for at in range(len(key))]
+    once = pa.Table.from_arrays([depth_of, *columns], names=[RECORD_DEPTH, *key])
+    # each probe in every bucket: the probes repeated a bucket at a time, beside that bucket
+    index = pa.array(np.tile(np.arange(once.num_rows, dtype=np.int64), len(held)))
+    bucket = pa.array(np.repeat(held, once.num_rows))
+    probes = once.take(index)
+    return pa.Table.from_arrays([bucket, *probes.columns], names=names).cast(probe_schema)
+
+
+def _record_bars(entries: pa.Table) -> pa.Array:
+    """each record entry's floor: the stamp an upsert of a key it reaches must reach, its stamp (a copy-only clear's
+    plus one, as it removes rows at or below its stamp: ``HeldDeltaRows``' bars)."""
+    stamps = pc.cast(_one_array(entries.column(RECORD_STAMP)), pa.int64())
+    flags = pc.cast(_one_array(entries.column(RECORD_COPY_ONLY)), pa.int64())
+    bars: pa.Array = pc.add(stamps, flags)
+    return bars
+
+
+def _record_floors(spec: RecordSpec, keys: pa.Table, entries: pa.Table) -> Any:
+    """each of a pass's keys' floor from the record's entries reaching it (``HeldDeltaRows.seed``): the newest bar
+    (:func:`_record_bars`) of its own delete, of a clear of one of its leading parts, and of a reset; ``NO_FLOOR`` for a
+    key none reaches. Matched by the record's own key columns, the pass's keys cast and respelled as the record holds
+    them (:func:`_record_keys`): one keyed match a depth (:func:`~threetears.core.arrow_keys.greatest_at_keys`), the
+    work of the keys and the entries, never of the record.
+
+    :param spec: the record
+    :ptype spec: RecordSpec
+    :param keys: the pass's keys (their key columns, as text), in key position order
+    :ptype keys: pa.Table
+    :param entries: the record's entries read for them, its rows
+    :ptype entries: pa.Table
+    :return: one floor a key
+    :rtype: numpy.ndarray
+    """
+    count = keys.num_rows
+    floors = np.full(count, NO_FLOOR, dtype=np.int64)
+    if not count or not entries.num_rows:
+        return floors
+    key = spec.key
+    typed = _record_keys(spec.schema, key, keys, spec.instants, dict(spec.canonical))
+    depths = np.asarray(pc.cast(_one_array(entries.column(RECORD_DEPTH)), pa.int32()).to_numpy(zero_copy_only=False))
+    bars = _record_bars(entries)
+    for depth in np.unique(depths):
+        mine = depths == depth
+        bar = bars.filter(pa.array(mine))
+        # a reset (depth 0) floors every key: one scalar, the newest reset's bar, never a row read as Python
+        if depth < 1:
+            np.maximum(floors, int(pc.max(bar).as_py()), out=floors)
+            continue
+        named = list(key[: int(depth)])
+        held = pa.Table.from_arrays(
+            [_one_array(entries.column(column)).filter(pa.array(mine)) for column in named], names=named
+        )
+        newest, met = greatest_at_keys(held, bar, pa.Table.from_arrays(typed[: int(depth)], names=named), named)
+        np.maximum(floors, newest, out=floors, where=met)
+    return floors
+
+
+def _above_recorded(spec: RecordSpec, page: pa.Table, entries: pa.Table) -> pa.Table | None:
+    """the record rows of ``page`` above what the record holds already for their depth and key (``entries``, read for
+    the pass's keys): :func:`record_above` by ``spec``'s columns and key."""
+    return record_above(spec.schema, spec.key, page, entries)
+
+
+def record_above(schema: pa.Schema, key: Sequence[str], page: pa.Table, entries: pa.Table) -> pa.Table | None:
+    """the record rows of ``page`` above what the record holds already for their depth and key (``entries``, record
+    rows read for them): a row whose bar (:func:`_record_bars`) is at or below the newest held bar of its depth and key
+    is left out. None for none left.
+
+    **Why** (2026-12-05): the apply replaces a record row by its key (bucket, depth, the table's key), so a later
+    change's entry with a lower stamp in the same minute replaced the higher one, and a late upsert between the two
+    came back. An entry not above the record's adds nothing in any bucket: a higher one is in its minute or a later one,
+    so it outlives the lower. In Arrow, one keyed match of the page and the entries
+    (:func:`~threetears.core.arrow_keys.greatest_at_keys`).
+
+    :param schema: the record's columns
+    :ptype schema: pa.Schema
+    :param key: the table's key columns
+    :ptype key: Sequence[str]
+    :param page: the record rows judged
+    :ptype page: pa.Table
+    :param entries: the record's rows held for them
+    :ptype entries: pa.Table
+    :return: the rows of ``page`` above the held ones, in ``page``'s order; None for none
+    :rtype: pa.Table | None
+    """
+    named = [RECORD_DEPTH, *key]
+    held, met = greatest_at_keys(entries.select(named), _record_bars(entries), page.select(named), named)
+    # a row no held entry meets is above; a null bar compares as none (kept), as the join's null did
+    above = pc.or_(pa.array(~met), pc.fill_null(pc.greater(_record_bars(page), pa.array(held)), True))
+    kept = page.filter(above)
+    if not kept.num_rows:
+        return None
+    return kept.select(schema.names).cast(schema)
+
+
+def _unprobed(spec: RecordSpec, page: pa.Table, keys: pa.Table) -> tuple[pa.Table | None, pa.Table | None]:
+    """``page``'s record rows split by whether the pass's record read probed their depth and key: the rows whose depth
+    and key are among ``keys``' probes (:func:`record_probes`, one rule), and those whose are not. Only a clear can be
+    among the second: a key's own delete is of a key merged, and a reset (depth 0) is probed whenever a key is. Each
+    None for none.
+
+    **Why** (2026-12-05): the record read finds the entries reaching the pass's keys, so a clear the pass applies whose
+    prefix leads none of them (a commit clearing one state and writing another's rows) was never compared, and its row
+    could replace a higher-stamped entry of its bucket, depth and prefix. The rows split here are judged by one keyed
+    lookup of their own record keys (``shared_copy.record_version_above``), only when there are any. In Arrow, one
+    keyed match of the page and the probes (:func:`~threetears.core.arrow_keys.rows_named`).
+
+    :param spec: the record
+    :ptype spec: RecordSpec
+    :param page: the record rows the pass hands back
+    :ptype page: pa.Table
+    :param keys: the keys the pass merged (their key columns, as text)
+    :ptype keys: pa.Table
+    :return: the rows probed, the rows not probed
+    :rtype: tuple[pa.Table | None, pa.Table | None]
+    """
+    named = [RECORD_DEPTH, *spec.key]
+    probed = record_probes(
+        spec.schema, spec.key, keys, np.zeros(1, dtype=np.int64), spec.instants, dict(spec.canonical)
+    ).select(named)
+    met = np.zeros(page.num_rows, dtype=bool)
+    met[rows_named(page, probed, named)] = True
+    if met.all():
+        return page, None
+    if not met.any():
+        return None, page
+    return page.filter(pa.array(met)), page.filter(pa.array(~met))

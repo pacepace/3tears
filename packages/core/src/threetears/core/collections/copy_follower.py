@@ -103,7 +103,7 @@ from itertools import chain
 from operator import attrgetter
 from datetime import UTC, datetime
 from decimal import Decimal
-from collections.abc import AsyncIterator, Awaitable, Callable, Iterable, Mapping, Sequence
+from collections.abc import AsyncIterator, Awaitable, Callable, Collection, Iterable, Mapping, Sequence
 from collections.abc import Set as AbstractSet
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, field, replace
@@ -122,6 +122,7 @@ from threetears.core.collections.copy_rail import rail_typed
 from threetears.core.collections.copy_key_work import (
     HEARD_INLINE_TEXT_KEYS,
     INLINE_KEYS,
+    RecordSpec,
     cleared_reach_job,
     cleared_reach_of,
     epoch_plan_answer,
@@ -186,6 +187,7 @@ from threetears.core.collections.delta_files import (
     read_delta_file_keys,
 )
 from threetears.core.frozen_state import frozen, with_chunk, with_entries, with_entry, without_entries, without_entry
+from threetears.core.ddl.row_epoch import cleanup_floor, epoch_wall_ms
 from threetears.core.collections.epoch_change import (
     EVERY_STATE,
     RECORD_DROPPED,
@@ -395,6 +397,26 @@ _DELTA_FILE_FALLBACKS = counter(
 SLOW_DELTA_FILE_FALLBACK: Final = "copy_follower.delta_file_fallback"
 SLOW_PARTITION_L3_READ: Final = "copy_follower.partition_l3_read"
 
+
+#: the record keys a copy probed reading its record of recent deletes for a pass's keys, by table
+#: (``CopyFollower._recorded``): at most ``keys * (key width + 1)`` a minute bucket the record holds, each a keyed search
+#: of that bucket's part. Zero for a table the copy keeps no record of
+_RECORD_PROBES = counter(
+    "copy_follower_record_probes_total",
+    description="record keys a copy follower probed reading its record of recent deletes for a pass's keys, by table; "
+    "each a keyed search of one minute bucket's part",
+    label_names=("table",),
+)
+
+#: the record rows a copy looked up by their own record key to judge a clear its pass applied whose prefix leads none of
+#: the pass's keys (``CopyFollower._judged``), by table: one keyed search of one minute bucket's part a clear. Zero for a
+#: pass handing back no such clear
+_RECORD_CLEAR_LOOKUPS = counter(
+    "copy_follower_record_clear_lookups_total",
+    description="record rows a copy follower looked up by their own key to judge a clear leading none of its pass's "
+    "keys, by table; each a keyed search of one minute bucket's part",
+    label_names=("table",),
+)
 
 #: waits for a delta file, by table and why: ``file_missing`` (the record names a file the volume does not hold, or no
 #: volume is mounted) or ``file_unreadable`` (it holds one under the name that is not the table's delta file:
@@ -661,6 +683,9 @@ async def require_generation_by_epoch(l3: Any) -> None:
 #: the column of a batch of keys heard naming the epoch each key was heard at (null: heard with none)
 _EPOCH: Final = "__epoch"
 
+#: the wall milliseconds a minute bucket of a record of recent deletes spans (``copy_key_work.RECORD_BUCKET``)
+_MINUTE_MS: Final = 60_000
+
 #: the column of a batch of staged keys naming the scope of a row of each (null: a table of no scope)
 _SCOPE: Final = "__scope"
 
@@ -916,6 +941,26 @@ class _Take:
     later: bool = False
 
 
+def record_window(held: int | None, staged: int | None, newest: int) -> tuple[int, int]:
+    """a record of recent deletes' window moved by a change naming ``newest`` (its highest row epoch): the table's
+    newest applied epoch after it, the highest of ``held`` (the table's), ``staged`` (an earlier pass of the same
+    stage's) and ``newest``, never lowered; and the minute its trim lets every bucket wholly below go, the wall minute
+    of ``cleanup_floor`` of that epoch. Plain arithmetic on its arguments: no clock is read (owner's ruling,
+    2026-12-05: the window moves only when the table applies a change).
+
+    :param held: the table's newest applied epoch; None for none yet
+    :ptype held: int | None
+    :param staged: the newest epoch its stage already names; None for none
+    :ptype staged: int | None
+    :param newest: the change's highest row epoch
+    :ptype newest: int
+    :return: the newest applied epoch with the change, and the trim's minute
+    :rtype: tuple[int, int]
+    """
+    moved = max((newest, *(epoch for epoch in (held, staged) if epoch is not None)))
+    return moved, epoch_wall_ms(cleanup_floor(moved)) // _MINUTE_MS
+
+
 def _scope_at(table: FollowedTable) -> tuple[str, int] | None:
     """a table's scope prefix and the key column naming its scope, when its key names it (:func:`taken_of`).
 
@@ -1114,6 +1159,27 @@ class _StagesCopyDrops(Protocol):
         ...
 
 
+@runtime_checkable
+class _StagesRecords(Protocol):
+    """a copy's backend that keeps a record of recent deletes beside some delta-file tables (``copy_stages.
+    SharedCopyStages`` over ``shared_copy.SharedCopyBackend(records=)``): the merge builds the record's rows of the
+    stamped deletes and clears it applied, in the copy's worker, and they are staged in the same change as the table's
+    own rows. Any other backend keeps none and is staged nothing more."""
+
+    def record_spec(self, table: str) -> RecordSpec | None:
+        """what the merge builds ``table``'s record rows by; None for a table it keeps no record of."""
+        ...
+
+    def stage_record(self, stage: str, table: str, rows: Any) -> int:
+        """add ``table``'s record rows to ``stage`` (a stage of ``table``), after its pages; the rows staged."""
+        ...
+
+    def stage_record_trim(self, stage: str, table: str, minute: int) -> None:
+        """add to ``stage`` the trim of ``table``'s record: its buckets wholly below ``minute`` let go whole in the
+        same change."""
+        ...
+
+
 @dataclass(frozen=True, slots=True)
 class _FromFiles:
     """a pass's rows of one opted-in table, merged from its epochs' files onto the copy's rows (on a thread).
@@ -1128,6 +1194,10 @@ class _FromFiles:
         the last word on their keys (whose keys pages the pass stages with every other key's)
     :ivar dropped: per key, whether a writer's copy-only drop removed it (``HeldDeltaRows.dropped``): staged as a drops
         page too (:class:`_StagesCopyDrops`); None for none
+    :ivar record: the rows of the table's record of recent deletes the merge built (:class:`_StagesRecords`); None
+        for none
+    :ivar newest: the highest row epoch the pass's change records name (their ``s_max``), one a commit: what moves the
+        record's window (:attr:`_TableState.newest_applied`); None when none names one
     """
 
     rows: Any
@@ -1137,6 +1207,8 @@ class _FromFiles:
     applied: int
     as_is: tuple[tuple[str, tuple[int, int, int, int, int, bytes] | None, int], ...] = ()
     dropped: Any = None
+    record: Any = None
+    newest: int | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -2051,9 +2123,11 @@ class _TableState:
         keys heard after it onto nothing (:meth:`CopyFollower._clear_heard`). Everything heard before it was let go
         when it was heard. None: no reset is due
     :ivar listed: each epoch a catch-up from the durable list applied from its delta file
-        (``CollectionRegistry.catch_up_from_list``), onto (the file, whether keys-only): the merge applies those epochs
-        from these files (:meth:`CopyFollower._merge_from_files`), never asking the log for records its retention took.
-        Let go once the table is current (:meth:`CopyFollower._catch_up`). Empty: none
+        (``CollectionRegistry.catch_up_from_list``), onto (the file, whether keys-only, its entry's ``s_min`` and
+        ``s_max``, None for a writer's from before the field): the merge applies those epochs from these files
+        (:meth:`CopyFollower._merge_from_files`), never asking the log for records its retention took, and the as-it-is
+        check takes the range from here (``copy_key_work.as_is_routed_of``). Let go once the table is current
+        (:meth:`CopyFollower._catch_up`). Empty: none
     """
 
     heard: tuple[Any, ...] = ()
@@ -2067,7 +2141,12 @@ class _TableState:
     whole_left_out: Mapping[str, int] = field(default_factory=frozen)
     parked: Any = None
     emptied: str | None = None
-    listed: Mapping[str, tuple[str, bool]] = field(default_factory=frozen)
+    listed: Mapping[str, tuple[str, bool, int | None, int | None]] = field(default_factory=frozen)
+    #: for a table the copy keeps a record of recent deletes of: the highest row epoch a change applied to it named
+    #: (its records' ``s_max``), never lowered. The record's window is ``cleanup_floor`` of it, so the window moves only
+    #: when the table applies a change, and a quiet table keeps its record (owner's ruling, 2026-12-05): no clock is
+    #: read, no timer runs. None until a change names one
+    newest_applied: int | None = None
 
     @property
     def waiting(self) -> bool:
@@ -2618,6 +2697,9 @@ class CopyFollower:
         #: keys are staged onto nothing (never the copy's old rows), and a forgotten stage puts the reset back due
         #: (:attr:`_TableState.emptied`), never a whole read
         self._staged_emptied: Mapping[str, str] = frozen()
+        #: for a table whose record of recent deletes its stage trims, the highest row epoch the stage's changes name:
+        #: its :attr:`_TableState.newest_applied` once the change applies, dropped with a forgotten stage
+        self._staged_newest: Mapping[str, int] = frozen()
         #: each table's working state (:class:`_TableState`): its keys and partitions heard, its whole read due, its
         #: prefixes cleared, what it waits for, and the scopes its staged whole read left out; replaced whole, one
         #: record a table, in one assignment (:meth:`_put`)
@@ -3494,10 +3576,24 @@ class CopyFollower:
                 if waiting.scopes is None or scopes is None or waiting.judge is not None
                 else waiting.scopes | scopes
             )
-            after = replace(after, scopes=reach)
+            # a wait for the writer's recovery of a lost log keeps its incarnation (2026-12-05): merged without it, a
+            # file of the lost log answered recovering left a wait every full of the new log was "of another
+            # incarnation" than, so the table waited for ever; and one of the new log left no epoch of the lost log
+            # judged held by the full, so what was heard at those epochs was applied again over it. Under the
+            # incarnation, a token of the lost log is met by any full of the new one, and one of the new log still
+            # needs a full past it, so that token stays the bar whichever is merged later
+            incarnation = after.incarnation if after.incarnation is not None else waiting.incarnation
+            after = replace(after, scopes=reach, incarnation=incarnation)
             if waiting.token is not None and after.token is not None:
                 have, new = split_generation_token(waiting.token), split_generation_token(after.token)
-                if have is not None and new is not None and have[0] == new[0] and have[1] >= new[1]:
+                if (
+                    have is not None
+                    and new is not None
+                    and (
+                        (have[0] == new[0] and have[1] >= new[1])
+                        or (incarnation is not None and have[0] == incarnation and new[0] != incarnation)
+                    )
+                ):
                     # the full it waits for already holds the newer epoch: the bar is never lowered. Its why is the
                     # newest heard (a lost file the writer then answered covered waits as ``file_covered``): the status
                     # says it ahead of every look's text (:meth:`_say_short_of_full`)
@@ -3672,7 +3768,8 @@ class CopyFollower:
     def _recovers_from_volume(self, table: str, reason: str, token: str | None) -> bool:
         """whether ``table``, whose log the registry cannot walk (``reason``), waits for a full rather than counting
         behind: a table that opts in to delta files and starts from the volume does (:meth:`_wait_for_recovery`), once
-        a generation names the log it reads now; one already waiting goes on waiting.
+        a generation names the log it reads now; one already waiting goes on waiting, for a full of the log it reads
+        now (:meth:`_wait_under_log_read_now`).
 
         :param table: the table
         :ptype table: str
@@ -3686,11 +3783,63 @@ class CopyFollower:
         if self._fulls is None or table not in self._fulls.tables:
             return False
         if self._states[table].full_after is not None:
+            if token is not None:
+                self._wait_under_log_read_now(table, reason, token)
             return True
         if token is None:
             return False  # no generation names the log read now: nothing to wait for yet; behind, as before
         self._wait_for_recovery(table, reason, token)
         return True
+
+    def _wait_under_log_read_now(self, table: str, reason: str, token: str) -> None:
+        """a table already waiting for a full whose log is now read under another incarnation than its wait's bar
+        (``token``'s): the wait becomes the writer's recovery of a lost log under the incarnation read now, for the
+        whole table, keeping what it heard (:meth:`_wait_for_recovery`). A wait already under that incarnation, or one
+        any full meets (no bar), stays as it is.
+
+        WHY (2026-12-05): a table waiting after a missing record (or a reset, a lost file, any wait) held a bar of the
+        log it read then. Once that log was replaced, every full the writer publishes is under the new incarnation, and
+        a bar of the old one is never met by it: "not yet under incarnation" a lost log's wait, "of another incarnation"
+        any other's. The table waited for ever and served its old rows. Under the incarnation read now, a bar of the
+        old log is met by any full of the new one, which holds the table past everything the old log held. The reach
+        is the whole table: the records of the lost log the copy never walked may have touched any state, so a wait
+        for some states' parts would leave the rest of what it missed unapplied.
+
+        :param table: the table
+        :ptype table: str
+        :param reason: the registry's behind reason, one of :data:`_LOG_LOST`
+        :ptype reason: str
+        :param token: the table's generation as read now
+        :ptype token: str
+        :return: nothing
+        :rtype: None
+        """
+        waiting = self._states[table].full_after
+        if waiting is None:
+            return
+        bar = split_generation_token(waiting.token) if waiting.token is not None else None
+        held = waiting.incarnation if waiting.incarnation is not None else (bar[0] if bar is not None else None)
+        incarnation = token.rpartition(":")[0]
+        if held is None or held == incarnation:
+            return
+        after = replace(waiting, why="lost epoch log", incarnation=incarnation, scopes=None, judge=None)
+        log.warning(
+            "a followed table waiting for a full has its epoch log read under another incarnation: it waits for the "
+            "writer's recovered full under the incarnation read now, never read from L3",
+            extra={
+                "extra_data": {
+                    "table": table,
+                    "reason": reason,
+                    "read": token,
+                    "was": waiting.why,
+                    "incarnation_was": held,
+                    "full_after": after.token,
+                }
+            },
+        )
+        self._count_reload(table, after.why)
+        self._set_full_after(table, after)
+        self._look_for_full(table, after.why)
 
     async def _caught_up_from_list(self, table: str, token: str, reason: str) -> tuple[bool, str | None]:
         """catch an aged-out table up from the durable list of its records
@@ -3728,7 +3877,10 @@ class CopyFollower:
         )
         if answer.files:
             state = self._states[table]
-            more = {epoch: (file, keys_only) for epoch, file, keys_only in answer.files}
+            # each epoch's range of row stamps beside its file, as its list entry says it (2026-12-05: the as-it-is
+            # check's range rule reads it; the log no longer holds the record that says it)
+            said = {epoch: (low, high) for epoch, low, high in answer.ranges}
+            more = {epoch: (file, keys_only, *said.get(epoch, (None, None))) for epoch, file, keys_only in answer.files}
             self._put(table, replace(state, listed=frozen({**state.listed, **more})))
         # the keys and clears the list's files told, applied before the table is judged
         await self._drained()
@@ -5751,6 +5903,7 @@ class CopyFollower:
             self._stamp(mark, label, self._current_marks)
             # why each table read whole was: the situation a checkpoint writing it whole again is in
             whole_whys = {name: why for name, why in self._staged_whole.items() if name in touched}
+            self._newest_applied(touched)
             self._staged = frozen()
             self._staged_heard = frozen()
             self._staged_scope_rows = frozen()
@@ -7035,6 +7188,7 @@ class CopyFollower:
                 state = replace(state, whole=why if state.whole is None else state.whole, whole_left_out=frozen())
             self._put(name, state)
             self._staged_heard = without_entry(self._staged_heard, name)
+            self._staged_newest = without_entry(self._staged_newest, name)
             self._partitions_staged = without_entry(self._partitions_staged, name)
             self._staged_whole = without_entry(self._staged_whole, name)
             self._staged_emptied = without_entry(self._staged_emptied, name)
@@ -7454,9 +7608,74 @@ class CopyFollower:
             staged[chunk_positions] = True
         if from_files is not None and from_files.as_is:
             await asyncio.to_thread(self._stage_as_is, table, rows_stage, from_files.as_is)
+        if from_files is not None and from_files.record is not None:
+            # in the same change as the table's rows: a record entry and the delete it names publish together
+            backend = self._backend
+            assert isinstance(backend, _StagesRecords)  # noqa: S101 -- the merge builds a record only for such a backend
+            await asyncio.to_thread(backend.stage_record, rows_stage, table.name, from_files.record)
+        if from_files is not None and from_files.newest is not None and (staged.any() or from_files.as_is):
+            await self._stage_trim(table, rows_stage, from_files.newest)
         if fallbacks:
             self._fell_back(table, fallbacks)
         return await self._staged_now(table, take, staged, left_out, row_scopes)
+
+    async def _stage_trim(self, table: FollowedTable, rows_stage: str, newest: int) -> None:
+        """move ``table``'s record window to ``newest`` (the pass's highest row epoch) and stage its trim in the same
+        change: every minute bucket of the record wholly below ``cleanup_floor`` of the newest epoch applied is let go
+        whole by the apply (``copy_stages.SharedCopyStages.stage_record_trim``). A table the copy keeps no record of is
+        staged nothing.
+
+        **Why no clock** (owner's ruling, 2026-12-05): the window is the table's own newest applied epoch, never lowered
+        (an older change applied after a newer one leaves it), so it moves only when the table applies a change, and a
+        quiet table keeps its record until its next change. The floor is quiet cleanup's (``cleanup_floor``, 20
+        minutes behind): an entry below it reaches no row a late file could still bring back. The epoch becomes the
+        table's once the change applies (:meth:`_newest_applied`); a forgotten stage drops it.
+
+        :param table: the table
+        :ptype table: FollowedTable
+        :param rows_stage: the rows' stage
+        :ptype rows_stage: str
+        :param newest: the highest row epoch the pass's change records name
+        :ptype newest: int
+        :return: nothing
+        :rtype: None
+        """
+        backend = self._backend
+        if not isinstance(backend, _StagesRecords) or backend.record_spec(table.name) is None:
+            return
+        name = table.name
+        moved, minute = record_window(self._states[name].newest_applied, self._staged_newest.get(name), newest)
+        self._staged_newest = with_entry(self._staged_newest, name, moved)
+        await asyncio.to_thread(backend.stage_record_trim, rows_stage, name, minute)
+
+    def newest_applied(self, table: str) -> int | None:
+        """the highest row epoch a change applied to ``table`` named (:attr:`_TableState.newest_applied`): what its
+        record of recent deletes' window is behind; None until a change names one.
+
+        :param table: the table
+        :ptype table: str
+        :return: the epoch, or None
+        :rtype: int | None
+        :raises KeyError: for a table the follower does not follow
+        """
+        return self._states[table].newest_applied
+
+    def _newest_applied(self, applied: Collection[str]) -> None:
+        """each applied table's staged newest epoch (:meth:`_stage_trim`) made its own: the higher of it and the one
+        held, never lowered. A table held aside from this change keeps its staged one for the change that applies it.
+
+        :param applied: the tables the change applied
+        :ptype applied: Collection[str]
+        :return: nothing
+        :rtype: None
+        """
+        done = [name for name in self._staged_newest if name in applied]
+        for name in done:
+            state = self._states[name]
+            staged = self._staged_newest[name]
+            held = state.newest_applied
+            self._put(name, replace(state, newest_applied=staged if held is None else max(held, staged)))
+        self._staged_newest = without_entries(self._staged_newest, done)
 
     async def _stage_drops(self, table: FollowedTable, rows_stage: str, chunk: Any, flags: Any) -> None:
         """the page's keys a writer's copy-only drop removed (``flags``, the merge's ``HeldDeltaRows.dropped``),
@@ -7831,13 +8050,17 @@ class CopyFollower:
         plan = await self._epoch_plan(take)
         named: dict[str, str] = {}
         whys: dict[str, str] = {}
+        # each epoch's range of row stamps as its record or list entry says it (s_min, s_max; None for a writer's from
+        # before the field), for the as-it-is check's range rule (fast-path order 2, 2026-12-05): one an epoch
+        ranges: dict[str, tuple[int | None, int | None]] = {}
         # the epochs a catch-up from the durable list applied take their file from it, never the log, which aged past
         # their records (owner's ruling 2026-12-04); the plan orders them with the rest, oldest token first: the list's
         # order, which is the log's
         listed = self._states[table.name].listed
         for epoch in plan.order:
             if epoch in listed:
-                file, keys_only = listed[epoch]
+                file, keys_only, low, high = listed[epoch]
+                ranges[epoch] = (low, high)
                 if keys_only:
                     whys[epoch] = "keys_only_file"
                 else:
@@ -7854,6 +8077,7 @@ class CopyFollower:
             if record is None:
                 # never read from L3 (decision 29): no record names a file, so the writer recovers the table
                 raise _FileWaitError(table.name, _no_record(table.name, epoch), epoch, "record_missing")
+            ranges[epoch] = (record.s_min, record.s_max)
             if record.delta_file is None:
                 whys[epoch] = "no_file_named"
             elif record.delta_file_keys_only:
@@ -7865,8 +8089,13 @@ class CopyFollower:
             else:
                 named[epoch] = record.delta_file
         root = delta_files_root()
+        # the highest row epoch the pass's commits stamped, one a commit (never one a key): the record's window
+        # (:meth:`_stage_trim`). An epoch a catch-up took from the durable list has no record read, so names none
+        newest = max(
+            (record.s_max for record in records if record is not None and record.s_max is not None), default=None
+        )
         # the files applied as they are, and the keys they hold: no held row read for them, and no merge
-        flags, as_is = await self._as_is(table, take, plan, named, whys, root)
+        flags, as_is = await self._as_is(table, take, plan, named, whys, root, ranges)
         if flags is not None and bool(flags.all()):
             empty = pa.schema(list(self._reads[table.name].types.items())).empty_table()
             return _FromFiles(
@@ -7876,12 +8105,19 @@ class CopyFollower:
                 fallbacks=frozen(),
                 applied=sum(rows for _, _, rows in as_is),
                 as_is=as_is,
+                newest=newest,
             )
         # the copy's rows of every other key (a local read, IO): a key read from L3 instead is held and left out at
         # the end
-        held = await self._held_arrow(table, take.keys if flags is None else take.keys.filter(pa.array(~flags)))
+        merging = take.keys if flags is None else take.keys.filter(pa.array(~flags))
+        held = await self._held_arrow(table, merging)
         keys_ipc, held_ipc, plan_bytes = await asyncio.to_thread(_merge_ipc, take.keys, held, plan)
-        wait, rows, at, from_l3, fell_back, applied, dropped = merged_answer(
+        # the table's record of recent deletes, for a backend keeping one of it: read by key beside the held rows for
+        # the keys merged, and its new rows built where the merge runs
+        backend = self._backend
+        spec = backend.record_spec(table.name) if isinstance(backend, _StagesRecords) else None
+        recorded = await self._recorded(table, spec, merging)
+        wait, rows, at, from_l3, fell_back, applied, dropped, kept, unjudged = merged_answer(
             await self._workers.run(
                 merged_job,
                 table.name,
@@ -7894,6 +8130,8 @@ class CopyFollower:
                 tuple(sorted(whys.items())),
                 None if root is None else str(root),
                 b"" if flags is None else np.asarray(flags, dtype=bool).tobytes(),
+                None if spec is None else spec.plain(),
+                recorded,
             )
         )
         if wait is not None:
@@ -7917,6 +8155,8 @@ class CopyFollower:
             applied=applied + sum(rows for _, _, rows in as_is),
             as_is=as_is,
             dropped=dropped if dropped is not None and dropped.any() else None,
+            record=await self._judged(table, spec, kept, unjudged),
+            newest=newest,
         )
 
     async def _as_is(
@@ -7927,10 +8167,15 @@ class CopyFollower:
         named: Mapping[str, str],
         whys: Mapping[str, str],
         root: Path | None,
+        ranges: Mapping[str, tuple[int | None, int | None]],
     ) -> tuple[Any, tuple[tuple[str, tuple[int, int, int, int, int, bytes] | None, int], ...]]:
-        """the pass's files applied as they are and the keys they hold (``copy_key_work.as_is_of``), found in the
-        copy's worker process: none for a backend whose apply worker does not read a file by name, a table whose scope
-        is in its rows alone (its held scopes are read off each key's row), or an epoch naming no file.
+        """the pass's files applied as they are and the keys they hold (``copy_key_work.as_is_routed_of``), found in
+        the copy's worker process: none for a backend whose apply worker does not read a file by name, a table whose
+        scope is in its rows alone (its held scopes are read off each key's row), or an epoch naming no file.
+
+        Each named epoch's range of row stamps (``ranges``) goes with it; the range rule stays off (``keep_newer``
+        False) until the follower wiring switches it on with the apply's compare (fast-path order 3, after the
+        catch-up speed is measured on a quiet machine, owner's ruling of 2026-12-05). Off, its routes count nothing.
 
         :return: per key, whether a file applied as it is holds it (None: none is), and those files
         :rtype: tuple[numpy.ndarray | None, tuple[tuple[str, tuple | None, int], ...]]
@@ -7944,7 +8189,7 @@ class CopyFollower:
         ):
             return None, ()
         keys_ipc, _, plan_bytes = await asyncio.to_thread(_merge_ipc, take.keys, take.keys.slice(0, 0), plan)
-        flags, as_is = as_is_answer(
+        flags, as_is, _ = as_is_answer(
             await self._workers.run(
                 as_is_job,
                 table.name,
@@ -7955,6 +8200,8 @@ class CopyFollower:
                 plan_bytes,
                 tuple(sorted(named.items())),
                 str(root),
+                tuple((epoch, *ranges.get(epoch, (None, None))) for epoch in sorted(named)),
+                False,
             )
         )
         if not as_is or flags is None:
@@ -7983,6 +8230,66 @@ class CopyFollower:
             blob = await asyncio.to_thread(_plan_ipc, pairs)
             order, positions, bounds, no_epoch = epoch_plan_answer(await self._workers.run(epoch_plan_job, blob, count))
         return _EpochPlan(order=order, positions=positions, bounds=bounds, no_epoch=no_epoch)
+
+    async def _recorded(self, table: FollowedTable, spec: RecordSpec | None, keys: Any) -> bytes:
+        """the entries of ``table``'s record of recent deletes reaching any of ``keys``, as the merge job takes them
+        (IPC; empty for none): read by key in a query worker (``CopyReads.record_of_keys``), its probes counted
+        (:data:`_RECORD_PROBES`). A table the copy keeps no record of (``spec`` None) reads nothing.
+
+        Why beside the held rows (2026-12-05): the merge seeds each key's floor from these entries, so a late upsert
+        below a delete or clear an earlier pass applied is turned away; the read is the held rows' kind, by key in a
+        query worker, its cost the keys' (``keys * (width + 1)`` probes a minute bucket), never the table's.
+
+        :param table: the table
+        :ptype table: FollowedTable
+        :param spec: its record; None for none
+        :ptype spec: RecordSpec | None
+        :param keys: the keys merged, key columns as text
+        :ptype keys: pyarrow.Table
+        :return: the entries, IPC; empty for none
+        :rtype: bytes
+        """
+        if spec is None:
+            return b""
+        entries, counts = await self._copy.record_of_keys(spec, keys)
+        if counts.probes:
+            _RECORD_PROBES.labels(table=table.name).inc(counts.probes)
+        if not entries.num_rows:
+            return b""
+        return await asyncio.to_thread(ipc_bytes, entries)
+
+    async def _judged(self, table: FollowedTable, spec: RecordSpec | None, kept: Any, unjudged: Any) -> Any:
+        """the record rows a pass stages: ``kept`` (judged by the merge against the entries read for the pass's keys)
+        and those of ``unjudged`` (clears leading none of the merged keys) above what the record holds for their own
+        bucket, depth and key, read by key in a query worker (``CopyReads.record_above``), counted
+        (:data:`_RECORD_CLEAR_LOOKUPS`). A pass handing back no such clear asks no worker.
+
+        Why (2026-12-05): the apply replaces a record row by its key, so a clear stamped below the entry its bucket
+        holds for the same prefix replaced it, and an upsert between the two could come back later. The record read
+        before the merge found it only for a clear leading one of the pass's keys.
+
+        :param table: the table
+        :ptype table: FollowedTable
+        :param spec: its record; None for none
+        :ptype spec: RecordSpec | None
+        :param kept: the merge's judged record rows; None for none
+        :ptype kept: pyarrow.Table | None
+        :param unjudged: the merge's record rows of clears leading none of the merged keys; None for none
+        :ptype unjudged: pyarrow.Table | None
+        :return: the record rows to stage; None for none
+        :rtype: pyarrow.Table | None
+        """
+        if spec is None or unjudged is None or not unjudged.num_rows:
+            return kept
+        above, counts = await self._copy.record_above(spec, unjudged)
+        if counts.probes:
+            _RECORD_CLEAR_LOOKUPS.labels(table=table.name).inc(counts.probes)
+        if not above.num_rows:
+            return kept
+        if kept is None:
+            return above
+        # both the record's columns: the chunks put side by side, no row copied
+        return pa.concat_tables([kept, above.cast(kept.schema)])
 
     async def _held_arrow(self, table: FollowedTable, keys: Any) -> Any:
         """the rows the copy holds of some keys, typed as the L3 rail answers them: a keyed lookup of the copy, never

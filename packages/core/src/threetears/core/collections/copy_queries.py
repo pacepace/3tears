@@ -12,8 +12,8 @@ process; only its SQL, its scalar binds and the worker's pid cross pickled.
 **A query** is SQL with ``?`` binds (:meth:`CopyQueries.run`), or a declared query (:meth:`CopyQueries.run_named`: a
 module-level function, named at construction, pickled to the worker by name, given the connection and the binds,
 answering a ``pyarrow.Table`` or ``RecordBatchReader``). Either sees every table of its version as a view (the
-locator and packs index tables a split table keeps, :data:`~threetears.core.collections.shared_copy.INDEX_PREFIXES`,
-dropped), the
+locator and packs index tables a split table keeps and the records of recent deletes,
+:data:`~threetears.core.collections.shared_copy.HIDDEN_PREFIXES`, dropped), the
 tables it was handed (``tables=``: keys to join, say) under their own names, and what the copy's ``prepare`` hook made
 (a module-level function run on each query's connection: a product's views). Binds are scalars, at most
 :data:`_MAX_BINDS`: a list of keys is rows, and goes as a handed table.
@@ -83,11 +83,13 @@ import pyarrow.ipc as ipc
 
 from threetears.core.collections.keyed_parts import KeyedCounts
 from threetears.core.collections.shared_copy import (
-    INDEX_PREFIXES,
+    HIDDEN_PREFIXES,
     MARK_TABLE,
     keyed_refusal,
     keyed_version_prefix_rows,
     keyed_version_rows,
+    record_version_above,
+    record_version_entries,
     recorded_rule,
 )
 from threetears.core.config import DEFAULT_COPY_QUERY_TIMEOUT_SECONDS
@@ -343,12 +345,19 @@ class _Lookup:
     :ivar table: the table
     :ivar key: the key columns the keys name: the table's whole key (any order) or a leading slice of it
     :ivar casts: each key column's SQL type, ``(column, type)`` pairs, for a column held as text compared by value
+    :ivar record: ``table`` is a record of recent deletes and the keys are its table's (``key``):
+        ``shared_copy.record_version_entries`` finds the entries reaching them, ``casts`` naming the key columns held
+        in one spelling
+    :ivar above: ``table`` is a record of recent deletes and the keys are rows of its own:
+        ``shared_copy.record_version_above`` answers those above what it holds for their bucket, depth and key
     """
 
     root: str
     table: str
     key: tuple[str, ...]
     casts: tuple[tuple[str, str], ...]
+    record: bool = False
+    above: bool = False
 
 
 def _connected(context: JobContext, threads: int, prepare: Callable[[Any], object] | None) -> Any:
@@ -375,7 +384,7 @@ def _connected(context: JobContext, threads: int, prepare: Callable[[Any], objec
     connection = version.connect(config={"threads": threads})
     try:
         for name in version.tables:
-            if name.startswith(INDEX_PREFIXES):
+            if name.startswith(HIDDEN_PREFIXES):
                 connection.execute(f'DROP VIEW "{name}"')
         for name, table in handed.items():
             connection.register(name, table)
@@ -462,6 +471,12 @@ def _lookup_in_worker(context: JobContext, lookup: _Lookup, version: str) -> tup
         raise ValueError("a copy lookup is handed its keys")
     keys = context.tables.tables[_KEYS]
     casts = dict(lookup.casts)
+    if lookup.above:
+        judged = record_version_above(lookup.root, version, lookup.table, keys)
+        return _write_answer(context, _batches(judged.rows)), judged.counts
+    if lookup.record:
+        found = record_version_entries(lookup.root, version, lookup.table, keys, spelled=casts)
+        return _write_answer(context, _batches(found.rows)), found.counts
     # the version's manifest, read once for the rule and the read; the rule the version's parts were cut by, from the
     # table's columns file (one small footer read, no part mapped), never the backend's rule of the moment; a table
     # holding no part and recording no rule (a consumer's first version) read as held whole by the asked columns: no
@@ -1282,6 +1297,65 @@ class CopyQueries:
         lookup = _Lookup(root=str(self._store.root), table=table, key=tuple(key), casts=compared)
         query = _Query(sql=None, declared=None, binds=(), prepare=None, lookup=lookup)
         return await self._answer(query, {_KEYS: named}, version, timeout, reader, True)
+
+    async def record_entries(
+        self,
+        record: str,
+        keys: pa.Table,
+        key: Sequence[str],
+        *,
+        spelled: Mapping[str, str] = EMPTY,
+        reader: bool = True,
+    ) -> QueryAnswer:
+        """the entries of a record of recent deletes (``shared_copy.SharedCopyBackend.record_table``) reaching any of
+        ``keys`` (its table's keys, ``key``'s columns), in the version current now, in a query worker: each key's
+        depths probed in every minute bucket the record holds, each a keyed search of its bucket's part
+        (``shared_copy.record_version_entries``). :attr:`QueryAnswer.counts` says what the read cost, its probes
+        among it.
+
+        :param record: the record table
+        :ptype record: str
+        :param keys: the keys (``key``'s columns, as text; others are not read)
+        :ptype keys: pa.Table
+        :param key: the table's key columns, in key order
+        :ptype key: Sequence[str]
+        :param spelled: the key columns the copy holds in one spelling, onto ``timestamptz`` for an instant or the
+            column's SQL type
+        :ptype spelled: Mapping[str, str]
+        :param reader: as :meth:`run`
+        :ptype reader: bool
+        :return: the entries found, the record's rows; the caller closes it
+        :rtype: QueryAnswer
+        :raises KeyError: for a key column ``keys`` lacks
+        """
+        missing = sorted(set(key) - set(keys.column_names))
+        if missing:
+            raise KeyError(f"a record read's keys lack its table's key columns: {missing}")
+        named = keys.select(list(key))
+        lookup = _Lookup(
+            root=str(self._store.root), table=record, key=tuple(key), casts=tuple(spelled.items()), record=True
+        )
+        query = _Query(sql=None, declared=None, binds=(), prepare=None, lookup=lookup)
+        return await self._answer(query, {_KEYS: named}, None, None, reader, True)
+
+    async def record_above(self, record: str, rows: pa.Table, *, reader: bool = True) -> QueryAnswer:
+        """the rows of ``rows`` (the record's own rows) above what a record of recent deletes holds for their bucket,
+        depth and key, in the version current now, in a query worker: each looked up by its own record key, in its own
+        minute bucket's part alone (``shared_copy.record_version_above``). :attr:`QueryAnswer.counts` says what the
+        read cost, one probe a row.
+
+        :param record: the record table
+        :ptype record: str
+        :param rows: the record rows judged, every column of the record
+        :ptype rows: pa.Table
+        :param reader: as :meth:`run`
+        :ptype reader: bool
+        :return: the rows kept, the record's columns; the caller closes it
+        :rtype: QueryAnswer
+        """
+        lookup = _Lookup(root=str(self._store.root), table=record, key=(), casts=(), above=True)
+        query = _Query(sql=None, declared=None, binds=(), prepare=None, lookup=lookup)
+        return await self._answer(query, {_KEYS: rows}, None, None, reader, True)
 
     async def close(self) -> None:
         """shut the workers down, waiting for them.

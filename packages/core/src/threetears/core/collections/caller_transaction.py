@@ -862,7 +862,12 @@ class CallerTransaction:
             self._delta_of(collection).arrow(rows, written)
 
     def record_deletes(
-        self, collection: BaseCollection[Any], keys: Sequence[Sequence[Any]], *, scope: Any = None
+        self,
+        collection: BaseCollection[Any],
+        keys: Sequence[Sequence[Any]],
+        *,
+        scope: Any = None,
+        epoch: int | None = None,
     ) -> None:
         """record keys ``collection`` deleted in this transaction, each its values in key order, as its table's delete
         markers; nothing for a table that does not opt in. One key a key the delete enrolled.
@@ -874,15 +879,24 @@ class CallerTransaction:
         :param scope: for a table whose key does not name a row's state, the keys' state, which each marker carries
             (:meth:`~threetears.core.collections.delta_files.TableDelta.deletes`, decision 27); None otherwise
         :ptype scope: Any
+        :param epoch: the delete's row epoch, the stamp its gone versions are appended at in L3, which each marker
+            carries (:meth:`~threetears.core.collections.delta_files.TableDelta.deletes`); None for a table whose rows
+            carry none
+        :ptype epoch: int | None
         :return: nothing
         :rtype: None
         :raises DeltaFileRefusedError: when the table's markers carry a state and none is given
         """
         if collection.writes_delta_files:
-            self._delta_of(collection).deletes(keys, scope=scope)
+            self._delta_of(collection).deletes(keys, scope=scope, epoch=epoch)
 
     def record_prefixes(
-        self, collection: BaseCollection[Any], prefixes: Sequence[Mapping[str, Any]], *, scope: Any = None
+        self,
+        collection: BaseCollection[Any],
+        prefixes: Sequence[Mapping[str, Any]],
+        *,
+        scope: Any = None,
+        epoch: int | None = None,
     ) -> None:
         """record key prefixes ``collection`` deleted whole in this transaction, as its table's delta file names them
         (decision 23: a copy and the fold clear their own rows under each); nothing for a table that does not opt in.
@@ -896,14 +910,18 @@ class CallerTransaction:
             the file carries beside each (:meth:`~threetears.core.collections.delta_files.TableDelta.clears`); None for
             none named
         :ptype scope: Any
+        :param epoch: the epoch of the run markers the delete wrote, which the file carries beside each prefix
+            (:meth:`~threetears.core.collections.delta_files.TableDelta.clears`); None for a table whose delete writes
+            none
+        :ptype epoch: int | None
         :return: nothing
         :rtype: None
         :raises ValueError: when a scope is named for a table whose file carries none
         """
         if collection.writes_delta_files:
-            self._delta_of(collection).clears(prefixes, scope=scope)
+            self._delta_of(collection).clears(prefixes, scope=scope, epoch=epoch)
 
-    def record_reset(self, collection: BaseCollection[Any]) -> None:
+    def record_reset(self, collection: BaseCollection[Any], *, epoch: int | None = None) -> None:
         """record that ``collection`` reset its table in this transaction (:meth:`enroll_reset`), as its delta file
         names it: the whole table cleared, the one empty prefix (:meth:`~threetears.core.collections.delta_files
         .TableDelta.clears_table`), before the rows the transaction appends after the marker; nothing for a table that
@@ -911,12 +929,14 @@ class CallerTransaction:
 
         :param collection: the collection that reset it
         :ptype collection: BaseCollection
+        :param epoch: the reset marker's epoch, which the file carries beside its clear; None for none
+        :ptype epoch: int | None
         :return: nothing
         :rtype: None
         :raises ValueError: when the transaction recorded rows of the table first
         """
         if collection.writes_delta_files:
-            self._delta_of(collection).clears_table()
+            self._delta_of(collection).clears_table(epoch=epoch)
 
     def record_copy_only_prefixes(
         self, collection: _CopyClearing, prefixes: Sequence[Mapping[str, Any]], *, scope: Any = None
@@ -1209,10 +1229,14 @@ class CallerTransaction:
         :rtype: int
         """
         epoch = next_epoch()
-        # the clock only rises in this process, so the first stamp is the lowest and the last the highest
+        # the clock only rises in this process, so its first stamp is the lowest it draws
         if self._s_min is None:
             self._s_min = epoch
-        self._s_max = epoch
+        # WHY the max (2026-12-05): a stamped write's rows the store read back (:meth:`_take_stamped_scopes`) can carry
+        # a stamp above this process's clock, a stamped table's epoch rising in place past it. Assigned, a draw after
+        # such a write lowered the transaction's highest stamp, so its scopes were touched, and its steps told, below a
+        # stamp it wrote
+        self._s_max = epoch if self._s_max is None else max(self._s_max, epoch)
         return epoch
 
     def before_commit(self, step: Callable[[Any, int], Awaitable[None]]) -> None:
@@ -1725,7 +1749,9 @@ class CallerTransaction:
                 if len(enrolled) < _SETTLE_OFF_LOOP_ROWS
                 else await asyncio.to_thread(_copy_entries, enrolled, reaches, copy_only, resets)
             )
-        return await save_delta_files(owed, version=self._write_version)
+        # its highest row epoch stamps its copy-only clears (save_delta_files): known here, after _ready_to_commit
+        # touched its scopes with it, and no write of the transaction comes after
+        return await save_delta_files(owed, version=self._write_version, s_max=self._s_max)
 
     async def _settle_collecting(
         self, *, committed: bool, after: Sequence[Callable[[], Awaitable[None]]] = ()
@@ -2140,14 +2166,16 @@ def _owed_deltas(
         of and not written
     """
     for table in sorted(resets):
-        if table not in deltas or deltas[table].prefixes != ({},):
+        # the clear first; a run deleted after it, stamped newer, may follow it (TableDelta.clears, 2026-12-05)
+        if table not in deltas or deltas[table].prefixes[:1] != ({},):
             raise DeltaFileRefusedError(
                 f"{table}: the transaction reset a table that opts in to delta files and did not record the clear for "
                 f"its file (record_reset); refused rather than committed with a file a reader would apply over the "
                 f"old table"
             )
     if resets:
-        # a reset's run markers beside it are within its clear (the file names the clear alone, never their prefixes)
+        # a reset's run markers beside it are within its clear: the file names the clear, and a run's prefix only where
+        # its stamp is newer than the reset's (TableDelta.clears), so their count is not checked
         reaches = [reach for reach in reaches if reach[0].table_name not in resets]
     # counted, as keys are: an enrolled prefix is its values as text (str), a recorded one as a key names them
     # (prefix_text), and the two spell a time differently; each holds a prefix once
@@ -2194,7 +2222,9 @@ def _owed_deltas(
     return {table: deltas[table] for table in (*counts, *reached, *sorted(resets))}
 
 
-async def save_delta_files(deltas: Mapping[str, TableDelta], *, version: int | None) -> dict[str, str]:
+async def save_delta_files(
+    deltas: Mapping[str, TableDelta], *, version: int | None, s_max: int | None = None
+) -> dict[str, str]:
     """save each table's delta file before the commit that wrote it, one write id for them all, in a worker process
     (:func:`~threetears.core.collections.delta_save.save_in_worker`).
 
@@ -2207,6 +2237,11 @@ async def save_delta_files(deltas: Mapping[str, TableDelta], *, version: int | N
         every file below a version, exactly); None names them in the older, unversioned form, which a recovery always
         reads (decision 53's expand step). Required, no default: a writer under a lease says its version at the call
     :ptype version: int | None
+    :param s_max: the write's highest row epoch: a transaction's ``s_max`` (the one its record names and its scopes'
+        ``last_epoch`` is raised to), a load's row constant. The stamp of every copy-only clear of a table whose writer
+        stamps (:meth:`~threetears.core.collections.delta_files.TableDelta.stamp_copy_clears`); None for a write that
+        stamped no row, whose copy-only clears then stay unstamped and whose file claims no stamps
+    :ptype s_max: int | None
     :return: table -> its file's name under the delta files' directory, as the commit's epoch record names it
     :rtype: dict[str, str]
     :raises DeltaFileRefusedError: when no delta files directory is configured
@@ -2220,6 +2255,16 @@ async def save_delta_files(deltas: Mapping[str, TableDelta], *, version: int | N
             f"{sorted(deltas)}: the table opts in to delta files and no delta files directory is configured "
             f"(THREETEARS_DELTA_FILES_DIR); the write is refused rather than committed without its file"
         )
+    for delta in deltas.values():
+        if delta.stamps and delta.copy_prefixes and s_max is not None:
+            # a copy-only clear sends no statement, so L3 holds no stamp for it: it takes its commit's highest row epoch
+            # (owner's ruling, 2026-12-05, correcting the one of the same day that drew a new stamp here). With "at or
+            # below" that covers exactly its own commit's rows, and every later writer already stays above it: the
+            # commit raises its scopes' last_epoch to s_max, and the next writer's begin moves its clock past that. A
+            # stamp drawn here lay above s_max, where another process's writer with a slower clock could stamp a row
+            # at or below it, and a reader would wrongly drop that row. No draw, no statement. With no s_max named the
+            # clears stay unstamped and the file claims no stamps (TableDelta.stamped): the file's order, as before
+            delta.stamp_copy_clears(s_max)
     write_id = uuid.uuid7().hex if version is None else versioned_write_id(version, uuid.uuid7().hex)
     # in flight from here until the commit settles (:data:`~threetears.core.collections.delta_files.OWN_DELTA_SAVES`): what the orphan sweep goes by
     names = OWN_DELTA_SAVES.saving(list(deltas), write_id)

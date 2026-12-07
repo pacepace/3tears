@@ -42,6 +42,7 @@ from threetears.core.collections.schema_backed import (  # noqa: E402
     TableSchema,
     rail_arrow_types,
 )
+from packages.core.tests.copy_workers_support import as_the_pool  # noqa: E402
 
 _AT = datetime(2026, 11, 3, 21, 45, tzinfo=UTC)
 #: the record's and the note trigger's spelling
@@ -184,7 +185,8 @@ def test_a_recovery_of_a_timestamp_keyed_table_reaches_and_recovers_its_leftover
         tmp_path / "work.noted0.arrow", pa.table({"race_id": ["P", "H"], "taken_at": [key_text(_T1), key_text(_T3)]})
     )
 
-    prefixes, keyed = delta_fold.recovery_reach_job(
+    prefixes, keyed = as_the_pool(
+        delta_fold.recovery_reach_job,
         str(tmp_path),
         table.plain(),
         table.kinds,
@@ -213,7 +215,8 @@ def test_a_recovery_of_a_timestamp_keyed_table_reaches_and_recovers_its_leftover
             }
         ),
     )
-    file, rows, markers = delta_fold.recovery_delta_job(
+    file, rows, markers = as_the_pool(
+        delta_fold.recovery_delta_job,
         str(tmp_path),
         table.plain(),
         table.kinds,

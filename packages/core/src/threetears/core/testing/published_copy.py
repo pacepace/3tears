@@ -23,7 +23,7 @@ from __future__ import annotations
 import asyncio
 import json
 import tempfile
-from collections.abc import Mapping, Sequence
+from collections.abc import Collection, Mapping, Sequence
 from pathlib import Path
 from typing import Annotated, Any, Protocol
 
@@ -332,6 +332,8 @@ class SharedCopy:
     :ptype declared: PartDeclaration | None
     :param columns: the copy's computed columns (``shared_copy.ColumnHooks``); None for none
     :ptype columns: ColumnHooks | None
+    :param records: the tables the backend keeps a record of recent deletes of (``SharedCopyBackend(records=)``)
+    :ptype records: Collection[str]
     """
 
     def __init__(
@@ -347,6 +349,7 @@ class SharedCopy:
         schemas: Mapping[str, pa.Schema] | None = None,
         declared: PartDeclaration | None = None,
         columns: ColumnHooks | None = None,
+        records: Collection[str] = (),
     ) -> None:
         self._root = Path(tempfile.mkdtemp(prefix="shared-copy-"))
         #: the store the copy publishes in
@@ -368,7 +371,14 @@ class SharedCopy:
         #: the follower's backend
         self.copy = SharedCopyStages(
             SharedCopyBackend(
-                self.store, schemas, held, hooks=hooks, preload=preload, declared=declared, columns=columns
+                self.store,
+                schemas,
+                held,
+                hooks=hooks,
+                preload=preload,
+                declared=declared,
+                columns=columns,
+                records=records,
             )
         )
         #: the follower's query pool over the store
