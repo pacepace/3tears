@@ -39,6 +39,19 @@ no keep rule has no horizon: its newest piece is young and every other settled. 
 (``shared_copy`` merges by level): 0 for pieces cut from new runs or merged young, 1 for pieces merged settled; a
 rewritten piece keeps its own.
 
+**Two calls, for the fold's builder.** The fold calls :func:`reach` with every run it must read (the change's, the
+ones let go, the ones the keep rule or the newest index asks for), reads :meth:`Reach.read` (those pieces' side
+files only), applies the change, then calls :func:`plan` with each held run of the reached ranges and each new run:
+its rows, store bytes and newest time after the change. It is two calls because a rewritten piece over its cap is cut
+by run, never splitting one, and only the fold knows each run's size after the change, once it has read them.
+
+**What a fold writes**, from the rule: its change; the rows still held in the run range thinning reached (the band,
+as wide as the time since the state's last fold); at most three young caps of other rows (the piece at each edge of
+the band, and the newest piece, which new runs fill only up to its cap); and at most one merge (one class's cap).
+None of it grows with the state (``test_full_pieces``: the same change writes the same bytes in a state ten times
+bigger). The band's edges are young while a state folds at least every 15 minutes (the band then lies between 120
+and 135 minutes old, inside lsf_projections' 8,100 s horizon); a longer gap may make an edge settled, a settled cap.
+
 Pure: no file is read or written here. Runs are Arrow or NumPy arrays, never a Python object per row or per run; one
 small immutable object per piece.
 """

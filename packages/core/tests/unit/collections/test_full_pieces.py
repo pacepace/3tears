@@ -10,13 +10,15 @@ The contract this pins (build plan ``build-plan-full-is-previous-plus-added.md``
 - a rewritten piece over its cap is cut by run, a run never split;
 - merges take only small pieces of one class, never a big one;
 - a piece emptied by drops leaves the plan with nothing written;
-- at run 15's size (51 states growing to ~12M rows, 20-40 runs a state each load, thinning keeping ~25% past 2 h) a
-  state holds at most 12 store files and the table no more than today's cut gives, and a fold writes at most its change
-  plus two young caps (plus one merge); planning 51 states takes under 50 ms.
+- at run 15's size (51 states growing to ~12M rows, 20-40 runs a state each load, thinning keeping ~25% past 2 h) the
+  table holds no more store files than today's cut gives (12 at most in a state, measured), and a fold writes at most its change
+  plus the band thinning reached and three young caps (plus one merge), the same bytes in a state ten times bigger;
+  over six hours no state reaches the copy's merge threshold; planning 51 states takes under 50 ms.
 """
 
 from __future__ import annotations
 
+import asyncio
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -25,7 +27,7 @@ import pyarrow as pa
 import pytest
 
 from threetears.core.collections.copy_follower import START_SEGMENT_ROWS
-from threetears.core.collections.copy_parts import TIER_BYTES, tier_of, tier_part
+from threetears.core.collections.copy_parts import TIER_BYTES, TIER_MERGE_AT, tier_of, tier_part
 from threetears.core.collections.full_pieces import (
     PIECE_ROWS,
     SETTLED_LEVEL,
@@ -352,7 +354,8 @@ def test_a_piece_holds_fewer_rows_than_a_starts_step() -> None:
 _STATES = 51
 _ROW_BYTES = 120
 _LOAD_SECONDS = 540.0  # an ask about every 9 minutes
-_NIGHT_SECONDS = 8_880.0  # 01:00 to 03:28
+_RUN15_SECONDS = 8_880.0  # 01:00 to 03:28
+_SIX_HOURS = 21_600.0  # the same night run on to 07:00
 #: lsf_projections' keep rule: every run for 120 minutes, then 15-minute buckets (about 25% of a run's bytes kept)
 _RECENT_SECONDS = 7_200.0
 _YOUNG_SECONDS = 8_100.0
@@ -360,6 +363,7 @@ _STATE_SHARE = ((np.arange(1, _STATES + 1) / _STATES) ** 1.7) / float(
     ((np.arange(1, _STATES + 1) / _STATES) ** 1.7).mean()
 )
 _RUN_ROWS = 580  # an average state's run: ~500 runs a state over the night, ~12.4M rows in the table at 03:28
+_RUN_STEP = 7  # run numbers rise by this; a run whose number over it is a multiple of 4 is its bucket's keeper
 
 
 def _today_files(sizes: Any) -> int:
@@ -376,66 +380,72 @@ def _today_files(sizes: Any) -> int:
     return files
 
 
+def _load(state: _State, share: float, clock: float, rng: Any, number: int) -> tuple[pa.Table, Any, int]:
+    """one load's change of one state: 20-40 new runs over the last load's time, the holding rule halving the
+    previous run's rows (its figures go to the new run), and thinning letting go every run past 2 h but its bucket's
+    keeper (every fourth: ~25% kept). Returns the change, the runs let go, and the next free run number."""
+    count = int(rng.integers(20, 41))
+    runs = number + np.arange(1, count + 1) * _RUN_STEP
+    times = clock - _LOAD_SECONDS + (np.arange(1, count + 1) / count) * _LOAD_SECONDS
+    rows = np.maximum(1, (_RUN_ROWS * share * rng.uniform(0.8, 1.2, count)).astype(np.int64))
+    if len(state.runs):
+        runs = np.concatenate([[int(state.runs[-1])], runs])
+        rows = np.concatenate([[int(state.rows[-1]) // 2], rows])
+        times = np.concatenate([[float(state.times[-1])], times])
+    let_go = state.runs[(state.times < clock - _RECENT_SECONDS) & ((state.runs // _RUN_STEP) % 4 != 0)]
+    return _held(runs, rows, rows * _ROW_BYTES, times), let_go, number + count * _RUN_STEP
+
+
+def _fold(state: _State, change: pa.Table, let_go: Any) -> dict[str, int]:
+    """fold one change into a state, check the invariants, and say what it wrote."""
+    before = state.pieces
+    made = state.fold(change, let_go, _YOUNG_SECONDS)
+    _holds(state, before, made)
+    band = 0
+    if len(let_go):
+        # the band: the run range thinning reached, and the rows the state still holds in it (its keepers)
+        inside = (state.runs >= int(let_go.min())) & (state.runs <= int(let_go.max()))
+        band = int(state.sizes[inside].sum())
+    merges = [one for one in made.written if one.why == "merged"]
+    return {
+        "written": made.written_bytes,
+        "change": int(np.asarray(change.column("bytes").to_numpy()).sum()),
+        "band": band,
+        "merges": len(merges),
+        "merge_cap": max(
+            (YOUNG_PIECE_BYTES if one.piece.level == YOUNG_LEVEL else SETTLED_PIECE_BYTES for one in merges),
+            default=0,
+        ),
+        # today's fold writes the whole state's store pieces again (``volume_fulls._cut_pieces``), the same accounting
+        "today": int(state.sizes.sum()),
+    }
+
+
 @dataclass
 class _Night:
     states: list[_State]
     loads: list[dict[str, int]]
     folds: list[dict[str, int]]
     changes: list[tuple[pa.Table, Any]]
+    clock: float
+    number: int
 
 
-def _night(loads_wanted: int | None = None) -> _Night:
-    """lsf_projections over run 15's night: every state folded at every load, each load bringing 20-40 runs a state,
-    the holding rule halving the previous run's rows, and thinning letting go 3 runs of 4 once they pass 2 h."""
+def _night(seconds: float) -> _Night:
+    """lsf_projections over run 15's night (01:00 on), every state folded at every load."""
     rng = np.random.default_rng(15)
     states = [_State() for _ in range(_STATES)]
     loads: list[dict[str, int]] = []
     folds: list[dict[str, int]] = []
     clock, number = 0.0, 1_000_000
     changes: list[tuple[pa.Table, Any]] = []
-    while clock < _NIGHT_SECONDS and (loads_wanted is None or len(loads) < loads_wanted):
+    while clock < seconds:
         clock += _LOAD_SECONDS
         changes = []
         for at, state in enumerate(states):
-            count = int(rng.integers(20, 41))
-            runs = number + np.arange(1, count + 1) * 7
-            number += count * 7
-            times = clock - _LOAD_SECONDS + (np.arange(1, count + 1) / count) * _LOAD_SECONDS
-            rows = np.maximum(1, (_RUN_ROWS * _STATE_SHARE[at] * rng.uniform(0.8, 1.2, count)).astype(np.int64))
-            sizes = rows * _ROW_BYTES
-            if len(state.runs):
-                # the holding rule: the previous run's figures go where the new run holds them (about half its rows)
-                previous = int(state.runs[-1])
-                halved = int(state.rows[-1]) // 2
-                runs = np.concatenate([[previous], runs])
-                rows = np.concatenate([[halved], rows])
-                sizes = np.concatenate([[halved * _ROW_BYTES], sizes])
-                times = np.concatenate([[float(state.times[-1])], times])
-            # thinning: a run past 2 h is let go unless it is its bucket's keeper (every fourth run: ~25% kept)
-            aged = state.runs[(state.times < clock - _RECENT_SECONDS) & ((state.runs // 7) % 4 != 0)]
-            let_go = aged
-            change = _held(runs, rows, sizes, times)
+            change, let_go, number = _load(state, float(_STATE_SHARE[at]), clock, rng, number)
             changes.append((change, let_go))
-            before = state.pieces
-            made = state.fold(change, let_go, _YOUNG_SECONDS)
-            _holds(state, before, made)
-            merges = [one for one in made.written if one.why == "merged"]
-            folds.append(
-                {
-                    "state": at,
-                    "written": made.written_bytes,
-                    "change": int(sizes.sum()),
-                    "merges": len(merges),
-                    "merged": sum(one.piece.bytes for one in merges),
-                    "merge_cap": max(
-                        (
-                            YOUNG_PIECE_BYTES if one.piece.level == YOUNG_LEVEL else SETTLED_PIECE_BYTES
-                            for one in merges
-                        ),
-                        default=0,
-                    ),
-                }
-            )
+            folds.append(_fold(state, change, let_go))
         loads.append(
             {
                 "clock": int(clock),
@@ -445,50 +455,133 @@ def _night(loads_wanted: int | None = None) -> _Night:
                 "today": sum(_today_files(state.sizes) for state in states),
             }
         )
-    return _Night(states, loads, folds, changes)
+    return _Night(states, loads, folds, changes, clock, number)
+
+
+def _said(night: _Night) -> str:
+    return "\n".join(
+        f"{load['clock'] / 60:5.0f} min {load['rows']:>11,} rows: {load['files']:4} files (most {load['most']:2} "
+        f"a state), today {load['today']:4}"
+        for load in night.loads
+    )
+
+
+#: the most store bytes a fold writes beyond its change and the band's rows, from the rule (not from a measurement):
+#:
+#: - a fold writes only reached pieces, new runs and merges (step 3-5). New runs and the reached runs the change
+#:   names are the change's bytes;
+#: - thinning reaches the pieces holding its let-go runs. Run numbers follow time, so those runs are one contiguous
+#:   run range, the band, as wide as the time since the state's last fold (so, the change). Every piece reached by
+#:   it lies inside the band but for at most the two pieces at its edges; an inside piece holds only band rows; each
+#:   edge piece holds at most one young cap of rows outside the band (the band lies between 120 and 135 minutes old
+#:   while a state folds at least every 15 minutes, so its edges are young: under ``_YOUNG_SECONDS``);
+#: - the holding rule reaches the piece of the previous run, the newest; it holds at most a young cap besides the
+#:   change (new runs fill it only up to that cap; the rest are cut on their own, the change's bytes again);
+#: - a merge writes at most one class's cap, and a fold makes at most one.
+#:
+#: So: written <= change + band + 3 young caps + one merge's cap. No term grows with the state.
+_BEYOND_CHANGE_AND_BAND = 3 * YOUNG_PIECE_BYTES
 
 
 class TestTheNightAtRun15Size:
-    def test_store_files_stay_near_twelve_a_state_and_under_todays_count(self) -> None:
-        """Flips if at any load of run 15's night a state holds more than 12 store files, or the table more than
-        today's cut gives (file count bounds a copy's start: 8,300 files made it 5 times slower, 2026-11-29)."""
-        night = _night()
-        said = "\n".join(
-            f"{load['clock'] / 60:5.0f} min {load['rows']:>11,} rows: {load['files']:4} files (most {load['most']:2} "
-            f"a state), today {load['today']:4}"
-            for load in night.loads
-        )
+    def test_store_files_stay_under_todays_count_at_run_15(self) -> None:
+        """Flips if at any load of run 15's night the table holds more store files than today's cut gives (file
+        count bounds a copy's start: 8,300 files made it 5 times slower, 2026-11-29), or the night is not run 15's
+        size. Measured 2026-12-07: at most 12 files in a state, 239 in the table at 03:28 against today's 347."""
+        night = _night(_RUN15_SECONDS)
+        said = _said(night)
         print(said)
         assert night.loads[-1]["rows"] > 11_000_000, said
         assert max(state.rows.sum() for state in night.states) > 600_000, said
-        assert all(load["most"] <= 12 for load in night.loads), said
+        assert all(load["most"] < TIER_MERGE_AT for load in night.loads), said
         assert all(load["files"] <= load["today"] for load in night.loads), said
 
-    def test_a_fold_writes_its_change_plus_two_young_caps_and_one_merge_at_most(self) -> None:
-        """Flips if a fold of a state at run 15's size writes more than its change plus two young pieces' caps, plus
-        one merge's cap when it merges: a fold costs its change, never the state."""
-        night = _night()
-        worst = max(night.folds, key=lambda fold: fold["written"] - fold["change"] - fold["merge_cap"])
+    def test_store_files_stay_under_the_copys_merge_threshold_over_six_hours(self) -> None:
+        """Flips if, the night run on to six hours (old runs aging into settled pieces and merging), any state holds
+        ``TIER_MERGE_AT`` store files or more (the copy would merge it at once), or the table more than today's cut.
+        Measured 2026-12-07: past 162 minutes the most in a state is 13-16 (12 at run 15's 03:28), the table 332
+        at six hours against today's 368."""
+        night = _night(_SIX_HOURS)
+        said = _said(night)
+        print(said)
+        assert all(load["most"] < TIER_MERGE_AT for load in night.loads), said
+        assert all(load["files"] <= load["today"] for load in night.loads), said
+
+    @pytest.mark.parametrize("seconds", [_RUN15_SECONDS, _SIX_HOURS], ids=["run-15", "six-hours"])
+    def test_a_fold_writes_its_change_and_band_plus_three_young_caps_and_one_merge_at_most(
+        self, seconds: float
+    ) -> None:
+        """Flips if any fold of the night writes more than its change, the band's rows and three young caps (plus
+        one merge's cap when it merges; :data:`_BEYOND_CHANGE_AND_BAND` says why), or makes two merges."""
+        night = _night(seconds)
         over = [
             fold
             for fold in night.folds
-            if fold["merges"] > 1 or fold["written"] > fold["change"] + 2 * YOUNG_PIECE_BYTES + fold["merge_cap"]
+            if fold["merges"] > 1
+            or fold["written"] > fold["change"] + fold["band"] + _BEYOND_CHANGE_AND_BAND + fold["merge_cap"]
         ]
+        worst = max(night.folds, key=lambda fold: fold["written"])
         print(
-            f"folds {len(night.folds)}, merges {sum(fold['merges'] for fold in night.folds)}, worst {worst}, "
-            f"written in all {sum(fold['written'] for fold in night.folds) / _MIB:,.0f} MiB against changes "
-            f"{sum(fold['change'] for fold in night.folds) / _MIB:,.0f} MiB"
+            f"folds {len(night.folds)}, merges {sum(fold['merges'] for fold in night.folds)}; written "
+            f"{sum(fold['written'] for fold in night.folds) / _MIB:,.0f} MiB (today's cut "
+            f"{sum(fold['today'] for fold in night.folds) / _MIB:,.0f} MiB) for changes "
+            f"{sum(fold['change'] for fold in night.folds) / _MIB:,.0f} MiB; worst fold {worst['written'] / _MIB:.1f} "
+            f"MiB (today's worst {max(fold['today'] for fold in night.folds) / _MIB:.1f} MiB)"
         )
         assert not over, over[:5]
 
+    def test_the_same_change_writes_the_same_bytes_in_a_state_ten_times_bigger(self) -> None:
+        """Flips if a fold's cost grows with the state: the largest state at the end of run 15's night, and the same
+        state under ten times its bytes of older settled history, take the same next change and write exactly the
+        same pieces."""
+        night = _night(_RUN15_SECONDS)
+        small = night.states[-1]
+        # the older history: settled runs, each its bucket's keeper (thinning has nothing left to let go), in pieces
+        # over half the settled cap (never small, so never merged)
+        per_piece, run_bytes = 10, 2 * _MIB
+        pieces = -(-9 * int(small.sizes.sum()) // (per_piece * run_bytes))
+        old_runs = (np.arange(1, pieces * per_piece + 1) * 4 * _RUN_STEP).astype(np.int64)
+        assert old_runs[-1] < small.runs[0]
+        old_times = np.full(len(old_runs), -86_400.0)
+        old_pieces = tuple(
+            Piece(
+                first=int(old_runs[at * per_piece]),
+                last=int(old_runs[at * per_piece + per_piece - 1]),
+                rows=per_piece * (run_bytes // _ROW_BYTES),
+                bytes=per_piece * run_bytes,
+                at=-86_400.0,
+                level=SETTLED_LEVEL,
+                part=tier_part(
+                    _SCOPE, SETTLED_LEVEL, int(old_runs[at * per_piece]), int(old_runs[at * per_piece + per_piece - 1])
+                ),
+                file=f"pieces/old-{at}.arrow",
+            )
+            for at in range(pieces)
+        )
+        big = _State(
+            runs=np.concatenate([old_runs, small.runs]),
+            rows=np.concatenate([np.full(len(old_runs), run_bytes // _ROW_BYTES), small.rows]),
+            sizes=np.concatenate([np.full(len(old_runs), run_bytes), small.sizes]),
+            times=np.concatenate([old_times, small.times]),
+            pieces=(*old_pieces, *small.pieces),
+        )
+        assert big.sizes.sum() >= 10 * small.sizes.sum()
+        clock = night.clock + _LOAD_SECONDS
+        small_change = _load(small, float(_STATE_SHARE[-1]), clock, np.random.default_rng(7), night.number)
+        big_change = _load(big, float(_STATE_SHARE[-1]), clock, np.random.default_rng(7), night.number)
+        assert small_change[0].equals(big_change[0]) and np.array_equal(small_change[1], big_change[1])
+        small_fold = _fold(small, small_change[0], small_change[1])
+        big_fold = _fold(big, big_change[0], big_change[1])
+        assert big_fold["written"] == small_fold["written"] > 0
+        assert set(old_pieces) <= set(big.pieces), "a fold rewrote the older history"
+        assert {piece.part for piece in big.pieces} - {piece.part for piece in old_pieces} == {
+            piece.part for piece in small.pieces
+        }
 
-# plans 51 states and bounds the time on this host: run apart, never beside other work (tests/timing_suite.py)
-@pytest.mark.loop_timing
-async def test_planning_51_states_at_run_15_size_takes_under_50_ms() -> None:
-    """Flips if reaching and planning one fold of every state of lsf_projections at the end of run 15's night (51
-    states, ~12M rows) takes past 50 ms of CPU (scaled by the host's factor): the planner is per change, never per
-    row."""
-    night = _night()
+
+def _asked() -> list[tuple[tuple[Piece, ...], Any, pa.Table]]:
+    """each state's pieces at the end of run 15's night, with its last change's runs and the runs it holds of them."""
+    night = _night(_RUN15_SECONDS)
     asked = []
     for state, (change, let_go) in zip(night.states, night.changes, strict=True):
         gone = np.concatenate([change.column("run").to_numpy(), let_go])
@@ -500,6 +593,17 @@ async def test_planning_51_states_at_run_15_size_takes_under_50_ms() -> None:
         asked.append(
             (state.pieces, gone, _held(state.runs[taken], state.rows[taken], state.sizes[taken], state.times[taken]))
         )
+    return asked
+
+
+# plans 51 states and bounds the time on this host: run apart, never beside other work (tests/timing_suite.py)
+@pytest.mark.loop_timing
+async def test_planning_51_states_at_run_15_size_takes_under_50_ms() -> None:
+    """Flips if reaching and planning one fold of every state of lsf_projections at the end of run 15's night (51
+    states, ~12M rows) takes past 50 ms of CPU (scaled by the host's factor): the planner is per change, never per
+    row."""
+    # the night is set up off the loop: only the planning is timed
+    asked = await asyncio.to_thread(_asked)
 
     def one_round() -> None:
         for pieces, gone, held in asked:
