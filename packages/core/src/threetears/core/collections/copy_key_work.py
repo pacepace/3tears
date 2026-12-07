@@ -1129,6 +1129,7 @@ def _merged_of(
     excluded: Any = None,
     record: RecordSpec | None = None,
     recorded: Any = None,
+    beside: Any = None,
 ) -> tuple[
     tuple[str, str, str, str] | None, Any, Any, Any, tuple[tuple[str, int, tuple[str, ...]], ...], int, Any, Any, Any
 ]:
@@ -1182,6 +1183,10 @@ def _merged_of(
     :param recorded: the record's entries reaching the pass's keys, its rows as the record holds them; None or empty
         for none (and always for a table the copy keeps no record of)
     :ptype recorded: pyarrow.Table | None
+    :param beside: the record's rows of the clears of the files the as-is check applied whole and this merge never
+        reads (``as_is_job``'s fourth item): joined with this pass's own, each record key once (:func:`_newest_once`),
+        then judged with them. None or empty for none
+    :ptype beside: pyarrow.Table | None
     :return: what the table waits for instead (the file, its epoch, why, and the error) or None; the rows that exist
         after the change and each one's key's position, ascending; per key, whether it is read from L3 instead; the
         keys so read by why (their count and the files named); how many changes were applied; per key, whether a
@@ -1266,17 +1271,26 @@ def _merged_of(
     kept = unjudged = None
     if record is not None:
         applied_entries = rows.recorded()
-        if applied_entries.num_rows:
-            kept, unjudged = _unprobed(
+        page = (
+            record_rows(
                 record,
-                record_rows(
-                    record,
-                    applied_entries.select([*key, PREFIX_WIDTH]),
-                    applied_entries.column(RECORD_STAMP),
-                    applied_entries.column(RECORD_COPY_ONLY),
-                ),
-                keys if excluded is None else keys.filter(pa.array(~skipped)),
+                applied_entries.select([*key, PREFIX_WIDTH]),
+                applied_entries.column(RECORD_STAMP),
+                applied_entries.column(RECORD_COPY_ONLY),
             )
+            if applied_entries.num_rows
+            else None
+        )
+        if beside is not None and beside.num_rows:
+            # one page of the record naming a key twice keeps its last row, so the as-is check's clears and this
+            # pass's own are joined, each record key its newest, before either is judged
+            page = (
+                beside
+                if page is None
+                else _newest_once(record.schema, record.key, pa.concat_tables([page, beside.cast(page.schema)]))
+            )
+        if page is not None:
+            kept, unjudged = _unprobed(record, page, keys if excluded is None else keys.filter(pa.array(~skipped)))
             if kept is not None and entries is not None:
                 kept = _above_recorded(record, kept, entries)
     return (
@@ -1307,11 +1321,14 @@ class _AsIsRoutes(NamedTuple):
     :ivar worked_out: files whose range of row stamps was worked out from their own ``epoch`` column (their record
         said none), each once
     :ivar unstamped: whole files sent to the merge because they say no range and their rows carry no stamp
+    :ivar recorded: whole files sent to the merge because the copy's record of recent deletes holds a delete or clear
+        of one of their keys stamped above that key's row in the file (record build order step 4, 2026-12-05)
     """
 
     out_of_order: int = 0
     worked_out: int = 0
     unstamped: int = 0
+    recorded: int = 0
 
 
 def _row_epoch_range(delta: DeltaTable) -> tuple[int, int] | None:
@@ -1392,7 +1409,47 @@ def _as_is_routed_of(
     *,
     ranges: Sequence[tuple[str, int | None, int | None]] = (),
     keep_newer: bool = False,
+    record: RecordSpec | None = None,
+    recorded: Any = None,
 ) -> tuple[Any, tuple[tuple[str, tuple[int, int, int, int, int, bytes] | None, int], ...], _AsIsRoutes]:
+    """:func:`_as_is_routes` without the record rows of the clears it found (``as_is_job`` hands those on).
+
+    :return: per key, whether a file applied as it is holds it; each such file (its name, as it was verified, its
+        rows), in epoch order; how the range rule routed the files
+    :rtype: tuple[numpy.ndarray, tuple[tuple[str, tuple | None, int], ...], _AsIsRoutes]
+    """
+    flags, found, routes, _ = _as_is_routes(
+        table,
+        key,
+        instants,
+        columns,
+        keys,
+        plan,
+        named,
+        root,
+        ranges=ranges,
+        keep_newer=keep_newer,
+        record=record,
+        recorded=recorded,
+    )
+    return flags, found, routes
+
+
+def _as_is_routes(
+    table: str,
+    key: Sequence[str],
+    instants: Collection[str],
+    columns: Collection[str],
+    keys: Any,
+    plan: tuple[Sequence[str], Any, Any, Any],
+    named: Sequence[tuple[str, str]],
+    root: str | None,
+    *,
+    ranges: Sequence[tuple[str, int | None, int | None]] = (),
+    keep_newer: bool = False,
+    record: RecordSpec | None = None,
+    recorded: Any = None,
+) -> tuple[Any, tuple[tuple[str, tuple[int, int, int, int, int, bytes] | None, int], ...], _AsIsRoutes, Any]:
     """the epochs' files a pass applies as they are, and the keys they hold: a file whose rows are whole
     (``DeltaTable.whole_rows``: in key order each key once, no delete marker, every row's write set every column) and
     every one of whose keys this pass takes with its epoch the key's last. Each such key's row after the change is the
@@ -1419,6 +1476,18 @@ def _as_is_routed_of(
     (``SharedCopyBackend.apply(keep_newer=...)``, order 1). Off, a copy holding the row epoch applies nothing as it is
     (the guard below), as before; a copy holding no epoch keeps the file order whatever the switch.
 
+    **The record of recent deletes** (``record`` and ``recorded``; record build order step 4, 2026-12-05). With the
+    rule on, a table the copy keeps a record of is handed the record's entries reaching the pass's keys, read once by
+    key before this job (the read the merge is then handed too). A whole file holding a key whose floor from the
+    record (:func:`_record_floors`: the newest delete or clear an earlier pass applied to it) is above that key's row
+    epoch in the file, or whose row there carries no epoch, goes to the merge, counted ``recorded``: applied as it is,
+    a late older upsert of a deleted key would bring the key back, as no held row is left to compare it with. And the
+    stamped clears of every file the merge will not read (each key of each of its epochs applied as it is by a file)
+    are handed back as the record's rows (the fourth item), so a later late file is judged against them: the merge
+    records the clears of the files it reads itself. A whole file carries no delete marker (``whole_rows``), so its
+    clears are all it can add to the record: ordinary clears (a prefix, or a reset at depth 0) and copy-only clears
+    under which it holds no row; a clear with no stamp is never recorded, as the merge records none.
+
     :param table: the table
     :ptype table: str
     :param key: its key columns
@@ -1440,15 +1509,21 @@ def _as_is_routed_of(
     :ptype ranges: Sequence[tuple[str, int | None, int | None]]
     :param keep_newer: the range rule is on (set by no production caller until the follower wiring, order 3)
     :ptype keep_newer: bool
+    :param record: the table's record of recent deletes; None for a table the copy keeps none of
+    :ptype record: RecordSpec | None
+    :param recorded: the record's entries reaching the pass's keys (``shared_copy.record_version_entries``); None or
+        empty for none
+    :ptype recorded: pyarrow.Table | None
     :return: per key, whether a file applied as it is holds it; each such file (its name, as it was verified, its
-        rows), in epoch order; how the range rule routed the files
-    :rtype: tuple[numpy.ndarray, tuple[tuple[str, tuple | None, int], ...], _AsIsRoutes]
+        rows), in epoch order; how the range rule routed the files; the record's rows of the stamped clears of the
+        files the merge will not read, each record key once and not yet judged against the record (None for none)
+    :rtype: tuple[numpy.ndarray, tuple[tuple[str, tuple | None, int], ...], _AsIsRoutes, pyarrow.Table | None]
     """
     order, positions, bounds, no_epoch = plan
     count = keys.num_rows
     flags = np.zeros(count, dtype=bool)
     if root is None or not count:
-        return flags, (), _AsIsRoutes()
+        return flags, (), _AsIsRoutes(), None
     ranged = keep_newer and EPOCH_COLUMN in columns
     if EPOCH_COLUMN in columns and not ranged:
         # Why (2026-12-05): a copy holding the row epoch keeps the newer row by it (the owner's ruling of 2026-12-04,
@@ -1457,7 +1532,15 @@ def _as_is_routed_of(
         # the file row with the held row it already reads by key. A copy holding no epoch keeps the file order, so
         # applying a whole file as it is stays exact there. The range rule (keep_newer) lifts this for the files it
         # proves in order, once the follower wires it with the apply's compare (fast-path order 3)
-        return flags, (), _AsIsRoutes()
+        return flags, (), _AsIsRoutes(), None
+    # the record's floor of each pass key (NO_FLOOR for none): one int64 a key, from the entries read once by key
+    # before this job; only with the rule on, as only then does a file of a copy holding the row epoch go as it is
+    kept_record = record if ranged else None
+    floors = (
+        _record_floors(kept_record, keys, recorded)
+        if kept_record is not None and recorded is not None and recorded.num_rows
+        else None
+    )
     files_of = dict(named)
     # function-local and read-only: how many epochs name each file (a commit of several records names one file: its
     # changes are applied once, by the merge)
@@ -1472,9 +1555,12 @@ def _as_is_routed_of(
     # per key, the highest stamp an epoch before the one at hand names it with (_UNSTAMPED when one of them says no
     # range and none could be worked out; _NOT_NAMED for none): one int64 a pass key, raised an epoch at a time
     earlier = np.full(count, _NOT_NAMED, dtype=np.int64) if ranged else None
-    out_of_order = worked_out = unstamped = 0
+    out_of_order = worked_out = unstamped = below_record = 0
     index = HeldDeltaRows(key, keys, {}, instants=instants)
     found: list[tuple[str, tuple[int, int, int, int, int, bytes] | None, int]] = []
+    # by file, the record's rows of its stamped clears (None for none) for every file read here: kept only with a
+    # record, for the files the merge then never reads; a few prefixes a file, never one a key
+    clears_of: dict[str, Any] = {}
     for at, epoch in enumerate(order):
         name = files_of.get(epoch)
         bracket = said.get(epoch)
@@ -1492,6 +1578,9 @@ def _as_is_routed_of(
                 # NOSILENT: the merge reads it again and answers the wait it is (decision 29), counted and logged there
                 delta = None
         if delta is not None:
+            if kept_record is not None:
+                assert name is not None  # noqa: S101 -- a file is read only for an epoch naming one
+                clears_of[name] = _clears_recorded(kept_record, delta)
             if ranged and bracket is None:
                 bracket = _row_epoch_range(delta)
                 worked_out += bracket is not None
@@ -1513,6 +1602,12 @@ def _as_is_routed_of(
             elif bool((earlier[mine] > bracket[0]).any()):
                 out_of_order += 1
                 whole = False
+            elif floors is not None and delta is not None and _below_record(delta, mine, floors):
+                # Why (record build order step 4, 2026-12-05): a key an earlier pass deleted or cleared holds no row
+                # for the apply to compare with, so applied as it is a late older upsert brings it back; the merge
+                # seeds the same floors and turns it away
+                below_record += 1
+                whole = False
         if whole:
             assert delta is not None and name is not None  # noqa: S101 -- whole only for a file read above
             flags[mine] = True
@@ -1520,7 +1615,137 @@ def _as_is_routed_of(
         if earlier is not None:
             run = positions[int(bounds[at]) : int(bounds[at + 1])]
             earlier[run] = np.maximum(earlier[run], _UNSTAMPED if high is None else high)
-    return flags, tuple(found), _AsIsRoutes(out_of_order, worked_out, unstamped)
+    routes = _AsIsRoutes(out_of_order, worked_out, unstamped, below_record)
+    if kept_record is None or not flags.any():
+        return flags, tuple(found), routes, None
+    cleared = _clears_unread_by_merge(table, kept_record, plan, named, root, flags, clears_of)
+    if cleared is _UNREAD:
+        # a file whose clears only this job could record cannot be read: nothing goes as it is this pass, so the
+        # merge reads every file and answers the wait it is (decision 29), counted and logged there
+        return np.zeros(count, dtype=bool), (), routes, None
+    return flags, tuple(found), routes, cleared
+
+
+#: :func:`_clears_unread_by_merge`'s answer when a file it must read for its clears is missing or unreadable
+_UNREAD: Final = object()
+
+
+def _below_record(delta: DeltaTable, mine: Any, floors: Any) -> bool:
+    """whether a whole file holds a key whose floor from the record of recent deletes is above the key's row epoch in
+    the file, or whose row there carries none while it has a floor: the merge's rule for an upsert below a seeded floor
+    (``HeldDeltaRows._newer_or_unknown``), a null taken the careful way. One vectorised compare over the file's rows.
+
+    :param delta: the file, whole, holding the ``epoch`` column
+    :ptype delta: DeltaTable
+    :param mine: each file row's key's position among the pass's keys
+    :ptype mine: numpy.ndarray
+    :param floors: each pass key's floor (:func:`_record_floors`; ``NO_FLOOR`` for none)
+    :ptype floors: numpy.ndarray
+    :return: whether any is
+    :rtype: bool
+    """
+    bars = floors[mine]
+    met = bars > NO_FLOOR
+    if not met.any():
+        return False
+    epochs = pc.cast(_one_array(delta.rows.column(EPOCH_COLUMN)), pa.int64()).filter(pa.array(met))
+    below = pc.fill_null(pc.less(epochs, pa.array(bars[met], pa.int64())), True)
+    return bool(pc.any(below).as_py())
+
+
+def _clears_recorded(spec: RecordSpec, delta: DeltaTable) -> Any:
+    """a file's stamped clears as the record's rows (:func:`record_rows`), as the merge keeps them
+    (``HeldDeltaRows._keep_clears``): every prefix with its stamp and whether it is a copy-only drop; a clear with no
+    stamp is left out, and a file that claims no stamps adds none. None for none.
+
+    :param spec: the record
+    :ptype spec: RecordSpec
+    :param delta: the file, read
+    :ptype delta: DeltaTable
+    :return: the record's rows, or None
+    :rtype: pyarrow.Table | None
+    """
+    if not delta.stamped or delta.prefixes is None or not delta.prefixes.num_rows:
+        return None
+    prefixes = delta.prefixes.combine_chunks()
+    stamps = pc.cast(_one_array(delta.prefix_epochs), pa.int64())
+    copy_only = np.zeros(prefixes.num_rows, dtype=bool)
+    if delta.copy_only:
+        copy_only[list(delta.copy_only)] = True
+    known = pc.is_valid(stamps)
+    if not pc.any(known).as_py():
+        return None
+    return record_rows(
+        spec,
+        prefixes.select([*spec.key, PREFIX_WIDTH]).filter(known),
+        stamps.filter(known),
+        pa.array(copy_only, pa.bool_()).filter(known),
+    )
+
+
+def _clears_unread_by_merge(
+    table: str,
+    spec: RecordSpec,
+    plan: tuple[Sequence[str], Any, Any, Any],
+    named: Sequence[tuple[str, str]],
+    root: str | None,
+    flags: Any,
+    clears_of: Mapping[str, Any],
+) -> Any:
+    """the record's rows of the stamped clears of every file of the pass the merge will not read: one each of whose
+    epochs' keys a file applied as it is holds (``flags``), so the merge (:func:`_merged_of`) never applies it to a key
+    and never keeps its clears. Each record key once (:func:`_newest_once`); None for none; :data:`_UNREAD` when such a
+    file was not read by the as-is check (one named by several epochs, or one it could not read) and cannot be read
+    now.
+
+    Why (record build order step 4, 2026-12-05): a clear reaches keys the copy no longer holds, so the pass need not
+    name any of them; a late older upsert of such a key in a later pass is turned away only by the clear's entry.
+
+    :param table: the table
+    :ptype table: str
+    :param spec: the record
+    :ptype spec: RecordSpec
+    :param plan: the epoch plan (:func:`epoch_plan_of`)
+    :ptype plan: tuple
+    :param named: each epoch naming a file, and the file
+    :ptype named: Sequence[tuple[str, str]]
+    :param root: the delta files' directory
+    :ptype root: str | None
+    :param flags: per key, whether a file applied as it is holds it
+    :ptype flags: numpy.ndarray
+    :param clears_of: by file read in the check, its clears' record rows (None for none)
+    :ptype clears_of: Mapping[str, pyarrow.Table | None]
+    :return: the record's rows, None, or :data:`_UNREAD`
+    :rtype: pyarrow.Table | None | object
+    """
+    order, positions, bounds, no_epoch = plan
+    files_of = dict(named)
+    merged_keys = ~np.asarray(flags, dtype=bool) & ~np.asarray(no_epoch, dtype=bool)
+    # the files the merge reads: any epoch naming one holds a key it merges (a key read from L3 is never merged)
+    read_by_merge = {
+        files_of[epoch]
+        for at, epoch in enumerate(order)
+        if epoch in files_of and bool(merged_keys[positions[int(bounds[at]) : int(bounds[at + 1])]].any())
+    }
+    pages = []
+    for name in dict.fromkeys(files_of[epoch] for epoch in order if epoch in files_of):
+        if name in read_by_merge:
+            continue
+        if name in clears_of:
+            page = clears_of[name]
+        else:
+            if root is None:
+                return _UNREAD
+            try:
+                page = _clears_recorded(spec, read_delta_table(Path(root) / name, table=table))
+            except FileNotFoundError, DeltaFileUnreadableError:
+                # NOSILENT: answered as _UNREAD; the merge then reads it and answers the wait, counted and logged there
+                return _UNREAD
+        if page is not None and page.num_rows:
+            pages.append(page)
+    if not pages:
+        return None
+    return _newest_once(spec.schema, spec.key, pa.concat_tables(pages))
 
 
 def as_is_job(
@@ -1534,14 +1759,27 @@ def as_is_job(
     root: str | None,
     ranges: tuple[tuple[str, int | None, int | None], ...] = (),
     keep_newer: bool = False,
-) -> tuple[bytes, tuple[tuple[str, tuple[int, int, int, int, int, bytes] | None, int], ...], tuple[int, int, int]]:
-    """:func:`_as_is_routed_of`: the worker's job (the files read and checked here, off the volume).
+    record: _PlainRecord | None = None,
+    recorded: bytes = b"",
+) -> tuple[
+    bytes,
+    tuple[tuple[str, tuple[int, int, int, int, int, bytes] | None, int], ...],
+    tuple[int, int, int, int],
+    bytes,
+]:
+    """:func:`_as_is_routes`: the worker's job (the files read and checked here, off the volume).
 
-    :return: the keys' flags, bool bytes; the files applied as they are; the routes (:class:`_AsIsRoutes`) as plain ints
-    :rtype: tuple[bytes, tuple[tuple[str, tuple | None, int], ...], tuple[int, int, int]]
+    :param record: the table's record of recent deletes, plain (:meth:`RecordSpec.plain`); None keeps none
+    :ptype record: _PlainRecord | None
+    :param recorded: the record's entries reaching the pass's keys (``shared_copy.record_version_entries``), IPC,
+        read once by key before this job and handed to the merge job too; empty for none
+    :ptype recorded: bytes
+    :return: the keys' flags, bool bytes; the files applied as they are; the routes (:class:`_AsIsRoutes`) as plain
+        ints; the record's rows of the clears of the files the merge will not read, IPC, empty for none
+    :rtype: tuple[bytes, tuple[tuple[str, tuple | None, int], ...], tuple[int, int, int, int], bytes]
     """
     _one_cpu()
-    flags, found, routes = _as_is_routed_of(
+    flags, found, routes, cleared = _as_is_routes(
         table,
         key,
         instants,
@@ -1552,18 +1790,29 @@ def as_is_job(
         root,
         ranges=ranges,
         keep_newer=keep_newer,
+        record=None if record is None else RecordSpec.of_plain(record),
+        recorded=from_ipc(recorded) if recorded else None,
     )
-    return _flags(flags), found, (routes.out_of_order, routes.worked_out, routes.unstamped)
+    return (
+        _flags(flags),
+        found,
+        (routes.out_of_order, routes.worked_out, routes.unstamped, routes.recorded),
+        b"" if cleared is None else ipc_bytes(cleared),
+    )
 
 
 def as_is_answer(
     answer: tuple[
-        bytes, tuple[tuple[str, tuple[int, int, int, int, int, bytes] | None, int], ...], tuple[int, int, int]
+        bytes,
+        tuple[tuple[str, tuple[int, int, int, int, int, bytes] | None, int], ...],
+        tuple[int, int, int, int],
+        bytes,
     ],
-) -> tuple[Any, tuple[tuple[str, tuple[int, int, int, int, int, bytes] | None, int], ...], _AsIsRoutes]:
-    """:func:`as_is_job`'s answer read back: the keys' flags as numpy, the files, and the routes."""
-    flags, found, routes = answer
-    return _unflags(flags), found, _AsIsRoutes(*routes)
+) -> tuple[Any, tuple[tuple[str, tuple[int, int, int, int, int, bytes] | None, int], ...], _AsIsRoutes, bytes]:
+    """:func:`as_is_job`'s answer read back: the keys' flags as numpy, the files, the routes, and the record's rows of
+    the clears the merge will not read, left as the IPC the merge job takes them as (empty for none)."""
+    flags, found, routes, cleared = answer
+    return _unflags(flags), found, _AsIsRoutes(*routes), cleared
 
 
 def merged_job(
@@ -1579,6 +1828,7 @@ def merged_job(
     excluded: bytes = b"",
     record: _PlainRecord | None = None,
     recorded: bytes = b"",
+    beside: bytes = b"",
 ) -> tuple[
     tuple[str, str, str, str] | None,
     bytes,
@@ -1619,6 +1869,9 @@ def merged_job(
     :param recorded: the record's entries reaching the pass's keys (``shared_copy.record_version_entries``), IPC;
         empty for none
     :ptype recorded: bytes
+    :param beside: the record's rows of the clears of the files applied as they are that this merge never reads
+        (``as_is_job``'s fourth item), IPC; empty for none
+    :ptype beside: bytes
     :return: the wait or None; the rows, IPC; their positions, int64 bytes; the keys read from L3, bool bytes; the
         fallbacks; the changes applied; the keys a copy-only drop removed, bool bytes; the record's rows judged, IPC,
         empty for none; the record's rows of clears leading none of the keys merged, unjudged, IPC, empty for none
@@ -1640,6 +1893,7 @@ def merged_job(
         _unflags(excluded),
         None if record is None else RecordSpec.of_plain(record),
         from_ipc(recorded) if recorded else None,
+        from_ipc(beside) if beside else None,
     )
     if wait is not None:
         return wait, b"", b"", b"", (), 0, b"", b"", b""
@@ -2428,6 +2682,27 @@ def _record_page(
     # an epoch is never negative, so its wall minute is one integer division (:data:`_EPOCHS_A_MINUTE`)
     bucket = pc.divide(stamp, pa.scalar(_EPOCHS_A_MINUTE, pa.int64()))
     page = pa.Table.from_arrays([bucket, depth, *columns, stamp, flag], schema=schema)
+    return _newest_once(schema, key, page)
+
+
+def _newest_once(schema: pa.Schema, key: Sequence[str], page: pa.Table) -> pa.Table:
+    """``page`` (a record's rows) with each record key (bucket, depth, the table's key) once: its newest entry, a
+    copy-only one at an equal stamp. In Arrow: a sort and a first a group, no Python object a row.
+
+    Why apart from :func:`_record_page` (2026-12-05, record build order step 4): the clears of the files a pass
+    applies as they are and the merge's own entries are built in two jobs, and one page of the record naming a key
+    twice keeps its last row, not its newest; the two are joined here before either is judged.
+
+    :param schema: the record's columns
+    :ptype schema: pa.Schema
+    :param key: the table's key columns
+    :ptype key: Sequence[str]
+    :param page: the record's rows
+    :ptype page: pa.Table
+    :return: the rows, each record key once
+    :rtype: pa.Table
+    """
+    count = page.num_rows
     if count < 2:
         return page
     # each record key once, its newest entry: a pass may apply a key's delete in two files, or one prefix's clear

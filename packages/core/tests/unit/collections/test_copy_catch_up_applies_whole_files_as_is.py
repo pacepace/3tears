@@ -452,7 +452,7 @@ def _routed(
     answer read back as the follower reads it (``as_is_answer``): per key the flag, the files applied as they are, and
     the routes."""
     pairs = pa.table({"__epoch": [epoch for epoch, _ in heard], "__at": pa.array([at for _, at in heard], pa.int64())})
-    flags, found, routes = copy_key_work.as_is_answer(
+    flags, found, routes, _ = copy_key_work.as_is_answer(
         as_the_pool(
             copy_key_work.as_is_job,
             "results",
@@ -603,7 +603,7 @@ def test_the_range_rule_is_off_unless_asked_and_a_copy_holding_no_epoch_never_me
     )
     assert (flags.tolist(), [name for name, _, _ in found]) == ([True, True], [late])
     routed_flags, routed_found, routes = _routed(_volume, named, ranges, columns=("state", "geo_id", "votes"))
-    assert (routed_flags, len(routed_found), tuple(routes)) == ([True, True], 1, (0, 0, 0))
+    assert (routed_flags, len(routed_found), tuple(routes)) == ([True, True], 1, (0, 0, 0, 0))
 
 
 def test_the_range_rule_adds_no_read_and_works_a_range_out_once_a_file_over_its_rows(
