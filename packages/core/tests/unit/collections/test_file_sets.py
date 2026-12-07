@@ -32,7 +32,15 @@ from threetears.core.collections.file_sets import (
     file_set_gzip_path,
     live_files,
 )
-from threetears.core.collections.file_set_files import file_set_dir, file_set_time
+from threetears.core.collections import file_set_files
+from threetears.core.collections.delta_files import DeltaFileUnreadableError
+from threetears.core.collections.file_set_files import (
+    file_set_dir,
+    file_set_time,
+    read_live_merged,
+    write_file_set_full_job,
+    write_file_set_version_job,
+)
 from threetears.core.process_workers import JobCost, MemoryMeasure, ProcessWorkers, job_cost
 from threetears.core.shared_arrow import SharedArrowStore
 
@@ -328,6 +336,188 @@ async def test_two_writers_of_one_version_leave_one_copy(tmp_path: Path, root: P
         "versions/1.json",
         "versions/2.json",
     ]
+
+
+async def test_a_write_says_whether_it_wrote_the_record_or_found_it_already_there(writer: FileSetWriter) -> None:
+    """Flips if a write that found its version's record already written (another replica finished exactly that
+    version first) answers as one that wrote it, so its caller counts a file it did not write as written (owner's
+    ruling 2026-12-04): for a full, a delta and a first view; or if the flag changes the record's equality, or a record
+    read back claims either."""
+    spec = _spec("existed")
+    night = _Night(4)
+    tables = night.tables()
+    full = await writer.write_full(spec, 0, tables, data_time=_at(0))
+    assert full.already_existed is False
+    full_again = await writer.write_full(spec, 0, tables, data_time=_at(0))
+    assert full_again.already_existed is True
+    assert full_again == full, "the flag describes the call, not the record"
+    rows, deletes = night.step()
+    delta = await writer.write_version(spec, 1, rows, deletes, data_time=_at(1))
+    assert delta.already_existed is False
+    delta_again = await writer.write_version(spec, 1, rows, deletes, data_time=_at(1))
+    assert delta_again.already_existed is True
+    assert delta_again == delta
+    first = await writer.write_first(spec, 1, {"view": pa.table({"n": [1, 2]})})
+    assert first.already_existed is False
+    first_again = await writer.write_first(spec, 1, {"view": pa.table({"n": [1, 2]})})
+    assert first_again.already_existed is True
+    assert first_again == first
+    read_back = await writer.record(spec.set_name, spec.cut, 1)
+    assert read_back is not None and read_back.already_existed is False and read_back == first
+
+
+def test_a_write_that_loses_the_race_to_its_record_says_it_found_it(
+    root: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Flips if a writer that read no record, wrote its files, then found another writer's record under the version's
+    name as it went to write its own (the replicas' race, past the early check), answers as one that wrote it: a full
+    and a delta, the jobs run in this process. The other writer's record lands while this one gzips its files, after
+    its early check read no record and before it writes its own."""
+    won = _spec("race-won")
+    plans = won.plans()
+    won_dir = _files(root, won)
+    write_file_set_full_job(str(root), won.set_name, won.cut, 0, file_set_time(_at(0)), plans, (), None)
+    write_file_set_version_job(
+        str(root),
+        won.set_name,
+        won.cut,
+        1,
+        file_set_time(_at(1)),
+        plans,
+        (),
+        won.fan_out,
+        won.levels,
+        won.full_share,
+        None,
+    )
+    # the other writer's record, landed under the version's name the first time this writer gzips a file: past its
+    # early check, before its record (the gzip is made between the two, for every file a job saves)
+    landing: dict[Path, bytes] = {}
+
+    class _RecordLandsWhileGzipping:
+        @staticmethod
+        def compress(data: Any, *args: Any, **kwargs: Any) -> bytes:
+            for path, record in list(landing.items()):
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_bytes(record)
+                del landing[path]
+            return gzip.compress(data, *args, **kwargs)
+
+    monkeypatch.setattr(file_set_files, "gzip", _RecordLandsWhileGzipping())
+    # a full: the other writer's record lands, no live chain yet (it died before moving live)
+    lost_full = _spec("race-lost-full")
+    landed_full = _files(root, lost_full) / "versions" / "0.json"
+    assert not landed_full.exists()
+    landing[landed_full] = (won_dir / "versions" / "0.json").read_bytes()
+    answer = json.loads(
+        write_file_set_full_job(str(root), lost_full.set_name, lost_full.cut, 0, file_set_time(_at(0)), plans, (), None)
+    )
+    assert answer["already_existed"] is True
+    assert FileSetVersion.decode(json.dumps(answer)).already_existed is True
+    # a delta: live at 0 when read, the other writer's record for 1 landing before this one's
+    lost_delta = _spec("race-lost-delta")
+    write_file_set_full_job(str(root), lost_delta.set_name, lost_delta.cut, 0, file_set_time(_at(0)), plans, (), None)
+    landed_delta = _files(root, lost_delta) / "versions" / "1.json"
+    assert not landed_delta.exists()
+    landing[landed_delta] = (won_dir / "versions" / "1.json").read_bytes()
+    answer = json.loads(
+        write_file_set_version_job(
+            str(root),
+            lost_delta.set_name,
+            lost_delta.cut,
+            1,
+            file_set_time(_at(1)),
+            plans,
+            (),
+            lost_delta.fan_out,
+            lost_delta.levels,
+            lost_delta.full_share,
+            None,
+        )
+    )
+    assert answer["already_existed"] is True
+    assert not landing, "the other writer's record never landed"
+    # the winner's own answers (no record there before) said it wrote
+    raw = write_file_set_full_job(str(root), "race-fresh", won.cut, 0, file_set_time(_at(0)), plans, (), None)
+    assert "already_existed" not in json.loads(raw)
+    assert FileSetVersion.decode(raw).already_existed is False
+
+
+async def test_the_stored_record_never_carries_the_calls_answer(writer: FileSetWriter, root: Path) -> None:
+    """Flips if whether a call found its record already there is persisted: a set every version of which was written
+    twice (the second write finding the first's record) holds records and a ``live.json`` byte-identical to a set
+    written once, and none names the flag."""
+    once, twice = _spec("stored-once"), _spec("stored-twice")
+    night = _Night(6)
+    tables = night.tables()
+    await writer.write_full(once, 0, tables, data_time=_at(0))
+    await writer.write_full(twice, 0, tables, data_time=_at(0))
+    assert (await writer.write_full(twice, 0, tables, data_time=_at(0))).already_existed is True
+    for version in (1, 2):
+        rows, deletes = night.step()
+        await writer.write_version(once, version, rows, deletes, data_time=_at(version))
+        await writer.write_version(twice, version, rows, deletes, data_time=_at(version))
+        found = await writer.write_version(twice, version, rows, deletes, data_time=_at(version))
+        assert found.already_existed is True
+    for name in ("versions/0.json", "versions/1.json", "versions/2.json", "live.json"):
+        stored = (_files(root, twice) / name).read_bytes()
+        assert stored == (_files(root, once) / name).read_bytes(), name
+        assert b"already_existed" not in stored, name
+
+
+def test_a_caller_that_ignores_the_flag_is_unaffected() -> None:
+    """Flips if a record built or decoded without the flag stops loading, reads as found rather than written, or no
+    longer equals the same record answered as found."""
+    live: dict[str, Any] = {"version": "3", "files": []}
+    body = {"version": "3", "previous": "2", "written": [], "live": live}
+    built = FileSetVersion(version=3, previous=2, written=(), live=live)
+    decoded = FileSetVersion.decode(json.dumps(body))
+    found = FileSetVersion.decode(json.dumps({**body, "already_existed": True}))
+    assert built.already_existed is False and decoded.already_existed is False and found.already_existed is True
+    assert built == decoded == found
+
+
+async def test_a_write_says_its_written_totals_and_its_first_view(writer: FileSetWriter, root: Path) -> None:
+    """Flips if a write's answer stops saying the total bytes and gzip bytes of the files its record names (a full, a
+    delta, a first view: its version's files and its own), so a caller tallying a write walks ``written`` again; or if
+    the totals reach a stored record or ``live.json``; or if a record read back (no totals in it) decodes other ones;
+    or if the first view's entry is not the one its write added."""
+    spec = _spec("totals")
+    night = _Night(4)
+    full = await writer.write_full(spec, 0, night.tables(), data_time=_at(0))
+    rows, deletes = night.step()
+    delta = await writer.write_version(spec, 1, rows, deletes, data_time=_at(1))
+    first = await writer.write_first(spec, 1, {"view": pa.table({"n": [1, 2]})})
+    for record in (full, delta, first):
+        assert record.written_bytes == sum(int(entry["bytes"]) for entry in record.written) > 0
+        assert record.written_gzip_bytes == sum(int(entry["gzip_bytes"]) for entry in record.written) > 0
+    assert full.first_view is None and delta.first_view is None
+    assert first.first_view is not None and first.first_view["kind"] == "first"
+    assert first.written_bytes == delta.written_bytes + int(first.first_view["bytes"])
+    for name in ("versions/0.json", "versions/1.json", "live.json"):
+        stored = (_files(root, spec) / name).read_bytes()
+        assert b"written_bytes" not in stored and b"written_gzip_bytes" not in stored, name
+    read_back = await writer.record(spec.set_name, spec.cut, 1)
+    assert read_back is not None
+    assert (read_back.written_bytes, read_back.written_gzip_bytes) == (first.written_bytes, first.written_gzip_bytes)
+
+
+def test_a_record_without_its_totals_still_decodes_and_sums_them() -> None:
+    """Flips if a record or answer from before the totals (no ``written_bytes``, an entry with no ``gzip_bytes``)
+    stops loading or decodes totals other than its entries' sums; if an answer's own totals are not the ones taken; or
+    if the totals change a record's equality."""
+    live: dict[str, Any] = {"version": "3", "files": []}
+    written = [
+        {"kind": "d", "from": 3, "to": 3, "name": "d/3-3.arrow", "bytes": 100, "gzip_bytes": 40},
+        {"kind": "full", "from": 0, "to": 3, "name": "full/0-3.arrow", "bytes": 7},
+    ]
+    body = {"version": "3", "previous": "2", "written": written, "live": live}
+    old = FileSetVersion.decode(json.dumps(body))
+    assert (old.written_bytes, old.written_gzip_bytes) == (107, 40)
+    said = FileSetVersion.decode(json.dumps({**body, "written_bytes": 1, "written_gzip_bytes": 2}))
+    assert (said.written_bytes, said.written_gzip_bytes) == (1, 2)
+    assert old == said == FileSetVersion(version=3, previous=2, written=tuple(written), live=live)
+    assert old.first_view is None
 
 
 async def test_nothing_is_deleted_when_a_newer_full_lands(writer: FileSetWriter, root: Path) -> None:
@@ -1165,6 +1355,125 @@ async def test_a_resets_full_continues_the_time_blocks(writer: FileSetWriter, ro
     spanning = [block for block in times["blocks"] if int(block["from"]) <= 140 and int(block["to"]) >= 150]
     assert len(spanning) == 1
     await _lookup_matches_record_at(writer, root, spec, records)
+
+
+# -- the rows a reader holds after the live chain (read_live_merged) ---------------------------------------------------
+
+
+def _live_rows(root: Path, spec: FileSetSpec) -> tuple[int, dict[str, pa.Table]]:
+    return read_live_merged(root, spec.set_name, spec.cut, spec.plans())
+
+
+async def test_the_live_rows_of_a_full_alone_are_its_rows(writer: FileSetWriter, root: Path) -> None:
+    """a cut whose chain is its full alone answers the full's rows, every declared table, declared schema, the
+    full's own order; a table the full holds no row of is there, empty."""
+    spec = _spec("alone")
+    night = _Night(4)
+    record = await writer.write_full(spec, 3, {"counts": night.tables()["counts"]}, data_time=_at(3))
+    version, tables = _live_rows(root, spec)
+    assert version == 3
+    assert sorted(tables) == ["counts", "snaps"]
+    assert tables["snaps"].num_rows == 0
+    assert tables["snaps"].schema.equals(_SNAPS)
+    written = _read(root, spec, record.written[0])
+    assert tables["counts"].equals(written["counts"])
+    assert _held({"counts": tables["counts"]}) == {"counts": night.truth["counts"]}
+
+
+@pytest.mark.parametrize(("seed", "levels"), [(1, 1), (2, 2), (3, 2)])
+async def test_the_live_rows_are_the_truth_and_the_full_a_fold_writes(
+    writer: FileSetWriter, root: Path, seed: int, levels: int
+) -> None:
+    """full + deltas + bundles (updates, deletes, an old snapshot rewritten, both tables), read as a reader loads
+    them, are the night's truth; and exactly (rows and order) the full the writer folds the same night into, which is
+    in turn its own cut's live rows."""
+    chain = _spec("chain", fan_out=3, levels=levels, full_share=1e9)
+    night = _Night(seed)
+    records = await _night(writer, chain, night, 13)
+    assert {entry["kind"] for entry in records[-1].live["files"]} >= {"full", "b1", "d"}
+    version, tables = _live_rows(root, chain)
+    assert version == 13
+    assert _held(tables) == night.truth
+    folded = _spec("folded", full_share=1e-9)
+    again = _Night(seed)
+    refolded = await _night(writer, folded, again, 13)
+    (full,) = refolded[-1].live["files"]
+    assert full["kind"] == "full"
+    written = _read(root, folded, full)
+    for name in ("counts", "snaps"):
+        assert tables[name].equals(written[name]), name
+    folded_version, folded_tables = _live_rows(root, folded)
+    assert folded_version == 13
+    for name in ("counts", "snaps"):
+        assert folded_tables[name].equals(written[name]), name
+
+
+async def test_the_live_rows_take_a_delta_of_delete_markers_alone(writer: FileSetWriter, root: Path) -> None:
+    """a version that only deletes (its delta's rows stream is markers alone, the format's only keys-only change)
+    removes its keys; one that changes one table leaves the other as it was."""
+    spec = _spec("deletes", fan_out=10, full_share=1e9)
+    night = _Night(6)
+    await writer.write_full(spec, 0, night.tables(), data_time=_at(0))
+    gone = sorted(night.truth["counts"])[:5]
+    await writer.write_version(spec, 1, {}, {"counts": _keys_table(gone, "counts")}, data_time=_at(1))
+    for key in gone:
+        night.truth["counts"].pop(key)
+    _, tables = _live_rows(root, spec)
+    assert _held(tables) == night.truth
+
+
+async def test_the_live_rows_read_only_the_files_a_reader_takes(writer: FileSetWriter, root: Path) -> None:
+    """the singles a bundle covers are not read (gone, the answer is the same), and nothing outside the live chain
+    is (a stray file in a kind's directory changes nothing)."""
+    spec = _spec("cover", fan_out=3, full_share=1e9)
+    night = _Night(8)
+    records = await _night(writer, spec, night, 4)
+    live = records[-1].live["files"]
+    assert [entry["kind"] for entry in live] == ["full", "d", "d", "d", "b1", "d"]
+    for entry in live[1:4]:
+        (_files(root, spec) / entry["name"]).unlink()
+    (_files(root, spec) / "d" / "9-10.arrow").write_bytes(b"not a file set file")
+    assert _held(_live_rows(root, spec)[1]) == night.truth
+
+
+async def test_the_live_rows_refuse_each_broken_chain_by_its_own_type(writer: FileSetWriter, root: Path) -> None:
+    """no live chain: LookupError; a file named but not there: FileNotFoundError; one there but cut short or not this
+    format: DeltaFileUnreadableError; a chain that does not connect: a ValueError that is not one of those."""
+    spec = _spec("broken", fan_out=10, full_share=1e9)
+    with pytest.raises(LookupError, match="no live chain"):
+        _live_rows(root, spec)
+    night = _Night(9)
+    records = await _night(writer, spec, night, 3)
+    directory = _files(root, spec)
+    live_path = directory / "live.json"
+    held = live_path.read_bytes()
+    delta = directory / records[2].written[0]["name"]
+    data = delta.read_bytes()
+
+    delta.unlink()
+    with pytest.raises(FileNotFoundError):
+        _live_rows(root, spec)
+    delta.write_bytes(data[: len(data) // 2])
+    with pytest.raises(DeltaFileUnreadableError, match="listed"):
+        _live_rows(root, spec)
+    delta.write_bytes(b"\x07" * len(data))
+    with pytest.raises(DeltaFileUnreadableError, match="not a file set file"):
+        _live_rows(root, spec)
+    delta.write_bytes(data)
+    assert _held(_live_rows(root, spec)[1]) == night.truth
+
+    body = json.loads(held)
+    body["live"]["files"] = [entry for entry in body["live"]["files"] if entry["from"] != "1"]
+    live_path.write_text(json.dumps(body))
+    with pytest.raises(ValueError, match="does not connect version 0 to 3") as refused:
+        _live_rows(root, spec)
+    assert not isinstance(refused.value, DeltaFileUnreadableError)
+    body["live"]["files"] = body["live"]["files"][1:]
+    live_path.write_text(json.dumps(body))
+    with pytest.raises(ValueError, match="does not start with a full"):
+        _live_rows(root, spec)
+    live_path.write_bytes(held)
+    assert _held(_live_rows(root, spec)[1]) == night.truth
 
 
 def _wide(rows: int, seed: int, start: int = 0) -> pa.Table:

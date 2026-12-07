@@ -393,6 +393,40 @@ key for the changed keys; no read, no scan (a fold of 5 changed rows into a mill
 **Consumers:** nothing to change; roll in any order. A copy or fold whose rows hold no `epoch` column (reports' copy
 drops it today) behaves as before.
 
+### core: a file set write says its written files' total bytes and gzip bytes
+
+A caller tallying what a write wrote (the reports' browser files move line) summed `bytes` and `gzip_bytes` over
+`FileSetVersion.written` itself, a Python walk of file records in its serving process, and picked the first view's
+entry out the same way. A write job's JSON answer now carries the totals of its record's `written` (the first view's
+entry included when it holds one), summed once in the worker as the answer is made, and `FileSetVersion` gains
+`written_bytes` and `written_gzip_bytes`, and `first_view`, the version's first view's entry or None. The totals are the
+answer's only: no `versions/<v>.json` or `live.json` changes by a byte. A record or answer without them (read back by
+`record` / `record_at`, or from a worker before this change) still decodes, its totals summed by `decode`; an entry
+written before gzips were stored adds no gzip bytes. Derived from `written`, they are not part of a record's equality.
+
+**Added:** `FileSetVersion.written_bytes`, `FileSetVersion.written_gzip_bytes`, `FileSetVersion.first_view`;
+`file_set_files.WRITTEN_BYTES_KEY`, `file_set_files.WRITTEN_GZIP_BYTES_KEY`, `file_set_files.written_totals`.
+
+**Consumers:** nothing must change. Reports: `browser_files._MoveTally.wrote` takes the record's totals (and its first
+view's entry for a first view's write) in place of summing `written`.
+
+### core: a file set write says whether it wrote its record or found it already there
+
+When another replica finished exactly the same version between a caller's read of the live record and its own write,
+`FileSetWriter.write_full` / `write_version` / `write_first` answered that replica's record exactly as if this call had
+written it, so the caller counted a file it did not write as written (owner's ruling 2026-12-04). `FileSetVersion` gains
+`already_existed`: `True` when this call found the version's record (or its first view's record) already written and
+wrote none itself, on every such path (the early check, and the record's own write-once losing the race); `False`, the
+default, when this call wrote it. It describes the call, not the record: it is never stored (no `versions/<v>.json`,
+`firsts/<v>.json` or `live.json` changes by a byte), is not part of the record's equality, and a record read back
+(`record`, `record_at`) answers `False`. A write job's JSON answer carries it under `file_set_files.ALREADY_EXISTED_KEY`
+only when true.
+
+**Added:** `FileSetVersion.already_existed`; `file_set_files.ALREADY_EXISTED_KEY`.
+
+**Consumers:** nothing must change; a caller that ignores the field behaves as before. Reports: `BrowserFiles._land`
+should count a write answered with `already_existed` under `already_written`, not as written.
+
 ### core: a copy whose mark the epoch log aged past catches up from the saved files
 
 A copy follower whose mark the epoch log's retention passed (`aged_out`) waited for the writer's recovered full and
@@ -428,6 +462,36 @@ for a recovered full after a day away now catches up from the list, so `collecti
 counts fewer reloads. Not done here (owner's decisions pending): a far-behind copy does not yet choose the cheaper of
 the missed files and the whole file (the list records no sizes), and the wait for a recovered full still looks on its
 timer (no signal reaches the copy when a full lands).
+
+### core: the rows a reader holds after a file set's live chain, read in Python
+
+`file_set_files.read_live_merged(root, set_name, cut, plans)` answers `(version, {table: pyarrow.Table})`: the live
+version and every declared table's rows after loading the cut's live full and applying the fewest of its delta files
+that reach the live version, as a browser plans them (clears, deletes and upserts in the format's order). It is the
+same code path a full rebuilt by merge is made by, so its answer is that full's rows, in that full's order. It reads
+only what `live.json` names (no listing) and fails by type: `LookupError` with no live chain, `FileNotFoundError` for a
+named file that is not there, `delta_files.DeltaFileUnreadableError` for one cut short (not its listed `bytes`) or not
+this format, and `ValueError` for a chain that does not connect. Whole-cut work: run it in a worker process, for a
+check or a test, never in a serving process or per change.
+
+**Added:** `file_set_files.read_live_merged`.
+
+**Changed:** a file set file whose bytes are not this format now raises `DeltaFileUnreadableError` (a `ValueError`, as
+before) wherever it is read, the writer's bundles and rebuilt fulls included; the writer also refuses a chain file
+whose size is not its listed one before merging it.
+
+**Consumers:** nothing to change. The reports replay's end-of-proof check can call `read_live_merged` (with its
+`FileSetSpec.plans()`) in place of its own merge.
+
+### core: cleanup removes a key's older versions with or before its gone marker
+
+`QuietCleanup` deletes a page's superseded versions a statement per 1,000 stored keys (10,000 where arrays bind
+natively), in the order the database answered its read of them. A key's gone marker could go in an earlier statement
+than an older version of that key, and a by-key read of L3 between the two answered that older version as live. The
+versions to remove are now ordered by key, then epoch oldest first, so each key's older versions go in its marker's
+statement or an earlier one (owner's ruling 2026-12-05). No statement or read is added.
+
+**Consumers:** nothing to change.
 
 ### core, epoch: a record the epoch log dropped is lost, never a wait
 
