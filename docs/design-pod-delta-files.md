@@ -182,6 +182,11 @@ the browser.
     a pass set the count to every key it put back for a load's states, which for an LSF load naming every state was
     the table's whole backlog: in local run 15 all 9 cap trips came 0-22 s into a wait with 518k-1.58M counted, while
     at most 122k keys were heard during any wait, and each asked for a full it never needed.
+    **Amended 2026-12-07: a load's intent told after its confirm begins no wait.** The registry may apply a load's
+    confirming record before its intent (the writer's own apply, then the walk). The copy keeps each file a later record
+    applied while no wait stood, one entry a load, until the intent is heard (it then begins no wait) or the registry's
+    mark passes the confirm's epoch (no record before it is told after). In run 15, 15 intents came after their confirm;
+    one wait was 51.7 s, one ran into a cap trip.
 30. **Which pods may send and serve recreate requests is a per-pod registry setting, like `object_store`.** A tool pod
     row gains a `delta_files` opt-in (a migration, and an `aibots tool-pod` command to turn it on, run by reports'
     provisioning); the hub carries it into the pod's NATS login, and 3tears' `build_permissions` grants the

@@ -3179,6 +3179,38 @@ async def test_a_later_record_applying_a_loads_intent_file_ends_its_wait_before_
     assert world.l3.statements[_RESET] == 0
 
 
+def _unconfirmed_waits() -> float:
+    labels = {"table": _RESET, "why": "file_unconfirmed"}
+    return REGISTRY.get_sample_value("copy_follower_delta_file_waits_total", labels) or 0.0
+
+
+async def test_a_loads_intent_applied_after_the_record_confirming_its_file_begins_no_wait(_volume: Path) -> None:
+    """Flips if a copy waits for a load's file when the registry applies the load's intent after the record confirming
+    that file (the writer's own apply first, the walk's intent after): the confirm applied the file once, so the intent
+    must begin no wait and ask nobody. Today's state, local run 15 (2026-12-07): 15 intents were applied after their
+    confirm, the copy waited for a file already confirmed, once 51.7 s, once into the 03:11 cap trip."""
+    world = _World(_volume, recreate=_Asked())
+    await world.started()
+    loaded = [("VA", 50 + geo, geo) for geo in range(4)]
+    intent = _intent(world, _RESET, "VA", loaded)
+    file = world.log.records[(_RESET, intent)].delta_file
+    assert file is not None
+    world.l3.db.execute(f"DELETE FROM {_RESET} WHERE state = ?", ["VA"])  # noqa: S608
+    world.l3.put(_RESET, loaded)
+    confirm = world.log.clear(_RESET, [{"state": "VA"}], file)
+    world.lock.commit("state:VA")
+    before = _unconfirmed_waits()
+    # the confirm applied first, then the intent
+    await world.registry.apply_epoch_change(world.log.records[(_RESET, confirm)])
+    await world.registry.apply_epoch_change(world.log.records[(_RESET, intent)])
+    assert await world.follower.catch_up()
+    assert _unconfirmed_waits() == before, "a wait began for a file already confirmed"
+    assert not world.follower.status().waiting_for_file
+    assert world.same(_RESET)
+    assert world.l3.statements[_RESET] == 0
+    world.follower.stop()
+
+
 async def test_a_loads_intent_wait_no_later_record_ends_still_stops_holding_at_its_cap(
     _volume: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

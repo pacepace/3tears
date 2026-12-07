@@ -2317,6 +2317,12 @@ class _TableState:
         millions of keys; heard at once they were the same pile, only later. Empty: none held
     :ivar files_judge: what the keys of :attr:`files_heard` are judged against once read, from the fulls the table's
         waits landed (:class:`_FilesJudge`); None when no full landed since it began holding by file name
+    :ivar files_confirmed: each load's file a later record applied while no wait for it stood, onto that record's
+        epoch (:meth:`CopyFollower._read_by_later_record`): a load's intent naming it heard after that (the registry
+        applying the confirm first) begins no wait. One entry a load, let go once the intent is heard or the
+        registry's mark passes the epoch (no record before it is told after that). Why (local run 15, 2026-12-07): 15
+        intents were applied after the record confirming their file, and the copy waited for a file already
+        confirmed, once 52 s, once into the 03:11 cap trip. Empty: none
     :ivar after_files: keys heard with no epoch while the table waits for its full or holds changes by file name: they
         name no file, and a pass reads them as they are now (a key of no epoch is read by key, as before), so they are
         heard only once every change held by file name is, never ahead of an older one. Empty: none
@@ -2338,6 +2344,7 @@ class _TableState:
     files_heard: Mapping[str, tuple[frozenset[str] | None, int]] = field(default_factory=frozen)
     files_judge: _FilesJudge | None = None
     after_files: tuple[Any, ...] = ()
+    files_confirmed: Mapping[str, str] = field(default_factory=frozen)
 
     @property
     def files_heard_keys(self) -> int:
@@ -3739,13 +3746,69 @@ class CopyFollower:
         :return: nothing
         :rtype: None
         """
-        wait = self._states[table].file_waits.get(file)
+        state = self._states[table]
+        wait = state.file_waits.get(file)
+        if wait is None and self._tables[table].delta_files:
+            # no wait stands: the intent may still be told after this record (the registry applied the confirm
+            # first); it then begins none (_file_wanted)
+            self._put(table, replace(state, files_confirmed=with_entry(state.files_confirmed, file, epoch)))
+            return
         if wait is None or wait.why != UNCONFIRMED_FILE_WAIT:
             return
         waited, applied = split_generation_token(wait.epoch), split_generation_token(epoch)
         if waited is None or applied is None or waited[0] != applied[0] or waited[1] >= applied[1]:
             return  # only a later record of the same log supersedes the intent
         self._file_read(table, file, why="a later record of the table names the file")
+
+    def _forget_confirmed(self, table: str) -> None:
+        """let go of each file :attr:`_TableState.files_confirmed` holds at an epoch the registry's mark of ``table``
+        has passed: every record before it was told, so no intent naming it is told after. Only after the drain that
+        follows a walk: an intent the walk told is heard in that drain first.
+
+        :param table: the table
+        :ptype table: str
+        :return: nothing
+        :rtype: None
+        """
+        state = self._states[table]
+        if not state.files_confirmed:
+            return
+        mark = split_generation_token(self._registry.generation_marks.recorded(table) or "")
+        if mark is None:
+            return
+        gone = [
+            file
+            for file, epoch in state.files_confirmed.items()
+            if (at := split_generation_token(epoch)) is not None and at[0] == mark[0] and at[1] <= mark[1]
+        ]
+        if gone:
+            self._put(table, replace(state, files_confirmed=without_entries(state.files_confirmed, gone)))
+
+    def _confirmed_before(self, table: str, file: WantedFile) -> bool:
+        """whether a load's intent wait for ``file`` is told after a later record applied its file (the registry applied
+        the confirm first): the later record applied the file alone, once, as it would have ended the wait
+        (:meth:`_read_by_later_record`); the entry is let go.
+
+        :param table: the table
+        :ptype table: str
+        :param file: what the registry said
+        :ptype file: WantedFile
+        :return: whether it was
+        :rtype: bool
+        """
+        state = self._states[table]
+        confirmed = state.files_confirmed.get(file.file)
+        if file.why != UNCONFIRMED_FILE_WAIT or confirmed is None:
+            return False
+        waited, applied = split_generation_token(file.epoch), split_generation_token(confirmed)
+        if waited is None or applied is None or waited[0] != applied[0] or waited[1] >= applied[1]:
+            return False
+        self._put(table, replace(state, files_confirmed=without_entry(state.files_confirmed, file.file)))
+        log.info(
+            "a load's intent was told after the record confirming its file: no wait begins",
+            extra={"extra_data": {"table": table, "file": file.file, "epoch": file.epoch, "confirmed_at": confirmed}},
+        )
+        return True
 
     def _held_while_waiting(self, table: str, count: int) -> None:
         """count changes heard while ``table`` waits for a delta file; past :data:`HELD_WHILE_WAITING_CAP` stop
@@ -3994,6 +4057,8 @@ class CopyFollower:
         :return: nothing
         :rtype: None
         """
+        if self._confirmed_before(table, file):
+            return
         if file.why == UNCONFIRMED_FILE_WAIT and self._covered_here(table, file.file):
             # the full this copy loaded the table from holds the load's change (it covers the file by name, decision
             # 53): nothing is waited for, nobody asked. Why: confirming it is the writer's only while a full does not
@@ -7034,6 +7099,7 @@ class CopyFollower:
                 await self._registry.catch_up_generation(name, token, changes=self._changes)
                 # what the catch-up told, applied before the table is judged (a recovery keeps what was heard)
                 await self._drained()
+                self._forget_confirmed(name)
                 reason = self._registry.behind_reason(name)
                 if reason in _LOG_LOST and self._recovers_from_volume(name, reason, token):
                     # decision 28: the table waits for the writer's recovered full, and holds no other table back

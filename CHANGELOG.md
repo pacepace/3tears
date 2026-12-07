@@ -9,6 +9,14 @@ packages (bumped in lock-step).
 This patch line (0.96.x) takes new public API by the project owner's standing decision for the line, which is why the
 API-growth version check is red on it.
 
+### core: a load's intent told after its file's confirm begins no wait
+
+**Fixed:** when the registry applied a load's confirming record before the load's intent record (the writer's own
+apply first, the walk's intent after), the copy follower dropped the confirm's "file read" (no wait stood yet) and then
+waited for a file already confirmed: 15 times in a local replay (run 15, 2026-12-07), once 51.7 s, once into a cap trip.
+Now the copy keeps each such confirmed file, one entry a load, until the intent is heard (no wait begins, nobody asked)
+or the registry's mark passes the confirm's epoch. Consumers: nothing to do.
+
 ### core: the held cap counts only what a wait adds, never the backlog before it
 
 **Fixed:** a copy follower's table waiting for a load's file counted toward `HELD_WHILE_WAITING_CAP` every key a pass
