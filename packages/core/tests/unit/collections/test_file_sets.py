@@ -45,6 +45,8 @@ from threetears.core.collections.file_set_files import (
 from threetears.core.process_workers import JobCost, MemoryMeasure, ProcessWorkers, job_cost
 from threetears.core.shared_arrow import SharedArrowStore
 
+from packages.core.tests.copy_workers_support import as_the_pool
+
 _COUNTS = pa.schema(
     [
         pa.field("race_id", pa.string(), nullable=False),
@@ -377,8 +379,9 @@ def test_a_write_that_loses_the_race_to_its_record_says_it_found_it(
     won = _spec("race-won")
     plans = won.plans()
     won_dir = _files(root, won)
-    write_file_set_full_job(str(root), won.set_name, won.cut, 0, file_set_time(_at(0)), plans, (), None)
-    write_file_set_version_job(
+    as_the_pool(write_file_set_full_job, str(root), won.set_name, won.cut, 0, file_set_time(_at(0)), plans, (), None)
+    as_the_pool(
+        write_file_set_version_job,
         str(root),
         won.set_name,
         won.cut,
@@ -411,18 +414,39 @@ def test_a_write_that_loses_the_race_to_its_record_says_it_found_it(
     assert not landed_full.exists()
     landing[landed_full] = (won_dir / "versions" / "0.json").read_bytes()
     answer = json.loads(
-        write_file_set_full_job(str(root), lost_full.set_name, lost_full.cut, 0, file_set_time(_at(0)), plans, (), None)
+        as_the_pool(
+            write_file_set_full_job,
+            str(root),
+            lost_full.set_name,
+            lost_full.cut,
+            0,
+            file_set_time(_at(0)),
+            plans,
+            (),
+            None,
+        )
     )
     assert answer["already_existed"] is True
     assert FileSetVersion.decode(json.dumps(answer)).already_existed is True
     # a delta: live at 0 when read, the other writer's record for 1 landing before this one's
     lost_delta = _spec("race-lost-delta")
-    write_file_set_full_job(str(root), lost_delta.set_name, lost_delta.cut, 0, file_set_time(_at(0)), plans, (), None)
+    as_the_pool(
+        write_file_set_full_job,
+        str(root),
+        lost_delta.set_name,
+        lost_delta.cut,
+        0,
+        file_set_time(_at(0)),
+        plans,
+        (),
+        None,
+    )
     landed_delta = _files(root, lost_delta) / "versions" / "1.json"
     assert not landed_delta.exists()
     landing[landed_delta] = (won_dir / "versions" / "1.json").read_bytes()
     answer = json.loads(
-        write_file_set_version_job(
+        as_the_pool(
+            write_file_set_version_job,
             str(root),
             lost_delta.set_name,
             lost_delta.cut,
@@ -439,7 +463,9 @@ def test_a_write_that_loses_the_race_to_its_record_says_it_found_it(
     assert answer["already_existed"] is True
     assert not landing, "the other writer's record never landed"
     # the winner's own answers (no record there before) said it wrote
-    raw = write_file_set_full_job(str(root), "race-fresh", won.cut, 0, file_set_time(_at(0)), plans, (), None)
+    raw = as_the_pool(
+        write_file_set_full_job, str(root), "race-fresh", won.cut, 0, file_set_time(_at(0)), plans, (), None
+    )
     assert "already_existed" not in json.loads(raw)
     assert FileSetVersion.decode(raw).already_existed is False
 
@@ -1579,10 +1605,15 @@ def test_writing_versions_lists_no_directory(root: Path, monkeypatch: pytest.Mon
 
     monkeypatch.setattr(os, "listdir", counted_listdir)
     monkeypatch.setattr(os, "scandir", counted_scandir)
-    answers = [write_file_set_full_job(str(root), spec.set_name, spec.cut, 0, file_set_time(_at(0)), plans, (), None)]
+    answers = [
+        as_the_pool(
+            write_file_set_full_job, str(root), spec.set_name, spec.cut, 0, file_set_time(_at(0)), plans, (), None
+        )
+    ]
     for version in range(1, 131):
         answers.append(
-            write_file_set_version_job(
+            as_the_pool(
+                write_file_set_version_job,
                 str(root),
                 spec.set_name,
                 spec.cut,
