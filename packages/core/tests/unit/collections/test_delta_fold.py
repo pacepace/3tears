@@ -568,6 +568,53 @@ async def test_an_ask_at_the_full_s_own_version_folds_when_a_newer_change_is_tol
     await folds.close()
 
 
+async def test_asked_states_fold_and_publish_in_a_round_of_their_own_before_the_due_states(
+    tmp_path: Path, workers: ProcessWorkers, caplog: pytest.LogCaptureFixture
+) -> None:
+    """Flips if a copy's ask waits for other tables' due states: asked states fold in a round of their own, published,
+    then the ordinary round folds what is due (0.96.6). Run 15 (2026-12-07): lsf_feed_why_sources asked at 03:11:34,
+    its 45 states were folded by 03:19:58, but the one round also folded lsf_projections' 51 states and published at
+    03:28:22. Here votes' TX is due (a change as big as its part) and a copy asks for tallies' TX in the same breath:
+    a full holding tallies' TX current is published before any state of votes is folded; then votes' TX folds, and
+    every round's bookkeeping (files left, the log line of each fold) holds across the two."""
+    seen, folds = _seen_writer(tmp_path, workers, _votes_schema(), _tallies_schema())
+    votes, tallies = _Writer(tmp_path, _votes_schema(), folds), _Writer(tmp_path, _tallies_schema(), folds)
+    votes.write_open = tallies.write_open = False
+    await tallies.commit(_votes("TX", range(5000), 7, "a part of many rows"))  # tallies inc:1
+    await tallies.commit(_votes("TX", range(1), 99))  # tallies inc:2, not due
+    await votes.commit(_votes("TX", range(5000), 7, "a part of many rows"))  # votes inc:1
+    held = _part(tmp_path, "votes", "state:TX")
+    assert held is not None and _part(tmp_path, "tallies", "state:TX") is not None
+    assert len(folds.unfolded) == 1, "tallies' small change is open"
+    rounds = len(seen.rounds)
+
+    with caplog.at_level(logging.INFO, logger=delta_fold.__name__):
+        votes.tell(votes.save(_votes("TX", range(5000), 8, "every row again")))  # votes inc:2, due
+        assert folds.fold_states("tallies", frozenset({"state:TX"}), at="inc:2")
+        await folds.wait()
+
+    after = seen.rounds[rounds:]
+    tallied = next(i for i, (answer, _) in enumerate(after) if _folded_of(answer, "tallies"))
+    voted = next(i for i, (answer, _) in enumerate(after) if _folded_of(answer, "votes"))
+    assert tallied < voted, f"tallies' asked state waited for votes' due one: rounds {tallied} and {voted}"
+    answer, full = after[tallied]
+    assert answer[3] == "folded" and full is not None and full.name == answer[7], "the asked round published"
+    asked = {part.scope: part for part in full.tables["tallies"].parts}
+    assert asked["state:TX"].version == "inc:2", "the full holds the asked state current"
+    assert next(p for p in full.tables["votes"].parts if p.scope == "state:TX") == held, "votes' TX not folded in it"
+    assert votes.files[1] in full.tables["votes"].open, "votes' due change is listed open in the asked full"
+    now = _part(tmp_path, "votes", "state:TX")
+    assert now is not None and now.version == "inc:2" and now.file != held.file, "then votes' due state folded"
+    assert not folds.unfolded, "nothing left open after the two rounds"
+    folded_lines = [
+        (getattr(record, "extra_data", {}) or {}).get("asked_round")
+        for record in caplog.records
+        if record.getMessage() == "delta files folded into a new full"
+    ]
+    assert folded_lines == [True, False], f"one line a round that folded, the asked one first: {folded_lines}"
+    await folds.close()
+
+
 def _unfolded(metric: str, table: str = "votes") -> float | None:
     return REGISTRY.get_sample_value(f"delta_fold_unfolded_{metric}", {"table": table})
 

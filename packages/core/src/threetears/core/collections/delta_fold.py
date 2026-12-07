@@ -1184,6 +1184,10 @@ class DeltaFolds:
         #: newest generation asked of it (empty: folded whatever the full holds, :func:`_with_asks`): a read-only
         #: snapshot replaced whole by the owner, each table's own map too
         self._forced: Mapping[str, Mapping[str, str]] = MappingProxyType({})
+        #: whether the round that just ended folded only asked states (:meth:`_owned_rounds`, 0.96.6) and left shares
+        #: unfolded: the ordinary round of the due states runs next, before any other asked round. Replaced whole by
+        #: the owner
+        self._due_left = False
         #: the tables the quiet pass asked a fold of their stale states for (:meth:`_advance_quiet`) since the last
         #: commit told or quiet pass interval: never asked again before then, so a fold that could not move a part (a
         #: file outside the round) never loops the round. A frozenset replaced whole by the owner
@@ -2341,7 +2345,11 @@ class DeltaFolds:
                 self._drain()
                 if self._relearning:
                     continue
-            if not self._queued and not ((self._forced or self._ranging) and self._term is not None):
+            if (
+                not self._queued
+                and not self._due_left
+                and not ((self._forced or self._ranging) and self._term is not None)
+            ):
                 if self._marked and self._reader is not None and not self._recheck_waiting:
                     continue  # a table marked fresh during that rebuild is rebuilt now, not at the next commit
                 if self._quiet_due and self._reader is not None:
@@ -2354,9 +2362,19 @@ class DeltaFolds:
                 # a failed round's wait runs: what was told meanwhile joins the round tried once it ends
                 # (:data:`_ROUND_RETRY_WAITS` says why a poke never ends it)
                 return
+            # asked states first, in a round of their own (0.96.6): when copies asked, the round folds only the
+            # asked states, with their shares, and publishes; the ordinary round of the due states (and the parts asked
+            # to be cut by run) runs right after it, before any other asked round, so asks never starve it. Split by
+            # what was asked, never by time, and a running round is never cut short. Why: an ask joined the next
+            # ordinary round and was published only at its end, whatever else it folded. Run 15 (2026-12-07):
+            # lsf_feed_why_sources asked at 03:11:34; its 45 states were folded by 03:19:58, but the round also
+            # rewrote lsf_projections' 51 states, 473 s (an ask the full already answered, now left out:
+            # _unmet_asks), and published at 03:28:22. Asks posted during an asked round join the ordinary round after
+            # it (it starts first, and its publish is the sooner of the two)
+            asked_round = bool(self._forced) and not self._due_left
             taken, self._queued = self._queued, ()
             forced, self._forced = self._forced, MappingProxyType({})
-            ranging, self._ranging = self._ranging, frozenset()
+            ranging, self._ranging = (frozenset(), self._ranging) if asked_round else (self._ranging, frozenset())
             self._ranging_taken = ranging
             self._taken = tuple(taken)
             pending = self._pending
@@ -2389,6 +2407,8 @@ class DeltaFolds:
                         (name, tuple(sorted((scope, at) for scope, at in asks.items() if at)))
                         for name, asks in sorted(forced.items())
                     ),
+                    # positional: a worker job takes its arguments by position
+                    asked_round,
                 )
             except BaseException as error:  # prawduct:allow prawduct/broad-except -- a fold never fails a write: logged, counted, retried after its wait
                 self._queued = (*taken, *self._queued)
@@ -2442,7 +2462,10 @@ class DeltaFolds:
             self._retry(None)
             _ROUND_SECONDS.labels(outcome=answer[3]).observe(time.monotonic() - began)
             self._answered_ranging(ranging, answer[3], answer[4])
-            self._took(answer)
+            self._took(answer, asked_round=asked_round)
+            # after an asked round, the ordinary round of what it left; after an ordinary round, asks come first again.
+            # A round that published nothing (stale, no full) leaves nothing to fold after it
+            self._due_left = asked_round and answer[3] in {"folded", "nothing_due"} and bool(self._pending)
             self._quiet_due = True
             # each folded file's epoch, as told: what every copy must be past before it goes (decision 54)
             self._doom((), {file: token for _, file, token in taken} | {share[2]: share[3] for share in pending})
@@ -2914,11 +2937,13 @@ class DeltaFolds:
         self._backing_off = False
         self._run_rounds()
 
-    def _took(self, answer: tuple[Any, ...]) -> None:
+    def _took(self, answer: tuple[Any, ...], *, asked_round: bool = False) -> None:
         """keep what a round answered, and count and log it.
 
         :param answer: :func:`fold_round`'s answer
         :ptype answer: tuple
+        :param asked_round: whether the round folded only asked states (:meth:`_owned_rounds`), for the log
+        :ptype asked_round: bool
         :return: nothing
         :rtype: None
         """
@@ -2961,6 +2986,7 @@ class DeltaFolds:
                         "deleted": deleted,
                         "swept": len(swept),
                         "pending": len(pending),
+                        "asked_round": asked_round,
                         "worker": pid,
                     }
                 },
@@ -5742,6 +5768,7 @@ def fold_round(
     pinned: tuple[str, ...] | None = (),
     ranging: tuple[tuple[str, tuple[str, ...]], ...] = (),
     asked_at: tuple[tuple[str, tuple[tuple[str, str], ...]], ...] = (),
+    only_asked: bool = False,
 ) -> tuple[Any, ...]:
     """one round of folds, in a worker process: note the commits' files, fold each state due, publish, delete the
     fulls' old files, and the covered delta files when ``retention`` is ``"delete"``.
@@ -5749,7 +5776,9 @@ def fold_round(
     A state a copy asked for (``forced``, :meth:`DeltaFolds.fold_states`) is folded whatever its share of its part, and
     its part is marked current to the table's version once nothing of it is left unfolded and no file of the table is
     outside the round (:func:`_current_parts`); unless the full the round reads already answers the ask at its bar
-    (``asked_at``, :func:`_unmet_asks`): then it is left to decision 10 like any state.
+    (``asked_at``, :func:`_unmet_asks`): then it is left to decision 10 like any state. With ``only_asked`` (the
+    owner's asked round, 0.96.6) only the asked states fold: a state due but not asked keeps its shares, unfolded and
+    listed open, for the ordinary round right after.
 
     Plain data in and out (:mod:`~threetears.core.process_workers`): names, versions and counts, never rows.
 
@@ -5794,6 +5823,8 @@ def fold_round(
     :param asked_at: each table's asked states that carry a bar (a copy's wait's generation), and the bar; an asked
         state not named here is folded whatever the full holds
     :ptype asked_at: tuple
+    :param only_asked: fold the asked states alone, whatever else is due
+    :ptype only_asked: bool
     :return: ``(pending, reused, doomed, outcome, folded, deleted, swept, manifest, pid, renewed, full_bytes)``: the
         state for the next round, the round's outcome (:data:`_ROUNDS`), each state folded as ``(table, scope, how,
         rows)``, the files deleted, the orphans swept (by name), the manifest published (or the current one), this
@@ -5881,7 +5912,8 @@ def fold_round(
         held_bytes = (base / part.file).stat().st_size if part is not None else 0
         due = sum(share[4] for share in state_shares) * _DUE_OF >= held_bytes * _DUE_AT
         asked = forced_of.get(table, frozenset())
-        if not due and scope not in asked and _EVERY_STATE not in asked:
+        was_asked = scope in asked or _EVERY_STATE in asked
+        if not was_asked and (only_asked or not due):
             continue
         new_part, how = _fold_state(base, config[table], scope, part, state_shares)
         if how == "reused":

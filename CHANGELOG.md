@@ -9,6 +9,17 @@ packages (bumped in lock-step).
 This patch line (0.96.x) takes new public API by the project owner's standing decision for the line, which is why the
 API-growth version check is red on it.
 
+### core: asked states fold and publish in a round of their own, first
+
+**Fixed:** a copy's ask for some states joined the writer's next ordinary fold round and was published only at its
+end, after every due state of every other table. Run 15 (2026-12-07): lsf_feed_why_sources asked at 03:11:34, its 45
+states were folded by 03:19:58, and its full came at 03:28:22, behind lsf_projections' rewrite. Now, when copies have
+asked, the fold runs a round of only the asked states (with their shares) and publishes it, then the ordinary round of
+the due states, and the parts asked to be cut by run, right after it, before any other asked round, so a stream of asks
+never starves the due states. Asks posted during an asked round join that ordinary round. A running round is still never
+cut short; the split is by what was asked, never by time. The "delta files folded into a new full" line now says
+`asked_round`. No API change. Consumers: nothing to do.
+
 ### core: an ask a published full already answers is not folded again
 
 **Fixed:** a copy past its held cap asks the writer's fold for some states at every look until it has reloaded, and its
