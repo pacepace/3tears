@@ -636,11 +636,10 @@ def _lookup_in_worker(context: JobContext, lookup: _Lookup) -> tuple[int, _Probe
                 f"{lookup.scope!r} names {lookup.scope!r}; a table keyed without {lookup.scope!r} gives CopyQueries "
                 "its locator column (locators=)"
             )
-        parts = version.parts[lookup.table]
         names = _probed_parts(version, lookup, keys, rows.schema)
-        held = [parts.rows[name] for name in names]
+        chosen = [held.rows[name] for name in names]
         # the chosen parts side by side (no buffer copied) under the table's own schema, as the whole table was
-        rows = (pa.concat_tables(held) if held else rows.schema.empty_table()).replace_schema_metadata(
+        rows = (pa.concat_tables(chosen) if chosen else rows.schema.empty_table()).replace_schema_metadata(
             rows.schema.metadata
         )
         probed = _Probed(tuple(names), rows.num_rows)
