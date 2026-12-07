@@ -191,6 +191,21 @@ _FORMAT_METADATA: Final = b"threetears.delta.format"
 _CONFIRMED_METADATA: Final = b"threetears.delta.confirmed"
 #: the value of :data:`_CONFIRMED_METADATA`: where the rows were read from
 _CONFIRMED_FROM_L3: Final = b"l3"
+#: the file's schema metadata: how it was made, :data:`_ORIGIN_WRITE` or :data:`_ORIGIN_L3`; on every file written
+#: (:func:`build_file_table`). Why: a file a write saved holds only that write's rows, but one the writer wrote
+#: from L3 (recreated by key for a lost or unreadable file, or confirmed for a failed load request) holds the rows as L3
+#: holds them when it was read, which may include a load still running. The copy applies finished loads under a
+#: running write only from a write's own files (the decision "the copy applies finished loads under a write"); a file
+#: from L3 keeps the older rule, applied once its states are not pending. A file without it (an older writer's) reads
+#: None (:attr:`DeltaKeys.origin`) and keeps the older rule too. A reader built before it ignores it: the reads check
+#: only format, table and write (:func:`_checked_metadata`), as with :data:`_CONFIRMED_METADATA`, so the format's
+#: version stays
+_ORIGIN_METADATA: Final = b"threetears.delta.origin"
+#: the value of :data:`_ORIGIN_METADATA` on a file a write saved, its rows the write's own
+_ORIGIN_WRITE: Final = b"write"
+#: the value of :data:`_ORIGIN_METADATA` on a file the writer wrote from L3 (``delta_recreate``: recreated by key, or
+#: confirmed for a failed load request, empty or not)
+_ORIGIN_L3: Final = b"l3"
 #: this format's version: rows and delete markers in one table, as :data:`_DELETED_COLUMN` tells them apart, each
 #: row naming the columns its write set (:data:`_WRITTEN_COLUMN`), the key prefixes it clears first
 #: (:data:`_PREFIXES_METADATA`), the IPC bytes closed by their checksum (:data:`_CHECKSUM_MARK`). Uncompressed and in
@@ -404,6 +419,8 @@ class TableDelta:
     :ivar state_scope: the state each row and delete marker is of, as the writer's seqlock names it,
         ``(column, prefix)`` (:attr:`~threetears.core.collections.schema_backed.TableSchema.delta_state_scope`): what
         :meth:`named_states` reads off the delta; None when the table declares none
+    :ivar from_l3: its rows were read from L3 by the writer (``delta_recreate``), not written by a transaction: its
+        file says so (:data:`_ORIGIN_METADATA`), so a copy never applies it as a finished write's own rows
     """
 
     name: str
@@ -415,6 +432,7 @@ class TableDelta:
     prefixes: tuple[dict[str, str], ...] = ()
     scope_column: str | None = None
     state_scope: tuple[str, str] | None = None
+    from_l3: bool = False
 
     def named_states(self) -> frozenset[str] | None:
         """every state the delta's rows and delete markers are of, as scopes (``prefix + str(value)``, the form a
@@ -597,6 +615,7 @@ class TableDelta:
             self.segments(),
             write_id,
             confirmed=confirmed,
+            from_l3=self.from_l3,
         )
 
 
@@ -753,6 +772,7 @@ def build_file_table(
     write_id: str,
     *,
     confirmed: bool = False,
+    from_l3: bool = False,
 ) -> Any:
     """a delta file's table from its segments (:meth:`TableDelta.segments`): each typed as the table's columns, its
     rows marked deleted or not and each naming the columns its write set, joined, put in key order (a key's rows in the
@@ -776,6 +796,9 @@ def build_file_table(
     :ptype write_id: str
     :param confirmed: mark the file confirmed from L3 (:data:`_CONFIRMED_METADATA`)
     :ptype confirmed: bool
+    :param from_l3: mark the file made from L3, not saved by a write (:data:`_ORIGIN_METADATA`); ``confirmed`` implies
+        it, since a confirmed file's rows are read from L3
+    :ptype from_l3: bool
     :return: the file's table
     :rtype: pyarrow.Table
     :raises ImportError: without pyarrow
@@ -831,6 +854,7 @@ def build_file_table(
         _WRITTEN_METADATA: json.dumps([list(named) for named in sets]).encode(),
         _PREFIXES_METADATA: json.dumps(list(prefixes)).encode(),
         _FORMAT_METADATA: _DELTA_FORMAT,
+        _ORIGIN_METADATA: _ORIGIN_L3 if from_l3 or confirmed else _ORIGIN_WRITE,
     }
     if confirmed:
         metadata[_CONFIRMED_METADATA] = _CONFIRMED_FROM_L3
@@ -917,6 +941,9 @@ class DeltaKeys:
     :ivar table: the table the file holds rows of
     :ivar confirmed: the writer wrote it again from L3 for a failed load request's keys (:data:`_CONFIRMED_METADATA`):
         a record naming it unconfirmed may be applied from it
+    :ivar origin: how the file was made (:data:`_ORIGIN_METADATA`): ``"write"`` saved by a write, its rows the write's
+        own; ``"l3"`` written by the writer from L3; None for a file without the key (an older writer's): read as
+        ``"l3"`` is, never as a write's own rows
     """
 
     key: tuple[str, ...]
@@ -924,6 +951,7 @@ class DeltaKeys:
     prefixes: tuple[dict[str, str], ...]
     table: str = ""
     confirmed: bool = False
+    origin: Literal["write", "l3"] | None = None
 
 
 @contextmanager
@@ -1384,7 +1412,14 @@ def read_delta_file_keys(path: Path, *, table: str | None = None) -> DeltaKeys:
         keys.validate(full=True)
         texts = key_text_table(keys, key)
         confirmed = metadata.get(_CONFIRMED_METADATA) == _CONFIRMED_FROM_L3
-    return DeltaKeys(key=key, keys=_first_written(texts, key), prefixes=prefixes, table=named, confirmed=confirmed)
+        said_origin = metadata.get(_ORIGIN_METADATA)
+        # any other value (none, an older writer's file) reads None: the older rule, never a write's own rows
+        origin: Literal["write", "l3"] | None = (
+            "write" if said_origin == _ORIGIN_WRITE else "l3" if said_origin == _ORIGIN_L3 else None
+        )
+    return DeltaKeys(
+        key=key, keys=_first_written(texts, key), prefixes=prefixes, table=named, confirmed=confirmed, origin=origin
+    )
 
 
 def read_delta_file_key_scopes(path: Path, *, table: str | None, column: str) -> Any:
