@@ -23,6 +23,20 @@ the job running now, the largest job since the last report and the high-water re
 - DuckDB: ``duckdb``, the sum of ``duckdb_memory()``'s ``memory_usage_bytes`` over the connections the process
   registered (:func:`register_duckdb`), present once one was.
 
+**The holders** (2026-12-07). The buckets say what KIND of memory a process holds, not WHICH structure owns it: in
+local run 16 the serving process's ``heap_mmapped`` went from 4 to 1,859 MiB with Arrow's pool at 1-306 MiB, and
+nothing named the owner (Arrow tables built over a worker's reply bytes are outside the pool's count, and nothing in a
+serving process runs as a named job). So every long-lived structure that holds rows or keys registers itself as a
+named holder (:func:`register_holder`) with a function that answers its bytes now (and a count: rows, keys, files or
+entries), from what its owner already keeps or can sum cheaply: never a walk per row or key. Each report asks every
+holder once, and the log line carries them as ``holders`` (name -> MiB, count, and the part that holds most), largest
+first, with one gauge (``threetears_process_holder_bytes``, labelled by role and holder). A holder is held weakly:
+an owner let go is neither kept alive nor reported, and :func:`unregister_holders` drops it at its close. One that
+raises is named under ``holders_failed`` and never breaks the report. :class:`ArrowHeld` measures what Arrow tables
+keep alive: the distinct root buffers behind them, each counted once by address (a table over a worker's reply bytes
+keeps the whole reply, whatever columns it selects), each table's roots remembered by identity so a table already seen
+costs one lookup.
+
 **Cheap.** Nothing walks Python's objects. The sample is one read of ``/proc/self/statm``; the report a few reads of
 ``/proc`` (the kernel's work, without the interpreter lock: a file read releases it), one ``ctypes`` call (which
 releases it too), and one DuckDB statement per registered connection on the reporter's own cursor (DuckDB's Python
@@ -42,9 +56,11 @@ import os
 import sys
 import threading
 import time
-from collections.abc import Callable, Iterator
+import weakref
+from collections.abc import Callable, Iterable, Iterator, Mapping
 from dataclasses import dataclass, replace
-from typing import Final, Protocol
+from types import MappingProxyType
+from typing import Any, Final, Protocol
 
 from threetears.observe import BuildOnce, get_logger
 from threetears.observe.metrics import gauge
@@ -65,12 +81,16 @@ except ImportError:  # NOSILENT: DuckDB is optional; without it no process can r
     _DUCKDB_ERRORS = ()
 
 __all__ = [
+    "ArrowHeld",
+    "HolderSize",
     "MemoryReporter",
     "job_name",
     "job_running",
     "register_duckdb",
+    "register_holder",
     "start_memory_report",
     "unregister_duckdb",
+    "unregister_holders",
 ]
 
 log = get_logger(__name__)
@@ -404,6 +424,289 @@ class _MemoryReader:
                 duck.cursor.close()
 
 
+@dataclass(frozen=True, slots=True)
+class HolderSize:
+    """what one holder holds now (the module's docstring, "The holders").
+
+    :ivar nbytes: its bytes; None for a holder that can say only a count (one small Python object an entry, whose
+        bytes no owner keeps): its count is reported, never a made-up size
+    :ivar count: how many rows, keys, files or entries it holds; None when it does not say
+    :ivar top: the part of it that holds most (a table's name), for the log; None when it does not say
+    """
+
+    nbytes: int | None
+    count: int | None = None
+    top: str | None = None
+
+
+#: a holder's measure: the owner, read on the reporter's thread, to its size now
+type HolderMeasure[T] = Callable[[T], HolderSize]
+
+
+@dataclass(frozen=True, slots=True, eq=False)
+class _Holder:
+    """one registered holder: its name, its owner held weakly, its measure, and the process that registered it (a
+    process forked from it inherits the registry and reports none of its parent's holders).
+
+    :ivar name: the holder's name, the gauge's label: a bounded value (``copy_follower.heard``), never one a table
+    :ivar owner: its owner, weakly
+    :ivar measure: its owner to its size now
+    :ivar pid: the process that registered it
+    """
+
+    name: str
+    owner: weakref.ref[Any]
+    measure: Callable[[Any], HolderSize]
+    pid: int
+
+
+@dataclass(frozen=True, slots=True)
+class _HolderRead:
+    """the holders as one report read them.
+
+    :ivar sizes: each holder's name and size, the same name's owners summed, largest bytes first (count-only holders
+        last, by count)
+    :ivar failed: each holder whose measure raised, and why
+    :ivar seconds: how long the read took, on the reporter's thread
+    """
+
+    sizes: tuple[tuple[str, HolderSize], ...] = ()
+    failed: tuple[tuple[str, str], ...] = ()
+    seconds: float = 0.0
+
+
+def _summed(first: HolderSize, second: HolderSize) -> HolderSize:
+    """two owners' sizes under one holder name, summed; the largest part is the one of the larger.
+
+    :param first: one
+    :ptype first: HolderSize
+    :param second: the other
+    :ptype second: HolderSize
+    :return: their sum
+    :rtype: HolderSize
+    """
+    nbytes = None if first.nbytes is None and second.nbytes is None else (first.nbytes or 0) + (second.nbytes or 0)
+    count = None if first.count is None and second.count is None else (first.count or 0) + (second.count or 0)
+    larger = first if (first.nbytes or 0, first.count or 0) >= (second.nbytes or 0, second.count or 0) else second
+    return HolderSize(nbytes=nbytes, count=count, top=larger.top)
+
+
+def _largest_first(item: tuple[str, HolderSize]) -> tuple[int, int, int, str]:
+    """the order of the report's holders: bytes first, largest first; then the count-only, by count.
+
+    :param item: a holder's name and size
+    :ptype item: tuple[str, HolderSize]
+    :return: its sort key
+    :rtype: tuple[int, int, int, str]
+    """
+    name, size = item
+    return (0 if size.nbytes is not None else 1, -(size.nbytes or 0), -(size.count or 0), name)
+
+
+class _Holders:
+    """this process's registered holders: a tuple replaced whole under a lock, by the registering thread (an
+    owner's, on the event loop or a thread) and the reporter's (which lets go of those whose owner is gone)."""
+
+    def __init__(self) -> None:
+        #: held while the holders are replaced: a few microseconds at most, never across a measure
+        self._lock = threading.Lock()
+        #: the holders registered, replaced whole under ``_lock``
+        self._held: tuple[_Holder, ...] = ()
+
+    def register(self, owner: object, name: str, measure: Callable[[Any], HolderSize]) -> None:
+        """hold ``owner`` (weakly) as holder ``name``, measured by ``measure``.
+
+        :param owner: the owner
+        :ptype owner: object
+        :param name: the holder's name
+        :ptype name: str
+        :param measure: the owner to its size
+        :ptype measure: Callable[[Any], HolderSize]
+        :return: nothing
+        :rtype: None
+        :raises TypeError: when ``owner`` cannot be held weakly
+        """
+        holder = _Holder(name=name, owner=weakref.ref(owner), measure=measure, pid=os.getpid())
+        with self._lock:
+            self._held = (*self._held, holder)
+
+    def unregister(self, owner: object) -> None:
+        """let every holder of ``owner`` go; one never registered changes nothing.
+
+        :param owner: the owner
+        :ptype owner: object
+        :return: nothing
+        :rtype: None
+        """
+        with self._lock:
+            self._held = tuple(holder for holder in self._held if holder.owner() is not owner)
+
+    def read(self) -> _HolderRead:
+        """ask every live holder of this process once, on the reporter's thread; those whose owner is gone are let go.
+
+        :return: what they hold
+        :rtype: _HolderRead
+        """
+        began = time.perf_counter()
+        pid = os.getpid()
+        with self._lock:
+            held = self._held
+            live = tuple(holder for holder in held if holder.owner() is not None)
+            if len(live) != len(held):
+                self._held = live
+        # function-local: one entry a holder name, the same name's owners summed
+        sizes: dict[str, HolderSize] = {}
+        failed: tuple[tuple[str, str], ...] = ()
+        for holder in live:
+            owner = holder.owner()
+            if owner is None or holder.pid != pid:
+                continue
+            try:
+                size = holder.measure(owner)
+            # a holder's fault is named in the report, never breaks it
+            except Exception as error:  # prawduct:allow prawduct/broad-except -- named under holders_failed
+                failed = (*failed, (holder.name, f"{type(error).__name__}: {error}"))
+                continue
+            had = sizes.get(holder.name)
+            sizes[holder.name] = size if had is None else _summed(had, size)
+        ordered = tuple(sorted(sizes.items(), key=_largest_first))
+        return _HolderRead(sizes=ordered, failed=failed, seconds=time.perf_counter() - began)
+
+
+#: this process's holders (:func:`register_holder`): read by its reporter, whenever that starts
+_HOLDERS: Final = _Holders()
+
+
+def register_holder[T](owner: T, name: str, measure: HolderMeasure[T]) -> None:
+    """report ``owner``'s holder ``name`` in this process's memory report, its size ``measure(owner)``, until the owner
+    is let go or :func:`unregister_holders` (at its close). The owner is held weakly; ``measure`` must not hold it (a
+    module function, or a lambda of its argument): it runs on the reporter's thread once a minute, reading state the
+    owner replaces whole, and must answer from what the owner keeps or sums cheaply, never a walk per row or key.
+    Registered where no reporter runs, it costs nothing.
+
+    :param owner: the owner (anything that can be held weakly)
+    :ptype owner: T
+    :param name: the holder's name, the gauge's label: bounded (``copy_follower.heard``), never one a table or a pid
+    :ptype name: str
+    :param measure: the owner to what it holds now
+    :ptype measure: HolderMeasure[T]
+    :return: nothing
+    :rtype: None
+    :raises TypeError: when ``owner`` cannot be held weakly
+    """
+    _HOLDERS.register(owner, name, measure)
+
+
+def unregister_holders(owner: object) -> None:
+    """stop reporting every holder of ``owner`` (:func:`register_holder`): at its close.
+
+    :param owner: the owner
+    :ptype owner: object
+    :return: nothing
+    :rtype: None
+    """
+    _HOLDERS.unregister(owner)
+
+
+def _root_buffers(value: Any) -> tuple[tuple[int, int], ...]:
+    """the root buffers an Arrow table, record batch, chunked array or array keeps alive: each buffer followed to the
+    buffer it is a slice of, as (address, size), each root once. One step a buffer of a column's chunk, never one a row.
+    A table read over one reply has one root, so a later read of it costs one entry, not one a buffer.
+
+    :param value: the Arrow value
+    :ptype value: Any
+    :return: its distinct roots
+    :rtype: tuple[tuple[int, int], ...]
+    """
+    if isinstance(value, (pa.Table, pa.RecordBatch)):
+        arrays: Iterable[Any] = (chunk for column in value.columns for chunk in _chunks_of(column))
+    else:
+        arrays = _chunks_of(value)
+    # function-local: one entry a root buffer
+    roots: dict[int, int] = {}
+    for array in arrays:
+        for buffer in array.buffers():
+            if buffer is None:
+                continue
+            while buffer.parent is not None:
+                buffer = buffer.parent
+            roots[buffer.address] = buffer.size
+    return tuple(roots.items())
+
+
+def _chunks_of(value: Any) -> tuple[Any, ...]:
+    """an array's chunks: a chunked array's, or the array itself.
+
+    :param value: an array or a chunked array
+    :ptype value: Any
+    :return: its chunks
+    :rtype: tuple[Any, ...]
+    """
+    return tuple(value.chunks) if isinstance(value, pa.ChunkedArray) else (value,)
+
+
+class ArrowHeld:
+    """the bytes a set of Arrow values keeps alive: their distinct root buffers, each counted once by its address.
+
+    Why roots, not ``nbytes``: a table read over a worker's reply bytes (``copy_key_work.from_ipc``) is slices of one
+    buffer, the reply's, and a ``select`` of some of its columns keeps the whole reply; ``get_total_buffer_size`` counts
+    the slices (55 KiB of a 306 KiB reply, measured), and ``nbytes`` walks each string column's offsets (144 ms for one
+    100,000-row table read over IPC, macOS arm64, pyarrow 25, 2026-12-07). A root is found by following each buffer's
+    ``parent``: one step a buffer of a chunk, never one a row.
+
+    Cheap at size: each value's roots are remembered by its identity (weakly) from one read to the next, so a value
+    already seen costs a lookup: 4M keys held as 1,000 tables of 4,000 keys over worker replies took 12 ms the first
+    time and 0.29 ms after (0.31 ms with one batch heard since); as 40 answers of 100,000 keys, 0.62 ms and 0.01 ms
+    (macOS arm64, pyarrow 25, 2026-12-07). One instance per caller thread: the remembered roots are replaced
+    whole by each :meth:`measure`, read by nothing else.
+    """
+
+    def __init__(self) -> None:
+        #: each value seen at the last read, by its identity: the value weakly (an identity reused by a new value is
+        #: told apart) and its roots. Read-only, replaced whole by :meth:`measure`
+        self._known: Mapping[int, tuple[weakref.ref[Any], tuple[tuple[int, int], ...]]] = MappingProxyType({})
+
+    def measure(self, values: Iterable[Any]) -> int:
+        """the bytes ``values`` keep alive, each root buffer counted once.
+
+        :param values: Arrow tables, record batches, chunked arrays or arrays; None is skipped
+        :ptype values: Iterable[Any]
+        :return: bytes
+        :rtype: int
+        """
+        return sum(self.measure_by((("", values),)).values())
+
+    def measure_by(self, parts: Iterable[tuple[str, Iterable[Any]]]) -> dict[str, int]:
+        """the bytes each part's values keep alive, each root buffer counted once within its part (a table's batches,
+        say, by the table's name); the values of every part remembered together for the next call.
+
+        :param parts: each part's name and its Arrow values (None skipped); a name given twice adds to the first
+        :ptype parts: Iterable[tuple[str, Iterable[Any]]]
+        :return: each part's bytes (function-local, read-only after)
+        :rtype: dict[str, int]
+        """
+        found: dict[str, int] = {}
+        if not _PYARROW:
+            return found
+        known = self._known
+        # function-local: one entry a value seen now (a piece: a batch of keys, never a key), and one a root buffer
+        kept: dict[int, tuple[weakref.ref[Any], tuple[tuple[int, int], ...]]] = {}
+        for name, values in parts:
+            roots: dict[int, int] = {}
+            for value in values:
+                if value is None:
+                    continue
+                seen = kept.get(id(value)) or known.get(id(value))
+                if seen is None or seen[0]() is not value:
+                    seen = (weakref.ref(value), _root_buffers(value))
+                kept[id(value)] = seen
+                for address, size in seen[1]:
+                    roots[address] = size
+            found[name] = found.get(name, 0) + sum(roots.values())
+        self._known = MappingProxyType(kept)
+        return found
+
+
 @dataclass(frozen=True)
 class MemoryReport:
     """one report of a process's memory.
@@ -416,6 +719,9 @@ class MemoryReport:
     :ivar largest_job: the job that grew resident memory most since the last report (the one running now among
         them, by its growth so far); None for none
     :ivar largest_growth: that job's growth in resident bytes, from its start to the most sampled during it
+    :ivar holders: each registered holder's size, largest first (:func:`register_holder`)
+    :ivar holders_failed: each holder whose measure raised, and why
+    :ivar holders_seconds: how long the holders took to answer, on the reporter's thread
     """
 
     role: str
@@ -425,6 +731,9 @@ class MemoryReport:
     job_now: str | None
     largest_job: str | None
     largest_growth: int | None
+    holders: tuple[tuple[str, HolderSize], ...] = ()
+    holders_failed: tuple[tuple[str, str], ...] = ()
+    holders_seconds: float = 0.0
 
 
 @dataclass(frozen=True)
@@ -520,6 +829,8 @@ class MemoryReporter:
         self._thread: threading.Thread | None = None
         #: the last report made; None before one
         self.last: MemoryReport | None = None
+        #: the holders the last report named: one no longer named has its gauge set to zero. The reporter's alone
+        self._holder_names: frozenset[str] = frozenset()
 
     @property
     def running(self) -> bool:
@@ -643,6 +954,7 @@ class MemoryReporter:
             if running_growth is not None and (growth is None or running_growth > growth):
                 largest, growth = since.job, running_growth
             self._since = replace(since, high_water=None, largest_job=None, largest_growth=None)
+        holders = _HOLDERS.read()
         made = MemoryReport(
             role=self.role,
             pid=os.getpid(),
@@ -651,8 +963,13 @@ class MemoryReporter:
             job_now=since.job,
             largest_job=largest,
             largest_growth=growth,
+            holders=holders.sizes,
+            holders_failed=holders.failed,
+            holders_seconds=holders.seconds,
         )
-        _emit(made)
+        named = frozenset(name for name, _ in holders.sizes)
+        _emit(made, gone=self._holder_names - named)
+        self._holder_names = named
         self.last = made
         return made
 
@@ -679,11 +996,30 @@ def _mib(value: int | None) -> float | None:
     return None if value is None else round(value / _MIB, 1)
 
 
-def _emit(made: MemoryReport) -> None:
-    """a report's gauges, one a bucket labelled by its role, and its one log line, every bucket in MiB.
+def _holder_logged(size: HolderSize) -> dict[str, Any]:
+    """one holder as the log line says it: MiB, count, and the part that holds most, each where it says one.
+
+    :param size: its size
+    :ptype size: HolderSize
+    :return: its entry (function-local, read-only after)
+    :rtype: dict[str, Any]
+    """
+    entry: dict[str, Any] = {"mib": _mib(size.nbytes)}
+    if size.count is not None:
+        entry["count"] = size.count
+    if size.top is not None:
+        entry["top"] = size.top
+    return entry
+
+
+def _emit(made: MemoryReport, gone: frozenset[str] = frozenset()) -> None:
+    """a report's gauges, one a bucket labelled by its role and one a holder labelled by its role and name, and its one
+    log line, every bucket and holder in MiB.
 
     :param made: the report
     :ptype made: MemoryReport
+    :param gone: holders the last report named that this one does not: their gauges are set to zero
+    :ptype gone: frozenset[str]
     :return: nothing
     :rtype: None
     """
@@ -697,10 +1033,25 @@ def _emit(made: MemoryReport) -> None:
             description="a process's most resident memory since its last report, by its role",
             label_names=("role",),
         ).labels(role=made.role).set(made.high_water)
-    logged = {
+    holder_gauge = gauge(
+        "threetears_process_holder_bytes",
+        description="the bytes a named structure of a process holds (register_holder), by role and holder",
+        label_names=("role", "holder"),
+    )
+    for name, size in made.holders:
+        if size.nbytes is not None:
+            holder_gauge.labels(role=made.role, holder=name).set(size.nbytes)
+    for name in sorted(gone):
+        holder_gauge.labels(role=made.role, holder=name).set(0)
+    logged: dict[str, Any] = {
         bucket if bucket == "python_blocks" else f"{bucket}_mib": value if bucket == "python_blocks" else _mib(value)
         for bucket, value in made.reading.buckets
     }
+    if made.holders or made.holders_failed:
+        logged["holders"] = {name: _holder_logged(size) for name, size in made.holders}
+        logged["holders_read_ms"] = round(made.holders_seconds * 1000, 3)
+    if made.holders_failed:
+        logged["holders_failed"] = dict(made.holders_failed)
     log.info(
         "process memory report",
         extra={

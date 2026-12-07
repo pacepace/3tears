@@ -24,6 +24,7 @@ import bisect
 import asyncio
 import gc
 import json
+import logging
 import time
 import weakref
 from collections.abc import Callable, Iterator, Mapping, Sequence
@@ -55,6 +56,7 @@ from threetears.core.collections.copy_queries import CopyQueries, CopyVersion  #
 from threetears.core.collections.copy_key_work import INLINE_KEYS  # noqa: E402
 from packages.core.tests.copy_workers_support import COPY_WORKERS as _WORKERS  # noqa: E402
 from packages.core.tests.unit.collections import copy_query_jobs  # noqa: E402
+from threetears.core.process_memory import MemoryReporter  # noqa: E402
 from threetears.core.process_workers import ProcessWorkers  # noqa: E402
 from threetears.core.collections.copy_follower import (  # noqa: E402
     FAILING_AFTER,
@@ -3688,3 +3690,101 @@ async def test_a_key_whose_row_is_of_a_held_scope_is_parked_and_taken_once_more_
     assert follower.status().pending == {}
     assert sum(takes[1:]) == 1, f"the held key is taken once more, at the write's end: {takes}"
     assert l3.rows_read == 11, "the held key's row is read from L3 exactly once"
+
+
+def _holders_now(since: Mapping[str, Any] | None = None) -> dict[str, Any]:
+    """the process's holders as a memory report reads them now (off the loop, as the reporter's thread does), less what
+    each held at ``since``: an earlier test's follower still alive (it was never stopped) holds what it held, idle.
+
+    :param since: an earlier reading; None for none
+    :ptype since: Mapping[str, Any] | None
+    :return: each holder's size, by name: (bytes, count) less ``since``'s when given
+    :rtype: dict[str, Any]
+    """
+    gc.collect()
+    reporter = MemoryReporter("serving", read=_no_proc, heap=lambda: None)
+    now = dict(reporter.report().holders)
+    if since is None:
+        return now
+    return {
+        name: ((size.nbytes or 0) - (since[name].nbytes or 0), (size.count or 0) - (since[name].count or 0))
+        for name, size in now.items()
+        if name in since
+    }
+
+
+def _no_proc(path: str) -> str:
+    """
+    :param path: a ``/proc`` file
+    :ptype path: str
+    :return: never
+    :rtype: str
+    :raises FileNotFoundError: always: only the holders are read here
+    """
+    raise FileNotFoundError(path)
+
+
+async def test_keys_heard_and_not_applied_are_reported_as_held_bytes_and_let_go_once_applied(
+    world: Any, caplog: pytest.LogCaptureFixture
+) -> None:
+    l3, log, lock, backend, follower = world
+    await _warmed(world, 10)
+    before = await asyncio.to_thread(_holders_now)
+    l3.put([("VA", 1, 5), ("VA", 2, 6), ("VA", 700, 7)])
+    log.commit([("VA", 1), ("VA", 2), ("VA", 700)])
+    lock.writing = True
+    assert not await follower.catch_up()
+    assert follower.status().pending == {_TABLE: 3}
+    held = await asyncio.to_thread(_holders_now, before)
+    (heard_bytes, heard_keys), (parked_bytes, parked_keys) = (
+        held["copy_follower.heard"],
+        held["copy_follower.write_parked"],
+    )
+    # the three keys at their epoch, held as Arrow batches: their keys and the bytes behind them
+    assert heard_keys + parked_keys == 3
+    assert heard_bytes + parked_bytes > 0
+    lock.writing = False
+    lock.version += 1
+    with caplog.at_level(logging.INFO, logger=copy_follower.__name__):
+        assert await follower.catch_up()
+    assert _copy(backend) == l3.held()
+    held = await asyncio.to_thread(_holders_now, before)
+    assert held["copy_follower.heard"] == (0, 0)
+    assert held["copy_follower.write_parked"] == (0, 0)
+    # the pass's line names what is left pending: nothing, once every key applied
+    [line] = [record for record in caplog.records if record.getMessage() == "copy follower pass applied"]
+    assert line.extra_data["pending"] == {}  # type: ignore[attr-defined]
+
+
+async def test_keys_parked_behind_a_write_are_reported_parked_and_put_back_and_the_pass_says_so_at_info(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """Flips if the keys a pass put back from its worker's answer and parked behind a write go unmeasured (local run
+    16: the serving process's large blocks rose to 861 MiB while the copy applied nothing for 14 minutes, said only at
+    DEBUG): the memory report names them parked and put back, with their bytes and keys, and the pass that applied
+    nothing says so at INFO with the keys pending; once the write ends and they apply, both read zero."""
+    lock, l3, _log, backend, follower, _takes = await _held_world(monkeypatch)
+    before = await asyncio.to_thread(_holders_now)
+    with caplog.at_level(logging.INFO, logger=copy_follower.__name__):
+        assert await follower.catch_up()
+    held = await asyncio.to_thread(_holders_now, before)
+    (parked_bytes, parked_keys), (put_bytes, put_keys) = (
+        held["copy_follower.write_parked"],
+        held["copy_follower.put_back"],
+    )
+    assert (parked_keys, put_keys) == (2, 2)
+    assert parked_bytes > 0 and put_bytes > 0
+    [line] = [
+        record
+        for record in caplog.records
+        if record.getMessage().startswith("copy follower pass applied nothing") and record.levelno == logging.INFO
+    ]
+    pending = line.extra_data["pending"]  # type: ignore[attr-defined]
+    assert pending[_TABLE]["keys"] == 2 and pending[_TABLE]["parked_keys"] == 2 and pending[_TABLE]["mib"] >= 0
+    lock.commit("state:IL")
+    lock.held = None
+    assert await follower.catch_up()
+    assert _copy(backend) == l3.held()
+    held = await asyncio.to_thread(_holders_now, before)
+    assert held["copy_follower.write_parked"] == (0, 0)
+    assert held["copy_follower.put_back"] == (0, 0)

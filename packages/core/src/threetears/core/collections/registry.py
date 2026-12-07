@@ -52,6 +52,7 @@ from threetears.core.cache.l1_sizes import L1_SIZES
 from threetears.core.ddl.row_epoch import epoch_wall_ms, restore_floor
 from threetears.core.collections.scan_cache import ScanCache
 from threetears.core.exceptions import GenerationUnavailableError, InvalidL2ScopeError, L2ScopeNotConfiguredError
+from threetears.core.process_memory import HolderSize, register_holder
 from threetears.observe import contain, get_logger
 from threetears.observe.metrics import counter, gauge
 
@@ -668,6 +669,18 @@ class CollectionRegistry:
         # subscription bookkeeping correct.
         self._nats_client: TypedSubscriber | None = None
         self._invalidation_subscription: SubscriptionHandle | None = None
+        # the advances heard and waiting past each followed table's mark, counted in the process's memory report: the
+        # one per-change structure the registry keeps between catch-ups (a walk's records are a pass's locals)
+        register_holder(self, "registry.heard_advances", CollectionRegistry._advances_size)
+
+    def _advances_size(self) -> HolderSize:
+        """the advances heard past each followed table's mark and still waiting
+        (:meth:`~threetears.core.collections.generation.GenerationMarks.waiting_advances`): small entries, counted.
+
+        :return: its size
+        :rtype: HolderSize
+        """
+        return HolderSize(nbytes=None, count=self._generation_marks.waiting_advances())
 
     def configure(
         self,

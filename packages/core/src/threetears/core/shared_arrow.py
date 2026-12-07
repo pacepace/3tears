@@ -123,7 +123,15 @@ from threetears.core.eviction import (
 )
 from threetears.core.loop_turns import LoopTurns
 from threetears.core._process_pool_internals import kill_live_workers
-from threetears.core.process_memory import REPORT_SECONDS, job_name, job_running, start_memory_report
+from threetears.core.process_memory import (
+    REPORT_SECONDS,
+    HolderSize,
+    job_name,
+    job_running,
+    register_holder,
+    start_memory_report,
+    unregister_holders,
+)
 from threetears.core.processes import exit_with_parent, name_process, start_worker_server
 from threetears.observe import BuildOnce, FrozenWeakKeys, FrozenWeakSet, contain, get_logger, remove_tree, slow_path
 from threetears.observe.metrics import counter, histogram
@@ -5581,6 +5589,21 @@ class SharedArrowPool:
         self._kept_in_place = 0
         #: the last job's worker's peak private memory while it ran (:class:`_PrivatePeak`): a diagnostic
         self._last_private = 0
+        #: the jobs given and not yet answered, and the bytes of their arguments that are bytes (pickled into the
+        #: executor's queue as they go), held here while they are out: kept by :meth:`run` on the loop, read by the
+        #: process's memory report (:meth:`_in_flight_size`). Tables handed over are in the store's shared memory, not
+        #: counted here
+        self._in_flight_jobs = 0
+        self._in_flight_bytes = 0
+        register_holder(self, f"shared_arrow_pool.{name}", SharedArrowPool._in_flight_size)
+
+    def _in_flight_size(self) -> HolderSize:
+        """the jobs out with workers: their bytes arguments' bytes, and how many.
+
+        :return: its size
+        :rtype: HolderSize
+        """
+        return HolderSize(nbytes=self._in_flight_bytes, count=self._in_flight_jobs)
 
     @property
     def jobs(self) -> int:
@@ -5694,92 +5717,100 @@ class SharedArrowPool:
         """
         if result_bytes is not None and result_pieces is not None:
             raise ValueError("a job's result is one slot (result_bytes) or pieces (result_pieces), not both")
-        pieces = None if result_pieces is None else (result_pieces, result_minimum, result_grow_to)
-        # a worker of its own first, waited for off every thread: a caller that stops waiting gives its turn up, or
-        # back once given
-        turn = self._turns.ask(reader)
+        # the arguments that are bytes, by their length alone (never walked): held while the job is out
+        sent = sum(len(arg) for arg in args if isinstance(arg, bytes))
+        self._in_flight_jobs += 1
+        self._in_flight_bytes += sent
         try:
-            await asyncio.wrap_future(turn)
-        except asyncio.CancelledError:
-            if not turn.cancel():
-                self._turns.give_back()
-            raise
-        # leased, reserved and submitted on a thread: a lease waits on a sweep, and a job with no usable worker at all
-        # waits there for a start. A caller that stops waiting meanwhile leaves the thread to finish; what it took is
-        # let go then, and the turn given back when the job is done (:meth:`_submit`)
-        submitting = asyncio.ensure_future(
-            asyncio.to_thread(self._submit, read, result_bytes, job, args, tables, tables_bytes, pieces)
-        )
-        try:
-            run, future, pool = await asyncio.shield(submitting)
-        except asyncio.CancelledError:
-            submitting.add_done_callback(_abandon_submitted)
-            raise
-        # handed over (in the store's shared memory now): the caller's rows are not held here while the job runs, so
-        # a caller that lets its own go holds none of them (a copy's reload stages its whole table so,
-        # ``copy_reload.ReloadLane``)
-        del tables
-        claimed = False
-        try:
-            # a dead worker's BrokenProcessPool is said, and its pool marked for replacing, by the future's own
-            # callback (:meth:`_reap_if_broken`), before this await hears it
-            value, error, private, held, worker, (hits, misses) = await asyncio.wrap_future(future)
-            self._jobs += 1
-            self._last_private = private
-            if hits:
-                HITS.labels(tier=_TIER, name=self._store.name).inc(hits)
-            if misses:
-                MISSES.labels(tier=_TIER, name=self._store.name).inc(misses)
-            if held > self._private_bytes:
-                log.info(
-                    "shared Arrow worker past its private memory; its pool is replaced",
-                    extra={
-                        "extra_data": {
-                            "pool": self._name,
-                            "worker": worker,
-                            "private_bytes": private,
-                            "held_bytes": held,
-                        }
-                    },
-                )
-                # its replacement begun on a thread before this returns (``_lock`` is never the loop's), so the caller
-                # finds it counted; the caller's cancel leaves that to finish
-                condemning = asyncio.get_running_loop().run_in_executor(None, self._condemn, pool)
-                condemning.add_done_callback(
-                    functools.partial(_said_if_failed, what="a shared Arrow worker's replacement could not begin")
-                )
-                await asyncio.shield(condemning)
-            elif private > self._private_bytes:
-                # past its bound while the job ran, under it once what it freed went back: kept, its mapped version
-                # with it (_release_private's why)
-                log.info(
-                    "shared Arrow worker past its private memory gave it back in place; it is kept",
-                    extra={
-                        "extra_data": {
-                            "pool": self._name,
-                            "worker": worker,
-                            "private_bytes": private,
-                            "held_bytes": held,
-                        }
-                    },
-                )
-                self._kept_in_place += 1
-            if error is not None:
-                raise error
-            segment = None
-            if run.slot is not None:
-                # the claim maps the result on a thread; a caller that stops waiting meanwhile has it closed there
-                claiming = asyncio.ensure_future(asyncio.to_thread(self._store.claim, run.slot))
-                try:
-                    segment = await asyncio.shield(claiming)
-                except asyncio.CancelledError:
-                    claiming.add_done_callback(_close_claimed)
-                    raise
-            claimed = True
-            return JobResult(value=value, segment=segment)
+            pieces = None if result_pieces is None else (result_pieces, result_minimum, result_grow_to)
+            # a worker of its own first, waited for off every thread: a caller that stops waiting gives its turn up, or
+            # back once given
+            turn = self._turns.ask(reader)
+            try:
+                await asyncio.wrap_future(turn)
+            except asyncio.CancelledError:
+                if not turn.cancel():
+                    self._turns.give_back()
+                raise
+            # leased, reserved and submitted on a thread: a lease waits on a sweep, and a job with no usable worker at
+            # all waits there for a start. A caller that stops waiting meanwhile leaves the thread to finish; what it
+            # took is let go then, and the turn given back when the job is done (:meth:`_submit`)
+            submitting = asyncio.ensure_future(
+                asyncio.to_thread(self._submit, read, result_bytes, job, args, tables, tables_bytes, pieces)
+            )
+            try:
+                run, future, pool = await asyncio.shield(submitting)
+            except asyncio.CancelledError:
+                submitting.add_done_callback(_abandon_submitted)
+                raise
+            # handed over (in the store's shared memory now): the caller's rows are not held here while the job runs, so
+            # a caller that lets its own go holds none of them (a copy's reload stages its whole table so,
+            # ``copy_reload.ReloadLane``)
+            del tables
+            claimed = False
+            try:
+                # a dead worker's BrokenProcessPool is said, and its pool marked for replacing, by the future's own
+                # callback (:meth:`_reap_if_broken`), before this await hears it
+                value, error, private, held, worker, (hits, misses) = await asyncio.wrap_future(future)
+                self._jobs += 1
+                self._last_private = private
+                if hits:
+                    HITS.labels(tier=_TIER, name=self._store.name).inc(hits)
+                if misses:
+                    MISSES.labels(tier=_TIER, name=self._store.name).inc(misses)
+                if held > self._private_bytes:
+                    log.info(
+                        "shared Arrow worker past its private memory; its pool is replaced",
+                        extra={
+                            "extra_data": {
+                                "pool": self._name,
+                                "worker": worker,
+                                "private_bytes": private,
+                                "held_bytes": held,
+                            }
+                        },
+                    )
+                    # its replacement begun on a thread before this returns (``_lock`` is never the loop's), so the
+                    # caller finds it counted; the caller's cancel leaves that to finish
+                    condemning = asyncio.get_running_loop().run_in_executor(None, self._condemn, pool)
+                    condemning.add_done_callback(
+                        functools.partial(_said_if_failed, what="a shared Arrow worker's replacement could not begin")
+                    )
+                    await asyncio.shield(condemning)
+                elif private > self._private_bytes:
+                    # past its bound while the job ran, under it once what it freed went back: kept, its mapped version
+                    # with it (_release_private's why)
+                    log.info(
+                        "shared Arrow worker past its private memory gave it back in place; it is kept",
+                        extra={
+                            "extra_data": {
+                                "pool": self._name,
+                                "worker": worker,
+                                "private_bytes": private,
+                                "held_bytes": held,
+                            }
+                        },
+                    )
+                    self._kept_in_place += 1
+                if error is not None:
+                    raise error
+                segment = None
+                if run.slot is not None:
+                    # the claim maps the result on a thread; a caller that stops waiting meanwhile has it closed there
+                    claiming = asyncio.ensure_future(asyncio.to_thread(self._store.claim, run.slot))
+                    try:
+                        segment = await asyncio.shield(claiming)
+                    except asyncio.CancelledError:
+                        claiming.add_done_callback(_close_claimed)
+                        raise
+                claimed = True
+                return JobResult(value=value, segment=segment)
+            finally:
+                if not claimed:
+                    await _abandoned(run, future)
         finally:
-            if not claimed:
-                await _abandoned(run, future)
+            self._in_flight_jobs -= 1
+            self._in_flight_bytes -= sent
 
     def _submit(
         self,
@@ -6227,6 +6258,7 @@ class SharedArrowPool:
         :return: nothing
         :rtype: None
         """
+        unregister_holders(self)
         await asyncio.to_thread(self._close)
 
     def _close(self) -> None:
