@@ -2860,7 +2860,8 @@ def _record_floors(spec: RecordSpec, keys: pa.Table, entries: pa.Table) -> Any:
     for depth in np.unique(depths):
         mine = depths == depth
         bar = bars.filter(pa.array(mine))
-        if not depth:
+        # a reset (depth 0) floors every key: one scalar, the newest reset's bar, never a row read as Python
+        if depth < 1:
             np.maximum(floors, int(pc.max(bar).as_py()), out=floors)
             continue
         named = list(key[: int(depth)])
