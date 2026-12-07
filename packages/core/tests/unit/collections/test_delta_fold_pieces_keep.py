@@ -356,10 +356,17 @@ class _Model:
         return pa.Table.from_pylist(_order(list(self.rows.values())), schema=_SCHEMA)
 
 
+def _first(piece: Any) -> int:
+    """a run piece's lowest run (only a state's whole part has none)."""
+    first = piece.first
+    assert isinstance(first, int)
+    return first
+
+
 def _reached_by(pieces: Sequence[Any], run: int) -> int | None:
     """the first run of the piece a run reaches (``full_pieces.reach``): the piece holding it, the piece below a run in
     a gap, the lowest for a run below every piece; None for a run above every piece (new)."""
-    firsts = sorted(piece.first for piece in pieces)
+    firsts = sorted(_first(piece) for piece in pieces)
     if not firsts or run > max(piece.last for piece in pieces):
         return None
     below = [first for first in firsts if first <= run]
@@ -403,7 +410,7 @@ def test_after_every_fold_of_a_night_the_full_is_keep_of_every_row_and_untouched
     _seed(tmp_path, range(1, 61))
     model = _Model(_rows(range(1, 61)))
     before = _check(tmp_path, model)
-    assert [(piece.first, piece.last) for piece in sorted(before.pieces, key=lambda p: p.first)] == [
+    assert [(piece.first, piece.last) for piece in sorted(before.pieces, key=_first)] == [
         (15, 26),
         (27, 38),
         (39, 50),
@@ -480,7 +487,7 @@ def test_a_fold_reads_only_the_change_s_the_let_go_and_the_held_pieces(
     _caps(monkeypatch)
     before = _seed(tmp_path, range(1, 61))
     model = _Model(_rows(range(1, 61)))
-    ordered = sorted(before.pieces, key=lambda piece: piece.first)
+    ordered = sorted(before.pieces, key=_first)
     assert [(piece.first, piece.last) for piece in ordered] == [(15, 26), (27, 38), (39, 50), (51, 60)]
     file = _delta(tmp_path, 1, _rows([61]), deletes=[("VA", 39, "gov")])
     volume = _Volume(monkeypatch, tmp_path)
