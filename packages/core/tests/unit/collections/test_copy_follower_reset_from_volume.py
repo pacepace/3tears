@@ -22,6 +22,9 @@ so "the copy equals L3" and "no statement reached L3" are both checked. The cont
 from __future__ import annotations
 
 import asyncio
+import dataclasses
+import json
+import math
 import threading
 import time
 from collections.abc import Callable, Iterator, Sequence
@@ -43,6 +46,16 @@ from threetears.core.cache.duckdb import DuckDBBackend, StagedChange  # noqa: E4
 from threetears.core.cache.duckdb_binds import run_bound  # noqa: E402
 from threetears.core.collections import CollectionRegistry  # noqa: E402
 import threetears.core.collections.copy_follower as copy_follower  # noqa: E402
+import threetears.core.collections.registry as registry_module  # noqa: E402
+from threetears.core.collections.delta_list import (  # noqa: E402
+    append_delta_list_job,
+    begin_delta_list_job,
+    delta_list_entry,
+    delta_list_gap,
+    delta_list_listed,
+    thin_delta_list_job,
+)
+from threetears.core.collections.registry import OWED_FILE_WAIT, ListCatchUp  # noqa: E402
 from threetears.core.collections.change_notes import NotedKeysPage  # noqa: E402
 from threetears.core.collections.copy_checkpoint import Checkpoint, CopyCheckpoints  # noqa: E402
 from threetears.core.collections.copy_parts import PartRule  # noqa: E402
@@ -59,7 +72,14 @@ from threetears.core.collections.copy_follower import (  # noqa: E402
 from threetears.core.testing.published_copy import PublishedCopy, SharedCopy, copy_rows  # noqa: E402
 from threetears.core.collections.copy_queries import CopyQueries  # noqa: E402
 from threetears.core.collections.delta_copy_beats import CopyBeats  # noqa: E402
-from threetears.core.collections.delta_files import TableDelta, read_volume_file, write_delta_file  # noqa: E402
+from threetears.core.collections.delta_files import (  # noqa: E402
+    TableDelta,
+    read_delta_file_keys,
+    read_volume_file,
+    versioned_write_id,
+    write_delta_file,
+)
+from threetears.core.collections.delta_recreate import DeltaRecreator  # noqa: E402
 from threetears.core.coordination.lease import KVLease  # noqa: E402
 from threetears.core.testing.calibrate import budget_problem  # noqa: E402
 from threetears.core.testing.kv import FakeNatsClient  # noqa: E402
@@ -67,11 +87,13 @@ import threetears.core.collections.volume_fulls as volume_fulls  # noqa: E402
 from threetears.core.collections.epoch_change import (  # noqa: E402
     EVERY_STATE,
     EVERY_STATE_NAMED,
+    LIST_NOT_STARTED,
     RECORD_DROPPED,
     RESET_REASON,
     ChangedRow,
     EpochChange,
     EpochWalk,
+    owed_delta_file_name,
     walk_by_count,
 )
 from threetears.core.collections.schema_backed import BIGINT_TYPE, STRING_TYPE, Column, rail_arrow_types  # noqa: E402
@@ -206,6 +228,12 @@ class _Log:
         self.count: dict[str, int] = dict.fromkeys((_RESET, _OTHER, _PLAIN), 1)
         self.incarnation: dict[str, str] = dict.fromkeys((_RESET, _OTHER, _PLAIN), "inc")
         self.records: dict[tuple[str, str], EpochChange] = {}
+        #: each table's oldest count the log still holds (``age_out``): retention took every record before it
+        self.front: dict[str, int] = {}
+
+    def age_out(self, table: str) -> None:
+        """the log's retention takes every record of ``table`` it holds: a walk from before them is ``aged_out``."""
+        self.front[table] = self.count[table] + 1
 
     async def current(self, table: str) -> str:
         return f"{self.incarnation[table]}:{self.count[table]}"
@@ -264,9 +292,15 @@ class _Log:
         return token
 
     async def change(self, table_name: str, token: str) -> EpochChange | None:
+        if int(token.rpartition(":")[2]) < self.front.get(table_name, 0):
+            return None
         return self.records.get((table_name, token))
 
     async def changes_after(self, table_name: str, after: str, upto: str) -> EpochWalk:
+        low = int(after.rpartition(":")[2])
+        if after.rpartition(":")[0] == upto.rpartition(":")[0] and self.front.get(table_name, 0) > low + 1:
+            incarnation = after.rpartition(":")[0]
+            return EpochWalk(changes=(), complete=False, first_missing=f"{incarnation}:{low + 1}", reason="aged_out")
         return await walk_by_count(self, table_name, after, upto)
 
 
@@ -2953,3 +2987,735 @@ async def test_a_start_from_the_volume_serves_every_derived_row_whatever_its_che
     assert not await follower.start()  # never wholly from the checkpoint: a start from the volume settles whole
     assert await follower.catch_up()
     assert second.rows(copy_hooks.VOTE_TOTALS) == [("IL", 86, "whole"), ("VA", 1036, "whole")]
+
+
+# --- an aged-out copy catches up from the durable list (owner's ruling 2026-12-04) ----------------------------------
+#
+# A copy whose mark the epoch log's retention passed used to wait for the writer's recovered full and reload the table
+# whole off the volume. The list of the table's records, kept as long as the files, names every file it missed: it is
+# read from the mark and each file applied in the list's order, then the log is followed from where the list ends. Only
+# a list that cannot answer (typed) still recovers, decided before anything is applied.
+
+
+def _list(world: _World, tokens: Sequence[str], *, starts_after: str = "inc:1", table: str = _RESET) -> None:
+    """the writer's durable list of ``table``: an entry a record, in log order, from position 1."""
+    entries = tuple(delta_list_entry(k, world.log.records[(table, token)]) for k, token in enumerate(tokens, 1))
+    append_delta_list_job(str(world.volume), table, "inc", starts_after, entries)
+
+
+def _wrote(world: _World, rows: list[tuple[str, int, int]], table: str = _RESET) -> str:
+    """a commit of ``rows`` (:meth:`_World.write`); its epoch."""
+    world.write(table, rows)
+    return f"inc:{world.log.count[table]}"
+
+
+def _from_list_answers(monkeypatch: pytest.MonkeyPatch, world: _World) -> list[ListCatchUp]:
+    """every answer the registry's catch-up from the list gives, in order."""
+    answers: list[ListCatchUp] = []
+    real = world.registry.catch_up_from_list
+
+    async def recorded(*args: Any, **kwargs: Any) -> ListCatchUp:
+        answer = await real(*args, **kwargs)
+        answers.append(answer)
+        return answer
+
+    monkeypatch.setattr(world.registry, "catch_up_from_list", recorded)
+    return answers
+
+
+async def test_an_aged_out_copy_catches_up_from_the_list_with_no_whole_reload_and_no_part_of_the_full_read(
+    _volume: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Flips if a copy whose mark the log's retention passed, with the table's list holding every record since,
+    waits for the writer's full, reloads the table whole (``collection_whole_reloads_total``), opens any part of the
+    full, reads L3, or does not end equal to L3 and following the log on from the list's end."""
+    world = _World(_volume)
+    await world.started()
+    read = _parts_read(monkeypatch, world)
+    before = _reloads()
+    tokens = [
+        _wrote(world, [("VA", 1, 111), ("IL", 2, 222)]),
+        _wrote(world, [("VA", 3, 333)]),
+        _wrote(world, [("IL", 0, 1), ("VA", 0, 2)]),
+    ]
+    _list(world, tokens)
+    world.log.age_out(_RESET)
+    assert await world.follower.catch_up()
+    assert world.same()
+    assert _RESET not in world.follower.status().waiting_for_full
+    assert world.registry.behind_reason(_RESET) is None
+    assert _counted(before) == {}, "a whole reload"
+    assert read == [], "a part of the full was opened"
+    assert world.l3.statements[_RESET] == 0
+    # the log is followed on from the list's end
+    world.write(_RESET, [("VA", 2, 999)])
+    assert await world.follower.catch_up()
+    assert world.same()
+    assert _counted(before) == {} and read == [] and world.l3.statements[_RESET] == 0
+    world.follower.stop()
+
+
+async def test_the_list_s_files_are_applied_in_its_order_so_the_later_write_and_the_write_after_a_clear_win(
+    _volume: Path,
+) -> None:
+    """Flips if the files a catch-up from the list applies are applied in any order but the list's (the log's): every
+    applier lets the last file win, so the same key written by two listed commits must end at the later one's value,
+    and a clear followed by a write must leave only the write."""
+    world = _World(_volume)
+    await world.started()
+    tokens = [_wrote(world, [("VA", 1, 111)]), _wrote(world, [("VA", 1, 222)])]
+    tokens.append(world.clear(_RESET, "IL"))
+    tokens.append(_wrote(world, [("IL", 1, 5)]))
+    _list(world, tokens)
+    world.log.age_out(_RESET)
+    assert await world.follower.catch_up()
+    assert ("VA", 1, 222) in world.copy(_RESET) and ("VA", 1, 111) not in world.copy(_RESET)
+    assert [row for row in world.copy(_RESET) if row[0] == "IL"] == [("IL", 1, 5)]
+    assert world.same()
+    assert world.l3.statements[_RESET] == 0
+    world.follower.stop()
+
+
+async def test_a_listed_reset_is_applied_from_its_file_between_the_writes_before_and_after_it(
+    _volume: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Flips if a reset the list names, whose file says the clear, is not applied from that file in its place in the
+    list (a write before it left standing, the reset's own rows or a write after it lost), or sends the copy to wait
+    for a full or reload the table whole."""
+    world = _World(_volume)
+    await world.started()
+    before = _reloads()
+    tokens = [_wrote(world, [("VA", 1, 111)])]
+    world.writes += 1
+    cleared = TableDelta(name=_RESET, types=_TYPES, key=_KEY)
+    cleared.clears_table()
+    cleared.rows([dict(zip(_NAMES, ("OH", 1, 50), strict=True))], list(_NAMES))
+    reset_file = write_delta_file(_volume, cleared, f"w{world.writes}")
+    world.l3.reset(_RESET, [("OH", 1, 50)])
+    world.log.count[_RESET] += 1
+    reset = f"inc:{world.log.count[_RESET]}"
+    world.log.records[(_RESET, reset)] = EpochChange(
+        table=_RESET, token=reset, whole_table=True, reason=RESET_REASON, delta_file=reset_file
+    )
+    world.lock.commit("state:VA", "state:IL", "state:OH")
+    tokens.append(reset)
+    tokens.append(_wrote(world, [("OH", 2, 60)]))
+    _list(world, tokens)
+    read: list[str] = []
+    real_keys = read_delta_file_keys
+
+    def counted_keys(path: Path, **kwargs: Any) -> Any:
+        read.append(path.relative_to(_volume).as_posix())
+        return real_keys(path, **kwargs)
+
+    monkeypatch.setattr(registry_module, "read_delta_file_keys", counted_keys)
+    world.log.age_out(_RESET)
+    assert await world.follower.catch_up()
+    assert world.copy(_RESET) == [("OH", 1, 50), ("OH", 2, 60)]
+    assert world.same()
+    assert _RESET not in world.follower.status().waiting_for_full
+    assert _counted(before) == {}
+    assert world.l3.statements[_RESET] == 0
+    # each listed file's keys read once: the read that found the reset's file says the clear is the one it is applied
+    # from, never a second read between that check and the drop
+    assert read.count(reset_file) == 1, read
+    assert sorted(read) == sorted(str(world.log.records[(_RESET, token)].delta_file) for token in tokens), read
+    world.follower.stop()
+
+
+@pytest.mark.parametrize(
+    "case", ["no_list", "before_list", "list_gap", "list_behind_log", "no_file_named", "file_missing"]
+)
+async def test_an_aged_out_copy_whose_list_cannot_answer_still_waits_for_the_full_and_applies_nothing(
+    _volume: Path, monkeypatch: pytest.MonkeyPatch, case: str
+) -> None:
+    """Flips if an aged-out copy whose list cannot give every record since its mark (no list, a mark before the list's
+    start, a gap, the log let go past the list's end, a record naming no file, a file not on the volume) applies any of
+    the list's files, reads L3, or does anything but wait for the writer's recovered full as before; or if the list's
+    answer is not the typed reason, decided with nothing applied."""
+    world = _World(_volume)
+    await world.started()
+    answers = _from_list_answers(monkeypatch, world)
+    held = world.copy(_RESET)
+    tokens = [_wrote(world, [("VA", 1, 111)]), _wrote(world, [("IL", 2, 222)])]
+    if case == "no_file_named":
+        tokens.append(world.log.unfiled(_RESET, [{"state": "VA"}]))
+    else:
+        tokens.append(_wrote(world, [("VA", 3, 333)]))
+    if case == "before_list":
+        append_delta_list_job(
+            str(_volume),
+            _RESET,
+            "inc",
+            tokens[0],
+            tuple(delta_list_entry(k, world.log.records[(_RESET, t)]) for k, t in enumerate(tokens[1:], 1)),
+        )
+    elif case == "list_gap":
+        gap = (delta_list_gap(1, "inc:1", tokens[1]), delta_list_entry(2, world.log.records[(_RESET, tokens[2])]))
+        append_delta_list_job(str(_volume), _RESET, "inc", "inc:1", gap)
+    elif case == "list_behind_log":
+        _list(world, tokens[:1])
+    elif case != "no_list":
+        _list(world, tokens)
+    if case == "file_missing":
+        file = world.log.records[(_RESET, tokens[1])].delta_file
+        assert file is not None
+        (_volume / file).unlink()
+    world.log.age_out(_RESET)
+    await world.follower.catch_up()
+    assert _RESET in world.follower.status().waiting_for_full
+    assert world.copy(_RESET) == held, "a file was applied before the list's answer was known"
+    assert world.l3.statements[_RESET] == 0
+    assert [(a.reason, a.recover, a.files) for a in answers] == [(case, True, ())]
+    world.follower.stop()
+
+
+async def test_an_aged_out_copy_whose_list_is_not_begun_waits_reads_no_notes_and_catches_up_once_it_is(
+    _volume: Path,
+) -> None:
+    """Flips if an aged-out copy whose writer has begun the table's list but not this log's (``list_not_started``)
+    waits for a full, turns to the change notes, or applies anything, rather than waiting and reading the list again
+    next pass; or does not catch up from the list once the writer writes it."""
+    world = _World(_volume)
+    await world.started()
+    held = world.copy(_RESET)
+    tokens = [_wrote(world, [("VA", 1, 111)]), _wrote(world, [("IL", 2, 222)])]
+    begin_delta_list_job(str(_volume), [_RESET])
+    world.log.age_out(_RESET)
+    assert not await world.follower.catch_up()
+    status = world.follower.status()
+    assert status.behind.get(_RESET) == LIST_NOT_STARTED, status.behind
+    assert _RESET not in status.waiting_for_full
+    assert world.copy(_RESET) == held
+    _list(world, tokens)
+    assert await world.follower.catch_up()
+    assert world.same()
+    assert world.l3.statements[_RESET] == 0
+    world.follower.stop()
+
+
+async def test_an_aged_out_copy_meeting_an_unconfirmed_listed_file_waits_for_it_as_the_walk_does(
+    _volume: Path,
+) -> None:
+    """Flips if a listed failed load request's file, not confirmed by the writer, is applied from the list, or sends
+    the copy to wait for a full, rather than the wait for that file the log's walk gives it."""
+    world = _World(_volume)
+    await world.started()
+    tokens = [_wrote(world, [("VA", 1, 111)])]
+    world.writes += 1
+    delta = TableDelta(name=_RESET, types=_TYPES, key=_KEY)
+    delta.clears([{"state": "IL"}])
+    delta.rows([dict(zip(_NAMES, ("IL", 7, 7), strict=True))], list(_NAMES))
+    unconfirmed = write_delta_file(_volume, delta, f"w{world.writes}")
+    tokens.append(world.log.intent(_RESET, [{"state": "IL"}], unconfirmed, "loader"))
+    _list(world, tokens)
+    world.log.age_out(_RESET)
+    await world.follower.catch_up()
+    status = world.follower.status()
+    assert _RESET in status.waiting_for_file, status
+    assert _RESET not in status.waiting_for_full
+    assert ("IL", 7, 7) not in world.copy(_RESET)
+    assert world.l3.statements[_RESET] == 0
+    world.follower.stop()
+
+
+@pytest.mark.parametrize("why", ["file_missing", "file_unreadable"])
+async def test_an_aged_out_copy_meeting_an_unconfirmed_listed_file_missing_or_unreadable_waits_for_it_as_the_walk_does(
+    _volume: Path, monkeypatch: pytest.MonkeyPatch, why: str
+) -> None:
+    """Flips if a listed failed load request's file, not confirmed by the writer and missing from the volume or
+    unreadable there, sends the copy to wait for a full (a recovery, ``file_missing``) rather than the wait for that
+    file the log's walk gives it (the writer writes an unconfirmed file again from L3, so it comes back); or if
+    anything of it is applied, or L3 is read."""
+    world = _World(_volume)
+    await world.started()
+    answers = _from_list_answers(monkeypatch, world)
+    before = _reloads()
+    tokens = [_wrote(world, [("VA", 1, 111)])]
+    world.writes += 1
+    delta = TableDelta(name=_RESET, types=_TYPES, key=_KEY)
+    delta.clears([{"state": "IL"}])
+    delta.rows([dict(zip(_NAMES, ("IL", 7, 7), strict=True))], list(_NAMES))
+    unconfirmed = write_delta_file(_volume, delta, f"w{world.writes}")
+    tokens.append(world.log.intent(_RESET, [{"state": "IL"}], unconfirmed, "loader"))
+    _list(world, tokens)
+    if why == "file_missing":
+        (_volume / unconfirmed).unlink()
+    else:
+        (_volume / unconfirmed).write_bytes(b"not a delta file")
+    world.log.age_out(_RESET)
+    await world.follower.catch_up()
+    status = world.follower.status()
+    assert _RESET not in status.waiting_for_full, status.waiting_for_full
+    assert unconfirmed in status.waiting_for_file.get(_RESET, ""), status.waiting_for_file
+    assert why in status.waiting_for_file[_RESET], status.waiting_for_file
+    assert [(a.reason, a.recover) for a in answers] == [(None, False)], answers
+    assert ("IL", 7, 7) not in world.copy(_RESET)
+    assert _counted(before) == {}, "a whole reload"
+    assert world.l3.statements[_RESET] == 0
+    world.follower.stop()
+
+
+async def test_an_aged_out_catch_up_from_the_list_reads_only_the_rows_that_changed_on_a_million_row_table(
+    _volume: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Flips if catching a million-row table up from the list, 5 rows changed over 3 commits since the copy's mark,
+    reads more than those 5 rows from the delta files, opens more than ceil(3 / 128) + 1 list blocks for the range
+    beyond the position lookup's (at most 2 on a one-block list), opens any part of the full, reloads the table whole
+    or reads L3."""
+    world = _World(_volume)
+
+    def set_up() -> None:
+        # off the loop: a million rows put and written is seconds of CPU the loop-stall guard would see
+        big = [("VA", i, i) for i in range(1_000_000)]
+        small = [("IL", i, 20 + i) for i in range(4)]
+        world.l3.put(_RESET, big + small)
+        for name in (_OTHER, _PLAIN):
+            world.l3.put(name, small)
+        publish_full_manifest(
+            _volume,
+            term=1,
+            tables={
+                _RESET: _entry(_volume, _RESET, big + small, "inc:1"),
+                _OTHER: _entry(_volume, _OTHER, small, "inc:1"),
+            },
+        )
+
+    await asyncio.to_thread(set_up)
+    await world.follower.start()
+    assert await world.follower.catch_up()
+    world.l3.statements = dict.fromkeys(world.l3.statements, 0)
+    read = _parts_read(monkeypatch, world)
+    before = _reloads()
+    answers = _from_list_answers(monkeypatch, world)
+    keys_read: list[int] = []
+    real_keys = read_delta_file_keys
+
+    def counted_keys(path: Path, **kwargs: Any) -> Any:
+        reach = real_keys(path, **kwargs)
+        keys_read.append(reach.keys.num_rows)
+        return reach
+
+    monkeypatch.setattr(registry_module, "read_delta_file_keys", counted_keys)
+    tokens = [
+        _wrote(world, [("VA", 10, -1), ("VA", 20, -2)]),
+        _wrote(world, [("IL", 1, -3)]),
+        _wrote(world, [("VA", 999_999, -4), ("IL", 3, -5)]),
+    ]
+    _list(world, tokens)
+    world.log.age_out(_RESET)
+    assert await world.follower.catch_up()
+    (answer,) = answers
+    assert answer.reason is None and not answer.recover
+    assert [epoch for epoch, _, _ in answer.files] == tokens
+    files_rows = sum(read_volume_file(_volume / file).num_rows for _, file, _ in answer.files)
+    assert files_rows == 5 and sum(keys_read) <= 5, (files_rows, keys_read)
+    assert answer.range_blocks <= math.ceil(3 / 128) + 1, answer
+    assert answer.position_blocks <= 2, answer
+    assert read == [] and _counted(before) == {} and world.l3.statements[_RESET] == 0
+    with world.backend.read_snapshot() as cursor:
+        held = {
+            (state, geo): votes
+            for state, geo, votes in cursor.execute(
+                f"SELECT state, geo_id, votes FROM {_RESET} WHERE geo_id IN (1, 3, 10, 11, 20, 999999)"  # noqa: S608
+            ).fetchall()
+        }
+    assert held == {
+        ("IL", 1): -3,
+        ("IL", 3): -5,
+        ("VA", 1): 1,
+        ("VA", 3): 3,
+        ("VA", 10): -1,
+        ("VA", 11): 11,
+        ("VA", 20): -2,
+        ("VA", 999_999): -4,
+    }
+    world.follower.stop()
+
+
+@pytest.mark.parametrize("case", ["thinned", "incarnation", "list_mismatch"])
+async def test_an_aged_out_copy_whose_list_is_thinned_of_another_log_or_disagrees_waits_for_the_full_applying_nothing(
+    _volume: Path, monkeypatch: pytest.MonkeyPatch, case: str
+) -> None:
+    """Flips if an aged-out copy whose list was thinned past its mark (the fold deleted the files of the list's oldest
+    block and removed it), whose list answers for another log than the one the copy reads, or whose list's blocks
+    disagree with themselves, applies any of the list's files, reads L3, or does anything but wait for the writer's
+    recovered full as before; or if the list's answer is not that typed reason, decided with nothing applied."""
+    world = _World(_volume)
+    await world.started()
+    answers = _from_list_answers(monkeypatch, world)
+    held = world.copy(_RESET)
+    if case == "thinned":
+        # 128 records: block 0 (positions 1 to 127) full, block 1 holding the newest; the fold took block 0's files
+        tokens = [world.log.commit(_RESET, [("VA", n)], delta_file=f"{_RESET}/gone{n}.arrow") for n in range(1, 129)]
+        _list(world, tokens)
+        assert thin_delta_list_job(str(_volume), _RESET, "inc") == (1, 1)
+    else:
+        tokens = [_wrote(world, [("VA", 1, 111)]), _wrote(world, [("IL", 2, 222)]), _wrote(world, [("VA", 3, 333)])]
+        _list(world, tokens)
+    if case == "incarnation":
+        # the list read answers where it ends under another log than the generation the copy read
+        real = delta_list_listed
+
+        async def another_log(*args: Any, **kwargs: Any) -> Any:
+            listed = await real(*args, **kwargs)
+            assert listed.reached is not None
+            count = listed.reached.token.rpartition(":")[2]
+            return dataclasses.replace(listed, reached=dataclasses.replace(listed.reached, token=f"other:{count}"))
+
+        monkeypatch.setattr(registry_module, "delta_list_listed", another_log)
+    elif case == "list_mismatch":
+        # the block's entries out of their places: the list is never read past
+        block = _volume / _RESET / "records" / "inc" / "0.json"
+        body = json.loads(block.read_bytes())
+        body["entries"].reverse()
+        block.write_text(json.dumps(body))
+    world.log.age_out(_RESET)
+    await world.follower.catch_up()
+    assert _RESET in world.follower.status().waiting_for_full
+    assert world.copy(_RESET) == held, "a file was applied before the list's answer was known"
+    assert world.l3.statements[_RESET] == 0
+    assert [(a.reason, a.recover, a.files) for a in answers] == [(case, True, ())]
+    world.follower.stop()
+
+
+async def test_an_aged_out_copy_meeting_an_owed_listed_file_waits_applying_nothing_then_catches_up_once_it_is_written(
+    _volume: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Flips if a listed reset whose file its table's owner still owes (not yet written) sends the copy to wait for a
+    full, reloads the table whole, applies any of the list's files (the write before the reset included), or reads L3,
+    rather than waiting on the owed file as the log's walk does (``owed_file``); or if, once the owner has written the
+    file, the copy does not catch up from the list to equal L3 with no whole reload."""
+    world = _World(_volume)
+    await world.started()
+    answers = _from_list_answers(monkeypatch, world)
+    before = _reloads()
+    held = world.copy(_RESET)
+    tokens = [_wrote(world, [("VA", 1, 111)])]
+    owed = owed_delta_file_name(_RESET)
+    world.l3.reset(_RESET, [])
+    world.log.count[_RESET] += 1
+    reset = f"inc:{world.log.count[_RESET]}"
+    world.log.records[(_RESET, reset)] = EpochChange(
+        table=_RESET,
+        token=reset,
+        whole_table=True,
+        reason=RESET_REASON,
+        delta_file=owed,
+        delta_file_unconfirmed=True,
+        delta_file_owed="cleared",
+    )
+    world.lock.commit("state:VA", "state:IL")
+    tokens.append(reset)
+    tokens.append(_wrote(world, [("OH", 2, 60)]))
+    _list(world, tokens)
+    world.log.age_out(_RESET)
+    assert not await world.follower.catch_up()
+    status = world.follower.status()
+    assert status.behind.get(_RESET) == OWED_FILE_WAIT, status.behind
+    assert _RESET not in status.waiting_for_full
+    assert world.copy(_RESET) == held, "a file was applied while one the list names is owed"
+    assert [(a.reason, a.recover, a.files) for a in answers] == [(OWED_FILE_WAIT, False, ())]
+    # the owner writes the clear it owes, marked confirmed
+    cleared = TableDelta(name=_RESET, types=_TYPES, key=_KEY)
+    cleared.clears_table()
+    write_delta_file(_volume, cleared, owed.rpartition("/")[2].removesuffix(".arrow"), confirmed=True)
+    assert await world.follower.catch_up()
+    assert world.copy(_RESET) == [("OH", 2, 60)]
+    assert world.same()
+    assert _RESET not in world.follower.status().waiting_for_full
+    assert [(a.reason, a.recover) for a in answers[1:]] == [(None, False)]
+    assert _counted(before) == {}, "a whole reload"
+    assert world.l3.statements[_RESET] == 0
+    world.follower.stop()
+
+
+async def test_a_listed_file_gone_between_its_check_and_its_read_applies_nothing_and_recovers_as_one_missing_at_the_check(
+    _volume: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Flips if a listed file present when the list's files are checked on the volume, then deleted (a fold that
+    deletes, after the check and before its keys are read), leaves anything of the catch-up applied, is told to the copy as a lost
+    file of unknown keys (a ``lost_file`` whole reload), or ends anywhere but where a file missing at the check ends:
+    the typed ``file_missing``, nothing applied, the wait for the writer's recovered full."""
+    world = _World(_volume)
+    await world.started()
+    answers = _from_list_answers(monkeypatch, world)
+    before = _reloads()
+    held = world.copy(_RESET)
+    tokens = [_wrote(world, [("VA", 1, 111)]), _wrote(world, [("IL", 2, 222)]), _wrote(world, [("VA", 3, 333)])]
+    _list(world, tokens)
+    gone = world.log.records[(_RESET, tokens[1])].delta_file
+    assert gone is not None
+    real_keys = read_delta_file_keys
+
+    def deleted_after_the_check(path: Path, **kwargs: Any) -> Any:
+        # every file was on the volume at the existence check; a fold deletes this one before its keys are read
+        (_volume / gone).unlink(missing_ok=True)
+        return real_keys(path, **kwargs)
+
+    monkeypatch.setattr(registry_module, "read_delta_file_keys", deleted_after_the_check)
+    world.log.age_out(_RESET)
+    await world.follower.catch_up()
+    assert world.copy(_RESET) == held, "a file was applied by a catch-up that could not finish"
+    assert [(a.reason, a.recover, a.files) for a in answers] == [("file_missing", True, ())]
+    assert _RESET in world.follower.status().waiting_for_full
+    assert _counted(before) == {"lost_log": 1.0}, "not the recovery a file missing at the check makes"
+    assert world.l3.statements[_RESET] == 0
+    world.follower.stop()
+
+
+class _RecoversAnAgedRecord:
+    """the writer's side as a copy asks it for a file whose epoch's record the log no longer holds: it recovers the
+    table (``DeltaRecreator._recover``, decision 28) and answers ``recovering``; each ask recorded."""
+
+    def __init__(self) -> None:
+        self.asked: list[tuple[str, str]] = []
+        self.fulls: list[str] = []
+
+    async def __call__(self, table: str, file: str, epoch: str) -> str:
+        self.asked.append((file, epoch))
+        return "recovering"
+
+    async def full(self, table: str) -> str:
+        self.fulls.append(table)
+        return "recovering"
+
+
+async def test_a_listed_file_gone_after_its_keys_were_read_and_before_the_merge_waits_for_the_full_keeping_nothing_current(
+    _volume: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Flips if a listed file present when the catch-up from the list read its keys, then deleted before the copy's
+    merge reads its rows (a fold that deletes, in between), leaves any row of the catch-up applied (the files before
+    or after it), labels the table current while its rows were never merged, hangs on the file once the writer has
+    answered, or ends anywhere but the copy's typed wait for that file (``file_missing``) turned, on the writer's
+    answer, into the wait for its full, keeping what was heard and applying it over the full: ending equal to L3 with
+    one whole reload and nothing read from L3."""
+    writer = _RecoversAnAgedRecord()
+    world = _World(_volume, recreate=writer)
+    await world.started()
+    answers = _from_list_answers(monkeypatch, world)
+    before = _reloads()
+    labels = {"table": _RESET, "why": "file_missing"}
+    waits = REGISTRY.get_sample_value("copy_follower_delta_file_waits_total", labels) or 0.0
+    held = world.copy(_RESET)
+    tokens = [_wrote(world, [("VA", 1, 111)]), _wrote(world, [("IL", 2, 222)]), _wrote(world, [("VA", 3, 333)])]
+    _list(world, tokens)
+    gone = world.log.records[(_RESET, tokens[1])].delta_file
+    assert gone is not None
+    real = world.registry.catch_up_from_list
+
+    async def then_deleted(*args: Any, **kwargs: Any) -> ListCatchUp:
+        answer = await real(*args, **kwargs)
+        (_volume / gone).unlink()
+        return answer
+
+    monkeypatch.setattr(world.registry, "catch_up_from_list", then_deleted)
+    world.log.age_out(_RESET)
+    await world.follower.catch_up()
+    # the list caught the registry up; the merge found the file gone and the copy waits for it, applying nothing
+    assert [(a.reason, a.recover) for a in answers] == [(None, False)], answers
+    assert world.copy(_RESET) == held, "a file of the catch-up was applied while another of it was never merged"
+    stamp = world.follower.status().stamp
+    assert isinstance(stamp, PartialStamp) and {"state:VA", "state:IL"} <= stamp.held, stamp
+    for _ in range(500):
+        if _RESET in world.follower.status().waiting_for_full:
+            break
+        await asyncio.sleep(0.01)
+    status = world.follower.status()
+    assert writer.asked == [(gone, tokens[1])], writer.asked
+    assert (REGISTRY.get_sample_value("copy_follower_delta_file_waits_total", labels) or 0.0) - waits == 1
+    assert status.waiting_for_full[_RESET].startswith("file_lost"), status.waiting_for_full
+    assert world.copy(_RESET) == held
+    assert _counted(before) == {"lost_file": 1.0}, "not one whole reload"
+    # the writer's recovered full, at the head: the copy reloads from it and applies over it what it kept
+    publish_full_manifest(
+        _volume,
+        term=2,
+        tables={
+            _RESET: _entry(_volume, _RESET, world.l3.held(_RESET), tokens[-1]),
+            _OTHER: _entry(_volume, _OTHER, world.l3.held(_OTHER), f"inc:{world.log.count[_OTHER]}"),
+        },
+    )
+    await world.reloaded(_RESET)
+    world.write(_RESET, [("IL", 3, 444)])
+    assert await world.follower.catch_up()
+    assert world.same()
+    assert not world.follower.status().waiting_for_file
+    assert _counted(before) == {"lost_file": 1.0}, "more than one whole reload"
+    assert world.l3.statements[_RESET] == 0
+    world.follower.stop()
+
+
+class _WriterOverTheLog:
+    """the writer's own answer to a copy's ask (``DeltaRecreator``, over the copy's log, L3 and volume), each ask and
+    each hand-over of the table to the recovery (a rebuild of the whole table from L3, decision 28) recorded. Wired to
+    the world (:meth:`over`) once it is made, as the copy is made with it."""
+
+    def __init__(self) -> None:
+        self.asked: list[tuple[str, str, str]] = []
+        self.recovered: list[tuple[str, str, str]] = []
+        self.fulls: list[str] = []
+        self.recreator: DeltaRecreator | None = None
+
+    def over(self, world: _World) -> None:
+        self.recreator = DeltaRecreator(
+            [_followed(_RESET), _followed(_OTHER)], world.l3, world.log, recovery=self, root=world.volume
+        )
+
+    async def recover_table(self, table: str, *, epoch: str, file: str) -> None:
+        self.recovered.append((table, epoch, file))
+
+    async def __call__(self, table: str, file: str, epoch: str) -> str:
+        assert self.recreator is not None
+        answer = await self.recreator.recreate(table, file, epoch)
+        self.asked.append((file, epoch, answer))
+        return answer
+
+    async def full(self, table: str) -> str:
+        self.fulls.append(table)
+        return "recovering"
+
+
+async def test_a_listed_file_a_fold_took_after_its_keys_were_read_reloads_from_the_full_that_covers_it_with_no_rebuild(
+    _volume: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Flips if a listed file present when the catch-up from the list read its keys, then folded into a published full
+    and deleted by the fold (decision 54) before the copy's merge reads it, its record gone from the log, makes the
+    writer rebuild the table from L3 (the recovery) rather than answer ``covered``; or if the copy then does anything but
+    reload the table once from that full, each of its parts read once, reading nothing from L3, and end equal to L3."""
+    writer = _WriterOverTheLog()
+    world = _World(_volume, recreate=writer)
+    writer.over(world)
+    await world.started()
+    answers = _from_list_answers(monkeypatch, world)
+    read = _parts_read(monkeypatch, world)
+    before = _reloads()
+    held = world.copy(_RESET)
+
+    def versioned(rows: list[tuple[str, int, int]]) -> str:
+        # a commit whose file is named by its write's version (decision 53), so a full can cover it by its name
+        world.l3.put(_RESET, rows)
+        world.writes += 1
+        delta = TableDelta(name=_RESET, types=_TYPES, key=_KEY)
+        delta.rows([dict(zip(_NAMES, row, strict=True)) for row in rows], list(_NAMES))
+        file = write_delta_file(_volume, delta, versioned_write_id(world.writes, f"w{world.writes}"))
+        world.log.commit(_RESET, [(r[0], r[1]) for r in rows], delta_file=file)
+        world.lock.commit(*{f"state:{r[0]}" for r in rows})
+        return f"inc:{world.log.count[_RESET]}"
+
+    tokens = [versioned([("VA", 1, 111)]), versioned([("IL", 2, 222)]), versioned([("VA", 3, 333)])]
+    _list(world, tokens)
+    gone = world.log.records[(_RESET, tokens[1])].delta_file
+    assert gone is not None
+    real = world.registry.catch_up_from_list
+
+    async def then_folded(*args: Any, **kwargs: Any) -> ListCatchUp:
+        answer = await real(*args, **kwargs)
+        # the writer's fold publishes a full at the head holding every listed change, then deletes the file it covers
+        entry = _entry(_volume, _RESET, world.l3.held(_RESET), tokens[-1])
+        publish_full_manifest(
+            _volume,
+            term=2,
+            tables={
+                _RESET: dataclasses.replace(entry, folded_below=world.writes + 1),
+                _OTHER: _entry(_volume, _OTHER, world.l3.held(_OTHER), f"inc:{world.log.count[_OTHER]}"),
+            },
+        )
+        (_volume / gone).unlink()
+        return answer
+
+    monkeypatch.setattr(world.registry, "catch_up_from_list", then_folded)
+    world.log.age_out(_RESET)
+    await world.follower.catch_up()
+    assert [(a.reason, a.recover) for a in answers] == [(None, False)], answers
+    assert world.copy(_RESET) == held, "a file of the catch-up was applied while another of it was never merged"
+    # the copy's wait for the gone file asks the writer on its own poll
+    for _ in range(500):
+        if writer.asked:
+            break
+        await asyncio.sleep(0.01)
+    assert writer.asked == [(gone, tokens[1], "covered")], writer.asked
+    await world.reloaded(_RESET)
+    assert await world.follower.catch_up()
+    assert writer.asked == [(gone, tokens[1], "covered")], "asked more than once"
+    assert writer.recovered == [], "the writer rebuilt the table from L3 for a change its full holds"
+    assert writer.fulls == []
+    assert sorted(read, key=str) == ["state:IL", "state:VA"], "the full's parts not read once each"
+    # a covered file's wait for the full is counted with a lost file's (copy_follower's counted why)
+    assert _counted(before) == {"lost_file": 1.0}, "not one reload from the covering full"
+    assert world.same()
+    status = world.follower.status()
+    assert _RESET not in status.waiting_for_file and _RESET not in status.waiting_for_full
+    assert world.l3.statements[_RESET] == 0
+    world.follower.stop()
+
+
+@pytest.mark.parametrize("why", ["file_missing", "file_unreadable"])
+async def test_an_owed_listed_file_missing_at_its_read_or_unreadable_waits_as_the_walk_does_applying_nothing(
+    _volume: Path, monkeypatch: pytest.MonkeyPatch, why: str
+) -> None:
+    """Flips if a listed reset whose file its table's owner owes, on the volume at the existence check and then gone
+    when its keys are read (``file_missing``) or there and unreadable (``file_unreadable``), sends the copy to wait for
+    a full (a recovery) rather than the wait the log's walk gives an owed file it cannot read (``owed_file``: the owner
+    writes it, marked confirmed); or if anything of the list is applied, the table reloaded whole, or L3 read; or if,
+    once the owner has written the file, the copy does not catch up from the list to equal L3."""
+    world = _World(_volume)
+    await world.started()
+    answers = _from_list_answers(monkeypatch, world)
+    before = _reloads()
+    held = world.copy(_RESET)
+    tokens = [_wrote(world, [("VA", 1, 111)])]
+    owed = owed_delta_file_name(_RESET)
+    world.l3.reset(_RESET, [])
+    world.log.count[_RESET] += 1
+    reset = f"inc:{world.log.count[_RESET]}"
+    world.log.records[(_RESET, reset)] = EpochChange(
+        table=_RESET,
+        token=reset,
+        whole_table=True,
+        reason=RESET_REASON,
+        delta_file=owed,
+        delta_file_unconfirmed=True,
+        delta_file_owed="cleared",
+    )
+    world.lock.commit("state:VA", "state:IL")
+    tokens.append(reset)
+    tokens.append(_wrote(world, [("OH", 2, 60)]))
+    _list(world, tokens)
+    if why == "file_unreadable":
+        (_volume / owed).parent.mkdir(parents=True, exist_ok=True)
+        (_volume / owed).write_bytes(b"not a delta file")
+    else:
+        # on the volume at the existence check; gone once, as its keys are read
+        (_volume / owed).parent.mkdir(parents=True, exist_ok=True)
+        (_volume / owed).write_bytes(b"there at the check")
+        real_keys = read_delta_file_keys
+        gone_once: list[bool] = []
+
+        def deleted_before_its_read(path: Path, **kwargs: Any) -> Any:
+            if path == _volume / owed and not gone_once:
+                gone_once.append(True)
+                path.unlink()
+            return real_keys(path, **kwargs)
+
+        monkeypatch.setattr(registry_module, "read_delta_file_keys", deleted_before_its_read)
+    world.log.age_out(_RESET)
+    caught_up = await world.follower.catch_up()
+    status = world.follower.status()
+    assert [(a.reason, a.recover, a.files) for a in answers] == [(OWED_FILE_WAIT, False, ())], answers
+    assert not caught_up
+    assert status.behind.get(_RESET) == OWED_FILE_WAIT, status.behind
+    assert _RESET not in status.waiting_for_full, status.waiting_for_full
+    assert world.copy(_RESET) == held, "a file was applied while one the list names is owed"
+    assert _counted(before) == {}, "a whole reload"
+    # the owner writes the clear it owes, marked confirmed
+    cleared = TableDelta(name=_RESET, types=_TYPES, key=_KEY)
+    cleared.clears_table()
+    write_delta_file(_volume, cleared, owed.rpartition("/")[2].removesuffix(".arrow"), confirmed=True)
+    assert await world.follower.catch_up()
+    assert world.copy(_RESET) == [("OH", 2, 60)]
+    assert world.same()
+    assert [(a.reason, a.recover) for a in answers[1:]] == [(None, False)]
+    assert _counted(before) == {}, "a whole reload"
+    assert world.l3.statements[_RESET] == 0
+    world.follower.stop()

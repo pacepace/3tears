@@ -195,7 +195,12 @@ from threetears.core.collections.epoch_change import (
 )
 from threetears.core.collections.generation import split_generation_token
 from threetears.core.collections.recreate_answers import RecreateOutcome, recreate_answer
-from threetears.core.collections.registry import UNCONFIRMED_FILE_WAIT, CacheInvalidationMessage, WantedFile
+from threetears.core.collections.registry import (
+    UNCONFIRMED_FILE_WAIT,
+    CacheInvalidationMessage,
+    ListCatchUp,
+    WantedFile,
+)
 from threetears.core.collections.scope_epochs import ScopeEpochs
 from threetears.core.collections.whole_reloads import LOST_FILE, LOST_LOG, WHOLE_RELOADS
 from threetears.core.collections.shared_copy import part_runs_job
@@ -2045,6 +2050,10 @@ class _TableState:
         the next pass empties the copy's table (its parts replaced by name, no row of the old table read) and stages the
         keys heard after it onto nothing (:meth:`CopyFollower._clear_heard`). Everything heard before it was let go
         when it was heard. None: no reset is due
+    :ivar listed: each epoch a catch-up from the durable list applied from its delta file
+        (``CollectionRegistry.catch_up_from_list``), onto (the file, whether keys-only): the merge applies those epochs
+        from these files (:meth:`CopyFollower._merge_from_files`), never asking the log for records its retention took.
+        Let go once the table is current (:meth:`CopyFollower._catch_up`). Empty: none
     """
 
     heard: tuple[Any, ...] = ()
@@ -2058,6 +2067,7 @@ class _TableState:
     whole_left_out: Mapping[str, int] = field(default_factory=frozen)
     parked: Any = None
     emptied: str | None = None
+    listed: Mapping[str, tuple[str, bool]] = field(default_factory=frozen)
 
     @property
     def waiting(self) -> bool:
@@ -3681,6 +3691,70 @@ class CopyFollower:
             return False  # no generation names the log read now: nothing to wait for yet; behind, as before
         self._wait_for_recovery(table, reason, token)
         return True
+
+    async def _caught_up_from_list(self, table: str, token: str, reason: str) -> tuple[bool, str | None]:
+        """catch an aged-out table up from the durable list of its records
+        (``CollectionRegistry.catch_up_from_list``): the records the copy missed applied from their files, in the list's
+        order, then the log from the list's end. Only for a table that opts in to delta files, with the volume mounted
+        and a change reader, that waits for no full already.
+
+        WHY (owner's ruling 2026-12-04, "the copy catches up from the saved files"): an aged-out table waited for the
+        writer's recovered full and was reloaded whole off the volume (a counted whole read a replay fails on). The
+        list holds every record for as long as the files, so the copy reads only what changed. Each epoch applied from
+        a file is kept with the table (:attr:`_TableState.listed`) so the merge reads that file for it rather than the
+        log, which no longer holds its record.
+
+        :param table: the table
+        :ptype table: str
+        :param token: the table's generation as read now
+        :ptype token: str
+        :param reason: the registry's behind reason (``aged_out``)
+        :ptype reason: str
+        :return: (whether the list answered: False leaves the table to recover as before, its reason as given; the
+            reason the table is behind after it, None when caught up)
+        :rtype: tuple[bool, str | None]
+        :raises GenerationUnavailableError: when the log cannot be read (the pass fails and is tried again)
+        """
+        root = delta_files_root()
+        if (
+            root is None
+            or self._changes is None
+            or not self._tables[table].delta_files
+            or self._states[table].full_after is not None
+        ):
+            return False, reason
+        answer: ListCatchUp = await self._registry.catch_up_from_list(
+            table, token, root=root, workers=self._workers, changes=self._changes
+        )
+        if answer.files:
+            state = self._states[table]
+            more = {epoch: (file, keys_only) for epoch, file, keys_only in answer.files}
+            self._put(table, replace(state, listed=frozen({**state.listed, **more})))
+        # the keys and clears the list's files told, applied before the table is judged
+        await self._drained()
+        if answer.recover:
+            return False, reason
+        return True, answer.reason
+
+    def _let_listed_go(self, table: str) -> None:
+        """forget the epochs a catch-up from the list applied from their files (:attr:`_TableState.listed`) once the
+        table is current and nothing of it is staged: every key heard at them is applied, so no merge asks for them
+        again. Its memory is bounded by one catch-up's records.
+
+        :param table: the table
+        :ptype table: str
+        :return: nothing
+        :rtype: None
+        """
+        state = self._states[table]
+        if (
+            state.listed
+            and state.current
+            and table not in self._staged
+            and table not in self._staged_heard
+            and table not in self._keeping
+        ):
+            self._put(table, replace(state, listed=frozen()))
 
     async def _reload_when_published(self, table: str) -> None:
         """look for a full holding ``table`` at or past its reset every ``poll_seconds`` until one is published, then
@@ -5405,17 +5479,25 @@ class CopyFollower:
             # was committed after it, so the stamp may not hold its commit, and it waits for the next pass (_taken)
             bars: dict[str, str | None] = {}
             for name in self._tables:
+                self._let_listed_go(name)
                 token = await self._generation(name)
                 bars[name] = token
                 await self._registry.catch_up_generation(name, token, changes=self._changes)
                 # what the catch-up told, applied before the table is judged (a recovery keeps what was heard)
                 await self._drained()
                 reason = self._registry.behind_reason(name)
-                if reason in _LOG_LOST and self._recovers_from_volume(name, reason, token):
+                from_list = False
+                if reason == "aged_out" and token is not None:
+                    # the owner's ruling 2026-12-04: the missed records are read from the durable list and applied
+                    # from their files, never a whole reload; a list wait is a wait (never the change notes, which
+                    # hold nothing that old), and only a list that cannot answer recovers, as before
+                    from_list, reason = await self._caught_up_from_list(name, token, reason)
+                if not from_list and reason in _LOG_LOST and self._recovers_from_volume(name, reason, token):
                     # decision 28: the table waits for the writer's recovered full, and holds no other table back
                     continue
                 if (
-                    reason is not None
+                    not from_list
+                    and reason is not None
                     and reason not in _NOTES_CANNOT
                     and token is not None
                     and name in self._current_at
@@ -7749,14 +7831,26 @@ class CopyFollower:
         plan = await self._epoch_plan(take)
         named: dict[str, str] = {}
         whys: dict[str, str] = {}
-        # every epoch's record in one read of the log (a key): one read an epoch was 560 round trips for one load's
-        # pass, 23-47 s of its staging (replay run 20, 2026-11-29)
+        # the epochs a catch-up from the durable list applied take their file from it, never the log, which aged past
+        # their records (owner's ruling 2026-12-04); the plan orders them with the rest, oldest token first: the list's
+        # order, which is the log's
+        listed = self._states[table.name].listed
+        for epoch in plan.order:
+            if epoch in listed:
+                file, keys_only = listed[epoch]
+                if keys_only:
+                    whys[epoch] = "keys_only_file"
+                else:
+                    named[epoch] = file
+        asked = tuple(epoch for epoch in plan.order if epoch not in listed)
+        # every other epoch's record in one read of the log (a key): one read an epoch was 560 round trips for one
+        # load's pass, 23-47 s of its staging (replay run 20, 2026-11-29)
         records = (
-            (None,) * len(plan.order)
-            if self._changes is None
-            else await read_changes(self._changes, table.name, plan.order)
+            (None,) * len(asked)
+            if self._changes is None or not asked
+            else await read_changes(self._changes, table.name, asked)
         )
-        for epoch, record in zip(plan.order, records, strict=True):
+        for epoch, record in zip(asked, records, strict=True):
             if record is None:
                 # never read from L3 (decision 29): no record names a file, so the writer recovers the table
                 raise _FileWaitError(table.name, _no_record(table.name, epoch), epoch, "record_missing")

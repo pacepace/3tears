@@ -23,6 +23,42 @@ only when true.
 **Consumers:** nothing must change; a caller that ignores the field behaves as before. Reports: `BrowserFiles._land`
 should count a write answered with `already_existed` under `already_written`, not as written.
 
+### core: a copy whose mark the epoch log aged past catches up from the saved files
+
+A copy follower whose mark the epoch log's retention passed (`aged_out`) waited for the writer's recovered full and
+reloaded the table whole off the volume, a counted whole read. It now reads the records it missed from the table's
+durable delta list and applies their delta files, in the list's order (the log's order: every applier lets the last
+file win, so a later write of a key, and a write after a clear, must come last), then follows the log from where the
+list ends (owner's rulings 2026-12-04, "the copy catches up from the saved files", "T7b is option B"). Each record is
+applied from its file as a keys-unknown record's is: the prefixes or the reset's clear the file names, then its keys;
+the copy's merge takes each such epoch's file from the list, never asking the log for a record it no longer holds.
+Everything is decided before anything is applied: the list's position for the mark, its records, the log's walk from
+the list's end, every file present on the volume by name, and every file's keys read (each file read once, a listed
+reset's included: the keys that showed it says the clear are the ones it is applied from). A list that cannot answer
+(no list, a mark before its start, a gap, thinned, another log with no lineage, the log let go past the list's end, a
+record naming no file, a file not on the volume or unreadable, at the check or deleted before its read, a list
+disagreeing with the mark) recovers from the full as before, typed, with nothing applied; a list the writer has not
+begun on this log, a log moved under the walk, or a file its table's owner owes and has not written yet (not on the
+volume, or gone or unreadable at its read, as the log's walk reads it), is a wait with nothing applied, never the change notes. An owed file written but not confirmed, and a failed load request's file not
+yet confirmed (unconfirmed, missing or unreadable: the writer writes it again), stay the waits the log's walk keeps. Reads, all by key: the mark's list position (about `log2(blocks)`
+blocks), then `ceil(R / 128) + 1` blocks and the R files for R records, then the log from the list's end; nothing from
+L3.
+
+The writer (`DeltaRecreator`), asked by a copy for a delta file whose epoch's record has left the log, answers `covered`
+when the current full covers that file by its name (decision 54: a fold that deletes took it once its full held the
+change), and the copy reloads from that full; it handed the table to the recovery, a rebuild of the whole table from L3,
+for a change the full already held. A file the full does not cover still goes to the recovery.
+
+**Added:** `delta_list.delta_list_listed` (the list read alone to where it vouches);
+`CollectionRegistry.catch_up_from_list` and its answer `registry.ListCatchUp`; `CollectionRegistry.apply_epoch_change`
+takes `reset_file`, a reset's file keys already read (optional; omitted, the file is read there as before).
+
+**Consumers:** nothing to change; roll in any order. The change is inside one copy's process. A copy that used to wait
+for a recovered full after a day away now catches up from the list, so `collection_whole_reloads_total{why="lost_log"}`
+counts fewer reloads. Not done here (owner's decisions pending): a far-behind copy does not yet choose the cheaper of
+the missed files and the whole file (the list records no sizes), and the wait for a recovered full still looks on its
+timer (no signal reaches the copy when a full lands).
+
 ### core, epoch: a record the epoch log dropped is lost, never a wait
 
 The epoch log's walk (`EpochGenerationReader.changes_after`) answered `record_missing` both when the log moved under it

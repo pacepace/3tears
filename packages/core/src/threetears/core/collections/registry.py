@@ -23,10 +23,13 @@ from threetears.core.collections.delta_files import (
     read_delta_file_keys,
     text_key_batch,
 )
+from threetears.core.collections.delta_list import DeltaListMismatchError, delta_list_listed, delta_list_position
 from threetears.core.frozen_state import frozen, with_entries, with_entry, without_entry
 from threetears.core.collections.invalidation_rows import InvalidatedRows, key_batch, row_ids
 from threetears.core.collections.noted_keys import NotedKeysPage, NotedKeysReader, noted_key_pages
 from threetears.core.collections.epoch_change import (
+    LIST_NOT_STARTED,
+    LOG_RESTORING,
     RECORD_DROPPED,
     RESET_REASON,
     EpochChange,
@@ -45,6 +48,7 @@ from threetears.core.collections.generation import (
     NoWriteGeneration,
     WriteGeneration,
     source_reads,
+    split_generation_token,
 )
 from threetears.core.backends.protocol import DurableStore
 from threetears.core.backends.sql import SqlL3Backend
@@ -55,6 +59,9 @@ from threetears.observe import contain, get_logger
 from threetears.observe.metrics import counter, gauge
 
 if TYPE_CHECKING:
+    from pathlib import Path
+
+    from threetears.core.process_workers import ProcessWorkers
     from threetears.core.backends import L3Backend
     from threetears.core.backends.protocol import L3PoolLike
     from threetears.core.collections.generation import GenerationSource
@@ -67,6 +74,7 @@ __all__ = [
     "CacheInvalidationMessage",
     "CollectionRegistry",
     "DerivedCacheRegistration",
+    "ListCatchUp",
     "WantedFile",
 ]
 
@@ -106,6 +114,40 @@ UNCONFIRMED_FILE_WAIT: Final = "file_unconfirmed"
 #: why a catch-up stops at a reset whose record names a file its table's owner still owes
 #: (``EpochChange.delta_file_owed``): the behind reason it holds the mark with, until the owner has written it
 OWED_FILE_WAIT: Final = "owed_file"
+
+#: the reasons a catch-up from the durable list (:meth:`CollectionRegistry.catch_up_from_list`) waits on, reading the
+#: list again next pass, rather than recovering the table: the writer has not begun this log's list yet, the log is
+#: being restored from the mark's own, the log moved under the walk after the list's end, or a file the list names is
+#: owed by its table's owner and not written yet (as the log's walk waits on it). Every other reason the list gives
+#: (before its start, a gap, thinned, no list, the log let go past the list's end, another log with no lineage, a record
+#: naming no file, a file not on the volume or unreadable that is not a failed load request's, a list disagreeing with
+#: the mark) is a recovery from the writer's full, as an aged-out table always was
+_LIST_WAITS: Final = frozenset({LIST_NOT_STARTED, LOG_RESTORING, "record_missing", OWED_FILE_WAIT})
+
+
+@dataclass(frozen=True, slots=True)
+class ListCatchUp:
+    """what a catch-up from the durable list did (:meth:`CollectionRegistry.catch_up_from_list`).
+
+    :ivar files: each record applied from its delta file, in the list's order: (its epoch, its file, whether the file is
+        keys-only), so a copy applies each epoch from that file without asking the log for a record it no longer holds
+    :ivar reason: why the table is not caught up: a list wait, a recovery's list reason, or the behind reason a wait
+        met while applying (an owed or unconfirmed file) or the log's tail left; None when caught up
+    :ivar recover: nothing was applied and the table recovers from the writer's full, as before
+    :ivar position_blocks: the list blocks the lookup of the mark's list position opened
+    :ivar range_blocks: the list blocks the read of the records after it opened
+    """
+
+    files: tuple[tuple[str, str, bool], ...] = ()
+    reason: str | None = None
+    recover: bool = False
+    position_blocks: int = 0
+    range_blocks: int = 0
+
+
+def _files_missing(root: Path, files: Sequence[str]) -> tuple[str, ...]:
+    """those of ``files`` not on the volume: one existence check a file, by name. Blocking."""
+    return tuple(file for file in files if not (root / file).is_file())
 
 
 #: every reason a followed table falls behind, and what ends it: the one list the metric's description and the
@@ -1242,6 +1284,27 @@ class CollectionRegistry:
             except GenerationUnavailableError as exc:
                 self._fall_behind(table_name, reason="record_unreadable", detail={"after": after, "error": str(exc)})
                 raise
+        return await self._apply_walk(table_name, token, walk, verdict)
+
+    async def _apply_walk(
+        self, table_name: str, token: str, walk: EpochWalk, verdict: GenerationVerdict
+    ) -> GenerationVerdict:
+        """apply a walk of the log after the table's mark up to ``token``: :meth:`catch_up_generation`'s own loop, and
+        the log's tail after a catch-up from the durable list (:meth:`catch_up_from_list`), so both apply a record the
+        same way.
+
+        :param table_name: a followed table
+        :ptype table_name: str
+        :param token: the table's generation the walk ends at
+        :ptype token: str
+        :param walk: the log's walk after the mark
+        :ptype walk: EpochWalk
+        :param verdict: the verdict before catching up
+        :ptype verdict: GenerationVerdict
+        :return: as :meth:`catch_up_generation` answers
+        :rtype: GenerationVerdict
+        """
+        marks = self._generation_marks
         # one hole holds the mark, never the epochs after it: they are applied, and the next walk skips
         # them as heard. A record whose writer named no rows is a hole no later read fills; it is told
         # apart in the log and the counter from a record the log does not hold.
@@ -1341,13 +1404,358 @@ class CollectionRegistry:
         # every epoch since the mark was heard in full: the broadcasts had already done the catching up
         return verdict if applied_any else GenerationVerdict.CURRENT
 
-    async def apply_epoch_change(self, change: EpochChange) -> None:
+    async def catch_up_from_list(
+        self,
+        table_name: str,
+        token: str,
+        *,
+        root: Path,
+        workers: ProcessWorkers,
+        changes: EpochChangeReader,
+    ) -> ListCatchUp:
+        """catch a table whose mark the log's retention passed (``aged_out``) up from the durable list of its records
+        (:mod:`~threetears.core.collections.delta_list`): each record the list holds after the mark applied from its
+        delta file, in the list's order, then the log walked from where the list ends.
+
+        WHY (owner's rulings 2026-12-04, "the copy catches up from the saved files" and "T7b is option B"): an aged-out
+        copy waited for the writer's recovered full and read the whole table off the volume. The list holds every
+        record of the table for as long as the files, so the copy reads exactly what it missed: rows read equal rows
+        changed. Once records leave the log as soon as they are listed, this is every catch-up past the log, so it is
+        exact and cheap, not a rare path.
+
+        **Decided before anything is applied, never part way** (the owner's line: never start on the files and then
+        fall into a whole read). The list's position for the mark, the list's records and, when the generation is past
+        where the list ends, the log's walk from there are all read first, and every typed reason the list or that walk
+        gives is answered with nothing applied: a wait (:data:`_LIST_WAITS`) or a recovery (every other: the copy waits
+        for the writer's full, as before). Then every file is checked on the volume by name, and every file's keys are
+        read: a record naming no file, a file not on the volume or unreadable (at the check or at its read), a reset
+        whose file does not say the clear, a whole-table file that clears nothing, are each a recovery, typed, with
+        nothing applied; an owed file not yet written (not on the volume, or gone or unreadable at its read) is a wait
+        (:data:`OWED_FILE_WAIT`), with nothing applied. A
+        failed load request's file (named unconfirmed) missing or unreadable is neither: the writer writes it again,
+        so it is told to the copy at its place as a file to wait for, as the walk tells it.
+
+        **Applied as the walk applies it.** A list entry names no key and no prefix, so every record is applied from its
+        file, the way a keys-unknown record's is (:meth:`_apply_file_keys`): its keys told from the file
+        (:meth:`_tell_keys`), after the prefixes the file clears (:meth:`_drop_reach`, as :meth:`_apply_file_prefixes`
+        tells them) or the reset's clear (:meth:`drop_table`, as :meth:`_reset_file_reach`). Nothing is read off the
+        volume while applying: each file's keys are those read above. The waits the walk keeps stay waits: an owed file
+        written but not confirmed stops here (:data:`OWED_FILE_WAIT`), an unconfirmed file not yet confirmed is told to
+        the copy as the walk tells it (:data:`UNCONFIRMED_FILE_WAIT`). The log's tail after the list goes through the
+        walk's own loop (:meth:`_apply_walk`).
+
+        Reads, by key: the mark's list position (about ``2 * log2(B)`` existence checks and ``log2(B)`` blocks for a
+        list of B blocks), ``ceil(R / 128) + 1`` blocks for R records, an existence check and the keys of each of the R
+        files, and the log from the list's end. Nothing from L3, no whole read, no timer.
+
+        :param table_name: a followed table the catch-up found ``aged_out``
+        :ptype table_name: str
+        :param token: the table's generation as read now
+        :ptype token: str
+        :param root: the delta files' root
+        :ptype root: Path
+        :param workers: the worker processes the list's blocks are read in
+        :ptype workers: ProcessWorkers
+        :param changes: the epoch change log
+        :ptype changes: EpochChangeReader
+        :return: the files applied (each epoch, its file, whether keys-only), and why not caught up, if not
+        :rtype: ListCatchUp
+        :raises GenerationUnavailableError: when the log cannot be read (the pass fails and is tried again)
+        :raises OSError: when the volume itself fails a read
+        """
+        marks = self._generation_marks
+        mark = marks.recorded(table_name)
+        if mark is None:
+            return self._from_list_refused(table_name, "no_mark", (0, 0))
+        try:
+            at = await delta_list_position(changes, root, table_name, mark, workers=workers)
+            if at.position is None:
+                return self._from_list_refused(table_name, at.reason or "no_list", (at.blocks_read, 0))
+            listed = await delta_list_listed(root, table_name, at.position, workers=workers)
+        except DeltaListMismatchError as exc:
+            log.warning(
+                "a table's durable list disagrees with the copy's mark: it is recovered, never read past",
+                extra={"extra_data": {"table": table_name, "mark": mark, "error": str(exc)}},
+            )
+            return self._from_list_refused(table_name, "list_mismatch", (0, 0))
+        blocks = (at.blocks_read, listed.blocks_read)
+        if listed.span.outcome != "complete" or listed.reached is None:
+            return self._from_list_refused(table_name, listed.span.reason or "list_gap", blocks)
+        through = listed.reached.token
+        records = listed.span.records
+        ends, now = split_generation_token(through), split_generation_token(token)
+        if ends is None or now is None or ends[0] != now[0]:
+            return self._from_list_refused(table_name, "incarnation", blocks)
+        walk: EpochWalk | None = None
+        if now[1] > ends[1]:
+            walk = await changes.changes_after(table_name, through, token)
+            if not walk.complete:
+                # the log let go of what the list has not reached (the list's writer away past the log's retention, or
+                # a record dropped for good): list_behind_log, final; a log moved under the walk is judged next pass
+                why = "list_behind_log" if walk.reason in ("aged_out", RECORD_DROPPED) else walk.reason
+                return self._from_list_refused(table_name, why, blocks)
+        elif through == mark:
+            # the list vouches for nothing past the mark, and the log no longer can: nobody can say
+            return self._from_list_refused(table_name, "list_behind_log", blocks)
+        named = [record for record in records if not record.cleanup and not record.superseded]
+        if any(record.file is None for record in named):
+            return self._from_list_refused(table_name, "no_file_named", blocks)
+        files = [record.file for record in named if record.file is not None]
+        missing = frozenset(await asyncio.to_thread(_files_missing, root, files))
+        gone = [record for record in named if record.file in missing]
+        if any(record.confirmed for record in gone):
+            # a confirmed file not on the volume never comes back: a recovery
+            return self._from_list_refused(table_name, "file_missing", blocks)
+        if any(record.owed is not None for record in gone):
+            # WHY (2026-12-05): a file its table's owner still owes is not written until the owner writes it, marked
+            # confirmed; the log's walk waits on it (OWED_FILE_WAIT), so the list waits too, with nothing applied, and
+            # reads the list again next pass
+            return self._from_list_refused(table_name, OWED_FILE_WAIT, blocks)
+        # every file's keys read before anything is applied, the whole-table records' checked for what they clear.
+        # WHY (2026-12-05): a file present at the existence check and deleted before its read (a fold that deletes,
+        # in between) was found part way through applying: the records before it were applied and it was told to the
+        # copy as a lost file of unknown keys, a whole reload past a catch-up left half done. Read first, it is refused
+        # as one missing at the check is, with nothing applied, and nothing in the apply below reads the volume (a
+        # listed reset's file included, handed to apply_epoch_change as read here). The keys are held until applied:
+        # each is handed to the copy, which holds them all as heard until its merge anyway, so this holds nothing more.
+        # WHY (2026-12-05): a failed load request's file (named unconfirmed, owed by nobody) missing or unreadable is
+        # kept as why: the writer writes such a file again from L3, so the log's walk tells each copy to wait for it
+        # (_apply_unconfirmed_prefixes, decision 29) and never recovers the table; the list did, sending a copy to the
+        # writer's full for a file that comes back. It is told to the copy at its place below, as the walk tells it
+        reaches: dict[str, DeltaKeys | str] = {}
+        for record in named:
+            assert record.file is not None  # noqa: S101 -- refused above
+            reach = (
+                "file_missing"
+                if record.file in missing
+                else await self._reach_of(table_name, record.token, record.file)
+            )
+            if isinstance(reach, str):
+                if not record.confirmed and record.owed is None:
+                    reaches[record.token] = reach
+                    continue
+                if record.owed is not None:
+                    # WHY (2026-12-05): an owed file on the volume at the check and gone at its read, or there and
+                    # unreadable, is not written yet as far as anyone can tell: the log's walk waits on it
+                    # (_owed_written reads either as not written, OWED_FILE_WAIT) and its owner writes it, marked
+                    # confirmed. The list refused it as a recovery from the writer's full; it now waits as the walk
+                    # does, with nothing applied, as an owed file missing at the check does
+                    return self._from_list_refused(table_name, OWED_FILE_WAIT, blocks)
+                return self._from_list_refused(table_name, reach, blocks)
+            if record.whole_table and record.reset and {} not in reach.prefixes:
+                return self._from_list_refused(table_name, "reset_names_no_clear", blocks)
+            if record.whole_table and not record.reset and not reach.prefixes:
+                return self._from_list_refused(table_name, "whole_table_clears_nothing", blocks)
+            reaches[record.token] = reach
+        applied: list[tuple[str, str, bool]] = []
+        hole: tuple[str, str] | None = None
+        reached: str | None = None
+        for record in records:
+            if marks.heard_in_full(table_name, record.token):
+                reached = record.token
+                continue
+            if record.cleanup or record.superseded:
+                # as the walk: cleanup's own commit moves no key a reader sees; a superseded intent is applied by the
+                # later record naming its file
+                marks.applied(table_name, record.token)
+                reached = record.token
+                _epochs_applied().labels(table=table_name).inc()
+                continue
+            assert record.file is not None  # noqa: S101 -- refused above
+            reach = reaches[record.token]
+            prefixes = [] if isinstance(reach, str) else [dict(prefix) for prefix in reach.prefixes]
+            if isinstance(reach, str) or (not record.confirmed and record.owed is None and not reach.confirmed):
+                # a failed load request's file, not yet written again from L3 (missing or unreadable, or reading
+                # unconfirmed): the copy waits for it, as the walk tells it (_apply_unconfirmed_prefixes), with the
+                # prefixes the file clears when it reads (none known when it does not: the wait holds every state)
+                _unconfirmed_files_waited().labels(table=table_name).inc()
+                why = reach if isinstance(reach, str) else UNCONFIRMED_FILE_WAIT
+                if not await self._wanted(table_name, record.token, record.file, why, prefixes=prefixes):
+                    hole = (record.token, UNCONFIRMED_FILE_WAIT)
+                    break
+            elif record.owed is not None and not reach.confirmed:
+                # a reset whose file its owner still owes: nothing past it is applied (as the walk, OWED_FILE_WAIT)
+                hole = (record.token, OWED_FILE_WAIT)
+                break
+            else:
+                self._tell_read_from(table_name, record.file, record.token)
+                if record.reset:
+                    # through the one sanctioned whole-table apply (apply_epoch_change), as the log's own reset record
+                    # is: the table dropped with the clear its file says, then the file's keys. WHY (2026-12-05): its
+                    # file's keys handed in as read above, where they were checked to say the clear, so the file is
+                    # read once, never again between that check and the drop
+                    await self.apply_epoch_change(
+                        EpochChange(
+                            table=table_name,
+                            token=record.token,
+                            whole_table=True,
+                            reason=RESET_REASON,
+                            delta_file=record.file,
+                        ),
+                        reset_file=reach,
+                    )
+                else:
+                    if prefixes:
+                        await self._drop_reach(
+                            table_name,
+                            prefixes,
+                            reason=f"epoch {record.token} loaded or cleared key prefixes, applied from the durable list",
+                            cleared=(prefixes, record.token),
+                        )
+                    await self._tell_keys(table_name, record.token, reach)
+                applied.append((record.token, record.file, reach.keys_only))
+            marks.applied(table_name, record.token)
+            reached = record.token
+            _epochs_applied().labels(table=table_name).inc()
+            # a turn a record, as the walk
+            await asyncio.sleep(0)
+        log.info(
+            "a table whose mark the epoch log aged past caught up from its durable list of delta files",
+            extra={
+                "extra_data": {
+                    "table": table_name,
+                    "mark": mark,
+                    "through": through,
+                    "records": len(records),
+                    "files": len(applied),
+                    "blocks": blocks,
+                    "stopped": hole,
+                }
+            },
+        )
+        if hole is not None:
+            if reached is not None:
+                marks.advance_to(table_name, reached)
+                self._tell_caught_up(table_name)
+            self._fall_behind(
+                table_name,
+                reason=hole[1],
+                detail={"epoch": hole[0], "read": token, "recorded": marks.recorded(table_name)},
+            )
+            return ListCatchUp(files=tuple(applied), reason=hole[1], position_blocks=blocks[0], range_blocks=blocks[1])
+        marks.advance_to(table_name, through)
+        self._tell_caught_up(table_name)
+        if walk is not None:
+            await self._apply_walk(table_name, token, walk, GenerationVerdict.MISSED)
+        else:
+            self._caught_up(table_name)
+        return ListCatchUp(
+            files=tuple(applied),
+            reason=self._behind.get(table_name),
+            position_blocks=blocks[0],
+            range_blocks=blocks[1],
+        )
+
+    def _from_list_refused(self, table_name: str, why: str, blocks: tuple[int, int]) -> ListCatchUp:
+        """the list's answer when it cannot catch the table up, with nothing applied: a wait (:data:`_LIST_WAITS`), or a
+        recovery (every other reason). The table stays behind as it was (``aged_out``), so the copy's recovery is the
+        one it always took; the list's reason is said here.
+
+        :param table_name: the table
+        :ptype table_name: str
+        :param why: the list's or the log's typed reason
+        :ptype why: str
+        :param blocks: the list blocks the position lookup and the range read opened before it was answered
+        :ptype blocks: tuple[int, int]
+        :return: the answer
+        :rtype: ListCatchUp
+        """
+        wait = why in _LIST_WAITS
+        log.warning(
+            "a table whose mark the epoch log aged past cannot catch up from its durable list: "
+            + (
+                "it waits, and the next pass reads the list again" if wait else "it is recovered from the writer's full"
+            ),
+            extra={"extra_data": {"table": table_name, "why": why, "blocks": blocks}},
+        )
+        return ListCatchUp(reason=why, recover=not wait, position_blocks=blocks[0], range_blocks=blocks[1])
+
+    async def _reach_of(self, table_name: str, token: str, file: str) -> DeltaKeys | str:
+        """what ``file`` reaches, read off the volume: :meth:`_file_reach` for a record the list names, which carries no
+        :class:`EpochChange`.
+
+        :param table_name: the table
+        :ptype table_name: str
+        :param token: the record's epoch, for the log
+        :ptype token: str
+        :param file: the file
+        :ptype file: str
+        :return: the reach, or ``file_missing`` / ``file_unreadable``
+        :rtype: DeltaKeys | str
+        :raises OSError: when the volume itself fails the read
+        """
+        return await self._file_reach(EpochChange(table=table_name, token=token, keys_unknown=True, delta_file=file))
+
+    def _tell_read_from(self, table_name: str, file: str, token: str) -> None:
+        """:meth:`_tell_file_read` for a record the list names.
+
+        :param table_name: the table
+        :ptype table_name: str
+        :param file: the file
+        :ptype file: str
+        :param token: the epoch
+        :ptype token: str
+        :return: nothing
+        :rtype: None
+        """
+        for registration in self._derived_caches.get(table_name, ()):
+            if registration.on_file_read is not None:
+                registration.on_file_read(file, token)
+
+    async def _wanted(
+        self,
+        table_name: str,
+        token: str,
+        file: str,
+        why: str,
+        *,
+        prefixes: Sequence[Mapping[str, str]] = (),
+    ) -> bool:
+        """:meth:`_file_wanted` for a record the list names: each copy waiting for files is told the file cannot be
+        applied yet, with the prefixes its file clears (none known for a file that cannot be read). Only a failed load
+        request's file is told so, never a commit too big to list: ``keys_unknown`` is always False. WHY (2026-12-05):
+        a listed file found gone part way through the apply was told here as keys-unknown; every file is now read
+        before anything is applied, so that case is refused first and the argument was removed
+
+        :return: whether it was told (False: no derived cache waits for files)
+        :rtype: bool
+        """
+        derived = tuple(self._derived_caches.get(table_name, ()))
+        waiting = [registration for registration in derived if registration.on_file_wanted is not None]
+        if not waiting:
+            return False
+        wanted = WantedFile(
+            table=table_name,
+            epoch=token,
+            file=file,
+            why=why,
+            keys_unknown=False,
+            prefixes=tuple(frozen(prefix) for prefix in prefixes),
+        )
+        log.warning(
+            "an epoch's delta file the durable list names cannot be applied yet: each copy of the table waits, reading "
+            "nothing from L3",
+            extra={"extra_data": {"table": table_name, "epoch": token, "file": file, "why": why}},
+        )
+        await self._drop_reach(
+            table_name,
+            list(prefixes),
+            reason=f"epoch {token}'s delta file cannot be applied yet ({why})",
+            wanted=wanted,
+        )
+        return True
+
+    async def apply_epoch_change(self, change: EpochChange, *, reset_file: DeltaKeys | None = None) -> None:
         """apply one epoch's change here, exactly as hearing each of its row broadcasts would.
 
         A record that names the whole table invalidates the table, because that is what its write did.
 
         :param change: the epoch's change record
         :ptype change: EpochChange
+        :param reset_file: for a reset naming its delta file, that file's keys already read off the volume and found to
+            say the clear (a catch-up from the durable list, :meth:`catch_up_from_list`), so it is not read again; None
+            reads it here
+        :ptype reset_file: DeltaKeys | None
         :return: nothing
         :rtype: None
         """
@@ -1359,7 +1767,9 @@ class CollectionRegistry:
                 # a reset is the one whole-table change an operator makes: this process's own caches drop the table
                 # here, through the one drop, whether its record names a file or not. A file saying the clear is read
                 # first, so a cache taking files is told the clear and then the file's keys, never to reload
-                cleared = await self._reset_file_reach(change) if change.delta_file is not None else None
+                cleared = (
+                    await self._reset_file_reach(change, known=reset_file) if change.delta_file is not None else None
+                )
                 self.drop_table(
                     change.table,
                     reason=f"epoch {change.token} reset the table",
@@ -1528,7 +1938,7 @@ class CollectionRegistry:
         )
         return True
 
-    async def _reset_file_reach(self, change: EpochChange) -> DeltaKeys | None:
+    async def _reset_file_reach(self, change: EpochChange, *, known: DeltaKeys | None = None) -> DeltaKeys | None:
         """what a reset's delta file says (a writer from 0.97): the clear, the one empty prefix, then the rows the
         reset's transaction wrote after it. :meth:`apply_epoch_change` drops the table here as for any reset
         (:meth:`drop_table`), telling a derived cache that takes files (``on_file_prefixes``, a copy) the clear in place
@@ -1540,6 +1950,8 @@ class CollectionRegistry:
 
         :param change: a reset's record naming its delta file
         :ptype change: EpochChange
+        :param known: the file's reach, already read; None reads it
+        :ptype known: DeltaKeys | None
         :return: the file's reach; ``None`` when the file cannot be had or does not say the clear, for the reset to be
             applied as one naming no file (the table read again as on a first start): a lost reset file is one of the
             allowed whole reloads, never a wait for a recreate (nothing recreates a clear)
@@ -1547,7 +1959,7 @@ class CollectionRegistry:
         :raises OSError: when the volume itself fails the read (an errno): the pass fails and is tried again
         """
         assert change.delta_file is not None  # noqa: S101 -- the caller's condition
-        reach = await self._file_reach(change)
+        reach = known if known is not None else await self._file_reach(change)
         if isinstance(reach, str) or {} not in reach.prefixes:
             log.warning(
                 "a reset's delta file cannot be had or does not say the clear: the table is read again as on a first "

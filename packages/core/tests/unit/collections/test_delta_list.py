@@ -57,6 +57,7 @@ from threetears.core.collections.delta_list import (  # noqa: E402
     delta_list_entry,
     delta_list_gap,
     delta_list_head_job,
+    delta_list_listed,
     delta_list_position,
     thin_delta_list_job,
 )
@@ -302,6 +303,68 @@ async def test_a_range_the_list_cannot_give_is_a_typed_reason_and_a_wrong_positi
     assert (gap.span.outcome, gap.span.reason) == ("incomplete", "list_gap")
     assert gap.span.first_missing == f"{_INC}:{int(gap_after.rpartition(':')[2]) + 1}"
     past = await _at(log, tmp_path, workers, DeltaListPosition(later[1], 3), later[2])
+    assert [r.token for r in past.span.records] == [later[2]]
+
+
+# --- the list alone, to where it vouches (an aged-out copy's catch-up, owner's ruling 2026-12-04) --------------------
+
+
+def _reach(root: Path, token: str, position: int, table: str = _T) -> None:
+    """the writer's recorded reach, as its list round writes it (``reached.json``)."""
+    path = root / table / "records" / _INC / "reached.json"
+    path.write_text(json.dumps({"format": 1, "reached": token, "position": position}))
+
+
+async def test_the_list_alone_answers_every_record_after_a_position_to_where_it_vouches_and_never_reads_the_log(
+    tmp_path: Path, workers: ProcessWorkers
+) -> None:
+    """Flips if the list-only read (``delta_list_listed``) walks the log, leaves out or reorders a record after the
+    reader's position, or stands the reader anywhere but the list's newest entry, or the writer's recorded reach past
+    it once its position is one the read saw."""
+    log = _Log()
+    tokens = []
+    for n in range(1, 6):
+        tokens.append(log.commit(_T, f"{_T}/v1-a{n}.arrow"))
+        log.commit(_OTHER, f"{_OTHER}/v1-b{n}.arrow")
+    _write(tmp_path, _listed(log))
+    log.age_out()
+    answer = await delta_list_listed(tmp_path, _T, DeltaListPosition(tokens[1], 2), workers=workers)
+    assert answer.span.outcome == "complete"
+    assert [(r.token, r.position, r.file) for r in answer.span.records] == [
+        (tokens[n], n + 1, f"{_T}/v1-a{n + 1}.arrow") for n in range(2, 5)
+    ]
+    assert answer.reached == DeltaListPosition(tokens[4], 5)
+    assert answer.blocks_read == 1
+    _reach(tmp_path, f"{_INC}:{log.seq}", 5)
+    vouched = await delta_list_listed(tmp_path, _T, DeltaListPosition(tokens[1], 2), workers=workers)
+    assert vouched.reached == DeltaListPosition(f"{_INC}:{log.seq}", 5)
+    nothing_past = await delta_list_listed(tmp_path, _T, DeltaListPosition(tokens[4], 5), workers=workers)
+    assert nothing_past.span.records == () and nothing_past.reached == DeltaListPosition(f"{_INC}:{log.seq}", 5)
+    _reach(tmp_path, f"{_INC}:{log.seq + 5}", 9)  # names entries this read cannot see: not trusted
+    unseen = await delta_list_listed(tmp_path, _T, DeltaListPosition(tokens[1], 2), workers=workers)
+    assert unseen.reached == DeltaListPosition(tokens[4], 5)
+    assert log.walks == 0, "the list-only read walked the log"
+
+
+async def test_the_list_alone_answers_its_own_typed_reasons_never_a_partial_range(
+    tmp_path: Path, workers: ProcessWorkers
+) -> None:
+    """Flips if the list-only read answers a table with no list, a position before the list's start, or a range into a
+    gap as complete or as anything but its own reason, or reads past a position the list disagrees with."""
+    log = _Log()
+    tokens = [log.commit(_T, f"{_T}/v1-a{n}.arrow") for n in range(1, 5)]
+    none = await delta_list_listed(tmp_path, _T, DeltaListPosition(tokens[0], 0), workers=workers)
+    assert (none.span.outcome, none.span.reason, none.reached) == ("incomplete", "no_list", None)
+    _write(tmp_path, [delta_list_entry(1, log.records[3]), delta_list_entry(2, log.records[4])], starts_after=tokens[1])
+    before = await delta_list_listed(tmp_path, _T, DeltaListPosition(tokens[0], 0), workers=workers)
+    assert (before.span.outcome, before.span.reason) == ("incomplete", "before_list")
+    with pytest.raises(DeltaListMismatchError):
+        await delta_list_listed(tmp_path, _T, DeltaListPosition(tokens[1], 1), workers=workers)
+    later = [log.commit(_T, f"{_T}/v1-b{n}.arrow") for n in range(3)]
+    _write(tmp_path, [delta_list_gap(3, tokens[3], later[1]), delta_list_entry(4, log.records[7])])
+    gap = await delta_list_listed(tmp_path, _T, DeltaListPosition(tokens[3], 2), workers=workers)
+    assert (gap.span.outcome, gap.span.reason, gap.reached) == ("incomplete", "list_gap", None)
+    past = await delta_list_listed(tmp_path, _T, DeltaListPosition(later[1], 3), workers=workers)
     assert [r.token for r in past.span.records] == [later[2]]
 
 
