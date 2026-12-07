@@ -110,6 +110,8 @@ from threetears.core.collections.volume_fulls import (  # noqa: E402
     publish_full_manifest,
 )
 from threetears.core.collections.registry import WantedFile  # noqa: E402
+from threetears.core.collections.invalidation_rows import invalidation_batches  # noqa: E402
+from threetears.core.testing.kv import FakeNatsClient  # noqa: E402
 from threetears.core.config import DefaultCoreConfig  # noqa: E402
 from packages.core.tests.copy_workers_support import COPY_WORKERS as _WORKERS  # noqa: E402
 from threetears.core.process_workers import ProcessWorkers  # noqa: E402
@@ -377,8 +379,9 @@ def _world(
     fulls: Any = None,
     page_size: int = 50,
     workers: ProcessWorkers | None = None,
+    log: _Log | None = None,
 ) -> tuple[_L3, _Log, _Scopes, DuckDBBackend, CopyFollower]:
-    l3, log, lock = _L3(), _Log(), _Scopes()
+    l3, log, lock = _L3(), _Log() if log is None else log, _Scopes()
     backend = DuckDBBackend()
     _OPENED.append(backend.reset)
     backend.initialize(_metadata())
@@ -2955,3 +2958,174 @@ async def test_the_held_cap_trips_on_keys_heard_in_a_wait_and_never_on_the_backl
     assert _held_gauge() == 600_000 > copy_follower.HELD_WHILE_WAITING_CAP, "keys heard in a wait stopped counting"
     assert [r for r in caplog.records if "past its cap" in r.getMessage()], "the cap's trip was not said"
     assert l3.statements == 0
+
+
+# --- the version on every change held (order B3 of design-copy-applies-finished-loads-under-a-write) -------------------
+
+
+class _ReadCountedLog(_Log):
+    """the log, counting every read of it: each record read by epoch (``change``) and each walk (``changes_after``)."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.change_reads = 0
+        self.walks = 0
+
+    async def change(self, table_name: str, token: str) -> EpochChange | None:
+        self.change_reads += 1
+        return await super().change(table_name, token)
+
+    async def changes_after(self, table_name: str, after: str, upto: str) -> EpochWalk:
+        self.walks += 1
+        return await super().changes_after(table_name, after, upto)
+
+
+def _counted_world(
+    registry: CollectionRegistry | None = None,
+) -> tuple[tuple[_L3, _Log, _Scopes, DuckDBBackend, CopyFollower], _ReadCountedLog]:
+    """:func:`_world`, its log counting its reads; and that log."""
+    log = _ReadCountedLog()
+    return _world(registry=registry, log=log), log
+
+
+def _write(version: int, label: str) -> str:
+    """a write id naming its write's version, as a writer of decision 53 names its file."""
+    return delta_files.versioned_write_id(version, f"b3{label}")
+
+
+def _pass_pending(caplog: pytest.LogCaptureFixture) -> dict[str, Any]:
+    """the table's entry of what the last pass line says is left pending."""
+    lines = [record for record in caplog.records if isinstance(getattr(record, "extra_data", None), dict)]
+    pending = [record.extra_data["pending"] for record in lines if "pending" in record.extra_data]  # type: ignore[attr-defined]
+    assert pending, "no pass said what it left pending"
+    return dict(pending[-1].get(_TABLE, {}))
+
+
+async def _pass_beside(
+    world: tuple[_L3, _Log, _Scopes, DuckDBBackend, CopyFollower],
+    volume: Path,
+    caplog: pytest.LogCaptureFixture,
+    version: int,
+) -> dict[str, Any]:
+    """a commit of IL, a state no write holds, and the passes that apply it beside what is held: the pass line says
+    what is left pending (a pass that applies nothing says nothing of it)."""
+    l3, log, _lock, _backend, follower = world
+    il = _save(volume, _write(version, "il"), ("rows", [_row("IL", 3, 90, None, _LATER)], ["state", "geo_id", "votes"]))
+    l3.update(("IL", 3), votes=90)
+    log.commit([("IL", 3)], delta_file=il)
+    caplog.clear()
+    with caplog.at_level(logging.DEBUG, logger=copy_follower.__name__):
+        await follower.catch_up()
+        await follower.catch_up()
+    return _pass_pending(caplog)
+
+
+async def test_each_change_held_carries_its_writes_version_with_no_extra_read_of_the_log(
+    _volume: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    """Flips if a change a copy holds by file name does not carry the write version its file's name names (order B3:
+    a pass judges a held change finished by it), or if knowing it costs a read of the log: three commits under a write
+    holding their state are held, the pass says the versions they hold (oldest and newest) and none without one, and
+    the log is read exactly as often as for the same commits with files of the older name (no version), with no record
+    read by epoch while the write holds them. Once the write ends they apply as before, with no L3 statement."""
+    counts: dict[str, tuple[int, int]] = {}
+    for kind in ("versioned", "older"):
+        world, log = _counted_world()
+        l3, _, lock, backend, follower = world
+        await _warmed(world)
+        lock.held = frozenset({"state:VA"})
+        log.change_reads, log.walks = 0, 0
+        for at, version in enumerate((41, 43, 47)):
+            write = _write(version, f"{kind}{at}") if kind == "versioned" else f"{kind}{at}"
+            file = _save(
+                _volume, write, ("rows", [_row("VA", at, 100 + at, None, _LATER)], ["state", "geo_id", "votes"])
+            )
+            l3.update(("VA", at), votes=100 + at)
+            log.commit([("VA", at)], delta_file=file)
+            await follower.catch_up()
+        pending = await _pass_beside(world, _volume, caplog, 49)
+        counts[kind] = (log.change_reads, log.walks)
+        assert follower.status().held_files == {_TABLE: 3}
+        if kind == "versioned":
+            assert pending.get("file_versions") == [41, 47], f"the changes held lost their versions: {pending}"
+            assert "files_no_version" not in pending
+        else:
+            assert "file_versions" not in pending, "a file of the older name was given a version"
+            assert pending.get("files_no_version") == 3
+        lock.held = None
+        lock.commit("state:VA")
+        await _until_current(follower)
+        assert await _same_now(backend, l3)
+        assert l3.statements == 0
+    # the same reads as the files of the older name, which the code before order B3 reads alike (6, 4): no read for a
+    # version, none of a change the write holds
+    assert counts["versioned"] == counts["older"] == (6, 4), f"knowing the versions read the log more: {counts}"
+
+
+async def test_an_older_writers_record_naming_no_file_is_held_with_no_version_and_still_applies(
+    _volume: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    """Flips if a record naming no file (a writer before delta files, mid-roll) is given a version, made up from
+    anything (its epoch, a read), or stops applying: held under the write with no version, said so by the pass, and
+    applied once the write ends, the copy then equal to L3."""
+    world = _world()
+    l3, log, lock, backend, follower = world
+    await _warmed(world)
+    lock.held = frozenset({"state:VA"})
+    l3.update(("VA", 1), votes=77)
+    log.commit([("VA", 1)])
+    await follower.catch_up()
+    pending = await _pass_beside(world, _volume, caplog, 81)
+    assert follower.status().held_files == {_TABLE: 1}
+    assert pending.get("files_no_version") == 1 and "file_versions" not in pending
+    lock.held = None
+    lock.commit("state:VA")
+    await _until_current(follower)
+    assert await _same_now(backend, l3)
+
+
+async def test_a_change_heard_by_broadcast_learns_its_version_from_the_record_its_take_reads(
+    _volume: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    """Flips if a change heard with no file named (a peer's broadcast: the registry reads no record for it) never
+    carries its version, or learns it by a read of its own: the pass that reads its record to take it (option A's one
+    read) keeps the version on what it leaves held. Its keys name VA and IL; a write holds VA: IL is taken, VA stays
+    held, with the version its record's file names, and the log is read no more than before (the walk's read and the
+    take's)."""
+    bus = FakeNatsClient()
+    registry = CollectionRegistry()
+    world, log = _counted_world(registry)
+    l3, _, lock, backend, follower = world
+    await _warmed(world)
+    await registry.start_invalidation_listener(bus)
+    try:
+        lock.held = frozenset({"state:VA"})
+        rows = [_row("VA", 2, 52, None, _LATER), _row("IL", 2, 62, None, _LATER)]
+        file = _save(_volume, _write(52, "bc"), ("rows", rows, ["state", "geo_id", "votes"]))
+        l3.update(("VA", 2), votes=52)
+        l3.update(("IL", 2), votes=62)
+        token = log.commit([("VA", 2), ("IL", 2)], delta_file=file)
+        sender = CollectionRegistry()
+        await sender.publish_invalidations(
+            bus, _TABLE, invalidation_batches([("VA", "2"), ("IL", "2")]), generation=token, bump_rows=2
+        )
+        log.change_reads = 0
+        caplog.clear()
+        with caplog.at_level(logging.DEBUG, logger=copy_follower.__name__):
+            await follower.catch_up()
+            await follower.catch_up()
+        pending = _pass_pending(caplog)
+        assert follower.status().held_files == {_TABLE: 1}
+        assert pending.get("file_versions") == [52, 52], f"the change left held did not learn its version: {pending}"
+        # the registry's walk reads the record once (the broadcast told its keys), the take once: no read of its own
+        assert log.change_reads == 2, f"the version was read apart from the take's one read: {log.change_reads}"
+        with backend.read_snapshot() as cursor:
+            assert cursor.execute(
+                f"SELECT votes FROM {_TABLE} WHERE state = 'IL' AND geo_id = 2"  # noqa: S608
+            ).fetchone() == (62,)
+        lock.held = None
+        lock.commit("state:VA")
+        await _until_current(follower)
+        assert await _same_now(backend, l3)
+    finally:
+        await registry.stop_invalidation_listener()
