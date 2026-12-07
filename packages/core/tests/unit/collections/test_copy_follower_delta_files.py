@@ -1670,7 +1670,7 @@ async def test_a_load_from_files_hands_each_committed_request_its_file_and_gener
     manifest = current_full_manifest(_volume)
     assert manifest is not None
     (part,) = [part for part in manifest.tables[_TABLE].parts if part.scope == "state:VA"]
-    folded = read_volume_file(_volume / part.file)
+    folded = read_volume_file(_volume / part.whole_file)
     assert sorted(folded.column("geo_id").to_pylist()) == [100, 101, 102]
 
 
@@ -2169,7 +2169,7 @@ async def test_a_fold_told_a_confirmed_file_holds_its_rows(_volume: Path) -> Non
     manifest = current_full_manifest(_volume)
     assert manifest is not None
     (part,) = [part for part in manifest.tables[_TABLE].parts if part.scope == "state:VA"]
-    assert sorted(read_volume_file(_volume / part.file).column("geo_id").to_pylist()) == [99, 100]
+    assert sorted(read_volume_file(_volume / part.whole_file).column("geo_id").to_pylist()) == [99, 100]
 
 
 # --- a load's intent record, written before its first commit (Pace's ruling of 2026-11-23) ------------------------------

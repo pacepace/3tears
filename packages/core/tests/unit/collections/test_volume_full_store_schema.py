@@ -271,7 +271,7 @@ def test_the_folds_file_and_fingerprint_stay_the_folds_columns(tmp_path: Path) -
     rows = _snapshots("TX")
     stored = _written(tmp_path, "TX", rows)
     plain = _written(tmp_path, "TX", rows, None)
-    assert read_volume_file(tmp_path / stored.file).schema.names == _FOLD.names
+    assert read_volume_file(tmp_path / stored.whole_file).schema.names == _FOLD.names
     assert stored.fingerprint == plain.fingerprint
     kinds = tuple((column.name, column.column_type) for column in _L3)
     assert other_columns_parts(FullTable(version="inc:4", parts=(stored,)), kinds) == ()
@@ -283,7 +283,7 @@ def test_an_older_consumer_writes_and_reads_as_before(tmp_path: Path) -> None:
     but the one store-layout file it always wrote."""
     part = _written(tmp_path, "TX", _snapshots("TX"), None)
     assert part.layout == STORE_LAYOUT and not part.pieces
-    assert read_volume_file(tmp_path / part.file).schema.names == _FOLD.names
+    assert read_volume_file(tmp_path / part.whole_file).schema.names == _FOLD.names
     older = _FOLDED.plain()
     assert Folding.of(older[:8]).store is None and Folding.of(older[:8]).stored is None
     assert Folding.of(older).store == STORED_SCHEMA

@@ -306,7 +306,7 @@ def _part(root: Path, table: str, scope: str) -> FullPart | None:
 
 
 def _part_rows(root: Path, part: FullPart) -> list[dict[str, Any]]:
-    rows = read_volume_file(root / part.file)
+    rows = read_volume_file(root / part.whole_file)
     if "_3tears_deleted" in rows.column_names:
         rows = rows.filter(pc.invert(rows.column("_3tears_deleted")))
         rows = rows.drop_columns(["_3tears_deleted", "_3tears_written"])
@@ -329,7 +329,7 @@ async def test_a_state_folds_once_its_deltas_reach_half_its_part_and_not_before(
     )
     part = _part(tmp_path, "votes", "state:TX")
     assert part is not None and part.rows == 5000, "a state with no part folds at its first delta"
-    held = (tmp_path / part.file).stat().st_size
+    held = (tmp_path / part.whole_file).stat().st_size
     since = 0
     waited = 0
     for step in range(40):
@@ -627,7 +627,7 @@ def _full_size(root: Path, table: str = "votes") -> int:
     """the bytes of the current full's parts of ``table``, stat'd by the test."""
     manifest = current_full_manifest(root)
     assert manifest is not None
-    return sum((root / part.file).stat().st_size for part in manifest.tables[table].parts)
+    return sum((root / part.whole_file).stat().st_size for part in manifest.tables[table].parts)
 
 
 def _rounds_timed(outcome: str) -> float:
@@ -670,7 +670,7 @@ async def test_the_unfolded_gauges_rise_with_each_commit_and_fall_to_zero_once_f
     assert _unfolded("files") == 0 and _unfolded("bytes") == 0, "a state with no part folds at once"
     part = _part(tmp_path, "votes", "state:TX")
     assert part is not None
-    held = (tmp_path / part.file).stat().st_size
+    held = (tmp_path / part.whole_file).stat().st_size
     since = 0
     for step in range(40):
         file = writer.save(_votes("TX", range(1000 + step * 8, 1008 + step * 8), 2))
@@ -749,7 +749,7 @@ async def test_a_folded_part_is_written_uncompressed_each_key_once_in_key_order(
     part = _part(tmp_path, "votes", "state:TX")
     assert part is not None and part.version == "inc:3"
     before = pa.total_allocated_bytes()
-    rows = read_volume_file(tmp_path / part.file)
+    rows = read_volume_file(tmp_path / part.whole_file)
     allocated = pa.total_allocated_bytes() - before
     assert rows.column("geo_id").to_pylist() == [0, 1, 3, 4, 5], "each key once, in key order"
     assert (rows.schema.metadata or {}).get(b"threetears.full.ordered") == b'["state", "geo_id"]'
@@ -822,7 +822,7 @@ async def test_a_folded_part_is_written_as_a_copys_store_holds_the_state(
     await writer.commit(_votes("TX", range(1, 4), 10))
     await writer.commit(_votes("TX", range(3, 6), 20))  # two deltas folded: a part file of the fold's own
     part = _part(tmp_path, "votes", "state:TX")
-    assert part is not None and part.file.startswith(".fulls/parts/"), part
+    assert part is not None and part.whole_file.startswith(".fulls/parts/"), part
     assert (part.layout, part.part) == (STORE_LAYOUT, "TX")
     await writer.folds.close()
 
@@ -939,7 +939,7 @@ async def test_a_delta_of_two_states_is_never_named_as_a_part(tmp_path: Path, wo
     await writer.commit([{"state": state, "race": "a", "run": 1, "votes": 1} for state in ("TX", "GA")])
     for state in ("TX", "GA"):
         part = _part(tmp_path, "runs", f"state:{state}")
-        assert part is not None and part.file.startswith(".fulls/parts/runs/") and part.rows == 1
+        assert part is not None and part.whole_file.startswith(".fulls/parts/runs/") and part.rows == 1
     await writer.folds.close()
 
 
@@ -972,15 +972,19 @@ async def test_covered_deltas_and_unnamed_files_are_deleted_and_the_previous_ful
     assert tx2 is not None and tx2.file != tx1.file
     assert not (tmp_path / first).exists(), "a delta the full covers is deleted"
     assert (tmp_path / shared).exists(), "GA still holds it"
-    assert (tmp_path / tx1.file).exists(), "the previous manifest's part is kept"
+    assert (tmp_path / tx1.whole_file).exists(), "the previous manifest's part is kept"
     assert not (tmp_path / orphan).exists(), "this process's orphan is swept"
     assert orphan not in OWN_DELTA_SAVES.orphans, "and forgotten"
     assert (tmp_path / older).exists(), "a file this process never saved is left"
     await writer.commit(_votes("TX", range(3), 4))
     tx3 = _part(tmp_path, "votes", "state:TX")
     assert tx3 is not None
-    assert not (tmp_path / tx1.file).exists(), "a part neither the current nor the previous manifest names goes"
-    assert (tmp_path / tx2.file).exists() and (tmp_path / tx3.file).exists() and (tmp_path / ga.file).exists()
+    assert not (tmp_path / tx1.whole_file).exists(), "a part neither the current nor the previous manifest names goes"
+    assert (
+        (tmp_path / tx2.whole_file).exists()
+        and (tmp_path / tx3.whole_file).exists()
+        and (tmp_path / ga.whole_file).exists()
+    )
     manifests = sorted(p.name for p in (tmp_path / ".fulls" / "manifests").iterdir())
     current = current_full_manifest(tmp_path)
     assert current is not None and current.previous is not None
@@ -1156,7 +1160,7 @@ async def test_a_fold_that_keeps_deletes_no_delta_file_and_still_drops_the_fulls
     assert all((tmp_path / file).exists() for file in writer.files), "every committed delta file is kept"
     assert (tmp_path / shared).exists() and (tmp_path / orphan).exists(), "covered and orphan deltas are kept"
     assert not partial.exists() and orphan not in OWN_DELTA_SAVES.orphans, "the orphan's temporary file is swept"
-    assert not (tmp_path / tx1.file).exists(), "a part neither the current nor the previous manifest names goes"
+    assert not (tmp_path / tx1.whole_file).exists(), "a part neither the current nor the previous manifest names goes"
     current = current_full_manifest(tmp_path)
     assert current is not None and current.previous is not None
     assert sorted(p.name for p in (tmp_path / ".fulls" / "manifests").iterdir()) == sorted(
@@ -1195,7 +1199,7 @@ async def test_a_reset_rebuild_of_a_fold_that_keeps_leaves_every_old_delta_file(
     await writer.commit(_votes("TX", range(3), 3))
     old = current_full_manifest(tmp_path)
     assert old is not None
-    old_parts = {part.file for part in old.tables["votes"].parts}
+    old_parts = {part.whole_file for part in old.tables["votes"].parts}
     l3.tables["votes"] = _votes("NC", range(3), 8)
     generations.tokens["votes"] = f"inc:{len(writer.files)}"
     folds.start_fresh("votes", why="reset")
@@ -1753,7 +1757,7 @@ async def test_a_volume_error_sizing_a_rebuilt_full_keeps_the_rebuild_and_never_
         if path.name == previous.name and not failed:
             current = current_full_manifest(tmp_path)
             assert current is not None and current.name != previous.name, "armed only once the rebuild published"
-            failing.update(tmp_path / part.file for part in current.tables["votes"].parts)
+            failing.update(tmp_path / part.whole_file for part in current.tables["votes"].parts)
         return looked_up(path)
 
     def outage(path: Path, *args: Any, **kwargs: Any) -> os.stat_result:
@@ -1897,7 +1901,7 @@ async def test_a_reset_drops_the_table_s_files_and_rebuilds_it_at_the_writer_s_t
     pending = await writer.commit(_votes("TX", range(3), 3))
     old = current_full_manifest(tmp_path)
     assert old is not None
-    old_parts = {part.file for part in old.tables["votes"].parts}
+    old_parts = {part.whole_file for part in old.tables["votes"].parts}
     old_deltas = [file for file in writer.files if (tmp_path / file).exists()]
     assert pending in old_deltas and pending not in old.files()
     # an operator resets votes and reloads it
@@ -2009,7 +2013,7 @@ async def test_a_restarted_writer_relearns_its_unfolded_deltas_from_the_epoch_lo
     await commit(_votes("GA", range(3), 1))
     part = _part(tmp_path, "votes", "state:TX")
     assert part is not None and part.version == "inc:1"
-    held = (tmp_path / part.file).stat().st_size
+    held = (tmp_path / part.whole_file).stat().st_size
     unfolded = [await commit(_votes("TX", range(1000 + step * 8, 1008 + step * 8), 2)) for step in range(3)]
     since = sum((tmp_path / file).stat().st_size for file in unfolded)
     assert since * 2 < held and _part(tmp_path, "votes", "state:TX") == part, "the deltas were meant to be pending"
@@ -5313,17 +5317,17 @@ async def test_a_fold_keeps_every_file_of_a_full_a_copy_reads_however_many_publi
         await writer.commit(_votes("TX", range(3), votes))
     now = current_full_manifest(tmp_path)
     assert now is not None and now.name != read.name and now.previous != read.name, "the fold published past it"
-    assert (tmp_path / tx1.file).exists(), "a part of a manifest a copy reads was swept under it"
+    assert (tmp_path / tx1.whole_file).exists(), "a part of a manifest a copy reads was swept under it"
     assert (tmp_path / ".fulls" / "manifests" / read.name).exists()
     assert pins.reads >= 4, "the fold read the copies' pins once a round"
 
     pins.refuse("read_failed")
     await writer.commit(_votes("TX", range(3), 7))
-    assert (tmp_path / tx1.file).exists(), "a round whose read of the beats failed deleted a file of the fulls"
+    assert (tmp_path / tx1.whole_file).exists(), "a round whose read of the beats failed deleted a file of the fulls"
 
     pins.set({})
     pins.pinned = ()
     await writer.commit(_votes("TX", range(3), 8))
-    assert not (tmp_path / tx1.file).exists(), "the pin dropped and the next round left its part on the volume"
+    assert not (tmp_path / tx1.whole_file).exists(), "the pin dropped and the next round left its part on the volume"
     assert not (tmp_path / ".fulls" / "manifests" / read.name).exists()
     await writer.folds.close()

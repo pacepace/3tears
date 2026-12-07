@@ -67,7 +67,7 @@ def test_the_sweep_keeps_every_file_a_pinned_manifest_names_and_deletes_them_onc
     it keeps them after the pin drops, if a failed read of the pins (None) lets it delete anything, or if a pin naming
     a path (not a manifest's own name) makes it read outside the manifests."""
     read = _publish(tmp_path, 1, votes=1)
-    tx_read = next(p.file for p in read.tables[_TABLE].parts if p.scope == "state:TX")
+    tx_read = next(p.whole_file for p in read.tables[_TABLE].parts if p.scope == "state:TX")
     for term in (2, 3, 4, 5):
         _publish(tmp_path, term, votes=term)
         _swept(tmp_path, pinned=(read.name,))
