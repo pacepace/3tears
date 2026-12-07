@@ -6,6 +6,23 @@ packages (bumped in lock-step).
 
 ## Unreleased
 
+### core: a file set write says its written files' total bytes and gzip bytes
+
+A caller tallying what a write wrote (the reports' browser files move line) summed `bytes` and `gzip_bytes` over
+`FileSetVersion.written` itself, a Python walk of file records in its serving process, and picked the first view's
+entry out the same way. A write job's JSON answer now carries the totals of its record's `written` (the first view's
+entry included when it holds one), summed once in the worker as the answer is made, and `FileSetVersion` gains
+`written_bytes` and `written_gzip_bytes`, and `first_view`, the version's first view's entry or None. The totals are the
+answer's only: no `versions/<v>.json` or `live.json` changes by a byte. A record or answer without them (read back by
+`record` / `record_at`, or from a worker before this change) still decodes, its totals summed by `decode`; an entry
+written before gzips were stored adds no gzip bytes. Derived from `written`, they are not part of a record's equality.
+
+**Added:** `FileSetVersion.written_bytes`, `FileSetVersion.written_gzip_bytes`, `FileSetVersion.first_view`;
+`file_set_files.WRITTEN_BYTES_KEY`, `file_set_files.WRITTEN_GZIP_BYTES_KEY`, `file_set_files.written_totals`.
+
+**Consumers:** nothing must change. Reports: `browser_files._MoveTally.wrote` takes the record's totals (and its first
+view's entry for a first view's write) in place of summing `written`.
+
 ### core: a file set write says whether it wrote its record or found it already there
 
 When another replica finished exactly the same version between a caller's read of the live record and its own write,

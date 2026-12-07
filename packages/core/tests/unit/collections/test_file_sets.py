@@ -477,6 +477,49 @@ def test_a_caller_that_ignores_the_flag_is_unaffected() -> None:
     assert built == decoded == found
 
 
+async def test_a_write_says_its_written_totals_and_its_first_view(writer: FileSetWriter, root: Path) -> None:
+    """Flips if a write's answer stops saying the total bytes and gzip bytes of the files its record names (a full, a
+    delta, a first view: its version's files and its own), so a caller tallying a write walks ``written`` again; or if
+    the totals reach a stored record or ``live.json``; or if a record read back (no totals in it) decodes other ones;
+    or if the first view's entry is not the one its write added."""
+    spec = _spec("totals")
+    night = _Night(4)
+    full = await writer.write_full(spec, 0, night.tables(), data_time=_at(0))
+    rows, deletes = night.step()
+    delta = await writer.write_version(spec, 1, rows, deletes, data_time=_at(1))
+    first = await writer.write_first(spec, 1, {"view": pa.table({"n": [1, 2]})})
+    for record in (full, delta, first):
+        assert record.written_bytes == sum(int(entry["bytes"]) for entry in record.written) > 0
+        assert record.written_gzip_bytes == sum(int(entry["gzip_bytes"]) for entry in record.written) > 0
+    assert full.first_view is None and delta.first_view is None
+    assert first.first_view is not None and first.first_view["kind"] == "first"
+    assert first.written_bytes == delta.written_bytes + int(first.first_view["bytes"])
+    for name in ("versions/0.json", "versions/1.json", "live.json"):
+        stored = (_files(root, spec) / name).read_bytes()
+        assert b"written_bytes" not in stored and b"written_gzip_bytes" not in stored, name
+    read_back = await writer.record(spec.set_name, spec.cut, 1)
+    assert read_back is not None
+    assert (read_back.written_bytes, read_back.written_gzip_bytes) == (first.written_bytes, first.written_gzip_bytes)
+
+
+def test_a_record_without_its_totals_still_decodes_and_sums_them() -> None:
+    """Flips if a record or answer from before the totals (no ``written_bytes``, an entry with no ``gzip_bytes``)
+    stops loading or decodes totals other than its entries' sums; if an answer's own totals are not the ones taken; or
+    if the totals change a record's equality."""
+    live: dict[str, Any] = {"version": "3", "files": []}
+    written = [
+        {"kind": "d", "from": 3, "to": 3, "name": "d/3-3.arrow", "bytes": 100, "gzip_bytes": 40},
+        {"kind": "full", "from": 0, "to": 3, "name": "full/0-3.arrow", "bytes": 7},
+    ]
+    body = {"version": "3", "previous": "2", "written": written, "live": live}
+    old = FileSetVersion.decode(json.dumps(body))
+    assert (old.written_bytes, old.written_gzip_bytes) == (107, 40)
+    said = FileSetVersion.decode(json.dumps({**body, "written_bytes": 1, "written_gzip_bytes": 2}))
+    assert (said.written_bytes, said.written_gzip_bytes) == (1, 2)
+    assert old == said == FileSetVersion(version=3, previous=2, written=tuple(written), live=live)
+    assert old.first_view is None
+
+
 async def test_nothing_is_deleted_when_a_newer_full_lands(writer: FileSetWriter, root: Path) -> None:
     """every file any version wrote is still there after newer fulls; the live chain names the newest full and only
     what follows it; each older version's record still names the files it wrote."""

@@ -151,6 +151,8 @@ __all__ = [
     "DATA_TIME_KEY",
     "DELETED_COLUMN",
     "FILE_SET_KINDS",
+    "WRITTEN_BYTES_KEY",
+    "WRITTEN_GZIP_BYTES_KEY",
     "FileSetPositions",
     "LentRows",
     "MergeKind",
@@ -167,6 +169,7 @@ __all__ = [
     "write_file_set_first_job",
     "write_file_set_full_job",
     "write_file_set_version_job",
+    "written_totals",
 ]
 
 log = get_logger(__name__)
@@ -183,6 +186,13 @@ DATA_TIME_KEY: Final = "data_time"
 #: It describes the call, not the record: added to the answer only (:func:`_answer`), never to a stored record or
 #: ``live.json``, whose bytes are the same either way.
 ALREADY_EXISTED_KEY: Final = "already_existed"
+#: the keys a write job's answer carries the total ``bytes`` and total ``gzip_bytes`` of its record's ``written``
+#: under (:func:`written_totals`), summed once in the worker as the answer is made. Why (2026-12-06): a caller tallying
+#: what a write wrote summed the entries' sizes itself, a Python walk of file records in the serving process. Like
+#: :data:`ALREADY_EXISTED_KEY` they are the answer's only, never in a stored record or ``live.json``; an answer or
+#: record without them (one read back, or a worker from before them) is summed when decoded.
+WRITTEN_BYTES_KEY: Final = "written_bytes"
+WRITTEN_GZIP_BYTES_KEY: Final = "written_gzip_bytes"
 #: the key a file's entry, a version's record and its live chain carry the source positions the file (or version)
 #: starts from under: source name -> the caller's opaque position (:class:`FileSetPositions`); a delta's and a
 #: bundle's only, never a full's or a first view's; absent when the caller gave none or wrote before positions were
@@ -986,7 +996,25 @@ def _answer(directory: Path, record: Mapping[str, Any], *, existed: bool) -> str
     answered = _with_first(directory, record)
     if existed:
         answered[ALREADY_EXISTED_KEY] = True
+    answered.update(written_totals(answered["written"]))
     return json.dumps(answered, sort_keys=True)
+
+
+def written_totals(written: Sequence[Mapping[str, Any]]) -> dict[str, int]:
+    """the total ``bytes`` and ``gzip_bytes`` of a record's ``written`` entries, under :data:`WRITTEN_BYTES_KEY` and
+    :data:`WRITTEN_GZIP_BYTES_KEY`: a write job's answer carries them (:func:`_answer`), and a record decoded without
+    them is summed with this. An entry written before gzips were stored has no ``gzip_bytes`` and adds none.
+
+    :param written: the record's ``written`` entries, each ``{kind, from, to, name, bytes, gzip_bytes}``
+    :ptype written: Sequence[Mapping[str, Any]]
+    :return: ``{written_bytes, written_gzip_bytes}``
+    :rtype: dict[str, int]
+    """
+    total = gzipped = 0
+    for entry in written:
+        total += int(entry["bytes"])
+        gzipped += int(entry.get("gzip_bytes", 0))
+    return {WRITTEN_BYTES_KEY: total, WRITTEN_GZIP_BYTES_KEY: gzipped}
 
 
 def _finish(directory: Path, record: dict[str, Any]) -> str:
