@@ -217,8 +217,13 @@ _MANIFESTS: Final = "manifests"
 _PARTS: Final = "parts"
 #: a manifest's name: its term and sequence, zero-padded so a listing reads in order
 _MANIFEST_NAME: Final = re.compile(r"^full-(\d{20})-(\d{20})\.json$")
-#: the manifest's format; one of another is refused
+#: the manifest's format when it names no :data:`PIECES_2_LAYOUT` part: such a manifest encodes byte for byte as before
+#: format 2 existed, so an older reader takes it as it always did
 _FORMAT: Final = 1
+#: the manifest's format when it names a :data:`PIECES_2_LAYOUT` part, and only then. Why (design "a full is the previous
+#: full plus what was added", section E): a pieces-2 part has no whole file, so a reader of format 1 alone (0.96.5,
+#: 0.96.6) would misread it; it refuses this number instead. Every other number is refused
+_FORMAT_PIECES: Final = 2
 #: a part's suffix: the delta files' own, so a delta named as a part reads the same way
 _SUFFIX: Final = ".arrow"
 #: the suffix of a file being written, before its rename; never a name a manifest holds
@@ -241,6 +246,11 @@ STORE_LAYOUT: Final = "store-1"
 #: columns, NUMERIC as text, the copy's computed columns missing), so a copy adopted none of it (reports wiring test:
 #: ``parts_adopted`` 0 for every table). The file stays the fold's: the fold, its fingerprint and older copies read it
 PIECES_LAYOUT: Final = "pieces-1"
+#: a part's layout when it has no whole file (:attr:`FullPart.file` None): each of its pieces names a store file and a
+#: side file beside it (:attr:`FullPiece.side`, the fold's columns of the same rows), with their bytes, fingerprint and
+#: newest run time, so a fold rewrites only the pieces a change touches and reads no ``stat``. Its rows and fingerprint
+#: are the sums over its pieces (:func:`fingerprint_sum`). Written only in a manifest of :data:`_FORMAT_PIECES`
+PIECES_2_LAYOUT: Final = "pieces-2"
 #: a part's schema metadata: its table, its state and the version it is current to
 _TABLE_METADATA: Final = b"threetears.full.table"
 _SCOPE_METADATA: Final = b"threetears.full.scope"
@@ -555,6 +565,13 @@ class FullPiece:
     :ivar last: its highest run; None for a state's whole part
     :ivar newest: whether it holds some group's newest row (``copy_parts.newest_runs``): a start loads these before
         it serves (``VolumeFulls.part_plan``), the rest as its back fill. A state's whole part always
+    :ivar side: a :data:`PIECES_2_LAYOUT` part's piece only: the side file, relative to the root, holding the fold's
+        columns of the same rows (bookkeeping columns included, NUMERIC as text), uncompressed, in key order; None for
+        an older piece. The fields below are set exactly when this is
+    :ivar bytes: the store file's bytes
+    :ivar side_bytes: the side file's bytes
+    :ivar fingerprint: :func:`rows_fingerprint` of the side file's rows
+    :ivar at: the newest run time in the piece, in seconds since the epoch
     """
 
     file: str
@@ -563,6 +580,20 @@ class FullPiece:
     first: int | None
     last: int | None
     newest: bool
+    side: str | None = None
+    bytes: int | None = None
+    side_bytes: int | None = None
+    fingerprint: str | None = None
+    at: float | None = None
+
+    def __post_init__(self) -> None:
+        """refuse a piece with only some of the side fields: a pieces-2 piece names them all, an older one none.
+
+        :raises ValueError: when some but not all are set
+        """
+        sides = (self.side, self.bytes, self.side_bytes, self.fingerprint, self.at)
+        if any(value is not None for value in sides) and any(value is None for value in sides):
+            raise ValueError(f"piece {self.part!r} names only some of its side, bytes, side_bytes, fingerprint and at")
 
     @property
     def tier(self) -> bool:
@@ -582,6 +613,10 @@ class FullPiece:
         body: dict[str, Any] = {"file": self.file, "part": self.part, "rows": self.rows, "newest": self.newest}
         if self.tier:
             body["first"], body["last"] = self.first, self.last
+        if self.side is not None:
+            # an older piece writes none of these, so a manifest of format 1 encodes as it always did
+            body["side"], body["bytes"], body["side_bytes"] = self.side, self.bytes, self.side_bytes
+            body["fingerprint"], body["at"] = self.fingerprint, self.at
         return body
 
     @classmethod
@@ -593,6 +628,7 @@ class FullPiece:
         :return: the piece
         :rtype: FullPiece
         """
+        side = body.get("side")
         return cls(
             file=_relative_file(str(body["file"])),
             part=str(body["part"]),
@@ -600,6 +636,11 @@ class FullPiece:
             first=None if body.get("first") is None else int(body["first"]),
             last=None if body.get("last") is None else int(body["last"]),
             newest=bool(body["newest"]),
+            side=None if side is None else _relative_file(str(side)),
+            bytes=None if side is None else int(body["bytes"]),
+            side_bytes=None if side is None else int(body["side_bytes"]),
+            fingerprint=None if side is None else str(body["fingerprint"]),
+            at=None if side is None else float(body["at"]),
         )
 
 
@@ -609,7 +650,8 @@ class FullPart:
 
     :ivar scope: the state, as the writer's seqlock names it (``state:TX``); None for a table with no scope
     :ivar file: the file, relative to the delta files' root: a part's own (``.fulls/parts/<table>/<id>.arrow``) or a
-        delta file named as the part (``<table>/<write>.arrow``)
+        delta file named as the part (``<table>/<write>.arrow``); None for a :data:`PIECES_2_LAYOUT` part, which has
+        no whole file (its pieces' side files hold the fold's rows instead: :meth:`fold_files`)
     :ivar version: the table's generation token the part is current to: deltas of this version or older are in it
     :ivar rows: the rows it holds (a delta named as a part: its rows written, delete markers not counted)
     :ivar fingerprint: :func:`rows_fingerprint` of its rows, the table's columns (decision 32); None for a part an
@@ -624,17 +666,145 @@ class FullPart:
     :ivar pieces: a per-run state's rows again, cut by contiguous run range into files a copy's store holds as its
         tiers, highest range first (:class:`FullPiece`); empty for none. Beside :attr:`file`, never instead of it:
         an older copy and the writer's own fold read the state's one file (expand first), a copy that knows pieces
-        takes them as its parts as they are
+        takes them as its parts as they are. A :data:`PIECES_2_LAYOUT` part's pieces are its rows, each with its side
+        file; its :attr:`rows` and :attr:`fingerprint` are their sums (:meth:`of_pieces`)
+    :ivar keep: a :data:`PIECES_2_LAYOUT` part's keep index file, relative to the root; None when the table's keep rule
+        keeps every row, and for every other layout
+    :ivar newest_index: a :data:`PIECES_2_LAYOUT` part's newest-index file, relative to the root; None for every other
+        layout
     """
 
     scope: str | None
-    file: str
+    file: str | None
     version: str
     rows: int
     fingerprint: str | None = None
     layout: str | None = None
     part: str | None = None
     pieces: tuple[FullPiece, ...] = ()
+    keep: str | None = None
+    newest_index: str | None = None
+
+    def __post_init__(self) -> None:
+        """refuse a part whose form does not hold: a :data:`PIECES_2_LAYOUT` part has no whole file, a named part, at
+        least one piece, every piece with its side file, and its rows and fingerprint the sums over its pieces; every
+        other part has its whole file and no keep or newest index.
+
+        :raises ValueError: when the form does not hold
+        """
+        if self.layout != PIECES_2_LAYOUT:
+            if self.file is None or self.keep is not None or self.newest_index is not None:
+                raise ValueError(f"part {self.scope!r} of layout {self.layout!r} needs its file and names no index")
+            return
+        if self.file is not None or self.part is None or not self.pieces:
+            raise ValueError(f"part {self.scope!r} of layout {PIECES_2_LAYOUT} needs no file, a part and its pieces")
+        if any(piece.side is None for piece in self.pieces):
+            raise ValueError(f"part {self.scope!r} of layout {PIECES_2_LAYOUT} has a piece with no side file")
+        rows = sum(piece.rows for piece in self.pieces)
+        fingerprint = fingerprint_sum([str(piece.fingerprint) for piece in self.pieces])
+        if self.rows != rows or self.fingerprint != fingerprint:
+            raise ValueError(
+                f"part {self.scope!r} holds {self.rows} rows, fingerprint {self.fingerprint!r}; its pieces sum to "
+                f"{rows}, {fingerprint!r}"
+            )
+
+    @classmethod
+    def of_pieces(
+        cls,
+        *,
+        scope: str | None,
+        version: str,
+        part: str,
+        pieces: Sequence[FullPiece],
+        keep: str | None = None,
+        newest_index: str | None = None,
+    ) -> FullPart:
+        """a :data:`PIECES_2_LAYOUT` part of ``pieces``, its rows and fingerprint their sums.
+
+        :param scope: the state
+        :ptype scope: str | None
+        :param version: the generation token it is current to
+        :ptype version: str
+        :param part: the copy's part it is
+        :ptype part: str
+        :param pieces: its pieces, each with its side file, highest run range first
+        :ptype pieces: Sequence[FullPiece]
+        :param keep: its keep index file; None when the keep rule keeps every row
+        :ptype keep: str | None
+        :param newest_index: its newest-index file
+        :ptype newest_index: str | None
+        :return: the part
+        :rtype: FullPart
+        :raises ValueError: when a piece has no side file or two pieces' fingerprints are of other columns
+        """
+        return cls(
+            scope=scope,
+            file=None,
+            version=version,
+            rows=sum(piece.rows for piece in pieces),
+            fingerprint=fingerprint_sum([str(piece.fingerprint) for piece in pieces]),
+            layout=PIECES_2_LAYOUT,
+            part=part,
+            pieces=tuple(pieces),
+            keep=keep,
+            newest_index=newest_index,
+        )
+
+    @property
+    def whole_file(self) -> str:
+        """the part's whole file, for a reader of the old form only (:data:`PIECES_2_LAYOUT` has none).
+
+        :return: the file, relative to the root
+        :rtype: str
+        :raises ValueError: for a :data:`PIECES_2_LAYOUT` part
+        """
+        if self.file is None:
+            raise ValueError(f"part {self.scope!r} of layout {self.layout!r} has no whole file")
+        return self.file
+
+    def fold_files(self) -> tuple[str, ...]:
+        """the files holding the part's rows in the fold's columns: the whole file, or each piece's side file.
+
+        :return: the files, relative to the root
+        :rtype: tuple[str, ...]
+        """
+        if self.file is not None:
+            return (self.file,)
+        return tuple(str(piece.side) for piece in self.pieces)
+
+    def fold_bytes(self, root: Path) -> int:
+        """the bytes of the part's rows in the fold's columns: a ``stat`` of the whole file, or the sum of its pieces'
+        side bytes from the manifest, nothing read (the same number the whole file's ``stat`` gave).
+
+        :param root: the delta files' root
+        :ptype root: Path
+        :return: the bytes
+        :rtype: int
+        """
+        if self.file is not None:
+            return (root / self.file).stat().st_size
+        return sum(int(piece.side_bytes or 0) for piece in self.pieces)
+
+    def store_bytes(self, root: Path) -> int:
+        """the bytes of the part as a copy's store holds it: a ``stat`` of the whole file (as a copy sized it before
+        format 2), or the sum of its pieces' store bytes from the manifest, nothing read.
+
+        :param root: the delta files' root
+        :ptype root: Path
+        :return: the bytes
+        :rtype: int
+        """
+        if self.file is not None:
+            return (root / self.file).stat().st_size
+        return sum(int(piece.bytes or 0) for piece in self.pieces)
+
+    def identity(self) -> tuple[tuple[str, ...], str | None]:
+        """what the part is: every file it names and its fingerprint. Two parts of equal identity hold the same rows.
+
+        :return: ``(files, fingerprint)``
+        :rtype: tuple[tuple[str, ...], str | None]
+        """
+        return self.own_files(), self.fingerprint
 
     @property
     def cut_by_run(self) -> bool:
@@ -647,12 +817,16 @@ class FullPart:
         return self.layout in (STORE_LAYOUT, PIECES_LAYOUT) and bool(self.pieces) and all(p.tier for p in self.pieces)
 
     def own_files(self) -> tuple[str, ...]:
-        """every file the part names: its own and its pieces'.
+        """every file the part names: its own, its pieces' and their side files, and its keep and newest indexes.
 
         :return: the files, relative to the root
         :rtype: tuple[str, ...]
         """
-        return (self.file, *(piece.file for piece in self.pieces))
+        if self.file is not None:
+            return (self.file, *(piece.file for piece in self.pieces))
+        sides = tuple(str(piece.side) for piece in self.pieces)
+        indexes = tuple(file for file in (self.keep, self.newest_index) if file is not None)
+        return (*(piece.file for piece in self.pieces), *sides, *indexes)
 
     def encode(self) -> dict[str, Any]:
         """the part as the manifest's JSON holds it.
@@ -660,7 +834,10 @@ class FullPart:
         :return: the body
         :rtype: dict[str, Any]
         """
-        body: dict[str, Any] = {"scope": self.scope, "file": self.file, "version": self.version, "rows": self.rows}
+        body: dict[str, Any] = {"scope": self.scope, "version": self.version, "rows": self.rows}
+        if self.file is not None:
+            # a pieces-2 part has none, and leaves it out
+            body["file"] = self.file
         if self.fingerprint is not None:
             # left out when unknown: a manifest an older reader takes holds only the fields it knows
             body["fingerprint"] = self.fingerprint
@@ -671,6 +848,10 @@ class FullPart:
             body["part"] = self.part
         if self.pieces:
             body["pieces"] = [piece.encode() for piece in self.pieces]
+        if self.keep is not None:
+            body["keep"] = self.keep
+        if self.newest_index is not None:
+            body["newest_index"] = self.newest_index
         return body
 
     @classmethod
@@ -686,6 +867,20 @@ class FullPart:
         fingerprint = body.get("fingerprint")
         layout, part = body.get("layout"), body.get("part")
         known = layout is not None and part is not None
+        keep, newest_index = body.get("keep"), body.get("newest_index")
+        if known and layout == PIECES_2_LAYOUT:
+            return cls(
+                scope=None if scope is None else str(scope),
+                file=None,
+                version=str(body["version"]),
+                rows=int(body["rows"]),
+                fingerprint=None if fingerprint is None else str(fingerprint),
+                layout=PIECES_2_LAYOUT,
+                part=str(part),
+                pieces=tuple(FullPiece.decode(piece) for piece in body.get("pieces", ())),
+                keep=None if keep is None else _relative_file(str(keep)),
+                newest_index=None if newest_index is None else _relative_file(str(newest_index)),
+            )
         return cls(
             scope=None if scope is None else str(scope),
             file=_relative_file(str(body["file"])),
@@ -827,8 +1022,9 @@ class FullManifest:
         :return: the bytes
         :rtype: bytes
         """
+        pieced = any(part.layout == PIECES_2_LAYOUT for entry in self.tables.values() for part in entry.parts)
         body = {
-            "format": _FORMAT,
+            "format": _FORMAT_PIECES if pieced else _FORMAT,
             "term": self.term,
             "seq": self.seq,
             "previous": self.previous,
@@ -840,19 +1036,24 @@ class FullManifest:
     def decode(cls, raw: bytes) -> FullManifest:
         """a manifest read back.
 
-        :raises ValueError: when it is not a manifest of this format
+        :raises ValueError: when it is not a manifest of format 1 or 2, or one of format 1 names a pieces-2 part
         :raises KeyError: when a field is missing
         """
         body = json.loads(raw)
-        if body.get("format") != _FORMAT:
-            raise ValueError(f"a full manifest of format {body.get('format')!r}, not {_FORMAT}")
+        if body.get("format") not in (_FORMAT, _FORMAT_PIECES):
+            raise ValueError(f"a full manifest of format {body.get('format')!r}, not {_FORMAT} or {_FORMAT_PIECES}")
         previous = body.get("previous")
-        return cls(
+        manifest = cls(
             term=int(body["term"]),
             seq=int(body["seq"]),
             previous=None if previous is None else str(previous),
             tables={str(name): FullTable.decode(entry) for name, entry in body["tables"].items()},
         )
+        pieced = any(part.layout == PIECES_2_LAYOUT for entry in manifest.tables.values() for part in entry.parts)
+        if pieced and body["format"] != _FORMAT_PIECES:
+            # an older reader would take this manifest as its own and misread the part with no whole file
+            raise ValueError(f"a full manifest of format {body['format']!r} names a {PIECES_2_LAYOUT} part")
+        return manifest
 
 
 def _manifest_name(term: int, seq: int) -> str:
@@ -1169,7 +1370,7 @@ def read_full_part(root: Path, part: FullPart) -> Any:
     :raises DeltaFileUnreadableError: when the file is damaged (never read as other rows)
     :raises FileNotFoundError: when it is not on the volume
     """
-    rows = read_volume_file(root / part.file)
+    rows = read_volume_file(root / part.whole_file)
     if _DELETED_COLUMN in rows.column_names:
         # a delta named as the part: its rows written, never its delete markers
         rows = rows.filter(pc.invert(rows.column(_DELETED_COLUMN))).drop_columns([_DELETED_COLUMN])
@@ -1909,7 +2110,7 @@ class VolumeFulls:
         """
         if part.cut_by_run:
             return await asyncio.to_thread(self._pieces_plan, part)
-        path = self.root / part.file
+        path = self.root / part.whole_file
         size = (await asyncio.to_thread(path.stat)).st_size
         checked, runs = await part_runs(table, part, path)
         if runs is None:
@@ -2139,7 +2340,7 @@ class VolumeFulls:
         if starts is None:
             part = _as_staged(part)
         if isinstance(backend, _StagesPartFiles):
-            path = self.root / part.file
+            path = self.root / part.whole_file
             try:
                 size = path.stat().st_size  # not on the volume (swept by a newer full): raised here, as a read would
             except FileNotFoundError:
