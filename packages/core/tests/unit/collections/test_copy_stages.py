@@ -988,7 +988,12 @@ async def test_the_record_read_for_a_passs_keys_probes_each_depth_in_each_bucket
     await backend.apply([ChangePage(ROWS, _TABLE, _rows(*(("VA", geo, 1) for geo in range(1_000))))])
     minutes = [29_480_000 + at for at in range(4)]
     filler = [("TX", geo, 2) for geo in range(1_000)]
-    reaching = [[("VA", 1, 2)], [("VA", None, 1)], [(None, None, 0)], [("VA", 9, 2), ("IL", None, 1)]]
+    reaching: list[list[tuple[str | None, int | None, int]]] = [
+        [("VA", 1, 2)],
+        [("VA", None, 1)],
+        [(None, None, 0)],
+        [("VA", 9, 2), ("IL", None, 1)],
+    ]
     for minute, mine in zip(minutes, reaching, strict=True):
         await backend.apply([ChangePage(ROWS, spec.name, _record_entries(shared, minute, [*filler, *mine]))])
     entries, counts = await reads.record_of_keys(spec, keys)

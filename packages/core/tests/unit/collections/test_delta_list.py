@@ -180,7 +180,8 @@ def _listed(log: _Log, table: str = _T) -> list[tuple[Any, ...]]:
 
 
 def _write(root: Path, entries: Sequence[tuple[Any, ...]], starts_after: str = f"{_INC}:0") -> tuple[int, int]:
-    return as_the_pool(append_delta_list_job, str(root), _T, _INC, starts_after, tuple(entries))
+    written: tuple[int, int] = as_the_pool(append_delta_list_job, str(root), _T, _INC, starts_after, tuple(entries))
+    return written
 
 
 def _entries_on_disk(root: Path, table: str = _T) -> list[tuple[Any, ...]]:
