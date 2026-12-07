@@ -33,6 +33,46 @@ table newer (a fold would not move it). Nothing is lost: a left-out ask is one a
 whose wait it does not end asks again. An ask with no bar (the quiet fold's, the quiet pass's, a copy older than
 0.96.6's) folds as before. No timer, no L3 read. Consumers: nothing to do.
 
+### core: a load's intent told after its file's confirm begins no wait
+
+**Fixed:** when the registry applied a load's confirming record before the load's intent record (the writer's own
+apply first, the walk's intent after), the copy follower dropped the confirm's "file read" (no wait stood yet) and then
+waited for a file already confirmed: 15 times in a local replay (run 15, 2026-12-07), once 51.7 s, once into a cap trip.
+Now the copy keeps each such confirmed file, one entry a load, until the intent is heard (no wait begins, nobody asked)
+or the registry's mark passes the confirm's epoch. Consumers: nothing to do.
+
+### core: the held cap counts only what a wait adds, never the backlog before it
+
+**Fixed:** a copy follower's table waiting for a load's file counted toward `HELD_WHILE_WAITING_CAP` every key a pass
+put back for the load's states. An LSF load names every state of its table, so that was the table's whole pending
+backlog, heard before the wait began: in a local replay (run 15, 2026-12-07) all 9 cap trips came 0-22 s into a wait
+with 518k-1.58M counted, while at most 122k keys were heard during any wait, and each sent the table waiting for a full
+it never needed (its files were on the volume). Now the count is only the keys heard since the wait began and still
+held (the keys put back, when fewer); the backlog never counts. The cap (500,000) is unchanged and still trips for a
+wait that adds past it. `copy_follower_held_while_waiting_changes` says the same count. Design: decision 29's
+amendment of 2026-12-07 in `docs/design-pod-delta-files.md`. Consumers: nothing to do.
+
+### core: a table waiting for its full holds the files it hears, never their keys
+
+**Fixed:** once a copy follower's table waited for the writer's full (past its held cap, a reset, a lost or covered
+file), every key batch heard for it was kept in the serving process with no bound and no count, and every state swap
+from the full sent the whole held set to the worker and back. In a local replay (run 15, 2026-12-07) two LSF tables
+waited 9-12 minutes for fulls with 0.85-3.8M keys heard; the serving process's live mmapped blocks went from 4 MiB to
+2,998 MiB and the pod was killed for memory. Now, from the moment a table waits for its full, a change heard is held by
+what names it: its epoch (whose record names its delta file) and the states its keys name, one entry an epoch; the keys
+are let go (states named in the copy's worker past 2,000 keys). When the full lands, each state swaps in as before and
+an epoch the full holds is let go unread; nothing is read then. The rest stay held as files and are taken a pass at a
+time: each pass takes the oldest whole files whose keys sum within `PASS_STAGE_KEYS` (one file at least; a larger file
+alone is staged a slice a pass as any scope past the bound), reads their keys off the volume and judges them against
+the reloaded states in the copy's worker, and applies them by key, oldest first, each once. So the copy holds the file
+entries plus one pass's keys, however long the wait (run 15's table waited 17 minutes while some 3.8M of its rows were
+written). A file that cannot be had is waited for by the existing path (the writer asked to recreate it), it and every
+later file still held; nothing is read from L3 and nothing is read whole. The label still holds every state the held
+changes name. A key heard with no epoch is kept aside and heard once no older change is held by file. The held pile is countable again: `copy_follower_held_while_waiting_changes`
+counts the keys the held files name, and `FollowerStatus` gains `held_files` (files a table holds by name) and
+`held_keys` (keys a table waiting for its full still holds as keys). Design: decision 58 of
+`docs/design-pod-delta-files.md`. Consumers: nothing to do.
+
 ### core: what a job holds over a mapped version goes with the mapping
 
 **Fixed:** a worker moved off a superseded version while idle (the kept-version move, 0.96.x) closed its old mapping,
