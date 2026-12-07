@@ -25,15 +25,17 @@ import pytest
 
 from threetears.core.collections.copy_parts import tier_of, tier_scope
 from threetears.core.collections.full_pieces import (
-    SETTLED_PIECE_BYTES,
-    SMALL_PIECES_MERGE_AT,
-    YOUNG_PIECE_BYTES,
     Piece,
     PiecesPlan,
     plan,
     reach,
 )
-from threetears.core.collections.run_pieces import shapes
+from threetears.core.collections.run_pieces import (
+    SETTLED_PIECE_BYTES,
+    SMALL_PIECES_MERGE_AT,
+    YOUNG_PIECE_BYTES,
+    shapes,
+)
 
 _SCOPE = "TX"
 _ROW_BYTES = 120

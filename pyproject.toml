@@ -778,6 +778,7 @@ module = [
     "packages.core.tests.unit.collections.test_run_pieces",
     "packages.core.tests.unit.collections.test_full_newest",
     "packages.core.tests.unit.collections.test_copy_part_run_list",
+    "packages.core.tests.unit.collections.test_full_pieces_bands",
     "packages.core.tests.unit.shared_arrow.test_shared_arrow_parts_by_name",
     "packages.core.tests.unit.collections.test_volume_full_piece_writer",
     "packages.core.tests.unit.shared_arrow.jobs",

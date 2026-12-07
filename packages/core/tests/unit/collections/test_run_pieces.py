@@ -26,13 +26,11 @@ import numpy as np
 import pyarrow as pa
 import pytest
 
-from threetears.core.collections.full_pieces import (
+from threetears.core.collections.run_pieces import (
     PIECE_ROWS,
     SETTLED_PIECE_BYTES,
     SMALL_PIECES_MERGE_AT,
     YOUNG_PIECE_BYTES,
-)
-from threetears.core.collections.run_pieces import (
     ARRIVAL,
     INDEX_COLUMNS,
     PART_COLUMNS,

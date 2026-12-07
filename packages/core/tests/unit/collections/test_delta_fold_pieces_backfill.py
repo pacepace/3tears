@@ -234,7 +234,7 @@ def _bounded(part: FullPart) -> None:
     for one in shaped:
         if not one["full"]:
             counts[(one["young"], one["band"])] = counts.get((one["young"], one["band"]), 0) + 1
-    bound = full_pieces.SMALL_PIECES_MERGE_AT + 1
+    bound = run_pieces.SMALL_PIECES_MERGE_AT + 1
     assert all(count <= bound for count in counts.values()), counts
     big = sum(1 for one in shaped if one["full"])
     assert len(pieces) <= bound * len(counts) + big

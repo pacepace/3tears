@@ -30,19 +30,21 @@ import pytest
 from threetears.core.collections.copy_follower import START_SEGMENT_ROWS
 from threetears.core.collections.copy_parts import TIER_BYTES, TIER_MERGE_AT, tier_of, tier_part
 from threetears.core.collections.full_pieces import (
-    PIECE_ROWS,
     SETTLED_LEVEL,
-    SETTLED_PIECE_BYTES,
-    SMALL_PIECES_MERGE_AT,
     YOUNG_LEVEL,
-    YOUNG_PIECE_BYTES,
     Piece,
     PiecesPlan,
     Reach,
     plan,
     reach,
 )
-from threetears.core.collections.run_pieces import shapes
+from threetears.core.collections.run_pieces import (
+    PIECE_ROWS,
+    SETTLED_PIECE_BYTES,
+    SMALL_PIECES_MERGE_AT,
+    YOUNG_PIECE_BYTES,
+    shapes,
+)
 from threetears.core.collections.volume_fulls import piece_bytes
 from threetears.core.testing.calibrate import best_cpu_seconds
 from threetears.core.testing.host_factor import HostFactor, limit_for

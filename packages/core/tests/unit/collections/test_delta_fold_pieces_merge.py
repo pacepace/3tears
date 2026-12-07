@@ -415,7 +415,7 @@ def _check(root: Path, model: _Model) -> FullPart:
 
 def _class_cap(level: int) -> int:
     """a merged piece's class cap, by its level (young merges are level 0, settled level 1): the planner's own."""
-    return full_pieces.YOUNG_PIECE_BYTES if level == full_pieces.YOUNG_LEVEL else full_pieces.SETTLED_PIECE_BYTES
+    return run_pieces.YOUNG_PIECE_BYTES if level == full_pieces.YOUNG_LEVEL else run_pieces.SETTLED_PIECE_BYTES
 
 
 def _small_by_band(part: FullPart, young_seconds: float | None) -> dict[tuple[bool, int], int]:
@@ -447,11 +447,11 @@ def _bounded(part: FullPart, young_seconds: float | None) -> None:
     of the band below may add while it waits a fold. The state's pieces are then at most that many a (class, band)
     present, besides its big ones, each of which holds at least half the young cap."""
     counts = _small_by_band(part, young_seconds)
-    bound = full_pieces.SMALL_PIECES_MERGE_AT + 1
+    bound = run_pieces.SMALL_PIECES_MERGE_AT + 1
     names = [(piece.first, piece.last, piece.bytes) for piece in sorted(part.pieces, key=lambda p: p.first or 0)]
     over = {group: count for group, count in counts.items() if count > bound}
     assert not over, f"small pieces by (young, band) over {bound}: {over}: {names}"
-    big_most = part.store_bytes(Path()) // (full_pieces.YOUNG_PIECE_BYTES // 2)
+    big_most = part.store_bytes(Path()) // (run_pieces.YOUNG_PIECE_BYTES // 2)
     assert len(part.pieces) <= bound * len(counts) + big_most, names
 
 
@@ -510,7 +510,7 @@ def test_at_four_small_young_pieces_one_merge_reads_and_writes_only_those(
     _check(tmp_path, model)
     big = sorted(seeded.pieces, key=lambda piece: piece.first or 0)
     assert [(piece.first, piece.last) for piece in big] == [(1, 10), (11, 20), (21, 30)]
-    assert all(int(piece.bytes or 0) >= full_pieces.YOUNG_PIECE_BYTES // 2 for piece in big), "the seed's are big"
+    assert all(int(piece.bytes or 0) >= run_pieces.YOUNG_PIECE_BYTES // 2 for piece in big), "the seed's are big"
     plans = _Plans(monkeypatch)
     for token, run in enumerate((31, 32, 33), start=2):
         model.write(_rows([run]))
@@ -520,7 +520,7 @@ def test_at_four_small_young_pieces_one_merge_reads_and_writes_only_those(
     before = _current(tmp_path)
     small = sorted((piece for piece in before.pieces if (piece.first or 0) > 30), key=lambda piece: piece.first or 0)
     assert [(piece.first, piece.last) for piece in small] == [(31, 31), (32, 32), (33, 33)]
-    assert all(int(piece.bytes or 0) < full_pieces.YOUNG_PIECE_BYTES // 2 for piece in small), "a lone run is small"
+    assert all(int(piece.bytes or 0) < run_pieces.YOUNG_PIECE_BYTES // 2 for piece in small), "a lone run is small"
     volume = _Volume(monkeypatch, tmp_path)
 
     model.write(_rows([34]))
@@ -538,7 +538,7 @@ def test_at_four_small_young_pieces_one_merge_reads_and_writes_only_those(
         "written: the merged piece's two files and the newest index, nothing else"
     )
     assert (merged.first, merged.last, merged.rows) == (31, 34, 4 * len(_RACES))
-    assert int(merged.bytes or 0) <= full_pieces.YOUNG_PIECE_BYTES, "a merge writes at most its class's cap"
+    assert int(merged.bytes or 0) <= run_pieces.YOUNG_PIECE_BYTES, "a merge writes at most its class's cap"
     assert {(piece.file, piece.side, piece.part) for piece in big} <= {
         (piece.file, piece.side, piece.part) for piece in after.pieces
     }, "every big piece keeps its files and name"

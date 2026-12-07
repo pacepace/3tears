@@ -96,13 +96,8 @@ from threetears.core.collections.run_pieces import (
 )
 
 __all__ = [
-    "HELD_COLUMNS",
-    "PIECE_ROWS",
     "SETTLED_LEVEL",
-    "SETTLED_PIECE_BYTES",
-    "SMALL_PIECES_MERGE_AT",
     "YOUNG_LEVEL",
-    "YOUNG_PIECE_BYTES",
     "Piece",
     "PiecesPlan",
     "Reach",
