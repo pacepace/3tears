@@ -12,16 +12,14 @@ from __future__ import annotations
 import random
 from collections.abc import Sequence
 
+import numpy as np
+import pyarrow as pa
+import pyarrow.compute as pc
 import pytest
 
-pa = pytest.importorskip("pyarrow")
-pc = pytest.importorskip("pyarrow.compute")
-
-import numpy as np  # noqa: E402
-
-from threetears.core.arrow_keys import instant_seconds, repeats_a_key, rows_named, rows_not_named  # noqa: E402
-from threetears.core.collections.copy_parts import newest_runs  # noqa: E402
-from threetears.core.collections.full_newest import (  # noqa: E402
+from threetears.core.arrow_keys import instant_seconds, repeats_a_key, rows_named, rows_not_named
+from threetears.core.collections.copy_parts import newest_runs
+from threetears.core.collections.full_newest import (
     INDEX_AT,
     PIECES_SCHEMA,
     newest_flags,
@@ -117,7 +115,7 @@ def _change(rng: random.Random, held: pa.Table, next_run: int, clock: float) -> 
     kind = rng.choice(["add", "add", "rewrite", "drop", "delete", "delete_newest"])
     if kind == "add" or not held.num_rows:
         count = rng.randint(1, 3)
-        made = []
+        made: list[pa.Table] = []
         for _ in range(count):
             clock += rng.choice([60.0, 60.0, 120.0, 0.0])  # 0: two runs at one time
             at: float | None = clock
