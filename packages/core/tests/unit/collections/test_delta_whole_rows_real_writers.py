@@ -65,7 +65,7 @@ from threetears.core.collections.schema_backed import (  # noqa: E402
 from threetears.core.ddl.row_epoch import EPOCH_COLUMN, GONE_COLUMN, row_versions  # noqa: E402
 from threetears.core.testing.l1_tables import TEST_L1_TABLE  # noqa: E402
 
-from packages.core.tests.unit.collections.test_save_arrow import _collection, _Hub  # noqa: E402
+from packages.core.tests.arrow_door_support import RecordingHub, collection_of  # noqa: E402
 
 #: a versioned table that opts in to delta files, as every reports delta-file table is: two mutable columns (so a
 #: write can set some of them), and an immutable ``date_created``. ``epoch`` and the gone flag are added by
@@ -144,12 +144,12 @@ async def _in_transaction(
     *,
     schema: TableSchema = _SCHEMA,
     per_row_store: bool = False,
-    hub: _Hub | None = None,
+    hub: RecordingHub | None = None,
 ) -> DeltaTable:
     """run ``step(collection, conn)`` on a caller's transaction that took write 17's turn, through the real SQL store
     (or it a row at a time), and read the table's saved delta file back as the copy reads it."""
-    hub = hub or _Hub(write_arrow=True)
-    collection = _collection(schema)
+    hub = hub or RecordingHub(write_arrow=True)
+    collection = collection_of(schema)
     proxy = hub.proxy()
     store = SqlL3Backend(proxy)
     store.register_schema(schema.name, schema)
@@ -220,8 +220,8 @@ async def _versioned_append(root: Path) -> DeltaTable:
 async def _load_by_copy(root: Path) -> DeltaTable:
     """case 4: ``load_files`` (COPY, insert-only) with its delta (``_save_load_delta``: a ``"load"`` segment). One file
     of one row: the test bus answers every load request one row loaded."""
-    hub = _Hub(write_arrow=True)
-    collection = _collection(_SCHEMA)
+    hub = RecordingHub(write_arrow=True)
+    collection = collection_of(_SCHEMA)
     collection.l3_pool = hub.proxy()
     given = pa.table({"office_key": ["sn_NC1"], "geo_id": ["00001"], "votes": pa.array([1], pa.int64()), "note": ["a"]})
     handed: list[dict[str, str]] = []
@@ -444,7 +444,7 @@ def _arrow(row: Mapping[str, Any]) -> Any:
 _INSERT = re.compile(r'^INSERT INTO "?(?P<table>\w+)"? \((?P<columns>[^)]*)\) VALUES')
 
 
-def _l3_newest(hub: _Hub, schema: TableSchema) -> dict[str, Any]:
+def _l3_newest(hub: RecordingHub, schema: TableSchema) -> dict[str, Any]:
     """the row the fake hub's L3 would answer as :data:`_KEY_ROW`'s newest: the version of it with the highest epoch
     among those the transaction appended, as the database stores an ``INSERT``. Every write of a versioned table is
     one (no conflict clause), sent as a statement (its column list and parameters) or an Arrow copy (its rows); a
@@ -481,11 +481,11 @@ def _copy_after(delta: DeltaTable, schema: TableSchema) -> dict[str, Any]:
     return {name: _normal(name, value) for name, value in row.items()}
 
 
-async def _partial(root: Path, path: str, left_out: str) -> tuple[DeltaTable, _Hub]:
+async def _partial(root: Path, path: str, left_out: str) -> tuple[DeltaTable, RecordingHub]:
     """one partial write of :data:`_KEY_ROW`'s new version through ``path``, naming every column of :data:`_NAMED` but
     ``left_out``; the file it saved and the hub it was sent to."""
     row = {name: value for name, value in _NAMED.items() if name != left_out}
-    hub = _Hub(write_arrow=True)
+    hub = RecordingHub(write_arrow=True)
 
     async def step(collection: Any, conn: Any) -> None:
         if path == "save_to_store":
