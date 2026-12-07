@@ -111,7 +111,7 @@ from contextlib import asynccontextmanager
 from dataclasses import dataclass, field, replace
 from enum import Enum, StrEnum
 from pathlib import Path
-from typing import Annotated, Any, Final, Literal, Protocol, TYPE_CHECKING, runtime_checkable
+from typing import Annotated, Any, Final, Literal, NamedTuple, Protocol, TYPE_CHECKING, runtime_checkable
 
 from threetears.interfaces.keyed.keys import versioned_table
 from threetears.interfaces.keyed.rows import DeclaredKey, DeclaredScope, KeyColumns
@@ -192,6 +192,7 @@ from threetears.core.collections.delta_copy_beats import CopyBeats
 from threetears.core.collections.delta_files import (
     CheckedFile,
     DeltaFileUnreadableError,
+    delta_file_version,
     delta_files_root,
     key_text_table,
     read_delta_file_keys,
@@ -1020,7 +1021,7 @@ def _clears_split(table: FollowedTable, state: _TableState) -> tuple[tuple[Any, 
     """
     if not state.files_heard:
         return state.cleared, ()
-    held = sorted((_epoch_order(epoch), states) for epoch, (states, _) in state.files_heard.items())
+    held = sorted((_epoch_order(epoch), entry.states) for epoch, entry in state.files_heard.items())
     due: list[Any] = []  # function-local: the clears named now, in order
     behind: list[Any] = []  # function-local: those that wait, in order
     waiting: set[str] = set()  # function-local: the states of a clear that waits
@@ -2313,6 +2314,26 @@ class FollowerStatus:
     detail: str = ""
 
 
+class _HeldFile(NamedTuple):
+    """one change a table holds by file name (:attr:`_TableState.files_heard`): what names it, never its keys.
+
+    :ivar states: the states its keys name; None when the table's key names no state
+    :ivar keys: how many keys it named, for the gauge and the pass's bound
+    :ivar version: the write version its delta file's name carries (``delta_files.delta_file_version``, decision 53),
+        kept when the change is heard, from the file the registry tells with its keys (``on_keys_with_file``): no read
+        of the log. A change heard with no file named learns it from its record when a pass reads that record for its
+        take (:meth:`CopyFollower._take_files_of`), the one read of it option A makes. None: not known (heard by a
+        peer's broadcast or this process's own write and not yet read, an older writer's record naming no file, a file
+        of the older name). Why (order B3 of ``design-copy-applies-finished-loads-under-a-write``): a pass judges a
+        held change finished, and so applies it under a write in progress, by this version against the state's
+        committed bound (``complete_copy.committed_bounds``); a change whose version is None keeps today's rule
+    """
+
+    states: frozenset[str] | None
+    keys: int
+    version: int | None = None
+
+
 @dataclass(frozen=True, slots=True, eq=False)
 class _TableState:
     """one followed table's working state, the owner's (decision 37): what it heard and has not staged, and what it
@@ -2414,7 +2435,7 @@ class _TableState:
     heard_scopes: tuple[tuple[Any, Any], ...] = ()
     write_parked: Any = None
     write_parked_under: frozenset[str] = frozenset()
-    files_heard: Mapping[str, tuple[frozenset[str] | None, int]] = field(default_factory=frozen)
+    files_heard: Mapping[str, _HeldFile] = field(default_factory=frozen)
     files_judge: _FilesJudge | None = None
     after_files: tuple[tuple[str | None, Any], ...] = ()
     files_confirmed: Mapping[str, str] = field(default_factory=frozen)
@@ -2427,25 +2448,27 @@ class _TableState:
         :return: the keys
         :rtype: int
         """
-        return sum(keys for _, keys in self.files_heard.values())
+        return sum(entry.keys for entry in self.files_heard.values())
 
-    def file_heard(self, epochs: Mapping[str, tuple[frozenset[str] | None, int]]) -> _TableState:
-        """this state with each epoch of ``epochs`` (its states and keys) held by file name, joined to any entry of the
-        same epoch heard before (its states unioned, an unnamed state staying unnamed; its keys added).
+    def file_heard(self, epochs: Mapping[str, _HeldFile]) -> _TableState:
+        """this state with each epoch of ``epochs`` (its states, keys and version) held by file name, joined to any entry
+        of the same epoch heard before (its states unioned, an unnamed state staying unnamed; its keys added; its version
+        the one known, an epoch's record naming one file).
 
-        :param epochs: each epoch heard onto the states its keys name (None: not named) and how many keys
-        :ptype epochs: Mapping[str, tuple[frozenset[str] | None, int]]
+        :param epochs: each epoch heard: the states its keys name (None: not named), how many keys, its write version
+        :ptype epochs: Mapping[str, _HeldFile]
         :return: the next state
         :rtype: _TableState
         """
-        joined: dict[str, tuple[frozenset[str] | None, int]] = {}  # function-local: one entry an epoch heard now
-        for epoch, (states, keys) in epochs.items():
+        joined: dict[str, _HeldFile] = {}  # function-local: one entry an epoch heard now
+        for epoch, entry in epochs.items():
             had = self.files_heard.get(epoch)
             if had is None:
-                joined[epoch] = (states, keys)
+                joined[epoch] = entry
                 continue
-            both = None if had[0] is None or states is None else had[0] | states
-            joined[epoch] = (both, had[1] + keys)
+            both = None if had.states is None or entry.states is None else had.states | entry.states
+            version = had.version if had.version is not None else entry.version
+            joined[epoch] = _HeldFile(both, had.keys + entry.keys, version)
         return replace(self, files_heard=with_entries(self.files_heard, joined))
 
     @property
@@ -2713,6 +2736,9 @@ class _KeysHeard:
     #: the states the batch's keys name, found ahead in the worker process for a table waiting for its full whose key
     #: names its state (:meth:`CopyFollower._drained`, decision 58); None when not found ahead
     scopes: tuple[str, ...] | None = None
+    #: the write version of the delta file the epoch's record names (``delta_files.delta_file_version``), told with the
+    #: keys (``on_keys_with_file``); None when no file came with them or its name carries none
+    version: int | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -2958,20 +2984,21 @@ class _HolderMeasures:
     backfill: ArrowHeld = field(default_factory=ArrowHeld)
 
 
-def _file_entry_bytes(epoch: str, entry: tuple[frozenset[str] | None, int]) -> int:
-    """the bytes one change held by file name keeps (:attr:`_TableState.files_heard`): its epoch's text, its pair, its
-    state set and the states' texts. One entry, never a key.
+def _file_entry_bytes(epoch: str, entry: _HeldFile) -> int:
+    """the bytes one change held by file name keeps (:attr:`_TableState.files_heard`): its epoch's text, its entry, its
+    key count, its version, its state set and the states' texts. One entry, never a key.
 
     :param epoch: the epoch
     :ptype epoch: str
-    :param entry: its states and key count
-    :ptype entry: tuple[frozenset[str] | None, int]
+    :param entry: its states, key count and version
+    :ptype entry: _HeldFile
     :return: the bytes
     :rtype: int
     """
-    states = entry[0]
+    states = entry.states
     named = 0 if states is None else sys.getsizeof(states) + sum(sys.getsizeof(state) for state in states)
-    return sys.getsizeof(epoch) + sys.getsizeof(entry) + sys.getsizeof(entry[1]) + named
+    version = 0 if entry.version is None else sys.getsizeof(entry.version)
+    return sys.getsizeof(epoch) + sys.getsizeof(entry) + sys.getsizeof(entry.keys) + version + named
 
 
 def _top_part(parts: Mapping[str, int]) -> str | None:
@@ -3343,6 +3370,15 @@ class CopyFollower:
 
         return heard
 
+    def _on_keys_with_file(self, table: str) -> Callable[[Any, str | None, str | None], None]:
+        def heard(keys: Any, epoch: str | None, file: str | None) -> None:
+            # as _on_keys, with the write version the record's file names (one name parsed, no log read): kept on the
+            # change held (order B3)
+            version = delta_file_version(file) if file is not None else None
+            self._post(_KeysHeard(table=table, keys=keys, epoch=epoch, version=version))
+
+        return heard
+
     def _on_dropped(self, table: str) -> Callable[[], None]:
         def dropped() -> None:
             # every writer of 0.95.0 records keys or a partition, and from 0.96.4 a migration's announcement records a
@@ -3705,6 +3741,7 @@ class CopyFollower:
                 held=message.held,
                 epoch=message.epoch,
                 scopes=message.scopes,
+                version=message.version,
             )
         elif isinstance(message, _PartitionHeard):
             self._partition_heard(message.table, message.partition)
@@ -3732,6 +3769,7 @@ class CopyFollower:
         epoch: str | _PerRow | None = _PER_ROW,
         scopes: tuple[str, ...] | None = None,
         by_file: bool = True,
+        version: int | None = None,
     ) -> None:
         """add a batch of keys heard to a table's (the owner's): kept as it is, never edited. Of a table on delta files
         whose epochs' records name their files, a batch is held by its epochs and states alone, its keys let go
@@ -3758,6 +3796,9 @@ class CopyFollower:
         :param by_file: whether it may be held by file name (False: keys a cleared prefix reaches, named by no file,
             heard only once no older change is held by file name, :meth:`_keys_of_cleared_prefixes`)
         :ptype by_file: bool
+        :param version: the write version of the file the one epoch's record names (``epoch`` a str), kept on the
+            change held by file name; None when not known
+        :ptype version: int | None
         :return: nothing
         :rtype: None
         """
@@ -3765,7 +3806,7 @@ class CopyFollower:
             return
         state = self._states[table]
         if by_file and self._names_files(table):
-            named, unnamed = self._files_named(table, batch, epoch, scopes)
+            named, unnamed = self._files_named(table, batch, epoch, scopes, version)
             if unnamed is not None and (state.files_heard or state.full_after is not None):
                 # behind every change held by file name now: heard once those are (_files_settled)
                 newest = max(state.files_heard, key=_epoch_order, default=None)
@@ -3795,8 +3836,13 @@ class CopyFollower:
         return self._changes is not None and self._tables[table].delta_files
 
     def _files_named(
-        self, table: str, batch: Any, epoch: str | _PerRow | None, scopes: tuple[str, ...] | None
-    ) -> tuple[Mapping[str, tuple[frozenset[str] | None, int]], Any]:
+        self,
+        table: str,
+        batch: Any,
+        epoch: str | _PerRow | None,
+        scopes: tuple[str, ...] | None,
+        version: int | None = None,
+    ) -> tuple[Mapping[str, _HeldFile], Any]:
         """what names a batch heard while ``table`` waits for its full or holds changes by file name (decision 58):
         each epoch it holds onto the states its keys name (None for a table whose key names no state) and how many
         keys, one entry an epoch, never one a key; and the keys heard with no epoch, which name no file (None: none).
@@ -3816,8 +3862,11 @@ class CopyFollower:
         :ptype epoch: str | _PerRow | None
         :param scopes: its keys' states found ahead, or None
         :ptype scopes: tuple[str, ...] | None
+        :param version: the write version of the one epoch's file (``epoch`` a str); None when not known, and for a run
+            of row messages (a row message names no file)
+        :ptype version: int | None
         :return: the epochs and what each names; and the keys of no epoch, or None
-        :rtype: tuple[Mapping[str, tuple[frozenset[str] | None, int]], pyarrow.Table | None]
+        :rtype: tuple[Mapping[str, _HeldFile], pyarrow.Table | None]
         """
         followed = self._tables[table]
         at = followed.scope_in_key
@@ -3825,11 +3874,11 @@ class CopyFollower:
             return frozen(), batch
         if isinstance(epoch, str):
             if at is None:
-                return frozen({epoch: (None, batch.num_rows)}), None
+                return frozen({epoch: _HeldFile(None, batch.num_rows, version)}), None
             if scopes is None:
                 assert followed.scope is not None  # noqa: S101 -- scope_in_key's
                 scopes = heard_scopes_of(followed.scope[1], batch.column(followed.key[at]))
-            return frozen({epoch: (frozenset(scopes), batch.num_rows)}), None
+            return frozen({epoch: _HeldFile(frozenset(scopes), batch.num_rows, version)}), None
         # a run of row messages, each row at its own epoch: one entry a distinct epoch (and state), never one a key
         epochs = batch.column(_EPOCH)
         unnamed = batch.filter(pc.is_null(epochs)) if epochs.null_count else None
@@ -3837,15 +3886,16 @@ class CopyFollower:
         columns = [_EPOCH] if at is None else [_EPOCH, followed.key[at]]
         # matched by Arrow's hash kernels (arrow_keys), never an Acero plan: a threaded plan can answer a null table
         pairs, places = distinct_rows(rows, columns)
-        named: dict[str, tuple[frozenset[str] | None, int]] = {}  # function-local: one entry a distinct epoch
+        named: dict[str, _HeldFile] = {}  # function-local: one entry a distinct epoch
         heard = pairs.column(_EPOCH).to_pylist()  # one a distinct (epoch, state), never one a key
         counts = np.bincount(places, minlength=pairs.num_rows).tolist()
         values = pairs.column(columns[-1]).to_pylist() if at is not None else [None] * len(heard)
         for one, value, count in zip(heard, values, counts, strict=True):
-            states, keys = named.get(one, (None if at is None else frozenset(), 0))
+            states, keys, _ = named.get(one, _HeldFile(None if at is None else frozenset(), 0))
             if states is not None:
                 states = states | {followed.scope_of(value)}
-            named[one] = (states, keys + int(count))
+            # a row message names no file: its version is learned when a pass reads its record (_take_files_of)
+            named[one] = _HeldFile(states, keys + int(count))
         return frozen(named), unnamed if unnamed is not None and unnamed.num_rows else None
 
     def _say_held(self, table: str) -> None:
@@ -4068,7 +4118,7 @@ class CopyFollower:
         parked = state.heard[0] if keys and state.heard else None
         # what the waits hold of the changes held by file name: each entry that may name one of their states
         light = self._wait_held.get(table, frozenset())
-        files = sum(count for states, count in state.files_heard.values() if states is None or states & light)
+        files = sum(entry.keys for entry in state.files_heard.values() if entry.states is None or entry.states & light)
         self._put(table, replace(state, parked=parked, held_count=min(state.held_count or 0, keys + files)))
         self._say_held(table)
 
@@ -4367,7 +4417,7 @@ class CopyFollower:
             if named is not None and state.files_heard:
                 # the changes it held by file name are forgotten with its keys: their states are reloaded too, the
                 # whole table when one names none (decision 58)
-                by_file = [states for states, _ in state.files_heard.values()]
+                by_file = [entry.states for entry in state.files_heard.values()]
                 named = (
                     None
                     if any(states is None for states in by_file)
@@ -5210,8 +5260,8 @@ class CopyFollower:
         """
         held = [
             epoch
-            for epoch, (states, _) in state.files_heard.items()
-            if _held_by_reload(epoch, states, floor, versions, incarnation)
+            for epoch, entry in state.files_heard.items()
+            if _held_by_reload(epoch, entry.states, floor, versions, incarnation)
         ]
         files = without_entries(state.files_heard, held) if held else state.files_heard
         judge = state.files_judge
@@ -5360,7 +5410,7 @@ class CopyFollower:
                     waits.update(named)
                 continue
             epoch = str(which)
-            states, count = state.files_heard[epoch]
+            states, count, _ = state.files_heard[epoch]
             if top is not None and order > top:
                 self._poked.set()
                 break
@@ -5399,11 +5449,20 @@ class CopyFollower:
         records = await read_changes(self._changes, name, epochs)
         files: list[tuple[str, str, tuple[str, ...]]] = []  # function-local: each file read, its epoch, states left
         unread: list[str] = []  # function-local: the epochs whose record says every state is left
-        named: dict[str, tuple[frozenset[str] | None, int]] = {}  # function-local: an epoch's states, its record's
+        named: dict[str, _HeldFile] = {}  # function-local: an epoch's states, its record's
+        # function-local: each epoch's write version, as its entry holds it or its record's file names it (the record
+        # read here for the take, option A's one read: no other). One an epoch taken, never one a key
+        versions: dict[str, int] = {}
         legacy: Any = None
         stop: tuple[str, str, str, frozenset[str] | None] | None = None  # the epoch not had: file, why, its states
         for (epoch, leave), record in zip(due, records, strict=True):
-            states = state.files_heard[epoch][0]
+            held = state.files_heard[epoch]
+            states = held.states
+            version = held.version
+            if version is None and record is not None and record.delta_file is not None:
+                version = delta_file_version(record.delta_file)
+            if version is not None:
+                versions[epoch] = version
             if record is not None and record.delta_file is None and record.rows:
                 # an older writer's record naming no file: its keys are its rows, as the registry tells them; taken
                 # alone, so its keys are heard in order with the files'
@@ -5416,8 +5475,8 @@ class CopyFollower:
                 break
             if record.scopes is not None:
                 states = frozenset(record.scopes)
-                if state.files_heard[epoch][0] is None:
-                    named[epoch] = (states, state.files_heard[epoch][1])
+                if held.states is None:
+                    named[epoch] = _HeldFile(states, held.keys, version)
                 leave = leave & states
                 if followed.scope is not None and states and states <= leave:
                     # every state its record names is left: it stays held by name, unread
@@ -5427,7 +5486,7 @@ class CopyFollower:
             # a wait names the states its record names (a commit too big to list, decision 31), never its keys'
             stop = (epoch, record.delta_file, "file_missing", None if record.scopes is None else states)
         taken: list[str] = []  # function-local: the epochs heard as keys, every state of them
-        partly: dict[str, tuple[frozenset[str] | None, int]] = {}  # function-local: those read less states left
+        partly: dict[str, _HeldFile] = {}  # function-local: those read less states left
         heard: Any = None
         if legacy is not None:
             [heard] = await self._heard_batches(followed, [(legacy[1], legacy[0])])
@@ -5460,7 +5519,7 @@ class CopyFollower:
                 why = answer or why
                 for (_, epoch, _), (states_left, keys_left) in zip(files[:read], left, strict=True):
                     if keys_left:
-                        partly[epoch] = (frozenset(states_left), keys_left)
+                        partly[epoch] = _HeldFile(frozenset(states_left), keys_left, versions.get(epoch))
                     else:
                         taken.append(epoch)
             if read < len(files):
@@ -5478,6 +5537,12 @@ class CopyFollower:
         kept = without_entries(state.files_heard, [epoch for epoch in taken if epoch in state.files_heard])
         # an epoch read less the states left keeps only those, with their keys; one named by its record now, its states
         renamed = {epoch: entry for epoch, entry in (*named.items(), *partly.items()) if epoch in kept}
+        # an entry still held that was heard with no file named (a broadcast, a run of row messages) keeps the version
+        # its record's file names, read now: judged on the entry as it is after the read, never as it was before it
+        for epoch, version in versions.items():
+            entry = renamed.get(epoch, kept.get(epoch))
+            if entry is not None and entry.version is None:
+                renamed[epoch] = entry._replace(version=version)
         if renamed:
             kept = with_entries(kept, renamed)
         state = replace(state, files_heard=kept)
@@ -6300,8 +6365,8 @@ class CopyFollower:
             return
         if reach.prefixes:
             self._clear_heard(table, wait.epoch, reach.prefixes)
-        # the file's own keys: what the wait was for, never counted as held past it
-        self._hear(table, reach.heard, held=False, epoch=wait.epoch)
+        # the file's own keys: what the wait was for, never counted as held past it; the file's version kept with them
+        self._hear(table, reach.heard, held=False, epoch=wait.epoch, version=delta_file_version(wait.file))
 
     def _file_read(self, table: str, name: str, *, why: str) -> None:
         """a waited-for file reads (its reach heard first, :meth:`_hear_file`), or a full now holds its epoch: it is no
@@ -6382,6 +6447,7 @@ class CopyFollower:
                 on_keys=self._on_keys(name),
                 on_file_read=self._on_file_read(name) if self._tables[name].delta_files else None,
                 on_file_landed_nothing=(self._on_file_landed_nothing(name) if self._tables[name].delta_files else None),
+                on_keys_with_file=self._on_keys_with_file(name) if self._tables[name].delta_files else None,
             )
             self._removers = (*self._removers, remover)
         if self._stamp_table is not None:
@@ -8232,7 +8298,9 @@ class CopyFollower:
             # states: one an epoch. Until each is heard as keys and applied its states stay at the epoch the copy holds
             if state.files_heard and name not in waiting and self._tables[name].scope is not None:
                 scopes.update(
-                    chain.from_iterable(named for named, _ in state.files_heard.values() if named is not None)
+                    chain.from_iterable(
+                        entry.states for entry in state.files_heard.values() if entry.states is not None
+                    )
                 )
         for name in sorted(waiting):
             table = self._tables[name]
@@ -8240,7 +8308,9 @@ class CopyFollower:
                 continue
             state = self._states[name]
             scopes.update(self._held_states(name))
-            scopes.update(chain.from_iterable(named for named, _ in state.files_heard.values() if named is not None))
+            scopes.update(
+                chain.from_iterable(entry.states for entry in state.files_heard.values() if entry.states is not None)
+            )
             at = table.scope_in_key
             column = table.scope[0]
             # a batch parked for a load's wait names only the states the wait holds (_take)
@@ -11688,6 +11758,13 @@ class CopyFollower:
                 # the changes still to read from their files (decision 58's 2026-12-07 amendment): entries, not keys
                 entry["files"] = len(state.files_heard)
                 entry["file_keys"] = state.files_heard_keys
+                # the write versions they hold (order B3): the oldest and newest known, and how many hold none (heard
+                # with no file named and not yet read, an older writer's). One look an entry, never a key
+                known = [held.version for held in state.files_heard.values() if held.version is not None]
+                if known:
+                    entry["file_versions"] = [min(known), max(known)]
+                if len(known) < len(state.files_heard):
+                    entry["files_no_version"] = len(state.files_heard) - len(known)
             line[name] = entry
         return line
 

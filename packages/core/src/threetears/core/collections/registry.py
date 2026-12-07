@@ -507,6 +507,12 @@ class DerivedCacheRegistration:
         row a key, its key columns' values as text in key order, named ``k0``, ``k1``, ...; the epoch is the one each
         row message would have carried. A copy keeps it as it is: never a Python object a key (decision 35). ``None``
         is told each key by ``on_row``
+    :ivar on_keys_with_file: called, in place of :attr:`on_keys` (which a cache that takes key batches still sets),
+        with the same batch and epoch and the delta file the epoch's record names: None when the keys came with no
+        record naming one (a peer's broadcast, a page of the change notes, this process's own write, an older writer's
+        record). A copy keeps the file's write version (``delta_files.delta_file_version``) on the change it holds,
+        with no read of the log (order B3 of ``design-copy-applies-finished-loads-under-a-write``). ``None``: told by
+        :attr:`on_keys`, as a cache built before it is
     :ivar on_file_read: called with the file and the epoch when the registry applies an epoch from its delta file (a
         load's, a clear's or a commit too big to list), before anything of it is told: a copy waiting for that file
         under an earlier epoch (a load's intent record, named unconfirmed) ends that wait there, as the writer's
@@ -531,6 +537,25 @@ class DerivedCacheRegistration:
     on_keys: Callable[[Any, str | None], None] | None = None
     on_file_read: Callable[[str, str], None] | None = None
     on_file_landed_nothing: Callable[[str, str], None] | None = None
+    on_keys_with_file: Callable[[Any, str | None, str | None], None] | None = None
+
+    def tell_keys(self, keys: Any, epoch: str | None, file: str | None) -> None:
+        """tell this cache, which takes key batches, an epoch's keys as one Arrow batch: with the record's delta file
+        when it takes it (:attr:`on_keys_with_file`), else as before (:attr:`on_keys`).
+
+        :param keys: the keys, one row a key (``k0``, ``k1``, ...)
+        :ptype keys: pyarrow.Table
+        :param epoch: the epoch, or None
+        :ptype epoch: str | None
+        :param file: the delta file the epoch's record names, as it names it; None when none came with the keys
+        :ptype file: str | None
+        :return: nothing
+        :rtype: None
+        """
+        if self.on_keys_with_file is not None:
+            self.on_keys_with_file(keys, epoch, file)
+        elif self.on_keys is not None:
+            self.on_keys(keys, epoch)
 
 
 @dataclass(frozen=True, slots=True)
@@ -1445,7 +1470,8 @@ class CollectionRegistry:
             # a cache that takes key batches (a copy) is told the record's keys once, as Arrow
             keys = text_key_batch([row.ids for row in change.rows])
             for registration in batched:
-                registration.on_keys(keys, change.token)  # type: ignore[misc]  # narrowed by _key_batch_takers
+                # with the record's file: a copy keeps its write version on the change, no log read (order B3)
+                registration.tell_keys(keys, change.token, change.delta_file)
         others = len(self._derived_caches.get(change.table, ())) > len(batched)
         if change.rows and not others:
             # no cache here needs a row message (the copy, told the batch, is the table's only one, or none is): the
@@ -1596,7 +1622,7 @@ class CollectionRegistry:
             reason=f"epoch {change.token} loaded or cleared key prefixes, applied from its delta file",
             cleared=([dict(prefix) for prefix in reach.prefixes], change.token),
         )
-        await self._tell_keys(change.table, change.token, reach)
+        await self._tell_keys(change.table, change.token, reach, change.delta_file)
         log.info(
             "a load's or a clear's epoch applied from its delta file",
             extra={
@@ -1646,7 +1672,7 @@ class CollectionRegistry:
             )
             return False
         self._tell_file_read(change)
-        await self._tell_keys(change.table, change.token, reach)
+        await self._tell_keys(change.table, change.token, reach, change.delta_file)
         return True
 
     def _tell_file_read(self, change: EpochChange) -> None:
@@ -1673,7 +1699,7 @@ class CollectionRegistry:
         """
         return [registration for registration in self._derived_caches.get(table_name, ()) if registration.on_keys]
 
-    async def _tell_keys(self, table_name: str, token: str, reach: DeltaKeys) -> None:
+    async def _tell_keys(self, table_name: str, token: str, reach: DeltaKeys, file: str | None) -> None:
         """apply each key a delta file names, as its row message stamped with the epoch would be applied: a cache that
         takes key batches (a copy, ``on_keys``) is told them once, as the file's Arrow; every other one, and this
         process's own caches of the table, a row message a key, as before.
@@ -1688,6 +1714,8 @@ class CollectionRegistry:
         :ptype token: str
         :param reach: what the file names
         :ptype reach: DeltaKeys
+        :param file: the file, as the epoch's record names it
+        :ptype file: str | None
         :return: nothing
         :rtype: None
         """
@@ -1696,7 +1724,7 @@ class CollectionRegistry:
         if batched:
             positional = keys.rename_columns([f"k{at}" for at in range(keys.num_columns)])
             for registration in batched:
-                registration.on_keys(positional, token)  # type: ignore[misc]  # narrowed by _key_batch_takers
+                registration.tell_keys(positional, token, file)
         others = len(self._derived_caches.get(table_name, ())) > len(batched)
         if not others:
             # no cache here needs a row message: the scans the table's rows feed still drop, as a row's would, through
@@ -1915,8 +1943,8 @@ class CollectionRegistry:
         if batched and page.keys:
             keys = page.key_batch()
             for registration in batched:
-                # the notes name no epoch a key: the keys are heard as a row message names them, with none
-                registration.on_keys(keys, None)  # type: ignore[misc]  # narrowed by _key_batch_takers
+                # the notes name no epoch a key: the keys are heard as a row message names them, with none (no file)
+                registration.tell_keys(keys, None, None)
         others = len(self._derived_caches.get(table_name, ())) > len(batched)
         if not others:
             # no cache here needs a row message: the scans drop, and this process's collection of the table (when it
@@ -2290,6 +2318,7 @@ class CollectionRegistry:
         on_keys: Callable[[Any, str | None], None] | None = None,
         on_file_read: Callable[[str, str], None] | None = None,
         on_file_landed_nothing: Callable[[str, str], None] | None = None,
+        on_keys_with_file: Callable[[Any, str | None, str | None], None] | None = None,
     ) -> Callable[[], None]:
         """tell a cache derived from ``table_name`` about each row that changes, and when to drop it all.
 
@@ -2347,6 +2376,10 @@ class CollectionRegistry:
         :param on_file_landed_nothing: told the file and the epoch of a record saying nothing of its load landed, after
             ``on_file_read`` (:class:`DerivedCacheRegistration`); ``None`` is told nothing
         :ptype on_file_landed_nothing: Callable[[str, str], None] | None
+        :param on_keys_with_file: told, in place of ``on_keys`` (still set, to take key batches), the same batch and
+            epoch and the delta file the epoch's record names, None when none came with them
+            (:class:`DerivedCacheRegistration`); ``None`` is told by ``on_keys``
+        :ptype on_keys_with_file: Callable[[pyarrow.Table, str | None, str | None], None] | None
         :return: a call that removes the registration
         :rtype: Callable[[], None]
         """
@@ -2362,6 +2395,7 @@ class CollectionRegistry:
             on_keys=on_keys,
             on_file_read=on_file_read,
             on_file_landed_nothing=on_file_landed_nothing,
+            on_keys_with_file=on_keys_with_file,
         )
         self._derived_caches = with_entry(
             self._derived_caches, table_name, (*self._derived_caches.get(table_name, ()), registration)
@@ -2458,7 +2492,8 @@ class CollectionRegistry:
         :rtype: Iterator[None]
         """
         for registration in self._key_batch_takers(table_name):
-            registration.on_keys(keys, generation)  # type: ignore[misc]  # narrowed by _key_batch_takers
+            # a local write's keys come with no record: no file named
+            registration.tell_keys(keys, generation, None)
         token = _KEYS_TOLD.set(_KEYS_TOLD.get() | {(self._origin_id, table_name)})
         try:
             yield
@@ -2628,7 +2663,8 @@ class CollectionRegistry:
         if batched:
             keys = key_batch(rows)
             for registration in batched:
-                registration.on_keys(keys, generation)  # type: ignore[misc]  # narrowed by _key_batch_takers
+                # a broadcast names no file: the record is not read for it (the copy learns it at its take)
+                registration.tell_keys(keys, generation, None)
         takes_rows = any(registration.on_keys is None for registration in self._derived_caches.get(table, ()))
         if not takes_rows:
             # nothing here applies a row one at a time (the copy, told the batch, is the table's only cache, or none
