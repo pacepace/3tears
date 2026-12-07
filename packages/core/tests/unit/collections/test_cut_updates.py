@@ -34,7 +34,7 @@ import pytest
 from prometheus_client import REGISTRY
 from threetears.core.collections.cut_claims import CutKey, Outcome, Recorded, cut_lease_key, reaches, standing_of
 from threetears.core.collections.epoch_change import RESET_REASON, ChangedRow
-from threetears.core.collections.file_set_files import file_set_dir, read_live_positions
+from threetears.core.collections.file_set_files import file_set_dir, read_live_merged, read_live_positions
 from threetears.core.collections.file_sets import (
     FileSetPositions,
     FileSetSpec,
@@ -62,6 +62,7 @@ from threetears.nats.kv import KvBucketLike
 from threetears.core.collections.shared_copy import KeyedRefusal, ruled_schema
 from threetears.core.collections.cut_updates import (
     CannotAdvanceKind,
+    ComputedTables,
     CutUpdate,
     SetUpdate,
     UpdatePass,
@@ -1278,6 +1279,100 @@ async def test_a_callers_version_number_and_time_are_the_ones_written(
     assert int(done.version.live["version"]) == 41
     assert asked == [(RESULTS_TABLE,)]
     assert str(done.version.live["data_time"]).startswith(when.strftime("%Y-%m-%dT%H:%M:%S"))
+
+
+#: a table the caller computes from the sources (a panel's rows per race): never a source, never read from the copy
+_PANEL: Final = "panel"
+_PANEL_TABLE: Final = FileSetTable(
+    schema=pa.schema([("race", pa.string()), ("n", pa.int64()), ("v", pa.int64())]), key=("race", "n"), kind="newest"
+)
+
+
+def _with_panel(spec: FileSetSpec) -> FileSetSpec:
+    return replace(spec, tables={**spec.tables, _PANEL: _PANEL_TABLE})
+
+
+def _panel(rows: Sequence[tuple[str, int, int]]) -> pa.Table:
+    return pa.table(
+        {
+            "race": [r for r, _n, _v in rows],
+            "n": pa.array([n for _r, n, _v in rows], pa.int64()),
+            "v": pa.array([v for _r, _n, v in rows], pa.int64()),
+        },
+        schema=_PANEL_TABLE.schema,
+    )
+
+
+async def test_a_callers_computed_groups_ride_in_the_source_rows_version_each_replaced_whole(
+    pool: SharedArrowPool, lists: ProcessWorkers, volume: _Volume, copy: NightCopy, night_parts: dict[str, pa.Table]
+) -> None:
+    """Flips if a caller's computed table (``VersionChoice.computed``) is read from the copy, written in a version of
+    its own, or merged other than group by group: each recomputed group's prefix is cleared and its new rows written,
+    so a group left with no row is gone and a group not recomputed stays as it was. The caller is asked once, with the
+    pass's moved keys."""
+    spec = _with_panel(_spec("VA"))
+    writer = volume.writer()
+    held = _panel([("r1", 0, 1), ("r1", 1, 2), ("r2", 0, 3), ("r3", 0, 4)])
+    await writer.write_full(
+        spec, 0, {RESULTS_TABLE: _cut_rows(spec, night_parts["VA"]), _PANEL: held}, data_time=_T0, reached=volume.start
+    )
+    volume.commit(RESULTS_TABLE, results_delta([("VA", _MOVED_GEO[0])]))
+    asked: list[tuple[str, ...]] = []
+
+    async def computed(moved: Any) -> ComputedTables:
+        asked.append(tuple(sorted(moved.tables)))
+        # r1 recomputed to one row, r2 recomputed to none; r3 not recomputed
+        return ComputedTables(
+            rows={_PANEL: _panel([("r1", 0, 9)])}, cleared={_PANEL: (pa.table({"race": ["r1", "r2"]}),)}
+        )
+
+    at = _at(pool, lists, volume, copy)
+    standing = standing_of(await writer.live_positions(spec.set_name, spec.cut))
+    with copy.store.lease(at.copy.version):
+        done = await write_cut_update(at, writer, spec, standing, choice=VersionChoice(computed=computed))
+    assert done.wrote is Wrote.WRITTEN and done.version is not None
+    assert asked == [tuple(sorted(SOURCES))]
+    assert _files(volume, "VA", "md"), "a version clearing a prefix is listed under the marked kind"
+    _version, merged = read_live_merged(volume.root, spec.set_name, spec.cut, spec.plans())
+    assert merged[_PANEL].select(["race", "n", "v"]).to_pylist() == [
+        {"race": "r1", "n": 0, "v": 9},
+        {"race": "r3", "n": 0, "v": 4},
+    ]
+
+
+async def test_a_callers_computed_groups_alone_write_a_version_and_a_callers_error_writes_nothing(
+    pool: SharedArrowPool, lists: ProcessWorkers, volume: _Volume, copy: NightCopy, night_parts: dict[str, pa.Table]
+) -> None:
+    """Flips if a caller whose computed table raises has anything written (it fails the cut, never a version without
+    its computed rows), or if computed groups with no source row changed for the cut are not written."""
+    spec = _with_panel(_spec("VA"))
+    writer = volume.writer()
+    await writer.write_full(
+        spec, 0, {RESULTS_TABLE: _cut_rows(spec, night_parts["VA"])}, data_time=_T0, reached=volume.start
+    )
+    # another scope's change moves no source row of VA's cut; the caller's groups alone make the version
+    volume.commit(RESULTS_TABLE, results_delta([("S07", 7)]))
+
+    async def groups(moved: Any) -> ComputedTables:
+        return ComputedTables(rows={_PANEL: _panel([("r9", 0, 1)])}, cleared={_PANEL: (pa.table({"race": ["r9"]}),)})
+
+    at = _at(pool, lists, volume, copy)
+    standing = standing_of(await writer.live_positions(spec.set_name, spec.cut))
+    with copy.store.lease(at.copy.version):
+        done = await write_cut_update(at, writer, spec, standing, choice=VersionChoice(computed=groups))
+    assert done.wrote is Wrote.WRITTEN and done.costs.rows_written == 0, "no source row of the cut moved"
+    assert len(_files(volume, "VA", "md")) == 1
+    # the caller fails: nothing more is written, the cut stands where it stood
+    volume.commit(RESULTS_TABLE, results_delta([("VA", _MOVED_GEO[0])]))
+
+    async def failing(moved: Any) -> ComputedTables:
+        raise LookupError("a group's inputs cannot be read by key")
+
+    at = _at(pool, lists, volume, copy)
+    standing = standing_of(await writer.live_positions(spec.set_name, spec.cut))
+    with copy.store.lease(at.copy.version), pytest.raises(LookupError):
+        await write_cut_update(at, writer, spec, standing, choice=VersionChoice(computed=failing))
+    assert _files(volume, "VA", "d") == [] and len(_files(volume, "VA", "md")) == 1
 
 
 async def test_a_prefix_not_a_leading_slice_of_the_key_is_never_applied_and_its_file_is_asked_for(

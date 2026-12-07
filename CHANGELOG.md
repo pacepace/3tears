@@ -6,6 +6,14 @@ packages (bumped in lock-step).
 
 ## Unreleased
 
+### core: a caller of `write_cut_update` writes its computed tables in the same version, group by group
+
+`VersionChoice(computed=...)` is asked, with the pass's moved keys, for tables the caller computes from the sources
+(`cut_updates.ComputedTables`: each recomputed group's prefix cleared and its whole new rows written; a group with no
+row left is a clear alone). They ride in the source rows' version, so the cut's recorded position covers both; the copy
+is never read for them; computed groups alone, with no source row of the cut moved, still write a version; a caller's
+error raises and nothing is written. Without it nothing changes.
+
 ### core: a caller of `write_cut_update` chooses its version's number and time, and writes a reset whole
 
 `cut_updates.write_cut_update(..., choice=VersionChoice(...))`: `version` writes the caller's own version number (a
