@@ -660,6 +660,7 @@ module = [
     # and a copied table's parts, split by its scope column in Arrow, and its locator (an Arrow table)
     "threetears.core.collections.copy_parts",
     "threetears.core.collections.full_newest",
+    "threetears.core.collections.full_pieces",
     # and the copy's apply in its worker process: a change's parts rewritten in Arrow, published as shared Arrow
     "threetears.core.collections.shared_copy",
     # and queries over the copy in worker processes, answered in shared Arrow
@@ -772,6 +773,7 @@ module = [
     "packages.core.tests.unit.collections.test_delta_fold",
     "packages.core.tests.unit.collections.test_save_arrow",
     "packages.core.tests.unit.collections.test_volume_fulls",
+    "packages.core.tests.unit.collections.test_full_pieces",
     "packages.core.tests.unit.shared_arrow.jobs",
     "packages.core.tests.unit.shared_arrow.test_shared_arrow",
     "packages.core.tests.unit.shared_arrow.test_shared_arrow_claim_cost",

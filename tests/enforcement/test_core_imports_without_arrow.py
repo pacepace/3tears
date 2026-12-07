@@ -64,6 +64,9 @@ _ARROW_MODULES: dict[str, str] = {
     "threetears.core.collections.full_newest": (
         "a full's per-state newest index: an Arrow table renewed from a change's rows in Arrow and NumPy"
     ),
+    "threetears.core.collections.full_pieces": (
+        "a full's piece cut: which run-range pieces a fold rewrites, planned over Arrow and NumPy arrays"
+    ),
     "threetears.core.collections.shared_copy": (
         "the copy's apply in its worker process: a change's parts rewritten in Arrow and published as shared Arrow"
     ),
