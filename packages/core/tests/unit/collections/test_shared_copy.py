@@ -24,11 +24,12 @@ import pyarrow.compute as pc
 import pytest
 from prometheus_client import REGISTRY
 
+from packages.core.tests.copy_workers_support import as_the_pool
 from packages.core.tests.unit.collections import copy_hooks
 from threetears.core import arrow_keys
-from threetears.core.collections.copy_key_work import record_floors
+from threetears.core.collections.copy_key_work import epoch_plan_job, ipc_bytes, merged_answer, merged_job
 from threetears.core.collections.copy_parts import WHOLE_PART, Locator, PartRule, part_name, scope_of_part, tier_part
-from threetears.core.collections.delta_files import NO_FLOOR, ORDERED_METADATA
+from threetears.core.collections.delta_files import NO_FLOOR, ORDERED_METADATA, TableDelta, write_delta_file
 from threetears.core.collections.shared_copy import (
     KEYS,
     ByCount,
@@ -46,7 +47,7 @@ from threetears.core.collections.shared_copy import (
     keyed_version_rows,
     record_version_entries,
 )
-from threetears.core.ddl.row_epoch import cleanup_floor, epoch_wall_ms
+from threetears.core.ddl.row_epoch import EPOCH_COLUMN, cleanup_floor, epoch_wall_ms
 from threetears.core.shared_arrow import JobContext, Parts, SharedArrowStore, read_version
 
 _STATES = pa.array(["AZ", "GA", "NC", "PA", "VA"], pa.string())
@@ -2353,6 +2354,51 @@ class TestARecordedKeyIsFoundInAnySpelling:
                 spelled = {**dict.fromkeys(spec.instants, "timestamptz"), **dict(spec.canonical)}
                 entries = record_version_entries(store.root, current.name, spec.name, keys, spelled=spelled).rows
                 assert entries.num_rows == 1, (written, asked)
-                assert record_floors(spec, keys, entries).tolist() == [stamp, NO_FLOOR]
+                # the floors the copy's merge seeds from those entries: the asked key's upsert a step below the
+                # delete's stamp is turned away and one at it lands (its floor is the stamp); the other key's upsert at
+                # the least int64 lands (no entry floors it)
+                volume = tmp_path / f"volume-{at}"
+                below = {asked: stamp - 1, "other": NO_FLOOR}
+                assert _landed(volume, "below", spec.plain(), entries, below) == {"other"}, (written, asked)
+                assert _landed(volume, "at", spec.plain(), entries, {asked: stamp}) == {asked}, (written, asked)
             finally:
                 await backend.close()
+
+
+def _landed(volume: Path, write: str, record: Any, entries: pa.Table, upserts: dict[str, int]) -> set[str]:
+    """one pass of the copy's merge job (``copy_key_work.merged_job``, the worker's) over the keys ``(VA, office_key,
+    4)`` of ``upserts``, handed the table's record (plain) and the record's entries read for the keys as the follower
+    hands them: the copy holding none of the keys, one file upserting each at its stamp. The office keys whose row
+    lands."""
+    offices = sorted(upserts)
+    keys = pa.table({"state": ["VA"] * len(offices), "office_key": offices, "candidate_id": ["4"] * len(offices)})
+    types = {**dict(zip(SCHEMA.names, SCHEMA.types, strict=True)), EPOCH_COLUMN: pa.int64()}
+    delta = TableDelta(name="results", types=types, key=_KEY)
+    delta.rows(
+        [
+            {"state": "VA", "office_key": office, "candidate_id": 4, "votes": 1, EPOCH_COLUMN: epoch}
+            for office, epoch in sorted(upserts.items())
+        ],
+        list(types),
+    )
+    name = write_delta_file(volume, delta, write)
+    pairs = pa.table({"__epoch": ["a:1"] * keys.num_rows, "__at": pa.array(range(keys.num_rows), pa.int64())})
+    wait, rows, *_ = merged_answer(
+        as_the_pool(
+            merged_job,
+            "results",
+            _KEY,
+            frozenset(),
+            ipc_bytes(keys),
+            ipc_bytes(pa.schema(list(types.items())).empty_table()),
+            as_the_pool(epoch_plan_job, ipc_bytes(pairs), keys.num_rows),
+            (("a:1", name),),
+            (),
+            str(volume),
+            b"",
+            record,
+            ipc_bytes(entries),
+        )
+    )
+    assert wait is None, wait
+    return set(rows.column("office_key").to_pylist())

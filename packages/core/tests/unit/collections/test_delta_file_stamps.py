@@ -40,7 +40,6 @@ from threetears.core.collections.delta_files import (  # noqa: E402
     TableDelta,
     file_prefix_epochs,
     file_prefixes,
-    file_stamped,
     read_delta_file_keys,
     read_delta_key_rows,
     read_delta_table,
@@ -194,7 +193,7 @@ async def test_a_run_delete_s_prefixes_carry_their_run_markers_epoch(root: Path)
     [body] = _bodies(hub, "tx.delete_prefixes")
     assert file_prefixes(table.schema).num_rows == 2
     assert _stamps(table) == [body["epoch"], body["epoch"]]
-    assert file_stamped(table.schema.metadata)
+    assert file_prefix_epochs(table.schema) is not None
     # the rows appended after the markers are stamped newer, as L3 takes them
     assert table.column(EPOCH_COLUMN).to_pylist()[0] > body["epoch"]
 
@@ -211,7 +210,7 @@ async def test_a_reset_s_clear_carries_its_reset_marker_s_epoch(root: Path) -> N
     [body] = _bodies(hub, "tx.delete_prefixes")
     assert body["prefixes"] == [{}]
     assert _stamps(table) == [body["epoch"]]
-    assert file_stamped(table.schema.metadata)
+    assert file_prefix_epochs(table.schema) is not None
 
 
 async def test_a_load_s_replaced_prefixes_carry_their_run_markers_epoch(root: Path) -> None:
@@ -233,7 +232,7 @@ async def test_a_load_s_replaced_prefixes_carry_their_run_markers_epoch(root: Pa
     table = read_volume_file(root / files[_STAMPED.name])
     [body] = _bodies(hub, "tx.delete_prefixes")
     assert _stamps(table) == [body["epoch"]]
-    assert file_stamped(table.schema.metadata)
+    assert file_prefix_epochs(table.schema) is not None
 
 
 async def test_a_copy_only_drop_is_stamped_with_its_commit_s_highest_row_epoch(root: Path) -> None:
@@ -256,7 +255,7 @@ async def test_a_copy_only_drop_is_stamped_with_its_commit_s_highest_row_epoch(r
     # the scopes the next writer's begin reads are raised to it, never below: its clock moves past the stamp
     touched = [statement["params"][0] for statement in hub.statements() if "SET last_epoch" in statement["query"]]
     assert touched and all(stamp <= last for last in touched)
-    assert file_stamped(table.schema.metadata)
+    assert file_prefix_epochs(table.schema) is not None
 
 
 async def test_a_load_s_copy_only_drop_is_stamped_with_the_load_s_row_epoch(root: Path) -> None:
@@ -284,7 +283,7 @@ async def test_a_load_s_copy_only_drop_is_stamped_with_the_load_s_row_epoch(root
     [rows_epoch] = set(table.column(EPOCH_COLUMN).to_pylist())
     assert rows_epoch > before
     assert stamp == rows_epoch
-    assert file_stamped(table.schema.metadata)
+    assert file_prefix_epochs(table.schema) is not None
 
 
 async def test_a_copy_only_drop_saved_with_no_row_epoch_named_leaves_the_file_unstamped(root: Path) -> None:
@@ -296,7 +295,7 @@ async def test_a_copy_only_drop_saved_with_no_row_epoch_named_leaves_the_file_un
     delta.copy_clears([{"office_key": "sn_NC1"}])
     files = await save_delta_files({"results": delta}, version=None)
     table = read_volume_file(root / files["results"])
-    assert not file_stamped(table.schema.metadata)
+    assert file_prefix_epochs(table.schema) is None
     assert file_prefix_epochs(table.schema) is None
 
 
@@ -410,7 +409,7 @@ def test_a_run_delete_after_a_reset_keeps_its_newer_stamp_for_its_prefix(tmp_pat
     table = read_volume_file(tmp_path / write_delta_file(tmp_path, _reset_then_run(stamps=True), "w"))
     assert file_prefixes(table.schema).column("office_key").to_pylist() == [None, "run000"]
     assert _stamps(table) == [_AT_RESET, _AT_RUN]
-    assert file_stamped(table.schema.metadata)
+    assert file_prefix_epochs(table.schema) is not None
 
 
 def test_a_prefix_cleared_after_a_reset_at_or_below_its_stamp_or_unstamped_is_absorbed_as_before(
@@ -487,7 +486,7 @@ async def test_a_run_delete_after_a_reset_in_one_transaction_files_both_stamps(r
     assert reset["prefixes"] == [{}] and reset["epoch"] < run["epoch"]
     assert file_prefixes(table.schema).column("office_key").to_pylist() == [None, "sn_NC1"]
     assert _stamps(table) == [reset["epoch"], run["epoch"]]
-    assert file_stamped(table.schema.metadata)
+    assert file_prefix_epochs(table.schema) is not None
 
 
 def test_a_reset_after_a_reset_and_a_run_delete_keeps_the_newest_reset_alone(tmp_path: Path) -> None:
@@ -528,7 +527,7 @@ def test_nested_prefixes_cleared_in_one_delta_each_keep_their_own_stamp(tmp_path
         table = read_volume_file(tmp_path / write_delta_file(tmp_path, delta, write))
         assert file_prefixes(table.schema).column("geo_id").to_pylist() == [first.get("geo_id"), second.get("geo_id")]
         assert _stamps(table) == [_AT + 1, _AT + 2], write
-        assert file_stamped(table.schema.metadata), write
+        assert file_prefix_epochs(table.schema) is not None, write
 
 
 # -- what claims no stamps -------------------------------------------------------------------------------------------
@@ -563,7 +562,7 @@ def test_a_file_whose_writer_does_not_stamp_or_left_one_delete_or_clear_unstampe
     cases["one_delete_unnamed"] = mixed
     for write, delta in cases.items():
         table = read_volume_file(tmp_path / write_delta_file(tmp_path, delta, write))
-        assert not file_stamped(table.schema.metadata), write
+        assert file_prefix_epochs(table.schema) is None, write
         assert file_prefix_epochs(table.schema) is None, write
     stamped = _delta(stamps=True, epochs=True)
     for write, how in (("confirmed", {"confirmed": True}), ("recreated", {"recreated_at": datetime.now(UTC)})):
@@ -571,10 +570,10 @@ def test_a_file_whose_writer_does_not_stamp_or_left_one_delete_or_clear_unstampe
         # owner's ruling 2026-12-05, "files rebuilt from L3 are written with their stamps": a rebuilt file whose delta
         # knows every stamp is stamped as the original is (the rebuild gives a stamp only where it reads one exactly,
         # test_delta_recreate_stamps); it used to claim none whatever its delta held
-        assert file_stamped(table.schema.metadata), write
+        assert file_prefix_epochs(table.schema) is not None, write
         assert _stamps(table) == [_AT + 100], write
     table = read_volume_file(tmp_path / write_delta_file(tmp_path, stamped, "original"))
-    assert file_stamped(table.schema.metadata)
+    assert file_prefix_epochs(table.schema) is not None
     assert _stamps(table) == [_AT + 100]
 
 
@@ -629,7 +628,7 @@ def test_a_stamped_file_reads_and_applies_through_today_s_reader_as_its_unstampe
 def test_an_old_file_answers_no_stamps_and_reads_as_before(tmp_path: Path) -> None:
     """Flips if a file with no stamps (every file written before them) is answered stamps, or reads otherwise."""
     table = read_volume_file(tmp_path / write_delta_file(tmp_path, _delta(stamps=False, epochs=False), "old"))
-    assert not file_stamped(table.schema.metadata)
+    assert file_prefix_epochs(table.schema) is None
     assert file_prefix_epochs(table.schema) is None
     assert b"threetears.delta.prefix_epochs" not in table.schema.metadata
     assert file_prefixes(table.schema).num_rows == 1

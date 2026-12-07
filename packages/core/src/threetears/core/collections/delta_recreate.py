@@ -995,7 +995,14 @@ class DeltaRecreator:
             return await self._reset_lost(table, request, root, record, why)
         if run.keys_unknown:
             return await self._recover(table, request, why)
-        delta, keys = await self._delta_from_l3(table, run.rows, run.prefixes, run.copy_prefixes, bracket=record)
+        delta, keys = await self._delta_from_l3(
+            table,
+            run.rows,
+            run.prefixes,
+            run.copy_prefixes,
+            bracket=record,
+            load=_load_request_stamp(record) if len(run.tokens) == 1 else None,
+        )
         write_id = Path(request.file).stem
         # marked recreated (module docstring): a reader knows its delete flags are L3's at the rebuild; marked partial
         # too when the log could not show where the commit's records start or end
@@ -1533,7 +1540,15 @@ class DeltaRecreator:
             # _check_unconfirmed; an owed one goes to _confirm_owed), so it guards an unchecked record alone
             return await self._recover(table, request, why)
         delta, _ = await self._delta_from_l3(
-            table, (), record.prefixes or (), record.copy_prefixes or (), bracket=record
+            table,
+            (),
+            record.prefixes or (),
+            record.copy_prefixes or (),
+            bracket=record,
+            # an unconfirmed file is named only on a load's record (epoch_change._check_unconfirmed), so the record is
+            # a load request's by its form alone: no marker read is needed to tell it from a run delete's
+            load=_load_request_stamp(record),
+            load_proven=True,
         )
         written = await asyncio.to_thread(write_delta_file, root, delta, Path(request.file).stem, confirmed=True)
         if written != request.file:
@@ -1914,6 +1929,85 @@ class DeltaRecreator:
             },
         )
 
+    async def _load_stamps(
+        self,
+        table: FollowedTable,
+        record: EpochChange,
+        prefixes: Sequence[Mapping[str, str]],
+        stamp: int,
+        *,
+        proven: bool,
+    ) -> tuple[int, ...] | None:
+        """the stamp of each reach clear a load request's rebuilt file names: the load's own newest stamp ``stamp``
+        (:func:`_load_request_stamp`), the same for every prefix; or None for the whole file, with a warning, when the
+        record may be a run delete's instead.
+
+        WHY (2026-12-05, owner's ruling "a rebuilt load rows file's clear is stamped with the load's newest stamp", on
+        the condition of the late-apply tests in ``test_delta_recreate_load_stamp_orders``): a load request's own file is
+        rows only, and its rebuild clears each reach prefix and re-lands every row L3 holds live under it now, so the
+        clear had no marker and the file went unstamped; a copy applying it late (the readers' fallback, file order)
+        removed held rows newer than the load that L3 still holds and the file did not carry. Stamped with the load's
+        stamp, the clear removes only held rows below it (``HeldDeltaRows``: a clear at C removes rows strictly below
+        C), and every one of those L3 still holds live under the prefix is in the file. The load's own commit removed
+        nothing (a load inserts only; what it replaces is a transaction of its own, with its own file and markers), so
+        no row the clear keeps is one the commit took away.
+
+        **Telling a load request's record from a run delete's.** A record of a released writer's transaction (before
+        ``s_max``, every 0.96 release) has the same form: whole table, prefixes, ``s_min`` and no ``s_max``. Its clear's
+        true stamp is its run marker's, at or above its ``s_min``, and a clear stamped lower would keep rows the delete
+        hid. So, unless the record's form proves it a load's (``proven``: an unconfirmed file is named only on a
+        load's record), the run markers of the prefixes are read by the run-marker table's key
+        ``(table_name, scope, prefix, epoch)``, epoch at or above ``stamp``, one row asked a scope: any marker there
+        leaves the file unstamped. Quiet-time cleanup removes a marker only once its commit's record is older than the
+        change log holds (:meth:`_marker_stamps`), so a run delete whose record is in the log still has its marker.
+        A later commit's clear of the prefix (a second load's replace, a run delete) also leaves the file unstamped:
+        safe, not exact. Rows touched: the markers of the prefixes from ``stamp`` on, at most one a scope.
+
+        :param table: the table
+        :ptype table: FollowedTable
+        :param record: the load request's record
+        :ptype record: EpochChange
+        :param prefixes: the reach clears, as the rebuilt file names them (text)
+        :ptype prefixes: Sequence[Mapping[str, str]]
+        :param stamp: the load's own newest stamp
+        :ptype stamp: int
+        :param proven: the record is a load request's by its form alone
+        :ptype proven: bool
+        :return: each clear's stamp, or None
+        :rtype: tuple[int, ...] | None
+        """
+        if not proven:
+            versioned = versioned_table(table.name, l3=True)
+            if versioned is None:
+                return self._unstamped(table, record, len(prefixes), "no_bracket")
+            # function-local: each clear's marker as (marker table, scope, prefix text), in the clears' order
+            spelled = [_marker_of(versioned, prefix) for prefix in prefixes]
+            named = [marker for marker in spelled if marker is not None]
+            if len(named) != len(spelled):
+                return self._unstamped(table, record, len(prefixes), "no_marker_names_it")
+            groups: dict[tuple[str, str], list[str]] = {}
+            for marker in named:
+                texts = groups.setdefault(marker[:2], [])
+                if marker[2] not in texts:
+                    texts.append(marker[2])
+            schema = table.name.rsplit(".", 1)[0] + "." if "." in table.name else ""
+            for (markers, scope), texts in groups.items():
+                one = len(texts) == 1
+                page = await keyset_page(
+                    self._l3,
+                    schema + markers,
+                    columns=(EPOCH_COLUMN,),
+                    by={"table_name": versioned.name, "scope": scope, "prefix": texts[0] if one else AnyOf(texts)},
+                    order=[Sort(EPOCH_COLUMN, cast="bigint")]
+                    if one
+                    else [Sort("prefix"), Sort(EPOCH_COLUMN, cast="bigint")],
+                    limit=1,
+                    where=[Fragment(f't."{EPOCH_COLUMN}" >= $1', (stamp,))],
+                )
+                if page.rows:
+                    return self._unstamped(table, record, len(prefixes), "a_marker_at_or_after_the_load", markers=1)
+        return tuple(stamp for _ in prefixes)
+
     async def _bracket_whole(self, s_min: int) -> bool:
         """whether quiet-time cleanup can have removed nothing stamped at or above ``s_min``: its floor F (the oldest
         record the epoch log holds, :func:`~threetears.core.collections.quiet_cleanup.log_window_floor`) is at or below
@@ -1973,6 +2067,8 @@ class DeltaRecreator:
         copy_prefixes: Sequence[Mapping[str, str]] = (),
         *,
         bracket: EpochChange | None = None,
+        load: int | None = None,
+        load_proven: bool = False,
     ) -> tuple[TableDelta, int]:
         """the change's rows as L3 holds them now: its prefixes' rows a page at a time, then its keys by key; a key L3
         no longer holds a delete marker.
@@ -1997,6 +2093,12 @@ class DeltaRecreator:
         :param bracket: the commit's record, whose ``[s_min, s_max]`` the clears' marker rows are read in
             (:meth:`_marker_stamps`) and whose ``s_max`` stamps the copy-only clears; None leaves every clear unstamped
         :ptype bracket: EpochChange | None
+        :param load: for a load request's record (:func:`_load_request_stamp`), the load's own newest stamp, which its
+            reach clears take (:meth:`_load_stamps`); None for any other record
+        :ptype load: int | None
+        :param load_proven: the record's form alone proves it a load request's (an unconfirmed file's), so no marker
+            is read to tell it from a run delete's
+        :ptype load_proven: bool
         :return: the delta, and the keys read by key
         :rtype: tuple[TableDelta, int]
         """
@@ -2010,10 +2112,17 @@ class DeltaRecreator:
             # ruling "a rebuilt load file reads its load's marker row for the clear's stamp") with its own run marker's
             # epoch, read by key in the commit's bracket, the epoch the original's clear carries; when any one cannot
             # be told (none in the bracket, as for a reach prefix the commit never cleared, or two), every clear goes
-            # unstamped and the file claims no stamps (the readers' fallback, file order), never a guess
-            stamps = (
-                await self._marker_stamps(table, bracket, prefixes) if delta.stamps and bracket is not None else None
-            )
+            # unstamped and the file claims no stamps (the readers' fallback, file order), never a guess. A load
+            # request's reach clears (a clear its original never had) take the load's own newest stamp instead
+            # (owner's ruling of 2026-12-05, :meth:`_load_stamps`)
+            if load is not None and bracket is not None and delta.stamps:
+                stamps = await self._load_stamps(table, bracket, prefixes, load, proven=load_proven)
+            else:
+                stamps = (
+                    await self._marker_stamps(table, bracket, prefixes)
+                    if delta.stamps and bracket is not None
+                    else None
+                )
             if stamps is None:
                 delta.clears(prefixes)
             else:
@@ -2111,6 +2220,30 @@ class DeltaRecreator:
                 )
             )
         return int(keys.num_rows)
+
+
+def _load_request_stamp(record: EpochChange) -> int | None:
+    """the load's own newest stamp when ``record`` has a load request's form, else None.
+
+    A load stamps every row it loads with one epoch, its row constant (``SchemaBackedCollection.load_files``:
+    ``constants[EPOCH_COLUMN] = next_epoch()``), sends it as the request's stamp (``SqlL3Backend.load_files``,
+    ``stamping_write``), and its broker names that as the record's ``s_min``, with no ``s_max`` (the hub's
+    ``l3.load_files`` records, success, stop and intent alike). So the record's ``s_min`` is the load's only stamp, and
+    its newest. A load request's record: whole table, key prefixes (its reach), no rows, no reason, ``s_min`` named,
+    ``s_max`` not. A record naming no ``s_min`` (a direct pool's load notes no stamp) gives None: the file stays
+    unstamped. The same form is a released writer's transaction record (:meth:`DeltaRecreator._load_stamps` tells
+    them apart).
+
+    :param record: the record
+    :ptype record: EpochChange
+    :return: the stamp, or None
+    :rtype: int | None
+    """
+    if not record.whole_table or not record.prefixes or record.rows or record.reason is not None:
+        return None
+    if record.s_max is not None:
+        return None
+    return record.s_min
 
 
 def _rebuilt_delta(table: FollowedTable) -> TableDelta:

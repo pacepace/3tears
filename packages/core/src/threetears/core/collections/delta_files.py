@@ -170,7 +170,6 @@ __all__ = [
     "entity_key_batch",
     "file_prefix_epochs",
     "file_prefixes",
-    "file_stamped",
     "fold_delta_tables",
     "in_key_order",
     "is_keys_only",
@@ -1549,7 +1548,7 @@ class DeltaTable:
         a writer's copy-only drop removed are counted as let go where the copy removes them
     :ivar prefix_epochs: beside :attr:`prefixes`, one a prefix in the same order, each clear's stamp
         (:func:`file_prefix_epochs`), when the file says every delete marker and clear it holds is stamped
-        (:func:`file_stamped`); None for a file that does not: its deletes and clears keep the order of the files
+        (:func:`_file_stamped`); None for a file that does not: its deletes and clears keep the order of the files
     :ivar copy_only: the positions, among :attr:`prefixes`, of the copy-only clears (:data:`_COPY_ONLY_METADATA`): a
         reader of stamps removes rows at or below a copy-only clear's stamp, and below any other clear's
     """
@@ -1572,7 +1571,7 @@ class DeltaTable:
     @property
     def stamped(self) -> bool:
         """whether the file says every delete marker (its ``epoch``) and clear (:attr:`prefix_epochs`) carries its row
-        epoch (:func:`file_stamped`).
+        epoch (:func:`_file_stamped`).
 
         :return: whether it does
         :rtype: bool
@@ -1756,7 +1755,7 @@ def file_prefixes(schema: Any, scope_column: str | None = None) -> Any:
     )
 
 
-def file_stamped(metadata: Mapping[bytes, bytes] | None) -> bool:
+def _file_stamped(metadata: Mapping[bytes, bytes] | None) -> bool:
     """whether a delta file says every delete marker and clear it holds carries its row epoch
     (:data:`_STAMPED_METADATA`): a marker's in the table's ``epoch`` column, a clear's in :func:`file_prefix_epochs`.
     False for every file written before 2026-12-05 and every file recreated or confirmed from L3: a reader orders their
@@ -1774,7 +1773,7 @@ def file_prefix_epochs(schema: Any) -> Any:
     """each key prefix a delta file clears' row epoch, one a prefix in the order :func:`file_prefixes` answers them (the
     copy-only clears last): a run delete's or a load's replace its run markers' epoch, a reset its reset marker's, a
     copy-only clear its commit's highest row epoch (:data:`_PREFIX_EPOCHS_METADATA`). None for a file that is not
-    stamped (:func:`file_stamped`): its clears are ordered by the file. Reads the metadata already decoded, no row.
+    stamped (:func:`_file_stamped`): its clears are ordered by the file. Reads the metadata already decoded, no row.
 
     :param schema: the file's schema, its metadata with it
     :ptype schema: pyarrow.Schema
@@ -1784,7 +1783,7 @@ def file_prefix_epochs(schema: Any) -> Any:
     :raises KeyError: when the metadata names no prefixes (raised as unreadable by :func:`_decoding`)
     """
     metadata = schema.metadata or {}
-    if not file_stamped(metadata):
+    if not _file_stamped(metadata):
         return None
     count = len(json.loads(metadata[_PREFIXES_METADATA]))
     said = json.loads(metadata.get(_PREFIX_EPOCHS_METADATA, b"null"))
@@ -2893,7 +2892,7 @@ class HeldDeltaRows:
 
     def seed(self, floors: Any) -> None:
         """raise each key's floor to ``floors`` before any file of the pass applies: the stamps of the deletes and
-        clears an earlier pass applied, read from the copy's record of recent deletes (``copy_key_work.record_floors``).
+        clears an earlier pass applied, read from the copy's record of recent deletes (``copy_key_work._record_floors``).
         An upsert of a key below its floor is then turned away as one below a stamp this pass applied is
         (:meth:`_newer_or_unknown`). Nothing on rows not holding the row epoch, which are never compared by stamp.
 
