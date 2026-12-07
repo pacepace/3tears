@@ -152,6 +152,7 @@ __all__ = [
     "fingerprint_columns",
     "fingerprint_comparable",
     "fingerprint_kinds",
+    "fingerprint_sum",
     "full_table_floor",
     "other_columns_parts",
     "piece_bytes",
@@ -423,6 +424,52 @@ def rows_fingerprint(rows: Any, kinds: Sequence[tuple[str, str]] | None = None) 
     count, upper, lower = summed
     upper, lower = (upper or 0) % _HALF_MODULUS, (lower or 0) % _HALF_MODULUS
     return f"{FINGERPRINT_FORMAT}:{fingerprint_columns(kinds)}-{count}-{upper:016x}{lower:016x}"
+
+
+#: a fingerprint of the current format, as :func:`rows_fingerprint` spells it: the columns' hash, the row count, and
+#: the two 64-bit sums as 16 hex digits each
+_FINGERPRINT_PARTS: Final = re.compile(
+    rf"{re.escape(FINGERPRINT_FORMAT)}:(?P<columns>[0-9a-f]{{8}})-(?P<count>\d+)-(?P<upper>[0-9a-f]{{16}})"
+    r"(?P<lower>[0-9a-f]{16})"
+)
+
+
+def fingerprint_sum(fingerprints: Sequence[str]) -> str:
+    """the fingerprint of some rows put together from the fingerprints of its slices: the counts added and each
+    64-bit half added modulo 2**64. It equals :func:`rows_fingerprint` of all the rows at once, whatever the slices
+    and their order, because that fingerprint is itself a count and two sums over the rows (a full held as pieces
+    fingerprints its state from its pieces' own, never by reading the state's rows). A slice of no rows adds nothing.
+    Pure arithmetic over a handful of texts: no rows are read.
+
+    :param fingerprints: each slice's :func:`rows_fingerprint`, all of the current format and of the same columns
+    :ptype fingerprints: Sequence[str]
+    :return: the fingerprint of all the slices' rows
+    :rtype: str
+    :raises ValueError: no fingerprints; one not of the current format (:data:`FINGERPRINT_FORMAT`); or two of other
+        columns, whose rows are not comparable
+    """
+    if not fingerprints:
+        raise ValueError("fingerprint_sum needs at least one fingerprint: no slices name no columns")
+    columns: str | None = None
+    count = upper = lower = 0
+    for fingerprint in fingerprints:
+        parts = _FINGERPRINT_PARTS.fullmatch(fingerprint)
+        if parts is None:
+            raise ValueError(
+                f"fingerprint {fingerprint!r} is not of the current format ({FINGERPRINT_FORMAT}), so it cannot be "
+                f"added to others"
+            )
+        if columns is None:
+            columns = parts["columns"]
+        elif parts["columns"] != columns:
+            raise ValueError(
+                f"fingerprints of other columns cannot be added: {parts['columns']} differs from {columns} "
+                f"(in {fingerprint!r})"
+            )
+        count += int(parts["count"])
+        upper = (upper + int(parts["upper"], 16)) % _HALF_MODULUS
+        lower = (lower + int(parts["lower"], 16)) % _HALF_MODULUS
+    return f"{FINGERPRINT_FORMAT}:{columns}-{count}-{upper:016x}{lower:016x}"
 
 
 def fingerprint_comparable(fingerprint: str | None) -> bool:
