@@ -50,7 +50,6 @@ except ImportError:  # NOSILENT: the snapshot extra is optional; a copy follower
 
 __all__ = [
     "held_files_job",
-    "held_files_of",
     "as_is_answer",
     "as_is_job",
     "HEARD_INLINE_TEXT_KEYS",
@@ -2206,7 +2205,7 @@ def past_states_job(
     return ipc_bytes(_past_states_of(key, scope, from_ipc(heard), versions, incarnation))
 
 
-def held_files_of(
+def _held_files_of(
     table: str,
     key: Sequence[str],
     instants: Collection[str],
@@ -2270,7 +2269,7 @@ def held_files_job(
     versions: tuple[tuple[str | None, str], ...] | None,
     incarnation: str | None,
 ) -> tuple[bytes, int, str | None]:
-    """:func:`held_files_of`: the worker's job, the keys handed back as IPC.
+    """:func:`_held_files_of`: the worker's job, the keys handed back as IPC.
 
     :param table: the table
     :ptype table: str
@@ -2292,7 +2291,7 @@ def held_files_job(
     :rtype: tuple[bytes, int, str | None]
     """
     _one_cpu()
-    heard, read, why = held_files_of(table, key, instants, root, files, scope, versions, incarnation)
+    heard, read, why = _held_files_of(table, key, instants, root, files, scope, versions, incarnation)
     return ipc_bytes(heard), read, why
 
 

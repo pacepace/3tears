@@ -2465,7 +2465,10 @@ class DeltaFolds:
             self._took(answer, asked_round=asked_round)
             # after an asked round, the ordinary round of what it left; after an ordinary round, asks come first again.
             # A round that published nothing (stale, no full) leaves nothing to fold after it
-            self._due_left = asked_round and answer[3] in {"folded", "nothing_due"} and bool(self._pending)
+            if asked_round:
+                self._due_left = answer[3] in {"folded", "nothing_due"} and bool(self._pending)
+            else:
+                self._due_left = False
             self._quiet_due = True
             # each folded file's epoch, as told: what every copy must be past before it goes (decision 54)
             self._doom((), {file: token for _, file, token in taken} | {share[2]: share[3] for share in pending})

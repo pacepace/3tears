@@ -260,6 +260,8 @@ try:
     import numpy as np
     import pyarrow as pa
     import pyarrow.compute as pc
+
+    from threetears.core.arrow_keys import distinct_rows
 except ImportError:  # NOSILENT: the snapshot extra is optional; a follower says so when built
     pa = None
 
@@ -3671,10 +3673,11 @@ class CopyFollower:
         unnamed = batch.filter(pc.is_null(epochs)) if epochs.null_count else None
         rows = batch.filter(pc.is_valid(epochs)) if unnamed is not None else batch
         columns = [_EPOCH] if at is None else [_EPOCH, followed.key[at]]
-        pairs = rows.select(columns).group_by(columns).aggregate([([], "count_all")])
+        # matched by Arrow's hash kernels (arrow_keys), never an Acero plan: a threaded plan can answer a null table
+        pairs, places = distinct_rows(rows, columns)
         named: dict[str, tuple[frozenset[str] | None, int]] = {}  # function-local: one entry a distinct epoch
         heard = pairs.column(_EPOCH).to_pylist()  # one a distinct (epoch, state), never one a key
-        counts = pairs.column("count_all").to_pylist()
+        counts = np.bincount(places, minlength=pairs.num_rows).tolist()
         values = pairs.column(columns[-1]).to_pylist() if at is not None else [None] * len(heard)
         for one, value, count in zip(heard, values, counts, strict=True):
             states, keys = named.get(one, (None if at is None else frozenset(), 0))
