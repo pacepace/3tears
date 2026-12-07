@@ -6,6 +6,26 @@ packages (bumped in lock-step).
 
 ## Unreleased
 
+### core: a versioned table's delta file records every column its write stored
+
+Every write of a versioned table (`row_versions`) appends the key's whole new version to L3, yet its delta file
+recorded the columns an upsert's `DO UPDATE SET` would name: never the key, `date_created`, `epoch` or the gone flag,
+for a single row only the columns it named, and for a load from files none. A copy or the fold applying the file over
+a held earlier version kept the held value of every column outside that set, while L3's newest version held NULL for a
+nullable column the write left out, the fixed default for a `server_default` column it left out, and the new
+`date_created`. Hit: copies of a versioned delta-file table written a row at a time (`save_to_store`, `save_entity`
+through it, `save_rows` through a store without a bulk door), for any of the three; written by `save_rows` in bulk or
+`save_arrow`, for a `server_default` column left out and for `date_created`. Reports' tables, written whole by
+`save_rows`, `save_arrow` and `load_files`, with no `server_default` and copies without `date_created`, were not. No
+file a real writer saved counted as whole (`DeltaTable.whole_rows`) for any copy's columns either. Each of those
+writes, `load_files` included, now records every column (`schema_sql.versioned_write_set`, the one rule they share).
+A table that keeps no versions is unchanged. The file format is unchanged: a row still names its set by index into
+the file's distinct sets, listed once in its metadata; a reader of any release reads the fuller sets as written, and a
+file written before keeps its narrower sets.
+
+**Changed:** `TableDelta.load` takes the columns a load's rows write (`written`, default none), carried with the part
+to where the file is made.
+
 ### core: the record of recent deletes matches keys in Arrow's kernels, no Acero plan
 
 `copy_key_work`'s record work (a page's newest entry a key, the probes' distinct leading parts, a pass's keys' floors,

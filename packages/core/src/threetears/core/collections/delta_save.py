@@ -187,7 +187,8 @@ def _planned(deltas: Mapping[str, TableDelta]) -> tuple[tuple[tuple[Any, ...], .
                     else ("path", os.fspath(rows))
                     for rows in part
                 )
-                segments.append(("load", given, tuple(rest[0]), _constants_bytes(rest[1])))
+                # and the columns its rows write (every column on a versioned table, TableDelta.load), plain names
+                segments.append(("load", given, tuple(rest[0]), _constants_bytes(rest[1]), tuple(rest[2])))
             elif kind == "deleted":
                 segments.append(("deleted", source(part)))
             else:
@@ -386,7 +387,7 @@ def save_delta_job(
             for kind, source, *rest in segments:
                 if kind == "load":
                     given = [_resolved(entry, handed) for entry in source]
-                    resolved.append(("load", given, list(rest[0]), _constants_of(rest[1])))
+                    resolved.append(("load", given, list(rest[0]), _constants_of(rest[1]), list(rest[2])))
                 elif kind == "deleted":
                     resolved.append(("deleted", _resolved(source, handed)))
                 else:
