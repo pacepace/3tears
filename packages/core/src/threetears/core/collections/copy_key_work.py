@@ -1225,7 +1225,7 @@ def _merged_of(
     )
     rows.hold(held)
     entries = recorded if record is not None and recorded is not None and recorded.num_rows else None
-    if entries is not None:
+    if record is not None and entries is not None:
         rows.seed(record_floors(record, keys, entries))
     # function-local: by file, the keys its changes were applied to (a commit of several records names one file: its
     # changes of a key are applied once, at its first record)
@@ -1606,7 +1606,7 @@ def _as_is_routes(
                 below_record += 1
                 whole = False
         if whole:
-            assert delta is not None  # noqa: S101 -- whole only for a file read above
+            assert delta is not None and name is not None  # noqa: S101 -- whole only for a file read above
             flags[mine] = True
             found.append((name, None if checked is None else checked.as_plain(), int(delta.rows.num_rows)))
         if earlier is not None:

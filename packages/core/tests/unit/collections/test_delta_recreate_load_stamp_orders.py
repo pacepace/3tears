@@ -41,6 +41,7 @@ remembered; every order is still walked file by file.
 
 from __future__ import annotations
 
+import asyncio
 import copy
 import itertools
 from collections.abc import Callable, Mapping, Sequence
@@ -303,9 +304,7 @@ async def _rebuilt(root: Path, point: str, *, failed: bool) -> Path:
         delta_file_unconfirmed=failed,
         s_min=_C,
     )
-    recreator = DeltaRecreator(
-        [FollowedTable.of(_SCHEMA)], l3, log, recovery=_Recovery(), page_size=50, root=root
-    )
+    recreator = DeltaRecreator([FollowedTable.of(_SCHEMA)], l3, log, recovery=_Recovery(), page_size=50, root=root)
     assert await recreator.recreate(_TABLE, name, token) == "recreated"
     return root / name
 
@@ -357,7 +356,9 @@ def _fork(held: HeldDeltaRows) -> HeldDeltaRows:
 
 def _pass_state(held: HeldDeltaRows) -> tuple[Any, ...]:
     """what decides one pass's next steps: its held rows, and every per-key array it keeps (held flags, floors, drops)."""
-    arrays = tuple(sorted((name, value.tobytes()) for name, value in vars(held).items() if isinstance(value, np.ndarray)))
+    arrays = tuple(
+        sorted((name, value.tobytes()) for name, value in vars(held).items() if isinstance(value, np.ndarray))
+    )
     return (tuple(sorted(_rows_of(held).items())), arrays)
 
 
@@ -468,7 +469,8 @@ async def _harness(root: Path) -> dict[tuple[str, bool], tuple[int, list[Any]]]:
                 files = {name: file for name, file in ordinary.items() if start_name == "empty" or name != "earlier"}
                 files["rebuilt"] = rebuilt
                 for mode_name, mode in (("one_pass", _OnePass(start)), ("pass_a_file", _PassAFile(start))):
-                    count, wrong = _orders(mode, files)
+                    # tens of thousands of orders a mode: seconds of CPU, walked off the loop (the stall limit)
+                    count, wrong = await asyncio.to_thread(_orders, mode, files)
                     before = results.get((mode_name, rule), (0, []))
                     results[(mode_name, rule)] = (
                         before[0] + count,

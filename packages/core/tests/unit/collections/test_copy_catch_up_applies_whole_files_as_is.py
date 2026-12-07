@@ -12,7 +12,7 @@ budget``), for files that held new runs and whole replaced offices.
 from __future__ import annotations
 
 import asyncio
-from collections.abc import Iterator
+from collections.abc import Iterator, Sequence
 from pathlib import Path
 from typing import Any
 
@@ -47,7 +47,11 @@ from packages.core.tests.copy_start_world_support import (  # noqa: E402
 )
 from threetears.core.collections import CollectionRegistry  # noqa: E402
 from threetears.core.collections.copy_follower import CopyFollower, PartialStamp  # noqa: E402
-from threetears.core.collections.delta_files import TableDelta, write_delta_file  # noqa: E402
+from threetears.core.collections.delta_files import (  # noqa: E402
+    TableDelta,
+    read_delta_table_checked,
+    write_delta_file,
+)
 from threetears.core.collections.schema_backed import rail_arrow_types  # noqa: E402
 from threetears.core.collections.volume_fulls import (  # noqa: E402
     FullTable,
@@ -413,7 +417,7 @@ _ROW_TYPES = {"state": pa.string(), "geo_id": pa.int64(), "votes": pa.int64(), "
 _ROW_KEY = ("state", "geo_id")
 
 
-def _rows_file(volume: Path, label: str, rows: list[tuple[str, int, int, int | None]]) -> str:
+def _rows_file(volume: Path, label: str, rows: Sequence[tuple[str, int, int, int | None]]) -> str:
     """a whole-rows delta file of ``results`` (every column written, key order): each row (state, geo, votes, epoch)."""
     delta = TableDelta(name="results", types=_ROW_TYPES, key=_ROW_KEY)
     delta.rows(
@@ -542,7 +546,7 @@ def test_a_file_whose_record_says_no_range_has_it_worked_out_from_its_epoch_colu
     early = _rows_file(_volume, "early", [("VA", 1, 1, earlier)])
     late = _rows_file(_volume, "late", [("VA", 1, 2, 21), ("VA", 2, 3, 20)])
     named = [("inc:2", early), ("inc:3", late)]
-    delta, _ = copy_key_work.read_delta_table_checked(_volume / late, table="results")
+    delta, _ = read_delta_table_checked(_volume / late, table="results")
     column = delta.rows.column("epoch")
     assert copy_key_work.row_epoch_range(delta) == (pc.min(column).as_py(), pc.max(column).as_py()) == (20, 21)
     flags, found, routes = _routed(_volume, named, (("inc:2", *said), ("inc:3", *said)))
@@ -604,7 +608,7 @@ def test_the_range_rule_adds_no_read_and_works_a_range_out_once_a_file_over_its_
     heard = [("inc:3", at) for at in range(5)]
     late = _rows_file(_volume, "late", [("VA", geo, geo, 100 + geo) for geo in range(5)])
     reads: list[str] = []
-    real_read = copy_key_work.read_delta_table_checked
+    real_read = read_delta_table_checked
 
     def counted_read(path: Path, **kwargs: Any) -> Any:
         reads.append(path.name)
@@ -679,7 +683,7 @@ def test_a_whole_file_with_stamped_rows_and_unstamped_clears_orders_by_its_rows_
 
     early = _rows_file(_volume, "early", [("VA", 1, 1, 10)])
     late = cleared_file("late", [("VA", 1, 2, 20), ("VA", 2, 3, 21)])
-    delta, _ = copy_key_work.read_delta_table_checked(_volume / late, table="results")
+    delta, _ = read_delta_table_checked(_volume / late, table="results")
     assert delta.prefixes is not None and delta.prefixes.num_rows and delta.prefix_epochs is None
     flags, found, routes = _routed(_volume, [("inc:2", early), ("inc:3", late)], ())
     assert (flags, found) == ([True, True], [late]), routes
