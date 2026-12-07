@@ -8,21 +8,25 @@ its pieces' store bytes, both in the manifest (``FullPart.fold_bytes``, ``FullPa
 keeps today's ``stat`` of its whole file.
 
 The pieces-2 parts here are built by hand from the manifest types, and their files are never written: any ``stat`` of
-one raises, and every ``stat`` is counted.
+one raises, and every ``stat`` is counted. Each round is judged at its front door: a fold of a state begins by reading
+its shares' delta files, so a due state whose delta file is absent raises naming that file; a commit's shares are in
+the round's answer; the gauge's bytes are in the answer of a round that folded another state for real.
 """
 
 from __future__ import annotations
 
-from dataclasses import replace
+from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import Any
 
 import pytest
 
-from threetears.core.collections import delta_fold
-from threetears.core.collections.delta_fold import FoldedTable, fold_round, recovery_round
-from threetears.core.collections.schema_backed import BIGINT_TYPE, STRING_TYPE, Column, TableSchema
-from threetears.core.collections.volume_fulls import (
+pa = pytest.importorskip("pyarrow")
+
+from threetears.core.collections.delta_files import TableDelta, versioned_write_id, write_delta_file  # noqa: E402
+from threetears.core.collections.delta_fold import FoldedTable, fold_round, recovery_round  # noqa: E402
+from threetears.core.collections.schema_backed import BIGINT_TYPE, STRING_TYPE, Column, TableSchema  # noqa: E402
+from threetears.core.collections.volume_fulls import (  # noqa: E402
     FullManifest,
     FullPart,
     FullPiece,
@@ -30,7 +34,7 @@ from threetears.core.collections.volume_fulls import (
     current_full_manifest,
     publish_full_manifest,
 )
-from threetears.core.testing.l1_tables import TEST_L1_TABLE
+from threetears.core.testing.l1_tables import TEST_L1_TABLE  # noqa: E402
 
 _TABLE = "lsf"
 _KEY = ("state", "run_id", "geo_id")
@@ -119,16 +123,34 @@ class _Stats:
         monkeypatch.setattr(Path, "stat", stat)
 
 
-class _Folded(Exception):
-    """raised in place of a fold: the state was judged due."""
+#: a delta file never written: a fold of a state sharing it raises naming it, the first thing the fold reads
+_ABSENT = "lsf/0002.arrow"
 
 
-def _no_fold(monkeypatch: pytest.MonkeyPatch, folded: list[str | None]) -> None:
-    def fold(base: Path, table: Any, scope: str | None, *args: Any, **kwargs: Any) -> Any:
-        folded.append(scope)
-        raise _Folded(scope)
+class _Sizes:
+    """every fold-bytes size a round takes of a part, by its state, kept by a spy on ``FullPart.fold_bytes``."""
 
-    monkeypatch.setattr(delta_fold, "_fold_state", fold)
+    def __init__(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        self.taken: list[tuple[str | None, int]] = []
+        real = FullPart.fold_bytes
+
+        def fold_bytes(part: FullPart, root: Path) -> int:
+            size = real(part, root)
+            self.taken.append((part.scope, size))
+            return size
+
+        monkeypatch.setattr(FullPart, "fold_bytes", fold_bytes)
+
+
+def _delta_file(root: Path, unique: str, rows: Any = None, clears: Sequence[Mapping[str, Any]] = ()) -> str:
+    """a delta file of the table on the volume: ``clears`` first, then ``rows``."""
+    types = {"state": pa.string(), "run_id": pa.int64(), "geo_id": pa.int64()}
+    delta = TableDelta(name=_TABLE, types=types, key=_KEY)
+    if clears:
+        delta.clears(list(clears))
+    if rows is not None:
+        delta.arrow(rows, [])
+    return write_delta_file(root, delta, versioned_write_id(5, unique))
 
 
 def _round(root: Path, *shares: tuple[str, str | None, str, str, int]) -> tuple[Any, ...]:
@@ -142,16 +164,14 @@ def test_a_pieces_2_part_with_no_side_files_on_the_volume_is_judged_due_by_its_m
     here) rather than by its pieces' side bytes: a share under half of them is not due, one at half is."""
     _full(tmp_path)
     stats = _Stats(monkeypatch)
-    folded: list[str | None] = []
-    _no_fold(monkeypatch, folded)
     half = sum(_SIDE_BYTES) // 2
 
-    answer = _round(tmp_path, (_TABLE, _PIECED, "lsf/0002.arrow", "inc:2", half - 1))
-    assert answer[3] == "nothing_due" and folded == [], "under half its side bytes: not due"
+    answer = _round(tmp_path, (_TABLE, _PIECED, _ABSENT, "inc:2", half - 1))
+    assert answer[3] == "nothing_due" and answer[4] == (), "under half its side bytes: not due"
 
-    with pytest.raises(_Folded):
-        _round(tmp_path, (_TABLE, _PIECED, "lsf/0002.arrow", "inc:2", half))
-    assert folded == [_PIECED], "at half its side bytes: due"
+    # its one share's file, read first by a fold of the state, is absent: the round raising naming it is the fold
+    with pytest.raises(FileNotFoundError, match="0002.arrow"):
+        _round(tmp_path, (_TABLE, _PIECED, _ABSENT, "inc:2", half))
     assert stats.of_pieced == [], "no stat of any file the pieces-2 part names"
 
 
@@ -160,14 +180,12 @@ def test_an_old_form_part_is_still_judged_due_by_its_whole_file_s_size(
 ) -> None:
     """Flips if an old-form part stops being sized by its whole file (decision 10 unchanged for the old form)."""
     _full(tmp_path)
-    folded: list[str | None] = []
-    _no_fold(monkeypatch, folded)
 
-    answer = _round(tmp_path, (_TABLE, _OLD, "lsf/0002.arrow", "inc:2", _OLD_BYTES // 2 - 1))
-    assert answer[3] == "nothing_due" and folded == []
-    with pytest.raises(_Folded):
-        _round(tmp_path, (_TABLE, _OLD, "lsf/0002.arrow", "inc:2", _OLD_BYTES // 2))
-    assert folded == [_OLD]
+    answer = _round(tmp_path, (_TABLE, _OLD, _ABSENT, "inc:2", _OLD_BYTES // 2 - 1))
+    assert answer[3] == "nothing_due" and answer[4] == ()
+    # its one share's file, read first by a fold of the state, is absent: the round raising naming it is the fold
+    with pytest.raises(FileNotFoundError, match="0002.arrow"):
+        _round(tmp_path, (_TABLE, _OLD, _ABSENT, "inc:2", _OLD_BYTES // 2))
 
 
 def test_a_commit_s_shares_and_the_gauge_size_a_pieces_2_part_from_its_manifest_with_no_stat(
@@ -177,20 +195,31 @@ def test_a_commit_s_shares_and_the_gauge_size_a_pieces_2_part_from_its_manifest_
     ``stat`` of a pieces-2 part: the shares see its side bytes, the gauge its side and store bytes, and the old-form
     part its whole file's size as before."""
     _full(tmp_path)
+    file = _delta_file(tmp_path, "w0002", clears=[{"state": "OH"}, {"state": "TX"}])
     stats = _Stats(monkeypatch)
-    seen: list[dict[str | None, int]] = []
 
-    def shares(root: Path, table: Any, file: str, token: str, sizes: Any = None) -> list[Any]:
-        seen.append(dict(sizes or {}))
-        return []
-
-    monkeypatch.setattr(delta_fold, "_shares", shares)
-
+    # the asked states alone are folded, and none is asked: the round answers the commit's shares, folding nothing
     answer = fold_round(
-        str(tmp_path), 1, (_plain(),), ((_TABLE, "lsf/0002.arrow", "inc:2"),), (), (), (), (), (), "keep", None, ()
+        str(tmp_path),
+        1,
+        (_plain(),),
+        ((_TABLE, file, "inc:2"),),
+        (),
+        (),
+        (),
+        (),
+        (),
+        "keep",
+        None,
+        (),
+        only_asked=True,
     )
 
-    assert seen == [{_PIECED: sum(_SIDE_BYTES), _OLD: _OLD_BYTES}]
+    # a cleared state's share is its part's bytes, as the round sized it: the shares carry the sizes the round took
+    assert sorted(answer[0]) == [
+        (_TABLE, _PIECED, file, "inc:2", sum(_SIDE_BYTES)),
+        (_TABLE, _OLD, file, "inc:2", _OLD_BYTES),
+    ]
     assert dict(answer[10]) == {_TABLE: sum(_SIDE_BYTES) + sum(_STORE_BYTES) + _OLD_BYTES}
     assert stats.of_pieced == []
 
@@ -201,17 +230,22 @@ def test_the_gauge_sizes_a_published_full_s_pieces_2_part_from_its_manifest_with
     """Flips if the gauge's sizing of the full a round published (after its folds) takes a ``stat`` of a pieces-2 part
     rather than its side and store bytes from the manifest."""
     _full(tmp_path)
+    # a state the full holds no part of folds for real (its delta named as its part), so the round publishes a full
+    # holding the pieces-2 part, and the gauge sizes that published full
+    rows = pa.table({"state": ["CA"], "run_id": pa.array([1], pa.int64()), "geo_id": pa.array([7], pa.int64())})
+    file = _delta_file(tmp_path, "w0003", rows=rows)
     stats = _Stats(monkeypatch)
 
-    def fold(base: Path, table: Any, scope: str | None, part: FullPart, *args: Any, **kwargs: Any) -> Any:
-        return replace(part, version="inc:2"), "written"
-
-    monkeypatch.setattr(delta_fold, "_fold_state", fold)
-
-    answer = _round(tmp_path, (_TABLE, _PIECED, "lsf/0002.arrow", "inc:2", sum(_SIDE_BYTES)))
+    answer = _round(tmp_path, (_TABLE, "state:CA", file, "inc:2", (tmp_path / file).stat().st_size))
 
     assert answer[3] == "folded"
-    assert dict(answer[10]) == {_TABLE: sum(_SIDE_BYTES) + sum(_STORE_BYTES) + _OLD_BYTES}
+    assert answer[4] == ((_TABLE, "state:CA", "reused", 1),), "the new state's delta named as its part"
+    published = current_full_manifest(tmp_path)
+    assert published is not None and published.name == answer[7]
+    assert {part.scope for part in published.tables[_TABLE].parts} == {_PIECED, _OLD, "state:CA"}
+    assert dict(answer[10]) == {
+        _TABLE: sum(_SIDE_BYTES) + sum(_STORE_BYTES) + _OLD_BYTES + (tmp_path / file).stat().st_size
+    }
     assert stats.of_pieced == []
 
 
@@ -222,16 +256,11 @@ def test_a_recovery_sizes_a_pieces_2_part_from_its_manifest_with_no_stat(
     _full(tmp_path)
     assert current_full_manifest(tmp_path) is not None
     stats = _Stats(monkeypatch)
-    seen: list[dict[str | None, int]] = []
+    sizes = _Sizes(monkeypatch)
 
-    def shares(root: Path, table: Any, file: str, token: str, sizes: Any = None) -> list[Any]:
-        seen.append(dict(sizes or {}))
-        raise _Folded(file)
+    # the recovery sizes every part, then shares its delta among them, reading the delta first: absent, it raises there
+    with pytest.raises(FileNotFoundError, match="0002.arrow"):
+        recovery_round(str(tmp_path), 1, _plain(), _ABSENT, "inc:2", (), (), "keep", None, ())
 
-    monkeypatch.setattr(delta_fold, "_shares", shares)
-
-    with pytest.raises(_Folded):
-        recovery_round(str(tmp_path), 1, _plain(), "lsf/0002.arrow", "inc:2", (), (), "keep", None, ())
-
-    assert seen == [{_PIECED: sum(_SIDE_BYTES), _OLD: _OLD_BYTES}]
+    assert sizes.taken == [(_PIECED, sum(_SIDE_BYTES)), (_OLD, _OLD_BYTES)], "each part sized once, before its shares"
     assert stats.of_pieced == []

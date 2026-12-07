@@ -62,7 +62,7 @@ from dataclasses import dataclass, replace
 from types import MappingProxyType
 from typing import Any, Final, Protocol
 
-from threetears.observe import BuildOnce, get_logger
+from threetears.observe import BuildOnce, contain, get_logger
 from threetears.observe.metrics import gauge
 
 try:
@@ -563,8 +563,11 @@ class _Holders:
                 continue
             try:
                 size = holder.measure(owner)
-            # a holder's fault is named in the report, never breaks it
-            except Exception as error:  # prawduct:allow prawduct/broad-except -- named under holders_failed
+            # a holder's fault is named in the report, never breaks it. Broad on purpose: a measure is any owner's
+            # code (register_holder), so no list of types can name what it raises; the fault is contained (logged
+            # and counted) as well as named under holders_failed
+            except Exception as error:  # prawduct:allow prawduct/broad-except -- contained, named under holders_failed
+                contain(error, log=log, what=f"process memory: holder {holder.name} could not be measured")
                 failed = (*failed, (holder.name, f"{type(error).__name__}: {error}"))
                 continue
             had = sizes.get(holder.name)
