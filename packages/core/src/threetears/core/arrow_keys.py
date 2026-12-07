@@ -59,6 +59,7 @@ __all__ = [
     "checked_prefixes",
     "decimal_texts",
     "distinct_keys",
+    "greatest_at_keys",
     "greatest_rows",
     "key_codes",
     "key_places",
@@ -284,6 +285,53 @@ def greatest_rows(rows: pa.Table, key: Sequence[str], values: pa.Array | pa.Chun
     np.fmax.at(greatest, group, numbers)
     found: np.ndarray = np.flatnonzero(numbers == greatest[group]).astype(np.int64, copy=False)
     return found
+
+
+def _keys_whole(rows: pa.Table, key: Sequence[str]) -> np.ndarray:
+    """whether each row's key holds no null (a join matches a null key to nothing)."""
+    whole = np.ones(rows.num_rows, dtype=bool)
+    for column in key:
+        whole &= np.asarray(pc.is_valid(_one(rows[column])).to_numpy(zero_copy_only=False), dtype=bool)
+    return whole
+
+
+def greatest_at_keys(
+    rows: pa.Table, values: pa.Array | pa.ChunkedArray, keys: pa.Table, key: Sequence[str]
+) -> tuple[np.ndarray, np.ndarray]:
+    """for each row of ``keys``, the greatest of ``values`` over the rows of ``rows`` holding its key: what
+    ``rows.group_by(key).aggregate([(value, "max")])`` hash-joined onto ``keys`` gives, a row of ``keys`` at a time.
+
+    As that join does, a key holding a null matches nothing; as Acero's ``max`` does, a null value is never the
+    greatest, and a key whose values are all null is not found.
+
+    :param rows: the rows looked in (``key``'s columns; other columns are not read)
+    :ptype rows: pa.Table
+    :param values: an integer a row of ``rows``, a row's at its row number
+    :ptype values: pa.Array | pa.ChunkedArray
+    :param keys: the keys looked for (``key``'s columns, of ``rows``' types)
+    :ptype keys: pa.Table
+    :param key: the key's columns
+    :ptype key: Sequence[str]
+    :return: each key's greatest value (int64; 0 where not found), and whether it was found
+    :rtype: tuple[np.ndarray, np.ndarray]
+    """
+    greatest = np.zeros(keys.num_rows, dtype=np.int64)
+    found = np.zeros(keys.num_rows, dtype=bool)
+    if not keys.num_rows or not rows.num_rows:
+        return greatest, found
+    numbers = pc.cast(_one(values), pa.int64())
+    usable = _keys_whole(rows, key) & np.asarray(pc.is_valid(numbers).to_numpy(zero_copy_only=False), dtype=bool)
+    held, asked = key_codes([rows.select(list(key)), keys.select(list(key))], key)
+    held = held[usable]
+    if not len(held):
+        return greatest, found
+    distinct, group = np.unique(held, return_inverse=True)
+    top = np.full(len(distinct), np.iinfo(np.int64).min, dtype=np.int64)
+    np.maximum.at(top, group, np.asarray(pc.fill_null(numbers, 0).to_numpy(zero_copy_only=False))[usable])
+    place = np.minimum(np.searchsorted(distinct, asked), len(distinct) - 1)
+    found = _keys_whole(keys, key) & (distinct[place] == asked)
+    greatest[found] = top[place[found]]
+    return greatest, found
 
 
 # -- an instant in a key, in one spelling --------------------------------------------------------------------------
