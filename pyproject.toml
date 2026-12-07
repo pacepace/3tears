@@ -678,6 +678,7 @@ module = [
     "threetears.core.collections.delta_fold",
     # and a table's delta files (Arrow IPC) and the rail's Arrow types its columns are typed by
     "threetears.core.collections.delta_files",
+    "threetears.core.collections.delta_keep",
     # and a batched invalidation's keys, packed and read as Arrow text columns
     "threetears.core.collections.invalidation_rows",
     # and a recreate's check of a file's keys against its record's, matched in Arrow
