@@ -36,7 +36,7 @@ from concurrent.futures import Future, ProcessPoolExecutor
 from concurrent.futures.process import BrokenProcessPool
 from typing import Any
 
-from threetears.core.process_memory import REPORT_SECONDS, job_name, job_running
+from threetears.core.process_memory import REPORT_SECONDS, HolderSize, job_name, job_running, register_holder
 from threetears.core.processes import start_pool_worker, start_worker_server
 from threetears.core.utils.cpu_quota import arrow_io_threads, effective_cpu_count
 from threetears.observe import get_logger
@@ -52,20 +52,25 @@ _PLAIN_SCALARS = (bytes, str, int, float, bool, type(None))
 _PLAIN_CONTAINERS = (tuple, list, frozenset)
 
 
-def require_plain(value: Any, *, what: str) -> None:
-    """refuse a value that is not plain data (see the module docstring).
+def require_plain(value: Any, *, what: str) -> int:
+    """refuse a value that is not plain data (see the module docstring); answer the bytes of its bytes and text, found
+    in the same walk (what a job's arguments hold while it is out: :class:`ProcessWorkers`' memory-report holder).
 
     :param value: the value
     :ptype value: Any
     :param what: what it is, for the message
     :ptype what: str
-    :return: nothing
-    :rtype: None
+    :return: the length of every bytes and text in it, summed
+    :rtype: int
     :raises TypeError: when the value, or anything in it, is not plain data
     """
     pending = [value]
+    size = 0
     while pending:
         item = pending.pop()
+        if isinstance(item, (bytes, str)):
+            size += len(item)
+            continue
         if isinstance(item, _PLAIN_SCALARS) or isinstance(item, type):
             continue
         if isinstance(item, _PLAIN_CONTAINERS):
@@ -75,6 +80,7 @@ def require_plain(value: Any, *, what: str) -> None:
             f"{what} holds a {type(item).__name__}: a worker process is handed plain data (bytes, text, numbers, "
             "and tuples, lists and frozensets of them), never an object"
         )
+    return size
 
 
 def _private_bytes() -> int:
@@ -183,6 +189,21 @@ class ProcessWorkers:
         self._stale = False
         #: pools replaced for a worker past ``private_bytes``: a diagnostic, written under ``_lock``
         self.retired = 0
+        #: the jobs given to workers and not yet answered, and their arguments' bytes (the joined keys a pass hands
+        #: over, say), held here while they are out: kept by :meth:`run_each` on the loop, read by the process's memory
+        #: report (:meth:`_in_flight_size`). Why (local run 16, 2026-12-07): each hand-off held a table's keys in the
+        #: serving process three or four times over, and nothing measured it
+        self._in_flight_jobs = 0
+        self._in_flight_bytes = 0
+        register_holder(self, f"process_workers.{name}", ProcessWorkers._in_flight_size)
+
+    def _in_flight_size(self) -> HolderSize:
+        """the jobs out with workers: their arguments' bytes, and how many.
+
+        :return: its size
+        :rtype: HolderSize
+        """
+        return HolderSize(nbytes=self._in_flight_bytes, count=self._in_flight_jobs)
 
     @property
     def workers(self) -> int:
@@ -227,13 +248,49 @@ class ProcessWorkers:
         :raises BrokenProcessPool: when a worker died (the pool is replaced at the next job)
         :raises Exception: what a run raised
         """
-        for args in argument_sets:
-            require_plain(args, what=f"the arguments of {job.__qualname__}")
+        sent = sum(require_plain(args, what=f"the arguments of {job.__qualname__}") for args in argument_sets)
         if not argument_sets:
             return []
+        self._in_flight_jobs += len(argument_sets)
+        self._in_flight_bytes += sent
+        try:
+            answers = await self._answers(job, argument_sets)
+        finally:
+            self._in_flight_jobs -= len(argument_sets)
+            self._in_flight_bytes -= sent
+        if self._private_bytes is None:
+            return answers
+        held = max(private for _, private in answers)
+        if held > self._private_bytes and not self._stale:
+            log.info(
+                "a worker process held past its private memory after a job; its pool is replaced at the next job",
+                extra={
+                    "extra_data": {
+                        "pool": self._name,
+                        "job": job_name(job),
+                        "private_bytes": held,
+                        "bound": self._private_bytes,
+                    }
+                },
+            )
+            self._stale = True
+        return [answer for answer, _ in answers]
+
+    async def _answers(self, job: Callable[..., Any], argument_sets: Sequence[tuple[Any, ...]]) -> list[Any]:
+        """:meth:`run_each`'s runs submitted and answered, a dead worker's death said in the pool's words.
+
+        :param job: the job
+        :ptype job: Callable[..., Any]
+        :param argument_sets: each run's arguments, checked
+        :ptype argument_sets: Sequence[tuple[Any, ...]]
+        :return: each run's answer, as the worker gave it
+        :rtype: list[Any]
+        :raises BrokenProcessPool: when a worker died (the pool is replaced at the next job)
+        :raises Exception: what a run raised
+        """
         futures = await asyncio.to_thread(self._submitted, job, list(argument_sets))
         try:
-            answers = list(await asyncio.gather(*(asyncio.wrap_future(future) for future in futures)))
+            return list(await asyncio.gather(*(asyncio.wrap_future(future) for future in futures)))
         except BrokenProcessPool as error:
             if not self._broken:
                 log.warning(
@@ -246,16 +303,6 @@ class ProcessWorkers:
                 f"a worker process of the {self._name!r} pool died running {job.__qualname__} (killed, or a crash in "
                 "native code: its stderr holds the fault's traceback); the pool is replaced at the next job"
             ) from error
-        if self._private_bytes is None:
-            return answers
-        held = max(private for _, private in answers)
-        if held > self._private_bytes and not self._stale:
-            log.info(
-                "a worker process held past its private memory after a job; its pool is replaced at the next job",
-                extra={"extra_data": {"pool": self._name, "private_bytes": held, "bound": self._private_bytes}},
-            )
-            self._stale = True
-        return [answer for answer, _ in answers]
 
     def _submitted(self, job: Callable[..., Any], argument_sets: list[tuple[Any, ...]]) -> list[Future[Any]]:
         """submit each run to the pool, made (or replaced, after a worker died) first: on a thread.

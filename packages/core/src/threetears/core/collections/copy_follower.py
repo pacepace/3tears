@@ -118,6 +118,7 @@ from threetears.observe import PeriodicTask, contain, get_logger, retry_until_do
 from threetears.observe.metrics import counter, gauge
 
 from threetears.core.cache.duckdb import STAGE_PREFIX, StagedChange, WholeKind
+from threetears.core.process_memory import ArrowHeld, HolderSize, register_holder, unregister_holders
 from threetears.core.collections.complete_copy import DEFAULT_PAGE_SIZE, Unsettled, rail_arrow_types
 from threetears.core.collections.copy_rail import rail_typed
 from threetears.core.collections.copy_key_work import (
@@ -2328,6 +2329,13 @@ class _TableState:
     :ivar after_files: keys heard with no epoch while the table waits for its full or holds changes by file name: they
         name no file, and a pass reads them as they are now (a key of no epoch is read by key, as before), so they are
         heard only once every change held by file name is, never ahead of an older one. Empty: none
+    :ivar put_back: the batches of ``heard`` (by identity) a pass put back from a worker's answer
+        (:meth:`CopyFollower._put_back`): measured alone in the process's memory report, nothing else. Each is a select
+        over the answer's bytes, which keeps the whole answer alive. Let go with its batch (:meth:`heard_now`,
+        :meth:`parked_behind_write`, :meth:`covered_by_whole`), so it never keeps a batch ``heard`` let go of; one
+        joined with others into the parked batch is measured as that batch (``write_parked``). Why
+        (local run 16, 2026-12-07): the serving process's large blocks rose to 861 MiB with Arrow's pool at 1 MiB, and
+        these were a prime suspect nothing measured. Empty: none
     """
 
     heard: tuple[Any, ...] = ()
@@ -2347,6 +2355,7 @@ class _TableState:
     files_judge: _FilesJudge | None = None
     after_files: tuple[Any, ...] = ()
     files_confirmed: Mapping[str, str] = field(default_factory=frozen)
+    put_back: tuple[Any, ...] = ()
 
     @property
     def files_heard_keys(self) -> int:
@@ -2448,6 +2457,7 @@ class _TableState:
             heard_scopes=scopes,
             write_parked=parked,
             write_parked_under=self.write_parked_under if parked is not None else frozenset(),
+            put_back=tuple(batch for batch in self.put_back if id(batch) in still),
         )
 
     def parked_behind_write(self, parked: Any, under: frozenset[str], rest: tuple[Any, ...]) -> _TableState:
@@ -2467,7 +2477,10 @@ class _TableState:
         # function-local: the batches' identities, each batch alive in ``heard`` while it is used
         still = {id(batch) for batch in heard}
         scopes = tuple(pair for pair in self.heard_scopes if id(pair[0]) in still)
-        return replace(self, heard=heard, heard_scopes=scopes, write_parked=parked, write_parked_under=under)
+        put_back = tuple(batch for batch in self.put_back if id(batch) in still)
+        return replace(
+            self, heard=heard, heard_scopes=scopes, write_parked=parked, write_parked_under=under, put_back=put_back
+        )
 
     def with_heard_scopes(self, pairs: tuple[tuple[Any, Any], ...]) -> _TableState:
         """this state with ``pairs`` (a batch heard and its keys' states) added to :attr:`heard_scopes`, those of a
@@ -2504,6 +2517,7 @@ class _TableState:
             whole=whole,
             write_parked=None,
             write_parked_under=frozenset(),
+            put_back=(),
         )
 
 
@@ -2864,6 +2878,35 @@ class FollowerBackend(FollowerStages, Protocol):
         ...
 
 
+@dataclass(frozen=True, slots=True, eq=False)
+class _HolderMeasures:
+    """one :class:`~threetears.core.process_memory.ArrowHeld` a holder of the copy follower, each read on the
+    reporter's thread alone (its remembered batches its own)."""
+
+    heard: ArrowHeld = field(default_factory=ArrowHeld)
+    write_parked: ArrowHeld = field(default_factory=ArrowHeld)
+    put_back: ArrowHeld = field(default_factory=ArrowHeld)
+    light_parked: ArrowHeld = field(default_factory=ArrowHeld)
+    after_files: ArrowHeld = field(default_factory=ArrowHeld)
+    heard_scopes: ArrowHeld = field(default_factory=ArrowHeld)
+    judged: ArrowHeld = field(default_factory=ArrowHeld)
+    staged: ArrowHeld = field(default_factory=ArrowHeld)
+    left_out: ArrowHeld = field(default_factory=ArrowHeld)
+    backfill: ArrowHeld = field(default_factory=ArrowHeld)
+
+
+def _top_part(parts: Mapping[str, int]) -> str | None:
+    """the part holding most, for a holder's line; None when none holds any.
+
+    :param parts: each part's bytes or count
+    :ptype parts: Mapping[str, int]
+    :return: its name
+    :rtype: str | None
+    """
+    best = max(parts.items(), key=lambda item: (item[1], item[0]), default=None)
+    return None if best is None or not best[1] else best[0]
+
+
 class CopyFollower:
     """keeps tables whole in a DuckDB backend, current to the writer's settled stamp, by the keys each epoch changed.
 
@@ -3122,6 +3165,30 @@ class CopyFollower:
         #: covers by name hold changes the copy already has, so a load's unconfirmed file among them is waited for by
         #: nobody (:meth:`_file_wanted`, 0.96.2)
         self._loaded_entries: Mapping[str, FullTable] = frozen()
+        #: what the copy's Arrow state keeps alive, measured for the process's memory report (:meth:`_heard_size` and
+        #: the rest): one measure a holder, each read on the reporter's thread alone; and the pass line's own
+        #: (:meth:`_pending_line`), on the loop alone
+        self._measures = _HolderMeasures()
+        self._pass_measure = ArrowHeld()
+        # the follower's holders in the process's memory report (``process_memory.register_holder``), each measured
+        # from the owner's state replaced whole, on the reporter's thread. Overlapping by design: ``put_back`` and
+        # ``light_parked`` are parts of ``heard`` or of the parked batch, measured alone to name them
+        for name, measure in (
+            ("copy_follower.heard", CopyFollower._heard_size),
+            ("copy_follower.write_parked", CopyFollower._write_parked_size),
+            ("copy_follower.put_back", CopyFollower._put_back_size),
+            ("copy_follower.light_parked", CopyFollower._light_parked_size),
+            ("copy_follower.after_files", CopyFollower._after_files_size),
+            ("copy_follower.heard_scopes", CopyFollower._heard_scopes_size),
+            ("copy_follower.full_wait_judge", CopyFollower._judged_size),
+            ("copy_follower.files_heard", CopyFollower._files_heard_size),
+            ("copy_follower.table_entries", CopyFollower._entries_size),
+            ("copy_follower.staged_keys", CopyFollower._staged_size),
+            ("copy_follower.left_out", CopyFollower._left_out_size),
+            ("copy_follower.backfill", CopyFollower._backfill_size),
+            ("copy_follower.inbox", CopyFollower._inbox_size),
+        ):
+            register_holder(self, name, measure)
 
     # --- each table's state: one record a table, replaced whole ------------------------------------------------------
 
@@ -3713,7 +3780,9 @@ class CopyFollower:
         if rows is None or not rows.num_rows:
             return
         back = (rows.select([*self._tables[table].key, _EPOCH]),)
-        self._put(table, self._states[table].heard_ahead(back, rows.num_rows if keys is None else keys))
+        state = self._states[table].heard_ahead(back, rows.num_rows if keys is None else keys)
+        # measured alone in the memory report (_TableState.put_back): the same batch, by identity
+        self._put(table, replace(state, put_back=(*back, *state.put_back)))
 
     def _put_heard_back(self, table: str, batches: tuple[Any, ...]) -> None:
         """put batches of keys taken back pending, ahead of what was heard since (the owner's).
@@ -3957,7 +4026,13 @@ class CopyFollower:
         self._put(
             table,
             replace(
-                self._states[table], heard=(), heard_count=0, files_heard=frozen(), files_judge=None, after_files=()
+                self._states[table],
+                heard=(),
+                heard_count=0,
+                files_heard=frozen(),
+                files_judge=None,
+                after_files=(),
+                put_back=(),
             ),
         )
 
@@ -7232,6 +7307,7 @@ class CopyFollower:
                             "partitions_waiting": self._partitions_waiting(),
                             "held": sorted(held),
                             "taken": taken,
+                            "pending": self._pending_line(),
                             "seconds": {
                                 "before_stage": round(staging - began, 3),
                                 "stage": round(staged_at - staging, 3),
@@ -7345,6 +7421,7 @@ class CopyFollower:
                         "taken": taken,
                         "staged_keys": sum(batch.num_rows for pairs in self._staged_heard.values() for batch in pairs),
                         "kept_keys": {name: held.pairs.num_rows for name, held in sorted(self._keeping.items())},
+                        "pending": self._pending_line(),
                         "seconds": {
                             "before_stage": round(staging - began, 3),
                             "stage": round(staged_at - staging, 3),
@@ -7614,7 +7691,8 @@ class CopyFollower:
         What the empty apply did besides, kept here: the pass's stage bookkeeping let go (all empty but the carry of
         kept stages, ended as an apply ends it, :meth:`_keep_left_out`), the follower's phase said, the checkpoint
         asked whether one is due, and the messages heard meanwhile drained. Not kept, as nothing was applied: a new
-        mark, ``status().applied``, ``last_apply_seconds``, and the INFO line of a pass applied (a DEBUG line here).
+        mark, ``status().applied``, ``last_apply_seconds``, and the line of a pass applied (its own INFO line here, with
+        the keys pending: :meth:`_pending_line`).
 
         :param label: the stamp this pass would label the copy with (:meth:`_label`)
         :ptype label: Any
@@ -7639,11 +7717,14 @@ class CopyFollower:
         self._staged_files = frozen()
         current = self._marks_current(self._staging_marks)
         moved = label != self._status.stamp or dict(current) != dict(self._current_marks)
-        log.debug(
+        # at INFO with the keys pending (local run 16, 2026-12-07: the copy applied nothing for its last 14 minutes,
+        # and at DEBUG nothing said why or what it held)
+        log.info(
             "copy follower pass applied nothing: every key it took names a scope a write holds",
             extra={
                 "extra_data": {
                     "taken": dict(taken),
+                    "pending": self._pending_line(),
                     "held": len(held),
                     "relabelled": moved,
                     "seconds": round(time.monotonic() - began, 3),
@@ -11071,6 +11152,8 @@ class CopyFollower:
             self._range_task = None
         # a stopped copy holds no state for the writer's cut: its gauge reads 0, never the count at the stop
         self._set_range_waits(frozen())
+        # a stopped copy's holders are not reported (its state may outlive the stop until the follower is let go)
+        unregister_holders(self)
         self._status.phase = FollowerPhase.STOPPED
 
     # --- reading ---------------------------------------------------------------------------------
@@ -11132,6 +11215,220 @@ class CopyFollower:
         """
         rows, self._rows_since_mark = self._rows_since_mark, 0
         return rows
+
+    # --- what it holds, for the process's memory report -------------------------------------------------------------
+
+    def _heard_size(self) -> HolderSize:
+        """the keys heard and not applied (:attr:`_TableState.heard`), less those parked behind a write (their own
+        holder): bytes kept alive, keys, and the table holding most. Read on the reporter's thread, of the states
+        replaced whole; one lookup a batch, never a walk per key.
+
+        :return: its size
+        :rtype: HolderSize
+        """
+        states = self._states
+        found = self._measures.heard.measure_by(
+            (name, tuple(batch for batch in state.heard if batch is not state.write_parked))
+            for name, state in states.items()
+            if state.heard
+        )
+        keys = sum(
+            state.heard_count - (state.write_parked.num_rows if state.write_parked is not None else 0)
+            for state in states.values()
+        )
+        return HolderSize(nbytes=sum(found.values()), count=keys, top=_top_part(found))
+
+    def _write_parked_size(self) -> HolderSize:
+        """the keys parked behind a write in progress (:attr:`_TableState.write_parked`, one joined batch a table).
+
+        :return: its size
+        :rtype: HolderSize
+        """
+        states = self._states
+        found = self._measures.write_parked.measure_by(
+            (name, (state.write_parked,)) for name, state in states.items() if state.write_parked is not None
+        )
+        keys = sum(state.write_parked.num_rows for state in states.values() if state.write_parked is not None)
+        return HolderSize(nbytes=sum(found.values()), count=keys, top=_top_part(found))
+
+    def _put_back_size(self) -> HolderSize:
+        """the batches a pass put back from a worker's answer (:attr:`_TableState.put_back`): a part of ``heard``, or
+        of the parked batch, measured alone; each keeps the whole answer alive.
+
+        :return: its size
+        :rtype: HolderSize
+        """
+        states = self._states
+        found = self._measures.put_back.measure_by(
+            (name, state.put_back) for name, state in states.items() if state.put_back
+        )
+        keys = sum(batch.num_rows for state in states.values() for batch in state.put_back)
+        return HolderSize(nbytes=sum(found.values()), count=keys, top=_top_part(found))
+
+    def _light_parked_size(self) -> HolderSize:
+        """the batch a pass put back of the states a load's waits hold (:attr:`_TableState.parked`): a part of
+        ``heard``, measured alone.
+
+        :return: its size
+        :rtype: HolderSize
+        """
+        states = self._states
+        found = self._measures.light_parked.measure_by(
+            (name, (state.parked,)) for name, state in states.items() if state.parked is not None
+        )
+        keys = sum(state.parked.num_rows for state in states.values() if state.parked is not None)
+        return HolderSize(nbytes=sum(found.values()), count=keys, top=_top_part(found))
+
+    def _after_files_size(self) -> HolderSize:
+        """keys heard with no epoch while changes are held by file name (:attr:`_TableState.after_files`).
+
+        :return: its size
+        :rtype: HolderSize
+        """
+        states = self._states
+        found = self._measures.after_files.measure_by(
+            (name, state.after_files) for name, state in states.items() if state.after_files
+        )
+        keys = sum(batch.num_rows for state in states.values() for batch in state.after_files)
+        return HolderSize(nbytes=sum(found.values()), count=keys, top=_top_part(found))
+
+    def _heard_scopes_size(self) -> HolderSize:
+        """the states found of batches heard (:attr:`_TableState.heard_scopes`), an Arrow column a batch.
+
+        :return: its size; its count the batches
+        :rtype: HolderSize
+        """
+        states = self._states
+        found = self._measures.heard_scopes.measure_by(
+            (name, tuple(scopes for _, scopes in state.heard_scopes))
+            for name, state in states.items()
+            if state.heard_scopes
+        )
+        pairs = sum(len(state.heard_scopes) for state in states.values())
+        return HolderSize(nbytes=sum(found.values()), count=pairs, top=_top_part(found))
+
+    def _judged_size(self) -> HolderSize:
+        """the keys a wait past the held cap forgot, kept to judge the full against (:attr:`FullWait.judge`).
+
+        :return: its size
+        :rtype: HolderSize
+        """
+        states = self._states
+        judged = tuple(
+            (name, state.full_after.judge)
+            for name, state in states.items()
+            if state.full_after is not None and state.full_after.judge
+        )
+        found = self._measures.judged.measure_by(judged)
+        keys = sum(batch.num_rows for _, batches in judged for batch in batches)
+        return HolderSize(nbytes=sum(found.values()), count=keys, top=_top_part(found))
+
+    def _files_heard_size(self) -> HolderSize:
+        """the changes held by file name (:attr:`_TableState.files_heard`): one small entry an epoch, whose bytes
+        nothing keeps, so a count of epochs alone.
+
+        :return: its size
+        :rtype: HolderSize
+        """
+        counts = {name: len(state.files_heard) for name, state in self._states.items() if state.files_heard}
+        return HolderSize(nbytes=None, count=sum(counts.values()), top=_top_part(counts))
+
+    def _entries_size(self) -> HolderSize:
+        """the per-table entries of one a file, a wait, a partition or a prefix cleared: the files confirmed
+        (:attr:`_TableState.files_confirmed`), the files waited for, the partitions queued and the prefixes cleared;
+        small Python entries, counted.
+
+        :return: its size
+        :rtype: HolderSize
+        """
+        counts = {
+            name: len(state.files_confirmed) + len(state.file_waits) + len(state.partitions) + len(state.cleared)
+            for name, state in self._states.items()
+        }
+        return HolderSize(nbytes=None, count=sum(counts.values()), top=_top_part(counts))
+
+    def _staged_size(self) -> HolderSize:
+        """a pass's keyed stage kept beside the copy until its apply: the keys staged at their epochs, with their
+        scopes, and the keys each partition stage replaces.
+
+        :return: its size; its count the keys staged
+        :rtype: HolderSize
+        """
+        heard, scope_rows, touched = self._staged_heard, self._staged_scope_rows, self._staged_touched
+        found = self._measures.staged.measure_by(
+            (name, (*heard.get(name, ()), *scope_rows.get(name, ()), *touched.get(name, ())))
+            for name in {*heard, *scope_rows, *touched}
+        )
+        keys = sum(batch.num_rows for batches in heard.values() for batch in batches)
+        return HolderSize(nbytes=sum(found.values()), count=keys, top=_top_part(found))
+
+    def _left_out_size(self) -> HolderSize:
+        """the keys a stage left out of the change in hand (:meth:`_still`, :meth:`_leave_out`), and those kept staged
+        for the next change (:attr:`_keeping`).
+
+        :return: its size; its count the keys kept staged
+        :rtype: HolderSize
+        """
+        leaving, returning, keeping = self._leaving, self._returning, self._keeping
+        found = self._measures.left_out.measure_by(
+            (
+                name,
+                (
+                    leaving.get(name),
+                    returning.get(name),
+                    *((keeping[name].pairs, keeping[name].scopes) if name in keeping else ()),
+                ),
+            )
+            for name in {*leaving, *returning, *keeping}
+        )
+        keys = sum(kept.pairs.num_rows for kept in keeping.values())
+        return HolderSize(nbytes=sum(found.values()), count=keys, top=_top_part(found))
+
+    def _backfill_size(self) -> HolderSize:
+        """a start's back fill still to load (:attr:`_backfill`) and the runs held for the writer's cut
+        (:attr:`_range_waits`): Arrow plans.
+
+        :return: its size; its count the plans' rows
+        :rtype: HolderSize
+        """
+        backfill, ranges = self._backfill, self._range_waits
+        found = self._measures.backfill.measure_by(
+            (
+                *((name, (plan,)) for name, plan in backfill.items()),
+                *((name, (runs,)) for (name, _), runs in ranges.items()),
+            )
+        )
+        rows = sum(plan.num_rows for plan in backfill.values()) + sum(runs.num_rows for runs in ranges.values())
+        return HolderSize(nbytes=sum(found.values()), count=rows, top=_top_part(found))
+
+    def _inbox_size(self) -> HolderSize:
+        """the messages heard and not yet drained (:attr:`_inbox`): counted by its chunks (about log2 of them), never
+        walked; their keys' bytes are measured once drained, as ``heard``.
+
+        :return: its size
+        :rtype: HolderSize
+        """
+        return HolderSize(nbytes=None, count=sum(len(chunk) for chunk in self._inbox))
+
+    def _pending_line(self) -> dict[str, dict[str, Any]]:
+        """each table's keys heard and not applied, for a pass's line: the keys, the bytes kept alive behind them (each
+        root buffer once), and those parked behind a write. On the loop, by its own measure: one lookup a batch seen
+        before, the roots of a batch heard since (one step a buffer, never one a key).
+
+        :return: by table, those holding any (function-local, read-only after)
+        :rtype: dict[str, dict[str, Any]]
+        """
+        states = self._states
+        held = {name: state for name, state in states.items() if state.heard}
+        found = self._pass_measure.measure_by((name, state.heard) for name, state in held.items())
+        line: dict[str, dict[str, Any]] = {}
+        for name in sorted(held):
+            state = held[name]
+            entry: dict[str, Any] = {"keys": state.heard_count, "mib": round(found.get(name, 0) / (1 << 20), 1)}
+            if state.write_parked is not None:
+                entry["parked_keys"] = state.write_parked.num_rows
+            line[name] = entry
+        return line
 
     def status(self) -> FollowerStatus:
         """what the follower is doing, with each table's pending keys counted now.
