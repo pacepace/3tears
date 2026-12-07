@@ -5286,6 +5286,8 @@ def recovery_round(
     below: int | None,
     open_files: tuple[str, ...],
     pinned: tuple[str, ...] | None = (),
+    *,
+    share_step: Callable[[Path, Folding, str, str, Mapping[str | None, int] | None], list[_Share]] | None = None,
 ) -> tuple[Any, ...]:
     """a recovery's fold, in a worker process (decision 28): the recovery delta folded into every state it reaches
     (its rows' and markers' states, and those its cleared prefixes reach), every other part kept as it is; every part
@@ -5326,6 +5328,10 @@ def recovery_round(
     :param pinned: the full manifests live copies read now (``CopyPositions.pinned_fulls``), read by the owner before
         this round: every file one names is kept; None (the beats could not be read) deletes no file of the fulls
     :ptype pinned: tuple[str, ...] | None
+    :param share_step: shares the recovery delta among the states from each part's size (``root, table, file, token,
+        sizes``); None, as every caller in this package passes, is the recovery's own sharing. It exists so a test can
+        see the sizes the sharing receives without reaching a private: the recovery neither returns nor logs them
+    :ptype share_step: Callable | None
     :return: ``(outcome, manifest, states, deleted, full_bytes, covered)``: ``"recovered"``, ``"stale"`` or
         ``"no_full"``; the manifest published (or the current one); the states folded; the fulls' files deleted; the
         table's ``(table, bytes of its parts)`` once recovered; and, deleting, the delta files it covers, for the owner
@@ -5343,7 +5349,8 @@ def recovery_round(
     # each part's fold bytes: a stat of an old-form part's whole file, a pieces-2 part's from its manifest (no stat)
     sizes = {part.scope: part.fold_bytes(base) for part in entry.parts}
     by_scope: dict[str | None, list[_Share]] = {}
-    for share in _shares(base, table, file, token, sizes):
+    sharing = _shares if share_step is None else share_step
+    for share in sharing(base, table, file, token, sizes):
         by_scope.setdefault(share[1], []).append(share)
     parts: list[FullPart] = []
     written: list[str] = []
@@ -5807,6 +5814,9 @@ def fold_round(
     ranging: tuple[tuple[str, tuple[str, ...]], ...] = (),
     asked_at: tuple[tuple[str, tuple[tuple[str, str], ...]], ...] = (),
     only_asked: bool = False,
+    *,
+    fold_step: Callable[[Path, Folding, str | None, FullPart | None, Sequence[_Share]], tuple[FullPart, str]]
+    | None = None,
 ) -> tuple[Any, ...]:
     """one round of folds, in a worker process: note the commits' files, fold each state due, publish, delete the
     fulls' old files, and the covered delta files when ``retention`` is ``"delete"``.
@@ -5863,6 +5873,11 @@ def fold_round(
     :ptype asked_at: tuple
     :param only_asked: fold the asked states alone, whatever else is due
     :ptype only_asked: bool
+    :param fold_step: folds one due state into its new part (``root, table, scope, part, shares``) and says how
+        (``"written"`` or ``"reused"``); None, as every caller in this package passes, is the round's own fold. It
+        exists so a test can fold a state of a hand-built full whose files are not on the volume, and see what the
+        round does with the part it gets back, without reaching a private
+    :ptype fold_step: Callable | None
     :return: ``(pending, reused, doomed, outcome, folded, deleted, swept, manifest, pid, renewed, full_bytes)``: the
         state for the next round, the round's outcome (:data:`_ROUNDS`), each state folded as ``(table, scope, how,
         rows)``, the files deleted, the orphans swept (by name), the manifest published (or the current one), this
@@ -5956,7 +5971,9 @@ def fold_round(
         was_asked = scope in asked or _EVERY_STATE in asked
         if not was_asked and (only_asked or not due):
             continue
-        new_part, how = _fold_state(base, config[table], scope, part, state_shares)
+        new_part, how = (_fold_state if fold_step is None else fold_step)(
+            base, config[table], scope, part, state_shares
+        )
         if how == "reused":
             named_parts.append(new_part.whole_file)
         tables_now[table] = FullTable(
