@@ -219,7 +219,7 @@ async def test_a_start_loads_every_part_and_reports_each_parts_version(tmp_path:
     assert staged.marks == {_TABLE: "inc:4"}
     assert staged.rows == 5
     # a part is Arrow IPC, closed by its checksum
-    part = read_volume_file(tmp_path / va.file)
+    part = read_volume_file(tmp_path / va.whole_file)
     assert part.schema.metadata[b"threetears.full.version"] == b"inc:7"
     assert part.num_rows == 3
 
@@ -314,7 +314,7 @@ async def test_each_part_a_copy_loads_is_checked_and_counted_by_outcome_with_its
     with pytest.raises(ValueError, match="its manifest says 4"):
         await VolumeFulls(tmp_path, [_FOLLOWED]).stage(_backend())
     assert _part_checks("rows_differ") == (differ[0] + 1, differ[1] + 1)
-    damaged = tmp_path / va.file
+    damaged = tmp_path / va.whole_file
     body = bytearray(damaged.read_bytes())
     body[len(body) // 2] ^= 0xFF
     damaged.write_bytes(bytes(body))

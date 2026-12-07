@@ -132,7 +132,7 @@ def _served(shared: SharedCopy) -> dict[str, bytes]:
 
 def _body(root: Path, part: FullPart) -> bytes:
     """a volume file's IPC bytes: the file without its checksum trailer."""
-    return (root / part.file).read_bytes()[:-_TRAILER]
+    return (root / part.whole_file).read_bytes()[:-_TRAILER]
 
 
 # --- what the writer writes ------------------------------------------------------------------------------------------
@@ -152,7 +152,7 @@ def test_the_writer_names_the_copys_part_a_states_file_is(tmp_path: Path) -> Non
     assert (mixed.layout, mixed.part) == (None, None), "a file of two scope values is never one part"
     plain = write_full_part(tmp_path, _TABLE, "state:TX", _votes("TX", [1]), "inc:4", key=_KEY)
     assert (plain.layout, plain.part) == (None, None)
-    with pa.memory_map(str(tmp_path / part.file)) as source:
+    with pa.memory_map(str(tmp_path / part.whole_file)) as source:
         schema = pa.ipc.open_file(pa.BufferReader(source.read_buffer().slice(0, source.size() - _TRAILER))).schema
     assert COLUMN_TOKENS_KEY in (schema.metadata or {}), "the file carries a store part's column tokens"
 
@@ -221,11 +221,11 @@ async def test_a_damaged_store_layout_part_fails_the_load(tmp_path: Path) -> Non
     """Flips if a store-layout part whose bytes no longer match its checksum is served: taken as is, it is hashed as
     it is copied, and a mismatch fails the load."""
     part = _new_part(tmp_path, "TX", [1, 2, 3])
-    raw = bytearray((tmp_path / part.file).read_bytes())
+    raw = bytearray((tmp_path / part.whole_file).read_bytes())
     at = raw.find(b"\x0a\x00\x00\x00\x00\x00\x00\x00")  # a value of votes (10) in the batch's body
     assert at > 0
     raw[at] = 0x0B
-    (tmp_path / part.file).write_bytes(bytes(raw))
+    (tmp_path / part.whole_file).write_bytes(bytes(raw))
     manifest = publish_full_manifest(tmp_path, term=1, tables={_TABLE: FullTable(version="inc:4", parts=(part,))})
     shared = await SharedCopy([_FOLLOWED]).started()
     try:

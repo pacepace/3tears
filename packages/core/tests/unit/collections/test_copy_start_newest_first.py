@@ -578,7 +578,7 @@ def _swept_one_state(volume: Path) -> tuple[str, list[str]]:
     for file in swept.own_files():
         (volume / file).unlink()
     left = [file for part in old.parts if part is not swept for file in part.own_files()]
-    return swept.file, left
+    return swept.whole_file, left
 
 
 async def test_a_back_fill_meeting_a_volume_error_on_a_part_s_lookup_keeps_its_plan_and_replans_nothing(
