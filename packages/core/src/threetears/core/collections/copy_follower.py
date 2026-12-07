@@ -2284,8 +2284,11 @@ class FollowerStatus:
     :ivar full_reach: each table in :attr:`waiting_for_full` whose wait is for lost or deleted delta files of commits
         too big to list that each named the states it touched, onto those states (decision 54 (c)); a table waiting for
         the whole table's full (a reset, a lost log, a record naming no states) is not in it
-    :ivar held_files: each table holding changes by file name (decision 58: heard while it waited for its full, never
-        held as keys), onto how many files (epochs) it holds; read from the follower's state at each call
+    :ivar held_files: each table holding changes by file name (decision 58 and its 2026-12-07 amendment: every
+        change heard of a table on delta files, never held as keys), onto how many files (epochs) it holds; read from
+        the follower's state at each call
+    :ivar held_file_keys: each table holding changes by file name, onto the keys they name (counted in
+        :attr:`pending` for a table not waiting for its full): :attr:`pending` less these is what it holds as keys
     :ivar held_keys: each table waiting for its full, onto the keys it still holds as keys (heard before the wait
         began, or with no epoch to name a file by): what :attr:`pending` leaves out of a waiting table
     :ivar detail: a line for an operator
@@ -2305,6 +2308,7 @@ class FollowerStatus:
     waiting_for_file: Mapping[str, str] = field(default_factory=frozen)
     full_reach: Mapping[str, tuple[str, ...]] = field(default_factory=frozen)
     held_files: Mapping[str, int] = field(default_factory=frozen)
+    held_file_keys: Mapping[str, int] = field(default_factory=frozen)
     held_keys: Mapping[str, int] = field(default_factory=frozen)
     detail: str = ""
 
@@ -3144,6 +3148,9 @@ class CopyFollower:
         #: unapplied (:meth:`_deferred_scopes`): the next pass stages its next slice before any other scope. Replaced
         #: whole each pass, never edited; empty when none is
         self._part_staged: frozenset[str] = frozenset()
+        #: the states of the changes held by file name the last take left unread for the bound (not a write's): what
+        #: the status says is left for the next pass (backlog bound). Replaced whole each take; empty when none is
+        self._files_left: frozenset[str] = frozenset()
         #: each per-run table's older runs a start from the volume left to load (``volume_fulls.START_PLAN_SCHEMA``,
         #: newest first): each pass loads one step of them (:meth:`_back_fill`) until none is left, then follows.
         #: Replaced whole, never edited; empty when none is left
@@ -3544,7 +3551,7 @@ class CopyFollower:
         self._drain()
 
     async def _named_ahead(self, messages: tuple[Any, ...]) -> tuple[Any, ...]:
-        """``messages``, each keys message of a table waiting for its full past :data:`INLINE_KEYS` keys with the states
+        """``messages``, each keys message of a table on delta files of :data:`INLINE_KEYS` keys or more with the states
         its keys name found in the copy's worker process (:attr:`_KeysHeard.scopes`): what the table then holds of it
         is its epoch and those states, never its keys (decision 58, :meth:`_hear`). The hand-off is the batch's state
         column copied into IPC on a thread, as :meth:`_heard_scopes` hands it. Why the worker: on the loop the states of
@@ -3562,7 +3569,7 @@ class CopyFollower:
             and message.scopes is None
             and message.epoch is not None
             and message.batch is not None
-            and message.batch.num_rows > INLINE_KEYS
+            and message.batch.num_rows >= INLINE_KEYS
             and self._named_by_file(message.table)
         ]
         if not due:
@@ -5278,6 +5285,19 @@ class CopyFollower:
             room -= heard
             if len(fit) < len(due):
                 self._poked.set()
+        # the states of what is left held by file name of a table no wait holds, but a write's: left for the bound
+        self._files_left = (
+            frozenset(
+                chain.from_iterable(
+                    entry[0]
+                    for state in self._states.values()
+                    if not state.waiting
+                    for entry in state.files_heard.values()
+                    if entry[0] is not None
+                )
+            )
+            - held
+        )
 
     def _files_due(
         self, name: str, state: _TableState, held: frozenset[str], *, writing: bool, bar: str | None
@@ -5315,27 +5335,49 @@ class CopyFollower:
         # read beside what is heard, staged or kept of it: one take merges them all, each key at its newest epoch
         # (:func:`_taken`), as keys heard always were; what is left in a file is of a state none of those apply now
         leave = (held | light) if table.scope is not None else frozenset()
-        # each clear that waits for an older change (_clears_split): its epoch and states (None: it may reach any). A
-        # clear named this pass is merged with what is read beside it, each key at its newest epoch, as before
-        clears = [
-            (_epoch_order(epoch), _prefix_states(table, prefixes)) for epoch, prefixes in _clears_split(table, state)[1]
-        ]
+        # the clears and the changes in epoch order, a clear before a change of its own epoch's turn as _clears_split
+        # judges them (strictly older): a clear waits while a change older than it of its states stays held this
+        # pass (left in its file, or of states not known), or an older clear of them waits; a change waits for the
+        # states of a clear that waits. A clear whose older changes this pass reads is named this pass, after the
+        # take, and merged with what is read beside it, each key at its newest epoch, as before
+        events = sorted(
+            [(_epoch_order(epoch), 0, epoch) for epoch in state.files_heard]
+            + [(_epoch_order(epoch), 1, at) for at, (epoch, _) in enumerate(state.cleared)],
+            key=lambda event: (event[0], -event[1]),
+        )
         top = _epoch_order(bar) if bar is not None else None
+        stays: set[str] = set()  # function-local: the states a change held this pass may still write (one a state)
+        waits: set[str] = set()  # function-local: the states of a clear that waits
+        stays_any = False  # a change held this pass may still write a state not known
+        waits_any = False  # a clear that waits may reach a state not known
         due: list[tuple[str, frozenset[str], int]] = []  # function-local: one an epoch heard, never one a key
-        for epoch in sorted(state.files_heard, key=_epoch_order):
+        for order, kind, which in events:
+            if kind == 1:
+                named = _prefix_states(table, state.cleared[int(which)][1])
+                if named is None:
+                    waits_any = waits_any or stays_any or bool(stays) or bool(waits)
+                elif stays_any or waits_any or named & (stays | waits):
+                    waits.update(named)
+                continue
+            epoch = str(which)
             states, count = state.files_heard[epoch]
-            order = _epoch_order(epoch)
             if top is not None and order > top:
                 self._poked.set()
                 break
-            behind = [named for at, named in clears if at < order]
-            if any(named is None or states is None for named in behind):
+            if waits_any or (states is None and waits):
+                # behind a clear that waits and may reach it: it and every later change wait
                 break
-            cleared = frozenset(chain.from_iterable(named for named in behind if named is not None))
-            left = leave | (cleared & states if states is not None else frozenset())
-            if states and table.scope is not None and states <= left:
+            if states is None:
+                # read, its keys left by their rows' states; what it may still write is then not known
+                stays_any = stays_any or bool(leave)
+                due.append((epoch, leave, count))
                 continue
-            due.append((epoch, left if states is None else left & states, count))
+            left = leave | (frozenset(waits) & states)
+            if states and table.scope is not None and states <= left:
+                stays.update(states)
+                continue
+            stays.update(states & left)
+            due.append((epoch, left & states, count))
         return due
 
     async def _take_files_of(self, name: str, due: Sequence[tuple[str, frozenset[str]]]) -> int:
@@ -5481,6 +5523,16 @@ class CopyFollower:
             if followed is None or followed.scope_in_key is None:
                 continue
             state = self._states[name]
+            if state.full_after is None and state.files_heard:
+                # the changes held by file name: an epoch every state of which its part holds is let go unread, and
+                # the keys read later of a state at an epoch its part holds are dropped (_FilesJudge), one judgment an
+                # epoch here, never a key (decision 58's 2026-12-07 amendment)
+                past = _cleared_past_states(followed, state.cleared, versions, None)
+                if past is not None:
+                    state = self._files_landed(
+                        replace(state, cleared=past), floor=None, versions=versions, incarnation=None, by_state=True
+                    )
+                    self._put(name, state)
             if state.full_after is not None or not state.heard:
                 continue
             cleared = _cleared_past_states(followed, state.cleared, versions, None)
@@ -7430,7 +7482,7 @@ class CopyFollower:
             label = self._label(first, held, known=known)
             # keys parked behind a write that still holds their scopes are not this pass's to read (_write_parked)
             if self._nothing_to_read(held) and not self._staged and label == self._status.stamp:
-                self._say(FollowerPhase.FOLLOWING, _current_said(label, held))
+                self._say(FollowerPhase.FOLLOWING, _current_said(label, held, self._files_left))
                 return True
             if self._nothing_to_read(held) and not self._staged and self._applied_mark in self._stamps:
                 return await self._relabel(first, label, held=held)
@@ -7666,7 +7718,7 @@ class CopyFollower:
             self._status.stamp = label
             self._status.applied += 1
             self._status.last_apply_seconds = time.monotonic() - began
-            self._say(FollowerPhase.FOLLOWING, _current_said(label, held, deferred | part))
+            self._say(FollowerPhase.FOLLOWING, _current_said(label, held, deferred | part | self._files_left))
             if deferred or part:
                 # the scopes held back for the bound, and a state staged in part: the next pass takes them, at once
                 log.info(
@@ -7866,7 +7918,7 @@ class CopyFollower:
         self._status.stamp = label
         self._status.relabelled += 1
         _RELABELS.inc()
-        self._say(FollowerPhase.FOLLOWING, _current_said(label, held))
+        self._say(FollowerPhase.FOLLOWING, _current_said(label, held, self._files_left))
         for listener in tuple(self._listeners):
             listener(label)
         self._checkpoint_when_due(0, {}, {}, {})
@@ -7929,7 +7981,7 @@ class CopyFollower:
         if moved:
             self._relabelled(label, held, current)
         else:
-            self._say(FollowerPhase.FOLLOWING, _current_said(label, held))
+            self._say(FollowerPhase.FOLLOWING, _current_said(label, held, self._files_left))
             self._checkpoint_when_due(0, {}, {}, {})
         # what arrived during the pass, judged now (a reset sends its table waiting for its full)
         await self._drained()
@@ -11657,6 +11709,9 @@ class CopyFollower:
         # the changes a table holds by file name, counted (decision 58): the pile a wait for a full holds, by files
         self._status.held_files = frozen(
             (name, len(state.files_heard)) for name, state in states.items() if state.files_heard
+        )
+        self._status.held_file_keys = frozen(
+            (name, state.files_heard_keys) for name, state in states.items() if state.files_heard
         )
         self._status.held_keys = frozen(
             (name, state.heard_count)

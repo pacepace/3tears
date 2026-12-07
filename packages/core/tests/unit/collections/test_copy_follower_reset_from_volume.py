@@ -4389,8 +4389,8 @@ def _files_taken(monkeypatch: pytest.MonkeyPatch, world: _World) -> _FilesTaken:
     async def run(job: Callable[..., Any], *args: Any, inline: bool = False) -> Any:
         if job.__name__ == "held_files_job":
             files = args[4]
-            taken.epochs.append([epoch for _, epoch in files])
-            taken.files.extend(Path(file).name for file, _ in files)
+            taken.epochs.append([epoch for _, epoch, *_ in files])
+            taken.files.extend(Path(file).name for file, *_ in files)
             status = world.follower.status()
             taken.held_then.append(status.pending.get(_RESET, 0) + status.held_keys.get(_RESET, 0))
         return await real(job, *args, inline=inline)
