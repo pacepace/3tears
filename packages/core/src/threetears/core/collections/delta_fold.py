@@ -5309,7 +5309,8 @@ def recovery_round(
     if current.term > term:
         return ("stale", current.name, 0, 0, (), ())
     entry = current.tables[table.name]
-    sizes = {part.scope: (base / part.whole_file).stat().st_size for part in entry.parts}
+    # each part's fold bytes: a stat of an old-form part's whole file, a pieces-2 part's from its manifest (no stat)
+    sizes = {part.scope: part.fold_bytes(base) for part in entry.parts}
     by_scope: dict[str | None, list[_Share]] = {}
     for share in _shares(base, table, file, token, sizes):
         by_scope.setdefault(share[1], []).append(share)
@@ -5845,9 +5846,10 @@ def fold_round(
     for table, file, token in committed:
         # a cleared prefix reaches the states the full holds of the table, each counted at its part's size
         held = current.tables.get(table) if current is not None else None
-        sizes = {part.scope: (base / part.whole_file).stat().st_size for part in held.parts} if held is not None else {}
+        # a part's fold bytes: a stat of an old-form part's whole file, a pieces-2 part's side bytes from its manifest
+        sizes = {part.scope: part.fold_bytes(base) for part in held.parts} if held is not None else {}
         if held is not None:
-            full_bytes[table] = sum(sizes.values())
+            full_bytes[table] = sum(sizes.values()) + sum(_stored_beside(base, part) for part in held.parts)
         shares.extend(_shares(base, config[table], file, token, sizes))
     renewed: tuple[str, ...] = ()
 
@@ -5912,7 +5914,9 @@ def fold_round(
     for (table, scope), state_shares in by_state.items():
         entry = tables_now[table]
         part = next((p for p in entry.parts if p.scope == scope), None)
-        held_bytes = (base / part.whole_file).stat().st_size if part is not None else 0
+        # decision 10 against the part's fold bytes: an old-form part's whole file (a stat), a pieces-2 part's side
+        # bytes from its manifest, the same number its whole file would have, nothing on the volume read (order 8d)
+        held_bytes = part.fold_bytes(base) if part is not None else 0
         due = sum(share[4] for share in state_shares) * _DUE_OF >= held_bytes * _DUE_AT
         asked = forced_of.get(table, frozenset())
         was_asked = scope in asked or _EVERY_STATE in asked
@@ -6214,8 +6218,9 @@ def _current_parts(
 
 
 def _full_bytes(base: Path, manifest: FullManifest, tables: Collection[str]) -> tuple[tuple[str, int], ...]:
-    """each of ``tables``' bytes in ``manifest``: the sizes of the parts it names, in a worker process (never the loop).
-    A part already gone (a later round's delete) counts as nothing.
+    """each of ``tables``' bytes in ``manifest``: the sizes of the parts it names, in a worker process (never the loop):
+    an old-form part's whole file (a stat), a pieces-2 part's side and store pieces from its manifest (no stat). A part
+    already gone (a later round's delete) counts as nothing.
 
     :param base: the delta files' root
     :ptype base: Path
@@ -6234,11 +6239,31 @@ def _full_bytes(base: Path, manifest: FullManifest, tables: Collection[str]) -> 
         total = 0
         for part in entry.parts:
             try:
-                total += (base / part.whole_file).stat().st_size
+                total += part.fold_bytes(base) + _stored_beside(base, part)
             except FileNotFoundError:  # NOSILENT: a part a later round deleted holds no bytes on the volume
                 continue
         sized.append((table, total))
     return tuple(sized)
+
+
+def _stored_beside(base: Path, part: FullPart) -> int:
+    """the bytes a part holds on the volume beside its fold files, for the volume gauge: a pieces-2 part's store
+    pieces, from its manifest (no stat); nothing for an old-form part, whose whole file alone the gauge has counted.
+
+    A pieces-2 part's keep and newest index files are not counted: the manifest holds no bytes for them, and a stat
+    of each would put back a stat per part (order 8d). They are small beside the pieces (GUESS, build plan section G:
+    at most ~3 MB a state).
+
+    :param base: the delta files' root
+    :ptype base: Path
+    :param part: the part
+    :ptype part: FullPart
+    :return: the bytes
+    :rtype: int
+    """
+    if part.file is not None:
+        return 0
+    return part.store_bytes(base)
 
 
 def _one_incarnation(token: str, other: str) -> bool:
