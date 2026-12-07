@@ -262,19 +262,20 @@ async def test_an_asked_reload_names_only_the_asked_states_side_files(tmp_path: 
     a side file of an asked state; or stages a side file as a store part (adopted, not converted as the whole file
     was), or by other rows or bytes than its manifest says. The reload is state-sized by design: nothing else read."""
     parts = _pieced_full(tmp_path)
-    backend = _seeded(_initialized(_FileStages()))
+    stages = _FileStages()
+    backend = _seeded(_initialized(stages))
     held = await _reloaded(tmp_path, backend, _ASKED)
     asked = [part for part in parts if part.scope in _ASKED]
     sides = {tmp_path / str(piece.side) for part in asked for piece in part.pieces}
-    named = {path for path, _, _, _ in backend.named}
+    named = {path for path, _, _, _ in stages.named}
     assert named == sides, "exactly the asked states' side files"
-    assert len(backend.named) == len(sides), "each side file staged once"
+    assert len(stages.named) == len(sides), "each side file staged once"
     others = {tmp_path / file for part in parts if part.scope not in _ASKED for file in part.own_files()}
     assert not named & others, "no file of a state not asked is named"
     stores = {tmp_path / file for part in asked for file in part.own_files()} - sides
     assert not named & stores, "no store piece or index file of an asked state is named"
     by_side = {tmp_path / str(piece.side): piece for part in asked for piece in part.pieces}
-    for path, rows, nbytes, adopted in backend.named:
+    for path, rows, nbytes, adopted in stages.named:
         assert adopted is None, "a side file is converted as the whole file was, never adopted as a store part"
         assert rows == by_side[path].rows and nbytes == by_side[path].side_bytes
     rows = _state_rows()
