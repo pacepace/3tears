@@ -5217,8 +5217,10 @@ def recovery_delta_job(
         segments.append(("typed", rows, list(types)))
     segments.append(("deleted", marked))
     write_id = versioned_write_id(term, f"{_RECOVERY_WRITE}-{uuid.uuid7().hex}")
+    # these rows are read from L3, not saved by a write, so the file says so: under a running load they can hold that
+    # load's half-written rows, and the copy must not take the file for a finished load's own
     built = build_file_table(
-        table.name, types, table.key, {}, [dict(prefix) for prefix in prefixes], segments, write_id
+        table.name, types, table.key, {}, [dict(prefix) for prefix in prefixes], segments, write_id, from_l3=True
     )
     file = write_table_file(base, table.name, write_id, built)
     return file, int(rows.num_rows), int(count)
