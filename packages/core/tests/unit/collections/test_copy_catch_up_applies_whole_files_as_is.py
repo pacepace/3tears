@@ -446,18 +446,26 @@ def _routed(
     keys: Any = _TWO_KEYS,
     heard: list[tuple[str, int]] = _HEARD,
     keep_newer: bool = True,
+    columns: tuple[str, ...] = tuple(_ROW_TYPES),
 ) -> tuple[list[bool], list[str], Any]:
-    flags, found, routes = copy_key_work.as_is_routed_of(
-        "results",
-        _ROW_KEY,
-        (),
-        tuple(_ROW_TYPES),
-        keys,
-        _pass(heard, keys.num_rows),
-        named,
-        str(volume),
-        ranges=ranges,
-        keep_newer=keep_newer,
+    """the pass through the copy's as-is job (``copy_key_work.as_is_job``, the worker's, as the follower hands it), its
+    answer read back as the follower reads it (``as_is_answer``): per key the flag, the files applied as they are, and
+    the routes."""
+    pairs = pa.table({"__epoch": [epoch for epoch, _ in heard], "__at": pa.array([at for _, at in heard], pa.int64())})
+    flags, found, routes, _ = copy_key_work.as_is_answer(
+        as_the_pool(
+            copy_key_work.as_is_job,
+            "results",
+            _ROW_KEY,
+            frozenset(),
+            columns,
+            copy_key_work.ipc_bytes(keys),
+            as_the_pool(copy_key_work.epoch_plan_job, copy_key_work.ipc_bytes(pairs), keys.num_rows),
+            tuple(named),
+            str(volume),
+            ranges,
+            keep_newer,
+        )
     )
     return flags.tolist(), [name for name, _, _ in found], routes
 
@@ -548,7 +556,18 @@ def test_a_file_whose_record_says_no_range_has_it_worked_out_from_its_epoch_colu
     named = [("inc:2", early), ("inc:3", late)]
     delta, _ = read_delta_table_checked(_volume / late, table="results")
     column = delta.rows.column("epoch")
-    assert copy_key_work.row_epoch_range(delta) == (pc.min(column).as_py(), pc.max(column).as_py()) == (20, 21)
+    low, high = pc.min(column).as_py(), pc.max(column).as_py()
+    assert (low, high) == (20, 21)
+    # the range worked out is exactly (lowest, highest), seen through the route at each bound: after an earlier epoch
+    # stamped at its lowest the file goes as it is, after one a step above to the merge; as the earlier epoch itself, a
+    # later file starting at its highest goes as it is, one starting a step below to the merge
+    for top, taken in ((low, True), (low + 1, False)):
+        probe = _rows_file(_volume, f"probe-{top}", [("VA", 1, 1, top)])
+        assert (_routed(_volume, [("inc:2", probe), ("inc:3", late)], (("inc:2", top, top),))[1] == [late]) is taken
+    for start, taken in ((high, True), (high - 1, False)):
+        after = _rows_file(_volume, f"after-{start}", [("VA", 1, 9, start), ("VA", 2, 9, start + 1)])
+        routed = _routed(_volume, [("inc:2", late), ("inc:3", after)], (("inc:3", start, start + 1),))
+        assert (routed[1] == [after]) is taken, (start, routed)
     flags, found, routes = _routed(_volume, named, (("inc:2", *said), ("inc:3", *said)))
     assert (flags, found) == (([True, True], [late]) if applied else ([False, False], []))
     assert (routes.worked_out, routes.out_of_order, routes.unstamped) == (2, 0 if applied else 1, 0), routes
@@ -583,19 +602,8 @@ def test_the_range_rule_is_off_unless_asked_and_a_copy_holding_no_epoch_never_me
         "results", _ROW_KEY, (), ("state", "geo_id", "votes"), _TWO_KEYS, _pass(_HEARD, 2), named, str(_volume)
     )
     assert (flags.tolist(), [name for name, _, _ in found]) == ([True, True], [late])
-    flags, found, routes = copy_key_work.as_is_routed_of(
-        "results",
-        _ROW_KEY,
-        (),
-        ("state", "geo_id", "votes"),
-        _TWO_KEYS,
-        _pass(_HEARD, 2),
-        named,
-        str(_volume),
-        ranges=ranges,
-        keep_newer=True,
-    )
-    assert (flags.tolist(), len(found), tuple(routes)) == ([True, True], 1, (0, 0, 0, 0))
+    routed_flags, routed_found, routes = _routed(_volume, named, ranges, columns=("state", "geo_id", "votes"))
+    assert (routed_flags, len(routed_found), tuple(routes)) == ([True, True], 1, (0, 0, 0, 0))
 
 
 def test_the_range_rule_adds_no_read_and_works_a_range_out_once_a_file_over_its_rows(
@@ -615,14 +623,20 @@ def test_the_range_rule_adds_no_read_and_works_a_range_out_once_a_file_over_its_
         return real_read(path, **kwargs)
 
     monkeypatch.setattr(copy_key_work, "read_delta_table_checked", counted_read)
+    # a range is worked out as one vectorised min and max over a file's epoch column: each such pass over a column is
+    # counted by its length, through the compute module the job calls it on
     worked: list[int] = []
-    real_range = copy_key_work.row_epoch_range
 
-    def counted_range(delta: Any) -> Any:
-        worked.append(int(delta.rows.num_rows))
-        return real_range(delta)
+    class _CountedCompute:
+        def __getattr__(self, name: str) -> Any:
+            return getattr(pc, name)
 
-    monkeypatch.setattr(copy_key_work, "row_epoch_range", counted_range)
+        @staticmethod
+        def min_max(values: Any, *args: Any, **kwargs: Any) -> Any:
+            worked.append(len(values))
+            return pc.min_max(values, *args, **kwargs)
+
+    monkeypatch.setattr(copy_key_work, "pc", _CountedCompute())
     today = copy_key_work.as_is_of(
         "results", _ROW_KEY, (), ("state", "geo_id", "votes"), keys, _pass(heard, 5), [("inc:3", late)], str(_volume)
     )

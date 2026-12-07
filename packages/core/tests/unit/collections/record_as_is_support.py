@@ -39,7 +39,6 @@ from packages.core.tests.unit.collections.record_world import (
 from threetears.core.collections.copy_key_work import (
     RECORD_BUCKET,
     RECORD_DEPTH,
-    AsIsRoutes,
     as_is_answer,
     as_is_job,
     epoch_plan_job,
@@ -120,7 +119,7 @@ class Routed:
 
     flags: list[bool]
     found: list[str]
-    routes: AsIsRoutes
+    routes: Any
     cleared: Any
     flag_bytes: bytes
     cleared_bytes: bytes
