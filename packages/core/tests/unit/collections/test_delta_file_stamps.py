@@ -57,7 +57,7 @@ from threetears.core.collections.schema_backed import (  # noqa: E402
 from threetears.core.ddl.row_epoch import EPOCH_COLUMN, ROW_STAMPED, row_versions  # noqa: E402
 from threetears.core.testing.l1_tables import TEST_L1_TABLE  # noqa: E402
 
-from packages.core.tests.unit.collections.test_save_arrow import _collection, _Hub  # noqa: E402
+from packages.core.tests.arrow_door_support import RecordingHub, collection_of  # noqa: E402
 
 #: a versioned table that opts in to delta files, its key naming its scope: every reports delta-file table is so
 _STAMPED = TableSchema(
@@ -92,11 +92,11 @@ def root(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     return tmp_path
 
 
-async def _written(root: Path, step: Any, *, hub: _Hub | None = None) -> tuple[Any, list[int]]:
+async def _written(root: Path, step: Any, *, hub: RecordingHub | None = None) -> tuple[Any, list[int]]:
     """run ``step(collection, conn)`` on a transaction that took write 17's turn; the table's delta file and every
     epoch its store's ``mark_gone`` was sent."""
-    hub = hub or _Hub(write_arrow=True)
-    collection = _collection(_STAMPED)
+    hub = hub or RecordingHub(write_arrow=True)
+    collection = collection_of(_STAMPED)
     proxy = hub.proxy()
     # the store the collection writes through: the proxy wrapped, as the collection wraps a raw transport itself
     store = SqlL3Backend(proxy)
@@ -142,7 +142,7 @@ async def test_a_key_delete_s_marker_carries_the_epoch_mark_gone_was_sent(root: 
 async def test_an_arrow_delete_s_marker_carries_the_epoch_of_its_appended_gone_markers(root: Path) -> None:
     """Flips if a versioned table's Arrow delete (gone markers appended through the Arrow door) leaves its file's
     markers without the epoch the appended gone markers carry in L3."""
-    hub = _Hub(write_arrow=True)
+    hub = RecordingHub(write_arrow=True)
     keys = pa.table({"office_key": ["sn_NC1", "sn_NC1"], "geo_id": ["00001", "00002"]})
 
     async def step(collection: Any, conn: Any) -> None:
@@ -161,7 +161,7 @@ async def test_an_arrow_delete_that_falls_back_to_the_key_delete_stamps_its_mark
     async def step(collection: Any, conn: Any) -> None:
         assert await collection.delete_arrow(keys, conn=conn) == 1
 
-    table, sent = await _written(root, step, hub=_Hub(write_arrow=False))
+    table, sent = await _written(root, step, hub=RecordingHub(write_arrow=False))
     [epoch] = sent
     assert _marker_epochs(table) == [epoch]
 
@@ -169,7 +169,7 @@ async def test_an_arrow_delete_that_falls_back_to_the_key_delete_stamps_its_mark
 # -- every clear carries its stamp -----------------------------------------------------------------------------------
 
 
-def _bodies(hub: _Hub, request: str) -> list[dict[str, Any]]:
+def _bodies(hub: RecordingHub, request: str) -> list[dict[str, Any]]:
     """every JSON body the transaction sent as ``request`` (``tx.delete_prefixes``: a run delete's or a reset's)."""
     return [json.loads(data) for subject, data in hub.raw if subject.endswith(request)]
 
@@ -183,7 +183,7 @@ async def test_a_run_delete_s_prefixes_carry_their_run_markers_epoch(root: Path)
     """Flips if a run delete's cleared prefixes carry no stamp, or another than the epoch its run markers were written
     at in L3 (``ddl/run_markers.py``: a marker hides every row of its prefix below it), or if the file does not say it
     is stamped."""
-    hub = _Hub(write_arrow=True)
+    hub = RecordingHub(write_arrow=True)
 
     async def step(collection: Any, conn: Any) -> None:
         await collection.delete_prefixes([{"office_key": "sn_NC1"}, {"office_key": "sn_NC2"}], conn=conn)
@@ -200,7 +200,7 @@ async def test_a_run_delete_s_prefixes_carry_their_run_markers_epoch(root: Path)
 
 async def test_a_reset_s_clear_carries_its_reset_marker_s_epoch(root: Path) -> None:
     """Flips if a reset's clear (the empty prefix) carries no stamp, or another than its reset marker's in L3."""
-    hub = _Hub(write_arrow=True)
+    hub = RecordingHub(write_arrow=True)
 
     async def step(collection: Any, conn: Any) -> None:
         assert await collection.reset_table(conn=conn) == 1
@@ -216,8 +216,8 @@ async def test_a_reset_s_clear_carries_its_reset_marker_s_epoch(root: Path) -> N
 async def test_a_load_s_replaced_prefixes_carry_their_run_markers_epoch(root: Path) -> None:
     """Flips if the prefixes a load replaces (cleared in a transaction of their own before the load) carry no stamp, or
     another than the run markers' epoch L3 holds for them."""
-    hub = _Hub(write_arrow=True)
-    collection = _collection(_STAMPED)
+    hub = RecordingHub(write_arrow=True)
+    collection = collection_of(_STAMPED)
     proxy = hub.proxy()
     collection.l3_pool = proxy
     handed: list[dict[str, str]] = []
@@ -240,7 +240,7 @@ async def test_a_copy_only_drop_is_stamped_with_its_commit_s_highest_row_epoch(r
     (``s_max``): the one its commit's record names and its scopes' ``last_epoch`` is raised to, so the next writer's
     clock is past it (owner's ruling of 2026-12-05, correcting the earlier one of that day that drew a stamp above it:
     a reader removes rows at or below the stamp, which covers exactly the commit's own rows)."""
-    hub = _Hub(write_arrow=True)
+    hub = RecordingHub(write_arrow=True)
 
     async def step(collection: Any, conn: Any) -> None:
         await collection.save_rows([{"office_key": "sn_NC1", "geo_id": "00001", "votes": 1}], conn=conn)
@@ -262,8 +262,8 @@ async def test_a_load_s_copy_only_drop_is_stamped_with_the_load_s_row_epoch(root
     """Flips if a load's last request's file (its rows, then its copy-only drops) stamps the drops with another than the
     epoch every row of the load carries (its row constant, drawn once before any request is sent: the load's highest
     row epoch; owner's ruling of 2026-12-05, correcting the earlier one of that day that drew a stamp above it)."""
-    hub = _Hub(write_arrow=True)
-    collection = _collection(_STAMPED)
+    hub = RecordingHub(write_arrow=True)
+    collection = collection_of(_STAMPED)
     collection.l3_pool = hub.proxy()
     before = next_epoch()
     # one row: the test bus answers every load request one row loaded
@@ -302,7 +302,7 @@ async def test_a_copy_only_drop_saved_with_no_row_epoch_named_leaves_the_file_un
 # -- every clear is within its commit's bracket ----------------------------------------------------------------------
 
 
-def _commit_s_max(hub: _Hub) -> int:
+def _commit_s_max(hub: RecordingHub) -> int:
     """the highest row epoch the one transaction's commit named (``tx.commit``'s ``s_max``): the ``s_max`` every epoch
     record of the commit carries."""
     [commit] = _bodies(hub, "tx.commit")
@@ -356,7 +356,7 @@ async def test_every_clear_a_transaction_files_is_at_or_below_the_s_max_its_comm
     Why each holds (2026-12-05): a run delete's and a reset's marker epoch is drawn through the transaction
     (``SchemaBackedCollection._epoch_stamp`` -> ``CallerTransaction.row_epoch``), which raises its ``s_max`` to it, and
     the process clock only rises; a copy-only drop draws nothing and takes ``s_max`` itself (``save_delta_files``)."""
-    hub = _Hub(write_arrow=True)
+    hub = RecordingHub(write_arrow=True)
     table, _ = await _written(root, step, hub=hub)
     stamps = _stamps(table)
     assert stamps, "the file names no stamped clear"
@@ -371,8 +371,8 @@ async def test_a_load_s_replaced_prefixes_are_at_or_below_their_transaction_s_s_
     """Flips if the prefixes a load replaces (cleared in a transaction of their own before the load's requests) carry a
     stamp above the ``s_max`` that transaction's commit names, or it names none: the record of the replace's commit
     names its file, and the range rule reads that ``s_max`` as covering its clears."""
-    hub = _Hub(write_arrow=True)
-    collection = _collection(_STAMPED)
+    hub = RecordingHub(write_arrow=True)
+    collection = collection_of(_STAMPED)
     collection.l3_pool = hub.proxy()
     handed: list[dict[str, str]] = []
     await collection.load_files(
@@ -474,7 +474,7 @@ def test_a_reset_file_keeping_a_newer_run_apart_reads_and_applies_through_today_
 async def test_a_run_delete_after_a_reset_in_one_transaction_files_both_stamps(root: Path) -> None:
     """Flips if a transaction that resets a versioned table and then deletes a run of it writes a file naming only the
     reset's stamp: each clear's stamp is its marker's in L3, the reset's and the run's."""
-    hub = _Hub(write_arrow=True)
+    hub = RecordingHub(write_arrow=True)
 
     async def step(collection: Any, conn: Any) -> None:
         await collection.reset_table(conn=conn)
@@ -504,7 +504,7 @@ async def test_a_reset_after_a_run_delete_in_one_transaction_is_refused_before_i
     """Flips if a reset after a run delete of the same table in one transaction is taken, or refused only after its
     reset marker was sent: the delta refuses a whole-table clear after other clears (``TableDelta.clears_table``), so no
     file ever names the run's stamp for the whole table; the reset is refused before its statement."""
-    hub = _Hub(write_arrow=True)
+    hub = RecordingHub(write_arrow=True)
 
     async def step(collection: Any, conn: Any) -> None:
         await collection.delete_prefixes([{"office_key": "sn_NC1"}], conn=conn)
