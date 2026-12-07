@@ -23,6 +23,40 @@ written before gzips were stored adds no gzip bytes. Derived from `written`, the
 **Consumers:** nothing must change. Reports: `browser_files._MoveTally.wrote` takes the record's totals (and its first
 view's entry for a first view's write) in place of summing `written`.
 
+### core: a file set version's record is stored as one unchanging gzip
+
+A server could not send a version's record as one file that never changes: no gzip was stored beside
+`versions/<v>.json`, `file_set_gzip_path` refused the kind, and `read_version_record` folds in the first view, so the
+answer at one address changed once the first view was written. Each write now stores the record's gzip once beside it,
+`versions/<v>.json.gz`, made the same way as every other stored gzip (level 7, header `mtime` 0, written once under a
+temporary name, the bytes the record's name holds), before `live.json` moves to the version. Its bytes are the record as
+stored, without the first view, so they never change. `file_set_gzip_path` accepts kind `versions` with both ends the
+version (`versions/<v>-<v>`, as a first view's) and refuses a span whose ends differ. A record written before this has
+no gzip and none is made for it on a read: its path names nothing, so a server answers not found. A writer of an
+already recorded version stores a missing gzip for it (the writer that died between record and gzip).
+
+**Changed:** `file_set_gzip_path` (kind `versions`).
+
+**Consumers:** nothing must change. Reports: serve kind `versions` from `file_set_gzip_path(root, set, cut,
+"versions", v, v)`; a missing file is not found.
+
+### core: a file set write answers the cut's time index it left
+
+A caller that hands a cut's chain on after a write (the reports pod's index, `FileSets.landed`) had no time index with
+it: the write's answer held none, so the browser could not find a time block without the pod reading `live.json` back.
+`FileSetVersion` gains `times`: the cut's time index exactly as `live.json` holds it once the write ends (`{blocks,
+open}`, the shape `FileSetWriter.live(..., with_times=True)` answers under `times`), on `write_full`, `write_version`
+and `write_first`. The write makes it from what it already holds (the index it wrote, or the one it read and left), with
+no file read back and nothing listed. A write that moved nothing answers the index it found: for a version already
+overtaken by a newer one, that newer version's. It describes the write, not the record: no record holds it, it is not
+part of the record's equality, and a record read back (`record`, `record_at`) answers `None`. A write job's JSON answer
+carries it under `times`.
+
+**Added:** `FileSetVersion.times`.
+
+**Consumers:** nothing must change. Reports: hand `{**record.live, "times": record.times}` to `FileSets.landed` (and so
+to `live_files`) in place of `record.live`, and drop any `live.json` read after a write.
+
 ### core: a file set write says whether it wrote its record or found it already there
 
 When another replica finished exactly the same version between a caller's read of the live record and its own write,

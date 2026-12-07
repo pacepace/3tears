@@ -73,7 +73,10 @@ code path, for a check or a test (whole-cut work, in a worker process).
 delta_files.delta_files_root`), in ``.file-sets/<set>/<cut>/`` (a dot name, so no table's directory of the pods' delta
 files is ever it; a set named by a path, ``<s1>/<s2>/<s3>``, nests each further segment under ``.sets``:
 ``.file-sets/<s1>/.sets/<s2>/.sets/<s3>/<cut>/``, :func:`file_set_dir`): ``<kind>/<from>-<to>.arrow`` for each file, ``versions/<version>.json`` for each version's record (the
-files it wrote, and the live chain at it), ``firsts/<version>.json`` for a version's first view (its entry, written once
+files it wrote, and the live chain at it; its gzip ``versions/<version>.json.gz`` beside it, stored once as the record
+is written, so a server sends a version's record as one file that never changes: the record as stored, without the
+version's first view; a record written before its gzip was stored has none, and none is made for it after the fact),
+``firsts/<version>.json`` for a version's first view (its entry, written once
 after the version's record, which is never rewritten), ``times/<first>-<last>.json`` for each filled block of the time
 index (below), and ``live.json`` (the newest record's live chain, and the time index). A record and
 the live chain are answered with the version's first view folded in (:func:`read_version_record`,
@@ -113,6 +116,13 @@ that version's record, ``versions/<v>.json``, names the chain live at it. At mos
 never change, and nothing listed or computed by a server. :func:`read_record_at` answers the same by reading the
 records, for tooling. A cut whose ``live.json`` was written before the index was kept starts its index at its next
 version; its earlier versions are not in it.
+
+**A write answers the index it left.** Every write job's answer (a full's, a version's, a first view's) carries the
+cut's time index under ``times`` exactly as ``live.json`` holds it once the job ends: the index the job wrote there, or,
+when it moved nothing (a version already overtaken, a first view), the one it read there. It is made from what the job
+already has in hand, never by reading ``live.json`` back or listing anything, so a caller that hands a cut's chain on
+(the reports pod's index) has the index with it and never reads ``live.json`` after a write. Only the answer carries
+it: no record holds it, and a record read back has none.
 """
 
 from __future__ import annotations
@@ -410,7 +420,10 @@ def file_set_gzip_path(root: Path, set_name: str, cut: str, kind: str, start: in
     :ptype cut: str
     :param kind: one of :data:`FILE_SET_KINDS` (``full``, ``first``, ``d``, ``b1``, ``b2`` and the marked ``md``,
         ``mb1``, ``mb2``); or ``times``, a time block, whose gzip is
-        ``times/<from>-<to>.json.gz`` (``from`` and ``to`` its first and last version)
+        ``times/<from>-<to>.json.gz`` (``from`` and ``to`` its first and last version); or ``versions``, a version's
+        record, whose gzip is ``versions/<v>.json.gz`` (``from`` and ``to`` both the version, as a first view's): the
+        record as stored, without the version's first view, so it never changes once written. A record written before
+        its gzip was stored has none, and this module never makes one on a read
     :ptype kind: str
     :param start: the file's ``from`` version, a number or a record's digits
     :ptype start: int | str
@@ -419,11 +432,12 @@ def file_set_gzip_path(root: Path, set_name: str, cut: str, kind: str, start: in
     :return: the path
     :rtype: Path
     :raises ValueError: when the set is not one to four plain segments or the cut not one (:func:`file_set_dir`), the
-        kind is not a file's (:data:`FILE_SET_KINDS`) or ``times``, or a version is not a non-negative whole number
+        kind is not a file's (:data:`FILE_SET_KINDS`), ``times`` or ``versions``, a version is not a non-negative
+        whole number, or a ``versions`` span's ends differ
     """
     directory = file_set_dir(root, set_name, cut)
-    if kind not in _KINDS and kind != _TIMES:
-        raise ValueError(f"a file set file's kind is one of {sorted({*_KINDS, _TIMES})}, got {kind!r}")
+    if kind not in _KINDS and kind not in (_TIMES, _VERSIONS):
+        raise ValueError(f"a file set file's kind is one of {sorted({*_KINDS, _TIMES, _VERSIONS})}, got {kind!r}")
     versions = []
     for what, version in (("from", start), ("to", end)):
         text = str(version)
@@ -432,6 +446,12 @@ def file_set_gzip_path(root: Path, set_name: str, cut: str, kind: str, start: in
         versions.append(int(text))
     if kind == _TIMES:
         return directory / f"{_times_name(versions[0], versions[1])}{_GZIP_SUFFIX}"
+    if kind == _VERSIONS:
+        if versions[0] != versions[1]:
+            raise ValueError(
+                f"a version record's gzip is named by its one version, from equal to to, got {start!r}-{end!r}"
+            )
+        return directory / _VERSIONS / f"{versions[0]}{_JSON_SUFFIX}{_GZIP_SUFFIX}"
     return directory / f"{_file_name(kind, versions[0], versions[1])}{_GZIP_SUFFIX}"
 
 
@@ -973,30 +993,45 @@ def _advanced_times(directory: Path, held: Mapping[str, Any] | None, record: Map
     return {"blocks": blocks, "open": entries}
 
 
-def _publish_live(directory: Path, record: Mapping[str, Any]) -> None:
+def _times_of(body: Mapping[str, Any]) -> dict[str, Any]:
+    """the time index a ``live.json`` holds; empty for one written before the index was kept."""
+    return dict(body.get(_TIMES) or {"blocks": [], "open": []})
+
+
+def _publish_live(directory: Path, record: Mapping[str, Any]) -> dict[str, Any]:
     """move ``live.json`` to ``record``'s live chain and its time index on by its version (:func:`_advanced_times`,
     which writes a block that fills), unless it already names that version or a newer one: renamed whole over the old
-    (``atomic_write_sync``), so a reader sees one or the other. Blocking."""
+    (``atomic_write_sync``), so a reader sees one or the other. Blocking.
+
+    :return: the time index ``live.json`` holds once this call ends, from what the call has in hand (the index it
+        wrote, or the one it read and left): never read back, no listing (:func:`_answer` hands it on)
+    :rtype: dict[str, Any]
+    """
     held = _read_json(directory / _LIVE)
     if held is not None and int(held["live"]["version"]) >= int(record["version"]):
-        return
+        return _times_of(held)
+    times = _advanced_times(directory, held, record)
     body = {
         "format": _format_of(record["live"]["files"]),
         "version": record["version"],
         "live": record["live"],
-        _TIMES: _advanced_times(directory, held, record),
+        _TIMES: times,
     }
     atomic_write_sync(directory / _LIVE, json.dumps(body, sort_keys=True).encode(), mode=0o644)
+    return times
 
 
-def _answer(directory: Path, record: Mapping[str, Any], *, existed: bool) -> str:
+def _answer(directory: Path, record: Mapping[str, Any], *, existed: bool, times: Mapping[str, Any]) -> str:
     """a version's record as a write answers it (:func:`_with_first`), JSON: with :data:`ALREADY_EXISTED_KEY` when the
-    call found the record already written rather than writing it. Only the answer carries it: ``_with_first`` makes a
-    new mapping, so the record as stored is never touched. Blocking."""
+    call found the record already written rather than writing it, and the cut's time index under ``times`` as
+    ``live.json`` holds it once the call ends (``{blocks, open}``), so a caller never reads ``live.json`` back to name
+    it. Only the answer carries either: ``_with_first`` makes a new mapping, so the record as stored is never touched.
+    Blocking."""
     answered = _with_first(directory, record)
     if existed:
         answered[ALREADY_EXISTED_KEY] = True
     answered.update(written_totals(answered["written"]))
+    answered[_TIMES] = dict(times)
     return json.dumps(answered, sort_keys=True)
 
 
@@ -1017,27 +1052,45 @@ def written_totals(written: Sequence[Mapping[str, Any]]) -> dict[str, int]:
     return {WRITTEN_BYTES_KEY: total, WRITTEN_GZIP_BYTES_KEY: gzipped}
 
 
+def _saved_record_gzip(path: Path, data: bytes | None) -> None:
+    """store a version record's gzip once beside it (``versions/<v>.json.gz``), as :func:`_saved_data` does a file's:
+    made from ``data`` when this call wrote the record, else from the bytes the name holds, read back only when no
+    gzip is there yet, so a gzip never differs from its record. The record never holds the version's first view
+    (that is ``firsts/<v>.json``), so neither does the gzip, and it never changes once written. A writer that died
+    between the record and its gzip leaves the gzip for the next writer of the version (:func:`_already`). Blocking.
+    """
+    packed = path.parent / f"{path.name}{_GZIP_SUFFIX}"
+    if packed.exists():
+        return
+    _write_once(packed, _gzipped(path.read_bytes() if data is None else data))
+
+
 def _finish(directory: Path, record: dict[str, Any]) -> str:
-    """write the version's record once and move ``live.json`` to it; a record another writer wrote first is the
-    answer, said to be found (:data:`ALREADY_EXISTED_KEY`). Blocking."""
+    """write the version's record once, then its gzip once beside it (:func:`_saved_record_gzip`), and move
+    ``live.json`` to it; a record another writer wrote first is the answer, said to be found
+    (:data:`ALREADY_EXISTED_KEY`). Blocking."""
     path = directory / _VERSIONS / f"{record['version']}.json"
-    existed = not _write_once(path, json.dumps(record, sort_keys=True).encode())
+    data = json.dumps(record, sort_keys=True).encode()
+    existed = not _write_once(path, data)
     if existed:
         found = _read_json(path)
         assert found is not None  # noqa: S101 -- the name was taken, and records are never removed
         record = found
-    _publish_live(directory, record)
-    return _answer(directory, record, existed=existed)
+    _saved_record_gzip(path, None if existed else data)
+    times = _publish_live(directory, record)
+    return _answer(directory, record, existed=existed, times=times)
 
 
 def _already(directory: Path, version: int) -> str | None:
-    """the version's record when a writer finished it already (live moved to it too, should that writer have died
-    between the two), said to be found (:data:`ALREADY_EXISTED_KEY`), else None. Blocking."""
-    found = _read_json(directory / _VERSIONS / f"{version}.json")
+    """the version's record when a writer finished it already (its gzip stored and live moved to it too, should that
+    writer have died before either), said to be found (:data:`ALREADY_EXISTED_KEY`), else None. Blocking."""
+    path = directory / _VERSIONS / f"{version}.json"
+    found = _read_json(path)
     if found is None:
         return None
-    _publish_live(directory, found)
-    return _answer(directory, found, existed=True)
+    _saved_record_gzip(path, None)
+    times = _publish_live(directory, found)
+    return _answer(directory, found, existed=True, times=times)
 
 
 def _saved(directory: Path, kind: str, start: int, end: int, tables: Mapping[str, Any]) -> dict[str, Any]:
@@ -1194,7 +1247,8 @@ def write_file_set_full_job(
     :ptype handoff: tuple | None
     :param lent: rows lent from claimed results, mapped where they are (:data:`LentRows`)
     :ptype lent: LentRows
-    :return: the version's record, JSON
+    :return: the version's record, JSON, with the cut's time index under ``times`` as ``live.json`` holds it after
+        the job (the module's "A write answers the index it left")
     :rtype: str
     :raises ValueError: when a newer version is live already
     """
@@ -1358,7 +1412,8 @@ def write_file_set_version_job(
         (each one width's prefixes, one a row: the key's first ``k`` columns; a table of no column the empty prefix,
         every row); every such table is in ``changes``
     :ptype clears: tuple[tuple[str, tuple[str, ...]], ...]
-    :return: the version's record, JSON
+    :return: the version's record, JSON, with the cut's time index under ``times`` as ``live.json`` holds it after
+        the job (the module's "A write answers the index it left")
     :rtype: str
     :raises LookupError: when the cut has no full yet (write one first)
     :raises ValueError: when the version is not after the live one, or a change does not fit its table (a prefix
@@ -1453,7 +1508,8 @@ def write_file_set_first_job(
     :ptype handoff: tuple | None
     :param lent: rows lent from claimed results, mapped where they are (:data:`LentRows`)
     :ptype lent: LentRows
-    :return: the version's record with the first view in it, JSON
+    :return: the version's record with the first view in it, JSON, with the cut's time index under ``times`` as
+        ``live.json`` holds it (the module's "A write answers the index it left")
     :rtype: str
     :raises LookupError: when the cut has no full yet
     :raises ValueError: when the version is not the live one
@@ -1473,17 +1529,19 @@ def write_file_set_first_job(
     # a first view is a view of its version's rows, so it reaches where the version does; taken from the record,
     # never given, so the two cannot disagree
     reached = _pairs_of(record, _REACHED_KEY)
+    # a first view moves no live.json: the index the answer carries is the one read above
+    times = _times_of(live)
     side = directory / _FIRSTS / f"{version}.json"
     if side.exists():
         # the version's first view is written: it stands, and is the answer, said to be found
-        return _answer(directory, record, existed=True)
+        return _answer(directory, record, existed=True, times=times)
     with _given(handoff, lent) as given:
         rows = {name: given[handed].combine_chunks() for name, handed in tables}
         entry = _positioned(_saved(directory, "first", version, version, rows), None, reached)
     body = {"format": _RECORD_FORMAT, "version": str(version), "first": entry}
     # another writer's first view record landing since the check above is the answer too, said to be found
     existed = not _write_once(side, json.dumps(body, sort_keys=True).encode())
-    return _answer(directory, record, existed=existed)
+    return _answer(directory, record, existed=existed, times=times)
 
 
 def read_live_record(root: Path, set_name: str, cut: str, *, with_times: bool = False) -> dict[str, Any] | None:
@@ -1513,7 +1571,7 @@ def read_live_record(root: Path, set_name: str, cut: str, *, with_times: bool = 
         return None
     live = _live_with_first(directory, body["live"])
     if with_times:
-        live[_TIMES] = body.get(_TIMES) or {"blocks": [], "open": []}
+        live[_TIMES] = _times_of(body)
     return live
 
 
