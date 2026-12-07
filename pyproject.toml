@@ -775,6 +775,7 @@ module = [
     "packages.core.tests.unit.collections.test_save_arrow",
     "packages.core.tests.unit.collections.test_volume_fulls",
     "packages.core.tests.unit.collections.test_full_pieces",
+    "packages.core.tests.unit.collections.test_run_pieces",
     "packages.core.tests.unit.collections.test_full_newest",
     "packages.core.tests.unit.collections.test_volume_full_piece_writer",
     "packages.core.tests.unit.shared_arrow.jobs",
