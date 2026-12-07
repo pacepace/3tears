@@ -36,7 +36,7 @@ from threetears.core.collections.file_sets import (
     FileSetWriter,
     live_files,
 )
-from threetears.core.collections.file_set_files import file_set_dir
+from threetears.core.collections.file_set_files import file_set_dir, read_live_merged
 from threetears.core.process_workers import ProcessWorkers
 from threetears.core.shared_arrow import SharedArrowStore
 from threetears.core.testing.shared_vectors import VECTORS_FORMATS, load_vectors, vectors_bytes
@@ -507,6 +507,31 @@ async def test_clears_fold_through_two_bundle_levels_and_mark_each(writer: FileS
     planned = [entry["path"] for entry in _plan(vector["listing"])]
     assert [path.split("/")[1] for path in planned] == ["full", "mb2", "d"]
     assert _rebuilt(vector, planned) == vector["expected"]
+
+
+@pytest.mark.parametrize("index", range(len(_CASES)))
+async def test_the_live_rows_after_clears_are_the_truth_and_the_folded_full(
+    writer: FileSetWriter, root: Path, index: int
+) -> None:
+    """``read_live_merged`` over each case's live chain (prefix clears of every width, the empty prefix, deletes and
+    upserts under a cleared prefix, through bundles of one and two levels) is the case's truth, and exactly the full
+    the writer folds the same versions into."""
+    case = _CASES[index]
+    await _write_case(writer, case, "chain")
+    spec = _spec(case, "chain")
+    version, tables = read_live_merged(root, "chain", "whole", spec.plans())
+    assert version == len(case["versions"])
+    keys = {name: tuple(table["key"]) for name, table in case["tables"].items()}
+    held = {name: {_key_of(row, keys[name]): row for row in rows.to_pylist()} for name, rows in tables.items()}
+    assert _sorted_rows(held) == _sorted_rows(_truth(case))
+    folded = {**case, "full_share": 1e-9}
+    records = await _write_case(writer, folded, "folded")
+    (full,) = records[-1].live["files"]
+    whole = (file_set_dir(root, "folded", "whole") / full["name"]).read_bytes()
+    written = {metadata["table"]: rows for metadata, rows in _streams(whole)}
+    assert sorted(written) == sorted(tables)
+    for name, rows in written.items():
+        assert tables[name].equals(rows), name
 
 
 async def test_a_full_rebuilt_over_a_clear_applies_it(writer: FileSetWriter, root: Path) -> None:
