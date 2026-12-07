@@ -4392,7 +4392,9 @@ def _files_taken(monkeypatch: pytest.MonkeyPatch, world: _World) -> _FilesTaken:
             taken.epochs.append([epoch for _, epoch, *_ in files])
             taken.files.extend(Path(file).name for file, *_ in files)
             status = world.follower.status()
-            taken.held_then.append(status.pending.get(_RESET, 0) + status.held_keys.get(_RESET, 0))
+            # as keys: ``pending`` less the changes still in their files (``held_file_keys``)
+            as_keys = status.pending.get(_RESET, 0) - status.held_file_keys.get(_RESET, 0)
+            taken.held_then.append(as_keys + status.held_keys.get(_RESET, 0))
         return await real(job, *args, inline=inline)
 
     monkeypatch.setattr(COPY_WORKERS, "run", run)
@@ -4569,11 +4571,16 @@ async def test_files_held_past_the_full_are_read_a_pass_bound_at_a_time_in_epoch
         },
     )
     await world.reloaded(_RESET)
-    held = [world.follower.status().pending.get(_RESET, 0)]
+    # the keys held AS KEYS: ``pending`` counts every change not yet applied, the ones still in their files included
+    # (``held_file_keys``), and those cost an entry a file, not a key each, so they are taken off
+    first = world.follower.status()
+    held = [first.pending.get(_RESET, 0) - first.held_file_keys.get(_RESET, 0)]
     for _ in range(60):
         await world.follower.catch_up()
         status = world.follower.status()
-        held.append(status.pending.get(_RESET, 0) + status.held_keys.get(_RESET, 0))
+        as_keys = status.pending.get(_RESET, 0) - status.held_file_keys.get(_RESET, 0)
+        assert as_keys >= 0, "more keys named in files than changes pending"
+        held.append(as_keys + status.held_keys.get(_RESET, 0))
         if status.held_files.get(_RESET) is None and not status.pending.get(_RESET):
             break
     assert max(held) <= bound, held
