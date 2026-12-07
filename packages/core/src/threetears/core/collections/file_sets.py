@@ -39,8 +39,10 @@ chain (the newest full and every file after it, and the live version's first vie
 the SDK's ``files`` block shape. Each file has its gzip stored beside it, made in the same job; :func:`file_set_gzip_path`
 names it. Each cut keeps an index over its versions' times, in immutable blocks named from ``live.json``
 (:meth:`FileSetWriter.live` with ``with_times``, shaped by :func:`live_files`), so a reader finds the files for a
-chosen time with at most two fetches of immutable files and no server work. :meth:`FileSetWriter.record_at` answers
-the record that was live at a given time for tooling, from the records themselves.
+chosen time with at most two fetches of immutable files and no server work; a write's answer carries that index as the
+write left it (:attr:`FileSetVersion.times`), so a caller never reads ``live.json`` back after a write.
+:meth:`FileSetWriter.record_at` answers the record that was live at a given time for tooling, from the records
+themselves.
 
 **What the write cost** (:attr:`FileSetVersion.costs`). A record a write answers (:meth:`FileSetWriter.write_full`,
 :meth:`~FileSetWriter.write_version`, :meth:`~FileSetWriter.write_first`) carries the
@@ -63,6 +65,7 @@ from pathlib import Path
 from typing import Any, Final
 
 from threetears.core.collections.file_set_files import (
+    ALREADY_EXISTED_KEY,
     DATA_TIME_KEY,
     DELETED_COLUMN,
     FILE_SET_KINDS,
@@ -70,6 +73,8 @@ from threetears.core.collections.file_set_files import (
     LentRows,
     MergeKind,
     PositionPairs,
+    WRITTEN_BYTES_KEY,
+    WRITTEN_GZIP_BYTES_KEY,
     TablePlan,
     file_set_dir,
     file_set_gzip_path,
@@ -81,6 +86,7 @@ from threetears.core.collections.file_set_files import (
     write_file_set_first_job,
     write_file_set_full_job,
     write_file_set_version_job,
+    written_totals,
 )
 from threetears.core.process_workers import JobCost, ProcessWorkers
 from threetears.core.shared_arrow import HandedTables, MappedSegment, SharedArrowStore
@@ -249,6 +255,27 @@ class FileSetVersion:
     :ivar costs: what the worker job that wrote it cost, measured in the worker (module docstring, "What the write
         cost"): one for a write's answer, a version already written answered as it stands included (its job read it);
         none for a record read back. Not part of the record: never in its equality
+    :ivar already_existed: whether this call found the record already written by another writer (another replica
+        finished exactly this version, or its first view, first) and wrote no record itself: True then, False when
+        this call wrote it (the default, and what a record read back answers). Why (owner's ruling 2026-12-04): a
+        found record was answered as if written, so a caller counted a file it did not write as written. It describes
+        the call, not the record: never stored (no record or ``live.json`` holds it) and never in its equality
+    :ivar written_bytes: the total ``bytes`` of ``written``, its first view's included when it holds one: summed once
+        in the worker as a write's answer is made (:data:`~threetears.core.collections.file_set_files.
+        WRITTEN_BYTES_KEY`), and by :meth:`decode` for a record or answer that does not carry it (one read back, or a
+        worker from before it). Why (2026-12-06): a caller tallying what a write wrote walked ``written`` itself.
+        Derived from ``written``, so never in its equality; 0 for a record built by hand without it
+    :ivar written_gzip_bytes: the total ``gzip_bytes`` of ``written`` likewise; an entry written before gzips were
+        stored adds none
+    :ivar times: the cut's time index as ``live.json`` holds it once the write ends, ``{blocks, open}`` exactly as
+        :meth:`FileSetWriter.live` with ``with_times`` answers it under ``times`` (each block ``{kind: "times", from,
+        to, name, bytes, gzip_bytes, earliest}``, each open entry ``{version, data_time}``, oldest first): made by the
+        write from what it had in hand, so a caller hands a cut's chain on with its index, ``{**record.live, "times":
+        record.times}`` for :func:`live_files`, and never reads ``live.json`` back. A write that moved nothing (its
+        version already overtaken by a newer one, or a first view) answers the index it found there, which for an
+        overtaken version is the newer version's. None for a record read back (:meth:`FileSetWriter.record`,
+        :meth:`~FileSetWriter.record_at`): it describes the moment of a write, not the record, so it is never stored
+        and never in its equality
     """
 
     version: int
@@ -258,10 +285,14 @@ class FileSetVersion:
     data_time: datetime | None = None
     positions: FileSetPositions = field(default_factory=FileSetPositions)
     costs: tuple[JobCost, ...] = field(default=(), compare=False)
+    already_existed: bool = field(default=False, compare=False)
+    written_bytes: int = field(default=0, compare=False)
+    written_gzip_bytes: int = field(default=0, compare=False)
+    times: Mapping[str, Any] | None = field(default=None, compare=False)
 
     @classmethod
     def decode(cls, raw: str) -> FileSetVersion:
-        """a record as the worker answered it.
+        """a record as the worker answered it; its written totals as the answer says them, else summed here.
 
         :param raw: the record, JSON
         :ptype raw: str
@@ -271,6 +302,9 @@ class FileSetVersion:
         body = json.loads(raw)
         previous = body["previous"]
         held = body.get(DATA_TIME_KEY)
+        totals = (
+            body if WRITTEN_BYTES_KEY in body and WRITTEN_GZIP_BYTES_KEY in body else written_totals(body["written"])
+        )
         return cls(
             version=int(body["version"]),
             previous=None if previous is None else int(previous),
@@ -278,7 +312,23 @@ class FileSetVersion:
             live=body["live"],
             data_time=None if held is None else datetime.fromisoformat(held),
             positions=FileSetPositions.of(body),
+            already_existed=bool(body.get(ALREADY_EXISTED_KEY, False)),
+            written_bytes=int(totals[WRITTEN_BYTES_KEY]),
+            written_gzip_bytes=int(totals[WRITTEN_GZIP_BYTES_KEY]),
+            # a write's answer only: a stored record holds no index
+            times=body.get("times"),
         )
+
+    @property
+    def first_view(self) -> Mapping[str, Any] | None:
+        """the version's first view's entry (:meth:`FileSetWriter.write_first`), last in ``written`` once one is
+        written, else None: what a caller tallying a first view's write counts, without walking ``written``.
+
+        :return: ``{kind: "first", from, to, name, bytes, gzip_bytes}``, or None
+        :rtype: Mapping[str, Any] | None
+        """
+        last = self.written[-1] if self.written else None
+        return last if last is not None and last["kind"] == "first" else None
 
 
 def live_files(live: Mapping[str, Any], url_prefix: str) -> dict[str, Any]:

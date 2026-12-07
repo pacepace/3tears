@@ -41,7 +41,7 @@ _COUNTS = pa.schema(
 _KEYS = pa.schema([_COUNTS.field("race_id"), _COUNTS.field("county")])
 _TABLES = {"counts": FileSetTable(schema=_COUNTS, key=("race_id", "county"), kind="newest")}
 _T0 = datetime(2026, 11, 3, 23, 0, tzinfo=UTC)
-_DATA_SUFFIXES = (".arrow", ".gz")
+_DATA_SUFFIXES = (".arrow", ".arrow.gz")
 
 
 def _spec(set_name: str, **tiering: Any) -> FileSetSpec:

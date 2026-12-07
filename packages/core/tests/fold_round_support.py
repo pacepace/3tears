@@ -15,6 +15,8 @@ from threetears.core.collections.delta_fold import FoldedTable, fold_round
 from threetears.core.collections.epoch_change import EVERY_STATE
 from threetears.core.collections.volume_fulls import FullPart, FullTable, current_full_manifest, publish_full_manifest
 
+from packages.core.tests.copy_workers_support import as_the_pool
+
 __all__ = ["folded_part_rows"]
 
 #: the writer's term every round here publishes under
@@ -50,7 +52,8 @@ def folded_part_rows(
     publish_full_manifest(root, term=_TERM, tables={table: FullTable(version=part.version, parts=(part,))})
     plain = FoldedTable(name=table, key=tuple(key), columns=tuple(columns)).plain()
     shares = tuple((table, None, file, f"inc:{at + 2}", 1) for at, file in enumerate(files))
-    answer = fold_round(
+    answer = as_the_pool(
+        fold_round,
         str(root),
         _TERM,
         (plain,),
@@ -63,7 +66,7 @@ def folded_part_rows(
         "keep",
         None,
         (),
-        forced=((table, (EVERY_STATE,)),),
+        ((table, (EVERY_STATE,)),),
     )
     outcome = answer[3]
     if outcome != "folded":

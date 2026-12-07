@@ -516,7 +516,7 @@ def _removable(candidates: pa.Table, versions: pa.Table, key: Sequence[str], res
     :ptype key: Sequence[str]
     :param reset: the newest reset marker's epoch below the floor; None when the table holds none
     :ptype reset: int | None
-    :return: the stored keys to delete: the key columns and ``epoch``
+    :return: the stored keys to delete: the key columns and ``epoch``, each key's versions together, oldest first
     :rtype: pyarrow.Table
     """
     names = list(key)
@@ -535,8 +535,14 @@ def _removable(candidates: pa.Table, versions: pa.Table, key: Sequence[str], res
     np.maximum.at(highest, group, bound)
     at = np.minimum(np.searchsorted(distinct, held), len(distinct) - 1)
     epochs = np.asarray(versions.column(EPOCH_COLUMN).to_numpy(), dtype=np.int64)
-    removed = (distinct[at] == held) & (epochs < highest[at])
-    return stored.take(pa.array(np.flatnonzero(removed), pa.int64()))
+    removed = np.flatnonzero((distinct[at] == held) & (epochs < highest[at]))
+    # WHY ordered by key, then epoch oldest first (owner ruling 2026-12-05): the delete goes a statement per batch of
+    # stored keys in this order, and the read answers versions in no promised order. Were a key's gone marker in an
+    # earlier statement than an older version of it, a by-key read of L3 between the two would answer that older
+    # version as live. Oldest first within a key puts every older version in the marker's statement or an earlier one.
+    # The key's hash code groups its versions (which key comes first does not matter); a NumPy sort, no Python a row
+    ordered = removed[np.lexsort((epochs[removed], held[removed]))]
+    return stored.take(pa.array(ordered, pa.int64()))
 
 
 def _decoded(kind: str, text: str) -> Any:
