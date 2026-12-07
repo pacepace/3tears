@@ -40,6 +40,7 @@ from threetears.core.collections.copy_parts import (
     TIER_TARGET,
     PartRule,
     tier_of,
+    tier_part,
 )
 from threetears.core.collections.shared_copy import (
     KEYS,
@@ -299,7 +300,9 @@ async def test_a_one_run_change_rewrites_its_states_tier_holding_the_run_alone(s
         state = "S11"
         run_bytes = _one(state, 0).nbytes
         new = await backend.apply([ChangePage(ROWS, "lsf", _one(state, _RUNS + 5))])
-        assert new.parts == {"lsf": {f"{state}-r{_FIRST_RUN + _RUNS + 5:012d}-{_FIRST_RUN + _RUNS + 5:012d}-0": True}}
+        # a run the state never held lands in the change's arrival part, marked with its publish (c-1)
+        arrival = tier_part(state, 0, _FIRST_RUN + _RUNS + 5, _FIRST_RUN + _RUNS + 5, origin="c", seq=1, ordinal=0)
+        assert new.parts == {"lsf": {arrival: True}}
         old_run = _state_runs(state)[40]
         moved = await backend.apply([ChangePage(ROWS, "lsf", _one(state, old_run, votes=7))])
         (part,) = moved.parts["lsf"]

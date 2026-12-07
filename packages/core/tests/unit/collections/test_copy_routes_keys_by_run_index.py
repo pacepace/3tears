@@ -216,9 +216,9 @@ async def test_a_key_its_state_does_not_hold_is_placed_as_before(store: SharedAr
         written = pa.concat_tables([new_key, new_run])
         applied = await backend.apply([ChangePage(ROWS, "lsf", written)])
         line = lines.said("copy applied a change")[-1]
-        assert line["parts_read"] == 2, line
-        fresh = tier_part("VA", 0, _FIRST_RUN + 60, _FIRST_RUN + 60)
-        assert dict(applied.parts["lsf"]) == {_name("VA", 9): True, fresh: True}
+        assert line["parts_read"] == 1, line
+        arrival = tier_part("VA", 0, _FIRST_RUN + 17, _FIRST_RUN + 60, origin="c", seq=1, ordinal=0)
+        assert dict(applied.parts["lsf"]) == {arrival: True}
         assert _held(store).equals(_expected(held, written, written.select(_KEY).slice(0, 0)))
     finally:
         await backend.close()
