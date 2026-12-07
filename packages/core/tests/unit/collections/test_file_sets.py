@@ -13,6 +13,7 @@ import gzip
 import hashlib
 import itertools
 import json
+import os
 import random
 from collections.abc import AsyncIterator, Iterator
 from datetime import UTC, datetime, timedelta, timezone
@@ -1310,6 +1311,123 @@ async def test_a_resets_full_continues_the_time_blocks(writer: FileSetWriter, ro
     spanning = [block for block in times["blocks"] if int(block["from"]) <= 140 and int(block["to"]) >= 150]
     assert len(spanning) == 1
     await _lookup_matches_record_at(writer, root, spec, records)
+
+
+def _live_times(root: Path, spec: FileSetSpec) -> dict[str, Any]:
+    """the cut's time index exactly as ``live.json`` holds it on the volume."""
+    return dict(json.loads((_files(root, spec) / "live.json").read_bytes())["times"])
+
+
+async def test_a_writes_answer_carries_the_time_index_live_json_holds(writer: FileSetWriter, root: Path) -> None:
+    """Flips if a write's answer does not carry the cut's time index exactly as ``live.json`` holds it once the write
+    ends (a full, a delta, the same delta written again, a first view), so a caller handing the chain on would have to
+    read ``live.json`` back; or if the index enters the record's equality, a stored record, or a record read back."""
+    spec = _spec("answered-times", full_share=1e9)
+    night = _Night(23, races=2, counties=2)
+    full = await writer.write_full(spec, 0, night.tables(), data_time=_at(0))
+    assert full.times == _live_times(root, spec)
+    assert full.times == {"blocks": [], "open": [{"version": "0", "data_time": file_set_time(_at(0))}]}
+    rows, deletes = night.step()
+    delta = await writer.write_version(spec, 1, rows, deletes, data_time=_at(1))
+    assert delta.times == _live_times(root, spec)
+    assert delta.times is not None and [entry["version"] for entry in delta.times["open"]] == ["0", "1"]
+    again = await writer.write_version(spec, 1, rows, deletes, data_time=_at(1))
+    assert again.already_existed is True and again.times == _live_times(root, spec)
+    first = await writer.write_first(spec, 1, {"view": pa.table({"n": [1, 2]})})
+    assert first.times == _live_times(root, spec)
+    live = await writer.live(spec.set_name, spec.cut, with_times=True)
+    assert live is not None and live["times"] == first.times
+    # handed on with its chain, the answer's index shapes exactly as the index read back does
+    assert live_files({**first.live, "times": first.times}, "/x") == live_files(live, "/x")
+    read_back = await writer.record(spec.set_name, spec.cut, 1)
+    assert read_back is not None and read_back.times is None and read_back == first
+    for name in ("versions/0.json", "versions/1.json"):
+        assert "times" not in json.loads((_files(root, spec) / name).read_bytes()), name
+
+
+async def test_a_writes_answer_carries_the_index_as_a_block_fills(writer: FileSetWriter, root: Path) -> None:
+    """Flips if, across the write that fills a time block and the writes either side of it, any write's answer's
+    index differs from ``live.json``'s after it: the filling write answers the block named and no open entry, the
+    next ones the block and their own open entries."""
+    spec = _spec("answered-block", full_share=1e9)
+    night = _Night(24, races=2, counties=2)
+    answers = [await writer.write_full(spec, 0, night.tables(), data_time=_at(0))]
+    # 129 versions after the full: past the first block's fill at any block size up to 128
+    for version in range(1, 130):
+        answers.append(await writer.write_version(spec, version, *night.step(), data_time=_at(version)))
+        assert answers[-1].times == _live_times(root, spec), version
+    indexes = [answer.times for answer in answers]
+    assert all(index is not None for index in indexes)
+    filled_at = next(at for at, index in enumerate(indexes) if index is not None and index["blocks"])
+    filled = indexes[filled_at]
+    assert filled is not None and filled_at < len(answers) - 1
+    assert [(block["from"], block["to"]) for block in filled["blocks"]] == [("0", str(filled_at))]
+    assert filled["open"] == []
+    before = indexes[filled_at - 1]
+    assert before is not None and before["blocks"] == [] and len(before["open"]) == filled_at
+    last = indexes[-1]
+    assert last is not None and last["blocks"] == filled["blocks"]
+    assert [entry["version"] for entry in last["open"]] == [str(v) for v in range(filled_at + 1, len(answers))]
+
+
+async def test_a_resets_full_answers_the_index_it_carries_on(writer: FileSetWriter, root: Path) -> None:
+    """Flips if a reset's new full (a later version after a gap) answers an index other than ``live.json``'s after
+    it, or one that drops the versions before the reset; the version after it likewise."""
+    spec = _spec("answered-reset", full_share=1e9)
+    night = _Night(25, races=2, counties=2)
+    await writer.write_full(spec, 0, night.tables(), data_time=_at(0))
+    for version in (1, 2, 3):
+        await writer.write_version(spec, version, *night.step(), data_time=_at(version))
+    reset = await writer.write_full(spec, 10, night.tables(), data_time=_at(10))
+    assert reset.times == _live_times(root, spec)
+    assert reset.times is not None
+    assert [entry["version"] for entry in reset.times["open"]] == ["0", "1", "2", "3", "10"]
+    after = await writer.write_version(spec, 11, *night.step(), data_time=_at(11))
+    assert after.times == _live_times(root, spec)
+
+
+def test_writing_versions_lists_no_directory(root: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Flips if writing a full or a version lists a directory, a time block filling among them included: each write
+    finds what it needs by name. The jobs run in this process (as the race test above runs them), so every
+    ``os.listdir`` and ``os.scandir`` (which ``Path.iterdir``, ``Path.glob`` and ``os.walk`` go through) is counted."""
+    # no bundle and no rebuilt full: the versions change nothing, so their deltas are empty files, which a merge never
+    # meets elsewhere; the record, live.json and time block writes are what is watched here
+    spec = _spec("unlisted", fan_out=1000, full_share=1e9)
+    plans = spec.plans()
+    listed: list[str] = []
+    real_listdir, real_scandir = os.listdir, os.scandir
+
+    def counted_listdir(path: Any = ".") -> Any:
+        listed.append(str(path))
+        return real_listdir(path)
+
+    def counted_scandir(path: Any = ".") -> Any:
+        listed.append(str(path))
+        return real_scandir(path)
+
+    monkeypatch.setattr(os, "listdir", counted_listdir)
+    monkeypatch.setattr(os, "scandir", counted_scandir)
+    answers = [write_file_set_full_job(str(root), spec.set_name, spec.cut, 0, file_set_time(_at(0)), plans, (), None)]
+    for version in range(1, 131):
+        answers.append(
+            write_file_set_version_job(
+                str(root),
+                spec.set_name,
+                spec.cut,
+                version,
+                file_set_time(_at(version)),
+                plans,
+                (),
+                spec.fan_out,
+                spec.levels,
+                spec.full_share,
+                None,
+            )
+        )
+    monkeypatch.undo()
+    assert listed == []
+    times = FileSetVersion.decode(answers[-1]).times
+    assert times is not None and times["blocks"], "a time block filled among the writes"
 
 
 def _wide(rows: int, seed: int, start: int = 0) -> pa.Table:

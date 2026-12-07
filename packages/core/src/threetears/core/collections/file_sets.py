@@ -39,8 +39,10 @@ chain (the newest full and every file after it, and the live version's first vie
 the SDK's ``files`` block shape. Each file has its gzip stored beside it, made in the same job; :func:`file_set_gzip_path`
 names it. Each cut keeps an index over its versions' times, in immutable blocks named from ``live.json``
 (:meth:`FileSetWriter.live` with ``with_times``, shaped by :func:`live_files`), so a reader finds the files for a
-chosen time with at most two fetches of immutable files and no server work. :meth:`FileSetWriter.record_at` answers
-the record that was live at a given time for tooling, from the records themselves.
+chosen time with at most two fetches of immutable files and no server work; a write's answer carries that index as the
+write left it (:attr:`FileSetVersion.times`), so a caller never reads ``live.json`` back after a write.
+:meth:`FileSetWriter.record_at` answers the record that was live at a given time for tooling, from the records
+themselves.
 
 **What the write cost** (:attr:`FileSetVersion.costs`). A record a write answers (:meth:`FileSetWriter.write_full`,
 :meth:`~FileSetWriter.write_version`, :meth:`~FileSetWriter.write_first`) carries the
@@ -255,6 +257,15 @@ class FileSetVersion:
         this call wrote it (the default, and what a record read back answers). Why (owner's ruling 2026-12-04): a
         found record was answered as if written, so a caller counted a file it did not write as written. It describes
         the call, not the record: never stored (no record or ``live.json`` holds it) and never in its equality
+    :ivar times: the cut's time index as ``live.json`` holds it once the write ends, ``{blocks, open}`` exactly as
+        :meth:`FileSetWriter.live` with ``with_times`` answers it under ``times`` (each block ``{kind: "times", from,
+        to, name, bytes, gzip_bytes, earliest}``, each open entry ``{version, data_time}``, oldest first): made by the
+        write from what it had in hand, so a caller hands a cut's chain on with its index, ``{**record.live, "times":
+        record.times}`` for :func:`live_files`, and never reads ``live.json`` back. A write that moved nothing (its
+        version already overtaken by a newer one, or a first view) answers the index it found there, which for an
+        overtaken version is the newer version's. None for a record read back (:meth:`FileSetWriter.record`,
+        :meth:`~FileSetWriter.record_at`): it describes the moment of a write, not the record, so it is never stored
+        and never in its equality
     """
 
     version: int
@@ -265,6 +276,7 @@ class FileSetVersion:
     positions: FileSetPositions = field(default_factory=FileSetPositions)
     costs: tuple[JobCost, ...] = field(default=(), compare=False)
     already_existed: bool = field(default=False, compare=False)
+    times: Mapping[str, Any] | None = field(default=None, compare=False)
 
     @classmethod
     def decode(cls, raw: str) -> FileSetVersion:
@@ -286,6 +298,8 @@ class FileSetVersion:
             data_time=None if held is None else datetime.fromisoformat(held),
             positions=FileSetPositions.of(body),
             already_existed=bool(body.get(ALREADY_EXISTED_KEY, False)),
+            # a write's answer only: a stored record holds no index
+            times=body.get("times"),
         )
 
 

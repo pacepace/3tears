@@ -6,6 +6,23 @@ packages (bumped in lock-step).
 
 ## Unreleased
 
+### core: a file set write answers the cut's time index it left
+
+A caller that hands a cut's chain on after a write (the reports pod's index, `FileSets.landed`) had no time index with
+it: the write's answer held none, so the browser could not find a time block without the pod reading `live.json` back.
+`FileSetVersion` gains `times`: the cut's time index exactly as `live.json` holds it once the write ends (`{blocks,
+open}`, the shape `FileSetWriter.live(..., with_times=True)` answers under `times`), on `write_full`, `write_version`
+and `write_first`. The write makes it from what it already holds (the index it wrote, or the one it read and left), with
+no file read back and nothing listed. A write that moved nothing answers the index it found: for a version already
+overtaken by a newer one, that newer version's. It describes the write, not the record: no record holds it, it is not
+part of the record's equality, and a record read back (`record`, `record_at`) answers `None`. A write job's JSON answer
+carries it under `times`.
+
+**Added:** `FileSetVersion.times`.
+
+**Consumers:** nothing must change. Reports: hand `{**record.live, "times": record.times}` to `FileSets.landed` (and so
+to `live_files`) in place of `record.live`, and drop any `live.json` read after a write.
+
 ### core: a file set write says whether it wrote its record or found it already there
 
 When another replica finished exactly the same version between a caller's read of the live record and its own write,
