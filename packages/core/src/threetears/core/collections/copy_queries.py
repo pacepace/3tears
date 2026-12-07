@@ -61,6 +61,7 @@ every read of the copy is a query here. Not yet here (later chunks of the design
 from __future__ import annotations
 
 import asyncio
+import bisect
 import contextlib
 import ctypes
 import dataclasses
@@ -76,9 +77,18 @@ from dataclasses import dataclass
 from typing import Any, Final
 
 import pyarrow as pa
+import pyarrow.compute as pc
 import pyarrow.ipc as ipc
 
-from threetears.core.arrow_keys import rows_found
+from threetears.core.arrow_keys import CANONICAL_CASTS, canonical_texts, rows_found, stored_instants
+from threetears.core.collections.copy_parts import (
+    WHOLE_PART,
+    Locator,
+    PartRule,
+    is_pack,
+    parts_of_keys,
+    tier_scope,
+)
 from threetears.core.collections.shared_copy import INDEX_PREFIXES, MARK_TABLE
 from threetears.core.config import DEFAULT_COPY_QUERY_TIMEOUT_SECONDS
 from threetears.core.frozen_state import EMPTY, frozen
@@ -301,15 +311,36 @@ class _Query:
     :ivar declared: the declared query's function; None for SQL
     :ivar binds: the scalar binds
     :ivar prepare: the copy's prepare hook; None for none
-    :ivar lookup: a keyed lookup's table, key columns and each key column's SQL type (``(column, type)`` pairs:
-        :func:`~threetears.core.arrow_keys.rows_found`); its keys handed as :data:`_KEYS`. None for a query
+    :ivar lookup: a keyed lookup (:class:`_Lookup`); its keys handed as :data:`_KEYS`. None for a query
     """
 
     sql: str | None
     declared: Callable[[Any, Sequence[Any]], Any] | None
     binds: tuple[Any, ...]
     prepare: Callable[[Any], object] | None
-    lookup: tuple[str, tuple[str, ...], tuple[tuple[str, str], ...]] | None = None
+    lookup: _Lookup | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class _Lookup:
+    """a keyed lookup as its worker is given it (pickled: names alone, never a key).
+
+    :ivar table: the table
+    :ivar key: the key columns asked by
+    :ivar casts: each key column compared by value and its SQL type (``(column, type)`` pairs:
+        :func:`~threetears.core.arrow_keys.rows_found`)
+    :ivar scope: the table's scope column (``copy_parts.PartRule.scope_column``); None for a table with no scope
+    :ivar run: its run column (``PartRule.run_column``); None for a table not cut by run
+    :ivar locator: its locator column (``PartRule.locator``), for a scoped table looked up by keys without the scope;
+        None for none
+    """
+
+    table: str
+    key: tuple[str, ...]
+    casts: tuple[tuple[str, str], ...]
+    scope: str | None
+    run: str | None
+    locator: str | None
 
 
 def _connected(context: JobContext, threads: int, prepare: Callable[[Any], object] | None) -> Any:
@@ -403,33 +434,221 @@ def _write_answer(context: JobContext, batches: pa.RecordBatchReader) -> int:
     return rows
 
 
-def _lookup_in_worker(
-    context: JobContext, table: str, key: Sequence[str], casts: Sequence[tuple[str, str]] = ()
-) -> int:
-    """a keyed lookup in its worker: the version's table probed by the handed keys (each key column compared as
-    :func:`~threetears.core.arrow_keys.rows_found` compares it), the rows found written as the answer.
+#: a split table's locator and packs index tables, beside it in a version (``shared_copy``'s ``__located__`` and
+#: ``__packed__``, in that order in its :data:`INDEX_PREFIXES`)
+_LOCATED, _PACKED = INDEX_PREFIXES
+
+#: the columns of a locator or packs index (``copy_parts.Locator``): a value (a locator value, a scope's part name)
+#: and its part
+_INDEX_VALUE, _INDEX_PART = Locator().located.schema.names
+
+#: what a part's file name ends with: a mapping holds a table's parts in file-name order (``{table}@{part}.arrow``),
+#: and a lookup's answer keeps that order
+_PART_FILE_SUFFIX: Final = ".arrow"
+
+
+@dataclass(frozen=True, slots=True)
+class _Probed:
+    """what a lookup probed: the table's rows read and the parts they are, by name.
+
+    :ivar parts: the parts probed, in the version's file order; empty for a table held whole or one part read whole
+    :ivar rows: the rows probed
+    """
+
+    parts: tuple[str, ...]
+    rows: int
+
+
+def _spelled(column: pa.ChunkedArray | pa.Array, cast: str | None, held: pa.DataType) -> pa.ChunkedArray | pa.Array:
+    """an asked key column as the copy holds it: spelled as a lookup spells its asked keys
+    (:func:`~threetears.core.arrow_keys.rows_found`: a column held as text compared by value in its one stored
+    spelling) and cast to the held type, so its text is the text the copy cut its parts by.
+
+    :param column: the asked column
+    :ptype column: pa.ChunkedArray | pa.Array
+    :param cast: its SQL type when compared by value; None for none
+    :ptype cast: str | None
+    :param held: the copy's Arrow type of the column
+    :ptype held: pa.DataType
+    :return: the column, of the held type
+    :rtype: pa.ChunkedArray | pa.Array
+    """
+    if cast is not None and (pa.types.is_string(held) or pa.types.is_large_string(held)):
+        if cast in CANONICAL_CASTS:
+            column = canonical_texts(column, cast)
+        elif cast == "timestamptz":
+            column = stored_instants(column)
+    return column.cast(held)
+
+
+def _scope_parts(version: Any, lookup: _Lookup, keys: pa.Table, held: pa.Schema) -> pa.Array:
+    """each asked key's scope, as its parts are named (``copy_parts.part_name``): by the scope column the key holds,
+    else through the version's locator index (``__located__<table>``, located as the apply locates a key,
+    ``copy_parts.parts_of_keys``); null for a key whose locator value the copy never held, which no part holds.
+
+    :param version: the version mapped
+    :ptype version: MappedVersion
+    :param lookup: the lookup, its table scoped
+    :ptype lookup: _Lookup
+    :param keys: the asked keys
+    :ptype keys: pa.Table
+    :param held: the table's schema as the copy holds it
+    :ptype held: pa.Schema
+    :return: each key's scope's part name, a key's at its row number
+    :rtype: pa.Array
+    """
+    casts = dict(lookup.casts)
+    assert lookup.scope is not None  # noqa: S101 -- asked only of a scoped table
+    if lookup.scope in lookup.key:
+        column = lookup.scope
+        rule = PartRule(lookup.table, (column,), scope_column=column)
+        located = None
+    else:
+        assert lookup.locator is not None  # noqa: S101 -- _lookup_in_worker refuses a lookup naming neither
+        column = lookup.locator
+        rule = PartRule(lookup.table, (column,), scope_column=lookup.scope, locator=column)
+        index = version.tables.get(f"{_LOCATED}{lookup.table}")
+        # the locator's parts side by side, as the apply maps them (``shared_copy._locator_of``): sized by the
+        # table's locator values (a race a row), never by its rows
+        located = Locator() if index is None else Locator(index)
+    asked = pa.table({column: _spelled(keys.column(column), casts.get(column), held.field(column).type)})
+    return parts_of_keys(rule, asked, located)
+
+
+def _packs_of(version: Any, table: str, scopes: Sequence[str]) -> list[str]:
+    """the packs (``copy_parts.pack_name``) holding any of ``scopes``, through the table's packs index
+    (``__packed__<table>``: each packed scope's part name and its pack); none when it packs nothing.
+
+    :param version: the version mapped
+    :ptype version: MappedVersion
+    :param table: the table
+    :ptype table: str
+    :param scopes: the scopes' part names
+    :ptype scopes: Sequence[str]
+    :return: the packs, each once
+    :rtype: list[str]
+    """
+    index = version.tables.get(f"{_PACKED}{table}")
+    if index is None or not index.num_rows:
+        return []
+    named = index.filter(pc.is_in(index.column(_INDEX_VALUE), value_set=pa.array(scopes, pa.string())))
+    packs: list[str] = pc.unique(named.column(_INDEX_PART)).to_pylist()
+    return packs
+
+
+def _probed_parts(version: Any, lookup: _Lookup, keys: pa.Table, held: pa.Schema) -> list[str]:
+    """the parts of a scoped table that may hold the asked keys, by name, never by their rows: each asked scope's own
+    parts (its part, or its per-run parts, found by bisecting the sorted names), the packs holding an asked scope, and
+    a part holding the whole table in a version cut otherwise (``copy_parts.WHOLE_PART``). Of a scope's per-run parts,
+    with the run column asked, only those whose run list (decoded once with the mapping, ``TableParts.runs``) holds
+    one of that scope's asked runs; a part with no run list (written before the lists, or a part a scope under the
+    tier floor) is probed as its scope's.
+
+    :param version: the version mapped
+    :ptype version: MappedVersion
+    :param lookup: the lookup, its table scoped
+    :ptype lookup: _Lookup
+    :param keys: the asked keys
+    :ptype keys: pa.Table
+    :param held: the table's schema as the copy holds it
+    :ptype held: pa.Schema
+    :return: the parts, in the version's file order
+    :rtype: list[str]
+    """
+    parts = version.parts[lookup.table]
+    scopes = _scope_parts(version, lookup, keys, held)
+    # one Python string a scope asked, never one a key
+    asked: list[str] = pc.unique(scopes.drop_null()).to_pylist()
+    runs = None
+    if lookup.run is not None and lookup.run in lookup.key:
+        run = lookup.run
+        runs = _spelled(keys.column(run), dict(lookup.casts).get(run), held.field(run).type).cast(pa.int64())
+    probed: set[str] = set()
+    names = parts.names
+    for scope in asked:
+        scope_runs = None if runs is None else pc.unique(runs.filter(pc.equal(scopes, scope)))
+        # a scope's parts sort together, its own part first (``VA``, then ``VA-r...``); another scope sharing the
+        # prefix (``VAX``) sorts among them and is passed over by its name
+        at = bisect.bisect_left(names, scope)
+        while at < len(names) and names[at].startswith(scope):
+            name = names[at]
+            at += 1
+            if name != scope and tier_scope(name) != scope:
+                continue
+            listed = parts.runs.get(name)
+            if (
+                scope_runs is None
+                or listed is None
+                or pc.any(pc.is_in(listed.column("run"), value_set=scope_runs)).as_py()
+            ):
+                probed.add(name)
+    if any(is_pack(name) for name in names):
+        probed.update(_packs_of(version, lookup.table, asked))
+    if WHOLE_PART in parts.rows:
+        probed.add(WHOLE_PART)
+    return sorted(probed, key=lambda name: name + _PART_FILE_SUFFIX)
+
+
+def _lookup_in_worker(context: JobContext, lookup: _Lookup) -> tuple[int, _Probed]:
+    """a keyed lookup in its worker: the parts of the version's table that may hold the handed keys probed by them
+    (each key column compared as :func:`~threetears.core.arrow_keys.rows_found` compares it), the rows found written
+    as the answer.
+
+    **Which rows are probed.** A table with no scope is one part, read whole. A scoped table's keys name their scopes
+    (by the scope column, or through the locator index) and, with its run column, their runs: only the parts those
+    scopes and runs name are probed (:func:`_probed_parts`), so a lookup costs its keys and their parts, never the
+    table. Why: the whole table was probed here for every lookup (a 9M-row table for 5 keys), a scan on the serving
+    path (``design-copy-writes-only-what-changed.md``, order C9). The parts are chosen in this worker, never the
+    serving process: a run list's match is CPU, small but per part.
 
     :param context: the job's context
     :ptype context: JobContext
-    :param table: the table
-    :ptype table: str
-    :param key: the key's columns
-    :ptype key: Sequence[str]
-    :param casts: each key column's SQL type, ``(column, type)`` pairs
-    :ptype casts: Sequence[tuple[str, str]]
-    :return: the rows found
-    :rtype: int
+    :param lookup: the lookup
+    :ptype lookup: _Lookup
+    :return: the rows found and what was probed
+    :rtype: tuple[int, _Probed]
     :raises LookupError: when the version holds no such table
+    :raises ValueError: for a table held in parts asked by keys naming neither its scope nor its locator column
     """
     if context.version is None or context.tables is None:
         raise ValueError("a copy lookup reads a version and is handed its keys")
-    rows = context.version.tables.get(table)
+    version = context.version
+    rows = version.tables.get(lookup.table)
     if rows is None:
-        raise LookupError(f"the copy's version {context.version.name} holds no table {table!r}")
-    return _write_answer(context, _batches(rows_found(rows, context.tables.tables[_KEYS], key, dict(casts))))
+        raise LookupError(f"the copy's version {version.name} holds no table {lookup.table!r}")
+    keys = context.tables.tables[_KEYS]
+    held = version.parts.get(lookup.table)
+    if lookup.scope is None or held is None or held.names == (WHOLE_PART,):
+        # a table held as one part has no smaller unit to read: a table with no scope, or one a version holds whole
+        # or as its one part (published by other than the copy's apply, which cuts every scoped table a part a scope
+        # at every size, ``copy_parts``)
+        probed = _Probed((), rows.num_rows)
+    else:
+        if lookup.scope not in lookup.key and (lookup.locator is None or lookup.locator not in lookup.key):
+            # refused, never read whole (the owner's ruling, 2026-12-07): a clear or a load's partition by a prefix of
+            # the key that leaves out the scope (key ``(geo_id, state)``, prefix ``geo_id``) reached every state's
+            # parts, the whole table, on every pass that read it. The pass that asks it fails loudly and keeps what
+            # it asked queued; nothing is read in its place
+            raise ValueError(
+                f"a read of {lookup.table!r} by {list(lookup.key)} names neither its scope column {lookup.scope!r} "
+                f"nor its locator column ({lookup.locator!r}), so no part can be told from its keys, and the table "
+                f"is never read whole in their place: a clear or a load's partition on a table split by "
+                f"{lookup.scope!r} names {lookup.scope!r}; a table keyed without {lookup.scope!r} gives CopyQueries "
+                "its locator column (locators=)"
+            )
+        parts = version.parts[lookup.table]
+        names = _probed_parts(version, lookup, keys, rows.schema)
+        held = [parts.rows[name] for name in names]
+        # the chosen parts side by side (no buffer copied) under the table's own schema, as the whole table was
+        rows = (pa.concat_tables(held) if held else rows.schema.empty_table()).replace_schema_metadata(
+            rows.schema.metadata
+        )
+        probed = _Probed(tuple(names), rows.num_rows)
+    found = rows_found(rows, keys, lookup.key, dict(lookup.casts))
+    return _write_answer(context, _batches(found)), probed
 
 
-def query_job(context: JobContext, ticket: int, query: _Query) -> tuple[int, int]:
+def query_job(context: JobContext, ticket: int, query: _Query) -> tuple[int, int, _Probed | None]:
     """a query in its worker: DuckDB over the leased version, the answer written into the result slot as Arrow.
 
     :param context: the job's context: the version, the handed tables, the result slot
@@ -438,8 +657,8 @@ def query_job(context: JobContext, ticket: int, query: _Query) -> tuple[int, int
     :ptype ticket: int
     :param query: the query
     :ptype query: _Query
-    :return: the rows answered and this worker's pid
-    :rtype: tuple[int, int]
+    :return: the rows answered, this worker's pid, and what a lookup probed (None for a query)
+    :rtype: tuple[int, int, _Probed | None]
     :raises _QueryStopped: when its caller stopped it, before it started or while it ran
     """
     setup = _SETUP
@@ -448,7 +667,8 @@ def query_job(context: JobContext, ticket: int, query: _Query) -> tuple[int, int
     if _cancelled(setup.board, ticket):
         raise _QueryStopped("the query was stopped before it started: its caller cancelled it or its timeout passed")
     if query.lookup is not None:
-        return _lookup_in_worker(context, *query.lookup), os.getpid()
+        found, probed = _lookup_in_worker(context, query.lookup)
+        return found, os.getpid(), probed
     connection = _connected(context, setup.threads, query.prepare)
     done = threading.Event()
     watcher = threading.Thread(
@@ -470,7 +690,7 @@ def query_job(context: JobContext, ticket: int, query: _Query) -> tuple[int, int
         done.set()
         watcher.join()
         connection.close()
-    return rows, os.getpid()
+    return rows, os.getpid(), None
 
 
 class QueryAnswer:
@@ -482,12 +702,25 @@ class QueryAnswer:
     :ivar table: the rows
     :ivar version: the version the query read
     :ivar worker: the pid of the worker that answered
+    :ivar probed_parts: a lookup's parts of its table the worker probed, by name, in the version's file order; empty for
+        a query, and for a table with no scope (its one part read whole)
+    :ivar probed_rows: the rows of its table a lookup probed (the parts' rows); 0 for a query
     """
 
-    def __init__(self, table: pa.Table, version: str, worker: int, segment: MappedSegment | None) -> None:
+    def __init__(
+        self,
+        table: pa.Table,
+        version: str,
+        worker: int,
+        segment: MappedSegment | None,
+        probed_parts: tuple[str, ...] = (),
+        probed_rows: int = 0,
+    ) -> None:
         self.table = table
         self.version = version
         self.worker = worker
+        self.probed_parts = probed_parts
+        self.probed_rows = probed_rows
         self._segment = segment
 
     def close(self) -> None:
@@ -732,6 +965,10 @@ class CopyQueries:
     :ptype threads: int
     :param preload: modules the workers hold from their start (the prepare hook's and the declared queries')
     :ptype preload: Sequence[str]
+    :param locators: each scoped table keyed without its scope column, and its locator column (a key column naming one
+        scope value: ``copy_parts.PartDeclaration.locators``, the copy's own): a keyed read of such a table by its
+        key (``copy_reads.QueriedReads``) finds its parts through it (:meth:`lookup`'s ``locator``). Held read-only
+    :ptype locators: Mapping[str, str]
     :raises ValueError: for a prepare hook or a declared query that is not a module-level function, or a bound past the
         cancel board's slots
     """
@@ -748,6 +985,7 @@ class CopyQueries:
         private_bytes: int = _QUERY_PRIVATE_BYTES,
         threads: int = _QUERY_THREADS,
         preload: Sequence[str] = (),
+        locators: Mapping[str, str] = EMPTY,
     ) -> None:
         count = query_workers() if workers is None else workers
         if count < 1 or max_waiting < 0 or count + max_waiting >= _BOARD_SLOTS:
@@ -758,6 +996,7 @@ class CopyQueries:
             _picklable(f"the declared query {name!r}", function)
         self._store = store
         self._workers = count
+        self._locators: Mapping[str, str] = frozen(locators)
         self._prepare = prepare
         self._declared = frozen(declared)
         self._timeout = timeout
@@ -800,6 +1039,15 @@ class CopyQueries:
         :rtype: int
         """
         return self._workers
+
+    @property
+    def locators(self) -> Mapping[str, str]:
+        """each scoped table keyed without its scope column, and its locator column (``locators=``), read-only.
+
+        :return: table -> its locator column
+        :rtype: Mapping[str, str]
+        """
+        return self._locators
 
     def status(self) -> QueryStatus:
         """the pool's counts.
@@ -980,11 +1228,13 @@ class CopyQueries:
                     before.add_done_callback(lambda _: _pass_on(baton))
         return self._mapped(answered.value, answered.segment, lease.version.name)
 
-    def _mapped(self, value: tuple[int, int], segment: MappedSegment | None, version: str) -> QueryAnswer:
+    def _mapped(
+        self, value: tuple[int, int, _Probed | None], segment: MappedSegment | None, version: str
+    ) -> QueryAnswer:
         """the answer the worker wrote, its files' tables side by side (no buffer copied).
 
-        :param value: the job's rows and pid
-        :ptype value: tuple[int, int]
+        :param value: the job's rows, pid, and what a lookup probed
+        :ptype value: tuple[int, int, _Probed | None]
         :param segment: the answer's files, mapped
         :ptype segment: MappedSegment | None
         :param version: the version read
@@ -996,9 +1246,11 @@ class CopyQueries:
             raise RuntimeError("a copy query's worker wrote no answer")
         files = sorted(name for name in segment.tables if name.startswith(_ANSWER))
         table = pa.concat_tables([segment.tables[name] for name in files])
-        _, worker = value
+        _, worker, probed = value
         self._answered += 1
-        return QueryAnswer(table, version, worker, segment)
+        if probed is None:
+            return QueryAnswer(table, version, worker, segment)
+        return QueryAnswer(table, version, worker, segment, probed.parts, probed.rows)
 
     def _stop(self, ticket: int, asked: bool) -> None:
         """mark a query its caller stopped on the cancel board: its worker interrupts it, or refuses it at its start.
@@ -1124,6 +1376,9 @@ class CopyQueries:
         keys: pa.Table,
         key: Sequence[str],
         *,
+        scope: str | None,
+        run: str | None,
+        locator: str | None,
         version: str | None = None,
         timeout: float | None = None,
         reader: bool = True,
@@ -1145,12 +1400,29 @@ class CopyQueries:
         files and probing every row is the table's cost, not the lookup's; inline could win only over a small table
         kept mapped between lookups, which is not built.
 
+        **Only the keys' parts are probed** (``design-copy-writes-only-what-changed.md``, order C9). The copy holds a
+        scoped table a part per scope (and a per-run table's parts with their run lists); the worker probes only the
+        parts the keys' scopes name, and of those, with ``run`` asked, only the parts whose run lists hold the keys'
+        runs (:func:`_probed_parts`): rows probed are the keys' parts', never the table's (:attr:`QueryAnswer.
+        probed_rows`). The table's shape is the caller's to say, from its definition, every time: ``scope``, ``run``
+        and ``locator`` are never left to a default, since a default that read the whole table was the scan this
+        replaced.
+
         :param table: the table
         :ptype table: str
         :param keys: the keys (``key``'s columns; others are not read)
         :ptype keys: pa.Table
         :param key: the key's columns
         :ptype key: Sequence[str]
+        :param scope: the table's scope column (``copy_parts.PartRule.scope_column``: ``FollowedTable.scope``'s); None
+            only for a table with no scope, held as one part and read whole
+        :ptype scope: str | None
+        :param run: its run column (``PartRule.run_column``); None for a table not cut by run. Asked in ``key``, only
+            the parts whose run lists hold the keys' runs are probed
+        :ptype run: str | None
+        :param locator: its locator column (``PartRule.locator``): a key column naming one scope value, for keys
+            without the scope column, found through the version's locator index; None for none
+        :ptype locator: str | None
         :param version: the version read; None for the one current now
         :ptype version: str | None
         :param timeout: as :meth:`run`, for a lookup in a worker
@@ -1164,13 +1436,16 @@ class CopyQueries:
         :rtype: QueryAnswer
         :raises LookupError: when nothing is published, the version named is gone, or it holds no such table
         :raises KeyError: for a key column ``keys`` lacks
+        :raises ValueError: for a table held in parts a scope, asked by keys holding neither its scope column nor its
+            locator column: no part can be told from them, and the whole table is never read in their place
         """
         missing = sorted(set(key) - set(keys.column_names))
         if missing:
             raise KeyError(f"a lookup's keys lack its key columns: {missing}")
         named = keys.select(list(key))
         compared = tuple((column, casts[column]) for column in key if column in casts)
-        query = _Query(sql=None, declared=None, binds=(), prepare=None, lookup=(table, tuple(key), compared))
+        lookup = _Lookup(table, tuple(key), compared, scope, run, locator)
+        query = _Query(sql=None, declared=None, binds=(), prepare=None, lookup=lookup)
         return await self._answer(query, {_KEYS: named}, version, timeout, reader, True)
 
     async def close(self) -> None:

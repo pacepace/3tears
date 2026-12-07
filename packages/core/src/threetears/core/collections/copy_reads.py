@@ -421,7 +421,19 @@ class QueriedReads:
         # a client waits on a pass's keys: given the next free worker ahead of a checkpoint's or a drift check's job.
         # Each key column compared as the copy holds it; a NUMERIC, a UUID or an instant held as text by value, spelled
         # one way on both sides in the worker (an instant's asked text in the copy's stored spelling)
-        answer = await self._queries.lookup(table.name, keys, columns, reader=True, casts=_key_casts(table, columns))
+        # only the keys' parts are probed: their states' (by the scope column, or a table keyed without it through
+        # its locator), and of a per-run table's the parts whose run lists hold their runs (CopyQueries.lookup). The
+        # table's shape is said from its definition every time, never left to a default that read it whole
+        answer = await self._queries.lookup(
+            table.name,
+            keys,
+            columns,
+            scope=None if table.scope is None else table.scope[0],
+            run=None if table.runs is None else table.runs[0],
+            locator=self._queries.locators.get(table.name),
+            reader=True,
+            casts=_key_casts(table, columns),
+        )
         found = answer.table.select(list(out))
         await answer.aclose()
         return found
