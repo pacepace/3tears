@@ -33,7 +33,7 @@ pytest.importorskip("duckdb")
 
 import numpy as np  # noqa: E402
 
-from threetears.core.collections import delta_fold, full_pieces  # noqa: E402
+from threetears.core.collections import delta_fold, full_pieces, run_pieces  # noqa: E402
 from threetears.core.collections.copy_parts import part_name  # noqa: E402
 from threetears.core.collections.delta_files import (  # noqa: E402
     TableDelta,
@@ -88,7 +88,9 @@ _NIGHT_CAP = 6_000
 
 def _caps(monkeypatch: pytest.MonkeyPatch, cap: int) -> None:
     monkeypatch.setattr(full_pieces, "YOUNG_PIECE_BYTES", cap)
+    monkeypatch.setattr(run_pieces, "YOUNG_PIECE_BYTES", cap)  # the shared planner cuts and merges by it
     monkeypatch.setattr(full_pieces, "SETTLED_PIECE_BYTES", cap)
+    monkeypatch.setattr(run_pieces, "SETTLED_PIECE_BYTES", cap)  # the shared planner cuts and merges by it
 
 
 def _rows(runs: Sequence[int], races: Sequence[str] = _RACES, votes: int = 0) -> Any:
@@ -363,7 +365,7 @@ def test_after_every_fold_of_a_short_night_the_full_is_a_from_scratch_fold_of_ev
     fold(pa.concat_tables([_rows([42, 43]), _rows([5], votes=3)]))
     fold(deletes=[("VA", 43, "gov")])  # gov's newest gone: a look finds run 42
     fold(clears=[{"state": "VA", "run_id": 20}])
-    fold(_rows([0]))  # below every piece: joins the lowest
+    fold(_rows([0]))  # below every piece: a new piece of its own (it used to join the lowest)
     for run in range(44, 52):
         fold(_rows([run]))
     fold(deletes=[("VA", 41, race) for race in _RACES])

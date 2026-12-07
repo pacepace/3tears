@@ -6,7 +6,8 @@ The contract this pins (build plan ``build-plan-full-is-previous-plus-added.md``
 - over any sequence of changes, a state's pieces have disjoint run ranges, every held run lies in exactly one, and
   each piece's rows and bytes are its runs' (the copy refuses overlapping tiers, ``shared_copy._adds_apart``);
 - a new run leaves every other piece unchanged, file and name (today ``volume_fulls._cut_pieces`` renames them all);
-- a run in a gap, below the lowest piece or out of order joins the piece below it, and ranges stay disjoint;
+- a run no piece holds (in a gap, below the lowest piece) is a new piece of its own, and ranges stay disjoint while
+  the readers find runs by range (owner ruling 2026-12-07; it used to join the piece below it);
 - a rewritten piece over its cap is cut by run, a run never split;
 - merges take only small pieces of one class, never a big one;
 - a piece emptied by drops leaves the plan with nothing written;
@@ -37,9 +38,11 @@ from threetears.core.collections.full_pieces import (
     YOUNG_PIECE_BYTES,
     Piece,
     PiecesPlan,
+    Reach,
     plan,
     reach,
 )
+from threetears.core.collections.run_pieces import shapes
 from threetears.core.collections.volume_fulls import piece_bytes
 from threetears.core.testing.calibrate import best_cpu_seconds
 from threetears.core.testing.host_factor import HostFactor, limit_for
@@ -102,12 +105,7 @@ class _State:
             self.times[order],
         )
         reached = reach(self.pieces, gone)
-        top = reached.pieces[-1].last if reached.pieces else None
-        taken = np.zeros(len(self.runs), bool) if top is not None else np.ones(len(self.runs), bool)
-        if top is not None:
-            taken |= self.runs > top
-        for low, high in reached.ranges:
-            taken |= (self.runs >= low) & (self.runs <= high)
+        taken = _handed(self.runs, reached)
         made = plan(
             _SCOPE,
             reached,
@@ -120,6 +118,16 @@ class _State:
             named.append(_named(one.piece, f"pieces/new-{self.written}.arrow"))
         self.pieces = (*made.kept, *named)
         return made
+
+
+def _handed(runs: Any, reached: Reach) -> Any:
+    """the runs a fold hands the planner: every run of a piece the change reached, and every run no piece holds (new,
+    whatever its number); never a run of a piece the change did not reach."""
+    untouched = [piece for at, piece in enumerate(reached.pieces) if at not in reached.touched]
+    taken = np.ones(len(runs), bool)
+    for piece in untouched:
+        taken &= ~((runs >= piece.first) & (runs <= piece.last))
+    return taken
 
 
 def _named(piece: Piece, file: str) -> Piece:
@@ -227,26 +235,28 @@ class TestTheCut:
         joined = made.written[0]
         assert (joined.why, joined.piece.first, joined.piece.last, joined.takes) == ("rewritten", 11, 22, (old[1],))
 
-    def test_a_gap_run_joins_the_piece_below_and_ranges_stay_disjoint(self) -> None:
-        """Flips if a run in a gap between pieces does not join the piece just below it (widening that piece's
-        range, so its name), or any other piece is touched."""
+    def test_a_gap_run_is_a_new_piece_of_its_own_and_ranges_stay_disjoint(self) -> None:
+        """Flips if a run in a gap between pieces reaches a held piece (the piece below used to take it, widened and
+        rewritten), or any held piece is touched: it is a new piece of its own (owner ruling 2026-12-07)."""
         old = (_piece(100, 199, 3 * _MIB, 100.0), _piece(300, 399, 3 * _MIB, 300.0), _piece(400, 499, 9 * _MIB, 400.0))
         reached = reach(old, [250])
-        assert reached.touched == (0,) and reached.ranges == ((100, 250),)
-        made = plan(
-            _SCOPE, reached, _held([100, 199, 250], [10, 10, 5], [1 * _MIB, 2 * _MIB, 4_096], [100, 199, 500]), None
-        )
-        assert set(made.kept) == {old[1], old[2]}
+        assert reached.touched == () and reached.ranges == ()
+        made = plan(_SCOPE, reached, _held([250], [5], [4_096], [500]), None)
+        assert set(made.kept) == set(old)
         (one,) = made.written
-        assert (one.piece.first, one.piece.last, one.piece.rows) == (100, 250, 25)
-        assert one.piece.part != old[0].part, "a widened range keeps no name"
+        assert (one.why, one.piece.first, one.piece.last, one.piece.rows, one.takes) == ("cut", 250, 250, 5, ())
 
-    def test_a_run_below_the_lowest_piece_joins_the_lowest(self) -> None:
-        """Flips if a run below every piece (an older time under a new number, or a run behind) does not join the
-        lowest piece, widening its range down."""
+    def test_a_run_below_the_lowest_piece_is_a_new_piece_of_its_own(self) -> None:
+        """Flips if a run below every piece (an older time under a new number, or a run behind) reaches the lowest
+        piece: in a newest-first backfill that rewrote the lowest piece, up to its cap, at every fold (owner ruling
+        2026-12-07). It is a new piece; the lowest piece keeps its file and name."""
         old = (_piece(100, 199, 3 * _MIB, 100.0), _piece(300, 399, 9 * _MIB, 300.0))
         reached = reach(old, [7])
-        assert reached.touched == (0,) and reached.ranges == ((7, 199),)
+        assert reached.touched == () and reached.ranges == ()
+        made = plan(_SCOPE, reached, _held([7], [10], [4_096], [1.0]), None)
+        assert made.kept == old
+        (one,) = made.written
+        assert (one.why, one.piece.first, one.piece.last, one.takes) == ("cut", 7, 7, ())
 
     def test_an_out_of_order_run_inside_a_range_rewrites_only_that_piece_keeping_its_name(self) -> None:
         """Flips if a run inside a piece's range (out of order, never held) reaches another piece, or the piece's
@@ -287,8 +297,8 @@ class TestTheCut:
 
 class TestMerges:
     def test_merges_take_only_small_pieces_of_one_class_and_never_a_big_one(self) -> None:
-        """Flips if a merge takes a big piece, pieces of two classes, or pieces not next to each other; or merges
-        when a class holds fewer than SMALL_PIECES_MERGE_AT small pieces."""
+        """Flips if a merge takes a big piece or pieces of two classes, or merges when a class holds fewer than
+        SMALL_PIECES_MERGE_AT small pieces."""
         now = 20_000.0
         settled = [_piece(10 * n, 10 * n + 9, 1 * _MIB, 100.0 + n, level=1) for n in range(1, 4)]  # 3 small settled
         big_settled = _piece(40, 49, 20 * _MIB, 200.0, level=1)
@@ -380,6 +390,28 @@ def _today_files(sizes: Any) -> int:
     return files
 
 
+def _band_most(state: _State) -> int:
+    """the most small pieces one (class, band) of a state holds, judged as the planner judges them
+    (``run_pieces.shapes``)."""
+    if not state.pieces:
+        return 0
+    shaped = shapes(
+        pa.table(
+            {
+                "rows": pa.array([piece.rows for piece in state.pieces], pa.int64()),
+                "bytes": pa.array([piece.bytes for piece in state.pieces], pa.int64()),
+                "at": pa.array([piece.at for piece in state.pieces], pa.float64()),
+            }
+        ),
+        _YOUNG_SECONDS,
+        None,
+    )
+    small = ~np.asarray(shaped.column("full").to_numpy(zero_copy_only=False), bool)
+    groups = np.stack([shaped.column("young").to_numpy(zero_copy_only=False), shaped.column("band").to_numpy()], 1)
+    _, counts = np.unique(groups[small].astype(np.int64), axis=0, return_counts=True)
+    return int(counts.max()) if len(counts) else 0
+
+
 def _load(state: _State, share: float, clock: float, rng: Any, number: int) -> tuple[pa.Table, Any, int]:
     """one load's change of one state: 20-40 new runs over the last load's time, the holding rule halving the
     previous run's rows (its figures go to the new run), and thinning letting go every run past 2 h but its bucket's
@@ -453,6 +485,7 @@ def _night(seconds: float) -> _Night:
                 "files": sum(len(state.pieces) for state in states),
                 "most": max(len(state.pieces) for state in states),
                 "today": sum(_today_files(state.sizes) for state in states),
+                "band_most": max(_band_most(state) for state in states),
             }
         )
     return _Night(states, loads, folds, changes, clock, number)
@@ -499,14 +532,27 @@ class TestTheNightAtRun15Size:
 
     def test_store_files_stay_under_the_copys_merge_threshold_over_six_hours(self) -> None:
         """Flips if, the night run on to six hours (old runs aging into settled pieces and merging), any state holds
-        ``TIER_MERGE_AT`` store files or more (the copy would merge it at once), or the table more than today's cut.
-        Measured 2026-12-07 at lsf_projections' 10,800 s horizon: past 162 minutes the most in a state is 12-17 (12
-        at run 15's 03:28, 17 at 333 minutes), the table 356 at six hours against today's 368."""
+        ``TIER_MERGE_AT`` store files or more (the copy would merge it at once), any (class, band) of a state holds
+        more small pieces than the planner's bound, or the table holds more store files than measured under the band
+        rule.
+
+        Measured 2026-12-07 at lsf_projections' 10,800 s horizon, the shared band rule (owner ruling 2026-12-07) with
+        one merge a fold: at most 19 files in a state; the table 418 at six hours (446 at most, at 324 minutes),
+        against today's cut's 368, and over it at 14 of 40 loads past minute 234 (run 15's own window, 148 minutes,
+        stays under today's cut: ``test_store_files_stay_under_todays_count_at_run_15``). Under the old merge rule
+        (step 5: the oldest adjacent small pieces of a class whose sum fits) it was 356 at six hours and 17 in a state.
+        Why more: the band rule holds up to 3 small pieces a (class, band) where step 5 held 3 a class, the price of
+        never rewriting a growing small piece again and again (each row is copied once per band it climbs) and of
+        never rewriting the lowest piece to take an older run."""
         night = _night(_SIX_HOURS)
         said = _said(night)
         print(said)
         assert all(load["most"] < TIER_MERGE_AT for load in night.loads), said
-        assert all(load["files"] <= load["today"] for load in night.loads), said
+        # one merge a fold, the fullest band first: a due band holds its count and the one a merge below may add
+        assert all(load["band_most"] <= SMALL_PIECES_MERGE_AT + 1 for load in night.loads), said
+        # pinned at the measured figures, so a change that makes them worse fails
+        assert night.loads[-1]["files"] <= 418, said
+        assert all(load["files"] <= 446 for load in night.loads), said
 
     @pytest.mark.parametrize("seconds", [_RUN15_SECONDS, _SIX_HOURS], ids=["run-15", "six-hours"])
     def test_a_fold_writes_its_change_and_band_plus_three_young_caps_and_one_merge_at_most(
@@ -587,10 +633,7 @@ def _asked() -> list[tuple[tuple[Piece, ...], Any, pa.Table]]:
     for state, (change, let_go) in zip(night.states, night.changes, strict=True):
         gone = np.concatenate([change.column("run").to_numpy(), let_go])
         reached = reach(state.pieces, gone)
-        top = reached.pieces[-1].last
-        taken = state.runs > top
-        for low, high in reached.ranges:
-            taken |= (state.runs >= low) & (state.runs <= high)
+        taken = _handed(state.runs, reached)
         asked.append(
             (state.pieces, gone, _held(state.runs[taken], state.rows[taken], state.sizes[taken], state.times[taken]))
         )

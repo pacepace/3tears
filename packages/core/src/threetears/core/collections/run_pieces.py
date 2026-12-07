@@ -5,9 +5,9 @@ and which small parts merge.
 **Why.** Run 16 (2026-12-07): the copy wrote 2,952,105 rows in one late pass for about 69,860 changed, because a run
 landed in whichever held tier's run range covered it and that tier was written again whole (``shared_copy._covered``).
 In a newest-first backfill every older run falls inside a wide, merged range, so every change rewrote it, and the tier
-grew with the state's history. The writer's ``full_pieces.reach`` does the same (a run below the lowest piece joins it).
-Here a part is found by the runs it holds (its run list), never by its range, and a run no part holds goes to a part
-of its own. The decisions are the same pure functions for both sides; what differs is each side's bytes (the copy's
+grew with the state's history. The writer's ``full_pieces.reach`` did the same (a run below the lowest piece joined
+it). Here a part is found by the runs it holds (its run list), never by its range, and a run no part holds goes to a
+part of its own. The decisions are the same pure functions for both sides; what differs is each side's bytes (the copy's
 Arrow bytes, the writer's store bytes), which the caller passes in.
 
 **The rules.**
@@ -21,9 +21,9 @@ Arrow bytes, the writer's store bytes), which the caller passes in.
    between runs (the run column is part of the key, as in every per-run table today): a key's old row is then in a
    part whose list names the key's run.
 2. :func:`arrival_cut`, :func:`whole_cut`: runs ordered by time, cut oldest first into parts filled to their class's
-   cap (young or settled, :data:`~threetears.core.collections.full_pieces.YOUNG_PIECE_BYTES`,
-   :data:`~threetears.core.collections.full_pieces.SETTLED_PIECE_BYTES`) and to
-   :data:`~threetears.core.collections.full_pieces.PIECE_ROWS`, a run never split (one larger alone is a part of its
+   cap (young or settled, :data:`YOUNG_PIECE_BYTES`,
+   :data:`SETTLED_PIECE_BYTES`) and to
+   :data:`PIECE_ROWS`, a run never split (one larger alone is a part of its
    own). The arrival cut is a change's never-held runs (one part, unless the change is over a cap); the whole cut is a
    state's every run (a cold start, a reload, a checkpoint load).
 3. :func:`shapes`: each part's class, judged from its newest time ``at`` every time, never from a name: young when
@@ -38,10 +38,10 @@ Arrow bytes, the writer's store bytes), which the caller passes in.
 ``4^(k+1)`` rows: the merged part is a band higher, so a row is copied at most once per band it climbs, whatever the
 arrival size. When a cap binds, the oldest parts that fit are taken: each is under half the cap and the next did not
 fit, so what was taken is over half the cap: the merged part is full and never merges again in its class. The band
-factor is the merge count (:data:`~threetears.core.collections.full_pieces.SMALL_PIECES_MERGE_AT`, 4), never a number
+factor is the merge count (:data:`SMALL_PIECES_MERGE_AT`, 4), never a number
 of its own. The design's sketch had band 0 hold every part under 4,096 rows; arrivals of about 20 rows a state a pass
 (run 16's ``lsf_settle_runs``, 890 rows over 43 states, L134934) then merge 4 into 80 rows, still band 0, and that part
-is taken again with the next three: the growing part rewritten every few changes (``full_pieces``' step 5 does the
+is taken again with the next three: the growing part rewritten every few changes (``full_pieces``' old step 5 did the
 same). Measured with that floor, 1,000 arrivals of 20 rows copy a row up to 30 times (14.7 on average), against 4 here. The design's ceilings 4,096 x 4^k are this rule's band 6 + k boundaries.
 
 **What it costs in files and copies** (``test_run_pieces``' simulation, 245 bytes a row as the copy's
@@ -72,18 +72,17 @@ from typing import Any, Final
 import numpy as np
 import pyarrow as pa
 
-from threetears.core.collections.full_pieces import (
-    HELD_COLUMNS,
-    PIECE_ROWS,
-    SETTLED_PIECE_BYTES,
-    SMALL_PIECES_MERGE_AT,
-    YOUNG_PIECE_BYTES,
-)
+from threetears.core.collections.copy_parts import TIER_BYTES
 
 __all__ = [
     "ARRIVAL",
+    "HELD_COLUMNS",
     "INDEX_COLUMNS",
     "PART_COLUMNS",
+    "PIECE_ROWS",
+    "SETTLED_PIECE_BYTES",
+    "SMALL_PIECES_MERGE_AT",
+    "YOUNG_PIECE_BYTES",
     "Cut",
     "Merge",
     "Route",
@@ -93,6 +92,39 @@ __all__ = [
     "shapes",
     "whole_cut",
 ]
+
+#: the most store bytes a young piece holds (a single run larger than it is a piece of its own). **Why 8 MiB**:
+#: 4 x ``copy_parts.TIER_BYTES`` (2 MiB, the copy's own tier), about 70,000 rows at lsf_projections' ~120 bytes a row
+#: in the store (cobalt 2026-12-01). A young piece is what each fold may rewrite: the newest one (the holding rule
+#: drops the previous run's figures there) and the one holding the runs crossing the thinning band, so a fold of a
+#: state writes its change plus at most about 2 x 8 MiB, whatever the state's size. At run 15's shape that makes a
+#: 51-state ask about 1/3 of today's bytes, and keeps the largest state (663k rows at 03:20) at about 10-11 store
+#: files, under the copy's merge threshold (``copy_parts.TIER_MERGE_AT``, 20). Chosen over 4 MiB (an ask ~1/5 of
+#: today but files ~1.15 x today, the largest state near 20) in the plan's owner question 2
+YOUNG_PIECE_BYTES: Final = 4 * TIER_BYTES
+
+#: the most store bytes a settled piece holds. **Why 24 MiB**: 12 x ``TIER_BYTES``. Settled runs are past the keep
+#: rule's thinning, so they are rewritten rarely and may be few and big: a month of lsf_projections ("a few GiB",
+#: ``pod/tables.py``) is then about 100-250 settled pieces, near today's file count, and a copy's start loads no more
+#: files than today. 24 MiB at ~120 bytes a row is ~210,000 rows, so :data:`PIECE_ROWS` binds first at that width
+SETTLED_PIECE_BYTES: Final = 12 * TIER_BYTES
+
+#: the most rows a piece holds, young or settled (a single run larger than it is a piece of its own). **Why 200,000**:
+#: under ``copy_follower.START_SEGMENT_ROWS`` (250,000), the most rows a copy's start stages in one step, and a start
+#: stages a piece whole, never cut (``volume_fulls.take_segment``); so a step stays near that bound, which run 2 set
+#: after a reload of 52 states (5,185,587 rows) died staging at once. A test holds it under that bound
+PIECE_ROWS: Final = 200_000
+
+#: how many small pieces (under half their class's cap) of one class a state holds before they are merged. **Why 4**:
+#: each fold that does not rewrite the newest piece adds one small piece, so merging at 4 keeps a state's small
+#: pieces at 3 or fewer of each class and its store files near 12 at run 15's size (the night simulation in
+#: ``test_full_pieces``), while a merge reads and writes only those few small pieces (at most one class's cap). By
+#: count only, never on a clock: nothing here runs unless a change came
+SMALL_PIECES_MERGE_AT: Final = 4
+
+#: the columns the cuts (and ``full_pieces.plan``) read of the runs they are handed, one row a run: its number, its
+#: rows and store bytes after the change, and its newest time in seconds
+HELD_COLUMNS: Final = ("run", "rows", "bytes", "at")
 
 #: the place :meth:`Route.places` gives a row bound for the change's arrival part (a new part of its own)
 ARRIVAL: Final = -1
@@ -132,7 +164,7 @@ def _floats(values: Any) -> np.ndarray:
 
 
 def _young(at: np.ndarray, newest: float, young_seconds: float | None) -> np.ndarray:
-    """whether each time is young in a state whose newest time is ``newest`` (``full_pieces``' class rule)."""
+    """whether each time is young in a state whose newest time is ``newest`` (the class rule of both sides)."""
     if young_seconds is None:
         return np.asarray(at >= newest)
     return np.asarray(at > newest - young_seconds)
@@ -232,7 +264,7 @@ class Cut:
 def _groups(rows: np.ndarray, sizes: np.ndarray, cap: int) -> list[tuple[int, int]]:
     """consecutive runs cut in order into groups each filled to ``cap`` bytes and ``PIECE_ROWS`` rows, a run never split
     (one over either alone is a group of its own): ``(start, end)`` places, end exclusive. One step a group, by
-    cumulative sums, never a step a run (``full_pieces``' cut)."""
+    cumulative sums, never a step a run (both sides' cut)."""
     total_rows, total_bytes = np.cumsum(rows), np.cumsum(sizes)
     groups: list[tuple[int, int]] = []  # function-local
     start, count = 0, len(rows)
@@ -248,7 +280,7 @@ def _groups(rows: np.ndarray, sizes: np.ndarray, cap: int) -> list[tuple[int, in
 
 
 def _cut(runs: pa.Table, newest: float | None, young_seconds: float | None) -> Cut:
-    """runs (``full_pieces.HELD_COLUMNS``) ordered by time, cut oldest first: settled runs into settled caps, then young
+    """runs (:data:`HELD_COLUMNS`) ordered by time, cut oldest first: settled runs into settled caps, then young
     runs into young caps."""
     numbers = _ints(runs.column(HELD_COLUMNS[0]))
     rows = _ints(runs.column(HELD_COLUMNS[1]))
@@ -289,7 +321,7 @@ def arrival_cut(runs: pa.Table, newest: float, young_seconds: float | None) -> C
     """a change's never-held runs of one state cut into its arrival part (rule 2): one part, unless the change is over
     its class's cap.
 
-    :param runs: one row a run (``full_pieces.HELD_COLUMNS``: run, rows, bytes, newest time in seconds)
+    :param runs: one row a run (:data:`HELD_COLUMNS`: run, rows, bytes, newest time in seconds)
     :ptype runs: pa.Table
     :param newest: the state's newest time before the change (its parts' newest ``at``); the change's own may be newer
     :ptype newest: float
@@ -305,7 +337,7 @@ def arrival_cut(runs: pa.Table, newest: float, young_seconds: float | None) -> C
 def whole_cut(runs: pa.Table, young_seconds: float | None) -> Cut:
     """a state's every run cut into parts (rule 2): a cold start, a reload, a whole settle or a checkpoint load.
 
-    :param runs: one row a run (``full_pieces.HELD_COLUMNS``: run, rows, bytes, newest time in seconds)
+    :param runs: one row a run (:data:`HELD_COLUMNS`: run, rows, bytes, newest time in seconds)
     :ptype runs: pa.Table
     :param young_seconds: the table's young horizon; None for a table with no keep rule
     :ptype young_seconds: float | None

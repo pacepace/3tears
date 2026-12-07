@@ -31,7 +31,7 @@ pytest.importorskip("duckdb")
 
 import numpy as np  # noqa: E402
 
-from threetears.core.collections import delta_fold, full_pieces  # noqa: E402
+from threetears.core.collections import delta_fold, full_pieces, run_pieces  # noqa: E402
 from threetears.core.collections.copy_parts import part_name  # noqa: E402
 from threetears.core.collections.delta_files import (  # noqa: E402
     TableDelta,
@@ -178,7 +178,9 @@ def _folded(keep: type[DeltaKeepRule] | None = _Window) -> FoldedTable:
 
 def _caps(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(full_pieces, "YOUNG_PIECE_BYTES", _CAP)
+    monkeypatch.setattr(run_pieces, "YOUNG_PIECE_BYTES", _CAP)  # the shared planner cuts and merges by it
     monkeypatch.setattr(full_pieces, "SETTLED_PIECE_BYTES", _CAP)
+    monkeypatch.setattr(run_pieces, "SETTLED_PIECE_BYTES", _CAP)  # the shared planner cuts and merges by it
 
 
 def _rows(runs: Sequence[int], races: Sequence[str] = _RACES, votes: int = 0) -> Any:
@@ -373,13 +375,11 @@ def _first(piece: Any) -> int:
 
 
 def _reached_by(pieces: Sequence[Any], run: int) -> int | None:
-    """the first run of the piece a run reaches (``full_pieces.reach``): the piece holding it, the piece below a run in
-    a gap, the lowest for a run below every piece; None for a run above every piece (new)."""
-    firsts = sorted(_first(piece) for piece in pieces)
-    if not firsts or run > max(piece.last for piece in pieces):
-        return None
-    below = [first for first in firsts if first <= run]
-    return below[-1] if below else firsts[0]
+    """the first run of the piece a run reaches (``full_pieces.reach``): the piece whose range holds it; None for a run
+    no piece holds (new, whatever its number: below every piece, in a gap or above every piece; owner ruling
+    2026-12-07, which replaced joining a gap run to the piece below it and a low run to the lowest)."""
+    holding = [_first(piece) for piece in pieces if _first(piece) <= run <= piece.last]
+    return holding[0] if holding else None
 
 
 def _rows_of(index: Any, columns: Sequence[str]) -> list[dict[str, Any]]:

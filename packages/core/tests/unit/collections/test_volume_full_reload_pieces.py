@@ -27,7 +27,7 @@ pytest.importorskip("duckdb")
 import numpy as np  # noqa: E402
 
 from threetears.core.cache.duckdb import STAGE_PREFIX, DuckDBBackend, StagedChange  # noqa: E402
-from threetears.core.collections import full_pieces  # noqa: E402
+from threetears.core.collections import full_pieces, run_pieces  # noqa: E402
 from threetears.core.collections.copy_follower import FollowedTable  # noqa: E402
 from threetears.core.collections.copy_parts import part_name  # noqa: E402
 from threetears.core.collections.copy_reads import QueriedReads  # noqa: E402
@@ -85,7 +85,9 @@ _OPENED: list[Any] = []
 @pytest.fixture(autouse=True)
 def _small_caps(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(full_pieces, "YOUNG_PIECE_BYTES", _CAP)
+    monkeypatch.setattr(run_pieces, "YOUNG_PIECE_BYTES", _CAP)  # the shared planner cuts and merges by it
     monkeypatch.setattr(full_pieces, "SETTLED_PIECE_BYTES", _CAP)
+    monkeypatch.setattr(run_pieces, "SETTLED_PIECE_BYTES", _CAP)  # the shared planner cuts and merges by it
 
 
 @pytest.fixture(autouse=True)

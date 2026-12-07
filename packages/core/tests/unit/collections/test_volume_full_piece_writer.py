@@ -31,7 +31,7 @@ from threetears.core.collections.delta_files import read_volume_file  # noqa: E4
 from threetears.core.collections.delta_fold import FoldedTable  # noqa: E402
 from threetears.core.collections.full_newest import newest_index  # noqa: E402
 from threetears.core.arrow_keys import instant_seconds  # noqa: E402
-from threetears.core.collections import full_pieces  # noqa: E402
+from threetears.core.collections import full_pieces, run_pieces  # noqa: E402
 from threetears.core.collections.full_pieces import PiecesPlan, plan, reach  # noqa: E402
 from threetears.core.collections.volume_fulls import (  # noqa: E402
     PIECES_2_LAYOUT,
@@ -92,7 +92,9 @@ _BASE = np.datetime64("2026-12-07T01:00:00", "us")
 @pytest.fixture(autouse=True)
 def _small_caps(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(full_pieces, "YOUNG_PIECE_BYTES", _CAP)
+    monkeypatch.setattr(run_pieces, "YOUNG_PIECE_BYTES", _CAP)  # the shared planner cuts and merges by it
     monkeypatch.setattr(full_pieces, "SETTLED_PIECE_BYTES", _CAP)
+    monkeypatch.setattr(run_pieces, "SETTLED_PIECE_BYTES", _CAP)  # the shared planner cuts and merges by it
 
 
 def _rows(runs: Sequence[int], races: Sequence[str] = _RACES, votes: int = 1) -> Any:
