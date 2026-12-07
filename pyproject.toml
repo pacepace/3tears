@@ -802,6 +802,7 @@ module = [
     "packages.core.tests.unit.collections.test_file_set_clears",
     "packages.core.tests.unit.shared_arrow.test_shared_arrow_version_parts",
     "packages.core.tests.unit.collections.test_save_arrow",
+    "packages.core.tests.arrow_door_support",
     "packages.core.tests.unit.collections.test_volume_fulls",
     "packages.core.tests.unit.shared_arrow.jobs",
     "packages.core.tests.unit.shared_arrow.test_shared_arrow",
