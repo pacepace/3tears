@@ -462,8 +462,8 @@ def _judge_fold(
         assert held is not None and held.file == piece.file, f"kept piece {piece.part} renamed or rewritten"
     written_files: set[str] = set()
     for one in made.written:
-        piece = by_part[one.piece.part]
-        written_files |= {str(piece.file), str(piece.side)}
+        wrote = by_part[one.piece.part]
+        written_files |= {str(wrote.file), str(wrote.side)}
     indexes = {str(after.newest_index)} | ({str(after.keep)} if after.keep is not None else set())
     assert set(volume.writes) == written_files | indexes, "the fold wrote only the pieces its plan writes"
     merges = 0
