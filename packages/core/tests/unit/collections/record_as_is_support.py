@@ -232,8 +232,7 @@ class Pass:
         assert wait is None, wait
         return Merged(
             rows={
-                (s, g): (v, e)
-                for s, g, v, e in zip(*(merged.column(name).to_pylist() for name in NAMES), strict=True)
+                (s, g): (v, e) for s, g, v, e in zip(*(merged.column(name).to_pylist() for name in NAMES), strict=True)
             },
             kept=kept,
             unjudged=unjudged,
