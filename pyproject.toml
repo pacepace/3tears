@@ -661,6 +661,7 @@ module = [
     "threetears.core.collections.copy_parts",
     "threetears.core.collections.full_newest",
     "threetears.core.collections.full_pieces",
+    "threetears.core.collections.run_pieces",
     # and the copy's apply in its worker process: a change's parts rewritten in Arrow, published as shared Arrow
     "threetears.core.collections.shared_copy",
     # and queries over the copy in worker processes, answered in shared Arrow

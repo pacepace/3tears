@@ -67,6 +67,9 @@ _ARROW_MODULES: dict[str, str] = {
     "threetears.core.collections.full_pieces": (
         "a full's piece cut: which run-range pieces a fold rewrites, planned over Arrow and NumPy arrays"
     ),
+    "threetears.core.collections.run_pieces": (
+        "the shared planner of per-run parts (copy and writer): routing, cuts and merges over Arrow and NumPy arrays"
+    ),
     "threetears.core.collections.shared_copy": (
         "the copy's apply in its worker process: a change's parts rewritten in Arrow and published as shared Arrow"
     ),
