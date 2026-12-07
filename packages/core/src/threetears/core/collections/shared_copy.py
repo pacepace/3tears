@@ -84,7 +84,9 @@ their retention's ages), seeing each run's time and model from the table :class:
 (``compute``) runs in the worker before a change is written: it computes columns of a table's rows the copy holds and
 L3 does not (reports' snapshots' ``most_recent_ind``, the newest upload of each row), over the change's rows and the
 version's held rows (:meth:`AppliedTables.table`, mapped), and gives back the change's rows with them computed and any
-held row whose value moved, written with the change. All are module-level objects, pickled to the worker by name.
+held row whose value moved, written with the change. :class:`PartitionedColumns` adds ``partition``: the columns
+naming the rows one value is computed over (row-local when not declared); :func:`computed_reach` says whether that is
+safe per run piece. All are module-level objects, pickled to the worker by name.
 
 **A per-run table's tiers follow its size.** Given ``declared`` (``copy_parts.PartDeclaration``), the copy sizes its
 tables from the version's manifest after each change's publish: a per-run table crossing
@@ -212,6 +214,7 @@ __all__ = [
     "ByCount",
     "ChangePage",
     "ColumnHooks",
+    "ComputedReach",
     "ComputedRows",
     "DerivedPages",
     "LeaveOutHooks",
@@ -219,6 +222,7 @@ __all__ = [
     "LetGone",
     "MergePolicy",
     "Merged",
+    "PartitionedColumns",
     "ReloadScope",
     "ReloadStale",
     "Reloaded",
@@ -227,6 +231,7 @@ __all__ = [
     "StagedReload",
     "WholeHooks",
     "apply_job",
+    "computed_reach",
     "file_name",
     "held_parts",
     "part_files_page",
@@ -703,6 +708,67 @@ class ColumnHooks(Protocol):
         :rtype: ComputedRows
         """
         ...
+
+
+@runtime_checkable
+class PartitionedColumns(ColumnHooks, Protocol):
+    """column hooks that also declare, per table, over what rows its computed columns are computed: a partition named
+    by columns (reports' AP snapshots: each row's upload ranked among its partition's). Hooks without ``partition``
+    are row-local: each row's value from that row alone (:func:`computed_reach`).
+
+    WHY: the writer's fold is to compute a table's columns per run piece, each piece's rows on their own (the stable
+    piece cut, reports' build plan "a full is the previous full plus what was added", section A). A value computed
+    over a partition that spans pieces would see part of its rows and come out wrong. A partition that holds the run
+    column never spans pieces (a run's rows are in one piece), so it is safe; one without it is refused when the fold
+    is configured (:func:`computed_reach`).
+    """
+
+    def partition(self, table: str) -> Sequence[str]:
+        """the columns whose values name the rows one computed value is computed over; empty for row-local.
+
+        :param table: a table the hooks compute columns of (:attr:`ColumnHooks.computed`)
+        :ptype table: str
+        :return: the partition's columns, empty for row-local
+        :rtype: Sequence[str]
+        """
+        ...
+
+
+@dataclass(frozen=True, slots=True)
+class ComputedReach:
+    """over what rows one table's computed columns are computed (:func:`computed_reach`).
+
+    :ivar partition: the partition's columns, as declared (:meth:`PartitionedColumns.partition`); empty for row-local
+    :ivar per_piece: whether a piece cut by run holds every row of each partition: row-local, or a partition that
+        holds the run column. False means computing per piece would be wrong: the fold refuses it
+    """
+
+    partition: tuple[str, ...]
+    per_piece: bool
+
+
+def computed_reach(hooks: ColumnHooks, table: str, run_column: str | None) -> ComputedReach:
+    """over what rows ``hooks`` compute ``table``'s columns, and whether that is safe per run piece; read once when
+    the fold is configured, never per change.
+
+    Row-local when the hooks declare no partition (no :meth:`PartitionedColumns.partition`, or an empty one), or
+    compute none of the table's columns.
+
+    :param hooks: the product's column hooks
+    :ptype hooks: ColumnHooks
+    :param table: the table
+    :ptype table: str
+    :param run_column: the table's run column, by which its pieces are cut; None for a table not cut by run, where
+        only row-local is per piece
+    :ptype run_column: str | None
+    :return: the partition and whether it is per piece
+    :rtype: ComputedReach
+    """
+    if table not in hooks.computed or not isinstance(hooks, PartitionedColumns):
+        return ComputedReach(partition=(), per_piece=True)
+    partition = tuple(hooks.partition(table))
+    per_piece = not partition or (run_column is not None and run_column in partition)
+    return ComputedReach(partition=partition, per_piece=per_piece)
 
 
 #: a merge policy's view of a scope's held runs (:class:`RunTimes`): each run once, by run, with its newest time
