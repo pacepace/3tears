@@ -182,7 +182,7 @@ class _Volume:
         self.root = root
         self.reads: list[str] = []
         self.writes: list[str] = []
-        read, write = delta_fold._read_ipc, volume_fulls._write_renamed
+        read, write = getattr(delta_fold, "_read_ipc"), getattr(volume_fulls, "_write_renamed")
 
         def reading(path: Path) -> Any:
             if path.is_relative_to(root / ".fulls" / "parts"):

@@ -1931,7 +1931,7 @@ class DeltaFolds:
         if part is None:
             _RANGE_ASKS.labels(table=table, outcome="unranged").inc()
             return "unranged"
-        if _cut_by_run(part):
+        if part.cut_by_run:
             # a rewrite another copy asked for has published, or the part was written cut: its result is shared
             _RANGE_ASKS.labels(table=table, outcome="shared").inc()
             return "ranged"
@@ -5978,7 +5978,7 @@ def fold_round(
             if part is None:
                 unranged.append((table, scope, _SKIPPED_NO_PART, 0))
                 continue
-            if _cut_by_run(part):
+            if part.cut_by_run:
                 unranged.append((table, scope, _CUT_ALREADY, part.rows))
                 continue
             cut = _ranged_part(base, config[table], part)
@@ -6747,18 +6747,6 @@ def _keeps_every_row(rule: type[DeltaKeepRule] | None) -> bool:
         if base is not DeltaKeepRule and base is not object
         for name in ("keep", "index", "settle")
     )
-
-
-def _cut_by_run(part: FullPart) -> bool:
-    """whether a part is cut by run in its pieces: an old-form part whose every piece is a run range
-    (``FullPart.cut_by_run``), or a ``pieces-2`` part, cut by run by construction (it has no whole file to cut).
-
-    :param part: the part
-    :ptype part: FullPart
-    :return: whether it is
-    :rtype: bool
-    """
-    return part.cut_by_run or part.layout == PIECES_2_LAYOUT
 
 
 def _side_rows(root: Path, piece: FullPiece, columns: Sequence[str], schema: Any) -> Any:
