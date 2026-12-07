@@ -145,6 +145,7 @@ except ImportError:  # NOSILENT: the arrow extra is optional; a file set refuses
     _PYARROW = False
 
 __all__ = [
+    "ALREADY_EXISTED_KEY",
     "DATA_TIME_KEY",
     "DELETED_COLUMN",
     "FILE_SET_KINDS",
@@ -172,6 +173,13 @@ DELETED_COLUMN: Final = "_deleted"
 #: the key a version's record and its live chain carry the time of its data under, an ISO-8601 UTC string
 #: (:func:`file_set_time`); absent from a record written before times were recorded
 DATA_TIME_KEY: Final = "data_time"
+#: the key a write job's answer carries ``true`` under when the call found its version's record (or first view's
+#: record) already written by another writer and wrote none itself; absent when the call wrote it. Why (owner's ruling
+#: 2026-12-04): a replica that finished exactly the same version between a caller's read of the live record and its
+#: own write was answered indistinguishably from a write, so the caller counted a file it did not write as written.
+#: It describes the call, not the record: added to the answer only (:func:`_answer`), never to a stored record or
+#: ``live.json``, whose bytes are the same either way.
+ALREADY_EXISTED_KEY: Final = "already_existed"
 #: the key a file's entry, a version's record and its live chain carry the source positions the file (or version)
 #: starts from under: source name -> the caller's opaque position (:class:`FileSetPositions`); a delta's and a
 #: bundle's only, never a full's or a first view's; absent when the caller gave none or wrote before positions were
@@ -952,26 +960,37 @@ def _publish_live(directory: Path, record: Mapping[str, Any]) -> None:
     atomic_write_sync(directory / _LIVE, json.dumps(body, sort_keys=True).encode(), mode=0o644)
 
 
+def _answer(directory: Path, record: Mapping[str, Any], *, existed: bool) -> str:
+    """a version's record as a write answers it (:func:`_with_first`), JSON: with :data:`ALREADY_EXISTED_KEY` when the
+    call found the record already written rather than writing it. Only the answer carries it: ``_with_first`` makes a
+    new mapping, so the record as stored is never touched. Blocking."""
+    answered = _with_first(directory, record)
+    if existed:
+        answered[ALREADY_EXISTED_KEY] = True
+    return json.dumps(answered, sort_keys=True)
+
+
 def _finish(directory: Path, record: dict[str, Any]) -> str:
     """write the version's record once and move ``live.json`` to it; a record another writer wrote first is the
-    answer. Blocking."""
+    answer, said to be found (:data:`ALREADY_EXISTED_KEY`). Blocking."""
     path = directory / _VERSIONS / f"{record['version']}.json"
-    if not _write_once(path, json.dumps(record, sort_keys=True).encode()):
+    existed = not _write_once(path, json.dumps(record, sort_keys=True).encode())
+    if existed:
         found = _read_json(path)
         assert found is not None  # noqa: S101 -- the name was taken, and records are never removed
         record = found
     _publish_live(directory, record)
-    return json.dumps(_with_first(directory, record), sort_keys=True)
+    return _answer(directory, record, existed=existed)
 
 
 def _already(directory: Path, version: int) -> str | None:
     """the version's record when a writer finished it already (live moved to it too, should that writer have died
-    between the two), else None. Blocking."""
+    between the two), said to be found (:data:`ALREADY_EXISTED_KEY`), else None. Blocking."""
     found = _read_json(directory / _VERSIONS / f"{version}.json")
     if found is None:
         return None
     _publish_live(directory, found)
-    return json.dumps(_with_first(directory, found), sort_keys=True)
+    return _answer(directory, found, existed=True)
 
 
 def _saved(directory: Path, kind: str, start: int, end: int, tables: Mapping[str, Any]) -> dict[str, Any]:
@@ -1367,14 +1386,15 @@ def write_file_set_first_job(
     reached = _pairs_of(record, _REACHED_KEY)
     side = directory / _FIRSTS / f"{version}.json"
     if side.exists():
-        # the version's first view is written: it stands, and is the answer
-        return json.dumps(_with_first(directory, record), sort_keys=True)
+        # the version's first view is written: it stands, and is the answer, said to be found
+        return _answer(directory, record, existed=True)
     with _given(handoff, lent) as given:
         rows = {name: given[handed].combine_chunks() for name, handed in tables}
         entry = _positioned(_saved(directory, "first", version, version, rows), None, reached)
     body = {"format": _RECORD_FORMAT, "version": str(version), "first": entry}
-    _write_once(side, json.dumps(body, sort_keys=True).encode())
-    return json.dumps(_with_first(directory, record), sort_keys=True)
+    # another writer's first view record landing since the check above is the answer too, said to be found
+    existed = not _write_once(side, json.dumps(body, sort_keys=True).encode())
+    return _answer(directory, record, existed=existed)
 
 
 def read_live_record(root: Path, set_name: str, cut: str, *, with_times: bool = False) -> dict[str, Any] | None:

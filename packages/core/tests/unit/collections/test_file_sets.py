@@ -32,7 +32,13 @@ from threetears.core.collections.file_sets import (
     file_set_gzip_path,
     live_files,
 )
-from threetears.core.collections.file_set_files import file_set_dir, file_set_time
+from threetears.core.collections import file_set_files
+from threetears.core.collections.file_set_files import (
+    file_set_dir,
+    file_set_time,
+    write_file_set_full_job,
+    write_file_set_version_job,
+)
 from threetears.core.process_workers import JobCost, MemoryMeasure, ProcessWorkers, job_cost
 from threetears.core.shared_arrow import SharedArrowStore
 
@@ -328,6 +334,127 @@ async def test_two_writers_of_one_version_leave_one_copy(tmp_path: Path, root: P
         "versions/1.json",
         "versions/2.json",
     ]
+
+
+async def test_a_write_says_whether_it_wrote_the_record_or_found_it_already_there(writer: FileSetWriter) -> None:
+    """Flips if a write that found its version's record already written (another replica finished exactly that
+    version first) answers as one that wrote it, so its caller counts a file it did not write as written (owner's
+    ruling 2026-12-04): for a full, a delta and a first view; or if the flag changes the record's equality, or a record
+    read back claims either."""
+    spec = _spec("existed")
+    night = _Night(4)
+    tables = night.tables()
+    full = await writer.write_full(spec, 0, tables, data_time=_at(0))
+    assert full.already_existed is False
+    full_again = await writer.write_full(spec, 0, tables, data_time=_at(0))
+    assert full_again.already_existed is True
+    assert full_again == full, "the flag describes the call, not the record"
+    rows, deletes = night.step()
+    delta = await writer.write_version(spec, 1, rows, deletes, data_time=_at(1))
+    assert delta.already_existed is False
+    delta_again = await writer.write_version(spec, 1, rows, deletes, data_time=_at(1))
+    assert delta_again.already_existed is True
+    assert delta_again == delta
+    first = await writer.write_first(spec, 1, {"view": pa.table({"n": [1, 2]})})
+    assert first.already_existed is False
+    first_again = await writer.write_first(spec, 1, {"view": pa.table({"n": [1, 2]})})
+    assert first_again.already_existed is True
+    assert first_again == first
+    read_back = await writer.record(spec.set_name, spec.cut, 1)
+    assert read_back is not None and read_back.already_existed is False and read_back == first
+
+
+def test_a_write_that_loses_the_race_to_its_record_says_it_found_it(
+    root: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Flips if a writer that read no record, wrote its files, then found another writer's record under the version's
+    name as it went to write its own (the replicas' race, past the early check), answers as one that wrote it: a full
+    and a delta, the jobs run in this process with the early check made to miss."""
+    won = _spec("race-won")
+    plans = won.plans()
+    won_dir = _files(root, won)
+    write_file_set_full_job(str(root), won.set_name, won.cut, 0, file_set_time(_at(0)), plans, (), None)
+    write_file_set_version_job(
+        str(root),
+        won.set_name,
+        won.cut,
+        1,
+        file_set_time(_at(1)),
+        plans,
+        (),
+        won.fan_out,
+        won.levels,
+        won.full_share,
+        None,
+    )
+    monkeypatch.setattr(file_set_files, "_already", lambda directory, version: None)
+    # a full: the other writer's record is there, no live chain yet (it died before moving live)
+    lost_full = _spec("race-lost-full")
+    (_files(root, lost_full) / "versions").mkdir(parents=True)
+    (_files(root, lost_full) / "versions" / "0.json").write_bytes((won_dir / "versions" / "0.json").read_bytes())
+    answer = json.loads(
+        write_file_set_full_job(str(root), lost_full.set_name, lost_full.cut, 0, file_set_time(_at(0)), plans, (), None)
+    )
+    assert answer["already_existed"] is True
+    assert FileSetVersion.decode(json.dumps(answer)).already_existed is True
+    # a delta: live at 0 when read, the other writer's record for 1 landing before this one's
+    lost_delta = _spec("race-lost-delta")
+    write_file_set_full_job(str(root), lost_delta.set_name, lost_delta.cut, 0, file_set_time(_at(0)), plans, (), None)
+    (_files(root, lost_delta) / "versions" / "1.json").write_bytes((won_dir / "versions" / "1.json").read_bytes())
+    answer = json.loads(
+        write_file_set_version_job(
+            str(root),
+            lost_delta.set_name,
+            lost_delta.cut,
+            1,
+            file_set_time(_at(1)),
+            plans,
+            (),
+            lost_delta.fan_out,
+            lost_delta.levels,
+            lost_delta.full_share,
+            None,
+        )
+    )
+    assert answer["already_existed"] is True
+    # the winner's own answers (no record there before) said it wrote
+    raw = write_file_set_full_job(str(root), "race-fresh", won.cut, 0, file_set_time(_at(0)), plans, (), None)
+    assert "already_existed" not in json.loads(raw)
+    assert FileSetVersion.decode(raw).already_existed is False
+
+
+async def test_the_stored_record_never_carries_the_calls_answer(writer: FileSetWriter, root: Path) -> None:
+    """Flips if whether a call found its record already there is persisted: a set every version of which was written
+    twice (the second write finding the first's record) holds records and a ``live.json`` byte-identical to a set
+    written once, and none names the flag."""
+    once, twice = _spec("stored-once"), _spec("stored-twice")
+    night = _Night(6)
+    tables = night.tables()
+    await writer.write_full(once, 0, tables, data_time=_at(0))
+    await writer.write_full(twice, 0, tables, data_time=_at(0))
+    assert (await writer.write_full(twice, 0, tables, data_time=_at(0))).already_existed is True
+    for version in (1, 2):
+        rows, deletes = night.step()
+        await writer.write_version(once, version, rows, deletes, data_time=_at(version))
+        await writer.write_version(twice, version, rows, deletes, data_time=_at(version))
+        found = await writer.write_version(twice, version, rows, deletes, data_time=_at(version))
+        assert found.already_existed is True
+    for name in ("versions/0.json", "versions/1.json", "versions/2.json", "live.json"):
+        stored = (_files(root, twice) / name).read_bytes()
+        assert stored == (_files(root, once) / name).read_bytes(), name
+        assert b"already_existed" not in stored, name
+
+
+def test_a_caller_that_ignores_the_flag_is_unaffected() -> None:
+    """Flips if a record built or decoded without the flag stops loading, reads as found rather than written, or no
+    longer equals the same record answered as found."""
+    live: dict[str, Any] = {"version": "3", "files": []}
+    body = {"version": "3", "previous": "2", "written": [], "live": live}
+    built = FileSetVersion(version=3, previous=2, written=(), live=live)
+    decoded = FileSetVersion.decode(json.dumps(body))
+    found = FileSetVersion.decode(json.dumps({**body, "already_existed": True}))
+    assert built.already_existed is False and decoded.already_existed is False and found.already_existed is True
+    assert built == decoded == found
 
 
 async def test_nothing_is_deleted_when_a_newer_full_lands(writer: FileSetWriter, root: Path) -> None:
