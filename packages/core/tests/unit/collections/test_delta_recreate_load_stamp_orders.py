@@ -64,6 +64,7 @@ from threetears.core.collections.delta_files import (  # noqa: E402
     DeltaTable,
     HeldDeltaRows,
     TableDelta,
+    file_prefix_epochs,
     read_delta_table,
     read_volume_file,
     write_delta_file,
@@ -527,3 +528,47 @@ async def test_a_load_files_rebuilt_clear_stamped_with_the_loads_stamp_leaves_th
     )
     assert not wrong_on, f"{len(wrong_on)} orders wrong with the rule on; smallest: {_smallest(wrong_on)}"
     assert sum(wrong_off.values()) > 0, "the unstamped fallback gets no order wrong: no evidence for the change"
+
+
+# -- what the writer itself writes (with the rule's source change) -------------------------------------------------------
+
+
+@pytest.mark.parametrize("point", _POINTS)
+async def test_the_writer_stamps_a_load_files_reach_clear_with_the_loads_stamp_exactly_where_it_can_tell(
+    tmp_path: Path, point: str
+) -> None:
+    """Flips if the writer's rebuild of a load request's lost rows file does not write the harness's rule-ON file
+    (reach clear stamped with the record's ``s_min``, the load's one stamp; the file stamped) where it can tell the
+    record is a load's, or claims a stamp where it cannot: ``_confirm_lost`` (an unconfirmed file is named only on a
+    load's record) stamps at every point; ``_recreate`` (a confirmed load's record has the form of a released writer's
+    run delete) stamps only while no run marker of the prefix is at or above the load's stamp, so not once the run
+    delete or the second load's replace is in L3."""
+    later_marker = _POINTS.index(point) >= _POINTS.index("run_delete")
+    for failed in (False, True):
+        path = await _rebuilt(tmp_path / ("confirm-lost" if failed else "recreate"), point, failed=failed)
+        table = read_delta_table(path, table=_TABLE)
+        if failed or not later_marker:
+            assert table.stamped, (point, failed)
+            stamps = file_prefix_epochs(read_volume_file(path).schema)
+            assert stamps is not None and stamps.to_pylist() == [_C], (point, failed)
+        else:
+            assert not table.stamped, (point, failed)
+
+
+async def test_a_released_writers_run_delete_record_of_the_same_form_stays_unstamped(tmp_path: Path) -> None:
+    """Flips if a record of a released writer's transaction (whole table, a prefix, ``s_min``, no ``s_max``: every
+    0.96 release) is rebuilt with its clear stamped at its ``s_min``: its run marker lies above ``s_min`` (the
+    transaction wrote another table first), and a clear stamped lower keeps held rows the delete hid."""
+    l3, log = _L3(), _Log()
+    l3.version(1, 1, _EARLIER)
+    l3.marker(_C + 3)
+    delta = _stamped()
+    delta.clears([dict(_PREFIX)], epoch=_C + 3)
+    name = write_delta_file(tmp_path, delta, "run-delete")
+    (tmp_path / name).unlink()
+    token = log.record(whole_table=True, prefixes=[dict(_PREFIX)], delta_file=name, s_min=_C)
+    recreator = DeltaRecreator([FollowedTable.of(_SCHEMA)], l3, log, recovery=_Recovery(), page_size=50, root=tmp_path)
+
+    assert await recreator.recreate(_TABLE, name, token) == "recreated"
+
+    assert not read_delta_table(tmp_path / name, table=_TABLE).stamped

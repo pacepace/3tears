@@ -6,6 +6,21 @@ packages (bumped in lock-step).
 
 ## Unreleased
 
+### core: a load request's rebuilt rows file stamps its reach clear with the load's own stamp
+
+A load request's own file holds rows only; rebuilt from L3 (`DeltaRecreator`, `_recreate` and `_confirm_lost`) it
+clears each reach prefix its record names and re-lands every row L3 holds live under it, and that clear was written
+unstamped. It now takes the load's one stamp, its record's `s_min` (the hub's `l3.load_files` records name the load's
+row constant there, and no `s_max`), so a copy applying the file late removes only held rows under the prefix below
+the load's stamp and compares the file's rows one by one, as for any file (owner's ruling, 2026-12-05, on the
+condition of `test_delta_recreate_load_stamp_orders`: every order of the rebuilt file against the other commits'
+files leaves the copy equal to L3). `_confirm_lost` stamps it on the record's form alone (an unconfirmed file is named
+only on a load's record). `_recreate` cannot tell a load's confirmed record from a released writer's run-delete
+record by its fields (whole table, prefixes, `s_min`, no `s_max`), so it first reads the prefixes' run markers at or
+above the stamp by the run-marker table's key, one row a scope; any marker there leaves the file unstamped (a run
+delete's own marker, or a later replace's or run delete's). A record naming no `s_min` stays unstamped.
+`_confirmed_delta` is unchanged: its clears are the file's own, and a load request's file holds none.
+
 ### core: a transaction's highest stamp is never lowered by a later in-place draw
 
 `CallerTransaction.in_place_epoch` now keeps the transaction's highest stamp (`s_max`) as the greater of what it held
