@@ -6,6 +6,14 @@ packages (bumped in lock-step).
 
 ## Unreleased
 
+### core: a caller of `write_cut_update` chooses its version's number and time, and writes a reset whole
+
+`cut_updates.write_cut_update(..., choice=VersionChoice(...))`: `version` writes the caller's own version number (a
+cut whose version is its data's epoch) instead of the listing's next; `data_time` asks the version's time from the
+upserts it is lent, once the rows are read; `whole_on_reset` answers a range that clears the empty prefix (a reset)
+with the new `Wrote.RESET` and the positions the keys reached, the copy unread and nothing written, so a caller
+whose readers cannot apply the clear writes the cut's full once. Without a choice nothing changes.
+
 ### core: the copy's as-is route honours the record of recent deletes (still switched off)
 
 With the range rule on (`as_is_job(..., keep_newer=True)`), a whole delta file was applied as it is even when one of
