@@ -61,6 +61,9 @@ _ARROW_MODULES: dict[str, str] = {
     "threetears.core.collections.copy_parts": (
         "a copied table's parts: its rows split by its scope column in Arrow, its locator an Arrow table"
     ),
+    "threetears.core.collections.full_newest": (
+        "a full's per-state newest index: an Arrow table renewed from a change's rows in Arrow and NumPy"
+    ),
     "threetears.core.collections.shared_copy": (
         "the copy's apply in its worker process: a change's parts rewritten in Arrow and published as shared Arrow"
     ),
