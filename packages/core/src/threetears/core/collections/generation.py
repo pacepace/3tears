@@ -494,6 +494,16 @@ class GenerationMarks:
         """
         self._tables = without_entry(self._tables, table_name)
 
+    def waiting_advances(self) -> int:
+        """the advances heard past each table's accounted mark and still waiting (:attr:`_TableMark.heard`), summed: a
+        count of small entries (bounded a table by ``_MAX_REMEMBERED_ADVANCES``), for the process's memory report.
+        Read on any thread: each table's mark is replaced whole.
+
+        :return: the count
+        :rtype: int
+        """
+        return sum(len(mark.heard) for mark in self._tables.values())
+
     def follows(self, table_name: str) -> bool:
         """whether a mark is kept for ``table_name``.
 
