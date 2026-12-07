@@ -223,14 +223,13 @@ async def _load_by_copy(root: Path) -> DeltaTable:
     hub = _Hub(write_arrow=True)
     collection = _collection(_SCHEMA)
     collection.l3_pool = hub.proxy()
-    given = pa.table(
-        {"office_key": ["sn_NC1"], "geo_id": ["00001"], "votes": pa.array([1], pa.int64()), "note": ["a"]}
-    )
+    given = pa.table({"office_key": ["sn_NC1"], "geo_id": ["00001"], "votes": pa.array([1], pa.int64()), "note": ["a"]})
     handed: list[dict[str, str]] = []
     await collection.load_files(
         [LoadFile(url="https://bucket/va.parquet", rows=1)],
         columns=["office_key", "geo_id", "votes", "note"],
         delta=LoadDelta(rows=[given]),
+        prefixes=[{"office_key": "sn_NC1"}],
         on_commit=lambda files, _generations: handed.append(dict(files)),
         write_version=17,
     )
