@@ -12,7 +12,7 @@ assertion reads the copy's published version (rows held, record entries, the cha
 
 from __future__ import annotations
 
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from pathlib import Path
 
 import pytest
@@ -197,7 +197,7 @@ async def test_product_hooks_hear_the_tables_rows_and_nothing_of_its_record(_vol
     world = await RecordWorld(_volume).started()
     heard: list[tuple[str, str]] = []
     try:
-        steps = (
+        steps: tuple[Callable[[], object], ...] = (
             lambda: world.delete(RESULTS, [("S00", 1)], minute=2),
             lambda: world.upsert(RESULTS, [("S00", 1, 99)], minute=1),
             lambda: world.upsert(RESULTS, [("S00", 1, 77)], minute=3),
