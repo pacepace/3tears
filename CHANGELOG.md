@@ -6,6 +6,23 @@ packages (bumped in lock-step).
 
 ## Unreleased
 
+### core: a file set version's record is stored as one unchanging gzip
+
+A server could not send a version's record as one file that never changes: no gzip was stored beside
+`versions/<v>.json`, `file_set_gzip_path` refused the kind, and `read_version_record` folds in the first view, so the
+answer at one address changed once the first view was written. Each write now stores the record's gzip once beside it,
+`versions/<v>.json.gz`, made the same way as every other stored gzip (level 7, header `mtime` 0, written once under a
+temporary name, the bytes the record's name holds), before `live.json` moves to the version. Its bytes are the record as
+stored, without the first view, so they never change. `file_set_gzip_path` accepts kind `versions` with both ends the
+version (`versions/<v>-<v>`, as a first view's) and refuses a span whose ends differ. A record written before this has
+no gzip and none is made for it on a read: its path names nothing, so a server answers not found. A writer of an
+already recorded version stores a missing gzip for it (the writer that died between record and gzip).
+
+**Changed:** `file_set_gzip_path` (kind `versions`).
+
+**Consumers:** nothing must change. Reports: serve kind `versions` from `file_set_gzip_path(root, set, cut,
+"versions", v, v)`; a missing file is not found.
+
 ### core: a file set write answers the cut's time index it left
 
 A caller that hands a cut's chain on after a write (the reports pod's index, `FileSets.landed`) had no time index with

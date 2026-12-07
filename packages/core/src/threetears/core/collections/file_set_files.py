@@ -72,7 +72,10 @@ database is read.
 delta_files.delta_files_root`), in ``.file-sets/<set>/<cut>/`` (a dot name, so no table's directory of the pods' delta
 files is ever it; a set named by a path, ``<s1>/<s2>/<s3>``, nests each further segment under ``.sets``:
 ``.file-sets/<s1>/.sets/<s2>/.sets/<s3>/<cut>/``, :func:`file_set_dir`): ``<kind>/<from>-<to>.arrow`` for each file, ``versions/<version>.json`` for each version's record (the
-files it wrote, and the live chain at it), ``firsts/<version>.json`` for a version's first view (its entry, written once
+files it wrote, and the live chain at it; its gzip ``versions/<version>.json.gz`` beside it, stored once as the record
+is written, so a server sends a version's record as one file that never changes: the record as stored, without the
+version's first view; a record written before its gzip was stored has none, and none is made for it after the fact),
+``firsts/<version>.json`` for a version's first view (its entry, written once
 after the version's record, which is never rewritten), ``times/<first>-<last>.json`` for each filled block of the time
 index (below), and ``live.json`` (the newest record's live chain, and the time index). A record and
 the live chain are answered with the version's first view folded in (:func:`read_version_record`,
@@ -404,7 +407,10 @@ def file_set_gzip_path(root: Path, set_name: str, cut: str, kind: str, start: in
     :ptype cut: str
     :param kind: one of :data:`FILE_SET_KINDS` (``full``, ``first``, ``d``, ``b1``, ``b2`` and the marked ``md``,
         ``mb1``, ``mb2``); or ``times``, a time block, whose gzip is
-        ``times/<from>-<to>.json.gz`` (``from`` and ``to`` its first and last version)
+        ``times/<from>-<to>.json.gz`` (``from`` and ``to`` its first and last version); or ``versions``, a version's
+        record, whose gzip is ``versions/<v>.json.gz`` (``from`` and ``to`` both the version, as a first view's): the
+        record as stored, without the version's first view, so it never changes once written. A record written before
+        its gzip was stored has none, and this module never makes one on a read
     :ptype kind: str
     :param start: the file's ``from`` version, a number or a record's digits
     :ptype start: int | str
@@ -413,11 +419,12 @@ def file_set_gzip_path(root: Path, set_name: str, cut: str, kind: str, start: in
     :return: the path
     :rtype: Path
     :raises ValueError: when the set is not one to four plain segments or the cut not one (:func:`file_set_dir`), the
-        kind is not a file's (:data:`FILE_SET_KINDS`) or ``times``, or a version is not a non-negative whole number
+        kind is not a file's (:data:`FILE_SET_KINDS`), ``times`` or ``versions``, a version is not a non-negative
+        whole number, or a ``versions`` span's ends differ
     """
     directory = file_set_dir(root, set_name, cut)
-    if kind not in _KINDS and kind != _TIMES:
-        raise ValueError(f"a file set file's kind is one of {sorted({*_KINDS, _TIMES})}, got {kind!r}")
+    if kind not in _KINDS and kind not in (_TIMES, _VERSIONS):
+        raise ValueError(f"a file set file's kind is one of {sorted({*_KINDS, _TIMES, _VERSIONS})}, got {kind!r}")
     versions = []
     for what, version in (("from", start), ("to", end)):
         text = str(version)
@@ -426,6 +433,12 @@ def file_set_gzip_path(root: Path, set_name: str, cut: str, kind: str, start: in
         versions.append(int(text))
     if kind == _TIMES:
         return directory / f"{_times_name(versions[0], versions[1])}{_GZIP_SUFFIX}"
+    if kind == _VERSIONS:
+        if versions[0] != versions[1]:
+            raise ValueError(
+                f"a version record's gzip is named by its one version, from equal to to, got {start!r}-{end!r}"
+            )
+        return directory / _VERSIONS / f"{versions[0]}{_JSON_SUFFIX}{_GZIP_SUFFIX}"
     return directory / f"{_file_name(kind, versions[0], versions[1])}{_GZIP_SUFFIX}"
 
 
@@ -992,25 +1005,43 @@ def _answer(directory: Path, record: Mapping[str, Any], *, existed: bool, times:
     return json.dumps(answered, sort_keys=True)
 
 
+def _saved_record_gzip(path: Path, data: bytes | None) -> None:
+    """store a version record's gzip once beside it (``versions/<v>.json.gz``), as :func:`_saved_data` does a file's:
+    made from ``data`` when this call wrote the record, else from the bytes the name holds, read back only when no
+    gzip is there yet, so a gzip never differs from its record. The record never holds the version's first view
+    (that is ``firsts/<v>.json``), so neither does the gzip, and it never changes once written. A writer that died
+    between the record and its gzip leaves the gzip for the next writer of the version (:func:`_already`). Blocking.
+    """
+    packed = path.parent / f"{path.name}{_GZIP_SUFFIX}"
+    if packed.exists():
+        return
+    _write_once(packed, _gzipped(path.read_bytes() if data is None else data))
+
+
 def _finish(directory: Path, record: dict[str, Any]) -> str:
-    """write the version's record once and move ``live.json`` to it; a record another writer wrote first is the
-    answer, said to be found (:data:`ALREADY_EXISTED_KEY`). Blocking."""
+    """write the version's record once, then its gzip once beside it (:func:`_saved_record_gzip`), and move
+    ``live.json`` to it; a record another writer wrote first is the answer, said to be found
+    (:data:`ALREADY_EXISTED_KEY`). Blocking."""
     path = directory / _VERSIONS / f"{record['version']}.json"
-    existed = not _write_once(path, json.dumps(record, sort_keys=True).encode())
+    data = json.dumps(record, sort_keys=True).encode()
+    existed = not _write_once(path, data)
     if existed:
         found = _read_json(path)
         assert found is not None  # noqa: S101 -- the name was taken, and records are never removed
         record = found
+    _saved_record_gzip(path, None if existed else data)
     times = _publish_live(directory, record)
     return _answer(directory, record, existed=existed, times=times)
 
 
 def _already(directory: Path, version: int) -> str | None:
-    """the version's record when a writer finished it already (live moved to it too, should that writer have died
-    between the two), said to be found (:data:`ALREADY_EXISTED_KEY`), else None. Blocking."""
-    found = _read_json(directory / _VERSIONS / f"{version}.json")
+    """the version's record when a writer finished it already (its gzip stored and live moved to it too, should that
+    writer have died before either), said to be found (:data:`ALREADY_EXISTED_KEY`), else None. Blocking."""
+    path = directory / _VERSIONS / f"{version}.json"
+    found = _read_json(path)
     if found is None:
         return None
+    _saved_record_gzip(path, None)
     times = _publish_live(directory, found)
     return _answer(directory, found, existed=True, times=times)
 

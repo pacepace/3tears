@@ -717,7 +717,15 @@ async def test_a_gzip_is_the_same_bytes_from_every_writer(tmp_path: Path, root: 
     files = sorted(str(path.relative_to(_files(root, spec))) for path in _files(root, spec).rglob("*"))
     assert [name for name in files if name.endswith(".partial") or "/." in f"/{name}"] == []
     gzips = sorted(name for name in files if name.endswith(".gz"))
-    assert gzips == ["b1/0-2.arrow.gz", "d/0-1.arrow.gz", "d/1-2.arrow.gz", "full/0-0.arrow.gz"]
+    assert gzips == [
+        "b1/0-2.arrow.gz",
+        "d/0-1.arrow.gz",
+        "d/1-2.arrow.gz",
+        "full/0-0.arrow.gz",
+        "versions/0.json.gz",
+        "versions/1.json.gz",
+        "versions/2.json.gz",
+    ]
     for name in gzips:
         assert (_files(root, spec) / name).read_bytes() == (_files(elsewhere, spec) / name).read_bytes()
 
@@ -1428,6 +1436,65 @@ def test_writing_versions_lists_no_directory(root: Path, monkeypatch: pytest.Mon
     assert listed == []
     times = FileSetVersion.decode(answers[-1]).times
     assert times is not None and times["blocks"], "a time block filled among the writes"
+    for version in (0, 1, 130):
+        assert file_set_gzip_path(root, spec.set_name, spec.cut, "versions", version, version).is_file(), version
+
+
+async def test_a_version_record_is_served_as_one_unchanging_gzip(writer: FileSetWriter, root: Path) -> None:
+    """Flips if a version's record has no gzip beside it, if the gzip un-gzips to anything but the record as stored
+    (no first view in it, no timestamp in its header), or if it changes when the version's first view is written later
+    or the version is written again."""
+    spec = _spec("record-gzips", fan_out=2, full_share=1e9)
+    night = _Night(26)
+    records = await _night(writer, spec, night, 3)
+    directory = _files(root, spec)
+    for record in records:
+        packed = file_set_gzip_path(root, spec.set_name, spec.cut, "versions", record.version, str(record.version))
+        assert packed == directory / "versions" / f"{record.version}.json.gz"
+        raw = packed.read_bytes()
+        assert raw[4:8] == b"\x00\x00\x00\x00", "no timestamp in the gzip header"
+        assert gzip.decompress(raw) == (directory / "versions" / f"{record.version}.json").read_bytes()
+        body = json.loads(gzip.decompress(raw))
+        assert body["version"] == str(record.version) and body["live"] == dict(record.live)
+        assert [entry for entry in [*body["written"], *body["live"]["files"]] if entry["kind"] == "first"] == []
+    gzipped = file_set_gzip_path(root, spec.set_name, spec.cut, "versions", 3, 3)
+    before = gzipped.read_bytes()
+    first = await writer.write_first(spec, 3, {"view": pa.table({"n": [1, 2]})})
+    assert first.live["files"][-1]["kind"] == "first", "the record as answered names the first view"
+    assert gzipped.read_bytes() == before, "the stored gzip never takes the first view"
+    assert "first" not in {entry["kind"] for entry in json.loads(gzip.decompress(before))["written"]}
+    again = await writer.write_version(spec, 3, *_Night(26).step(), data_time=_at(3))
+    assert again.already_existed is True
+    assert gzipped.read_bytes() == before
+
+
+async def test_a_record_written_before_its_gzip_was_stored_has_none(writer: FileSetWriter, root: Path) -> None:
+    """Flips if a record written before record gzips were stored is given one after the fact by a later version's
+    write or a read: its gzip's path names nothing (a server answers not found), and the next version's record has
+    its own."""
+    spec = _spec("record-gzip-older", full_share=1e9)
+    night = _Night(27)
+    await _night(writer, spec, night, 1)
+    older = file_set_gzip_path(root, spec.set_name, spec.cut, "versions", 1, 1)
+    older.unlink()
+    assert await writer.record(spec.set_name, spec.cut, 1) is not None
+    await writer.write_version(spec, 2, *night.step(), data_time=_at(2))
+    assert not older.exists()
+    with pytest.raises(FileNotFoundError):
+        older.read_bytes()
+    assert file_set_gzip_path(root, spec.set_name, spec.cut, "versions", 2, 2).is_file()
+
+
+def test_a_gzip_path_names_a_version_records_gzip(root: Path) -> None:
+    """a version record's gzip is ``versions/<v>.json.gz``, named by one version given as both ends (numbers or a
+    record's strings alike), under a nested set's directory as any file's; a span whose ends differ is refused."""
+    expected = root / ".file-sets" / "overview" / "TX" / "versions" / "7.json.gz"
+    assert file_set_gzip_path(root, "overview", "TX", "versions", 7, "7") == expected
+    nested = root / ".file-sets" / "cat" / ".sets" / "s1" / ".sets" / "r" / "TX" / "versions" / "0.json.gz"
+    assert file_set_gzip_path(root, "cat/s1/r", "TX", "versions", "0", 0) == nested
+    for start, end in ((7, 8), (8, 7), ("7", "07x")):
+        with pytest.raises(ValueError):
+            file_set_gzip_path(root, "overview", "TX", "versions", start, end)
 
 
 def _wide(rows: int, seed: int, start: int = 0) -> pa.Table:
