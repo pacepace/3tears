@@ -5306,7 +5306,7 @@ def recovery_round(
     if current.term > term:
         return ("stale", current.name, 0, 0, (), ())
     entry = current.tables[table.name]
-    sizes = {part.scope: (base / part.file).stat().st_size for part in entry.parts}
+    sizes = {part.scope: (base / part.whole_file).stat().st_size for part in entry.parts}
     by_scope: dict[str | None, list[_Share]] = {}
     for share in _shares(base, table, file, token, sizes):
         by_scope.setdefault(share[1], []).append(share)
@@ -5842,7 +5842,7 @@ def fold_round(
     for table, file, token in committed:
         # a cleared prefix reaches the states the full holds of the table, each counted at its part's size
         held = current.tables.get(table) if current is not None else None
-        sizes = {part.scope: (base / part.file).stat().st_size for part in held.parts} if held is not None else {}
+        sizes = {part.scope: (base / part.whole_file).stat().st_size for part in held.parts} if held is not None else {}
         if held is not None:
             full_bytes[table] = sum(sizes.values())
         shares.extend(_shares(base, config[table], file, token, sizes))
@@ -5909,7 +5909,7 @@ def fold_round(
     for (table, scope), state_shares in by_state.items():
         entry = tables_now[table]
         part = next((p for p in entry.parts if p.scope == scope), None)
-        held_bytes = (base / part.file).stat().st_size if part is not None else 0
+        held_bytes = (base / part.whole_file).stat().st_size if part is not None else 0
         due = sum(share[4] for share in state_shares) * _DUE_OF >= held_bytes * _DUE_AT
         asked = forced_of.get(table, frozenset())
         was_asked = scope in asked or _EVERY_STATE in asked
@@ -5917,7 +5917,7 @@ def fold_round(
             continue
         new_part, how = _fold_state(base, config[table], scope, part, state_shares)
         if how == "reused":
-            named_parts.append(new_part.file)
+            named_parts.append(new_part.whole_file)
         tables_now[table] = FullTable(
             version=_newest(table, [entry.version, new_part.version]),
             parts=tuple(p for p in entry.parts if p.scope != scope) + (new_part,),
@@ -6231,7 +6231,7 @@ def _full_bytes(base: Path, manifest: FullManifest, tables: Collection[str]) -> 
         total = 0
         for part in entry.parts:
             try:
-                total += (base / part.file).stat().st_size
+                total += (base / part.whole_file).stat().st_size
             except FileNotFoundError:  # NOSILENT: a part a later round deleted holds no bytes on the volume
                 continue
         sized.append((table, total))
@@ -6490,7 +6490,7 @@ def _fold_state(
                 prefixes=tuple(_cleared_prefixes(delta)),
             )
         )
-    held = schema.empty_table() if part is None else _held_rows(root / part.file, table.columns).cast(schema)
+    held = schema.empty_table() if part is None else _held_rows(root / part.whole_file, table.columns).cast(schema)
     version = shares[-1][3]
     if part is not None and not across:
         # refused across a reset: the part and the delta must be of one incarnation
@@ -6549,7 +6549,7 @@ def _ranged_part(root: Path, table: Folding, part: FullPart) -> FullPart | None:
     if table.runs is None or table.scope_column is None or part.scope is None:
         return None
     try:
-        rows = _held_rows(root / part.file, table.columns)
+        rows = _held_rows(root / part.whole_file, table.columns)
         new_part = write_full_part(
             root,
             table.name,
