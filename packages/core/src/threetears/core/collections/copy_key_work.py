@@ -2205,21 +2205,75 @@ def past_states_job(
     return ipc_bytes(_past_states_of(key, scope, from_ipc(heard), versions, incarnation))
 
 
+def _left_in_file(
+    table: str,
+    key: Sequence[str],
+    instants: Collection[str],
+    root: str,
+    file: str,
+    epoch: str,
+    batch: Any,
+    leave: Collection[str],
+    scope: tuple[str, str | None, str] | None,
+) -> tuple[Any, tuple[str, ...], int]:
+    """one file's keys read for a pass, less those of a state the pass leaves in the file (a write in progress holds
+    it, a load's wait holds it, or an older change of it is not read yet): those stay held by the file's name, never as
+    keys (decision 58, its 2026-12-07 amendment). A key whose state is not known (its row left the state out) is
+    taken, as before: its row's state is judged as it is read.
+
+    :param table: the table
+    :ptype table: str
+    :param key: its key columns
+    :ptype key: Sequence[str]
+    :param instants: its timestamp key columns
+    :ptype instants: Collection[str]
+    :param root: the delta files' directory
+    :ptype root: str
+    :param file: the file, under ``root``
+    :ptype file: str
+    :param epoch: its epoch
+    :ptype epoch: str
+    :param batch: its keys heard at ``epoch``
+    :ptype batch: pyarrow.Table
+    :param leave: the states left in the file, as scopes
+    :ptype leave: Collection[str]
+    :param scope: the state column, the key column naming it (None: only the row names it) and the scopes' prefix
+    :ptype scope: tuple[str, str | None, str] | None
+    :return: the keys taken, the states left (one a state, never one a key) and how many keys were left
+    :rtype: tuple[pyarrow.Table, tuple[str, ...], int]
+    """
+    if not leave or scope is None or not batch.num_rows:
+        return batch, (), 0
+    column, at, prefix = scope
+    if at is not None:
+        scopes = _scope_texts(prefix, batch.column(at))
+    else:
+        scopes = heard_row_scopes_of(table, key, instants, (column, prefix), batch, ((epoch, file),), root)
+    left = pc.fill_null(pc.is_in(scopes, value_set=pa.array(sorted(leave), pa.string())), False)
+    count = pc.sum(left).as_py() or 0
+    if not count:
+        return batch, (), 0
+    named = tuple(sorted(str(one) for one in pc.unique(scopes.filter(left)).to_pylist()))  # one a state, never a key
+    return batch.filter(pc.invert(left)), named, int(count)
+
+
 def _held_files_of(
     table: str,
     key: Sequence[str],
     instants: Collection[str],
     root: str,
-    files: Sequence[tuple[str, str]],
+    files: Sequence[tuple[str, str, Collection[str]]],
     scope: tuple[str, str] | None,
     versions: Sequence[tuple[str | None, str]] | None,
     incarnation: str | None,
-) -> tuple[Any, int, str | None]:
-    """the keys of some delta files a copy held by name while a table waited for its full (decision 58 of
-    ``docs/design-pod-delta-files.md``), as the batch heard: each file's keys read off the volume (validated, its key
-    columns only), at its epoch, in the order given (epoch order), stopping at the first file that cannot be had, so no
-    later change is heard ahead of it. With ``versions``, the keys of a reloaded state at an epoch its part holds are
-    dropped (:func:`_past_states_of`), as held keys were.
+    states: tuple[str, str | None, str] | None = None,
+) -> tuple[Any, int, str | None, tuple[tuple[tuple[str, ...], int], ...]]:
+    """the keys of some delta files a copy holds by name (decision 58 of ``docs/design-pod-delta-files.md``, every
+    change heard of a table on delta files since its 2026-12-07 amendment), as the batch heard: each file's keys read
+    off the volume (validated, its key columns only), at its epoch, in the order given (epoch order), stopping at the
+    first file that cannot be had, so no later change is heard ahead of it. Each file's keys of a state it is given to
+    leave are left in it (:func:`_left_in_file`): the copy keeps holding them by the file's name. With ``versions``, the
+    keys of a reloaded state at an epoch its part holds are dropped (:func:`_past_states_of`), as held keys were.
 
     :param table: the table whose files they must be
     :ptype table: str
@@ -2229,21 +2283,26 @@ def _held_files_of(
     :ptype instants: Collection[str]
     :param root: the delta files' directory
     :ptype root: str
-    :param files: each file, under ``root``, and its epoch, oldest first
-    :ptype files: Sequence[tuple[str, str]]
+    :param files: each file, under ``root``, its epoch and the states to leave in it, oldest first
+    :ptype files: Sequence[tuple[str, str, Collection[str]]]
     :param scope: the state column and its scopes' prefix, when the keys are judged by state; else None
     :ptype scope: tuple[str, str] | None
     :param versions: each reloaded state's version, when judged by state; else None
     :ptype versions: Sequence[tuple[str | None, str]] | None
     :param incarnation: after a lost log, the incarnation the copy reads now; None otherwise
     :ptype incarnation: str | None
-    :return: the keys heard, how many files were read (a prefix of ``files``), and why the next could not be
-        (``file_missing``, ``file_unreadable``), or None when every one was
-    :rtype: tuple[pyarrow.Table, int, str | None]
+    :param states: the state column, the key column naming it (None: only the row names it) and the scopes' prefix,
+        when a file has states to leave; else None
+    :ptype states: tuple[str, str | None, str] | None
+    :return: the keys heard, how many files were read (a prefix of ``files``), why the next could not be
+        (``file_missing``, ``file_unreadable``) or None when every one was, and each file read's states left in it and
+        their keys (one entry a file)
+    :rtype: tuple[pyarrow.Table, int, str | None, tuple[tuple[tuple[str, ...], int], ...]]
     """
     batches: list[Any] = []  # function-local: one batch a file
+    left: list[tuple[tuple[str, ...], int]] = []  # function-local: one a file
     why: str | None = None
-    for file, epoch in files:
+    for file, epoch, leave in files:
         try:
             reach = read_delta_file_keys(Path(root) / file, table=table)
         except FileNotFoundError:
@@ -2252,11 +2311,15 @@ def _held_files_of(
         except DeltaFileUnreadableError:
             why = "file_unreadable"  # NOSILENT: returned; the copy waits for the writer to recreate it (decision 29)
             break
-        batches.append(heard_of(key, instants, reach.keys, epoch))
+        batch, named, count = _left_in_file(
+            table, key, instants, root, file, epoch, heard_of(key, instants, reach.keys, epoch), leave, states
+        )
+        batches.append(batch)
+        left.append((named, count))
     heard = joined(batches, heard_schema(key))
     if scope is not None and versions is not None and heard.num_rows:
         heard = _past_states_of(key, scope, heard, versions, incarnation)
-    return heard, len(batches), why
+    return heard, len(batches), why, tuple(left)
 
 
 def held_files_job(
@@ -2264,11 +2327,12 @@ def held_files_job(
     key: tuple[str, ...],
     instants: frozenset[str],
     root: str,
-    files: tuple[tuple[str, str], ...],
+    files: tuple[tuple[str, str, tuple[str, ...]], ...],
     scope: tuple[str, str] | None,
     versions: tuple[tuple[str | None, str], ...] | None,
     incarnation: str | None,
-) -> tuple[bytes, int, str | None]:
+    states: tuple[str, str | None, str] | None = None,
+) -> tuple[bytes, int, str | None, tuple[tuple[tuple[str, ...], int], ...]]:
     """:func:`_held_files_of`: the worker's job, the keys handed back as IPC.
 
     :param table: the table
@@ -2279,20 +2343,22 @@ def held_files_job(
     :ptype instants: frozenset[str]
     :param root: the delta files' directory
     :ptype root: str
-    :param files: each file and its epoch, oldest first
-    :ptype files: tuple[tuple[str, str], ...]
+    :param files: each file, its epoch and the states to leave in it, oldest first
+    :ptype files: tuple[tuple[str, str, tuple[str, ...]], ...]
     :param scope: the state column and its prefix when judged by state; else None
     :ptype scope: tuple[str, str] | None
     :param versions: each reloaded state's version when judged by state; else None
     :ptype versions: tuple[tuple[str | None, str], ...] | None
     :param incarnation: after a lost log, the incarnation read now; None otherwise
     :ptype incarnation: str | None
-    :return: the keys heard (IPC), the files read, and why the next could not be
-    :rtype: tuple[bytes, int, str | None]
+    :param states: the state column, the key column naming it (None: the row's) and the prefix; None when none is left
+    :ptype states: tuple[str, str | None, str] | None
+    :return: the keys heard (IPC), the files read, why the next could not be, and each file's states left and keys
+    :rtype: tuple[bytes, int, str | None, tuple[tuple[tuple[str, ...], int], ...]]
     """
     _one_cpu()
-    heard, read, why = _held_files_of(table, key, instants, root, files, scope, versions, incarnation)
-    return ipc_bytes(heard), read, why
+    heard, read, why, left = _held_files_of(table, key, instants, root, files, scope, versions, incarnation, states)
+    return ipc_bytes(heard), read, why, left
 
 
 def heard_scopes_of(prefix: str, column: Any) -> tuple[str, ...]:
