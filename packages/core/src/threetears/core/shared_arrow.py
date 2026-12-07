@@ -101,7 +101,7 @@ from concurrent.futures.process import BrokenProcessPool
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 from types import MappingProxyType, TracebackType
-from typing import Any, Final
+from typing import Any, Final, Protocol, cast
 
 from threetears.core.frozen_state import EMPTY, frozen, with_entries, without_entries
 from threetears.core.held_files import HeldFiles, directory_bytes, directory_files, files_batch, files_bytes
@@ -1544,6 +1544,17 @@ def _map_pinned(path: str, pin: _Pin | None) -> Any:
     return ipc.open_file(pa.BufferReader(whole)).read_all()
 
 
+class _Closes(Protocol):
+    """what a job keeps over a mapping (:meth:`MappedTables.kept`): closed with the mapping."""
+
+    def close(self) -> None:
+        """let go of what it holds over the mapping (its connection, and through it the mapped tables).
+
+        :return: nothing
+        :rtype: None
+        """
+
+
 def _free_in_turns(held: list[Any]) -> None:
     """let go of ``held``'s tables one at a time, last first, emptying the list, the thread handing the interpreter
     lock over whenever it has held it its share (:class:`~threetears.core.loop_turns.LoopTurns`).
@@ -1617,6 +1628,17 @@ class MappedTables:
         self._by_inode: Mapping[Any, Any] = EMPTY
         self._maps: list[Any] = []
         self._descriptor: int | None = None
+        #: guards :attr:`_connections`, :attr:`_states` and :attr:`_closed` against a job's own threads and the
+        #: kept-version thread that closes an idle mapping (:class:`_KeptVersions`). Reentrant: a state's ``make``
+        #: calls :meth:`connect`, which takes it too
+        self._state_lock = threading.RLock()
+        #: every connection :meth:`connect` made that is still alive, closed with this (:meth:`close`); held weakly,
+        #: replaced whole under ``_state_lock``, so a job's own closed and dropped connection is not kept
+        self._connections: FrozenWeakSet[Any] = FrozenWeakSet()
+        #: a job's per-mapping state by its key (:meth:`kept`), closed with this; read-only, replaced whole under
+        #: ``_state_lock``
+        self._states: Mapping[str, _Closes] = EMPTY
+        self._closed = False
         #: the cached lock a kept mapping holds in place of the read lock while it waits for its next read
         #: (:meth:`MappedVersion.park`)
         self._parked: int | None = None
@@ -1676,12 +1698,18 @@ class MappedTables:
         :ptype schema: str | None
         :param config: DuckDB settings (``threads``, ``memory_limit``)
         :ptype config: Mapping[str, Any] | None
-        :return: the connection; close it when done, before this is closed
+        :return: the connection; close it when done. :meth:`close` closes it if it is still open then, because its
+            views hold the mapped tables, and so the files' maps, past the mapping's close: the store, which sees only
+            the lock, would retire the version and unlink its files under it (reports' compute workers held 2.1 GiB
+            of deleted files that way, 2026-12-06). A connection a job keeps across jobs at the same version belongs
+            in :meth:`kept`
         :rtype: duckdb.DuckDBPyConnection
         :raises ImportError: when duckdb is not installed
         """
         _require_duckdb()
         connection = duckdb.connect(":memory:", config=dict(config or {}))
+        with self._state_lock:
+            self._connections = self._connections.with_item(connection)
         if schema is not None:
             connection.execute(f"CREATE SCHEMA IF NOT EXISTS {_quoted(schema)}")
         for name, table in self.tables.items():
@@ -1691,12 +1719,56 @@ class MappedTables:
             connection.execute(f"CREATE VIEW {qualified} AS SELECT * FROM {_quoted(registered)}")
         return connection
 
+    def kept[S: _Closes](self, key: str, make: Callable[[MappedTables], S]) -> S:
+        """a job's own state over this mapping (a connection, views, functions over them): ``make(self)``, built once
+        per mapping, the same object handed to every later job that reads this mapping, and closed with it
+        (:meth:`close`), before its files are unmapped.
+
+        WHY on the mapping (2026-12-06): a worker keeps a version mapped between jobs and moves it onto each newer
+        version as it is published (:class:`_KeptVersions`), closing the old mapping. State a job kept in its own
+        module over the old mapping outlived that close, held the version's tables, and so its files' maps after the
+        store had unlinked them. Kept here, the state goes when the version goes, and a job never sees state over
+        another version: a new mapping starts with none.
+
+        :param key: names the state; one key, one kind of state
+        :ptype key: str
+        :param make: builds the state from this mapping, called at most once per key while the mapping is open. It
+            may call :meth:`connect` (and should, for a connection), but not :meth:`kept` for the same key
+        :ptype make: Callable[[MappedTables], S]
+        :return: the state
+        :rtype: S
+        :raises ValueError: when this mapping is closed
+        """
+        with self._state_lock:
+            if self._closed:
+                raise ValueError(f"shared Arrow {self.name!r} is closed: no state is kept over it")
+            state = self._states.get(key)
+            if state is None:
+                state = make(self)
+                self._states = with_entries(self._states, {key: state})
+            # the state under a key is the one ``make`` for that key built
+            return cast("S", state)
+
     def close(self) -> None:
-        """unmap the files and let the lock go.
+        """close every state kept over this mapping (:meth:`kept`) and every connection :meth:`connect` made that is
+        still open, then unmap the files and let the lock go. Harmless twice.
 
         :return: nothing
         :rtype: None
         """
+        # taken out whole under the lock, closed outside it: a state's close may take a while, and nothing reaches
+        # them once they are out
+        with self._state_lock:
+            self._closed = True
+            states, self._states = self._states, EMPTY
+            connections, self._connections = tuple(self._connections), FrozenWeakSet()
+        # the states first (each may close its own connections), then whatever connection is left open, before any
+        # table is freed or file unmapped. One that fails is said and the rest are closed: the maps must go
+        for state in (*states.values(), *connections):
+            try:
+                state.close()
+            except Exception as exc:  # noqa: BLE001 -- a close that fails must not keep the version's files mapped; contained, so it is counted
+                contain(exc, log=log, what="a state or connection kept over a shared Arrow mapping failed to close")
         # freed in turns, a joined table before the parts it joins (:func:`_free_in_turns`): a part freed while a
         # joined table still holds its arrays frees nothing, and the joined table freed last would free them all at once
         held = [*self._by_inode.values(), *self.tables.values()]

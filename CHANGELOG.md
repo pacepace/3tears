@@ -9,6 +9,19 @@ packages (bumped in lock-step).
 This patch line (0.96.x) takes new public API by the project owner's standing decision for the line, which is why the
 API-growth version check is red on it.
 
+### core: what a job holds over a mapped version goes with the mapping
+
+**Fixed:** a worker moved off a superseded version while idle (the kept-version move, 0.96.x) closed its old mapping,
+which let the version's lock go, but a DuckDB connection a job had made from it (`MappedTables.connect`) and kept past
+the job still held the version's tables. The store, which sees only the lock, retired the version and unlinked its
+files, which stayed mapped outside its count: reports' compute workers held 2.1 GiB of deleted files that way
+(2026-12-06). Now `MappedTables.close` closes every connection its `connect` made that is still open, before any file
+is unmapped (closing one the job closed already is harmless). New: `MappedTables.kept(key, make)` keeps a job's own
+state over a mapping (a connection, views, functions over them): built once per mapping by `make`, handed to every
+later job that reads the same mapping, and closed with it (`make`'s object has a `close`), before its files are
+unmapped; a new mapping starts with none. A job's mapping is never closed while the job runs, as before. Consumers:
+keep per-version state with `kept`, never in module state beside the mapping; reports' compute workers move onto it.
+
 ### core: keys a write in progress holds are parked, not taken again every pass
 
 **Fixed:** while a write held a scope, every pass of a copy follower took that scope's keys heard, found the scope
