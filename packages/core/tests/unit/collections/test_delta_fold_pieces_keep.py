@@ -17,6 +17,7 @@ keeps its runs at most 45 minutes older than its newest):
 from __future__ import annotations
 
 import logging
+import os
 from collections.abc import Callable, Collection, Mapping, Sequence
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -30,7 +31,7 @@ pytest.importorskip("duckdb")
 
 import numpy as np  # noqa: E402
 
-from threetears.core.collections import delta_fold, full_pieces, volume_fulls  # noqa: E402
+from threetears.core.collections import delta_fold, full_pieces  # noqa: E402
 from threetears.core.collections.copy_parts import part_name  # noqa: E402
 from threetears.core.collections.delta_files import (  # noqa: E402
     TableDelta,
@@ -277,26 +278,28 @@ def _current(root: Path) -> FullPart:
 
 
 class _Volume:
-    """every read and write of a full's file (``.fulls/parts``) during a fold, counted by a spy: reads through the
-    fold's one volume reader, writes through the writer's one rename into place."""
+    """every read and write of a full's file (``.fulls/parts``) during a fold, counted by spies on public names:
+    reads through the fold's volume reader (``delta_fold.read_volume_file``, every read of a full's file the fold
+    makes), writes through the one rename that puts each written file in place (``os.rename``)."""
 
     def __init__(self, monkeypatch: pytest.MonkeyPatch, root: Path) -> None:
         self.reads: list[str] = []
         self.writes: list[str] = []
-        read, write = getattr(delta_fold, "_read_ipc"), getattr(volume_fulls, "_write_renamed")
+        # the fold reads through the name it imported (delta_fold binds delta_files.read_volume_file): spied there
+        read, rename = read_volume_file, os.rename
 
-        def reading(path: Path) -> Any:
-            if path.is_relative_to(root / ".fulls" / "parts"):
-                self.reads.append(str(path.relative_to(root)))
-            return read(path)
+        def reading(path: Path, *args: Any, **kwargs: Any) -> Any:
+            if Path(path).is_relative_to(root / ".fulls" / "parts"):
+                self.reads.append(str(Path(path).relative_to(root)))
+            return read(path, *args, **kwargs)
 
-        def writing(final: Path, body: Any) -> None:
-            write(final, body)
-            if final.is_relative_to(root / ".fulls" / "parts"):
-                self.writes.append(str(final.relative_to(root)))
+        def renaming(source: Any, final: Any, *args: Any, **kwargs: Any) -> None:
+            rename(source, final, *args, **kwargs)
+            if Path(final).is_relative_to(root / ".fulls" / "parts"):
+                self.writes.append(str(Path(final).relative_to(root)))
 
-        monkeypatch.setattr(delta_fold, "_read_ipc", reading)
-        monkeypatch.setattr(volume_fulls, "_write_renamed", writing)
+        monkeypatch.setattr(delta_fold, "read_volume_file", reading)
+        monkeypatch.setattr(os, "rename", renaming)
 
     def clear(self) -> None:
         self.reads.clear()
@@ -304,17 +307,23 @@ class _Volume:
 
 
 class _Asks:
-    """every run the rule asks the fold's ``held`` reader for, counted by a spy on the reader."""
+    """every run the rule asks the fold's ``held`` reader for, counted by a spy on the reader the fold hands the rule
+    (``DeltaKeepRule.settle``'s ``held``): the rule is this module's own, so the spy wraps its ``settle``."""
 
     def __init__(self, monkeypatch: pytest.MonkeyPatch) -> None:
         self.runs: list[int] = []
-        held_of = getattr(delta_fold, "_held_of")
+        settle = _Window.settle
 
-        def asking(*args: Any) -> Any:
-            self.runs.extend(args[-1].to_pylist())
-            return held_of(*args)
+        def settling(
+            cls: type[_Window], index: Any, written: Any, removed: Removed, held: Callable[[Any], Any]
+        ) -> KeptChange:
+            def asking(runs: Any) -> Any:
+                self.runs.extend(runs.to_pylist())
+                return held(runs)
 
-        monkeypatch.setattr(delta_fold, "_held_of", asking)
+            return settle(index, written, removed, asking)
+
+        monkeypatch.setattr(_Window, "settle", classmethod(settling))
 
 
 def _order(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
