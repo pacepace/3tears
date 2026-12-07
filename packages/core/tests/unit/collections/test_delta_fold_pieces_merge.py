@@ -1,22 +1,25 @@
 """The fold's merge of a state's small pieces (decision 59: a full is the previous full plus what was added; build
-plan ``build-plan-full-is-previous-plus-added.md``, order 9c; the planner's step 5, ``full_pieces._merged``).
+plan ``build-plan-full-is-previous-plus-added.md``, order 9c; since order C10 the shared band rule,
+``run_pieces.merges``, owner ruling 2026-12-07, which replaced step 5's merge of the oldest adjacent small pieces).
 
 Each fold of a state that adds runs above its pieces adds one small piece. Left alone, a night of folds leaves a state
 of hundreds of pieces, and file count bounds a copy's start (8,300 files made start 5 times slower on 2026-11-29). The
-planner merges, by count only: while a state holds ``SMALL_PIECES_MERGE_AT`` small pieces of one class (under half
-its cap), the oldest adjacent ones whose sum fits the cap become one. The fold reads the merged-in pieces' side files
-(``PiecesPlan.merged_in``) and writes the merged piece. The contract here:
+planner merges, by count only: when a (class, band) holds ``SMALL_PIECES_MERGE_AT`` small pieces (under half their
+class's cap), its oldest merge into one, fewer when a cap binds; the writer makes one merge a fold, the fullest band
+first. The fold reads the merged-in pieces' side files (``PiecesPlan.merged_in``) and writes the merged piece. The
+contract here:
 
 - at four small young pieces, the fold that makes the fourth merges them: it reads only the three kept small pieces'
   side files and the newest index, writes only the merged piece and the newest index, and every other piece keeps its
   files and name;
 - over 200 folds of a state (new runs, rewrites, deletes and cleared runs; one sequence keeping every row with a young
   horizon, so pieces age from young to settled, and one under a keep rule that lets runs go), after every fold: each
-  class holds fewer than ``SMALL_PIECES_MERGE_AT`` small pieces, so the state holds at most
-  ``2 x (SMALL_PIECES_MERGE_AT - 1)`` pieces besides its big ones; the full holds what a from-scratch fold of every
-  change holds, its newest and keep indexes are a fresh build's, and every file its manifest names exists; the fold
-  read only the pieces its plan takes (reached, dropped, merged in) and wrote only the pieces its plan writes; and a
-  merged piece's store bytes, planned and written, are at most its class's cap, every piece merged in being small.
+  (class, band) holds at most ``SMALL_PIECES_MERGE_AT + 1`` small pieces (its count, and one a merge below may add
+  while it waits a fold), so the state holds at most that many a (class, band) besides its big ones; the full holds
+  what a from-scratch fold of every change holds, its newest and keep indexes are a fresh build's, and every file its
+  manifest names exists; the fold read only the pieces its plan takes (reached, dropped, merged in) and wrote only
+  the pieces its plan writes; and a merged piece's store bytes, planned and written, are at most its class's cap,
+  every piece merged in being small.
 
 Rows here carry a 1,000-byte note so a piece's bytes follow its rows, as at real size (a run's store bytes are judged
 from the part's bytes a row; with tiny rows a file's framing, ~2,600 bytes, would be most of it).
@@ -24,7 +27,6 @@ from the part's bytes a row; with tiny rows a file's framing, ~2,600 bytes, woul
 
 from __future__ import annotations
 
-import math
 import os
 from collections.abc import Callable, Collection, Mapping, Sequence
 from datetime import UTC, datetime, timedelta
@@ -39,7 +41,7 @@ pytest.importorskip("duckdb")
 
 import numpy as np  # noqa: E402
 
-from threetears.core.collections import delta_fold, full_pieces  # noqa: E402
+from threetears.core.collections import delta_fold, full_pieces, run_pieces  # noqa: E402
 from threetears.core.collections.copy_parts import part_name  # noqa: E402
 from threetears.core.collections.delta_files import (  # noqa: E402
     TableDelta,
@@ -94,7 +96,9 @@ _FOLDS = 200
 
 def _caps(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(full_pieces, "YOUNG_PIECE_BYTES", _YOUNG_CAP)
+    monkeypatch.setattr(run_pieces, "YOUNG_PIECE_BYTES", _YOUNG_CAP)  # the shared planner cuts and merges by it
     monkeypatch.setattr(full_pieces, "SETTLED_PIECE_BYTES", _SETTLED_CAP)
+    monkeypatch.setattr(run_pieces, "SETTLED_PIECE_BYTES", _SETTLED_CAP)  # the shared planner cuts and merges by it
 
 
 def _rows(runs: Sequence[int], races: Sequence[str] = _RACES, votes: int = 0) -> Any:
@@ -414,33 +418,41 @@ def _class_cap(level: int) -> int:
     return full_pieces.YOUNG_PIECE_BYTES if level == full_pieces.YOUNG_LEVEL else full_pieces.SETTLED_PIECE_BYTES
 
 
-def _small_by_class(part: FullPart, young_seconds: float | None) -> tuple[int, int]:
-    """the state's small pieces (under half their class's cap) of each class, young then settled, judged as the
-    planner judges them: from each piece's newest time against the state's newest, its store bytes from the
-    manifest."""
+def _small_by_band(part: FullPart, young_seconds: float | None) -> dict[tuple[bool, int], int]:
+    """the state's small pieces counted by (class, band), judged as the planner judges them (``run_pieces.shapes``:
+    each piece's newest time against the state's newest, its rows and its store bytes from the manifest)."""
     pieces = pieces_of(part)
-    newest = max((piece.at for piece in pieces), default=-math.inf)
-    small_young = small_settled = 0
-    for piece in pieces:
-        is_young = piece.at >= newest if young_seconds is None else piece.at > newest - young_seconds
-        if is_young and piece.bytes < full_pieces.YOUNG_PIECE_BYTES // 2:
-            small_young += 1
-        elif not is_young and piece.bytes < full_pieces.SETTLED_PIECE_BYTES // 2:
-            small_settled += 1
-    return small_young, small_settled
+    shaped = run_pieces.shapes(
+        pa.table(
+            {
+                "rows": pa.array([piece.rows for piece in pieces], pa.int64()),
+                "bytes": pa.array([piece.bytes for piece in pieces], pa.int64()),
+                "at": pa.array([piece.at for piece in pieces], pa.float64()),
+            }
+        ),
+        young_seconds,
+        None,
+    ).to_pylist()
+    counts: dict[tuple[bool, int], int] = {}
+    for one in shaped:
+        if not one["full"]:
+            counts[(one["young"], one["band"])] = counts.get((one["young"], one["band"]), 0) + 1
+    return counts
 
 
 def _bounded(part: FullPart, young_seconds: float | None) -> None:
-    """the planner's bound (``full_pieces.SMALL_PIECES_MERGE_AT``: merging at 4 keeps a state's small pieces at 3 or
-    fewer of each class): each class under it, so the state's pieces are at most ``2 x (SMALL_PIECES_MERGE_AT - 1)``
-    besides its big ones, each of which holds at least half the young cap."""
-    small_young, small_settled = _small_by_class(part, young_seconds)
-    bound = full_pieces.SMALL_PIECES_MERGE_AT - 1
+    """the planner's bound (the shared band rule, ``run_pieces.merges``, owner ruling 2026-12-07): a (class, band) of
+    ``SMALL_PIECES_MERGE_AT`` small pieces is due, and the writer makes one merge a fold, the fullest band first. So
+    after a fold a due band holds at most ``SMALL_PIECES_MERGE_AT + 1`` small pieces: its count, and the one a merge
+    of the band below may add while it waits a fold. The state's pieces are then at most that many a (class, band)
+    present, besides its big ones, each of which holds at least half the young cap."""
+    counts = _small_by_band(part, young_seconds)
+    bound = full_pieces.SMALL_PIECES_MERGE_AT + 1
     names = [(piece.first, piece.last, piece.bytes) for piece in sorted(part.pieces, key=lambda p: p.first or 0)]
-    assert small_young <= bound, f"{small_young} small young pieces: {names}"
-    assert small_settled <= bound, f"{small_settled} small settled pieces: {names}"
+    over = {group: count for group, count in counts.items() if count > bound}
+    assert not over, f"small pieces by (young, band) over {bound}: {over}: {names}"
     big_most = part.store_bytes(Path()) // (full_pieces.YOUNG_PIECE_BYTES // 2)
-    assert len(part.pieces) <= 2 * bound + big_most, names
+    assert len(part.pieces) <= bound * len(counts) + big_most, names
 
 
 def _judge_fold(
@@ -584,9 +596,9 @@ def _sequence(root: Path, monkeypatch: pytest.MonkeyPatch, rule: type[DeltaKeepR
 def test_over_200_folds_keeping_every_row_the_piece_count_stays_bounded_and_the_full_exact(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """Flips if, over 200 folds of a state that keeps every row (its pieces ageing from young to settled), a class
-    ever holds ``SMALL_PIECES_MERGE_AT`` small pieces after a fold (the merge not made, or not made of the right
-    pieces), the full ever holds other rows than a fresh fold of every change or its newest index is not a fresh
+    """Flips if, over 200 folds of a state that keeps every row (its pieces ageing from young to settled), a (class,
+    band) ever holds more than ``SMALL_PIECES_MERGE_AT + 1`` small pieces after a fold (the merge not made, or not made
+    of the right pieces), the full ever holds other rows than a fresh fold of every change or its newest index is not a fresh
     build's, a file its manifest names is missing, the fold reads or writes a piece its plan does not take or write,
     or a merge writes more than its class's cap."""
     merges, young, settled = _sequence(tmp_path, monkeypatch, _Young)
@@ -599,8 +611,8 @@ def test_over_200_folds_under_a_keep_rule_merge_and_let_go_hold_together(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """Flips if, over 200 folds of a state under a rule that lets runs go (order 9b's path: pieces thin from below
-    and are dropped while new runs add small pieces), a class ever holds ``SMALL_PIECES_MERGE_AT`` small pieces after
-    a fold, the full ever holds other rows than ``keep`` of a fresh fold of every change, its keep or newest index is
+    and are dropped while new runs add small pieces), a (class, band) ever holds more than ``SMALL_PIECES_MERGE_AT +
+    1`` small pieces after a fold, the full ever holds other rows than ``keep`` of a fresh fold of every change, its keep or newest index is
     not a fresh build's, a file its manifest names is missing, the fold skips reading a piece its plan takes or writes
     one it does not, or a merge writes more than its class's cap."""
     merges, young, _ = _sequence(tmp_path, monkeypatch, _Window)
