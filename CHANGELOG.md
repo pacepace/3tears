@@ -9,6 +9,17 @@ packages (bumped in lock-step).
 This patch line (0.96.x) takes new public API by the project owner's standing decision for the line, which is why the
 API-growth version check is red on it.
 
+### core: the held cap counts only what a wait adds, never the backlog before it
+
+**Fixed:** a copy follower's table waiting for a load's file counted toward `HELD_WHILE_WAITING_CAP` every key a pass
+put back for the load's states. An LSF load names every state of its table, so that was the table's whole pending
+backlog, heard before the wait began: in a local replay (run 15, 2026-12-07) all 9 cap trips came 0-22 s into a wait
+with 518k-1.58M counted, while at most 122k keys were heard during any wait, and each sent the table waiting for a full
+it never needed (its files were on the volume). Now the count is only the keys heard since the wait began and still
+held (the keys put back, when fewer); the backlog never counts. The cap (500,000) is unchanged and still trips for a
+wait that adds past it. `copy_follower_held_while_waiting_changes` says the same count. Design: decision 29's
+amendment of 2026-12-07 in `docs/design-pod-delta-files.md`. Consumers: nothing to do.
+
 ### core: a table waiting for its full holds the files it hears, never their keys
 
 **Fixed:** once a copy follower's table waited for the writer's full (past its held cap, a reset, a lost or covered

@@ -3199,6 +3199,88 @@ async def test_a_loads_intent_wait_no_later_record_ends_still_stops_holding_at_i
     assert world.l3.statements[_RESET] == 0
 
 
+#: the states a load over a standing backlog names: every state the table's backlog holds, as an LSF load does
+_LOAD_STATES = tuple(f"S{n}" for n in range(10))
+
+
+async def _backlog_then_a_load(world: _World) -> str:
+    """the copy started; 1,000,000 keys pending over ten states (ten commits of 100,000, heard and not yet applied),
+    then a load's intent naming every one of those states: one pass hears them all, begins the load's wait and puts
+    the whole backlog back for the load's states. The load's file."""
+    await world.started()
+    for n, state in enumerate(_LOAD_STATES):
+        # the writer's side, off the loop: a commit of 100,000 rows built and recorded is the test's, not the copy's
+        rows = [(state, geo, n) for geo in range(100_000)]
+        await asyncio.to_thread(world.write, _RESET, rows)
+    world.writes += 1
+    delta = TableDelta(name=_RESET, types=_TYPES, key=_KEY)
+    delta.clears([{"state": state} for state in _LOAD_STATES])
+    delta.rows([dict(zip(_NAMES, (state, 2_000_000, 1), strict=True)) for state in _LOAD_STATES], list(_NAMES))
+    file = write_delta_file(world.volume, delta, f"w{world.writes}")
+    world.log.intent(_RESET, [{"state": state} for state in _LOAD_STATES], file, _LOADER)
+    world.lock.commit(*(f"state:{state}" for state in _LOAD_STATES))
+    await world.follower.catch_up()
+    assert "file_unconfirmed" in world.follower.status().waiting_for_file[_RESET]
+    assert world.follower.status().pending.get(_RESET, 0) >= 1_000_000, "the backlog is pending behind the wait"
+    return file
+
+
+async def _heard_while_waiting(world: _World, keys: int) -> None:
+    for start in range(0, keys, 100_000):
+        rows = [(_LOAD_STATES[(start + geo) % 10], 3_000_000 + start + geo, 7) for geo in range(100_000)]
+        await asyncio.to_thread(world.write, _RESET, rows)
+        await world.follower.catch_up()
+
+
+async def test_the_held_cap_counts_only_keys_heard_after_a_wait_began_never_the_backlog_before_it(
+    _volume: Path,
+) -> None:
+    """Flips if a load's wait counts the backlog pending before it toward HELD_WHILE_WAITING_CAP (decision 29's
+    2026-12-07 amendment): 1,000,000 keys pending, a load naming every state they hold begins its wait, a pass puts the
+    backlog back, 100,000 keys are heard during the wait, and the load's record confirms its file. No cap trip, no
+    wait for a full, no ask for one; the copy ends equal to L3 with no L3 statement. Today's state, local run 15
+    (2026-12-07): all 9 trips came 0-22 s into a wait with 518k-1.58M counted, at most 122k heard during any wait."""
+    asks = _JoinAsks()
+    world = _World(_volume, recreate=asks)
+    file = await _backlog_then_a_load(world)
+    await _heard_while_waiting(world, 100_000)
+    assert _RESET not in world.follower.status().waiting_for_full, world.follower.status().waiting_for_full
+    assert _held_gauge() <= 100_000
+
+    # the hub's record confirming the load's file: L3 holds the load (its states cleared, its rows written)
+    def landed() -> None:
+        for state in _LOAD_STATES:
+            world.l3.db.execute(f"DELETE FROM {_RESET} WHERE state = ?", [state])  # noqa: S608
+        world.l3.put(_RESET, [(state, 2_000_000, 1) for state in _LOAD_STATES])
+
+    await asyncio.to_thread(landed)
+    world.log.clear(_RESET, [{"state": state} for state in _LOAD_STATES], file)
+    world.lock.commit(*(f"state:{state}" for state in _LOAD_STATES))
+    for _ in range(20):
+        await world.follower.catch_up()
+        if not world.follower.status().pending.get(_RESET) and not world.follower.status().waiting_for_file:
+            break
+    assert _RESET not in world.follower.status().waiting_for_full
+    assert not world.follower.status().waiting_for_file
+    assert asks.states == [] and asks.fulls == [], "the copy asked the writer for a full"
+    assert await asyncio.to_thread(world.same, _RESET)
+    assert world.l3.statements[_RESET] == 0
+    world.follower.stop()
+
+
+async def test_keys_heard_after_a_wait_began_past_the_held_cap_still_trip_it(_volume: Path) -> None:
+    """Flips if the cap's memory bound gives way for what a wait adds: over the same 1,000,000-key backlog, 600,000
+    keys heard after the load's wait began pass HELD_WHILE_WAITING_CAP (500,000), and the table stops holding and waits
+    for the writer's full of the states it forgot, as before."""
+    asks = _JoinAsks()
+    world = _World(_volume, recreate=asks)
+    await _backlog_then_a_load(world)
+    await _heard_while_waiting(world, 600_000)
+    assert "held_past_cap" in world.follower.status().waiting_for_full[_RESET], world.follower.status()
+    assert world.l3.statements[_RESET] == 0
+    world.follower.stop()
+
+
 async def test_a_busy_copys_pins_only_beat_is_renewed_each_interval_so_a_quiet_replicas_recovery_never_takes_its_pin(
     _volume: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

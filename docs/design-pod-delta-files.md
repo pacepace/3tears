@@ -174,6 +174,14 @@ the browser.
     errno (EIO, ESTALE, a mount gone) is not the file's damage: the round keeps every file and takes decision 28's
     doubling wait. Copies are unchanged: one that finds the file unreadable waits for it and asks, as above, and
     reloads from the full the recovery publishes.
+    **Amended 2026-12-07: the held cap counts only what a wait adds.** While a table waits for a file, the changes
+    heard of it are held in Arrow, and past `HELD_WHILE_WAITING_CAP` (500,000) it stops holding and waits for the
+    writer's next full. The count is the changes heard since the wait began and still held (the keys a pass put back
+    for a load's states, when fewer), never the backlog pending before the wait: that was in memory with or without the
+    wait, and the cap bounds what a wait adds, which grows with no end only if its file never comes. Before (0.96.1),
+    a pass set the count to every key it put back for a load's states, which for an LSF load naming every state was
+    the table's whole backlog: in local run 15 all 9 cap trips came 0-22 s into a wait with 518k-1.58M counted, while
+    at most 122k keys were heard during any wait, and each asked for a full it never needed.
 30. **Which pods may send and serve recreate requests is a per-pod registry setting, like `object_store`.** A tool pod
     row gains a `delta_files` opt-in (a migration, and an `aibots tool-pod` command to turn it on, run by reports'
     provisioning); the hub carries it into the pod's NATS login, and 3tears' `build_permissions` grants the

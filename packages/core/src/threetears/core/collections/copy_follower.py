@@ -555,7 +555,8 @@ _KEPT_STAGE_SUFFIX: Final = "__kept"
 _HELD_WHILE_WAITING = gauge(
     "copy_follower_held_while_waiting_changes",
     description="changes a copy follower's table holds, heard while it waits: for a delta file (a key at an epoch "
-    "each, held in Arrow; past HELD_WHILE_WAITING_CAP the table waits for the writer's next full instead), or for its "
+    "each, held in Arrow, heard since the wait began, never the backlog pending before it; past "
+    "HELD_WHILE_WAITING_CAP the table waits for the writer's next full instead), or for its "
     "full (held by delta file name, the keys they name counted, never held)",
     label_names=("table",),
 )
@@ -2279,8 +2280,9 @@ class _TableState:
         (:meth:`CopyFollower._reload_from_volume`). None: it waits for none
     :ivar file_waits: each delta file the table waits for (decision 29), by name: nothing of the table is staged or
         applied until every one reads (its keys, partitions and prefixes stay held, in order). Empty: it waits for none
-    :ivar held_count: changes heard while the table waits for files (:data:`HELD_WHILE_WAITING_CAP`); None once it
-        holds none (its gauge at zero)
+    :ivar held_count: changes heard since the table began waiting for files and still held
+        (:data:`HELD_WHILE_WAITING_CAP`), never the backlog pending before the wait (:meth:`CopyFollower._parked`);
+        None once it holds none (its gauge at zero)
     :ivar whole_left_out: the scopes the table's staged whole read left out because a write held them (their
         partitions queued, read once the write commits), with the rows left out of each: a partition of one is never
         dropped as covered by that read (:meth:`CopyFollower._stage_partitions`), and each step that reads or keeps
@@ -3807,8 +3809,17 @@ class CopyFollower:
 
     def _parked(self, table: str, keys: int) -> None:
         """a pass put back the keys of the states ``table``'s loads' waits hold (:meth:`_light_holds`), just now as its
-        newest-put-back batch: that batch is parked (taken again only beside something heard since), and the changes
-        it holds are what count toward :data:`HELD_WHILE_WAITING_CAP`, the rest having applied.
+        newest-put-back batch: that batch is parked (taken again only beside something heard since). What counts toward
+        :data:`HELD_WHILE_WAITING_CAP` is only what was heard since the wait began and is still held: the count heard
+        since (:meth:`_held_while_waiting`), or the keys put back when fewer (the rest, of other states, applied).
+
+        Why the put-back keys were the count (0.96.1, 2026-11-30): a load's wait then held only its own states, so the
+        changes heard of every other state applied, and the count heard overstated what the wait held; the keys put
+        back were what it held. That reason never needed the backlog pending before the wait: those keys were in memory
+        with or without it, and the cap bounds what a wait adds, which grows with no end only if its file never comes.
+        Counted whole, an LSF load naming every state of its table counted the table's whole backlog: in local run 15
+        (2026-12-07) all 9 cap trips came 0-22 s into a wait with 518k-1.58M counted, while at most 122k keys were heard
+        during any wait, and each asked for a full it never needed (its files were on the volume).
 
         :param table: the table
         :ptype table: str
@@ -3819,8 +3830,8 @@ class CopyFollower:
         """
         state = self._states[table]
         parked = state.heard[0] if keys and state.heard else None
-        self._put(table, replace(state, parked=parked, held_count=keys))
-        _HELD_WHILE_WAITING.labels(table=table).set(keys)
+        self._put(table, replace(state, parked=parked, held_count=min(state.held_count or 0, keys)))
+        self._say_held(table)
 
     def _park_behind_write(self, table: str, held: frozenset[str], put: int) -> None:
         """a pass put back ``table``'s keys whose scope a write in progress holds (``held``: every scope the pass
