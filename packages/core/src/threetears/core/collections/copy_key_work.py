@@ -28,6 +28,7 @@ from threetears.core.collections.delta_files import (
     joined_key_texts,
     key_text_table,
     read_delta_file_key_scopes,
+    read_delta_file_keys,
     read_delta_table,
     read_delta_table_checked,
 )
@@ -48,6 +49,8 @@ except ImportError:  # NOSILENT: the snapshot extra is optional; a copy follower
     pa = None
 
 __all__ = [
+    "held_files_job",
+    "held_files_of",
     "as_is_answer",
     "as_is_job",
     "HEARD_INLINE_TEXT_KEYS",
@@ -2201,6 +2204,96 @@ def past_states_job(
     """
     _one_cpu()
     return ipc_bytes(_past_states_of(key, scope, from_ipc(heard), versions, incarnation))
+
+
+def held_files_of(
+    table: str,
+    key: Sequence[str],
+    instants: Collection[str],
+    root: str,
+    files: Sequence[tuple[str, str]],
+    scope: tuple[str, str] | None,
+    versions: Sequence[tuple[str | None, str]] | None,
+    incarnation: str | None,
+) -> tuple[Any, int, str | None]:
+    """the keys of some delta files a copy held by name while a table waited for its full (decision 58 of
+    ``docs/design-pod-delta-files.md``), as the batch heard: each file's keys read off the volume (validated, its key
+    columns only), at its epoch, in the order given (epoch order), stopping at the first file that cannot be had, so no
+    later change is heard ahead of it. With ``versions``, the keys of a reloaded state at an epoch its part holds are
+    dropped (:func:`_past_states_of`), as held keys were.
+
+    :param table: the table whose files they must be
+    :ptype table: str
+    :param key: the table's key columns
+    :ptype key: Sequence[str]
+    :param instants: its timestamp key columns
+    :ptype instants: Collection[str]
+    :param root: the delta files' directory
+    :ptype root: str
+    :param files: each file, under ``root``, and its epoch, oldest first
+    :ptype files: Sequence[tuple[str, str]]
+    :param scope: the state column and its scopes' prefix, when the keys are judged by state; else None
+    :ptype scope: tuple[str, str] | None
+    :param versions: each reloaded state's version, when judged by state; else None
+    :ptype versions: Sequence[tuple[str | None, str]] | None
+    :param incarnation: after a lost log, the incarnation the copy reads now; None otherwise
+    :ptype incarnation: str | None
+    :return: the keys heard, how many files were read (a prefix of ``files``), and why the next could not be
+        (``file_missing``, ``file_unreadable``), or None when every one was
+    :rtype: tuple[pyarrow.Table, int, str | None]
+    """
+    batches: list[Any] = []  # function-local: one batch a file
+    why: str | None = None
+    for file, epoch in files:
+        try:
+            reach = read_delta_file_keys(Path(root) / file, table=table)
+        except FileNotFoundError:
+            why = "file_missing"  # NOSILENT: returned; the copy waits for the writer to recreate it (decision 29)
+            break
+        except DeltaFileUnreadableError:
+            why = "file_unreadable"  # NOSILENT: returned; the copy waits for the writer to recreate it (decision 29)
+            break
+        batches.append(heard_of(key, instants, reach.keys, epoch))
+    heard = joined(batches, heard_schema(key))
+    if scope is not None and versions is not None and heard.num_rows:
+        heard = _past_states_of(key, scope, heard, versions, incarnation)
+    return heard, len(batches), why
+
+
+def held_files_job(
+    table: str,
+    key: tuple[str, ...],
+    instants: frozenset[str],
+    root: str,
+    files: tuple[tuple[str, str], ...],
+    scope: tuple[str, str] | None,
+    versions: tuple[tuple[str | None, str], ...] | None,
+    incarnation: str | None,
+) -> tuple[bytes, int, str | None]:
+    """:func:`held_files_of`: the worker's job, the keys handed back as IPC.
+
+    :param table: the table
+    :ptype table: str
+    :param key: the table's key columns
+    :ptype key: tuple[str, ...]
+    :param instants: its timestamp key columns
+    :ptype instants: frozenset[str]
+    :param root: the delta files' directory
+    :ptype root: str
+    :param files: each file and its epoch, oldest first
+    :ptype files: tuple[tuple[str, str], ...]
+    :param scope: the state column and its prefix when judged by state; else None
+    :ptype scope: tuple[str, str] | None
+    :param versions: each reloaded state's version when judged by state; else None
+    :ptype versions: tuple[tuple[str | None, str], ...] | None
+    :param incarnation: after a lost log, the incarnation read now; None otherwise
+    :ptype incarnation: str | None
+    :return: the keys heard (IPC), the files read, and why the next could not be
+    :rtype: tuple[bytes, int, str | None]
+    """
+    _one_cpu()
+    heard, read, why = held_files_of(table, key, instants, root, files, scope, versions, incarnation)
+    return ipc_bytes(heard), read, why
 
 
 def heard_scopes_of(prefix: str, column: Any) -> tuple[str, ...]:

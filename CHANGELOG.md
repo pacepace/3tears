@@ -17,12 +17,15 @@ from the full sent the whole held set to the worker and back. In a local replay 
 waited 9-12 minutes for fulls with 0.85-3.8M keys heard; the serving process's live mmapped blocks went from 4 MiB to
 2,998 MiB and the pod was killed for memory. Now, from the moment a table waits for its full, a change heard is held by
 what names it: its epoch (whose record names its delta file) and the states its keys name, one entry an epoch; the keys
-are let go (states named in the copy's worker past 2,000 keys). When the full lands, each state swaps in as before; an
-epoch the full holds is let go unread, and every other one has its keys read from its delta file (one read of the log,
-then the file off the volume), judged against the reloaded states as held keys were, and applied by the next passes
-from its file by key. A file that cannot be had then is waited for by the existing path (the writer asked to recreate
-it); nothing is read from L3 and nothing is read whole. The label still holds every state the held changes name. A key
-heard with no epoch stays a key, as before. The held pile is countable again: `copy_follower_held_while_waiting_changes`
+are let go (states named in the copy's worker past 2,000 keys). When the full lands, each state swaps in as before and
+an epoch the full holds is let go unread; nothing is read then. The rest stay held as files and are taken a pass at a
+time: each pass takes the oldest whole files whose keys sum within `PASS_STAGE_KEYS` (one file at least; a larger file
+alone is staged a slice a pass as any scope past the bound), reads their keys off the volume and judges them against
+the reloaded states in the copy's worker, and applies them by key, oldest first, each once. So the copy holds the file
+entries plus one pass's keys, however long the wait (run 15's table waited 17 minutes while some 3.8M of its rows were
+written). A file that cannot be had is waited for by the existing path (the writer asked to recreate it), it and every
+later file still held; nothing is read from L3 and nothing is read whole. The label still holds every state the held
+changes name. A key heard with no epoch is kept aside and heard once no older change is held by file. The held pile is countable again: `copy_follower_held_while_waiting_changes`
 counts the keys the held files name, and `FollowerStatus` gains `held_files` (files a table holds by name) and
 `held_keys` (keys a table waiting for its full still holds as keys). Design: decision 58 of
 `docs/design-pod-delta-files.md`. Consumers: nothing to do.

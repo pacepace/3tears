@@ -591,33 +591,42 @@ taken from the notes) is no longer needed once this lands, since nothing expires
     record names its delta file) and the states its keys name, one entry an epoch (`_TableState.files_heard`, an
     immutable mapping replaced whole), with how many keys it named, for the gauge. The batch is let go. A batch's states
     are read off its keys in the copy's worker past `INLINE_KEYS` (`heard_scopes_job`, as labels already do), inline
-    under it. A batch heard with no epoch names no file: it stays keys, as before. So does a batch past `INLINE_KEYS`
-    whose states were not named in the worker ahead of it (a run of row messages, a waited file's keys, a batch heard
-    in the drain the wait began in): bounded by a drain, never by the wait's length. Memory while waiting is bounded by
-    the files and states heard; the gauge `copy_follower_held_while_waiting_changes` counts the keys they name again
-    and the status's `held_files` the files. The label holds every state the record names, as it held the states of the
-    keys before, so a reader is never told a held state is current.
+    under it, and inline past it only where the worker could not name it ahead: a batch heard in the drain the wait
+    began in, a run of row messages (at most `_MESSAGES_PER_TURN` a turn), a waited file's keys. That is one drain's
+    batches, at most one load's commits (`LSF_BACKFILL_ROWS`, 720,000 rows), named once, never kept. A batch heard
+    with no epoch names no file: it is kept aside (`_TableState.after_files`) and heard only once every change held by
+    file name is, never ahead of an older one. Memory while waiting is bounded by the files and states heard; the gauge
+    `copy_follower_held_while_waiting_changes` counts the keys they name again and the status's `held_files` the
+    files. The label holds every state the record names, as it held the states of the keys before, so a reader is
+    never told a held state is current.
     **When the full lands:** each state swaps in as before, a group at a time, with nothing big crossing to the worker.
     Once the wait ends (its last group, a whole full, or a wait whose states are none), the record is judged by epoch:
-    an epoch whose every state's part in the full holds it (`held_by_full`, by each state's version) is dropped unread.
-    Every other epoch's record is read (one read of the log, as a pass reads it), its delta file's keys are read off the
-    volume (as a waited-for file's are, `_look_for`), judged by key against the reloaded states (`_past_states`,
-    `_past_floor`) exactly as held keys were, and heard. The next passes stage them from their files by key,
-    `PASS_STAGE_KEYS` a pass, as any change. No L3 read, no whole read.
-    **A change whose file cannot be had then:** its epoch stays in the record (its states still held in the label) and
-    the table waits for that file by the existing path (decision 29: the writer is asked to recreate it, the copy looks
-    again; a writer answering `covered` or `recovering` sends the table waiting for the full of those states again, the
-    record kept). The file's keys are heard once it reads, and the wait's end lets the epoch go. A record the log no
-    longer holds waits as a pass's missing record does (`record_missing`). A record naming no file (an older writer's)
-    gives its keys from its own rows, as the registry would.
-    **Ordering:** the record holds only epochs heard after the wait began; what was heard before stays keys, judged as
-    before. A full at E holds each epoch at or below E for every state whose part it reloaded at E or later, so those are
-    never read again; an epoch above it, or of a state it did not reload, is read from its file and applied once,
-    ordered by epoch with every other key of its pass (`epoch_plan_of`), so nothing goes backwards. The record is turned
-    into keys under the pass lock, before the swap's apply, with no drain between it and the swap's record: anything
-    heard meanwhile stays in the inbox and is heard as keys once the table no longer waits. A wait that forgets (a
-    reset, past the held cap) forgets the record with the keys; past the cap, the record's states join the states
-    reloaded (an unnamed state reloads the whole table), as the forgotten keys' do.
+    an epoch whose every state's part in the full holds it (`held_by_full`, by each state's version, or the whole
+    full's floor) is dropped unread. Nothing is read at the landing: one pass over the epochs, metadata only.
+    **A pass at a time after it:** the rest stay held as files. Each pass, before it takes keys, takes the oldest
+    whole files of each table whose key count sums within `PASS_STAGE_KEYS` (250,000), one file at least: a file past
+    the bound alone is taken alone, and the pass stages its scope a slice at a time and applies it once whole, as any
+    scope past the bound. Their records are read (one read of the log), and their delta files' keys read off the volume
+    and judged against the reloaded states (`_past_states`, for a reload of some states) in the copy's worker
+    (`held_files_job`), handed back as Arrow IPC, and heard. A table is taken only once nothing older of it is left to
+    apply (no key heard but those parked behind a write, nothing staged or kept, no wait) and never past its oldest
+    prefix cleared (a clear past a held file waits until that file is heard). So the copy holds at any moment the file
+    entries plus one pass's keys. Why: run 15's table waited 17 min while some 3.8M of its rows were written, fulls 9-11
+    min apart; turned into keys at once at the landing, they were the same pile, only later. No L3 read, no whole read.
+    **A change whose file cannot be had then:** the take stops at it: it and every later epoch stay held by name (their
+    states still held in the label), and the table waits for that file by the existing path (decision 29: the writer is
+    asked to recreate it, the copy looks again; a writer answering `covered` or `recovering` sends the table waiting
+    for the full of those states again, the record kept). The next pass after the file reads takes it. A record the log
+    no longer holds waits as a pass's missing record does (`record_missing`). A record naming no file (an older
+    writer's) gives its keys from its own rows, taken alone.
+    **Ordering:** the record holds only epochs heard after the wait began, and every epoch heard while any is held;
+    what was heard before stays keys and applies first. A full at E holds each epoch at or below E for every state whose
+    part it reloaded at E or later, so those are never read; every other epoch is read from its file once, oldest first,
+    and applied by key ordered by epoch with every other key of its pass (`epoch_plan_of`), so nothing goes backwards.
+    A reset heard while a pass reads its files sends the table waiting again; what was read is heard (older than
+    anything heard since) and judged by the next full. A wait that forgets (a reset, past the held cap) forgets the
+    record with the keys; past the cap, the record's states join the states reloaded (an unnamed state reloads the
+    whole table), as the forgotten keys' do.
 
 ## How it works
 
