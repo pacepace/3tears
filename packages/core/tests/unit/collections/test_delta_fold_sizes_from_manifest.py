@@ -10,12 +10,15 @@ keeps today's ``stat`` of its whole file.
 The pieces-2 parts here are built by hand from the manifest types, and their files are never written: any ``stat`` of
 one raises, and every ``stat`` is counted. Each round is judged at its front door: a fold of a state begins by reading
 its shares' delta files, so a due state whose delta file is absent raises naming that file; a commit's shares are in
-the round's answer; the gauge's bytes are in the answer of a round that folded another state for real.
+the round's answer; the gauge's bytes are in a round's answer. A round's fold of the pieces-2 state and a recovery's
+sharing are the steps the caller passes in (``fold_step``, ``share_step``), so a part with no files can be folded and
+the sizes a sharing receives seen.
 """
 
 from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
+from dataclasses import replace
 from pathlib import Path
 from typing import Any
 
@@ -127,19 +130,8 @@ class _Stats:
 _ABSENT = "lsf/0002.arrow"
 
 
-class _Sizes:
-    """every fold-bytes size a round takes of a part, by its state, kept by a spy on ``FullPart.fold_bytes``."""
-
-    def __init__(self, monkeypatch: pytest.MonkeyPatch) -> None:
-        self.taken: list[tuple[str | None, int]] = []
-        real = FullPart.fold_bytes
-
-        def fold_bytes(part: FullPart, root: Path) -> int:
-            size = real(part, root)
-            self.taken.append((part.scope, size))
-            return size
-
-        monkeypatch.setattr(FullPart, "fold_bytes", fold_bytes)
+class _Shared(Exception):
+    """raised in place of a recovery's sharing, once it has seen the sizes it was handed."""
 
 
 def _delta_file(root: Path, unique: str, rows: Any = None, clears: Sequence[Mapping[str, Any]] = ()) -> str:
@@ -230,6 +222,48 @@ def test_the_gauge_sizes_a_published_full_s_pieces_2_part_from_its_manifest_with
     """Flips if the gauge's sizing of the full a round published (after its folds) takes a ``stat`` of a pieces-2 part
     rather than its side and store bytes from the manifest."""
     _full(tmp_path)
+    stats = _Stats(monkeypatch)
+    folded: list[str | None] = []
+
+    def fold(base: Path, table: Any, scope: str | None, part: FullPart | None, shares: Any) -> tuple[FullPart, str]:
+        # the pieces-2 state folded: its part as it was, at the new version (its files are not on the volume)
+        assert part is not None
+        folded.append(scope)
+        return replace(part, version="inc:2"), "written"
+
+    answer = fold_round(
+        str(tmp_path),
+        1,
+        (_plain(),),
+        (),
+        ((_TABLE, _PIECED, _ABSENT, "inc:2", sum(_SIDE_BYTES)),),
+        (),
+        (),
+        (),
+        (),
+        "keep",
+        None,
+        (),
+        fold_step=fold,
+    )
+
+    assert answer[3] == "folded" and folded == [_PIECED]
+    published = current_full_manifest(tmp_path)
+    assert published is not None and published.name == answer[7]
+    assert {(part.scope, part.version) for part in published.tables[_TABLE].parts} == {
+        (_PIECED, "inc:2"),
+        (_OLD, "inc:1"),
+    }, "the pieces-2 part folded to the new version"
+    assert dict(answer[10]) == {_TABLE: sum(_SIDE_BYTES) + sum(_STORE_BYTES) + _OLD_BYTES}
+    assert stats.of_pieced == []
+
+
+def test_the_gauge_sizes_a_pieces_2_part_a_real_fold_of_another_state_publishes_with_no_stat(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Flips if the gauge's sizing of the full a round published, after a real fold of another state, takes a
+    ``stat`` of the pieces-2 part the full carries rather than its side and store bytes from the manifest."""
+    _full(tmp_path)
     # a state the full holds no part of folds for real (its delta named as its part), so the round publishes a full
     # holding the pieces-2 part, and the gauge sizes that published full
     rows = pa.table({"state": ["CA"], "run_id": pa.array([1], pa.int64()), "geo_id": pa.array([7], pa.int64())})
@@ -256,11 +290,14 @@ def test_a_recovery_sizes_a_pieces_2_part_from_its_manifest_with_no_stat(
     _full(tmp_path)
     assert current_full_manifest(tmp_path) is not None
     stats = _Stats(monkeypatch)
-    sizes = _Sizes(monkeypatch)
+    seen: list[dict[str | None, int]] = []
 
-    # the recovery sizes every part, then shares its delta among them, reading the delta first: absent, it raises there
-    with pytest.raises(FileNotFoundError, match="0002.arrow"):
-        recovery_round(str(tmp_path), 1, _plain(), _ABSENT, "inc:2", (), (), "keep", None, ())
+    def shares(root: Path, table: Any, file: str, token: str, sizes: Mapping[str | None, int] | None) -> list[Any]:
+        seen.append(dict(sizes or {}))
+        raise _Shared(file)
 
-    assert sizes.taken == [(_PIECED, sum(_SIDE_BYTES)), (_OLD, _OLD_BYTES)], "each part sized once, before its shares"
+    with pytest.raises(_Shared):
+        recovery_round(str(tmp_path), 1, _plain(), _ABSENT, "inc:2", (), (), "keep", None, (), share_step=shares)
+
+    assert seen == [{_PIECED: sum(_SIDE_BYTES), _OLD: _OLD_BYTES}]
     assert stats.of_pieced == []
