@@ -3002,3 +3002,14 @@ class TestTheEpochChangeLogIsGrantedBesideTheEpochBucket:
         assert writers == {Principal.HUB, Principal.GATEWAY}
         assert Principal.AGENT_POD in readers
         assert Principal.REGISTRY in readers
+
+    def test_the_log_s_owner_may_update_the_stream_in_place(self) -> None:
+        """Flips if the hub, which runs the change log's keeper, loses ``STREAM.UPDATE`` on the log's stream: the keeper
+        opens a log declared with its anchor to every key (``NatsChangeLog.declare(anchor=...)``) and raises its bound
+        and turns rollups on (``NatsChangeLog.raise_bound``), each an in-place ``js.update_stream``. Without it every
+        writer's append is refused as absent until someone grants it."""
+        stream = f"KV_{_NS}-epoch-changes"
+        allow = _minted_publish(_build(Principal.HUB))
+        for verb in ("INFO", "CREATE", "UPDATE"):
+            subject = f"$JS.API.STREAM.{verb}.{stream}"
+            assert any(_subject_matches(pattern, subject) for pattern in allow), subject

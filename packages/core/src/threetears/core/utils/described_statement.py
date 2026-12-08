@@ -14,7 +14,8 @@ tracked way, for writes and reads with no transaction too.
 
 **How.** :func:`describe_statement` takes the one step asyncpg's ``execute`` takes before it runs a statement with
 arguments: its ``_get_statement`` (``connection.py`` 426-526), the Parse and Describe whose ParameterDescription is the
-parameters' types (:attr:`DescribedStatement.parameter_types`). :meth:`DescribedStatement.execute`, :meth:`~
+parameters' types (:attr:`DescribedStatement.parameter_type_ids`, their OIDs in one array; :attr:`~
+DescribedStatement.parameter_types`, one ``asyncpg.types.Type`` each, built only when read). :meth:`DescribedStatement.execute`, :meth:`~
 DescribedStatement.fetch` and :meth:`~DescribedStatement.fetchrow` then call the connection's own ``execute``,
 ``fetch`` and ``fetchrow`` with the same text, the described statement handed to that call's ``_get_statement``
 (:class:`~threetears.core.utils._asyncpg_internals.StatementHandover`), so it is not described again. A statement run
@@ -48,13 +49,14 @@ A pool's connection proxy is taken as it is: the run goes through the proxy, so 
 
 from __future__ import annotations
 
+from array import array
 from collections.abc import Awaitable, Callable
 from typing import Any, TypeVar
 
 import asyncpg
 from asyncpg.types import Type
 
-from threetears.core.utils._asyncpg_internals import describe, parameter_types
+from threetears.core.utils._asyncpg_internals import describe, parameter_type_ids, parameter_types
 
 __all__ = ["DescribedStatement", "describe_statement"]
 
@@ -70,7 +72,7 @@ class DescribedStatement:
     is held.
     """
 
-    __slots__ = ("_conn", "_query", "_state", "parameter_types")
+    __slots__ = ("_conn", "_query", "_state")
 
     def __init__(self, conn: Any, query: str, state: Any) -> None:
         """
@@ -84,9 +86,33 @@ class DescribedStatement:
         self._conn = conn
         self._query = query
         self._state = state
-        #: the type the database's Describe reported for each parameter, in order (``$1`` first): each an
-        #: :class:`asyncpg.types.Type`, its ``oid`` the type's OID (jsonb 3802, json 114, text 25, timestamptz 1184)
-        self.parameter_types: tuple[Type, ...] = parameter_types(state)
+
+    @property
+    def parameter_type_ids(self) -> array[int]:
+        """the type OID the database's Describe reported for each parameter, in order (``$1`` first), as one array.
+
+        jsonb 3802, json 114, text 25, timestamptz 1184. Nothing is built per parameter: asyncpg's own list of OIDs is
+        copied into one ``array('I')`` in C (0.10 to 0.16 ms at asyncpg's 32,767-parameter ceiling, against 7.4 to 10.7 ms
+        for :attr:`parameter_types`; the numbers and the why at
+        :func:`~threetears.core.utils._asyncpg_internals.parameter_type_ids`). A new array on each read.
+
+        :return: one OID per parameter
+        :rtype: array[int]
+        """
+        return parameter_type_ids(self._state)
+
+    @property
+    def parameter_types(self) -> tuple[Type, ...]:
+        """the type the database's Describe reported for each parameter, in order (``$1`` first).
+
+        Each an :class:`asyncpg.types.Type`, its ``oid`` the type's OID. asyncpg builds one per parameter on each read
+        (7.4 to 10.7 ms of event-loop CPU at 32,767 parameters), so describing builds none: a caller that needs only the
+        OIDs reads :attr:`parameter_type_ids`.
+
+        :return: one per parameter
+        :rtype: tuple[Type, ...]
+        """
+        return parameter_types(self._state)
 
     @property
     def query(self) -> str:

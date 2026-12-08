@@ -55,9 +55,13 @@ from threetears.core.collections.epoch_change import (  # noqa: E402
     ChangedRow,
     EpochChange,
     EpochWalk,
+    epoch_change_body,
     quiet_pass_interval,
     walk_by_count,
 )
+from threetears.core.collections.copy_full_wait import FullWait  # noqa: E402
+from threetears.core.collections.noted_change import NotedChange  # noqa: E402
+from threetears.core.tenancy import epoch_change_key  # noqa: E402
 from threetears.core.collections.noted_keys import NotedKeysCursor, NotedKeysPage  # noqa: E402
 from threetears.core.collections.schema_backed import (  # noqa: E402
     BIGINT_TYPE,
@@ -88,7 +92,7 @@ from threetears.core.testing.published_copy import SharedCopy  # noqa: E402
 from threetears.core.exceptions import GenerationUnavailableError  # noqa: E402
 from threetears.core.collections.generation import split_generation_token  # noqa: E402
 from threetears.core.keyed import ThreadedDuckDB, read_keyed_arrow  # noqa: E402
-from threetears.core.process_workers import ProcessWorkers  # noqa: E402
+from threetears.core.process_workers import ProcessWorkers, require_plain  # noqa: E402
 from threetears.core.testing.l1_tables import TEST_L1_TABLE  # noqa: E402
 from threetears.core.collections import CollectionRegistry  # noqa: E402
 from threetears.epoch import (  # noqa: E402
@@ -302,7 +306,7 @@ def _part(root: Path, table: str, scope: str) -> FullPart | None:
 
 
 def _part_rows(root: Path, part: FullPart) -> list[dict[str, Any]]:
-    rows = read_volume_file(root / part.file)
+    rows = read_volume_file(root / part.whole_file)
     if "_3tears_deleted" in rows.column_names:
         rows = rows.filter(pc.invert(rows.column("_3tears_deleted")))
         rows = rows.drop_columns(["_3tears_deleted", "_3tears_written"])
@@ -325,7 +329,7 @@ async def test_a_state_folds_once_its_deltas_reach_half_its_part_and_not_before(
     )
     part = _part(tmp_path, "votes", "state:TX")
     assert part is not None and part.rows == 5000, "a state with no part folds at its first delta"
-    held = (tmp_path / part.file).stat().st_size
+    held = (tmp_path / part.whole_file).stat().st_size
     since = 0
     waited = 0
     for step in range(40):
@@ -436,6 +440,181 @@ async def test_a_copys_ask_for_every_state_of_a_table_folds_every_state_now(
     await writer.folds.close()
 
 
+class _RoundsSeen:
+    """the fold's worker processes, each fold round's answer kept with the full current once it returned (what it
+    published, or the one it left); the round after :meth:`hold` held in the worker until the test lets it go."""
+
+    def __init__(self, inner: ProcessWorkers, root: Path) -> None:
+        self.inner = inner
+        self.root = root
+        self.rounds: list[tuple[tuple[Any, ...], FullManifest | None]] = []
+        self.entered = asyncio.Event()
+        self.gate: asyncio.Future[None] | None = None
+
+    def hold(self) -> asyncio.Future[None]:
+        self.entered = asyncio.Event()
+        self.gate = asyncio.get_running_loop().create_future()
+        return self.gate
+
+    async def run(self, job: Any, *args: Any, inline: bool = False) -> Any:
+        if job is not delta_fold.fold_round:
+            return await self.inner.run(job, *args, inline=inline)
+        gate, self.gate = self.gate, None
+        if gate is not None:
+            self.entered.set()
+            await gate
+        answer = await self.inner.run(job, *args, inline=inline)
+        self.rounds.append((answer, current_full_manifest(self.root)))
+        return answer
+
+    async def close(self, *, wait: bool = True) -> None:
+        await self.inner.close(wait=wait)
+
+
+def _folded_of(answer: tuple[Any, ...], table: str) -> list[str]:
+    """the states of ``table`` a round's answer says it folded: written or reused (no ask to cut a part is made here)."""
+    return [scope for name, scope, how, _ in answer[4] if name == table and how in {"written", "reused"}]
+
+
+def _seen_writer(tmp_path: Path, workers: ProcessWorkers, *schemas: TableSchema) -> tuple[_RoundsSeen, DeltaFolds]:
+    seen = _RoundsSeen(workers, tmp_path)
+    _first_full(tmp_path, *(schema.name for schema in schemas))
+    folds = DeltaFolds(
+        tmp_path,
+        [FoldedTable.of(schema, scope=_SCOPE) for schema in schemas],
+        retention="delete",
+        workers=seen,  # type: ignore[arg-type]
+        copies=NO_COPIES,
+    )
+    return seen, folds
+
+
+async def test_an_ask_the_running_round_answers_is_not_folded_again_but_one_past_the_full_is(
+    tmp_path: Path, workers: ProcessWorkers
+) -> None:
+    """Flips if a copy's ask (``fold_states`` with its wait's bar ``at``) that a published full already answers is
+    folded again, or if one the full does not answer is left out. Run 15 (2026-12-07): the copy asks at every look until
+    it has reloaded; its last ask for lsf_projections' 51 states was posted 0.1 s before the round that folded them for
+    it ended, and the next round rewrote all 51 again (473 s of its 686 s) for no one. Here the round folding TX and VA
+    for an ask is held while the same ask comes again, its bar one that round covers, and a small TX change (not due)
+    is told: the next round folds no state of votes and writes no part of it. Then an ask past the full folds TX."""
+    seen, folds = _seen_writer(tmp_path, workers, _votes_schema())
+    writer = _Writer(tmp_path, _votes_schema(), folds)
+    writer.write_open = False
+    await writer.commit(_votes("TX", range(5000), 7, "a part of many rows"))  # inc:1
+    await writer.commit(_votes("VA", range(5000), 7, "a part of many rows"))  # inc:2
+    writer.tell(writer.save(_votes("TX", range(1), 99)))  # inc:3, not due
+    writer.tell(writer.save(_votes("VA", range(1), 99)))  # inc:4, not due
+    await folds.wait()
+    gate = seen.hold()
+    assert folds.fold_states("votes", frozenset({"state:TX", "state:VA"}), at="inc:3")
+    await asyncio.wait_for(seen.entered.wait(), 10.0)
+    # while that round runs: the copy asks again, its bar the same, and a small TX change is told
+    assert folds.fold_states("votes", frozenset({"state:TX", "state:VA"}), at="inc:3")
+    writer.tell(writer.save(_votes("TX", range(1, 2), 98)))  # inc:5, not due
+    asked = len(seen.rounds)
+    gate.set_result(None)
+    await folds.wait()
+
+    answered, full = seen.rounds[asked]
+    assert sorted(_folded_of(answered, "votes")) == ["state:TX", "state:VA"], "the held round folded the ask"
+    assert full is not None
+    parts = {part.scope: part for part in full.tables["votes"].parts}
+    assert {scope: part.version for scope, part in parts.items()} == {"state:TX": "inc:4", "state:VA": "inc:4"}
+    after = seen.rounds[asked + 1 :]
+    assert after, "the told change ran a round after it"
+    assert not [_folded_of(answer, "votes") for answer, _ in after if _folded_of(answer, "votes")], (
+        "an ask the published full answers is folded again"
+    )
+    assert _part(tmp_path, "votes", "state:TX") == parts["state:TX"], "no new part of TX"
+    assert _part(tmp_path, "votes", "state:VA") == parts["state:VA"], "no new part of VA"
+    assert writer.files[4] in folds.unfolded, "the change not due stays pending"
+
+    # an ask whose bar the full does not meet (TX at inc:4, asked at inc:5) is folded, its part current to it
+    assert folds.fold_states("votes", frozenset({"state:TX"}), at="inc:5")
+    await folds.wait()
+    tx = _part(tmp_path, "votes", "state:TX")
+    assert tx is not None and tx != parts["state:TX"] and tx.version == "inc:5", tx
+    assert {"state": "TX", "geo_id": 1, "votes": 98, "note": "n"} in _part_rows(tmp_path, tx)
+    await folds.close()
+
+
+async def test_an_ask_at_the_full_s_own_version_folds_when_a_newer_change_is_told_and_not_when_none_is(
+    tmp_path: Path, workers: ProcessWorkers
+) -> None:
+    """Flips if a round leaves out an ask whose bar is the part's own version while a newer change of the table is told
+    (a copy whose wait is not inclusive, a slice stage past its bound, needs a full past its bar, and only that fold
+    moves the part there), or folds or moves one when nothing of the table is newer (the fold would leave the part
+    where it is). A guard of the rule's edge (0.96.6): "at or past" alone would leave the first copy waiting."""
+    seen, folds = _seen_writer(tmp_path, workers, _votes_schema())
+    writer = _Writer(tmp_path, _votes_schema(), folds)
+    writer.write_open = False
+    await writer.commit(_votes("TX", range(5000), 7, "a part of many rows"))  # inc:1
+    await writer.commit(_votes("VA", range(5000), 7, "a part of many rows"))  # inc:2
+    va = _part(tmp_path, "votes", "state:VA")
+    assert va is not None and va.version == "inc:2"
+
+    rounds = len(seen.rounds)
+    assert folds.fold_states("votes", frozenset({"state:VA"}), at="inc:2")
+    await folds.wait()
+    assert len(seen.rounds) > rounds and not any(_folded_of(answer, "votes") for answer, _ in seen.rounds[rounds:])
+    assert _part(tmp_path, "votes", "state:VA") == va, "met, nothing of the table newer: nothing folded or moved"
+
+    writer.tell(writer.save(_votes("VA", range(1), 99)))  # inc:3, not due
+    assert folds.fold_states("votes", frozenset({"state:VA"}), at="inc:2")
+    await folds.wait()
+    now = _part(tmp_path, "votes", "state:VA")
+    assert now is not None and now.version == "inc:3", f"folded past the bar: {now}"
+    await folds.close()
+
+
+async def test_asked_states_fold_and_publish_in_a_round_of_their_own_before_the_due_states(
+    tmp_path: Path, workers: ProcessWorkers, caplog: pytest.LogCaptureFixture
+) -> None:
+    """Flips if a copy's ask waits for other tables' due states: asked states fold in a round of their own, published,
+    then the ordinary round folds what is due (0.96.6). Run 15 (2026-12-07): lsf_feed_why_sources asked at 03:11:34,
+    its 45 states were folded by 03:19:58, but the one round also folded lsf_projections' 51 states and published at
+    03:28:22. Here votes' TX is due (a change as big as its part) and a copy asks for tallies' TX in the same breath:
+    a full holding tallies' TX current is published before any state of votes is folded; then votes' TX folds, and
+    every round's bookkeeping (files left, the log line of each fold) holds across the two."""
+    seen, folds = _seen_writer(tmp_path, workers, _votes_schema(), _tallies_schema())
+    votes, tallies = _Writer(tmp_path, _votes_schema(), folds), _Writer(tmp_path, _tallies_schema(), folds)
+    votes.write_open = tallies.write_open = False
+    await tallies.commit(_votes("TX", range(5000), 7, "a part of many rows"))  # tallies inc:1
+    await tallies.commit(_votes("TX", range(1), 99))  # tallies inc:2, not due
+    await votes.commit(_votes("TX", range(5000), 7, "a part of many rows"))  # votes inc:1
+    held = _part(tmp_path, "votes", "state:TX")
+    assert held is not None and _part(tmp_path, "tallies", "state:TX") is not None
+    assert len(folds.unfolded) == 1, "tallies' small change is open"
+    rounds = len(seen.rounds)
+
+    with caplog.at_level(logging.INFO, logger=delta_fold.__name__):
+        votes.tell(votes.save(_votes("TX", range(5000), 8, "every row again")))  # votes inc:2, due
+        assert folds.fold_states("tallies", frozenset({"state:TX"}), at="inc:2")
+        await folds.wait()
+
+    after = seen.rounds[rounds:]
+    tallied = next(i for i, (answer, _) in enumerate(after) if _folded_of(answer, "tallies"))
+    voted = next(i for i, (answer, _) in enumerate(after) if _folded_of(answer, "votes"))
+    assert tallied < voted, f"tallies' asked state waited for votes' due one: rounds {tallied} and {voted}"
+    answer, full = after[tallied]
+    assert answer[3] == "folded" and full is not None and full.name == answer[7], "the asked round published"
+    asked = {part.scope: part for part in full.tables["tallies"].parts}
+    assert asked["state:TX"].version == "inc:2", "the full holds the asked state current"
+    assert next(p for p in full.tables["votes"].parts if p.scope == "state:TX") == held, "votes' TX not folded in it"
+    assert votes.files[1] in full.tables["votes"].open, "votes' due change is listed open in the asked full"
+    now = _part(tmp_path, "votes", "state:TX")
+    assert now is not None and now.version == "inc:2" and now.file != held.file, "then votes' due state folded"
+    assert not folds.unfolded, "nothing left open after the two rounds"
+    folded_lines = [
+        (getattr(record, "extra_data", {}) or {}).get("asked_round")
+        for record in caplog.records
+        if record.getMessage() == "delta files folded into a new full"
+    ]
+    assert folded_lines == [True, False], f"one line a round that folded, the asked one first: {folded_lines}"
+    await folds.close()
+
+
 def _unfolded(metric: str, table: str = "votes") -> float | None:
     return REGISTRY.get_sample_value(f"delta_fold_unfolded_{metric}", {"table": table})
 
@@ -448,7 +627,7 @@ def _full_size(root: Path, table: str = "votes") -> int:
     """the bytes of the current full's parts of ``table``, stat'd by the test."""
     manifest = current_full_manifest(root)
     assert manifest is not None
-    return sum((root / part.file).stat().st_size for part in manifest.tables[table].parts)
+    return sum((root / part.whole_file).stat().st_size for part in manifest.tables[table].parts)
 
 
 def _rounds_timed(outcome: str) -> float:
@@ -491,7 +670,7 @@ async def test_the_unfolded_gauges_rise_with_each_commit_and_fall_to_zero_once_f
     assert _unfolded("files") == 0 and _unfolded("bytes") == 0, "a state with no part folds at once"
     part = _part(tmp_path, "votes", "state:TX")
     assert part is not None
-    held = (tmp_path / part.file).stat().st_size
+    held = (tmp_path / part.whole_file).stat().st_size
     since = 0
     for step in range(40):
         file = writer.save(_votes("TX", range(1000 + step * 8, 1008 + step * 8), 2))
@@ -570,7 +749,7 @@ async def test_a_folded_part_is_written_uncompressed_each_key_once_in_key_order(
     part = _part(tmp_path, "votes", "state:TX")
     assert part is not None and part.version == "inc:3"
     before = pa.total_allocated_bytes()
-    rows = read_volume_file(tmp_path / part.file)
+    rows = read_volume_file(tmp_path / part.whole_file)
     allocated = pa.total_allocated_bytes() - before
     assert rows.column("geo_id").to_pylist() == [0, 1, 3, 4, 5], "each key once, in key order"
     assert (rows.schema.metadata or {}).get(b"threetears.full.ordered") == b'["state", "geo_id"]'
@@ -643,7 +822,7 @@ async def test_a_folded_part_is_written_as_a_copys_store_holds_the_state(
     await writer.commit(_votes("TX", range(1, 4), 10))
     await writer.commit(_votes("TX", range(3, 6), 20))  # two deltas folded: a part file of the fold's own
     part = _part(tmp_path, "votes", "state:TX")
-    assert part is not None and part.file.startswith(".fulls/parts/"), part
+    assert part is not None and part.whole_file.startswith(".fulls/parts/"), part
     assert (part.layout, part.part) == (STORE_LAYOUT, "TX")
     await writer.folds.close()
 
@@ -760,7 +939,7 @@ async def test_a_delta_of_two_states_is_never_named_as_a_part(tmp_path: Path, wo
     await writer.commit([{"state": state, "race": "a", "run": 1, "votes": 1} for state in ("TX", "GA")])
     for state in ("TX", "GA"):
         part = _part(tmp_path, "runs", f"state:{state}")
-        assert part is not None and part.file.startswith(".fulls/parts/runs/") and part.rows == 1
+        assert part is not None and part.whole_file.startswith(".fulls/parts/runs/") and part.rows == 1
     await writer.folds.close()
 
 
@@ -793,15 +972,19 @@ async def test_covered_deltas_and_unnamed_files_are_deleted_and_the_previous_ful
     assert tx2 is not None and tx2.file != tx1.file
     assert not (tmp_path / first).exists(), "a delta the full covers is deleted"
     assert (tmp_path / shared).exists(), "GA still holds it"
-    assert (tmp_path / tx1.file).exists(), "the previous manifest's part is kept"
+    assert (tmp_path / tx1.whole_file).exists(), "the previous manifest's part is kept"
     assert not (tmp_path / orphan).exists(), "this process's orphan is swept"
     assert orphan not in OWN_DELTA_SAVES.orphans, "and forgotten"
     assert (tmp_path / older).exists(), "a file this process never saved is left"
     await writer.commit(_votes("TX", range(3), 4))
     tx3 = _part(tmp_path, "votes", "state:TX")
     assert tx3 is not None
-    assert not (tmp_path / tx1.file).exists(), "a part neither the current nor the previous manifest names goes"
-    assert (tmp_path / tx2.file).exists() and (tmp_path / tx3.file).exists() and (tmp_path / ga.file).exists()
+    assert not (tmp_path / tx1.whole_file).exists(), "a part neither the current nor the previous manifest names goes"
+    assert (
+        (tmp_path / tx2.whole_file).exists()
+        and (tmp_path / tx3.whole_file).exists()
+        and (tmp_path / ga.whole_file).exists()
+    )
     manifests = sorted(p.name for p in (tmp_path / ".fulls" / "manifests").iterdir())
     current = current_full_manifest(tmp_path)
     assert current is not None and current.previous is not None
@@ -977,7 +1160,7 @@ async def test_a_fold_that_keeps_deletes_no_delta_file_and_still_drops_the_fulls
     assert all((tmp_path / file).exists() for file in writer.files), "every committed delta file is kept"
     assert (tmp_path / shared).exists() and (tmp_path / orphan).exists(), "covered and orphan deltas are kept"
     assert not partial.exists() and orphan not in OWN_DELTA_SAVES.orphans, "the orphan's temporary file is swept"
-    assert not (tmp_path / tx1.file).exists(), "a part neither the current nor the previous manifest names goes"
+    assert not (tmp_path / tx1.whole_file).exists(), "a part neither the current nor the previous manifest names goes"
     current = current_full_manifest(tmp_path)
     assert current is not None and current.previous is not None
     assert sorted(p.name for p in (tmp_path / ".fulls" / "manifests").iterdir()) == sorted(
@@ -1016,7 +1199,7 @@ async def test_a_reset_rebuild_of_a_fold_that_keeps_leaves_every_old_delta_file(
     await writer.commit(_votes("TX", range(3), 3))
     old = current_full_manifest(tmp_path)
     assert old is not None
-    old_parts = {part.file for part in old.tables["votes"].parts}
+    old_parts = {part.whole_file for part in old.tables["votes"].parts}
     l3.tables["votes"] = _votes("NC", range(3), 8)
     generations.tokens["votes"] = f"inc:{len(writer.files)}"
     folds.start_fresh("votes", why="reset")
@@ -1474,14 +1657,25 @@ async def test_a_kept_rebuild_read_is_read_again_once_its_table_is_asked_for_aft
 
 
 class _RebuildsHere:
-    """the fold's worker processes, but each rebuild round run here, on the caller's thread (a seam the fold takes): a
-    test's fault on a volume lookup then reaches inside the rebuild's worker job."""
+    """the fold's worker processes, but each rebuild round run here, in this process (a seam the fold takes): a
+    test's fault on a volume lookup then reaches inside the rebuild's worker job.
+
+    The round runs on a thread, so the loop only waits for it as it waits for a worker. WHY (2026-12-04): run on the
+    loop's own thread, a round's fingerprint and file writes held the loop 0.431 s in one turn (the stall guard's
+    limit on that runner was 0.328 s), on brooks-14th-mbp and on brooks-nas.
+    """
 
     def __init__(self, inner: ProcessWorkers) -> None:
         self.inner = inner
 
     async def run(self, job: Any, *args: Any, inline: bool = False) -> Any:
-        return await self.inner.run(job, *args, inline=inline or job is delta_fold.rebuild_round)
+        if job is not delta_fold.rebuild_round:
+            return await self.inner.run(job, *args, inline=inline)
+        # the pool's own checks of a job's arguments and answer, kept
+        require_plain(args, what="the arguments of rebuild_round")
+        answer = await asyncio.to_thread(job, *args)
+        require_plain(answer, what="the answer of rebuild_round")
+        return answer
 
     async def close(self, *, wait: bool = True) -> None:
         await self.inner.close(wait=wait)
@@ -1563,7 +1757,7 @@ async def test_a_volume_error_sizing_a_rebuilt_full_keeps_the_rebuild_and_never_
         if path.name == previous.name and not failed:
             current = current_full_manifest(tmp_path)
             assert current is not None and current.name != previous.name, "armed only once the rebuild published"
-            failing.update(tmp_path / part.file for part in current.tables["votes"].parts)
+            failing.update(tmp_path / part.whole_file for part in current.tables["votes"].parts)
         return looked_up(path)
 
     def outage(path: Path, *args: Any, **kwargs: Any) -> os.stat_result:
@@ -1707,7 +1901,7 @@ async def test_a_reset_drops_the_table_s_files_and_rebuilds_it_at_the_writer_s_t
     pending = await writer.commit(_votes("TX", range(3), 3))
     old = current_full_manifest(tmp_path)
     assert old is not None
-    old_parts = {part.file for part in old.tables["votes"].parts}
+    old_parts = {part.whole_file for part in old.tables["votes"].parts}
     old_deltas = [file for file in writer.files if (tmp_path / file).exists()]
     assert pending in old_deltas and pending not in old.files()
     # an operator resets votes and reloads it
@@ -1819,7 +2013,7 @@ async def test_a_restarted_writer_relearns_its_unfolded_deltas_from_the_epoch_lo
     await commit(_votes("GA", range(3), 1))
     part = _part(tmp_path, "votes", "state:TX")
     assert part is not None and part.version == "inc:1"
-    held = (tmp_path / part.file).stat().st_size
+    held = (tmp_path / part.whole_file).stat().st_size
     unfolded = [await commit(_votes("TX", range(1000 + step * 8, 1008 + step * 8), 2)) for step in range(3)]
     since = sum((tmp_path / file).stat().st_size for file in unfolded)
     assert since * 2 < held and _part(tmp_path, "votes", "state:TX") == part, "the deltas were meant to be pending"
@@ -4459,6 +4653,410 @@ async def test_a_copy_started_after_the_log_aged_past_a_running_writers_full_is_
     await folds.close()
 
 
+async def test_a_quiet_tables_full_of_a_lost_log_is_recovered_by_key_when_a_copy_asks_while_the_writer_runs(
+    tmp_path: Path, workers: ProcessWorkers, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Flips if a running writer leaves a quiet table's full of the lost log's incarnation as it is once NATS lost the
+    log and the keeper put it back under a new one: no commit of the table since, so no round renews it, and the quiet
+    pass a copy's ask runs left it alone. Every copy that cannot walk the new log from that full then waited without
+    bound. Arranged in the prod state: the writer started and stamped its fulls, the log vanished, the keeper declared
+    its restore, appended a restored record of votes (naming no delta file) and labelled it covering none of the lost
+    log (unvouched: every follower behind); nothing of votes or runs was committed after. A copy loading the full is behind and asks once (CopyFollower._ask_for_recovery, served by
+    DeltaFolds.full_owed). The contract: that ask's quiet pass owes each such table a recovery by key, the same rounds
+    run it, nothing unfolded means no L3 read at all, and a copy loading the recovered full is current at or past the
+    restored record."""
+    bus = FakeNatsClient()
+    source = EpochGenerationSource(bus)
+    await source.advance_with_change("votes", [ChangedRow(ids=["TX", "0"])])
+    await source.advance_with_change("runs", [ChangedRow(ids=["TX", "pres", "1"])])
+    l3, folds = _l3(), _folds(tmp_path, workers)
+    await folds.start(l3, source, changes=EpochGenerationReader(bus), version=12)
+    await folds.wait()
+    stamp = await _head(bus)
+    lost = stamp.rpartition(":")[0]
+    assert await _versions(tmp_path, "votes") == {stamp}
+    _no_whole_read(monkeypatch)
+    read_before = Counter(l3.statements)
+    # NATS loses the log; the keeper declares its restore, appends what the tables say changed, then labels it
+    # the keeper held no mark it could vouch from: labelled covering none of the lost log, every follower behind
+    bus.change_log(EPOCH_CHANGES_BUCKET).vanish()
+    restored = await source.begin_restore(lost)
+    assert restored is not None and restored != lost
+    await source.finish_restore(
+        [NotedChange(table="votes", rows=(ChangedRow(ids=["TX", "0"]),))],
+        incarnation=restored,
+        lost=lost,
+        covered_from=None,
+    )
+    record = await EpochGenerationReader(bus).read("votes")
+    assert record is not None and record.startswith(f"{restored}:")
+
+    reader = EpochGenerationReader(bus)
+
+    async def copy_from_full() -> CollectionRegistry:
+        manifest = current_full_manifest(tmp_path)
+        assert manifest is not None
+        registry = CollectionRegistry()
+        registry.follow_generation("votes")
+        registry.generation_marks.adopt_generation("votes", full_table_floor("votes", manifest.tables["votes"]))
+        await registry.catch_up_generation("votes", await reader.read("votes"), changes=reader)
+        return registry
+
+    assert (await copy_from_full()).behind_on("votes"), "a copy loading the lost log's full cannot walk the new log"
+    votes_before, runs_before = (
+        _recoveries("new_incarnation"),
+        REGISTRY.get_sample_value(
+            "delta_fold_recoveries_total", {"table": "runs", "why": "new_incarnation", "outcome": "recovered"}
+        )
+        or 0.0,
+    )
+    # the copy's one ask a wait, as the writer's recreate server answers it
+    assert await folds.full_owed("votes") is False, "the full holds the table: answered present"
+    await folds.wait()
+    assert _recoveries("new_incarnation") == votes_before + 1, "the ask's quiet pass owed votes a recovery by key"
+    assert (
+        REGISTRY.get_sample_value(
+            "delta_fold_recoveries_total", {"table": "runs", "why": "new_incarnation", "outcome": "recovered"}
+        )
+        or 0.0
+    ) == runs_before + 1, "every quiet table of the lost log in the same pass"
+    assert l3.statements == read_before, "nothing unfolded: no row read from L3"
+    for name in ("votes", "runs"):
+        versions = await _versions(tmp_path, name)
+        parsed = {split_generation_token(version) for version in versions}
+        assert {each[0] for each in parsed if each is not None} == {restored}, (name, versions)
+    record_seq = int(record.rpartition(":")[2])
+    assert all(int(version.rpartition(":")[2]) >= record_seq for version in await _versions(tmp_path, "votes")), (
+        "the recovered full is at or past the restored record"
+    )
+    registry = await copy_from_full()
+    assert not registry.behind_on("votes"), "a copy loading the recovered full is current: its wait ends"
+    assert _held(tmp_path, "votes") == _sorted(_VOTES_ROWS)
+    await folds.close()
+
+
+# --- a restored record reaches the writer through the quiet pass ---------------------------------------------------
+# A copy hearing a restored record reads nothing from L3: it waits for the writer's full at or past it
+# (FullWait(token=E, inclusive=True, incarnation=E's)), and asks once (full_owed, which runs the quiet pass).
+
+_BRACKET = (datetime(2026, 12, 5, 12, 0, tzinfo=UTC), datetime(2026, 12, 5, 12, 10, tzinfo=UTC))
+
+
+async def _fileless(bus: FakeNatsClient, table: str, *, restored: bool) -> str:
+    """append a keys-unknown record of ``table`` naming no file: a restore's (``restored``) or a lost write's."""
+    log = bus.change_log(EPOCH_CHANGES_BUCKET)
+    body = epoch_change_body(table, None, keys_unknown=True, noted_between=_BRACKET, restored=restored)
+    seq = await log.append(epoch_change_key(table, None), body, msg_id=f"{table}-{restored}-{time.monotonic_ns()}")
+    state = await log.state()
+    assert state is not None
+    return f"{state.incarnation}:{seq}"
+
+
+def _restored_wait(token: str) -> FullWait:
+    """what a copy hearing the restored record at ``token`` waits for (CopyFollower's restored wait)."""
+    return FullWait(why="lost epoch log", token=token, inclusive=True, incarnation=token.rpartition(":")[0])
+
+
+def _recovered(table: str, why: str) -> float:
+    labels = {"table": table, "why": why, "outcome": "recovered"}
+    return REGISTRY.get_sample_value("delta_fold_recoveries_total", labels) or 0.0
+
+
+async def _writer_after_a_lost_log(
+    tmp_path: Path, workers: ProcessWorkers, monkeypatch: pytest.MonkeyPatch
+) -> tuple[FakeNatsClient, _L3, DeltaFolds]:
+    """the prod state: the writer started and stamped both tables' fulls, then NATS lost the log and the keeper
+    declared its restore (a new incarnation, nothing appended yet); nothing of votes or runs committed since. Every
+    whole read of L3 fails the test from here on."""
+    bus = FakeNatsClient()
+    source = EpochGenerationSource(bus)
+    await source.advance_with_change("votes", [ChangedRow(ids=["TX", "0"])])
+    await source.advance_with_change("runs", [ChangedRow(ids=["TX", "pres", "1"])])
+    l3, folds = _l3(), _folds(tmp_path, workers)
+    await folds.start(l3, source, changes=EpochGenerationReader(bus), version=12)
+    await folds.wait()
+    lost = (await _head(bus)).rpartition(":")[0]
+    _no_whole_read(monkeypatch)
+    bus.change_log(EPOCH_CHANGES_BUCKET).vanish()
+    assert await source.begin_restore(lost) is not None
+    return bus, l3, folds
+
+
+async def _ask(folds: DeltaFolds, table: str) -> None:
+    """a waiting copy's one ask (CopyFollower._ask_for_recovery), as the writer's recreate server answers it."""
+    assert await folds.full_owed(table) is False
+    await folds.wait()
+
+
+async def test_a_restored_record_after_the_writer_recovered_moves_its_full_past_it_with_no_row_read(
+    tmp_path: Path, workers: ProcessWorkers, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Flips if a restored record appended after the writer already recovered the table under the restored log leaves
+    the full below it: the copy waiting for a full at or past it (its FullWait, judged by the real short_of) then waits
+    for the next write of the table. The copy's ask runs the quiet pass, which walks the table's records past its full,
+    finds the restored one and recovers by key: nothing unfolded, so no L3 read; every part at or past the record."""
+    bus, l3, folds = await _writer_after_a_lost_log(tmp_path, workers, monkeypatch)
+    await _ask(folds, "votes")  # the new-log recovery, before the restore appended anything of votes
+    below = await _versions(tmp_path, "votes")
+    reads = Counter(l3.statements)
+    restored = await _fileless(bus, "votes", restored=True)
+    wait = _restored_wait(restored)
+    assert wait.short_of("votes", current_full_manifest(tmp_path)) is not None, f"the full is below it: {below}"
+    before = _recovered("votes", "log_lost")
+    await _ask(folds, "votes")
+    assert wait.short_of("votes", current_full_manifest(tmp_path)) is None, await _versions(tmp_path, "votes")
+    assert _recovered("votes", "log_lost") == before + 1
+    assert l3.statements == reads, "nothing unfolded: no row read from L3"
+    assert _held(tmp_path, "votes") == _sorted(_VOTES_ROWS)
+    await folds.close()
+
+
+async def test_a_restored_record_before_the_writer_recovered_is_covered_by_its_one_recovery(
+    tmp_path: Path, workers: ProcessWorkers, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Flips if the restored record landing before the writer's new-log recovery leaves a full below it, or costs a
+    second recovery: the one recovery reads the table's newest epoch, the record's, and stamps every part there."""
+    bus, l3, folds = await _writer_after_a_lost_log(tmp_path, workers, monkeypatch)
+    restored = await _fileless(bus, "votes", restored=True)
+    reads = Counter(l3.statements)
+    renewed, walked = _recovered("votes", "new_incarnation"), _recovered("votes", "log_lost")
+    await _ask(folds, "votes")
+    assert _restored_wait(restored).short_of("votes", current_full_manifest(tmp_path)) is None
+    assert (_recovered("votes", "new_incarnation"), _recovered("votes", "log_lost")) == (renewed + 1, walked)
+    assert l3.statements == reads
+    await _ask(folds, "votes")  # asked again: nothing past the full, nothing owed
+    assert _recovered("votes", "log_lost") == walked
+    await folds.close()
+
+
+async def test_a_record_naming_no_file_that_no_restore_wrote_never_moves_the_full_past_it(
+    tmp_path: Path, workers: ProcessWorkers, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Flips if a lost write's keys-unknown record (no file, not restored) moves the writer's full past it: today's
+    reading, kept (its rows may be in no delta file, so the full would claim rows it never read). Beside a restored
+    record it holds the recovery back too, and is counted (delta_fold_restored_held_total)."""
+    bus, l3, folds = await _writer_after_a_lost_log(tmp_path, workers, monkeypatch)
+    await _ask(folds, "votes")
+    held = await _versions(tmp_path, "votes")
+    recoveries = _recovered("votes", "log_lost")
+    lost_write = await _fileless(bus, "votes", restored=False)
+    await _ask(folds, "votes")
+    assert await _versions(tmp_path, "votes") == held, "never past a lost write's record"
+    guarded = REGISTRY.get_sample_value("delta_fold_restored_held_total", {"table": "votes"}) or 0.0
+    restored = await _fileless(bus, "votes", restored=True)
+    await _ask(folds, "votes")
+    assert await _versions(tmp_path, "votes") == held, f"held below {lost_write} beside {restored}"
+    assert _recovered("votes", "log_lost") == recoveries
+    # counted at each pass that finds them (the ask's, and the one ending the refold round it asked)
+    assert (REGISTRY.get_sample_value("delta_fold_restored_held_total", {"table": "votes"}) or 0.0) > guarded
+    await folds.close()
+
+
+class _AppendsBeforeRead:
+    """the writer's generation source, which appends a lost write's fileless record of ``armed`` just before the
+    recovery reads that table's generation: a record landing after the quiet pass's walk."""
+
+    def __init__(self, source: EpochGenerationSource, bus: FakeNatsClient) -> None:
+        self.source, self.bus = source, bus
+        self.armed: str | None = None
+        self.appended: str | None = None
+
+    async def current(self, table_name: str) -> str:
+        return await self.source.current(table_name)
+
+    async def advance(self, table_name: str) -> str | None:
+        return await self.source.advance(table_name)
+
+    async def current_vouched(self, table_name: str) -> str:
+        if table_name == self.armed:
+            self.armed = None
+            self.appended = await _fileless(self.bus, table_name, restored=False)
+        return await self.source.current_vouched(table_name)
+
+
+async def test_a_record_naming_no_file_landing_after_the_pass_s_walk_holds_the_recovery_back(
+    tmp_path: Path, workers: ProcessWorkers, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Flips if a restored record's recovery vouches past a lost write's fileless record appended after the quiet
+    pass walked the table and before the recovery read its generation: the recovery walks again from the pass's
+    start to that generation, and is held back (counted), the full left where it was."""
+    bus = FakeNatsClient()
+    source = EpochGenerationSource(bus)
+    generations = _AppendsBeforeRead(source, bus)
+    await source.advance_with_change("votes", [ChangedRow(ids=["TX", "0"])])
+    await source.advance_with_change("runs", [ChangedRow(ids=["TX", "pres", "1"])])
+    l3, folds = _l3(), _folds(tmp_path, workers)
+    await folds.start(l3, generations, changes=EpochGenerationReader(bus), version=12)
+    await folds.wait()
+    lost = (await _head(bus)).rpartition(":")[0]
+    _no_whole_read(monkeypatch)
+    bus.change_log(EPOCH_CHANGES_BUCKET).vanish()
+    assert await source.begin_restore(lost) is not None
+    await _ask(folds, "votes")  # the new-log recovery, before the restore appended anything of votes
+    held = await _versions(tmp_path, "votes")
+    recoveries = _recovered("votes", "log_lost")
+    guarded = REGISTRY.get_sample_value("delta_fold_restored_held_total", {"table": "votes"}) or 0.0
+    await _fileless(bus, "votes", restored=True)
+    generations.armed = "votes"
+    await _ask(folds, "votes")
+    assert generations.appended is not None, "the recovery read its generation after the pass's walk"
+    assert await _versions(tmp_path, "votes") == held, f"never past {generations.appended}"
+    assert _recovered("votes", "log_lost") == recoveries
+    assert (REGISTRY.get_sample_value("delta_fold_restored_held_total", {"table": "votes"}) or 0.0) > guarded
+    await folds.close()
+
+
+class _WalkFailsOnce:
+    """the writer's epoch log reader, whose ``fail_at``-th walk of ``table``'s records fails as an unreadable log does
+    (``GenerationUnavailableError``); every other read answered by the real reader."""
+
+    def __init__(self, reader: EpochGenerationReader, table: str, fail_at: int) -> None:
+        self.reader, self.table, self.fail_at = reader, table, fail_at
+        self.walks = 0
+
+    async def change(self, table_name: str, token: str) -> EpochChange | None:
+        return await self.reader.change(table_name, token)
+
+    async def changes_after(self, table_name: str, after: str, upto: str) -> EpochWalk:
+        if table_name == self.table:
+            self.walks += 1
+            if self.walks == self.fail_at:
+                raise GenerationUnavailableError(f"the log could not be read for {table_name!r}")
+        return await self.reader.changes_after(table_name, after, upto)
+
+    async def newest_epochs(self, tables: Sequence[str]) -> Any:
+        return await self.reader.newest_epochs(tables)
+
+
+async def _no_wait(_seconds: float) -> None:
+    """a failed recheck's wait, ended at once."""
+
+
+async def test_a_restored_record_s_recovery_whose_second_walk_fails_walks_again_on_its_retry(
+    tmp_path: Path, workers: ProcessWorkers, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Flips if a restored record's recovery whose walk after its generation read fails (the log unreadable once)
+    loses the walk's start, so its retry vouches past a lost write's fileless record that landed after the pass's walk:
+    the full would claim rows no delta file holds. The retry walks again from the pass's start and is held back."""
+    bus = FakeNatsClient()
+    source = EpochGenerationSource(bus)
+    generations = _AppendsBeforeRead(source, bus)
+    await source.advance_with_change("votes", [ChangedRow(ids=["TX", "0"])])
+    await source.advance_with_change("runs", [ChangedRow(ids=["TX", "pres", "1"])])
+    l3 = _l3()
+    folds = _folds(tmp_path, workers, retry_sleep=_no_wait)
+    changes = _WalkFailsOnce(EpochGenerationReader(bus), "votes", fail_at=0)
+    await folds.start(l3, generations, changes=changes, version=12)
+    await folds.wait()
+    lost = (await _head(bus)).rpartition(":")[0]
+    _no_whole_read(monkeypatch)
+    bus.change_log(EPOCH_CHANGES_BUCKET).vanish()
+    assert await source.begin_restore(lost) is not None
+    await _ask(folds, "votes")  # the new-log recovery, before the restore appended anything of votes
+    held = await _versions(tmp_path, "votes")
+    recoveries = _recovered("votes", "log_lost")
+    guarded = REGISTRY.get_sample_value("delta_fold_restored_held_total", {"table": "votes"}) or 0.0
+    await _fileless(bus, "votes", restored=True)
+    generations.armed = "votes"
+    # the pass's walk is the next; the recovery's walk after its generation read, the one after it, fails once
+    changes.fail_at = changes.walks + 2
+    await _ask(folds, "votes")
+
+    def _held_back() -> float:
+        return REGISTRY.get_sample_value("delta_fold_restored_held_total", {"table": "votes"}) or 0.0
+
+    await _until(lambda: _held_back() > guarded or _recovered("votes", "log_lost") > recoveries, "the retry acted")
+    await folds.wait()
+    assert generations.appended is not None, "the recovery read its generation after the pass's walk"
+    assert changes.walks >= changes.fail_at + 1, "the failed walk was retried"
+    assert _recovered("votes", "log_lost") == recoveries, "the retry vouched past the lost write's record"
+    assert _held_back() > guarded, "the retry walked again and held the recovery back"
+    assert await _versions(tmp_path, "votes") == held, f"never past {generations.appended}"
+    await folds.close()
+
+
+class _ResetBeforeRead:
+    """the writer's generation source, which (once armed) has the table reset just as a restored record's recovery
+    reads its generation: the writer's own reset (``start_fresh``) told, and the read failing, so the recovery is left
+    owed and the reset's rebuild ends it."""
+
+    def __init__(self, source: EpochGenerationSource, folds: DeltaFolds) -> None:
+        self.source, self.folds = source, folds
+        self.armed: str | None = None
+        self.reset: str | None = None
+
+    async def current(self, table_name: str) -> str:
+        return await self.source.current(table_name)
+
+    async def advance(self, table_name: str) -> str | None:
+        return await self.source.advance(table_name)
+
+    async def current_vouched(self, table_name: str) -> str:
+        if table_name == self.armed:
+            self.armed = None
+            self.reset = await self.source.advance_with_change(table_name, None, reason=RESET_REASON)
+            self.folds.start_fresh(table_name, why="reset", at=self.reset)
+            raise GenerationUnavailableError(f"no generation of {table_name!r} yet")
+        return await self.source.current_vouched(table_name)
+
+
+async def test_a_restored_record_s_recovery_ended_by_a_reset_leaves_no_walk_start_for_a_later_recovery(
+    tmp_path: Path, workers: ProcessWorkers, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Flips if a restored record's owed recovery, ended by the table's reset before it ran, leaves its walk start
+    behind: a later recovery owed for another cause (the log's retention passing the full) then walks the log from that
+    stale start, finds a record naming no file past it and is dropped, the full kept on an aged-out floor."""
+    bus, l3, folds = await _writer_after_a_lost_log(tmp_path, workers, monkeypatch)
+    generations = _ResetBeforeRead(EpochGenerationSource(bus), folds)
+    await folds.close()
+    folds = _folds(tmp_path, workers)
+    await folds.start(l3, generations, changes=EpochGenerationReader(bus), version=13)
+    generations.folds = folds
+    await folds.wait()
+    await _ask(folds, "votes")  # the new-log recovery, before the restore appended anything of votes
+    await _fileless(bus, "votes", restored=True)
+    generations.armed = "votes"
+    await _ask(folds, "votes")
+    await folds.wait()
+    assert generations.reset is not None, "the restored record's recovery read its generation as the table was reset"
+    # past the reset's full: another table's record, then a lost write's record naming no file; the log's retention
+    # then passes the first, so the epoch after the full's floor is gone (aged out) and the lost write's is held
+    await EpochGenerationSource(bus).advance_with_change("runs", [ChangedRow(ids=["TX", "pres", "2"])])
+    lost_write = await _fileless(bus, "votes", restored=False)
+    log = bus.change_log(EPOCH_CHANGES_BUCKET)
+    state = await log.state()
+    assert state is not None
+    log.age_out(state.last_seq - 1)
+    recoveries = _recovered("votes", "log_lost")
+    guarded = REGISTRY.get_sample_value("delta_fold_restored_held_total", {"table": "votes"}) or 0.0
+    await _ask(folds, "votes")
+    await folds.wait()
+    assert (REGISTRY.get_sample_value("delta_fold_restored_held_total", {"table": "votes"}) or 0.0) == guarded, (
+        f"the aged-out recovery walked from a stale restored start and was held back at {lost_write}"
+    )
+    assert _recovered("votes", "log_lost") == recoveries + 1, "the aged-out table is recovered by key"
+    await folds.close()
+
+
+async def test_many_tables_restored_at_once_each_recover_once_by_key_with_no_row_read(
+    tmp_path: Path, workers: ProcessWorkers, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Flips if a restore naming every folded table needs a copy's ask per table, reads any row from L3 when nothing
+    is unfolded, or recovers a table more than once. One ask's pass walks each table past its full (one keyed read of
+    the log each) and owes each one recovery; each lands at or past its restored record."""
+    bus, l3, folds = await _writer_after_a_lost_log(tmp_path, workers, monkeypatch)
+    await _ask(folds, "votes")
+    reads = Counter(l3.statements)
+    tokens = {name: await _fileless(bus, name, restored=True) for name in ("votes", "runs")}
+    before = {name: _recovered(name, "log_lost") for name in tokens}
+    await _ask(folds, "votes")  # one copy's ask, of one table
+    for name, token in tokens.items():
+        assert _restored_wait(token).short_of(name, current_full_manifest(tmp_path)) is None, name
+        assert _recovered(name, "log_lost") == before[name] + 1, name
+    assert l3.statements == reads, "nothing unfolded: 0 statements for every table"
+    await folds.close()
+
+
 # --- a trickle-written state's part keeps up with the log (Pace 2026-12-02, option A, fold side) ---------------------
 # A fold round folds a state only once its deltas reach half its part (decision 10), and the quiet pass moved a full
 # only when nothing of the table was written after its floor. A state written a row at a time never reached half, its
@@ -4719,17 +5317,17 @@ async def test_a_fold_keeps_every_file_of_a_full_a_copy_reads_however_many_publi
         await writer.commit(_votes("TX", range(3), votes))
     now = current_full_manifest(tmp_path)
     assert now is not None and now.name != read.name and now.previous != read.name, "the fold published past it"
-    assert (tmp_path / tx1.file).exists(), "a part of a manifest a copy reads was swept under it"
+    assert (tmp_path / tx1.whole_file).exists(), "a part of a manifest a copy reads was swept under it"
     assert (tmp_path / ".fulls" / "manifests" / read.name).exists()
     assert pins.reads >= 4, "the fold read the copies' pins once a round"
 
     pins.refuse("read_failed")
     await writer.commit(_votes("TX", range(3), 7))
-    assert (tmp_path / tx1.file).exists(), "a round whose read of the beats failed deleted a file of the fulls"
+    assert (tmp_path / tx1.whole_file).exists(), "a round whose read of the beats failed deleted a file of the fulls"
 
     pins.set({})
     pins.pinned = ()
     await writer.commit(_votes("TX", range(3), 8))
-    assert not (tmp_path / tx1.file).exists(), "the pin dropped and the next round left its part on the volume"
+    assert not (tmp_path / tx1.whole_file).exists(), "the pin dropped and the next round left its part on the volume"
     assert not (tmp_path / ".fulls" / "manifests" / read.name).exists()
     await writer.folds.close()

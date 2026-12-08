@@ -45,6 +45,7 @@ from threetears.core.ddl.row_epoch import (
     EPOCH_COLUMN,
     UntouchedScopesError,
     declared_versions,
+    epoch_wall_ms,
     next_epoch,
     restore_declaration,
     restore_floor,
@@ -135,8 +136,14 @@ async def test_a_writer_that_touches_no_scope_still_has_every_scope_its_rows_nam
     assert restore_floor(int(mark_at.timestamp() * 1000)) <= epoch
     await LogKeeper(pool, schema=_RING, log=source).run_pass()
     records = [record for record in await _restored_records(source) if record.table == _TABLE]
-    heard = sorted(tuple(row.ids) for record in records for row in record.rows)
-    assert heard == [("CA", "r0", "cCA0"), ("NV", "r0", "cNV0")], "the restore hears every scope the write wrote"
+    # the restore writes one keys-unknown record a changed table, and finds the table changed by last_epoch alone: an
+    # untouched scope leaves it no record at all
+    assert len(records) == 1, f"the restore hears the table the write changed, through last_epoch: {records}"
+    [record] = records
+    assert record.keys_unknown and record.restored and record.noted_between is not None, record
+    since, until = record.noted_between
+    written = datetime.fromtimestamp(epoch_wall_ms(epoch) / 1000, UTC)
+    assert since <= written <= until, "its bracket holds the write's stamp, so a follower pages the write's keys"
     assert l3.last_epoch == {"state:CA": epoch, "state:NV": epoch}, "every scope the rows name, at the highest stamp"
     assert l3.commits == [["rows", "touch"]], "touched in the rows' own transaction, before its COMMIT"
 

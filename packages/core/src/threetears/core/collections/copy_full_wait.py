@@ -133,6 +133,13 @@ class FullWait:
         (``CopyFollower._judge_held_states``), then this is None. Until then the wait holds every state
     :ivar reasons: every reason that joined the wait (:func:`merged_wait`), ``why`` always among them: each policy of
         the wait is read off these, never off ``why``, which is only the newest reason heard, for the status
+    :ivar reloaded: the states this wait already swapped in from a full, a group of them at a time
+        (``CopyFollower._swap_in_states``); its :attr:`scopes` then name only the states left. Empty until a group lands
+    :ivar reloaded_floor: the oldest version of the parts those states were swapped in from (a generation token); None
+        while :attr:`reloaded` is empty, or once two groups' versions cannot be compared (another incarnation): a file
+        wait then ends by its own path, never by the swap. With :attr:`reloaded`, what ends a file wait whose commit's
+        states the groups reloaded between them (a waited file's states may span several groups, and a failed group's
+        next look resumes with only the states left)
     """
 
     why: ReloadWhy
@@ -142,6 +149,8 @@ class FullWait:
     scopes: frozenset[str] | None = None
     judge: tuple[Any, ...] | None = None
     reasons: frozenset[ReloadWhy] = frozenset()
+    reloaded: frozenset[str] = frozenset()
+    reloaded_floor: str | None = None
 
     def __post_init__(self) -> None:
         """hold ``why`` among :attr:`reasons`, so a wait built or replaced with a new ``why`` keeps its policies.
@@ -303,4 +312,15 @@ def merged_wait(waiting: FullWait | None, new: FullWait, *, keep: bool) -> FullW
             # the full it waits for already holds the newer epoch: the bar is never lowered. Its why is the newest
             # heard (a lost file the writer then answered covered waits as ``file_covered``), said in the status
             return replace(waiting, why=new.why, scopes=reach, judge=judge, reasons=reasons)
-    return replace(new, scopes=reach, judge=judge, incarnation=incarnation, reasons=reasons)
+    # the groups the standing wait already swapped in stay swapped in: the table was not replaced, so their parts still
+    # hold what they held, and a file wait spanning them and the states left still ends once the last group lands. A
+    # forgetting wait (above) drops them: it ends every file wait itself
+    return replace(
+        new,
+        scopes=reach,
+        judge=judge,
+        incarnation=incarnation,
+        reasons=reasons,
+        reloaded=waiting.reloaded,
+        reloaded_floor=waiting.reloaded_floor,
+    )

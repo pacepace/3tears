@@ -24,7 +24,7 @@ record's true field values have to be resolved by MERGING listing-row data
 and detail-page data, not sourced from one exclusively -- which needs each
 detail link resolved WITHIN its own row's scope (pairing a row's listing
 fields with that SAME row's detail fields), not the flat, page-wide link
-list ``MultiDocumentDriver``'s own ``_discover_links_html`` returns. This
+list ``multi_document.discover_links`` returns. This
 driver's own row-scoped resolution is genuinely different from that
 helper's shape, not a copy of it.
 

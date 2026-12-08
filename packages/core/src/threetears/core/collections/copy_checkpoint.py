@@ -73,7 +73,7 @@ from threetears.core.declared import whole_read
 from threetears.core.operator import operator_reset
 from threetears.core import keyed
 from threetears.core.keyed import InlineDuckDB, WholeReads, run_inline
-from threetears.core.cache.duckdb import STAGE_PREFIX, StagedChange
+from threetears.core.cache.duckdb import STAGE_PREFIX, StagedChange, fetch_arrow_sized
 from threetears.core.cache.duckdb_binds import KEYS, run_joined
 from threetears.core.frozen_state import frozen, with_entries, with_entry, without_entries, without_entry
 from threetears.core.sql_fragments import quote_identifier, unnest_key_join
@@ -1427,6 +1427,8 @@ def _batches_cold_start(cursor: Any, table: str, rows: int) -> Any:
     :return: the reader
     :rtype: pyarrow.RecordBatchReader
     """
+    # batches of the part's rows (250k by default), streamed, not made one table (cache.duckdb.fetch_arrow_sized): a
+    # whole table written into parts, each batch written and dropped at once, so no batch's buffers outlive its part
     return whole_read(
         cursor.execute(f"SELECT * FROM {quote_identifier(table)}").fetch_record_batch(rows),  # noqa: S608
         kind="cold_start",
@@ -1444,6 +1446,8 @@ def _batches_schema_change(cursor: Any, table: str, rows: int) -> Any:
     :return: the reader
     :rtype: pyarrow.RecordBatchReader
     """
+    # batches of the part's rows (250k by default), streamed, not made one table (cache.duckdb.fetch_arrow_sized): a
+    # whole table written into parts, each batch written and dropped at once, so no batch's buffers outlive its part
     return whole_read(
         cursor.execute(f"SELECT * FROM {quote_identifier(table)}").fetch_record_batch(rows),  # noqa: S608
         kind="schema_change",
@@ -1461,6 +1465,8 @@ def _batches_rolling_upgrade(cursor: Any, table: str, rows: int) -> Any:
     :return: the reader
     :rtype: pyarrow.RecordBatchReader
     """
+    # batches of the part's rows (250k by default), streamed, not made one table (cache.duckdb.fetch_arrow_sized): a
+    # whole table written into parts, each batch written and dropped at once, so no batch's buffers outlive its part
     return whole_read(
         cursor.execute(f"SELECT * FROM {quote_identifier(table)}").fetch_record_batch(rows),  # noqa: S608
         kind="rolling_upgrade",
@@ -1602,6 +1608,8 @@ def _scope_batches(cursor: Any, table: str, column: KeyColumn, cast: str, value:
     if value != "None" or cast == "text":
         values.append(value)  # "None" is a value of a text column only
     pk_unnest, pk_join = unnest_key_join([column], [cast], null_safe=True)
+    # batches of the part's rows, streamed, not made one table (cache.duckdb.fetch_arrow_sized): the scope goes into
+    # its parts, each batch written and dropped at once, so no batch's buffers outlive its part
     return cursor.execute(
         f"SELECT t.* FROM {quote_identifier(table)} AS t JOIN (SELECT {pk_unnest}) AS k ON {pk_join}",  # noqa: S608
         [values],
@@ -1645,7 +1653,9 @@ def _patched_part(cursor: Any, table: FollowedTable, old: Any, keys: Any) -> Any
         cursor,
         f"SELECT t.* FROM {quote_identifier(table.name)} AS t WHERE ({named}) IN (SELECT {cast} FROM ({KEYS}))",  # noqa: S608
         [keys.column(column) for column in table.key],
-        lambda result: result.fetch_arrow_table(),
+        # right-sized, never DuckDB's one million-row batch: the touched keys' rows are few, and the part is built
+        # from them (cache.duckdb.fetch_arrow_sized)
+        fetch_arrow_sized,
     )
     if old is None:
         return fresh
@@ -1749,10 +1759,12 @@ def _patched_parts(connection: Any, args: Sequence[Any]) -> Any:
     :raises ValueError: when the old part holds other than the rows its manifest says
     """
     table, expected, object_name = args
-    keys = connection.table(_PATCH_KEYS).to_arrow_table()
+    # each read right-sized, never DuckDB's one million-row batch: a few keys and one row of bytes
+    # (cache.duckdb.fetch_arrow_sized)
+    keys = fetch_arrow_sized(connection.table(_PATCH_KEYS))
     old = None
     if expected >= 0:
-        old = _decode_part(connection.table(_PATCH_OLD).to_arrow_table().column("data")[0].as_py())
+        old = _decode_part(fetch_arrow_sized(connection.table(_PATCH_OLD)).column("data")[0].as_py())
         if old.num_rows != expected:
             raise ValueError(f"part {object_name} holds {old.num_rows} rows, its manifest says {expected}")
     return _encoded(iter([(None, _patched_part(connection, table, old, keys))]))

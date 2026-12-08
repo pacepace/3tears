@@ -13,7 +13,7 @@ last_validated: 2026-10-24
 
 ## Goals
 
-**Response taken:** Proceed, citing it. The owner said "Fable's review is great. I agree with it all" (relayed
+**Response taken:** Proceed, citing it. The owner agreed with the whole of Fable's review (relayed
 2026-10-24), and gave scope and limits in the same message (quoted under Constraints). Two more rulings arrived while
 this plan was drafted, also 2026-10-24: reporter label form (chunk 00), and caveats stated once (rule 4b).
 
@@ -32,18 +32,16 @@ make sense for that campaign.
 - Every number on the page has one owner and one spelling. A sentence points at the number. It does not restate it.
 - Names are declared, never derived. The fallback is the full label or expression.
 
-**Constraints (owner, verbatim, relayed).**
-- "we can't templatize the memo at a detailed level; other memos will be about wildly different topics. To the
-  extent there's a template or fixed requirements it needs to be at a very high level of abstraction that can adapt
-  to wildly different subject matters and eval shapes."
-- Use "one or more subagents to address fable's issues, focusing on generalizability and not optimizing for this one
-  report at all."
+**Constraints (the owner's, relayed).**
+- The memo cannot be templated at a detailed level: other memos will cover very different topics. Any template or
+  fixed requirement sits at a high level of abstraction that adapts to different subject matters and eval shapes.
+- One or more subagents address Fable's issues, focusing on generalizability and not optimizing for this one report.
 - Aggregates such as "production spend" can be produced, with stated assumptions about how scenarios are weighted:
-  equal weight for now ("in the future we might measure weighting from logs"). "That also unblocks charts for
-  aggregate values, like cost/quality frontier."
-- 2026-10-24: "Any date concerns should be flagged as a caveat to the whole report, not repeated over and over to add
-  'but what if we're cheating ourselves' uncertainty each individual finding." Also: "Recommended: September (high
-  confidence)" passes on confidence. A post-hoc declaration does not by itself lower a recommendation's confidence.
+  equal weight for now (weighting may later be measured from logs). That also unblocks charts for aggregate values,
+  such as a cost/quality frontier.
+- 2026-10-24: a date concern is flagged once, as a caveat to the whole report, never repeated on each finding as
+  added uncertainty. A recommendation such as "Recommended: September (high confidence)" passes on confidence. A
+  post-hoc declaration does not by itself lower a recommendation's confidence.
 - 2026-10-24, reporter labels: a label's form matches its dimension's scale. The owner rejected a 5-to-2 mapping
   and rejected moving the dimensions to ordinal.
 - Standing rulings that bind:
@@ -182,7 +180,7 @@ decision line below, prefixed `B:`.
   mean at or below the margin), the gain mark on its trials (exact at 100%) | the drop is read on shares; trials
   and shares part where cases ran uneven trials (Critic R-1)]
 
-- 03: the first screen runs title, question (`answer`), summary, recommendation and its whys (`answer`, a choice's `behind_on` why included), warnings then report caveats (`warnings`); the call stays `header`, worded "over code's readings" so it holds wherever 04's scorecard sits. Settled by: R1 and the owner's "title, question, answer, warnings".
+- 03: the first screen runs title, question (`answer`), summary, recommendation and its whys (`answer`, a choice's `behind_on` why included), warnings then report caveats (`warnings`); the call stays `header`, worded "over code's readings" so it holds wherever 04's scorecard sits. Settled by: R1 and the owner's order: title, question, answer, warnings.
 - 03: warnings are one line per arm per kind, led by the consequence ("Adopting <arm> overrides the <m>-point floor(s) it breaks on <where>"; a measurement's bar "falls short of"), naming aspects but never the rate, check or interval, which the tables print once. Settled by: R1, R3, R5 (no expression above the fold).
 - 03: the plan's "S2 has no warnings section" is false for S2 as built (alpha misses both bars); the test holds it on S4, which nothing warns on. Settled by: the shapes.
 - 03: the first-screen rule holds on every page (main-session ruling on Critic R-17, 2026-10-24): an aspect's own page opens on its title, its floor line under its verdict in the campaign's consequence wording (`warnings.floor_line`), no interval, no `role="alert"`; `decision.floor_warning` is removed. The earlier line here, keeping the aspect page's layout because "item 1 names the campaign builder", was wrong: Chunk 03 owns `_floor_warning_blocks` and its deliverable drops the above-title placement. Settled by: R1, the ruling.

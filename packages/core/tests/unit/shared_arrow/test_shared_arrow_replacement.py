@@ -14,8 +14,9 @@ import asyncio
 import multiprocessing
 import os
 import signal
+import subprocess
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Collection
 from pathlib import Path
 
 import pytest
@@ -231,3 +232,170 @@ class TestCloseDuringAReplacement:
         assert _gone(past) and _gone(starting)
         with pytest.raises(RuntimeError, match="closed"):
             await pool.run(jobs.process_id, read=False)
+
+
+#: how long a broken generation's survivor may take to be reaped, and close() to return, seconds. The hang this
+#: guards is for ever (a waiting shutdown that never returns), so the bound is generous: it is no speed budget
+_REAPED = 15.0
+
+#: kills of each worker's slot in turn: the hang needs the killed worker to be the one holding the call queue's read
+#: lock (about one kill in two on the old code), so several rounds hit it whichever slot holds it
+_ROUNDS = 5
+
+#: how long the fork server stays stopped once the replacement began, seconds: time for the old generation's executor
+#: to take the reaping's shutdown before it can hear the death. Only the old code's failure leans on it; the reaping
+#: ends on the fixed code however long it is
+_UNHEARD = 0.5
+
+
+def _stopped(pid: int) -> bool:
+    """whether process ``pid`` is stopped (``SIGSTOP``): Linux's ``/proc/<pid>/stat``, else ``ps``."""
+    stat = Path(f"/proc/{pid}/stat")
+    if stat.exists():
+        # the state follows the command's closing parenthesis (the command may hold spaces or parentheses itself)
+        return stat.read_text().rpartition(")")[2].split()[0] == "T"
+    state = subprocess.run(["ps", "-o", "stat=", "-p", str(pid)], capture_output=True, text=True, check=False).stdout
+    return state.strip().startswith("T")
+
+
+class TestADeadWorkersGenerationIsReapedWhole:
+    @pytest.mark.parametrize("victim", [0, 1], ids=["first-worker", "second-worker"])
+    async def test_an_idle_workers_death_heard_first_by_its_lifeline_ends_its_survivor(
+        self, store: SharedArrowStore, signals: Path, victim: int
+    ) -> None:
+        """Flips if the reaping of a generation one of whose idle workers died shuts it down politely: an idle
+        worker waits for a job holding the executor's call queue's read lock, and when the killed one held it the
+        survivor never reads its shutdown sentinel. The executor terminates the survivors itself only when it hears
+        the death before the shutdown; the lifeline is heard first when the fork server, which tells the executor of
+        a death, is slow (here: stopped). Then the waiting shutdown, and close() that joins every reaper, never
+        return, and the old survivor lives on. 8 of 10 such shutdowns hung in a stdlib-only script (2026-12-04)."""
+        before = {child.pid for child in multiprocessing.active_children()}
+        pool = _pool(store, signals, workers=2)
+        seen: frozenset[int] = frozenset()
+        hung: list[int] = []
+        try:
+            for round_ in range(_ROUNDS):
+                ran = await asyncio.gather(*(pool.run(jobs.process_and_parent, read=False) for _ in range(2)))
+                server = ran[0].value[1]
+                await _until(lambda: len(_started(signals)) == len(seen) + 2, "a generation's two workers started")
+                await _until(lambda: not pool.replacing, "the generation current")
+                generation = sorted(_started(signals) - seen)
+                seen = _started(signals)
+                os.kill(server, signal.SIGSTOP)
+                try:
+                    await _until(lambda: _stopped(server), "the fork server stopped")
+                    os.kill(generation[victim], signal.SIGKILL)
+                    await _until(lambda: pool.replaced == round_ + 1, "the death heard, the replacement begun")
+                    await asyncio.sleep(_UNHEARD)
+                finally:
+                    os.kill(server, signal.SIGCONT)
+                try:
+                    await _until(lambda: all(_gone(pid) for pid in generation), "the old generation reaped", _REAPED)
+                except AssertionError:
+                    hung.append(generation[1 - victim])
+                    # free the stuck reaper, so the rounds after and close() run on
+                    for pid in generation:
+                        if not _gone(pid):
+                            os.kill(pid, signal.SIGKILL)
+            assert hung == [], f"{len(hung)} of {_ROUNDS} dead workers' survivors outlived their reaping: {hung}"
+            await asyncio.wait_for(pool.close(), _REAPED)
+            left = {child.pid for child in multiprocessing.active_children()} - before
+            assert left == set(), "close() left a worker of the pool running"
+            assert all(_gone(pid) for pid in seen), "a worker of some generation outlived close()"
+        finally:
+            for pid in _started(signals):
+                if not _gone(pid):
+                    os.kill(pid, signal.SIGKILL)
+            await asyncio.wait_for(pool.close(), _REAPED)
+
+
+#: closes per worker slot, each of a fresh generation: the hang needs the killed worker to be the one holding the call
+#: queue's read lock, about one kill in two, so 5 rounds of each slot hit it whichever slot holds it
+_CLOSES = 5
+
+
+def _kill_left(pids: Collection[int]) -> None:
+    """kill (``SIGKILL``) and resume (``SIGCONT``, for a stopped one) every process of ``pids`` still running."""
+    for pid in pids:
+        if not _gone(pid):
+            os.kill(pid, signal.SIGKILL)
+            os.kill(pid, signal.SIGCONT)
+
+
+class TestADeathDuringCloseIsADeath:
+    @pytest.mark.parametrize("victim", [0, 1], ids=["first-worker", "second-worker"])
+    async def test_close_right_after_an_idle_workers_death_returns_and_leaves_no_worker(
+        self, tmp_path: Path, signals: Path, victim: int
+    ) -> None:
+        """Flips if a worker's end with no goodbye, heard once close() began, is taken for an exit as asked: the
+        close's polite shutdown then joins the survivor, which never reads its stop sentinel when the dead worker held
+        the call queue's read lock, and close() never returns. 3 of 10 such closes hung in a script (2026-12-04).
+
+        The order is forced: the generation's workers and the fork server (which tells the executor of a death) are
+        stopped while close() begins and its shutdown sends the stop sentinels, so the lifeline's end is heard with
+        the pool closing and the executor already joining. Only the old code's failure leans on the pause; the fixed
+        close returns however long it is."""
+        before = {child.pid for child in multiprocessing.active_children()}
+        seen: frozenset[int] = frozenset()
+        hung: list[int] = []
+        try:
+            for round_ in range(_CLOSES):
+                store = SharedArrowStore(tmp_path / f"shm-{round_}", max_bytes=16 << 20)
+                pool = _pool(store, signals, workers=2)
+                ran = await asyncio.gather(*(pool.run(jobs.process_and_parent, read=False) for _ in range(2)))
+                server = ran[0].value[1]
+                await _until(lambda: len(_started(signals)) == len(seen) + 2, "a generation's two workers started")
+                generation = sorted(_started(signals) - seen)
+                seen = _started(signals)
+                held = [server, *generation]
+                for pid in held:
+                    os.kill(pid, signal.SIGSTOP)
+                try:
+                    await _until(lambda: all(_stopped(pid) for pid in held), "the workers and the fork server stopped")
+                    closing = asyncio.ensure_future(pool.close())
+                    await asyncio.sleep(_UNHEARD)
+                    os.kill(generation[victim], signal.SIGKILL)
+                finally:
+                    for pid in held:
+                        if not _gone(pid):
+                            os.kill(pid, signal.SIGCONT)
+                try:
+                    await asyncio.wait_for(asyncio.shield(closing), _REAPED)
+                except TimeoutError:
+                    hung.append(generation[1 - victim])
+                    # free the stuck close, so the rounds after run on
+                    _kill_left(generation)
+                    await asyncio.wait_for(closing, _REAPED)
+                assert all(_gone(pid) for pid in generation), "a worker outlived close()"
+            assert hung == [], f"{len(hung)} of {_CLOSES} closes right after a worker's death hung: {hung}"
+            left = {child.pid for child in multiprocessing.active_children()} - before
+            assert left == set(), "close() left a process of the pool running"
+        finally:
+            _kill_left(_started(signals))
+
+
+class TestAHealthyCloseIsPolite:
+    async def test_every_worker_of_a_healthy_generation_exits_by_itself(
+        self, tmp_path: Path, signals: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Flips if close() kills a healthy generation's workers: each worker says goodbye on its lifeline as it
+        exits as asked, and an end with no goodbye is taken for a death, whose generation is killed. A worker that
+        exits as asked may be finishing its exit; killing it is for a broken generation only."""
+        killed: list[object] = []
+        monkeypatch.setattr("threetears.core.shared_arrow.kill_live_workers", killed.append)
+        seen: frozenset[int] = frozenset()
+        try:
+            for round_ in range(_CLOSES):
+                store = SharedArrowStore(tmp_path / f"shm-{round_}", max_bytes=16 << 20)
+                pool = _pool(store, signals, workers=2)
+                await asyncio.gather(*(pool.run(jobs.process_id, read=False) for _ in range(4)))
+                await _until(lambda: len(_started(signals)) == len(seen) + 2, "a generation's two workers started")
+                generation = _started(signals) - seen
+                seen = _started(signals)
+
+                await asyncio.wait_for(pool.close(), _REAPED)
+
+                assert all(_gone(pid) for pid in generation), "a worker outlived close()"
+            assert killed == [], f"{len(killed)} of {_CLOSES} healthy closes killed their workers"
+        finally:
+            _kill_left(_started(signals))

@@ -2,9 +2,9 @@
 size: never the whole table at once.
 
 Why (reports pod restart, a prod P1, 2026-12-01/02): a start loaded every table of the full whole before it served
-(lsf_projections 9,040,089 rows). The owner's design (Pace): "It means we load the newest first and work back / that is
-all", "we can't do a full load", "we loaded in segments based on size not on states"; serving early is fine "as long as
-the state data isn't partial"; stale is OK, missing is a P0.
+(lsf_projections 9,040,089 rows). The owner's design (Pace): load the newest first and work back, never a full load,
+in segments by size rather than by state; serving early is fine provided no state's data is partial; stale is OK,
+missing is a P0.
 
 The world: two per-run tables (``FollowedTable.runs``) and one with no run column, three states, a part a state on the
 volume. A run's number does not order runs by time (its ``data_time`` does). ``lsf``: two offices' runs a state, office
@@ -578,7 +578,7 @@ def _swept_one_state(volume: Path) -> tuple[str, list[str]]:
     for file in swept.own_files():
         (volume / file).unlink()
     left = [file for part in old.parts if part is not swept for file in part.own_files()]
-    return swept.file, left
+    return swept.whole_file, left
 
 
 async def test_a_back_fill_meeting_a_volume_error_on_a_part_s_lookup_keeps_its_plan_and_replans_nothing(

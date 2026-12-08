@@ -281,6 +281,68 @@ class OlderThan:
         return (0, group) if len(group) >= 2 else None
 
 
+def _newest_runs(runs: pa.Table) -> pa.Table:
+    """each state's newest run of ``runs`` (``state``, ``run_id``): ``state``, ``newest``."""
+    newest = runs.group_by("state").aggregate([("run_id", "max")])
+    return pa.table({"state": newest["state"], "newest": newest["run_id_max"]})
+
+
+def _older_than_newest(rows: pa.Table, newest: pa.Table) -> pa.Table:
+    """``rows``' rows of a run older than their state's newest (``newest``): their key."""
+    joined = rows.select(["state", "run_id", "candidate_id"]).join(newest, "state", join_type="inner")
+    return joined.filter(pc.less(joined["run_id"], joined["newest"])).select(["state", "run_id", "candidate_id"])
+
+
+@dataclass(frozen=True, slots=True)
+class KeepsNewestRun:
+    """a retention keeping each state's newest run of ``by_run`` alone: after each change every held row of an older
+    run is let go (a backfill's older runs, written then let go at once)."""
+
+    def derive(self, applied: AppliedTables) -> DerivedPages:
+        """the touched states' rows of a run older than their newest, let go.
+
+        :param applied: what the change did, the version with it applied
+        :ptype applied: AppliedTables
+        :return: the let-go rows
+        :rtype: DerivedPages
+        """
+        held = applied.table("by_run", scopes=applied.touched)
+        gone = _older_than_newest(held, _newest_runs(held))
+        return DerivedPages(let_go=[LetGoRows("by_run", gone)] if gone.num_rows else [])
+
+
+@dataclass(frozen=True, slots=True)
+class LeavesOutOlderRuns:
+    """:class:`KeepsNewestRun`, naming before the write the change's own rows it would let go at once
+    (``LeaveOutHooks``): a run older than its state's newest, held or written."""
+
+    def derive(self, applied: AppliedTables) -> DerivedPages:
+        """as :class:`KeepsNewestRun`.
+
+        :param applied: what the change did, the version with it applied
+        :ptype applied: AppliedTables
+        :return: the let-go rows
+        :rtype: DerivedPages
+        """
+        return KeepsNewestRun().derive(applied)
+
+    def leave_out(self, change: AppliedTables) -> Sequence[LetGoRows]:
+        """the change's rows of a run older than their state's newest, held before it or written by it.
+
+        :param change: the change, and the version before it
+        :ptype change: AppliedTables
+        :return: the rows left out, by key
+        :rtype: Sequence[LetGoRows]
+        """
+        rows = change.rows.get("by_run")
+        if rows is None or not rows.num_rows:
+            return []
+        held = change.table("by_run", scopes=change.touched).select(["state", "run_id"])
+        newest = _newest_runs(pa.concat_tables([held, rows.select(["state", "run_id"]).cast(held.schema)]))
+        out = _older_than_newest(rows, newest)
+        return [LetGoRows("by_run", out)] if out.num_rows else []
+
+
 @dataclass(frozen=True, slots=True)
 class WaitThenBulk:
     """holds each change in the apply worker until a file exists (:class:`WaitFor`), then derives ``rows`` rows of

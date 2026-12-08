@@ -61,7 +61,7 @@ WholeReadKind = Literal[
     # backstop recording a lost window's whole change again; each counted (collection_whole_reloads_total), said at
     # WARNING, and a replay fails on any
     "recovery",
-    # (Pace 2026-12-02, "declare it": the empty-table probe is declared a probe, its proof the live plan test on
+    # (Pace 2026-12-02: the empty-table probe is declared a probe, its proof the live plan test on
     # PostgreSQL and YugabyteDB) a statement asking at most one row (``LIMIT 1``) that steps past gone or superseded
     # rows to the first live one, so no key it pins bounds it: its bound is the live plan test its proof names
     # (under tests/integration/). One declaration in the codebase (tests/enforcement/test_one_probe_declaration.py)

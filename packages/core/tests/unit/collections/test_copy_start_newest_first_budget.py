@@ -1,6 +1,6 @@
 """A copy that starts from the volume newest first, at election-night size, lets readers in, back fills every older run
-and is current with the night's delta files within 2 minutes: the WHOLE start (Pace, 2026-12-01: "2m is good"; the
-newest-first start of 2026-12-02 must still meet it, back fill included).
+and is current with the night's delta files within 2 minutes: the WHOLE start (Pace, 2026-12-01: two minutes is
+the bar; the newest-first start of 2026-12-02 must still meet it, back fill included).
 
 The world is :mod:`test_copy_start_budget`'s (51 states; ``lsf_projections`` 9,000,000 rows in the full, 60 runs a
 state; ``results`` 4,400,000 rows; 6.7M delta rows in 2,295 files), with ``lsf_projections`` declared per run
@@ -20,7 +20,7 @@ import logging
 import resource
 import sys
 import time
-from collections.abc import Callable, Iterator
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
@@ -88,16 +88,6 @@ _TABLES = (
 )
 #: a run's time after the one before it
 _RUN_MICROS = 60_000_000
-
-
-@pytest.fixture(autouse=True)
-def _files_open() -> Iterator[None]:
-    """as the budget test's: a night's parts are thousands of files, which a query worker maps at once."""
-    soft, hard = resource.getrlimit(resource.RLIMIT_NOFILE)
-    want = hard if hard != resource.RLIM_INFINITY else max(soft, 65_536)
-    resource.setrlimit(resource.RLIMIT_NOFILE, (want, hard))
-    yield
-    resource.setrlimit(resource.RLIMIT_NOFILE, (soft, hard))
 
 
 @pytest.fixture

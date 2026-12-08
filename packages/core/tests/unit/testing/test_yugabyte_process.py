@@ -23,6 +23,7 @@ from pathlib import Path
 import pytest
 
 from threetears.core.testing import fixtures, services
+from threetears.core.testing.fixtures import PGVECTOR_IMAGE
 
 
 def _flags(argv: list[str]) -> dict[str, str]:
@@ -176,7 +177,7 @@ def test_db_container_starts_the_engine_the_run_names(
     monkeypatch.setattr(fixtures, "running_postgres", lambda image: start("postgres"))
     monkeypatch.setattr(fixtures, "running_yugabyte", lambda: start("yugabyte"))
     monkeypatch.setattr(fixtures, "check_engine", checked.append)
-    gen = fixtures.db_container.__wrapped__("pgvector/pgvector:pg16")  # type: ignore[attr-defined]
+    gen = fixtures.db_container.__wrapped__(PGVECTOR_IMAGE)  # type: ignore[attr-defined]
     yielded = next(gen)
     assert calls == ([] if started is None else [started])
     assert yielded == (url if started is None else f"postgresql://{started}")

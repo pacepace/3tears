@@ -144,11 +144,13 @@ from threetears.nats.credential_renewal import (
     unsafe_renewal_reason,
 )
 from threetears.nats.errors import (
+    ChangeLogUpdateRefusedError,
     KvBucketNotFoundError,
     KvConfigMismatch,
     KvError,
     KvFullError,
     KvReadRefusedError,
+    KvRollupRefusedError,
     KvStoreExhaustedError,
     KvValueTooLargeError,
     LockLossReason,
@@ -644,11 +646,13 @@ __all__ = [
     "RawMessageCallback",
     "StreamTransport",
     # errors
+    "ChangeLogUpdateRefusedError",
     "KvBucketNotFoundError",
     "KvConfigMismatch",
     "KvError",
     "KvFullError",
     "KvReadRefusedError",
+    "KvRollupRefusedError",
     "KvStoreExhaustedError",
     "KvValueTooLargeError",
     "NamespaceNotConfiguredError",

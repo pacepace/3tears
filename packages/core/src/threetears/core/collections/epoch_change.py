@@ -110,6 +110,18 @@ every reader, this one included, reads the record as before (a copy of an opted-
 other follower drops the prefixes); ``docs/design-pod-delta-files.md`` decision 56 says what the reading half needs. A
 field of its own, never a new ``reason``, so a reader built before it ignores it. Named only on a whole-table record of prefixes with no file and no reason; one
 that does not read whole (not a count a prefix) is read as none, today's reading.
+
+**A restored log's record says so** (stored and read as ``restored``, :attr:`EpochChange.restored`). After NATS loses
+the change log, the log keeper puts it back with ONE keys-unknown record a table changed, its ``noted_between``
+bracketing everything written since the restore's floor (:mod:`~threetears.core.collections.table_restore`). In form
+it is a lost write's record too (:mod:`~threetears.core.collections.lost_writes` records a window keys unknown with the
+same kind of bracket), and nothing else on it says which it is. A follower pages a lost write's bracket, as before; a
+restored one's it never pages (on every pod, that is bracket-sized L3 work for one fault): a plain cache drops the
+table and reads its rows by key when next asked, a copy of a table that opts in to delta files takes the writer's full
+at or past the record (``CollectionRegistry.catch_up_generation``). A field of its own, never a new ``reason``, so a
+reader built before it ignores it (the body reader ignores keys it does not know) and pages the bracket as it always
+did: slow, never wrong. Named only on a keys-unknown record with a bracket and no file and no scopes; one stored on any
+other form is read as not restored, today's reading.
 """
 
 from __future__ import annotations
@@ -127,10 +139,14 @@ from dataclasses import dataclass
 
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, model_validator
 
-from threetears.core.backends.broker_generation import cleanup_delete_floor
+from threetears.core.backends.broker_generation import BrokerGenerationSource, cleanup_delete_floor
 from threetears.core.backends.protocol import LoadOutcome
 from threetears.core.cache.base import stored_instant
-from threetears.core.exceptions import GenerationNotCommittedError, GenerationUnavailableError
+from threetears.core.exceptions import (
+    CommittedEpochHeldError,
+    GenerationNotCommittedError,
+    GenerationUnavailableError,
+)
 from threetears.core.utils.write_ledger import process_write_ledger
 
 if TYPE_CHECKING:
@@ -150,7 +166,6 @@ __all__ = [
     "EpochQuiet",
     "EpochWalk",
     "epoch_change_body",
-    "keyed_record_form",
     "read_epoch_change_body",
     "read_logged_epoch_change",
     "recordable_scopes",
@@ -164,6 +179,8 @@ __all__ = [
     "advance_recording",
     "records_changes",
     "changed_row_runs",
+    "changed_prefix_runs",
+    "PrefixRun",
     "check_change_form",
     "check_delta_file",
     "check_whole_reach",
@@ -194,6 +211,14 @@ class WholeReach:
 #: how long a change record is kept, wherever it is kept: long enough for a partitioned pod to catch
 #: up from it. A record gone is a pod behind, never a drop.
 EPOCH_CHANGE_MAX_AGE: Final = timedelta(hours=24)
+
+#: the table the log keeper's anchors name (``log_keeper``): a keys-unknown record on ``_all.<this>.e``, written when
+#: the keeper declares or restores the log and again every quiet-pass interval. No table, collection or follower has
+#: this name and no reset ever names it, so a reset's rollup (``Nats-Rollup: sub``, its own subject only) never removes
+#: an anchor, and the log's first sequence moves only by age, so no follower is judged ``aged_out`` by a rollup. The
+#: readers that hear every record skip it: the keeper's scrub, and a change-log load gate
+#: (``quiet_cleanup._ChangeLogFeed``)
+LOG_ANCHOR_TABLE: Final = "threetears_log_anchor"
 
 #: how many quiet passes run per retention window of the change log: a follower's (``threetears.epoch.generation_tick``)
 #: and the writer's fold's (``delta_fold``, a quiet table's full moved to the log's head). A quiet table's position is
@@ -371,6 +396,9 @@ class EpochChange(BaseModel):
         other write, ``broker_generation.cleanup_mix_refusal``), and a gate fed by the change log
         (``LoadGate.from_change_log``) does not hear it as a load. ``None`` for every other write, and from
         a writer built before the field
+    :ivar restored: the record is a restored change log's (module docstring): keys unknown, its bracket everything the
+        table had written since the restore's floor, never paged by a follower. False on every other record, and from
+        a keeper built before the field
     """
 
     table: str
@@ -391,6 +419,7 @@ class EpochChange(BaseModel):
     s_min: int | None = None
     cleanup_floor: int | None = None
     run_deleted_at: list[int] | None = None
+    restored: bool = False
 
     @property
     def load_outcome(self) -> LoadOutcome | None:
@@ -435,7 +464,41 @@ class EpochChange(BaseModel):
         _check_s_min(self.s_min)
         _check_cleanup_floor(self.cleanup_floor)
         _check_run_deleted_at(self.run_deleted_at, self.prefixes, self.reason, self.delta_file)
+        if self.restored and not _restored_form(
+            keys_unknown=self.keys_unknown,
+            noted_between=self.noted_between,
+            delta_file=self.delta_file,
+            scopes=self.scopes,
+        ):
+            raise ValueError(_RESTORED_FORM)
         return self
+
+
+#: why a record naming itself restored is refused: the one form a restore writes (module docstring)
+_RESTORED_FORM: Final = "a restored record is keys unknown with a notes bracket, and names no file and no scopes"
+
+
+def _restored_form(
+    *,
+    keys_unknown: bool,
+    noted_between: tuple[datetime, datetime] | None,
+    delta_file: str | None,
+    scopes: Sequence[str] | None,
+) -> bool:
+    """whether a record has the one form a restore writes: keys unknown with a bracket, no file, no scopes.
+
+    :param keys_unknown: whether the record is keys unknown
+    :ptype keys_unknown: bool
+    :param noted_between: its bracket, or None
+    :ptype noted_between: tuple[datetime, datetime] | None
+    :param delta_file: its file (confirmed or not), or None
+    :ptype delta_file: str | None
+    :param scopes: its scopes, or None
+    :ptype scopes: Sequence[str] | None
+    :return: whether it has
+    :rtype: bool
+    """
+    return keys_unknown and noted_between is not None and delta_file is None and scopes is None
 
 
 def _check_s_min(s_min: int | None) -> None:
@@ -1069,8 +1132,9 @@ async def advance_recording(
     .lost_advance`) before the failure is raised: the process's backstop makes it again until it lands, and the ledger's
     watermark, which the backstop publishes, is held at its start meanwhile, so a writer that dies first is announced
     by recovery (:class:`~threetears.core.collections.lost_writes.WriteBackstop`). Not handed over: a commit that did
-    not land (:class:`~threetears.core.exceptions.GenerationNotCommittedError`), and a change refused before anything
-    was advanced (``ValueError``).
+    not land (:class:`~threetears.core.exceptions.GenerationNotCommittedError`), a change refused before anything
+    was advanced (``ValueError``), and any failure on a pod's :class:`~threetears.core.backends.broker_generation
+    .BrokerGenerationSource`: the pod makes no advance, so it has none to make again (below).
 
     :param source: the registry's generation source
     :ptype source: GenerationSource
@@ -1126,7 +1190,13 @@ async def advance_recording(
     :ptype run_deleted_at: Sequence[int] | None
     :return: the token the advance wrote, as :meth:`GenerationSource.advance`
     :rtype: str | None
-    :raises GenerationUnavailableError: when the advance, or the record of its change, failed
+    :raises CommittedEpochHeldError: when the advance, or the record of its change, failed with a
+        :class:`~threetears.core.exceptions.GenerationUnavailableError` and was handed to the process's ledger, on a
+        source that makes the advance itself; it carries the ledger's entry, and ``__cause__`` the failure. On a pod's
+        broker source, when the broker reported the write committed and its advance failed: the hub's ledger holds it,
+        and ``entry`` is ``None``
+    :raises GenerationUnavailableError: when the advance, or the record of its change, failed and was not handed
+        over (``repair=False``, or a commit that did not land), or a pod's broker source named no token for the table
     :raises ValueError: when ``keys_unknown`` is set with rows, before anything is advanced
     """
     check_change_form(rows, keys_unknown=keys_unknown)
@@ -1146,7 +1216,12 @@ async def advance_recording(
     # read here, in the writer's context: a retry from the ledger runs outside it and names the same floor
     cleaning = cleanup_floor if cleanup_floor is not None else cleanup_delete_floor()
     _check_cleanup_floor(cleaning)
-    if not repair:
+    # a pod's source makes no advance: it hands out the token the broker's hub wrote, read from the reply in the
+    # writer's own context. Its failure is the hub's report (the hub's own ledger holds that advance and lands it) or
+    # that no token is here for the table; a retry from the pod's ledger runs outside the writer's context, finds no
+    # reply there and fails the same way for ever, and a pod runs no backstop (WriteBackstop needs a direct L3 pool),
+    # so the entry was never even retried: held, logged and counted per failed write, for the life of the pod
+    if not repair or isinstance(source, BrokerGenerationSource):
         return await _advance_recording_once(
             source,
             table_name,
@@ -1195,7 +1270,16 @@ async def advance_recording(
         # nothing committed, or a change refused before anything was advanced: nothing to make again
         raise
     except (Exception, asyncio.CancelledError) as exc:
-        process_write_ledger().lost_advance(table_name, again, error=f"{type(exc).__name__}: {exc}")
+        held = process_write_ledger().lost_advance(table_name, again, error=f"{type(exc).__name__}: {exc}")
+        if isinstance(exc, GenerationUnavailableError):
+            # the write committed and this advance is now the ledger's: said by the type and carried, so the caller
+            # need not guess from the ledger, where an older entry of the table says nothing about this write. Any
+            # other failure (a cancel, a transport error) goes on as it is, for the handlers written for it
+            raise CommittedEpochHeldError(
+                f"{exc} (the write committed; its epoch advance of {table_name!r} is held for retry)",
+                table=table_name,
+                entry=held,
+            ) from exc
         raise
 
 
@@ -1351,6 +1435,78 @@ def changed_row_runs(table_name: str, rows: Sequence[ChangedRow]) -> list[list[C
     return runs
 
 
+@dataclass(frozen=True, slots=True)
+class PrefixRun:
+    """one record's share of a whole-table change's key prefixes (:func:`changed_prefix_runs`).
+
+    :ivar prefixes: its prefixes, in the change's order
+    :ivar deleted_at: each prefix's delete epoch (:attr:`EpochChange.run_deleted_at`), in the same order; empty when the
+        change names none
+    :ivar size: the bytes its prefixes and delete epochs take in the record, at most (escaped as JSON; a prefix named
+        alone counted twice, since the record names it also as the older ``partition``), the record's own fields aside
+    """
+
+    prefixes: tuple[Mapping[str, str], ...]
+    deleted_at: tuple[int, ...]
+    size: int
+
+
+def changed_prefix_runs(
+    table_name: str, prefixes: Sequence[Mapping[str, str]], deleted_at: Sequence[int] = ()
+) -> list[PrefixRun]:
+    """split a whole-table change's key prefixes into consecutive runs whose records each fit the record bound.
+
+    The prefixes' counterpart of :func:`changed_row_runs`: a change naming more prefixes than one record holds is
+    recorded as one whole-table record per run, in order, each naming its own prefixes (and their delete epochs), so a
+    follower drops exactly every prefix; nothing becomes a plain whole-table change for its size. Why (2026-12-05): a
+    restore names each table's runs deleted since its floor in one record (``table_restore.run_marker_changes``), and
+    after a whole load (3,734 runs) the record of ``lsf_county_projections`` was 392,639 bytes, past the 262,144-byte
+    bound: the restore raised on every pass, was never labelled, and every follower stayed behind until it restarted.
+
+    :param table_name: the table, for the error
+    :ptype table_name: str
+    :param prefixes: the change's key prefixes, at least one
+    :ptype prefixes: Sequence[Mapping[str, str]]
+    :param deleted_at: each prefix's delete epoch, one a prefix in its order; empty for none
+    :ptype deleted_at: Sequence[int]
+    :return: the runs, in order; one run when every prefix fits in one record
+    :rtype: list[PrefixRun]
+    :raises ValueError: when ``deleted_at`` names some epochs but not one a prefix
+    :raises GenerationUnavailableError: when one prefix alone is past the bound, so no record can name it
+    """
+    if deleted_at and len(deleted_at) != len(prefixes):
+        raise ValueError(f"a run's delete epochs are one a prefix: {len(deleted_at)} for {len(prefixes)} prefixes")
+    budget = _EPOCH_CHANGE_MAX_RECORD_BYTES - _RECORD_OVERHEAD_BYTES
+    runs: list[PrefixRun] = []
+    # function-local: the run being filled
+    run: list[Mapping[str, str]] = []
+    epochs: list[int] = []
+    first = 0
+    used = 0
+    for index, prefix in enumerate(prefixes):
+        # measured escaped to ASCII, never less than the record's own UTF-8 form, plus its separator
+        named = len(json.dumps(dict(prefix), separators=(",", ":"))) + 1
+        size = named + (len(str(deleted_at[index])) + 1 if deleted_at else 0)
+        # alone in its run, a prefix is named twice (also as the older partition)
+        if size + named > budget:
+            raise GenerationUnavailableError(
+                f"a key prefix of {table_name!r} takes {size + named} bytes, past the {budget}-byte record bound: no "
+                f"epoch record can name it"
+            )
+        if run and used + size > budget:
+            runs.append(PrefixRun(tuple(run), tuple(epochs), used + first if len(run) == 1 else used))
+            run, epochs, used = [], [], 0
+        if not run:
+            first = named
+        run.append(prefix)
+        if deleted_at:
+            epochs.append(deleted_at[index])
+        used += size
+    if run:
+        runs.append(PrefixRun(tuple(run), tuple(epochs), used + first if len(run) == 1 else used))
+    return runs
+
+
 def _within_bound(stored: bytes, table_name: str) -> bytes:
     """``stored``, refused when it is past the record bound.
 
@@ -1360,12 +1516,13 @@ def _within_bound(stored: bytes, table_name: str) -> bytes:
     :ptype table_name: str
     :return: ``stored``
     :rtype: bytes
-    :raises GenerationUnavailableError: when it is past the bound; the caller splits with :func:`changed_row_runs`
+    :raises GenerationUnavailableError: when it is past the bound; the caller splits with :func:`changed_row_runs` (or a
+        whole-table change's prefixes with :func:`changed_prefix_runs`)
     """
     if len(stored) > _EPOCH_CHANGE_MAX_RECORD_BYTES:
         raise GenerationUnavailableError(
             f"an epoch record of {table_name!r} is {len(stored)} bytes, past the {_EPOCH_CHANGE_MAX_RECORD_BYTES}-byte "
-            f"bound: split its rows with changed_row_runs"
+            f"bound: split its rows with changed_row_runs (its prefixes with changed_prefix_runs)"
         )
     return stored
 
@@ -1453,11 +1610,9 @@ class _EpochBody(BaseModel):
     prefixes: list[dict[str, str]] | None = None
     reason: str | None = None
     noted_between: tuple[datetime, datetime] | None = None
-    #: last but for the delta file, so a keyed record's form (:func:`keyed_record_form`) carries it in its tail; a
-    #: form is cut from a record naming no delta file, which the stored dump leaves out
     database: str | None = None
     delta_file: str | None = None
-    #: after the delta file: named only on a keys-unknown record, which no keyed record's form is cut from
+    #: named only on a keys-unknown record
     scopes: list[str] | None = None
     #: a failed load request's file (module docstring): named only on a whole-table record, never beside delta_file;
     #: a reader built before it ignores it, and reads the record as a load naming no file
@@ -1479,6 +1634,10 @@ class _EpochBody(BaseModel):
     #: record's form is unchanged, a reader built before it ignores it, and read as stored (Any): one that does not
     #: read whole is read as none, never as a malformed record
     run_deleted_at: Any = None
+    #: on a restored log's record, True (module docstring); stored only when True, last, so every other record's body
+    #: and a keyed record's form are unchanged, a reader built before it ignores it, and read as stored (Any): anything
+    #: but True on the restore's own form is read as not restored, never as a malformed record
+    restored: Any = None
 
 
 def epoch_change_body(
@@ -1499,6 +1658,7 @@ def epoch_change_body(
     cleanup_floor: int | None = None,
     unconfirmed_outcome: Mapping[str, Any] | None = None,
     run_deleted_at: Sequence[int] | None = None,
+    restored: bool = False,
 ) -> bytes:
     """the stored form of a change for a log whose sequence is the epoch, so the record carries no token.
 
@@ -1545,10 +1705,13 @@ def epoch_change_body(
     :param run_deleted_at: on a whole-table change of a run deleted, each prefix's delete epoch
         (:attr:`EpochChange.run_deleted_at`); ``None`` names none
     :ptype run_deleted_at: Sequence[int] | None
+    :param restored: the record is a restored change log's (:attr:`EpochChange.restored`): keys unknown with a bracket,
+        no file, no scopes
+    :ptype restored: bool
     :return: the stored body
     :rtype: bytes
-    :raises ValueError: when ``keys_unknown`` is set with rows, a partition with either, or a delta file name that is
-        not one (:func:`_check_delta_file`)
+    :raises ValueError: when ``keys_unknown`` is set with rows, a partition with either, a delta file name that is
+        not one (:func:`_check_delta_file`), or ``restored`` on any other form than a restore's
     :raises GenerationUnavailableError: when a record naming rows without their values is past the bound
     """
     check_change_form(rows, keys_unknown=keys_unknown)
@@ -1567,6 +1730,13 @@ def epoch_change_body(
     _check_s_min(s_min)
     _check_cleanup_floor(cleanup_floor)
     _check_run_deleted_at(run_deleted_at, prefixes, reason, delta_file or unconfirmed_delta_file)
+    if restored and not _restored_form(
+        keys_unknown=keys_unknown,
+        noted_between=noted_between,
+        delta_file=delta_file or unconfirmed_delta_file,
+        scopes=scopes,
+    ):
+        raise ValueError(_RESTORED_FORM)
     body = _EpochBody(
         table=table_name,
         whole_table=rows is None and not keys_unknown,
@@ -1585,72 +1755,11 @@ def epoch_change_body(
         cleanup_floor=cleanup_floor,
         unconfirmed_outcome=dict(unconfirmed_outcome) if unconfirmed_outcome is not None else None,
         run_deleted_at=list(run_deleted_at) if run_deleted_at is not None else None,
+        restored=True if restored else None,
     )
     stored = body.model_dump_json(exclude_none=True).encode("utf-8")
     carries_values = rows is not None and any(row.value is not None for row in rows)
     return stored if carries_values else _within_bound(stored, table_name)
-
-
-@dataclass(frozen=True, slots=True)
-class _KeyedRecordForm:
-    """the stored form of a keyed change (:func:`epoch_change_body` over rows) in its fixed pieces, for a record
-    assembled from rows already in JSON (a restore's, in a worker process: :mod:`threetears.core.change_note_fold`).
-
-    A record is ``head + <table as a JSON string> + middle + <rows, comma-separated> + tail``; a row is
-    ``row_head + <its ids as a JSON array> [+ row_columns + <its columns as a JSON object>] + row_tail``. Taken from
-    :func:`epoch_change_body`'s own output (:func:`keyed_record_form`), so the two never differ in form.
-
-    :ivar head: before the table
-    :ivar middle: between the table and the rows
-    :ivar tail: after the rows
-    :ivar row_head: a row's start, before its ids
-    :ivar row_columns: between a row's ids and its columns, for a row carrying any
-    :ivar row_tail: a row's end
-    :ivar max_bytes: the most one record may take, its overhead kept free under the record bound
-    """
-
-    head: bytes
-    middle: bytes
-    tail: bytes
-    row_head: bytes
-    row_columns: bytes
-    row_tail: bytes
-    max_bytes: int
-
-
-def keyed_record_form(database: str | None = None, *, s_min: int | None = None) -> _KeyedRecordForm:
-    """the stored form of a keyed change in its fixed pieces, cut out of :func:`epoch_change_body`'s output.
-
-    :param database: the database its records name (:attr:`EpochChange.database`), carried in the form's tail
-    :ptype database: str | None
-    :param s_min: the lowest row epoch its records name (:attr:`EpochChange.s_min`): a restore from the tables names
-        its floor, the lowest stamp any row it read may carry
-    :ptype s_min: int | None
-    :return: the form
-    :rtype: _KeyedRecordForm
-    """
-    table, ids = "T", ["I"]
-    columns: dict[str, str | None] = {"C": "V"}
-    bare = ChangedRow(ids=ids).model_dump_json(exclude_none=True).encode("utf-8")
-    carried = ChangedRow(ids=ids, columns=columns).model_dump_json(exclude_none=True).encode("utf-8")
-    body = epoch_change_body(table, [ChangedRow(ids=ids)], database=database, s_min=s_min)
-    ids_json, table_json = json.dumps(ids, separators=(",", ":")).encode(), json.dumps(table).encode()
-    columns_json = json.dumps(columns, separators=(",", ":")).encode()
-    head, _, rest = body.partition(table_json)
-    middle, _, tail = rest.partition(bare)
-    row_head, _, row_tail = bare.partition(ids_json)
-    row_columns, _, carried_tail = carried.removeprefix(row_head + ids_json).partition(columns_json)
-    if carried_tail != row_tail or head + table_json + middle + bare + tail != body:
-        raise RuntimeError(f"a keyed record's form could not be cut out of {body!r} and {carried!r}")
-    return _KeyedRecordForm(
-        head=head,
-        middle=middle,
-        tail=tail,
-        row_head=row_head,
-        row_columns=row_columns,
-        row_tail=row_tail,
-        max_bytes=_EPOCH_CHANGE_MAX_RECORD_BYTES - _RECORD_OVERHEAD_BYTES,
-    )
 
 
 def read_epoch_change_body(raw: bytes, table_name: str, token: str) -> EpochChange:
@@ -1700,6 +1809,15 @@ def read_epoch_change_body(raw: bytes, table_name: str, token: str) -> EpochChan
                 _read_run_deleted_at(body.run_deleted_at, body.prefixes)
                 if body.reason is None and body.delta_file is None and body.unconfirmed_delta_file is None
                 else None
+            ),
+            # True only on the restore's own form: anything else is read as not restored (today's reading, a bracket
+            # paged), never as a malformed record
+            restored=body.restored is True
+            and _restored_form(
+                keys_unknown=body.keys_unknown,
+                noted_between=body.noted_between,
+                delta_file=body.delta_file or body.unconfirmed_delta_file,
+                scopes=body.scopes,
             ),
         )
         if body.unconfirmed_delta_file is not None and body.delta_file is not None:

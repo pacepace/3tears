@@ -101,6 +101,7 @@ __all__ = [
     "restore_declarations",
     "stamped_table",
     "index_hint",
+    "index_scan_hint",
     "not_null_predicate",
     "null_predicate",
     "refuse_non_unique_order",
@@ -765,7 +766,28 @@ def index_hint(index: DeclaredIndex | None, alias: str = "t") -> str:
     """
     if index is None or index.primary:
         return ""
-    return f"/*+ IndexOnlyScan({alias} {index.name}) */ "
+    return f"/*+ {index_scan_hint(index.name, alias)} */ "
+
+
+def index_scan_hint(index: str, alias: str = "t") -> str:
+    """the pg_hint_plan words naming ``index`` as the read of ``alias`` (no comment around them): what
+    :func:`index_hint` writes, and what a keyed read that must reach its table by one index writes beside its join hint
+    (``threetears.core.keyed.read_keyed_arrow``'s ``index``).
+
+    ``IndexOnlyScan`` reads the index alone where it holds every column read, else scans that same index and reads the
+    table by it; named a YugabyteDB table's primary key (the table itself), it is that key's ``Index Scan``.
+
+    :param index: the index's name, a plain SQL identifier
+    :ptype index: str
+    :param alias: the alias the statement reads the table by
+    :ptype alias: str
+    :return: the hint's words
+    :rtype: str
+    :raises ValueError: when ``index`` is no plain identifier (a hint carries it unquoted)
+    """
+    if _COLUMN.fullmatch(index) is None:
+        raise ValueError(f"an index hint names a plain identifier, not {index!r}")
+    return f"IndexOnlyScan({alias} {index})"
 
 
 # ---------------------------------------------------------------------------------------------------------------------

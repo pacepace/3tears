@@ -366,6 +366,9 @@ class TestArrowEndToEnd:
 
 _KEY = ["state", "office_key", "candidate_id"]
 
+#: "results" as these tests publish it: one table, held whole, no scope, no runs
+_WHOLE: dict[str, Any] = {"scope": None, "run": None, "locator": None}
+
 
 class _RowsNamed:
     """every call this process makes, on any thread, to the lookup's probe (``rows_named``) or to ``duckdb.connect``."""
@@ -421,7 +424,7 @@ class TestKeyedLookups:
         await _worker_pid(queries)
         keys = _keys(count)
         with _RowsNamed() as calls:
-            answer = await queries.lookup("results", keys, _KEY)
+            answer = await queries.lookup("results", keys, _KEY, **_WHOLE)
         assert answer.worker != os.getpid()
         assert calls.probes == 0 and calls.connects == 0
         found = (await _answer(answer)).sort_by("candidate_id")
@@ -432,7 +435,7 @@ class TestKeyedLookups:
         lease = await asyncio.to_thread(store.lease, "c-0")
         try:
             await _publish(store, "c-1", _rows(5, 9))
-            answer = await queries.lookup("results", keys, _KEY, version="c-0")
+            answer = await queries.lookup("results", keys, _KEY, version="c-0", **_WHOLE)
             assert answer.version == "c-0"
             assert (await _answer(answer)).sort_by("candidate_id").equals(_held_rows_of(store, keys))
         finally:
@@ -441,16 +444,16 @@ class TestKeyedLookups:
     @pytest.mark.parametrize("count", [1, 2])
     async def test_a_lookup_of_a_table_the_copy_lacks_is_refused(self, queries: CopyQueries, count: int) -> None:
         with pytest.raises(LookupError, match="no table"):
-            await queries.lookup("absent", _keys(count), _KEY)
+            await queries.lookup("absent", _keys(count), _KEY, **_WHOLE)
         with pytest.raises(KeyError):
-            await queries.lookup("results", _keys(count).select(["state"]), _KEY)
+            await queries.lookup("results", _keys(count).select(["state"]), _KEY, **_WHOLE)
 
     async def test_a_lookup_in_a_worker_crosses_as_arrow(self, queries: CopyQueries) -> None:
         await _worker_pid(queries)
         keys = _keys(20_001)
         tracemalloc.start()
         try:
-            answer = await queries.lookup("results", keys, _KEY)
+            answer = await queries.lookup("results", keys, _KEY, **_WHOLE)
             _, peak = tracemalloc.get_traced_memory()
         finally:
             tracemalloc.stop()
