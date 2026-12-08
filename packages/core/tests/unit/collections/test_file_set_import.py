@@ -344,7 +344,21 @@ async def test_live_json_lands_only_with_its_files_and_record_and_only_where_non
     assert (directory / "live.json").read_bytes() == held
     assert (directory / "live.json").stat().st_ino == before.st_ino
     (directory / "live.json").unlink()
-    assert _whole(target, "live.json", live) == FileSetImport("written", len(live))
+    # its bytes stayed staged from the refusal: a piece from the start is no piece at the staged end, and a call
+    # with no bytes lands it
+    assert _whole(target, "live.json", live) == FileSetImport("partial", len(live))
+    assert import_file_set_part(
+        target,
+        _SET,
+        _CUT,
+        "live.json",
+        sha256=hashlib.sha256(live).hexdigest(),
+        size=len(live),
+        offset=len(live),
+        data=b"",
+    ) == FileSetImport("written", len(live))
+    assert (directory / "live.json").read_bytes() == live
+    assert _staged(directory) == []
 
 
 async def test_live_json_naming_a_time_block_not_there_is_refused(tmp_path: Path, source: Path) -> None:
@@ -420,9 +434,7 @@ async def test_a_first_view_read_refuses_any_name_not_a_first_views(source: Path
         read_file_set_first(source, _SET, _CUT, "first/9-9.arrow")
 
 
-async def test_a_cut_whose_listing_records_positions_is_never_removed(
-    writer: FileSetWriter, tmp_path: Path
-) -> None:
+async def test_a_cut_whose_listing_records_positions_is_never_removed(writer: FileSetWriter, tmp_path: Path) -> None:
     await _night(writer, positions=True)
     root = tmp_path / "source"
     before = _files(root)
