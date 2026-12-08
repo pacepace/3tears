@@ -397,6 +397,35 @@ async def test_a_declared_memory_kv_bucket_is_declared_again() -> None:
 
 
 @pytest.mark.asyncio
+async def test_a_declared_bucket_with_limit_markers_comes_back_with_them() -> None:
+    """a memory bucket is recreated from the remembered declaration after every restart: the server's limit markers
+    (what tells a watcher a key expired, NATS ADR-43) must be in it, or every watcher goes deaf after the first one."""
+    server = _ScriptedServer()
+    client, reconnected = await _connected(server)
+    await client.ensure_kv_bucket(
+        name="leases", history=1, owns_bucket=True, subject_delete_marker_ttl=timedelta(seconds=60)
+    )
+    kv_stream = f"KV_{_NS}-leases"
+    assert server.streams[kv_stream].subject_delete_marker_ttl == 60.0
+
+    server.restart()
+    await reconnected()
+    await _until(lambda: kv_stream in server.streams)
+
+    assert server.streams[kv_stream].subject_delete_marker_ttl == 60.0
+    await client.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_a_declared_bucket_without_limit_markers_asks_for_none() -> None:
+    server = _ScriptedServer()
+    client, _ = await _connected(server)
+    await client.ensure_kv_bucket(name="sessions", history=1)
+    assert server.streams[f"KV_{_NS}-sessions"].subject_delete_marker_ttl is None
+    await client.shutdown()
+
+
+@pytest.mark.asyncio
 async def test_a_kv_bucket_only_bound_is_not_declared_by_the_binder() -> None:
     """a process that BINDS a bucket has no authority to create it, after a restart or ever."""
     server = _ScriptedServer()

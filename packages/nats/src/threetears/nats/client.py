@@ -155,6 +155,7 @@ from threetears.nats.kv import (
     NatsChangeLog,
     NatsKvBucket,
     build_kv_stream_config,
+    marker_ttl_seconds,
     reconcile_kv_stream,
 )
 from threetears.nats.object_store import NatsObjectStore, object_store_stream_name
@@ -6245,6 +6246,7 @@ class NatsClient:
         max_bytes: int | None = None,
         still_wanted: Callable[[], Awaitable[bool]] | None = None,
         replicas: int | None = None,
+        subject_delete_marker_ttl: timedelta | None = None,
     ) -> NatsKvBucket:
         """DECLARE a KV bucket's configuration, reconciling a live one.
 
@@ -6396,11 +6398,24 @@ class NatsClient:
             bucket on more servers than asked stays on them. a restoration after a reconnect creates
             it again with them
         :ptype replicas: int | None
+        :param subject_delete_marker_ttl: turn on the server's limit markers: when a key's last message
+            is removed by age (its per-entry TTL running out, or the bucket's ``ttl``), the server writes a
+            marker carrying ``Nats-Marker-Reason: MaxAge`` in its place, which lasts this long, so every
+            watcher of the key is told it went (NATS ADR-43, ADR-48). ``None`` (the default) asks nothing,
+            so no live bucket's markers are ever turned off. ENABLE-ONLY: a live bucket without them gets
+            them in place, entries kept; one that has them with another lifetime is changed only by a
+            declarer that owns the bucket (:data:`threetears.nats.kv.RECONCILED_KV_STREAM_FIELDS`).
+            remembered with the declaration, so a bucket a NATS restart wiped comes back with them. at
+            least one second; NATS server 2.11 or later -- a server that accepts the declaration without
+            them is refused loudly (a ``KvError``). on a bucket keeping more than one revision per key the
+            server raises any shorter per-entry TTL to this lifetime
+        :ptype subject_delete_marker_ttl: timedelta | None
         :return: ready KV bucket handle, also installed in the client's cache
         :rtype: NatsKvBucket
         :raises ValueError: if ``owns_bucket=True`` with ``create_if_missing=False``
             or ``storage="file"``, or ``drop_file_storage=True`` without ``owns_bucket``,
             or ``replicas`` is given and not positive,
+            or ``subject_delete_marker_ttl`` is under one second,
             or ``on_restored`` with ``create_if_missing=False`` -- a binder never
             creates the bucket, so the refill could never run
         :raises KvBucketNotFoundError: if the bucket does not exist and this call could not create it --
@@ -6429,6 +6444,7 @@ class NatsClient:
             direct=direct,
             max_bytes=max_bytes,
             replicas=replicas,
+            subject_delete_marker_ttl_seconds=marker_ttl_seconds(subject_delete_marker_ttl),
         )
         stream = declared.name or full_name
         async with self._kv_lock(full_name):
@@ -6446,6 +6462,7 @@ class NatsClient:
                 on_recreated=functools.partial(self._note_refill_owed, stream) if create_if_missing else None,
                 max_bytes=max_bytes,
                 replicas=replicas,
+                subject_delete_marker_ttl=subject_delete_marker_ttl,
             )
             self._buckets = MappingProxyType({**self._buckets, full_name: bucket})
         if create_if_missing:

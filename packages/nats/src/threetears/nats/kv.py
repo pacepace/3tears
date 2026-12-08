@@ -212,6 +212,7 @@ REQUESTABLE_KV_STREAM_FIELDS: tuple[str, ...] = (
     "allow_msg_ttl",
     "max_bytes",
     "num_replicas",
+    "subject_delete_marker_ttl",
 )
 
 #: The subset of :data:`REQUESTABLE_KV_STREAM_FIELDS` an open RECONCILES -- by
@@ -239,9 +240,25 @@ REQUESTABLE_KV_STREAM_FIELDS: tuple[str, ...] = (
 #: whole requested shape -- see :data:`_OWNED_IN_PLACE_KV_STREAM_FIELDS` and
 #: :data:`_OWNED_RECREATE_KV_STREAM_FIELDS`.
 #:
+#: ``subject_delete_marker_ttl`` is here for the same reason and on the same terms: it is what makes
+#: the server tell a watcher a key went by age (NATS ADR-43 "Limit Markers", ADR-48), a declaration
+#: that asks for it must get it on a bucket created before it asked, and NATS lets it be turned on
+#: in place but never off (ADR-48 "can be enabled ... should not support disabling it"). It is
+#: ENABLE-ONLY here: a declaration that does not ask for it asks nothing (an unsent value is never a
+#: request, so nothing ever turns it off), and a live bucket that already carries a different marker
+#: lifetime is changed only by a declarer that owns the bucket -- anyone else reports it, as for the
+#: owned fields, so two declarers never fight over it (:func:`reconcile_kv_stream`).
+#:
 #: Consequence worth stating: anything outside this tuple, for a declarer that does not own the
 #: bucket, is set at CREATE and never reconciled afterwards.
-RECONCILED_KV_STREAM_FIELDS: tuple[str, ...] = ("allow_direct", "allow_msg_ttl")
+RECONCILED_KV_STREAM_FIELDS: tuple[str, ...] = ("allow_direct", "allow_msg_ttl", "subject_delete_marker_ttl")
+
+#: The stream-config field that turns on the server's limit markers (NATS ADR-43, ADR-48).
+_MARKER_TTL_FIELD: Final = "subject_delete_marker_ttl"
+
+#: The shortest marker lifetime the server accepts (ADR-43 "Restrictions": "SubjectDeleteMarkerTTL setting
+#: have a minimum value of 1 second"; a shorter one is refused with err_code 10052).
+_MIN_MARKER_TTL_SECONDS: Final = 1
 
 #: The fields a declaration that owns its bucket (``owns_bucket=True``) reconciles IN PLACE, in
 #: addition to :data:`RECONCILED_KV_STREAM_FIELDS`: the ones JetStream accepts an update of on a
@@ -451,6 +468,21 @@ def _msg_ttl_seconds(ttl: timedelta | None) -> float | None:
     return float(seconds)
 
 
+def marker_ttl_seconds(ttl: timedelta | None) -> int | None:
+    """the whole seconds of a limit-marker lifetime, as :func:`build_kv_stream_config` takes it.
+
+    Shared by :meth:`NatsKvBucket.open` and :meth:`threetears.nats.NatsClient.ensure_kv_bucket`, which builds the
+    declaration it remembers for a restoration from the same value, so both round it alike. A part second is
+    dropped, as a bucket's ``ttl`` is; a lifetime under one second is refused by the builder.
+
+    :param ttl: the lifetime, or ``None`` for no markers
+    :ptype ttl: timedelta | None
+    :return: whole seconds, or ``None``
+    :rtype: int | None
+    """
+    return None if ttl is None else int(ttl.total_seconds())
+
+
 #: Refusals an open raises that are deliberately NOT :class:`KvError`s, because the L2 accessors catch
 #: ``KvError`` and degrade: a bind-only open finding config it refuses, and a create whose subjects
 #: another stream owns. An operation whose self-heal re-binds or recreates its bucket can meet either,
@@ -578,6 +610,7 @@ def build_kv_stream_config(
     direct: bool | None,
     max_bytes: int | None = None,
     replicas: int | None = None,
+    subject_delete_marker_ttl_seconds: int | None = None,
 ) -> StreamConfig:
     """build the JetStream stream shape that MAKES a stream a KV bucket.
 
@@ -614,17 +647,36 @@ def build_kv_stream_config(
     :param replicas: how many servers hold the bucket; ``None`` creates it on one, as
         ``create_key_value`` does, and asks nothing of a live bucket
     :ptype replicas: int | None
+    :param subject_delete_marker_ttl_seconds: turn on the server's limit markers: when a key's last
+        message is removed by age -- a per-entry ``Nats-TTL`` running out, or the bucket's expiry -- the
+        server writes a marker in its place (``Nats-Marker-Reason: MaxAge``), so a watcher is told the
+        key went, and the marker itself lasts this many whole seconds (NATS ADR-43 "Limit Markers",
+        ADR-48; what nats-py's ``KeyValueConfig.limit_marker_ttl`` sets). ``None`` (the default) leaves
+        them off and asks nothing of a live bucket. At least one second; NATS server 2.11 or later.
+        On a bucket keeping more than one revision per key the server also raises any shorter
+        per-entry TTL to this one (ADR-43 "Restrictions"); with ``history=1`` it does not
+    :ptype subject_delete_marker_ttl_seconds: int | None
     :return: stream config equivalent to what ``create_key_value`` would send
     :rtype: StreamConfig
+    :raises ValueError: when ``subject_delete_marker_ttl_seconds`` is under one second, which the
+        server refuses
     """
+    if subject_delete_marker_ttl_seconds is not None and subject_delete_marker_ttl_seconds < _MIN_MARKER_TTL_SECONDS:
+        raise ValueError(
+            f"KV bucket {bucket!r}: subject_delete_marker_ttl_seconds must be at least {_MIN_MARKER_TTL_SECONDS} "
+            f"second (NATS ADR-43: the server refuses a shorter marker lifetime), got "
+            f"{subject_delete_marker_ttl_seconds!r}; pass None to leave limit markers off"
+        )
     duplicate_window = _KV_DUPLICATE_WINDOW_SECONDS
     if ttl_seconds and ttl_seconds < duplicate_window:
         duplicate_window = ttl_seconds
-    return StreamConfig(
+    config = StreamConfig(
         name=kv_stream_name(bucket),
         description=None,
         subjects=[_KV_SUBJECT_TEMPLATE.format(bucket=bucket)],
         allow_direct=direct,
+        # limit markers need roll-ups allowed and purges not denied (ADR-43 "Restrictions"); this shape always has
+        # both, and _refuse_marker_ttl_without_its_needs below holds them should the shape ever change
         allow_rollup_hdrs=True,
         allow_msg_ttl=True,
         deny_delete=True,
@@ -644,8 +696,77 @@ def build_kv_stream_config(
         num_replicas=replicas,
         storage=storage_type,
         republish=None,
-        subject_delete_marker_ttl=None,
+        # unsent when not asked: the server places no markers, and a live bucket's markers are no request of this
+        # caller's. never 0: an unsent value is how "off" is said, and nothing here ever turns markers off
+        subject_delete_marker_ttl=(
+            float(subject_delete_marker_ttl_seconds) if subject_delete_marker_ttl_seconds is not None else None
+        ),
     )
+    _refuse_marker_ttl_without_its_needs(config, bucket=bucket)
+    return config
+
+
+def _refuse_marker_ttl_without_its_needs(config: StreamConfig, *, bucket: str) -> None:
+    """refuse a stream shape asking for limit markers without the two settings the server needs for them.
+
+    ADR-43 "Restrictions": ``AllowRollup`` must be true and ``DenyPurge`` false, or the server refuses the stream
+    (err_code 10052, "subject delete marker cannot be set if roll-ups are disabled" / "roll-ups require the purge
+    permission"). :func:`build_kv_stream_config` always builds both; this says so here, naming the fix, rather than
+    as a server refusal at a declaration's create.
+
+    :param config: the built stream shape
+    :ptype config: StreamConfig
+    :param bucket: the bucket's full name, for the error
+    :ptype bucket: str
+    :return: nothing
+    :rtype: None
+    :raises ValueError: when the shape asks for markers with roll-ups off or purges denied
+    """
+    if not config.subject_delete_marker_ttl:
+        return
+    if not config.allow_rollup_hdrs or config.deny_purge:
+        raise ValueError(
+            f"KV bucket {bucket!r} asks for limit markers (subject_delete_marker_ttl) with allow_rollup_hdrs="
+            f"{config.allow_rollup_hdrs!r} and deny_purge={config.deny_purge!r}; NATS refuses markers unless "
+            f"roll-ups are allowed and purges are not denied (ADR-43). build the shape with both"
+        )
+
+
+def _refuse_unapplied_marker_ttl(*, requested: StreamConfig, answered: Any, full_name: str, what: str) -> None:
+    """refuse a create or update the server accepted without the limit markers it was asked for.
+
+    A server older than 2.11 does not know ``subject_delete_marker_ttl`` (ADR-43 needs API level 1), and an
+    unknown field is dropped rather than refused, so the create or update succeeds and the bucket places no
+    markers: every watcher would then wait forever to hear of an expired key. The server's own answer carries
+    the stream's config, so it is read here -- no extra request -- and a missing setting is raised, never left.
+
+    :param requested: the config sent
+    :ptype requested: StreamConfig
+    :param answered: what ``add_stream`` / ``update_stream`` returned (a ``StreamInfo``)
+    :ptype answered: Any
+    :param full_name: the bucket's full name
+    :ptype full_name: str
+    :param what: the call, for the error (``"creating"``, ``"updating"``)
+    :ptype what: str
+    :return: nothing
+    :rtype: None
+    :raises KvError: when markers were asked for and the server's answer does not carry them
+    """
+    wanted = _normalised(_MARKER_TTL_FIELD, requested.subject_delete_marker_ttl)
+    if not wanted:
+        return
+    live = getattr(answered, "config", None)
+    if not isinstance(live, StreamConfig):
+        # no StreamInfo to read (a caller's own JetStream double): nothing the server said to check
+        return
+    have = _normalised(_MARKER_TTL_FIELD, live.subject_delete_marker_ttl)
+    if have != wanted:
+        raise KvError(
+            f"{what} KV bucket {full_name!r} with limit markers (subject_delete_marker_ttl={wanted:g}s) was accepted "
+            f"but the server's answer carries subject_delete_marker_ttl={have:g}s: the server does not support them "
+            f"(NATS server 2.11+, JetStream API level 1, ADR-43), so no watcher would be told a key expired. "
+            f"upgrade the NATS server, or declare the bucket without subject_delete_marker_ttl"
+        )
 
 
 def kv_stream_differences(*, requested: StreamConfig, actual: StreamConfig) -> dict[str, tuple[Any, Any]]:
@@ -696,7 +817,8 @@ def _normalised(field: str, value: Any) -> Any:
     """
     if field in ("allow_direct", "allow_msg_ttl"):
         return bool(value)
-    if field == "max_age":
+    if field in ("max_age", _MARKER_TTL_FIELD):
+        # unset and zero both mean none: no bucket-wide expiry, no limit markers
         return float(value or 0.0)
     if field == "max_bytes":
         # unset, zero and -1 all mean unbounded
@@ -816,7 +938,8 @@ async def open_kv_stream(
     add_exc: Exception | None = None
     created = False
     try:
-        await js.add_stream(config)
+        answered = await js.add_stream(config)
+        _refuse_unapplied_marker_ttl(requested=config, answered=answered, full_name=full_name, what="creating")
     except _NATS_CALL_FAILURES as exc:  # classified below, never swallowed
         _raise_if_subjects_overlap(exc, full_name=full_name, config=config)
         if getattr(exc, "err_code", None) != _JS_ERR_STREAM_NAME_IN_USE:
@@ -1141,6 +1264,11 @@ async def reconcile_kv_stream(
         )
         differences = kv_stream_differences(requested=config, actual=live)
     reconciled_fields = RECONCILED_KV_STREAM_FIELDS + (_OWNED_IN_PLACE_KV_STREAM_FIELDS if owns_bucket else ())
+    if not owns_bucket and _normalised(_MARKER_TTL_FIELD, live.subject_delete_marker_ttl):
+        # enable-only for a declarer that does not own the bucket: markers already on are some declarer's choice,
+        # and changing their lifetime is the owner's alone, so a second declarer asking for another one is
+        # reported (below), never applied -- two declarers would otherwise rewrite it on every open
+        reconciled_fields = tuple(field for field in reconciled_fields if field != _MARKER_TTL_FIELD)
     await _reconcile_in_place(
         js=js,
         full_name=full_name,
@@ -1172,7 +1300,8 @@ async def _create_owned_after_concurrent_delete(
     created = True
     live = config
     try:
-        await js.add_stream(config)
+        answered = await js.add_stream(config)
+        _refuse_unapplied_marker_ttl(requested=config, answered=answered, full_name=full_name, what="creating")
     except _NATS_CALL_FAILURES as exc:
         _raise_if_subjects_overlap(exc, full_name=full_name, config=config)
         if getattr(exc, "err_code", None) != _JS_ERR_STREAM_NAME_IN_USE:
@@ -1237,7 +1366,8 @@ async def _recreate_owned_kv_stream(
         )
     result = config
     try:
-        await js.add_stream(config)
+        answered = await js.add_stream(config)
+        _refuse_unapplied_marker_ttl(requested=config, answered=answered, full_name=full_name, what="recreating")
     except _NATS_CALL_FAILURES as exc:
         _raise_if_subjects_overlap(exc, full_name=full_name, config=config)
         if getattr(exc, "err_code", None) != _JS_ERR_STREAM_NAME_IN_USE:
@@ -1339,7 +1469,8 @@ async def _reconcile_in_place(
             changes["duplicate_window"] = config.duplicate_window
         update = dataclasses.replace(live, **changes)
         try:
-            await js.update_stream(update)
+            answered = await js.update_stream(update)
+            _refuse_unapplied_marker_ttl(requested=update, answered=answered, full_name=full_name, what="updating")
         except _NATS_CALL_FAILURES as exc:
             raise _kv_error(
                 f"reconciling KV bucket {full_name!r} failed: {exc}. it is live with "
@@ -1636,6 +1767,7 @@ async def _bind_kv_handle(
     detect_creation: bool = False,
     max_bytes: int | None = None,
     replicas: int | None = None,
+    subject_delete_marker_ttl: timedelta | None = None,
 ) -> _KvHandleBinding:
     """open, create or reconcile a bucket and return the handle it yields.
 
@@ -1671,11 +1803,14 @@ async def _bind_kv_handle(
     :ptype max_bytes: int | None
     :param replicas: how many servers hold the bucket, or ``None`` to ask nothing of its placement
     :ptype replicas: int | None
+    :param subject_delete_marker_ttl: the lifetime of the markers the server places when a key goes by age
+        (:func:`build_kv_stream_config`), or ``None`` to ask for none
+    :ptype subject_delete_marker_ttl: timedelta | None
     :return: the handle, its per-entry TTL, the connection it was bound through, and whether this
         open created the bucket's stream
     :rtype: _KvHandleBinding
     :raises ValueError: if ``owns_bucket`` is asked of a bind-only open or a file bucket, or
-        ``drop_file_storage`` without ``owns_bucket``
+        ``drop_file_storage`` without ``owns_bucket``, or the marker lifetime is under one second
     :raises KvError: if bucket creation or binding fails
     :raises KvConfigMismatch: if a bind-only open finds a reconciled field differing, or an owner
         finds the bucket live on file storage without ``drop_file_storage``
@@ -1699,6 +1834,7 @@ async def _bind_kv_handle(
             direct=direct,
             max_bytes=max_bytes,
             replicas=replicas,
+            subject_delete_marker_ttl_seconds=marker_ttl_seconds(subject_delete_marker_ttl),
         ),
         create_if_missing=create_if_missing,
         timings=timings,
@@ -1770,6 +1906,9 @@ class NatsKvBucket:
     :param replicas: how many servers hold the bucket as declared, kept for a self-heal re-open;
         ``None`` for not asked
     :ptype replicas: int | None
+    :param subject_delete_marker_ttl: the lifetime of the server's limit markers as declared, kept for a
+        self-heal re-open; ``None`` for not asked
+    :ptype subject_delete_marker_ttl: timedelta | None
     """
 
     __slots__ = (
@@ -1782,6 +1921,7 @@ class NatsKvBucket:
         "_full_name",
         "_history",
         "_kv",
+        "_marker_ttl",
         "_max_bytes",
         "_on_recreated",
         "_owns_bucket",
@@ -1810,8 +1950,12 @@ class NatsKvBucket:
         on_recreated: Callable[[], None] | None = None,
         max_bytes: int | None = None,
         replicas: int | None = None,
+        subject_delete_marker_ttl: timedelta | None = None,
     ) -> None:
         self._client = client
+        # retained for self-heal with the rest of the shape: a re-open that forgot it would recreate a wiped
+        # memory bucket with no limit markers, and every watcher of it would stop hearing that a key expired
+        self._marker_ttl = subject_delete_marker_ttl
         # retained for self-heal with the bound: a re-open that forgot it would recreate a
         # replicated bucket on one server, and lose it with that server
         self._replicas = replicas
@@ -1892,6 +2036,7 @@ class NatsKvBucket:
         on_recreated: Callable[[], None] | None = None,
         max_bytes: int | None = None,
         replicas: int | None = None,
+        subject_delete_marker_ttl: timedelta | None = None,
     ) -> NatsKvBucket:
         """open, create or reconcile a JetStream KV bucket.
 
@@ -1940,6 +2085,9 @@ class NatsKvBucket:
         :param replicas: how many servers hold the bucket; ``None`` asks nothing of its placement.
             only a declaring open sets it
         :ptype replicas: int | None
+        :param subject_delete_marker_ttl: turn on the server's limit markers with this lifetime
+            (:func:`build_kv_stream_config`); ``None`` asks for none. only a declaring open sets it
+        :ptype subject_delete_marker_ttl: timedelta | None
         :return: ready bucket
         :rtype: NatsKvBucket
         :raises ValueError: if ``owns_bucket`` is asked of a bind-only open or a file bucket, or
@@ -1965,6 +2113,7 @@ class NatsKvBucket:
             drop_file_storage=drop_file_storage,
             max_bytes=max_bytes,
             replicas=replicas,
+            subject_delete_marker_ttl=subject_delete_marker_ttl,
         )
         return cls(
             client=client,
@@ -1983,6 +2132,7 @@ class NatsKvBucket:
             on_recreated=on_recreated,
             max_bytes=max_bytes,
             replicas=replicas,
+            subject_delete_marker_ttl=subject_delete_marker_ttl,
         )
 
     # ------------------------------------------------------------------
@@ -2031,6 +2181,7 @@ class NatsKvBucket:
             detect_creation=self._on_recreated is not None,
             max_bytes=self._max_bytes,
             replicas=self._replicas,
+            subject_delete_marker_ttl=self._marker_ttl,
         )
         self._kv = binding.kv
         self._entry_ttl = binding.entry_ttl

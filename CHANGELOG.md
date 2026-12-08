@@ -6,6 +6,25 @@ packages (bumped in lock-step).
 
 ## Unreleased
 
+### nats: a declared KV bucket can ask the server to mark a key that expired
+
+A key that went by age -- its per-entry `Nats-TTL` ran out, or the bucket's expiry -- left no message behind, so a
+watcher was never told it went. NATS 2.11+ writes a marker in its place (`Nats-Marker-Reason: MaxAge`) when the
+stream sets `subject_delete_marker_ttl` (ADR-43 "Limit Markers", ADR-48), and 3tears always built it unset.
+
+**New:** `NatsClient.ensure_kv_bucket(subject_delete_marker_ttl=)` (a `timedelta`, default `None`) and
+`build_kv_stream_config(subject_delete_marker_ttl_seconds=)` (default `None`). At least one second. It is in the
+compared and reconciled fields (`RECONCILED_KV_STREAM_FIELDS`) ENABLE-ONLY: turned on in place on a live bucket that
+lacks it, never turned off (a declaration not asking asks nothing), a different live lifetime changed only by a
+declarer that owns the bucket; remembered with the declaration, so a memory bucket a NATS restart wiped comes back with
+it, and kept by a handle's self-heal re-open. A server that accepts the create or update without it (older than 2.11)
+is refused with a `KvError` naming the fix. On a bucket keeping more than one revision per key the server raises any
+shorter per-entry TTL to the marker lifetime (ADR-43); with `history=1` it does not.
+
+**Consumers:** nothing changes until a declarer passes it; no bucket asks for it in this release. The keyword is on
+`NatsClient.ensure_kv_bucket` only, not yet on the `KvDeclaring` protocol (whose implementers, the core testing fake
+among them, would all have to take it first).
+
 ### core: a route holds its gate's own answer longer, where that answer is purged
 
 One route can serve two kinds of answer: a gate's own (scope `~s1`, the gate's part alone), which a serving side may
