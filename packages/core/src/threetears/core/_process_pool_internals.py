@@ -18,13 +18,23 @@ The surface, and why each is used:
 ``ProcessPoolExecutor._processes``
     :func:`kill_live_workers` and :func:`a_worker_died`. The executor's worker processes by pid; None once it is shut
     down. ``kill_workers`` reads the same map; the standard library offers no public view of an executor's processes.
+
+``concurrent.futures.process._ExecutorManagerThread``
+    :func:`executor_of`. The thread an executor answers its jobs on, and hears its workers' deaths on (it waits on
+    their sentinels); the standard library names no such thread publicly. Read by
+    :mod:`threetears.core.testing.unheard_deaths` alone, which holds that thread from hearing a death.
+
+``ProcessPoolExecutor._pending_work_items``
+    :func:`jobs_taken`. The jobs an executor has taken and not yet answered; no public count exists. Read by
+    :mod:`threetears.core.testing.unheard_deaths` alone.
 """
 
 from __future__ import annotations
 
-from concurrent.futures import ProcessPoolExecutor
+import threading
+from concurrent.futures import ProcessPoolExecutor, process as futures_process
 
-__all__ = ["a_worker_died", "kill_live_workers"]
+__all__ = ["a_worker_died", "executor_of", "jobs_taken", "kill_live_workers"]
 
 
 def kill_live_workers(pool: ProcessPoolExecutor) -> None:
@@ -69,3 +79,28 @@ def a_worker_died(pool: ProcessPoolExecutor) -> bool:
         except ValueError:  # NOSILENT: joined and closed already: it ended
             return True
     return False
+
+
+def executor_of(thread: threading.Thread) -> ProcessPoolExecutor | None:
+    """the executor whose own thread ``thread`` is: the one it answers jobs on and hears its workers' deaths on.
+
+    :param thread: a thread
+    :ptype thread: threading.Thread
+    :return: its executor; None for any other thread, or once the executor is gone
+    :rtype: ProcessPoolExecutor | None
+    """
+    if not isinstance(thread, futures_process._ExecutorManagerThread):
+        return None
+    executor: ProcessPoolExecutor | None = thread.executor_reference()
+    return executor
+
+
+def jobs_taken(pool: ProcessPoolExecutor) -> int:
+    """the jobs ``pool`` has taken and not yet answered.
+
+    :param pool: the executor
+    :ptype pool: ProcessPoolExecutor
+    :return: how many
+    :rtype: int
+    """
+    return len(pool._pending_work_items)
