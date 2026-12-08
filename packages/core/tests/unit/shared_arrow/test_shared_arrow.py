@@ -14,6 +14,7 @@ import contextlib
 import fcntl
 import gc
 import logging
+import multiprocessing.connection
 import os
 import shutil
 import signal
@@ -22,7 +23,7 @@ import sys
 import threading
 import time
 from collections.abc import AsyncIterator, Callable, Iterator
-from concurrent.futures.process import BrokenProcessPool, ProcessPoolExecutor
+from concurrent.futures.process import BrokenProcessPool, ProcessPoolExecutor, _ExecutorManagerThread
 from pathlib import Path
 from typing import Any
 
@@ -920,7 +921,8 @@ class TestAWorkerDeathIsSaid:
 
 
 def _reaped(pid: int) -> bool:
-    """whether process ``pid`` is gone, its exit collected: a dead worker the executor has joined.
+    """whether process ``pid`` is gone, its exit collected: by the fork server, which forked it and reaps it, never
+    by the executor. The executor and the pool's watch may not have heard the death yet.
 
     :return: whether it is
     :rtype: bool
@@ -930,6 +932,67 @@ def _reaped(pid: int) -> bool:
     except ProcessLookupError:
         return True
     return False
+
+
+class _Deaf:
+    """a pool's executor thread and its watch on its workers' lifelines, held from hearing a death until
+    :meth:`hear`: ``multiprocessing.connection.wait``, which both wait in, patched (installed before the pool's first
+    job, so every wait of theirs goes through it). :meth:`hold` wakes each of them out of the wait it is in and parks
+    it; the threads named then stay parked until :meth:`hear`, then wait as before and hear what they missed. Every
+    other caller (another generation's threads, a process's ``is_alive``) waits as before.
+    """
+
+    def __init__(self, monkeypatch: pytest.MonkeyPatch, pool: str) -> None:
+        self._pool = pool
+        self._control, self._poke = os.pipe()
+        self._heard = threading.Event()
+        self._parked = threading.Semaphore(0)
+        #: the threads held, named once by :meth:`hold` and never changed after
+        self._held: frozenset[threading.Thread] = frozenset()
+        self._wait = multiprocessing.connection.wait
+        monkeypatch.setattr(multiprocessing.connection, "wait", self._gated)
+
+    def _listens(self, thread: threading.Thread) -> bool:
+        return isinstance(thread, _ExecutorManagerThread) or thread.name == f"shared-arrow-watch-{self._pool}"
+
+    def _gated(self, objects: Any, timeout: float | None = None) -> list[Any]:
+        thread = threading.current_thread()
+        if not self._listens(thread):
+            return self._wait(objects, timeout)
+        ready = self._wait([*objects, self._control], timeout)
+        if self._control not in ready:
+            return ready
+        if thread in self._held:
+            self._parked.release()
+            self._heard.wait()
+        return self._wait(objects, timeout)
+
+    def hold(self) -> None:
+        """park the pool's executor thread and its watch: both out of their waits, neither hearing anything."""
+        self._held = frozenset(thread for thread in threading.enumerate() if self._listens(thread))
+        assert len(self._held) == 2, f"the executor's thread and the watch, not {self._held}"
+        os.write(self._poke, b"x")
+        for _ in self._held:
+            assert self._parked.acquire(timeout=30), "a held thread parked"
+
+    def _executor(self) -> _ExecutorManagerThread:
+        return next(thread for thread in self._held if isinstance(thread, _ExecutorManagerThread))
+
+    def died(self) -> bool:
+        """whether a worker of the held pool has ended, as its processes say it (the fork server said its exit)."""
+        return not all(process.is_alive() for process in tuple(self._executor().processes.values()))
+
+    def given(self) -> bool:
+        """whether the held pool has taken a job on since it was held."""
+        return bool(self._executor().pending_work_items)
+
+    def hear(self) -> None:
+        """let the held threads wait again: each hears what it missed."""
+        self._heard.set()
+
+    def close(self) -> None:
+        os.close(self._control)
+        os.close(self._poke)
 
 
 def _stopped(pid: int) -> bool:
@@ -1008,6 +1071,31 @@ class TestADeadWorkersPoolIsReplaced:
         assert single.replaced == 1
         assert caplog.text.count("worker died") == 1
         await _until(lambda: store.versions() == ("v2",), "the dead worker's v1 swept")
+
+    async def test_a_job_given_after_its_worker_died_unheard_runs_on_the_replacement(
+        self, store: SharedArrowStore, single: SharedArrowPool, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        # the worker dies idle, and neither the executor's thread nor the pool's watch has heard it when the next job
+        # is given (CI 2026-12-08, a loaded host): the pool must not take the job on, which the executor would fail
+        # whole with BrokenProcessPool once it heard; the job goes to the replacement, as run() says
+        deaf = _Deaf(monkeypatch, "single")
+        try:
+            store.publish("v1", {TABLE: _table(1)})
+            dead = (await single.run(jobs.process_id)).value
+            deaf.hold()
+            os.kill(dead, signal.SIGKILL)
+            # dead as the pool's own processes say it: the fork server has said its exit
+            await _until(deaf.died, "the fork server saying the worker's exit")
+
+            given = asyncio.ensure_future(single.run(jobs.column_sum, TABLE, "a"))
+            await _until(lambda: given.done() or deaf.given(), "the job given")
+            deaf.hear()
+            assert (await given).value == ROWS, "the job ran on the replacement"
+            assert single.replaced == 1
+        finally:
+            deaf.hear()
+            await single.close()
+            deaf.close()
 
     async def test_a_broken_pool_is_shut_down_by_its_reaper_alone(
         self, single: SharedArrowPool, monkeypatch: pytest.MonkeyPatch

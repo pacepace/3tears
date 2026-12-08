@@ -9,6 +9,15 @@ packages (bumped in lock-step).
 This patch line (0.96.x) takes new public API by the project owner's standing decision for the line, which is why the
 API-growth version check is red on it.
 
+### core: a job given after its shared Arrow worker died, unheard, runs on the replacement
+
+**Fixed:** a `SharedArrowPool` job given while its worker was dead, before the executor's thread or the pool's watch
+had heard the death, was taken by the dead pool and then failed with `BrokenProcessPool` though it never ran (3tears
+CI, 2026-12-08, one run of 14 on a loaded host). `run()` says such a job goes to the replacement; now the pool checks
+its workers' processes (their sentinels, no wait) before giving a job, retires a pool with a dead one as a heard death
+does, and the job waits for the replacement. A worker that dies after that check still fails the job given to it. No
+API change. Consumers: nothing to do.
+
 ### core: a copy holding several records that name no file takes them all with no outside wake
 
 **Fixed:** a copy follower's pass takes at most one change record that names no file (an older writer's, mid-roll) a
