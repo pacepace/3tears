@@ -3762,7 +3762,8 @@ class _KeyWatchConsumer:
         # one task a frame: a watch hears a few frames a heartbeat, so this is never a hot path
         receiving = asyncio.create_task(self._subscription.next_msg(timeout=timeout))
         try:
-            await asyncio.wait({receiving, reconnected}, return_when=asyncio.FIRST_COMPLETED)
+            waited: set[asyncio.Future[Any]] = {receiving, reconnected}
+            await asyncio.wait(waited, return_when=asyncio.FIRST_COMPLETED)
         finally:
             if not receiving.done():
                 await cancel_and_wait(receiving)
