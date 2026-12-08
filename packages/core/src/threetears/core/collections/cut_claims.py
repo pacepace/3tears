@@ -9,7 +9,8 @@ without doing the work.
 position, no key, no copy, and runs no worker job. The holder, once it holds the lease, reads where the cut stands again
 (another pod may have advanced it between the moment this pod saw the cut behind and the moment it took the lease),
 does nothing when the listing already reaches the position its copy holds, and otherwise hands the cut and where it
-stands to the ``advance`` callback it was given, which makes and lists the file and answers the position it reached.
+stands to the ``advance`` callback given with that claim, which makes and lists the file and answers the position it
+reached.
 Then it reads the listing once more: the cut's listed ``reached`` must now be what the callback answered, or the
 advance failed. Then it lets the lease go.
 
@@ -56,6 +57,10 @@ owner, 2026-12-08: all of this lives in 3tears on its key-watch, lease and claim
 listing read again confirms an advance, and still under the lease, the cut's landed note is raised to the version the
 listing names (:attr:`CutOutcome.version`, from the same one read of ``live.json``); a claim that finds the cut current
 repairs a note behind it. A failed announcement is logged and the advance stands.
+
+**The advance is given per call** (``claim(..., advance=)``, ``advance_behind(..., advance=)``; the one the claims
+were built with is the default): a consumer's work often only runs inside its own pass (its pins, its sources, its
+per-pass state), so one long-lived :class:`CutClaims` serves every pass, each with its own advance.
 
 **Several at once** (:meth:`CutClaims.advance_behind`): the cuts that are behind are tried in the order given, at most
 ``concurrency`` held at once in this pod. A cut is claimed only when a slot is free, so this pod never sits on a lease it
@@ -300,8 +305,8 @@ class CutClaims:
     :param listing: the 3tears file-set writer over the volume the cuts' files are listed on; where a cut stands is
         read through it (:meth:`~threetears.core.collections.file_sets.FileSetWriter.live_positions`)
     :ptype listing: FileSetWriter
-    :param advance: makes and lists a cut's next file (:data:`Advance`)
-    :ptype advance: Advance
+    :param advance: the advance a claim runs when its call gives none (:data:`Advance`); None: every call gives its own
+    :ptype advance: Advance | None
     :param ttl: the lease's TTL (:data:`CUT_LEASE_TTL`)
     :ptype ttl: timedelta
     :param renew_every: the lease's renewal (:data:`CUT_LEASE_RENEW_EVERY`)
@@ -320,7 +325,7 @@ class CutClaims:
         lease: KVLease,
         *,
         listing: FileSetWriter,
-        advance: Advance,
+        advance: Advance | None = None,
         ttl: timedelta = CUT_LEASE_TTL,
         renew_every: timedelta = CUT_LEASE_RENEW_EVERY,
         key_prefix: str = CUT_LEASE_PREFIX,
@@ -390,23 +395,40 @@ class CutClaims:
         :return: the standing
         :rtype: CutStanding
         """
-        return (await self._listed(cut))[0]
+        return (await self.listed(cut))[0]
 
-    async def _listed(self, cut: CutKey) -> tuple[CutStanding, int | None]:
-        """where ``cut`` stands and the version its listing names, from one read of ``live.json``."""
+    async def listed(self, cut: CutKey) -> tuple[CutStanding, int | None]:
+        """where ``cut`` stands and the version its listing names, from one read of ``live.json`` (no data file
+        opened, no lease taken).
+
+        :param cut: the cut
+        :ptype cut: CutKey
+        :return: the standing, and the listed version (None when the cut has no file)
+        :rtype: tuple[CutStanding, int | None]
+        :raises ListingWithoutPositionsError: when the cut's listing records no position
+        """
         positions = await self._listing.live_positions(cut.set_name, cut.cut)
         return standing_of(positions), None if positions is None else positions.version
 
-    async def claim(self, cut: CutKey, wanted: CutPosition) -> CutOutcome:
-        """claim ``cut`` and, held, bring its files to ``wanted``; skip it when another pod holds it.
+    async def claim(self, cut: CutKey, wanted: CutPosition, *, advance: Advance | None = None) -> CutOutcome:
+        """claim ``cut`` and, held, bring its files to ``wanted`` through ``advance``; skip it when another pod holds
+        it.
 
         :param cut: the cut
         :ptype cut: CutKey
         :param wanted: the position this pod's copy holds, which the cut's files should reach
         :ptype wanted: CutPosition
+        :param advance: makes and lists the cut's next file, run only when this pod holds the cut and its listing is
+            behind ``wanted`` (:data:`Advance`); this call's alone, so the caller's pass owns the work. None: the
+            one the claims were built with
+        :ptype advance: Advance | None
         :return: what it came to
         :rtype: CutOutcome
+        :raises ValueError: when neither this call nor the claims give an advance
         """
+        work = advance if advance is not None else self._advance
+        if work is None:
+            raise ValueError(f"claiming {cut.set_name}/{cut.cut} needs an advance: pass claim(..., advance=)")
         extra = {"set": cut.set_name, "cut": cut.cut}
         held: HeldLease | None = None
         try:
@@ -423,18 +445,18 @@ class CutClaims:
         outcome = CutOutcome(cut, Outcome.HELD_ELSEWHERE)
         if held is not None:
             async with held:
-                outcome = await self._under_lease(held, cut, wanted, extra)
+                outcome = await self._under_lease(held, cut, wanted, work, extra)
         _CLAIMS.labels(outcome=outcome.outcome.value).inc()
         for hook in self._outcome_hooks:
             hook(outcome)
         return outcome
 
     async def _under_lease(
-        self, held: HeldLease, cut: CutKey, wanted: CutPosition, extra: Mapping[str, str]
+        self, held: HeldLease, cut: CutKey, wanted: CutPosition, advance: Advance, extra: Mapping[str, str]
     ) -> CutOutcome:
         """the held work raced against the lease's loss: the work's outcome, :attr:`Outcome.LOST` when the lease went
         first (the work cancelled), :attr:`Outcome.FAILED` when the work raised."""
-        work = asyncio.create_task(self._held_work(cut, wanted), name=f"reader-cut:{cut.set_name}/{cut.cut}")
+        work = asyncio.create_task(self._held_work(cut, wanted, advance), name=f"reader-cut:{cut.set_name}/{cut.cut}")
         lost = asyncio.create_task(held.until_lost())
         try:
             await asyncio.wait({work, lost}, return_when=asyncio.FIRST_COMPLETED)
@@ -459,16 +481,16 @@ class CutClaims:
                 outcome = CutOutcome(cut, Outcome.FAILED)
         return outcome
 
-    async def _held_work(self, cut: CutKey, wanted: CutPosition) -> CutOutcome:
+    async def _held_work(self, cut: CutKey, wanted: CutPosition, advance: Advance) -> CutOutcome:
         """the work under the lease: where the cut stands read again, then the callback unless the listing already
         reaches ``wanted``, then the listing read once more to hold the callback to its answer.
 
         :raises ListingWithoutPositionsError: when the cut's listing records no position
         """
-        standing, version = await self._listed(cut)
+        standing, version = await self.listed(cut)
         outcome = CutOutcome(cut, Outcome.CURRENT, standing=standing, version=version)
         if not reaches(standing, wanted):
-            outcome = await self._advanced(cut, standing)
+            outcome = await self._advanced(cut, standing, advance)
         await self._announced(outcome)
         return outcome
 
@@ -491,7 +513,7 @@ class CutClaims:
                 extra={"set": outcome.cut.set_name, "cut": outcome.cut.cut, "version": outcome.version},
             )
 
-    async def _advanced(self, cut: CutKey, standing: CutStanding) -> CutOutcome:
+    async def _advanced(self, cut: CutKey, standing: CutStanding, advance: Advance) -> CutOutcome:
         """the callback run from ``standing``, then the listing read once more to hold it to its answer; an answer of
         None (nothing listed) is :attr:`Outcome.UNCHANGED`, the listing not read again.
 
@@ -500,7 +522,7 @@ class CutClaims:
         extra = {"set": cut.set_name, "cut": cut.cut}
         if isinstance(standing, NoFile):
             log.info("file-set cut: the cut needs a full", extra={"extra_data": {**extra, "reason": standing.reason}})
-        reached = await self._advance(cut, standing)
+        reached = await advance(cut, standing)
         outcome = CutOutcome(cut, Outcome.UNCHANGED, standing=standing)
         if reached is not None:
             outcome = await self._held_to(cut, standing, reached)
@@ -512,7 +534,7 @@ class CutClaims:
         :raises ListingWithoutPositionsError: when the cut's listing then records no position
         """
         extra = {"set": cut.set_name, "cut": cut.cut}
-        listed, version = await self._listed(cut)
+        listed, version = await self.listed(cut)
         outcome = CutOutcome(cut, Outcome.ADVANCED, standing=standing, reached=reached, version=version)
         if not isinstance(listed, Recorded) or dict(listed.reached) != dict(reached):
             # the listing does not reach what the callback answered (it listed other positions, none, or a version
@@ -532,7 +554,7 @@ class CutClaims:
         return outcome
 
     async def advance_behind(
-        self, behind: Sequence[tuple[CutKey, CutPosition]], *, concurrency: int
+        self, behind: Sequence[tuple[CutKey, CutPosition]], *, concurrency: int, advance: Advance | None = None
     ) -> tuple[CutOutcome, ...]:
         """one pass over the cuts that are behind: each claimed as a slot frees, at most ``concurrency`` held at once.
 
@@ -540,16 +562,21 @@ class CutClaims:
         :ptype behind: Sequence[tuple[CutKey, CutPosition]]
         :param concurrency: the most cuts this pod works on at once
         :ptype concurrency: int
+        :param advance: makes and lists a held cut's next file (:data:`Advance`), this pass's; None: the one the
+            claims were built with
+        :ptype advance: Advance | None
         :return: each cut's outcome, in the order given
         :rtype: tuple[CutOutcome, ...]
-        :raises ValueError: when ``concurrency`` is below one
+        :raises ValueError: when ``concurrency`` is below one, or neither this call nor the claims give an advance
         """
+        if advance is None and self._advance is None:
+            raise ValueError("a pass over cuts needs an advance: pass advance_behind(..., advance=)")
         if concurrency < 1:
             raise ValueError(f"a pass works on at least one cut at once, not {concurrency}")
         slots = asyncio.Semaphore(concurrency)
 
         async def one(cut: CutKey, wanted: CutPosition) -> CutOutcome:
             async with slots:
-                return await self.claim(cut, wanted)
+                return await self.claim(cut, wanted, advance=advance)
 
         return tuple(await asyncio.gather(*(one(cut, wanted) for cut, wanted in behind)))

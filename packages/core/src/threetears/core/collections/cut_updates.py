@@ -704,8 +704,10 @@ async def update_cuts(
         done[cut] = written
         return _advanced_to(written)
 
-    claims = CutClaims(lease, listing=writer, advance=advance, key_prefix=key_prefix)
-    outcomes = await claims.advance_behind([(cut, at.wanted) for cut in specs], concurrency=concurrency)
+    claims = CutClaims(lease, listing=writer, key_prefix=key_prefix)
+    outcomes = await claims.advance_behind(
+        [(cut, at.wanted) for cut in specs], concurrency=concurrency, advance=advance
+    )
     return tuple(CutUpdate(outcome, done.get(outcome.cut)) for outcome in outcomes)
 
 
@@ -1082,9 +1084,9 @@ async def update_set(
             done[cut] = _logged(written)
             return _advanced_to(written)
 
-        claims = CutClaims(lease, listing=writer, advance=advance, key_prefix=key_prefix)
+        claims = CutClaims(lease, listing=writer, key_prefix=key_prefix)
         outcomes = await claims.advance_behind(
-            [(CutKey(set_name, cut), at.wanted) for cut in named], concurrency=concurrency
+            [(CutKey(set_name, cut), at.wanted) for cut in named], concurrency=concurrency, advance=advance
         )
     finally:
         if moved.segment is not None:
