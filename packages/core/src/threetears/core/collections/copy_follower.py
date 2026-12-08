@@ -848,6 +848,9 @@ _NO_CHANGE_VERSIONS: Final[Mapping[tuple[str, str], int | None]] = frozen()
 #: no change record read ahead of a take (:meth:`CopyFollower._take_files_of`)
 _NO_RECORDS: Final[Mapping[str, Any]] = frozen()
 
+#: no table's change records read by a pass's take (:attr:`_FinishedTake.records`, :meth:`CopyFollower._stage`)
+_NO_TABLE_RECORDS: Final[Mapping[str, Mapping[str, Any]]] = frozen()
+
 #: no table holds keys heard as keys (:meth:`CopyFollower._heard_held_states`)
 _NO_NAMED: Final[Mapping[str, frozenset[str] | None]] = frozen()
 
@@ -2441,12 +2444,15 @@ class _FinishedTake:
     :ivar cut: of ``ready``, the states taken in part (past the pass's room alone): kept staged until whole
     :ivar left: the states a pass past its bound left in their files (whole states across every table,
         :meth:`CopyFollower._bound_plan`): held back in the label, the status and what listeners are told
+    :ivar records: by table, each epoch's change record the take read (one an epoch, never one a key): the pass's
+        stage merges from them, never reading the log for them again (:meth:`CopyFollower._merge_inputs`)
     """
 
     ready: frozenset[str] = frozenset()
     fixed: frozenset[int] = frozenset()
     cut: frozenset[str] = frozenset()
     left: frozenset[str] = frozenset()
+    records: Mapping[str, Mapping[str, Any]] = _NO_TABLE_RECORDS
 
 
 @dataclass(frozen=True, slots=True, eq=False)
@@ -5477,6 +5483,8 @@ class CopyFollower:
         )
         took = room < PASS_STAGE_KEYS
         fixed: list[int] = []  # function-local: the batches of finished changes this take adds, by identity
+        # function-local: by table, each epoch's change record the take read, handed to the pass's stage; one an epoch
+        taken_records: dict[str, dict[str, Any]] = {}
         ready: frozenset[str] = frozenset()
         cut: frozenset[str] = frozenset()
         if writing and bounds and before is not None:
@@ -5490,7 +5498,8 @@ class CopyFollower:
                 reads = [(epoch, frozenset[str]()) for epoch, states in only.items() if states]
                 if not reads:
                     continue
-                heard, batch = await self._take_files_of(name, reads, frozen(only))
+                heard, batch, read = await self._take_files_of(name, reads, frozen(only))
+                taken_records.setdefault(name, {}).update(read)
                 if batch is not None:
                     fixed.append(id(batch))
                 took = True
@@ -5522,11 +5531,12 @@ class CopyFollower:
                     continue
                 # taken whole, but only from a file its write saved: the worker leaves one rewritten from L3 (and every
                 # later one) in its file (held_files_job, a table of no scope taken alone)
-                heard, batch = await self._take_files_of(
+                heard, batch, read = await self._take_files_of(
                     name,
                     [(epoch, frozenset[str]()) for epoch in whole_fit],
                     frozen(dict.fromkeys(whole_fit, frozenset[str]())),
                 )
+                taken_records.setdefault(name, {}).update(read)
                 if batch is not None:
                     fixed.append(id(batch))
                 took = True
@@ -5581,7 +5591,8 @@ class CopyFollower:
                 self._poked.set()
             if not fit:
                 continue
-            heard, _ = await self._take_files_of(name, fit, ahead=records.get(name, _NO_RECORDS))
+            heard, _, read = await self._take_files_of(name, fit, ahead=records.get(name, _NO_RECORDS))
+            taken_records.setdefault(name, {}).update(read)
             took = True
             room -= heard
         # the states of what is left held by file name of a table no wait holds, but a write's: left for the bound
@@ -5599,7 +5610,13 @@ class CopyFollower:
         )
         # a state taken in part applies (its label held back by the changes left, _waiting_scopes); every other state
         # left in a file is held back by the pass, its keys heard staying heard
-        return _FinishedTake(ready=ready, fixed=frozenset(fixed), cut=cut, left=frozenset(left) - held - part)
+        return _FinishedTake(
+            ready=ready,
+            fixed=frozenset(fixed),
+            cut=cut,
+            left=frozenset(left) - held - part,
+            records=frozen({name: frozen(read) for name, read in taken_records.items()}),
+        )
 
     async def _heard_held_states(self, held: frozenset[str]) -> Mapping[str, frozenset[str] | None]:
         """each table of a state that holds keys heard as keys (not parked behind the write), with the held states those
@@ -6273,7 +6290,7 @@ class CopyFollower:
         only: Mapping[str, frozenset[str]] = _NO_ONLY,
         *,
         ahead: Mapping[str, Any] = _NO_RECORDS,
-    ) -> tuple[int, Any]:
+    ) -> tuple[int, Any, Mapping[str, Any]]:
         """one table's part of :meth:`_take_held_files`: ``due``'s files read, oldest first, each less the states left
         in it, which stay held by its name.
 
@@ -6285,8 +6302,9 @@ class CopyFollower:
             other state stays in its file, and so do these unless its write saved the file
             (:func:`~threetears.core.collections.copy_key_work.held_files_job`)
         :ptype only: Mapping[str, frozenset[str]]
-        :return: the keys heard, and the batch of them added to the table's keys heard (None for none)
-        :rtype: tuple[int, pyarrow.Table | None]
+        :return: the keys heard, the batch of them added to the table's keys heard (None for none), and each epoch's
+            change record read for the take (for the pass's stage: the log read once a table, :meth:`_merge_inputs`)
+        :rtype: tuple[int, pyarrow.Table | None, Mapping[str, EpochChange]]
         :raises GenerationUnavailableError: when the log cannot be read (the pass fails and is tried again)
         """
         state = self._states[name]
@@ -6412,7 +6430,7 @@ class CopyFollower:
         await self._drained()
         state = self._states[name]
         if state.whole is not None:
-            return 0, None
+            return 0, None, _NO_RECORDS
         kept = without_entries(state.files_heard, [epoch for epoch in taken if epoch in state.files_heard])
         # an epoch read less the states left keeps only those, with their keys; one named by its record now, its states
         renamed = {epoch: entry for epoch, entry in (*named.items(), *partly.items()) if epoch in kept}
@@ -6450,7 +6468,8 @@ class CopyFollower:
                 }
             },
         )
-        return count, added
+        in_hand = frozen({epoch: record for epoch, record in zip(epochs, records, strict=True) if record is not None})
+        return count, added, in_hand
 
     async def _past_start_parts(self) -> None:
         """as the owner (under the pass lock), on the first pass after a start loaded the full: of each table whose key
@@ -8513,9 +8532,17 @@ class CopyFollower:
             try:
                 # a pass that held scopes back for the bound parks nothing: the keys it puts back may be theirs
                 await self._stage(
-                    first_round, {}, held - ready, bars, park=None if deferred else writes - ready, finished=ready
+                    first_round,
+                    {},
+                    held - ready,
+                    bars,
+                    park=None if deferred else writes - ready,
+                    finished=ready,
+                    records=finished.records,
                 )
-                await self._stage(pending, whole, held, bars, park=None if deferred else writes)
+                await self._stage(
+                    pending, whole, held, bars, park=None if deferred else writes, records=finished.records
+                )
                 await self._stage_partitions(partitions, held)
             except LookupError as exc:
                 # stages were lost while this pass staged: what it had not staged is put back, and the stage of each
@@ -10444,9 +10471,11 @@ class CopyFollower:
         *,
         park: frozenset[str] | None = None,
         finished: frozenset[str] | None = None,
+        records: Mapping[str, Mapping[str, Any]] = _NO_TABLE_RECORDS,
     ) -> None:
         """stage each table's change beside the copy, a page at a time, onto what earlier passes staged. Each table's
-        entry leaves ``pending`` or ``whole`` once its stage is complete.
+        entry leaves ``pending`` or ``whole`` once its stage is complete. ``records``: by table, the change records this
+        pass's take read already (:attr:`_FinishedTake.records`), so the merge never reads them from the log again.
 
         :param pending: the batches taken, by table
         :ptype pending: dict[str, tuple[Any, ...]]
@@ -10548,7 +10577,9 @@ class CopyFollower:
                 except Exception as exc:
                     # nothing of this pass staged: the table's earlier stage is whole and kept (below)
                     raise _PartlyStaged(exc, None) from exc
-                staged = await self._stage_keyed(table, take, keys_stage, rows_stage, table_held)
+                staged = await self._stage_keyed(
+                    table, take, keys_stage, rows_stage, table_held, ahead=records.get(name, _NO_RECORDS)
+                )
             except _PartlyStaged as part:
                 # the table keeps its stage, earlier passes' and the pages this one finished; every key taken goes back
                 # pending (_unstaged), and the next pass reads only those not staged (_taken). The pass fails as it did
@@ -10842,6 +10873,8 @@ class CopyFollower:
         keys_stage: str,
         rows_stage: str,
         held: frozenset[str],
+        *,
+        ahead: Mapping[str, Any] = _NO_RECORDS,
     ) -> _Staged:
         """stage some keys' rows, read from L3 by key a page at a time -- or, for a table that opts in to delta files,
         merged from their epochs' files onto the copy's rows (:meth:`_merge_from_files`), L3 read only for a key whose
@@ -10865,13 +10898,15 @@ class CopyFollower:
         """
         if table.delta_files and isinstance(self._backend, _StagesMergedRows):
             # the merge's rows and its pages stay in the store, cut in the copy's worker (:meth:`_stage_merged`)
-            return await self._stage_merged(table, take, keys_stage, rows_stage, held)
+            return await self._stage_merged(table, take, keys_stage, rows_stage, held, ahead=ahead)
         at = table.scope_in_key
         held_scopes = _scope_array(held) if held else None
         #: for a table that opts in to delta files: every key's row merged from its epochs' files, once this pass
         fallbacks: dict[str, dict[str, Any]] = {}
         try:
-            from_files = await self._merge_from_files(table, take, fallbacks) if table.delta_files else None
+            from_files = (
+                await self._merge_from_files(table, take, fallbacks, ahead=ahead) if table.delta_files else None
+            )
         except _FileWaitError, LookupError:
             raise
         except Exception as exc:
@@ -10987,6 +11022,8 @@ class CopyFollower:
         keys_stage: str,
         rows_stage: str,
         held: frozenset[str],
+        *,
+        ahead: Mapping[str, Any] = _NO_RECORDS,
     ) -> _Staged:
         """:meth:`_stage_keyed` of a table that opts in to delta files, over a backend whose stage holds its store's
         tables (:class:`_StagesMergedRows`): the merge, and each page's held scopes, filters and cut, run in the copy's
@@ -11020,7 +11057,7 @@ class CopyFollower:
         # function-local: the keys read from L3 this pass, by why
         fallbacks: dict[str, dict[str, Any]] = {}
         try:
-            merged = await self._merged_in_store(table, take, fallbacks, held, row_scoped)
+            merged = await self._merged_in_store(table, take, fallbacks, held, row_scoped, ahead=ahead)
         except _FileWaitError, LookupError:
             raise
         except Exception as exc:
@@ -11109,6 +11146,8 @@ class CopyFollower:
         fallbacks: dict[str, dict[str, Any]],
         held: frozenset[str],
         row_scoped: bool,
+        *,
+        ahead: Mapping[str, Any] = _NO_RECORDS,
     ) -> _MergedStage:
         """a pass's merge of a table that opts in to delta files, and its pages cut, in the copy's worker, written into
         a slot of the backend's store (``copy_key_work.merged_job`` with ``staging``) and claimed here mapped. The
@@ -11131,7 +11170,7 @@ class CopyFollower:
         """
         backend = self._backend
         assert isinstance(backend, _StagesMergedRows)  # noqa: S101 -- _stage_keyed's condition
-        plan, named, whys, root, flags, as_is = await self._merge_inputs(table, take)
+        plan, named, whys, root, flags, as_is = await self._merge_inputs(table, take, ahead=ahead)
         count = take.keys.num_rows
         if flags is not None and bool(flags.all()):
             # every key's row is a file's, applied as it is (never a table whose scope is in its rows, _as_is): its
@@ -11511,7 +11550,12 @@ class CopyFollower:
         return rows[0]
 
     async def _merge_from_files(
-        self, table: FollowedTable, take: _Take, fallbacks: dict[str, dict[str, Any]]
+        self,
+        table: FollowedTable,
+        take: _Take,
+        fallbacks: dict[str, dict[str, Any]],
+        *,
+        ahead: Mapping[str, Any] = _NO_RECORDS,
     ) -> _FromFiles:
         """every key's row of a table that opts in to delta files, from its epochs' files: the row the copy holds, with
         every change of it in each epoch it was heard at applied in order, as L3 merged them
@@ -11547,7 +11591,7 @@ class CopyFollower:
         :raises _FileWaitError: when an epoch's file is missing or unreadable
         :raises GenerationUnavailableError: when the log cannot be read (the pass fails and is tried again)
         """
-        plan, named, whys, root, flags, as_is = await self._merge_inputs(table, take)
+        plan, named, whys, root, flags, as_is = await self._merge_inputs(table, take, ahead=ahead)
         if flags is not None and bool(flags.all()):
             empty = pa.schema(list(self._reads[table.name].types.items())).empty_table()
             return _FromFiles(
@@ -11600,7 +11644,7 @@ class CopyFollower:
         )
 
     async def _merge_inputs(
-        self, table: FollowedTable, take: _Take
+        self, table: FollowedTable, take: _Take, *, ahead: Mapping[str, Any] = _NO_RECORDS
     ) -> tuple[_EpochPlan, dict[str, str], dict[str, str], Path | None, Any, tuple[tuple[str, Any, int], ...]]:
         """what a pass's merge of a table that opts in to delta files starts from: the epoch plan, each epoch's file
         (or why it names none), the files' directory, and the files applied as they are with the keys they hold.
@@ -11609,6 +11653,8 @@ class CopyFollower:
         :ptype table: FollowedTable
         :param take: the pass's keys at their epochs
         :ptype take: _Take
+        :param ahead: each epoch's change record this pass's take read already (:meth:`_take_files_of`): not read again
+        :ptype ahead: Mapping[str, EpochChange]
         :return: the plan, the files named, the whys, the root, the as-is keys' flags (None for none) and the files
         :rtype: tuple
         :raises _FileWaitError: when an epoch's record is gone
@@ -11619,11 +11665,15 @@ class CopyFollower:
         whys: dict[str, str] = {}
         # every epoch's record in one read of the log (a key): one read an epoch was 560 round trips for one load's
         # pass, 23-47 s of its staging (replay run 20, 2026-11-29)
-        records = (
-            (None,) * len(plan.order)
-            if self._changes is None
-            else await read_changes(self._changes, table.name, plan.order)
+        # the records the pass's take read already are not read again (why: the take of changes held by file name
+        # reads their records to find their files, and the merge read every one again, two reads of the log a pass)
+        asked = [epoch for epoch in plan.order if epoch not in ahead]
+        fresh = (
+            dict(zip(asked, await read_changes(self._changes, table.name, asked), strict=True))
+            if asked and self._changes is not None
+            else {}
         )
+        records = tuple(ahead[epoch] if epoch in ahead else fresh.get(epoch) for epoch in plan.order)
         for epoch, record in zip(plan.order, records, strict=True):
             if record is None:
                 # never read from L3 (decision 29): no record names a file, so the writer recovers the table
