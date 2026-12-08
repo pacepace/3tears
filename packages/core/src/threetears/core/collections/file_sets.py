@@ -35,7 +35,8 @@ copied into a hand-off on a thread first: every written row twice (audit 2026-12
 Plain tables and lent rows mix in one call; only the plain ones are handed.
 
 **What it answers.** Each call answers the version's record (:class:`FileSetVersion`): the files it wrote and the live
-chain (the newest full and every file after it, and the live version's first view), which :func:`live_files` gives in
+chain (the newest full and every file after it, and the live version's first view, or the newest older one it
+carries), which :func:`live_files` gives in
 the SDK's ``files`` block shape. Each file has its gzip stored beside it, made in the same job; :func:`file_set_gzip_path`
 names it. Each cut keeps an index over its versions' times, in immutable blocks named from ``live.json``
 (:meth:`FileSetWriter.live` with ``with_times``, shaped by :func:`live_files`), so a reader finds the files for a
@@ -247,7 +248,9 @@ class FileSetVersion:
     :ivar written: the files it wrote, each ``{kind, from, to, name, bytes, gzip_bytes}``: ``gzip_bytes`` is the
         stored gzip's size (:func:`file_set_gzip_path`), absent from a record written before gzips were stored
     :ivar live: the live chain at it, ``{version, data_time, files}``, each file as ``written``'s; a first view
-        (:meth:`FileSetWriter.write_first`) last in both once one is written for the version
+        (:meth:`FileSetWriter.write_first`) last in both once one is written for the version; until then, the first
+        view the chain carries from an older version (``to`` before ``version``), last in ``files`` only, when it
+        carries one (:mod:`~threetears.core.collections.file_set_files`, "A first view carried")
     :ivar data_time: the time of the version's data, UTC (``data_time`` in the record and its live chain); None for a
         record written before times were recorded
     :ivar positions: the source positions the version starts from and reaches, as its writer gave them (each file in
@@ -604,7 +607,8 @@ class FileSetWriter:
         """write the live version's first view: ``first/<v>-<v>.arrow``, the caller's tables as a full's format (one
         plain IPC stream per table, in name order, rows as given, no ``_deleted``), its gzip beside it, written once. The
         version's record names it from then on, and the live chain lists it while the version is live; a newer version
-        drops it from the chain, its file and the older record's naming of it kept. A first view already written for
+        that writes none of its own carries it on, by name, in its chain (:mod:`~threetears.core.collections.
+        file_set_files`, "A first view carried"), until one writes its own. A first view already written for
         the version stands and is the answer. Its entry reaches where its version's record does (``reached``, taken
         from the record: a first view takes no positions of its own, so it cannot disagree with its version).
 

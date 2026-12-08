@@ -1099,24 +1099,29 @@ async def test_a_first_view_is_stored_like_a_full_with_its_gzip(writer: FileSetW
     assert (_files(root, spec) / entry["name"]).read_bytes() == whole
 
 
-async def test_the_live_chain_lists_a_first_only_at_its_version(writer: FileSetWriter, root: Path) -> None:
-    """the live chain names the first written for the live version and none other: a newer version drops it until
-    one is written for that version; the older first stays on disk, named by its version's record."""
+async def test_the_live_chain_lists_the_newest_first_at_or_before_its_version(
+    writer: FileSetWriter, root: Path
+) -> None:
+    """the live chain names the first written for the live version when there is one, else the newest written before
+    it, carried by name (a version with none never lists none once one was written); only one, last; the older first
+    stays on disk, named by its version's record, and in no version's ``written`` but its own."""
     spec = _spec("first-live", fan_out=2, full_share=1e9)
     night = _Night(3)
     await writer.write_full(spec, 0, night.tables(), data_time=_at(0))
-    await writer.write_first(spec, 0, _first_view(1))
+    zero = await writer.write_first(spec, 0, _first_view(1))
+    (kept,) = [entry for entry in zero.written if entry["kind"] == "first"]
     one = await writer.write_version(spec, 1, *night.step(), data_time=_at(1))
-    assert [entry["kind"] for entry in one.live["files"]] == ["full", "d"]
+    assert [entry["kind"] for entry in one.live["files"]] == ["full", "d", "first"]
+    assert one.live["files"][-1] == kept and "first" not in {entry["kind"] for entry in one.written}
     live = await writer.live(spec.set_name, spec.cut)
     assert live is not None
-    assert [entry["kind"] for entry in live["files"]] == ["full", "d"]
+    assert [entry["kind"] for entry in live["files"]] == ["full", "d", "first"]
     old = await writer.record(spec.set_name, spec.cut, 0)
     assert old is not None
-    (kept,) = [entry for entry in old.written if entry["kind"] == "first"]
+    assert [entry for entry in old.written if entry["kind"] == "first"] == [kept]
     assert (_files(root, spec) / kept["name"]).is_file()
     two = await writer.write_version(spec, 2, *night.step(), data_time=_at(2))
-    assert "first" not in {entry["kind"] for entry in two.live["files"]}
+    assert [entry for entry in two.live["files"] if entry["kind"] == "first"] == [kept]
     second = await writer.write_first(spec, 2, _first_view(2))
     live = await writer.live(spec.set_name, spec.cut)
     assert live is not None
@@ -1124,9 +1129,193 @@ async def test_the_live_chain_lists_a_first_only_at_its_version(writer: FileSetW
         entry for entry in second.written if entry["kind"] == "first"
     ]
     assert [(entry["from"], entry["to"]) for entry in live["files"] if entry["kind"] == "first"] == [("2", "2")]
-    # the next version's chain is built from the deltas alone, never carrying a first forward
+    # the next version carries the newer first forward, never the older beside it
     three = await writer.write_version(spec, 3, *night.step(), data_time=_at(3))
-    assert "first" not in {entry["kind"] for entry in three.live["files"]}
+    assert [(entry["from"], entry["to"]) for entry in three.live["files"] if entry["kind"] == "first"] == [("2", "2")]
+
+
+def _firsts_of(files: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """the first-view entries a chain's files name."""
+    return [entry for entry in files if entry["kind"] == "first"]
+
+
+async def test_a_version_without_its_own_first_view_carries_the_one_before(writer: FileSetWriter, root: Path) -> None:
+    """Flips if a version that writes no first view of its own lists none (a page left with nothing to paint, less
+    than was live), lists it in ``written`` (it wrote no such file), or names any other entry than the one the version
+    before wrote, field for field; or if the stored chain names it under ``files`` (a chain built from it would carry
+    a file as its own) rather than the carried key."""
+    spec = _spec("first-carried", fan_out=2, full_share=1e9)
+    night = _Night(11)
+    await writer.write_full(spec, 0, night.tables(), data_time=_at(0))
+    zero = await writer.write_first(spec, 0, _first_view(1))
+    (own,) = _firsts_of(list(zero.written))
+    one = await writer.write_version(spec, 1, *night.step(), data_time=_at(1))
+    assert one.first_view is None and _firsts_of(list(one.written)) == []
+    assert [entry["kind"] for entry in one.live["files"]] == ["full", "d", "first"]
+    assert one.live["files"][-1] == own
+    live = await writer.live(spec.set_name, spec.cut)
+    assert live is not None and live["files"][-1] == own and live["version"] == "1"
+    assert "carried_first" not in live, "an answer names the first view in one place, last in files"
+    assert await writer.record(spec.set_name, spec.cut, 1) == one
+    block = live_files(live, "/x")
+    assert block["files"][-1] == {"kind": "first", "from": "0", "to": "0", "path": "/x/first/0-0"}
+    for name in ("versions/1.json", "live.json"):
+        stored = json.loads((_files(root, spec) / name).read_bytes())
+        assert _firsts_of(stored["live"]["files"]) == [], name
+        assert stored["live"]["carried_first"] == own, name
+    # the rows a reader holds after the chain are the set's alone: the carried view is no file of the chain
+    version, _ = read_live_merged(root, spec.set_name, spec.cut, spec.plans())
+    assert version == 1
+
+
+async def test_a_versions_own_first_view_replaces_the_carried_one(writer: FileSetWriter, root: Path) -> None:
+    """Flips if a version's own first view, once written, is not the one its answers list (the carried one listed
+    beside or in place of it), or if the next version carries the older one rather than the newer."""
+    spec = _spec("first-replaced", fan_out=2, full_share=1e9)
+    night = _Night(12)
+    await writer.write_full(spec, 0, night.tables(), data_time=_at(0))
+    await writer.write_first(spec, 0, _first_view(1))
+    await writer.write_version(spec, 1, *night.step(), data_time=_at(1))
+    mine = await writer.write_first(spec, 1, _first_view(2))
+    (own,) = _firsts_of(list(mine.written))
+    assert (own["from"], own["to"]) == ("1", "1")
+    assert _firsts_of(mine.live["files"]) == [own]
+    live = await writer.live(spec.set_name, spec.cut)
+    assert live is not None and _firsts_of(live["files"]) == [own]
+    two = await writer.write_version(spec, 2, *night.step(), data_time=_at(2))
+    assert _firsts_of(two.live["files"]) == [own]
+
+
+@pytest.mark.parametrize(
+    ("name", "tiering", "expected"),
+    [
+        ("first-bundled", {"fan_out": 2, "levels": 2, "full_share": 1e9}, {"d", "b1", "b2"}),
+        ("first-rebuilt", {"full_share": 1e-9}, {"d", "full"}),
+    ],
+)
+async def test_a_first_view_is_carried_across_many_versions_bundles_and_rebuilt_fulls(
+    writer: FileSetWriter, root: Path, name: str, tiering: dict[str, Any], expected: set[str]
+) -> None:
+    """Flips if the carried first view is lost after several versions, a bundle, or a full rebuilt by merge (a new
+    chain, the old full no longer in it); or if its file is not on the volume, at its listed size, while any chain
+    names it: no writer prunes a first view a chain still carries."""
+    spec = _spec(name, **tiering)
+    night = _Night(13)
+    await writer.write_full(spec, 0, night.tables(), data_time=_at(0))
+    zero = await writer.write_first(spec, 0, _first_view(3))
+    (own,) = _firsts_of(list(zero.written))
+    kinds: set[str] = set()
+    for version in range(1, 9):
+        record = await writer.write_version(spec, version, *night.step(), data_time=_at(version))
+        kinds.update(entry["kind"] for entry in record.written)
+        assert _firsts_of(record.live["files"]) == [own], version
+        assert record.live["files"][-1] == own, version
+        held = _files(root, spec) / own["name"]
+        assert held.is_file() and held.stat().st_size == own["bytes"], version
+        packed = file_set_gzip_path(root, spec.set_name, spec.cut, "first", 0, 0)
+        assert packed.is_file() and packed.stat().st_size == own["gzip_bytes"], version
+    assert kinds == expected
+    live = await writer.live(spec.set_name, spec.cut)
+    assert live is not None and live["version"] == "8" and live["files"][-1] == own
+
+
+async def test_a_reset_full_carries_and_a_removed_cut_carries_nothing(writer: FileSetWriter, root: Path) -> None:
+    """Flips if a reset's full (a new full over a live chain) drops the first view before it, or if a cut removed and
+    started afresh names a first view whose file went with it."""
+    spec = _spec("first-reset", fan_out=2, full_share=1e9)
+    night = _Night(14)
+    await writer.write_full(spec, 0, night.tables(), data_time=_at(0))
+    await writer.write_version(spec, 1, *night.step(), data_time=_at(1))
+    one = await writer.write_first(spec, 1, _first_view(4))
+    (own,) = _firsts_of(list(one.written))
+    reset = await writer.write_full(spec, 5, _Night(15).tables(), data_time=_at(5))
+    assert [entry["kind"] for entry in reset.live["files"]] == ["full", "first"]
+    assert reset.live["files"][-1] == own
+    removed = file_set_files.remove_cut(root, spec.set_name, spec.cut)
+    assert removed.removed
+    fresh = await writer.write_full(spec, 6, _Night(16).tables(), data_time=_at(6))
+    assert _firsts_of(fresh.live["files"]) == []
+    live = await writer.live(spec.set_name, spec.cut)
+    assert live is not None and _firsts_of(live["files"]) == []
+    stored = json.loads((_files(root, spec) / "live.json").read_bytes())
+    assert "carried_first" not in stored["live"]
+
+
+async def test_a_chain_written_before_first_views_were_carried_reads_as_it_did(
+    writer: FileSetWriter, root: Path
+) -> None:
+    """Flips if a record or ``live.json`` with no carried key (a writer from before) stops reading, lists a first view
+    its version did not write, or makes the next version carry one: such a chain means what it meant."""
+    spec = _spec("first-before", fan_out=2, full_share=1e9)
+    night = _Night(17)
+    await writer.write_full(spec, 0, night.tables(), data_time=_at(0))
+    await writer.write_first(spec, 0, _first_view(5))
+    await writer.write_version(spec, 1, *night.step(), data_time=_at(1))
+    # what a writer from before wrote: the same chain, no carried key, the record's gzip beside it as written
+    for name in ("versions/1.json", "live.json"):
+        path = _files(root, spec) / name
+        body = json.loads(path.read_bytes())
+        del body["live"]["carried_first"]
+        path.write_bytes(json.dumps(body, sort_keys=True).encode())
+    live = await writer.live(spec.set_name, spec.cut)
+    assert live is not None and [entry["kind"] for entry in live["files"]] == ["full", "d"]
+    record = await writer.record(spec.set_name, spec.cut, 1)
+    assert record is not None and _firsts_of(list(record.live["files"])) == []
+    two = await writer.write_version(spec, 2, *night.step(), data_time=_at(2))
+    assert _firsts_of(two.live["files"]) == []
+    assert "carried_first" not in json.loads((_files(root, spec) / "live.json").read_bytes())["live"]
+
+
+async def test_an_imported_record_carrying_a_first_view_not_there_is_refused(
+    writer: FileSetWriter, root: Path, tmp_path: Path
+) -> None:
+    """Flips if a version's record or ``live.json`` brought from elsewhere lands while the first view its chain carries
+    is not on the volume: a listing never names a file not there."""
+    spec = _spec("first-import", fan_out=2, full_share=1e9)
+    night = _Night(18)
+    await writer.write_full(spec, 0, night.tables(), data_time=_at(0))
+    await writer.write_first(spec, 0, _first_view(6))
+    await writer.write_version(spec, 1, *night.step(), data_time=_at(1))
+    source = _files(root, spec)
+    target = tmp_path / "target"
+
+    def bring(name: str) -> file_set_files.FileSetImport:
+        data = (source / name).read_bytes()
+        return file_set_files.import_file_set_part(
+            target,
+            spec.set_name,
+            spec.cut,
+            name,
+            sha256=hashlib.sha256(data).hexdigest(),
+            size=len(data),
+            offset=0,
+            data=data,
+        )
+
+    for name in ("full/0-0.arrow", "full/0-0.arrow.gz", "d/0-1.arrow", "d/0-1.arrow.gz", "versions/0.json"):
+        assert bring(name).state == "written", name
+    with pytest.raises(file_set_files.FileSetImportMissingError):
+        bring("versions/1.json")
+    assert not (file_set_dir(target, spec.set_name, spec.cut) / "versions" / "1.json").exists()
+    for name in ("first/0-0.arrow", "first/0-0.arrow.gz"):
+        assert bring(name).state == "written", name
+    # its staged bytes were kept: asked again with no bytes, it lands now the first view is there
+    staged = (source / "versions/1.json").read_bytes()
+    landed = file_set_files.import_file_set_part(
+        target,
+        spec.set_name,
+        spec.cut,
+        "versions/1.json",
+        sha256=hashlib.sha256(staged).hexdigest(),
+        size=len(staged),
+        offset=len(staged),
+        data=b"",
+    )
+    assert landed.state == "written"
+    assert bring("live.json").state == "written"
+    imported = file_set_files.read_live_record(target, spec.set_name, spec.cut)
+    assert imported == file_set_files.read_live_record(root, spec.set_name, spec.cut)
+    assert imported is not None and imported["files"][-1]["kind"] == "first"
 
 
 async def test_a_first_view_is_refused_unless_for_the_live_version_and_well_formed(
