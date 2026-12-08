@@ -1099,24 +1099,29 @@ async def test_a_first_view_is_stored_like_a_full_with_its_gzip(writer: FileSetW
     assert (_files(root, spec) / entry["name"]).read_bytes() == whole
 
 
-async def test_the_live_chain_lists_a_first_only_at_its_version(writer: FileSetWriter, root: Path) -> None:
-    """the live chain names the first written for the live version and none other: a newer version drops it until
-    one is written for that version; the older first stays on disk, named by its version's record."""
+async def test_the_live_chain_lists_the_newest_first_at_or_before_its_version(
+    writer: FileSetWriter, root: Path
+) -> None:
+    """the live chain names the first written for the live version when there is one, else the newest written before
+    it, carried by name (a version with none never lists none once one was written); only one, last; the older first
+    stays on disk, named by its version's record, and in no version's ``written`` but its own."""
     spec = _spec("first-live", fan_out=2, full_share=1e9)
     night = _Night(3)
     await writer.write_full(spec, 0, night.tables(), data_time=_at(0))
-    await writer.write_first(spec, 0, _first_view(1))
+    zero = await writer.write_first(spec, 0, _first_view(1))
+    (kept,) = [entry for entry in zero.written if entry["kind"] == "first"]
     one = await writer.write_version(spec, 1, *night.step(), data_time=_at(1))
-    assert [entry["kind"] for entry in one.live["files"]] == ["full", "d"]
+    assert [entry["kind"] for entry in one.live["files"]] == ["full", "d", "first"]
+    assert one.live["files"][-1] == kept and "first" not in {entry["kind"] for entry in one.written}
     live = await writer.live(spec.set_name, spec.cut)
     assert live is not None
-    assert [entry["kind"] for entry in live["files"]] == ["full", "d"]
+    assert [entry["kind"] for entry in live["files"]] == ["full", "d", "first"]
     old = await writer.record(spec.set_name, spec.cut, 0)
     assert old is not None
-    (kept,) = [entry for entry in old.written if entry["kind"] == "first"]
+    assert [entry for entry in old.written if entry["kind"] == "first"] == [kept]
     assert (_files(root, spec) / kept["name"]).is_file()
     two = await writer.write_version(spec, 2, *night.step(), data_time=_at(2))
-    assert "first" not in {entry["kind"] for entry in two.live["files"]}
+    assert [entry for entry in two.live["files"] if entry["kind"] == "first"] == [kept]
     second = await writer.write_first(spec, 2, _first_view(2))
     live = await writer.live(spec.set_name, spec.cut)
     assert live is not None
@@ -1124,9 +1129,9 @@ async def test_the_live_chain_lists_a_first_only_at_its_version(writer: FileSetW
         entry for entry in second.written if entry["kind"] == "first"
     ]
     assert [(entry["from"], entry["to"]) for entry in live["files"] if entry["kind"] == "first"] == [("2", "2")]
-    # the next version's chain is built from the deltas alone, never carrying a first forward
+    # the next version carries the newer first forward, never the older beside it
     three = await writer.write_version(spec, 3, *night.step(), data_time=_at(3))
-    assert "first" not in {entry["kind"] for entry in three.live["files"]}
+    assert [(entry["from"], entry["to"]) for entry in three.live["files"] if entry["kind"] == "first"] == [("2", "2")]
 
 
 def _firsts_of(files: list[dict[str, Any]]) -> list[dict[str, Any]]:
