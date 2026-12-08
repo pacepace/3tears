@@ -6,6 +6,25 @@ packages (bumped in lock-step).
 
 ## Unreleased
 
+### core: a file set's live chain carries its newest first view forward
+
+A version that writes no first view of its own no longer leaves its cut with none: the live chain lists the newest
+first view written at or before its version. As a version's record is written, its live chain names the first view of
+the version before (that version's own, `firsts/<v>.json` read by name, else the one its chain carried), the same
+entry, under `carried_first` in the stored record and `live.json` (never in `files`, so no chain built from it lists
+it as a file). Decided once from the `live.json` the writer already read: no listing, no other record, no clock. A
+reset's full carries too. A version's own first view, once written, replaces the carried one, and the next version
+carries it on. `read_live_record`, `read_version_record`, `read_record_at` and every write's answer list the carried
+entry last in the live `files` (not in `written`), so `live_files` hands it to a browser; the SDK's `firstViewFile`
+paints it as the older view it is until the full replaces it. Nothing deletes a first view's file but `remove_cut`,
+which takes the whole cut with its `live.json`, so a carried name always points at a file there. An imported record
+or `live.json` lands only once the first view it carries is on the volume. Expand/contract: a chain written before
+(no `carried_first`) reads as it did; a writer from before ignores the key; a browser from before takes a first view
+only at the chain's version, so it ignores a carried one.
+
+**Changed:** `file_set_files` write jobs and readers (`_carried_first`, `_live_with_first`, `_with_first`,
+`_check_listing`); docs in `file_set_files` ("A first view carried") and `file_sets`.
+
 ### core: a file set's first view read by name
 
 `read_file_set_first(root, set_name, cut, name)` reads one first view's tables (the caller's own, as given to

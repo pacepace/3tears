@@ -80,13 +80,31 @@ version's first view; a record written before its gzip was stored has none, and 
 after the version's record, which is never rewritten), ``times/<first>-<last>.json`` for each filled block of the time
 index (below), and ``live.json`` (the newest record's live chain, and the time index). A record and
 the live chain are answered with the version's first view folded in (:func:`read_version_record`,
-:func:`read_live_record`): the record's ``written`` and live ``files`` end with it, and ``live.json`` names it while its
-version is live. ``live.json`` itself never holds a first view, so a newer version's chain, built from it, never carries
-one forward. A file or a record is
+:func:`read_live_record`): the record's ``written`` and live ``files`` end with it, and the live chain names it while
+its version is live. A version that wrote none is answered with the first view its chain carries (below) at the end of
+its live ``files``, and not in ``written``. A file or a record is
 written under a temporary name, flushed, then hard-linked to its name, which fails when the name is taken: a second
 writer of the same version finds every name taken and stops, leaving one copy. No writer deletes a file or a record:
 a newer full is written beside the old one, and only ``live.json`` moves (renamed whole over the old, so a reader sees
 one or the other: stale is fine, missing is never). Older files are the history a browser scrolls back through.
+
+**A first view carried** (2026-12-08; the owner's rule: stale is fine, missing is not, and no path may publish less
+than before). The live chain lists the newest first view written at or before its version, so a version that writes
+none never leaves a page with nothing to paint. As a version's record is written, its live chain names, under
+:data:`_CARRIED_FIRST` (not in ``files``), the first view of the version before: that version's own
+(``firsts/<v>.json``, read by name), else the one its chain carried in turn, the same entry (``kind``, ``from``,
+``to``, ``name``, ``bytes``, ``gzip_bytes``, ``reached``) as written. It is decided there, once, from the ``live.json``
+the writer read already: no listing, no other record, no clock. A version's own first view, once written, replaces the
+carried one in its answers, and the next version's record carries it on. A reset's full carries too (stale until the
+caller writes the version's own). An answer folds the carried entry in last in the live ``files`` (its ``to`` older
+than the chain's version; a reader paints it as the older view it is until the full replaces it) and never lists the
+key itself. A first view written for a version already overtaken is named by its own record only, not carried: the next
+version's writer found none there. **The name always points at a file there**: no writer deletes a file (below), so a
+carried first view's file stays as long as any chain names it; the one deletion, :func:`remove_cut`, takes the cut's
+whole directory, ``live.json`` with it, so the cut's next full starts with nothing to carry. Expand/contract: a chain
+written before (no :data:`_CARRIED_FIRST`) reads as it did, with no first view unless its version wrote one; a writer
+from before ignores the key and writes chains without it, which read the same way; a browser from before takes a first
+view only at the chain's version, so it ignores a carried one.
 
 **A cut brought from elsewhere, read, or removed.** :func:`import_file_set_part` brings a cut's files built elsewhere
 onto the volume piece by piece under the writer's own names, each written once (staged by digest, checked, linked as
@@ -304,6 +322,10 @@ _PARTIAL: Final = ".partial"
 _VERSIONS: Final = "versions"
 #: each version's first view's record: ``firsts/<version>.json``
 _FIRSTS: Final = "firsts"
+#: the key a stored live chain (a version's record's ``live``, and ``live.json``'s) names the first view it carries
+#: under: the entry of the newest first view written before its version, as the version's writer found it (the
+#: module's "A first view carried"). Kept out of ``files``, so a chain built from it never lists it as a file
+_CARRIED_FIRST: Final = "carried_first"
 #: a time as a record holds it: fixed width, so the strings sort as the times do
 _TIME_FORMAT: Final = "%Y-%m-%dT%H:%M:%S.%fZ"
 _LIVE: Final = "live.json"
@@ -1185,10 +1207,15 @@ def _record(
     live: list[dict[str, Any]],
     start: PositionPairs | None = None,
     reached: PositionPairs | None = None,
+    carried: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
     """a version's record; its positions (when given) at its top and in its live chain, which ``live.json`` takes
     whole (:func:`_publish_live`), so ``live.json`` names the newest version's ``reached`` (and its delta's
-    ``start``) with no data file opened to find them."""
+    ``start``) with no data file opened to find them. ``carried`` (:func:`_carried_first`), when given, rides in the
+    live chain under :data:`_CARRIED_FIRST`, never in its ``files``."""
+    chain = _positioned({"version": str(version), DATA_TIME_KEY: data_time, "files": live}, start, reached)
+    if carried is not None:
+        chain[_CARRIED_FIRST] = dict(carried)
     return _positioned(
         {
             # a record naming a marked file anywhere (written or live) is one a reader from before clears refuses
@@ -1197,7 +1224,7 @@ def _record(
             "previous": None if previous is None else str(previous),
             DATA_TIME_KEY: data_time,
             "written": written,
-            "live": _positioned({"version": str(version), DATA_TIME_KEY: data_time, "files": live}, start, reached),
+            "live": chain,
         },
         start,
         reached,
@@ -1205,24 +1232,54 @@ def _record(
 
 
 def _first_entry(directory: Path, version: int | str) -> dict[str, Any] | None:
-    """the version's first view's entry, or None when none was written. Blocking."""
+    """the version's own first view's entry (``firsts/<version>.json``, read by name), or None when none was written.
+    Blocking."""
     found = _read_json(directory / _FIRSTS / f"{version}.json")
     return None if found is None else dict(found["first"])
 
 
-def _live_with_first(directory: Path, live: Mapping[str, Any]) -> dict[str, Any]:
-    """a live chain with its version's first view at the end, when one was written. Blocking."""
-    entry = _first_entry(directory, live["version"])
-    return dict(live) if entry is None else {**live, "files": [*live["files"], entry]}
+def _carried_first(directory: Path, held: Mapping[str, Any] | None) -> dict[str, Any] | None:
+    """the first view the version written after ``held`` carries (the module's "A first view carried"): the held
+    version's own (``firsts/<v>.json``, one read by name), else the one the held chain carries itself, else None
+    (none before the cut's first version, none ever written, or a chain written before first views were carried).
+    Decided once, as the version's record is written, from ``live.json`` the writer read already: no listing, no
+    other version's record. Blocking.
+
+    :param held: ``live.json`` as the writer read it, or None before the cut's first version
+    :ptype held: Mapping[str, Any] | None
+    :return: the first view's entry as written (``{kind: "first", from, to, name, bytes, gzip_bytes}``, and
+        ``reached`` when its version listed positions), or None
+    :rtype: dict[str, Any] | None
+    """
+    if held is None:
+        return None
+    chain = held["live"]
+    own = _first_entry(directory, chain["version"])
+    if own is not None:
+        return own
+    carried = chain.get(_CARRIED_FIRST)
+    return None if carried is None else dict(carried)
+
+
+def _live_with_first(live: Mapping[str, Any], own: Mapping[str, Any] | None) -> dict[str, Any]:
+    """a live chain as answered: its version's own first view (``own``) at the end of ``files`` when one was
+    written, else the one the chain carries (:data:`_CARRIED_FIRST`), else none; the carried key itself is not in
+    the answer, so a reader finds the first view in one place, last in ``files``."""
+    answered = {key: value for key, value in live.items() if key != _CARRIED_FIRST}
+    entry = own if own is not None else live.get(_CARRIED_FIRST)
+    if entry is not None:
+        answered["files"] = [*live["files"], dict(entry)]
+    return answered
 
 
 def _with_first(directory: Path, record: Mapping[str, Any]) -> dict[str, Any]:
-    """a version's record as answered: its first view, when one was written, at the end of ``written`` and of the
-    live chain. Never what is stored or published: ``live.json`` holds the chain without it. Blocking."""
-    entry = _first_entry(directory, record["version"])
-    if entry is None:
-        return dict(record)
-    return {**record, "written": [*record["written"], entry], "live": _live_with_first(directory, record["live"])}
+    """a version's record as answered: its own first view, when one was written, at the end of ``written`` and of the
+    live chain; else, when its chain carries one, that one at the end of the live chain only (the version did not
+    write it). Never what is stored or published: ``live.json`` and the record hold the chain without its own first
+    view, and a carried one under :data:`_CARRIED_FIRST`. Blocking: one read by name."""
+    own = _first_entry(directory, record["version"])
+    written = list(record["written"]) if own is None else [*record["written"], own]
+    return {**record, "written": written, "live": _live_with_first(record["live"], own)}
 
 
 def write_file_set_full_job(
@@ -1284,7 +1341,10 @@ def write_file_set_full_job(
             typed = typed.take(pa.array(last_rows(typed, rule.key), pa.int64())) if typed.num_rows else typed
             rows[name] = _ordered(typed, rule)
         full = _positioned(_saved(directory, "full", version, version, rows), None, reached)
-    return _finish(directory, _record(version, previous, data_time, [full], [full], None, reached))
+    # a reset's full carries the first view before it as any version does: stale until the caller writes this
+    # version's own, never missing (the module's "A first view carried")
+    carried = _carried_first(directory, live)
+    return _finish(directory, _record(version, previous, data_time, [full], [full], None, reached, carried))
 
 
 def _combine_files(
@@ -1488,7 +1548,8 @@ def write_file_set_version_job(
             "file set full rebuilt by merge",
             extra={"extra_data": {"set": set_name, "cut": cut, "version": version, "bytes": entry["bytes"]}},
         )
-    return _finish(directory, _record(version, previous, data_time, written, chain, start, reached))
+    carried = _carried_first(directory, live)
+    return _finish(directory, _record(version, previous, data_time, written, chain, start, reached, carried))
 
 
 def write_file_set_first_job(
@@ -1505,7 +1566,9 @@ def write_file_set_first_job(
     worker process (:meth:`~threetears.core.collections.file_sets.FileSetWriter.write_first`).
 
     Should a newer version go live while this runs, the first view is still written and its version's record names
-    it; the live chain, at the newer version, does not.
+    it; the live chain, at the newer version, does not, and carries what that version's writer found instead (the
+    module's "A first view carried"). Once written, this version's own replaces any first view its chain carries,
+    and the next version's record carries it on.
 
     :param root: the delta files' root
     :ptype root: str
@@ -1559,7 +1622,8 @@ def write_file_set_first_job(
 
 def read_live_record(root: Path, set_name: str, cut: str, *, with_times: bool = False) -> dict[str, Any] | None:
     """the cut's live chain as ``live.json`` holds it, or None when it has none yet; with ``with_times``, its time
-    index too, from the same read. Blocking: one file read (two when the live version has a first view), no listing.
+    index too, from the same read. Blocking: two file reads by name (``live.json``, then the live version's
+    ``firsts/<v>.json``, there or not), no listing.
 
     :param root: the delta files' root
     :ptype root: Path
@@ -1571,7 +1635,9 @@ def read_live_record(root: Path, set_name: str, cut: str, *, with_times: bool = 
     :ptype with_times: bool
     :return: ``{version, data_time, files}``, each file ``{kind, from, to, name, bytes, gzip_bytes}`` (no
         ``gzip_bytes`` in a record written before gzips were stored, no ``data_time`` before times were); the live
-        version's first view, when one was written, last. With ``with_times``, ``times``: ``{blocks, open}``, each
+        version's own first view, when one was written, last; else the first view the chain carries (an older
+        version's, ``to`` before the live ``version``: the module's "A first view carried"), last; else none. With
+        ``with_times``, ``times``: ``{blocks, open}``, each
         block ``{kind: "times", from, to, name, bytes, gzip_bytes, earliest}``, each open entry ``{version,
         data_time}``, oldest first; both empty for a cut whose ``live.json`` predates the index. The chain and each
         file carry ``start`` and ``reached`` when their writer gave source positions (:func:`read_live_positions`
@@ -1582,7 +1648,7 @@ def read_live_record(root: Path, set_name: str, cut: str, *, with_times: bool = 
     body = _read_json(directory / _LIVE)
     if body is None:
         return None
-    live = _live_with_first(directory, body["live"])
+    live = _live_with_first(body["live"], _first_entry(directory, body["live"]["version"]))
     if with_times:
         live[_TIMES] = _times_of(body)
     return live
@@ -1875,12 +1941,20 @@ def _listed_there(directory: Path, entry: Mapping[str, Any]) -> None:
             raise DeltaFileUnreadableError(f"{path}: {held} bytes on the volume, {size} listed")
 
 
+def _carried_of(live: Mapping[str, Any]) -> list[Any]:
+    """the first view a live chain carries (:data:`_CARRIED_FIRST`), as a list of the one entry, or empty: a listing
+    checked before it lands names it as it names its files."""
+    carried = live.get(_CARRIED_FIRST)
+    return [] if carried is None else [carried]
+
+
 def _check_listing(directory: Path, name: str, check: str, staged: Path) -> None:
     """refuse a record or ``live.json`` before it lands: its body read from its staged bytes (a few KB), its version
     the one its name says, and every file it names there (:func:`_listed_there`): a version's record, each file it
-    wrote and each of its live chain; a first view's record, its first view; ``live.json``, each file of its live
-    chain, each filled time block it names, and its version's record, which a writer always writes before
-    ``live.json`` moves to it (``write_file_set_first_job`` reads it). Blocking.
+    wrote and each of its live chain, the first view it carries included; a first view's record, its first view;
+    ``live.json``, each file of its live chain and the first view it carries, each filled time block it names, and
+    its version's record, which a writer always writes before ``live.json`` moves to it (``write_file_set_first_job``
+    reads it). Blocking.
 
     :raises FileSetImportMissingError: when a file it names is not there
     :raises ValueError: when its body is not a record of a format this module reads, its version is not its name's,
@@ -1892,13 +1966,13 @@ def _check_listing(directory: Path, name: str, check: str, staged: Path) -> None
     try:
         if check == _VERSIONS:
             version = str(body["version"])
-            entries = [*body["written"], *body["live"]["files"]]
+            entries = [*body["written"], *body["live"]["files"], *_carried_of(body["live"])]
         elif check == _FIRSTS:
             version = str(body["version"])
             entries = [body["first"]]
         else:
             version = str(body["live"]["version"])
-            entries = [*body["live"]["files"], *_times_of(body)["blocks"]]
+            entries = [*body["live"]["files"], *_carried_of(body["live"]), *_times_of(body)["blocks"]]
     except (KeyError, TypeError) as error:
         raise ValueError(f"{name}: a file set record without its {error} as the writer writes it") from error
     if check != "live" and name != f"{check}/{version}{_JSON_SUFFIX}":
