@@ -1387,6 +1387,87 @@ class CampaignCall(EvalDocumentModel, CoreShapeModel):
         return bars
 
 
+#: What a person or a model decided about one arm of a campaign. ``advanced``: it goes on to further spend;
+#: ``not_advanced``: it does not, its readings kept; ``stopped``: it was halted, as for harm. An arm adopted is the
+#: campaign's call (:class:`CampaignCall`), never a disposition, so one adoption is never recorded twice.
+Disposition = Literal["advanced", "not_advanced", "stopped"]
+
+
+class ArmDisposition(EvalDocumentModel, CoreShapeModel):
+    """What was decided about one arm of a campaign, why, by whom, and the evidence it was read against.
+
+    A screen ends with a decision about each arm, not one winner. A disposition never removes an arm: its readings
+    stay in every table, since it ran under the same conditions as the others, and "not advanced" means no further
+    spend. Recorded with the campaign bundle's fingerprint and runs at the time, so a page flags a decision whose
+    evidence moved after it: how a wrong stop is caught.
+    """
+
+    arm: str = Field(min_length=1, description="The arm's label, as the page showed it when the decision was recorded.")
+    variant_key: str = Field(
+        description="The arm's variant key, which is what the decision is about: a label names an arm for a reader."
+    )
+    disposition: Disposition = Field(
+        description=(
+            "What was decided: `advanced` (it goes on), `not_advanced` (no further spend; its readings stay), or "
+            "`stopped` (halted). An arm adopted is the campaign's call, never a disposition."
+        )
+    )
+    reason: str = Field(
+        min_length=1,
+        description="Why, in the decider's words, the figure it was decided on included. Required, and never blank "
+        "(whitespace is stripped): a decision's why is the first thing a later reader wants.",
+    )
+    analysis_id: str | None = Field(
+        default=None,
+        exclude_if=lambda value: value is None,
+        description="The analysis whose report the decision was made over; None when made on code's readings alone.",
+    )
+    run_ids: list[str] = Field(
+        default_factory=list,
+        description="The campaign's runs when the decision was made, so a page can say how many have joined since.",
+    )
+    evidence_fingerprint: str = Field(
+        min_length=1,
+        description="The campaign bundle's fingerprint the decision was read against, so a page can say it moved since.",
+    )
+    decided_at: str = Field(default_factory=utc_now_iso, description="When it was recorded (ISO-8601).")
+    made_by: Maker | None = Field(
+        default=None,
+        exclude_if=lambda value: value is None,
+        description="Whether a person or a model decided; None where the decision recorded neither.",
+    )
+    model: str | None = Field(
+        default=None,
+        exclude_if=lambda value: value is None,
+        description="The model that decided, by id, where a model did.",
+    )
+    on_behalf_of: str | None = Field(
+        default=None,
+        exclude_if=lambda value: value is None,
+        description="Who a model decided for, as the recording surface knows them.",
+    )
+    decided_by: str = Field(
+        min_length=1,
+        description="Who decided, as the recording surface knows them. Server-owned, as a call's `called_by` is.",
+    )
+
+    @field_validator("variant_key")
+    @classmethod
+    def _a_disposition_is_on_a_variant_key(cls, value: str) -> str:
+        """Refuse a key that is not the shape of a variant key.
+
+        :param value: The arm's key.
+        :return: The key.
+        :raises ValueError: The value is not a 64-character lowercase hex digest.
+        """
+        if not _is_variant_key(value):
+            raise ValueError(
+                f"a disposition's `variant_key` is a {_VARIANT_KEY_LENGTH}-character lowercase hex digest, and "
+                f"'{value}' is not one; record the arm's own key"
+            )
+        return value
+
+
 # ---------------------------------------------------------------------------
 # What a bar names, and where a result carries it — the one answer both the declaration gate and
 # the bundle's bar adjudication read.
@@ -2068,6 +2149,7 @@ def refuse_an_undeclarable_design(
 __all__ = [
     "NO_TEMPLATE_REMEDY",
     "Margin",
+    "ArmDisposition",
     "ArmRole",
     "Aspect",
     "MembershipChange",
@@ -2090,6 +2172,7 @@ __all__ = [
     "ResolvedControl",
     "SweptAxis",
     "DesignRefused",
+    "Disposition",
     "UndeclarableAxisError",
     "UnreadableBarName",
     "JUDGED_MERIT_AXIS",

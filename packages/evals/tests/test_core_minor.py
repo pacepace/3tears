@@ -692,6 +692,7 @@ def _closed_vocabularies() -> dict[str, frozenset[Any]]:
         "AspectDesign.crossing": frozenset({"full", "star"}),
         "ControlDeclaration.stimulus": frozenset({"controlled", "uncontrolled"}),
         "ArmRole": frozenset({"control", "candidate"}),
+        "ArmDisposition.disposition": frozenset({"advanced", "not_advanced", "stopped"}),
         "VariationAxis.generator": frozenset({"enum", "sample", "llm"}),
         "ConversationSpec.turn_scheduler": frozenset({"round_robin", "llm_decided"}),
         "BudgetStop.currency": frozenset({"cost_usd", "metered_calls"}),

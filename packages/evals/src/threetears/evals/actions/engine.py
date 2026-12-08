@@ -38,7 +38,7 @@ from threetears.evals.kernel import EvalStorage, ResultOutcome, ValidationFailed
 from threetears.evals.schema.base import EvalBaseModel
 from threetears.evals.schema import KnownOutOfRunPurpose
 from threetears.evals.schema.reading_states import AttestableCoordinate
-from threetears.evals.ops.analysis import CAMPAIGN_NAME_CHARS, CAMPAIGN_RECORD_ACTION
+from threetears.evals.ops.analysis import CAMPAIGN_DISPOSITION_ACTION, CAMPAIGN_NAME_CHARS, CAMPAIGN_RECORD_ACTION
 from threetears.evals.ops import (
     EXPORT_PAGE_RESULTS,
     CampaignExport,
@@ -58,6 +58,7 @@ from threetears.evals.ops import (
     BarProposals,
     CampaignChanges,
     CampaignDefinition,
+    ArmDispositionLine,
     CampaignCallLine,
     CampaignLine,
     CampaignListing,
@@ -103,6 +104,7 @@ from threetears.evals.ops import (
     analysis_generate,
     bars_propose,
     campaign_create,
+    campaign_disposition,
     campaign_record,
     campaign_runs_add,
     campaign_runs_remove,
@@ -162,7 +164,7 @@ from threetears.evals.ops.lenses import history_text
 from threetears.evals.ops.lenses import pivot_text
 from threetears.evals.ops.lenses import runs_bisected_text
 from threetears.evals.ops.lenses import runs_compared_text
-from threetears.evals.kernel.declaration import Margin, OverriddenBar
+from threetears.evals.kernel.declaration import Disposition, Margin, OverriddenBar
 from threetears.evals.ops.analysis import MEMBERSHIP_ASPECT_DESCRIPTION
 from threetears.evals.ops.cases import CaseRenamed, case_rename
 from threetears.evals.ops.judge_cases import JUDGE_CASE_AUTHOR_ACTION, JudgeCaseListing, judge_cases_list
@@ -578,17 +580,44 @@ class CampaignRunsParams(EvalBaseModel):
     aspect: Annotated[str | None, Field(min_length=1, description=MEMBERSHIP_ASPECT_DESCRIPTION)] = None
 
 
+#: An arm of a campaign a decision is about, as ``campaign_record`` and ``campaign_disposition`` both name it: one
+#: name, one meaning across the tool.
+CampaignArmName = Annotated[
+    str,
+    Field(
+        min_length=1,
+        description="The arm decided about, by the label the campaign's page shows it under or by its variant key.",
+    ),
+]
+
+
+#: Who made a decision on a campaign (a call, or an arm's disposition), as both actions name it.
+DecisionMaker = Annotated[
+    Literal["person", "model"] | None,
+    Field(
+        description=(
+            "Who decided: a person (name them in person; the host must vouch that you relay their decision) or a "
+            "model (name it in call_model). Omitted records neither, and the decision never reads as a person's."
+        )
+    ),
+]
+
+#: The model that made a decision on a campaign, as both actions name it.
+DecisionModel = Annotated[
+    str | None, Field(min_length=1, description="The model that decided, by id; a model's decision only.")
+]
+
+#: Whom a model made a decision on a campaign for, as both actions name it.
+DecidedFor = Annotated[
+    str | None, Field(min_length=1, description="Who the model decided for; a model's decision only.")
+]
+
+
 class CampaignRecordParams(EvalBaseModel):
     """``campaign_record``."""
 
     campaign_id: CampaignId
-    arm: Annotated[
-        str,
-        Field(
-            min_length=1,
-            description="The decided arm, by the label the campaign's page shows it under or by its variant key.",
-        ),
-    ]
+    arm: CampaignArmName
     call_reason: Annotated[str, Field(description="Why the call was made, in the decider's words.")] = ""
     floors_overridden: Annotated[
         list[str],
@@ -608,22 +637,42 @@ class CampaignRecordParams(EvalBaseModel):
     analysis_id: Annotated[
         str | None, Field(min_length=1, description="A stored analysis's id, as analyses_list names it.")
     ] = None
-    made_by: Annotated[
-        Literal["person", "model"] | None,
+    made_by: DecisionMaker = None
+    person: Annotated[str | None, Field(min_length=1, description=PERSON_DESCRIPTION)] = None
+    call_model: DecisionModel = None
+    on_behalf_of: DecidedFor = None
+
+
+class CampaignDispositionParams(EvalBaseModel):
+    """``campaign_disposition``."""
+
+    campaign_id: CampaignId
+    arm: CampaignArmName
+    disposition: Annotated[
+        Disposition,
         Field(
             description=(
-                "Who made the call: a person (name them in person; the host must vouch that you relay their call) or a "
-                "model (name it in call_model). Omitted records neither, and the call never reads as a person's."
+                "What was decided: advanced (it goes on), not_advanced (no further spend; its readings stay), or "
+                "stopped (halted). An arm adopted is the campaign's call (campaign_record)."
             )
         ),
+    ]
+    disposition_reason: Annotated[
+        str,
+        Field(
+            min_length=1,
+            description="Why the arm was decided so, in the decider's words, with the figure it was decided on.",
+        ),
+    ]
+    # The analysis whose report the decision was made over; omitted for one on code's readings alone. One name, one
+    # meaning across the tool: described as every other action's analysis_id is.
+    analysis_id: Annotated[
+        str | None, Field(min_length=1, description="A stored analysis's id, as analyses_list names it.")
     ] = None
+    made_by: DecisionMaker = None
     person: Annotated[str | None, Field(min_length=1, description=PERSON_DESCRIPTION)] = None
-    call_model: Annotated[
-        str | None, Field(min_length=1, description="The model that made the call, by id; a model's call only.")
-    ] = None
-    on_behalf_of: Annotated[
-        str | None, Field(min_length=1, description="Who the model made the call for; a model's call only.")
-    ] = None
+    call_model: DecisionModel = None
+    on_behalf_of: DecidedFor = None
 
 
 class JudgeConfigsListParams(EvalBaseModel):
@@ -1407,6 +1456,28 @@ async def _campaign_record(host: OpsHost, caller: Caller, params: CampaignRecord
             reason=params.call_reason,
             floors_overridden=params.floors_overridden,
             bars_overridden=bars,
+            analysis_id=params.analysis_id,
+            made_by=params.made_by,
+            person=params.person,
+            model=params.call_model,
+            on_behalf_of=params.on_behalf_of,
+        ),
+        eval_host,
+        params.campaign_id,
+        caller.scope_id,
+    )
+
+
+async def _campaign_disposition(host: OpsHost, caller: Caller, params: CampaignDispositionParams) -> ArmDispositionLine:
+    eval_host = host.eval_host
+    return await run_blocking(
+        eval_host.blocking_executor,
+        partial(
+            campaign_disposition,
+            arm=params.arm,
+            disposition=params.disposition,
+            reason=params.disposition_reason,
+            decided_by=caller.identity,
             analysis_id=params.analysis_id,
             made_by=params.made_by,
             person=params.person,
@@ -2635,6 +2706,39 @@ def _engine_actions() -> tuple[Action, ...]:
                 "names them in person and is recorded only when the host vouches that you relay their call (refused, "
                 "403, otherwise, and nothing is written); a model's names call_model, and on_behalf_of where it "
                 "decided for someone. A call that says neither is never read as a person's."
+            ),
+        ),
+        Action(
+            name=CAMPAIGN_DISPOSITION_ACTION,
+            summary="Record what was decided about one arm: advanced, not advanced or stopped, why, and who decided.",
+            workflow=ANALYSE,
+            permission="write",
+            params=CampaignDispositionParams,
+            result=ArmDispositionLine,
+            handler=_campaign_disposition,
+            render=render.render_model,
+            example={
+                "campaign_id": campaign_id,
+                "arm": "v2",
+                "disposition": "not_advanced",
+                "disposition_reason": "Behind v1 on tone (0.42 against 0.61); no further spend.",
+                "made_by": "model",
+                "call_model": "anthropic/claude-opus",
+                "on_behalf_of": "ana@example.com",
+            },
+            detail=(
+                "A screen ends with a decision about each arm, not one winner: this records one, on a declared or an "
+                "exploratory campaign. It never removes the arm: its readings stay in every table, and the campaign's "
+                "page prints each arm's decision beside them, who made it, when and why. The decision is recorded "
+                "with the campaign's runs and its evidence's fingerprint, so the page flags it once a run joins or "
+                "the evidence changes after it: how a wrong stop is caught. With analysis_id it is read against that "
+                "analysis's readings (it must be the one the campaign's page reports), else the evidence as it "
+                "stands. A new disposition on an arm replaces that arm's earlier one and leaves the others'. An arm "
+                "the campaign does not have is refused, and so is a blank disposition_reason. An arm adopted is the "
+                "campaign's call (campaign_record). made_by says whether a person or a model decided: a person's "
+                "names them in person and is recorded only when the host vouches that you relay their decision "
+                "(refused, 403, otherwise, and nothing is written); a model's names call_model, and on_behalf_of "
+                "where it decided for someone. One that says neither is never read as a person's."
             ),
         ),
         Action(

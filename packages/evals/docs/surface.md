@@ -276,12 +276,13 @@ Each is `invoked`: your code imports it and calls it. None is an action; the act
 - `negotiation.read_router_refusal`: Whether OpenRouter's answer refuses a request for a setting it carried, which, and in what words.
 - `negotiation.wire_settings_for`: What a client asks for when it is asked for `settings` at `temperature`: the engine's values, as wire ones.
 
-## The functions behind actions: 15
+## The functions behind actions: 16
 
 Each is `action`: the function an action of the catalogue (below) runs, under the same name. An agent or an
 operator invokes the action by name; a host's code may also call the function.
 
 - `ops.campaign_create`: Create a campaign over runs already in the scope, declared as it is created when the definition says so.
+- `ops.campaign_disposition`: Record what was decided about one arm of a campaign — advanced, not advanced or stopped — why, and who decided.
 - `ops.campaign_record`: Record a call on a campaign — the arm decided, why, who made it, and each broken floor and missed bar it overrides.
 - `ops.campaigns_list`: One page of the scope's campaigns, newest first, and the next page's cursor.
 - `ops.job_cancel`: Ask a running job to stop — from any process — then report where it stands.
@@ -297,7 +298,7 @@ operator invokes the action by name; a host's code may also call the function.
 - `ops.scope_history`: One measure over time for each contestant in the scope, with its regressions flagged.
 - `ops.templates_list`: The scope's templates, each with its revision: a reset template's older revisions are archived, so the active listing shows each name once, at the revision a launch by name runs.
 
-## The action catalogue: 106 actions an agent calls
+## The action catalogue: 107 actions an agent calls
 
 `actions.eval_catalogue()` holds them; `transports.fastmcp.mount_fastmcp` serves them over MCP. An agent or
 an operator invokes each by its name, with no Python, and the action does the work.
@@ -325,13 +326,14 @@ an operator invokes each by its name, with no Python, and the action does the wo
 - `results_list`: List one run's results, a light row each — case, repeat, condition, headline measures — paged.
 - `result_get`: Read one stored result: its record, usage rows and condition, and one part of its trace.
 
-### Analyse and report (40)
+### Analyse and report (41)
 
 - `campaign_create`: Create a campaign: one question asked of its arms, measured on one or more aspects.
 - `campaign_update`: Rename or redescribe a campaign, or declare, amend or withdraw its declaration before its first run.
 - `campaign_runs_add`: Put runs in a campaign's aspect — runs launched after it was created, or measured on their own first.
 - `campaign_runs_remove`: Take runs out of a campaign; the runs and their results stay, in any other campaign too.
 - `campaign_record`: Record a call on a campaign: the arm decided, why, who made it, and each warning it overrides.
+- `campaign_disposition`: Record what was decided about one arm: advanced, not advanced or stopped, why, and who decided.
 - `analysis_generate`: Write a campaign's report with the analyst and the report editor (paid model turns), as a job to poll.
 - `analysis_estimate`: State the report budget a campaign's analysis generation would be held to, without spending.
 - `judge_second`: Ask a second judge to score a seeded share of a finished run's judged results, as a job; read agreement.
@@ -457,7 +459,7 @@ an operator invokes each by its name, with no Python, and the action does the wo
 - `actions.ConformanceSample`: One launch a host can run end to end, which the engine's spend actions' happy paths build on.
 - `actions.ConformanceStage`: What a `HappyPath` is handed: the host the kit built, the caller, and the host's sample launch.
 
-## Shapes: 285 values a reader is handed
+## Shapes: 287 values a reader is handed
 
 ### Protocols the engine implements and hands a host (10)
 
@@ -529,12 +531,13 @@ an operator invokes each by its name, with no Python, and the action does the wo
 - `ops.LabelRecorded`: What a label given on the queue was recorded as.
 - `ops.ScheduleBarVerdict`: One registered bar read on one arm of a schedule's window: the bar, the reading, and what it came to.
 
-### Campaigns and comparisons (27)
+### Campaigns and comparisons (28)
 
 - `schema.ControlEndState`: An end state a template's author states, to prove its goal checks can tell outcomes apart.
 - `schema.GoalCheckControl`: One goal check's intent, and the end state that proves it discriminates.
 - `schema.SweepableValue`: One level of one swept input: what it *is*, what to call it, and what kind of axis it is on.
 - `schema.VariationAxis`: One axis along which test cases vary for a template.
+- `kernel.ArmDisposition`: What was decided about one arm of a campaign, why, by whom, and the evidence it was read against.
 - `kernel.Aspect`: One part of what a campaign asks, read on its own runs: its template, its margin, its design and its runs.
 - `kernel.AspectDesign`: What one aspect of a campaign set out to vary and hold itself to — the declaration, one aspect's worth.
 - `kernel.BarOverride`: A standard this campaign holds itself to, tighter than the registered one.
@@ -703,7 +706,7 @@ an operator invokes each by its name, with no Python, and the action does the wo
 - `transports.fastmcp.CallTimedOut`: A call outlived the call timeout and was stopped before its action finished.
 - `providers.ProviderError`: A request the provider refused or failed: who, the HTTP status, and the provider's own message.
 
-### Other (17)
+### Other (18)
 
 - `RootExtra`: What one optional public root needs installed before it imports: the extra, and the modules it brings.
 - `schema.ClaimCriterion`: One claim-grading instrument a template declares: which claims its judge lists, and what it grades them against.
@@ -713,6 +716,7 @@ an operator invokes each by its name, with no Python, and the action does the wo
 - `schema.GradedClaim`: One claim a criterion listed in a cell's output, with its tags and what grading it found.
 - `schema.ReferenceKey`: The entities a case's answer is graded against, a required core and the others that also count, and the context entities a reply may state facts about that are never part of the answer.
 - `schema.Segment`: One piece of a candidate's text, in the order the host cut it: a unit with its index, or any other piece.
+- `kernel.Disposition`: What a person or a model decided about one arm of a campaign.
 - `kernel.NamedEntity`: One entity an output named: what it was called, and any fields that came with it (a host tool's pick).
 - `kernel.host.ClaimView`: What a claim reader is handed of one cell under one criterion: a frozen copy, never the stored grade or evidence, so nothing a reader does reaches what the engine stores, and the stored shapes may move under it.
 - `kernel.host.PersonOperation`: The operations a host's person check is asked about: each is the catalogue action the caller called, by its name.
@@ -864,11 +868,11 @@ wave as a trend. The goals are the adopter's, a first eval's names and rung 3's.
 |---|---|---|
 | `typed` | 12 | a newcomer writes it in an eval file |
 | `bound` | 112 | a host implements it or hands it to the engine |
-| `action` | 19 | the function behind a catalogue action, which an agent or operator invokes by name |
+| `action` | 20 | the function behind a catalogue action, which an agent or operator invokes by name |
 | `invoked` | 110 | a function a host's own code calls, to make the engine act or do one step its way |
-| `received` | 285 | a value someone is handed and reads |
+| `received` | 287 | a value someone is handed and reads |
 | `tests` | 19 | a kit, recorder or guard a host runs in its own tests |
-| all | 557 | |
+| all | 560 | |
 
 Of these, 21 await demotion and 3 need a shipped example
 (issue #1199), each listed in its register's section above.

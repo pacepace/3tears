@@ -117,6 +117,7 @@ from threetears.evals.analysis.first_screen import first_screen
 from threetears.evals.analysis.report_input import (
     Aspect,
     CallRead,
+    DispositionRead,
     CaveatEntry,
     Criterion,
     FalseSeparation,
@@ -150,7 +151,7 @@ from threetears.evals.analysis.separation import (
 from threetears.evals.analysis.checks import Looks
 from threetears.evals.analysis.significance import MeasuredRate, SeparationTest, looks_false_separation, plan_kept
 from threetears.evals.analysis.stats import INTERVAL_LEVEL, SMALL_N_BAND_FLOOR
-from threetears.evals.kernel.declaration import CampaignCall
+from threetears.evals.kernel.declaration import ArmDisposition, CampaignCall
 from threetears.evals.kernel.host.profile import CANDIDATE_MODEL_LEVER
 from threetears.evals.schema.reading_states import CaveatClass, CaveatReach, Coordinate, ReadingState, Reason
 
@@ -1241,14 +1242,48 @@ def call_read(call: CampaignCall, bundle: CampaignBundle) -> CallRead:
     :return: The call's read.
     """
     joined = len(set(bundle.run_ids) - set(call.run_ids)) if call.run_ids else None
-    changed = None if call.evidence_fingerprint is None else call.evidence_fingerprint != bundle.fingerprint()
+    stored = call.evidence_fingerprint
+    changed = None if stored is None else stored != bundle.fingerprint(like=stored)
     return CallRead(
-        arm=bundle.label_of(call.variant_key),
+        arm=_decided_arm(bundle, call.variant_key, call.arm),
         made_by=call.made_by,
         model=call.model,
         on_behalf_of=call.on_behalf_of,
         runs_joined_since=joined,
         identity_changed=changed,
+    )
+
+
+def _decided_arm(bundle: CampaignBundle, variant_key: str, recorded: str) -> str:
+    """The arm a decision names, as the bundle names it; where the bundle no longer holds the arm (its runs left the
+    campaign), the label the decision was recorded under, never a digest of its key."""
+    held = any(variant_key in bundle.arm_keys(arm) for arm in bundle.arms) or any(
+        entry.variant_key == variant_key for aspect in bundle.aspects for entry in aspect.variant_index
+    )
+    return bundle.label_of(variant_key) if held else recorded
+
+
+def disposition_read(disposition: ArmDisposition, bundle: CampaignBundle) -> DispositionRead:
+    """What was decided about one arm, as the first screen and the campaign page read it: the decision, why, who,
+    and what has moved since, by the rule :func:`call_read` reads a call's (runs joined, and the bundle's fingerprint
+    compared in the stored one's version).
+
+    :param disposition: The disposition.
+    :param bundle: The campaign's bundle as it stands now.
+    :return: Its read.
+    """
+    stored = disposition.evidence_fingerprint
+    return DispositionRead(
+        arm=_decided_arm(bundle, disposition.variant_key, disposition.arm),
+        disposition=disposition.disposition,
+        reason=disposition.reason,
+        decided_by=disposition.decided_by,
+        decided_at=disposition.decided_at,
+        made_by=disposition.made_by,
+        model=disposition.model,
+        on_behalf_of=disposition.on_behalf_of,
+        runs_joined_since=len(set(bundle.run_ids) - set(disposition.run_ids)),
+        identity_changed=stored != bundle.fingerprint(like=stored),
     )
 
 

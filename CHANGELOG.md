@@ -6,6 +6,37 @@ packages (bumped in lock-step).
 
 ## Unreleased
 
+### evals: a campaign records what was decided about each arm, and flags a decision whose evidence moved (#1437)
+
+**Added:** `campaign_disposition` (op and action, write permission) records that an arm was `advanced`,
+`not_advanced` or `stopped`, with a required reason, who decided (a person attested by the host as a call's person is,
+or a model and whom it acted for) and the evidence it was read against: the campaign's runs and the bundle's
+fingerprint at the time (`ArmDisposition`, on `EvalCampaign.dispositions`, durable minor 17.16). One per arm: a new one
+on an arm replaces that arm's earlier one and leaves the others'. It works on a declared or an exploratory campaign, and
+it removes no arm from any reading. The campaign page prints a decisions table, every arm in it (`No decision` where
+none is recorded, the call's arm `Adopted` or `Kept` where the call is the later decision), each with who, when, why
+and what moved since, flagged `evidence moved since` once a run joins or the evidence changes. The report input's first
+screen carries each disposition beside the call (`FirstScreen.dispositions`, outside the input's digest). An arm the
+campaign does not have, or a blank reason, is refused.
+
+**Fixed:** a recorded call stores the bundle's fingerprint (`CampaignCall.evidence_fingerprint`). Nothing wrote it
+before, so a call's read never said whether its evidence had moved.
+
+**For hosts:** a host whose `attests_person` check names the operations it relays adds `campaign_disposition` where it
+relays a person's decisions. An adopted arm stays the campaign's call (`campaign_record`), never a disposition.
+
+### evals: an exploratory campaign names its arms and its reference (#1438)
+
+**Added:** an exploratory campaign names its arms, at creation (`campaign_arms`) or with `campaign_update` at any time,
+replacing them whole, and may mark one candidate as its reference (`reference: true`; `CampaignArm.reference`, durable
+minor 17.15). The reference is listed first, marked with ▸ on the page and as `reference` on the report input's arm,
+and is the arm a blind pair read draws a candidate against. Nothing is tested against it: the campaign stays a choice.
+A control on an exploratory campaign is refused, saying to mark a reference; a reference on a declared campaign is
+refused, saying to name a control. A declared campaign adopting a screen drops the screen's reference and names its own
+control.
+
+**For hosts:** `arms` beside `exploratory: true` is now accepted where it was refused.
+
 ### evals: a scheduled run is held to its behaviour's registered bars, read on its frozen cases
 
 **Added:** `ScheduleDeclaration.bars` (`ScheduleBars`, durable minor 17.14) holds a schedule's completed runs to the

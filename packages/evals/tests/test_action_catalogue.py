@@ -138,6 +138,7 @@ def test_every_engine_action_is_noun_verb_and_classed() -> None:
         "report_read": "read",
         "analyst_gaps_list": "read",
         "campaign_record": "write",
+        "campaign_disposition": "write",
         "bars_propose": "read",
         "writer_template_create": "write",
         "writer_case_mint": "write",

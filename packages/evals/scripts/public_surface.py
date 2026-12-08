@@ -973,6 +973,11 @@ HOST_CONTRACT: frozenset[str] = frozenset(
         "threetears.evals.kernel.CampaignCall",
         "threetears.evals.kernel.OverriddenBar",
         "threetears.evals.ops.campaign_record",
+        # What was decided about each arm of a campaign (advanced, not advanced, stopped), recorded as a call is: what
+        # a host's screen records, and reads back on the stored campaign.
+        "threetears.evals.kernel.ArmDisposition",
+        "threetears.evals.kernel.Disposition",
+        "threetears.evals.ops.campaign_disposition",
     }
 )
 

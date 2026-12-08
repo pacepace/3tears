@@ -61,6 +61,7 @@ from threetears.evals.analysis.service import (
     get_analysis,
     list_insights,
     record_campaign_call,
+    record_arm_disposition,
     record_written_generation,
     report_doc_report,
     running_analysis_attempt,
@@ -79,7 +80,9 @@ from threetears.evals.schema.base import EvalBaseModel, VerbatimText
 from threetears.evals.kernel.declaration import (
     ArmRole,
     CampaignArm,
+    ArmDisposition,
     CampaignCall,
+    Disposition,
     Margin,
     OverriddenBar,
     lever_names_of,
@@ -139,6 +142,10 @@ log = get_logger(__name__)
 #: The catalogue action that records a campaign call: its ``Action`` name, and the ``operation`` the host's
 #: ``attests_person`` check is asked about.
 CAMPAIGN_RECORD_ACTION: Final[PersonOperation] = "campaign_record"
+
+#: The catalogue action that records a disposition on one arm: its ``Action`` name, and the ``operation`` the host's
+#: ``attests_person`` check is asked about.
+CAMPAIGN_DISPOSITION_ACTION: Final[PersonOperation] = "campaign_disposition"
 
 
 #: The most characters a campaign's name may hold when it is created or renamed: a qualifier beside the title code
@@ -1384,6 +1391,95 @@ def campaign_record(
     )
     assert campaign.call is not None  # just recorded and re-read
     return CampaignCallLine(campaign_id=campaign.id, call=campaign.call)
+
+
+class ArmDispositionLine(EvalBaseModel):
+    """What was decided about one arm of a campaign, as stored."""
+
+    campaign_id: str
+    disposition: ArmDisposition
+
+
+def campaign_disposition(
+    host: EvalHost,
+    campaign_id: str,
+    scope_id: str,
+    *,
+    arm: str,
+    disposition: Disposition,
+    reason: str,
+    decided_by: str,
+    analysis_id: str | None = None,
+    made_by: Maker | None = None,
+    person: str | None = None,
+    model: str | None = None,
+    on_behalf_of: str | None = None,
+) -> ArmDispositionLine:
+    """Record what was decided about one arm of a campaign — advanced, not advanced or stopped — why, and who decided.
+
+    **Who decided** is attested as a call's is (:func:`campaign_record`): a person's disposition
+    (``made_by="person"``) is recorded only when the host attests the caller for that person, under the host's name
+    for them, and is refused (403) otherwise with nothing written; a model's names its model, and whom it acted for
+    where it did; one that says neither reads as not recorded, never as a person's.
+
+    The arm stays in every reading; the disposition is printed beside it, and flagged on every page once runs join or
+    the evidence's fingerprint moves after it (:func:`~threetears.evals.analysis.service.record_arm_disposition`). A
+    new disposition on an arm replaces that arm's earlier one and leaves the others'.
+
+    :param host: The host whose store holds the campaign.
+    :param campaign_id: The campaign.
+    :param scope_id: The scope it lives in.
+    :param arm: The arm, by the label its page shows or by its variant key.
+    :param disposition: ``advanced``, ``not_advanced`` or ``stopped``.
+    :param reason: Why, in the decider's words; required.
+    :param decided_by: Who decided, as the calling surface knows them.
+    :param analysis_id: The analysis whose report the decision was made over; None for code's readings alone.
+    :param made_by: A person or a model; None records neither.
+    :param person: Whose decision it is, a person's only, in the caller's spelling.
+    :param model: The model that decided, by id.
+    :param on_behalf_of: Who a model decided for.
+    :return: The disposition as stored.
+    :raises EvalServiceError: Status 403: a person's disposition the host does not attest the caller for; nothing is
+        written.
+    :raises NotFoundError: No campaign with that id in the scope, or no such analysis.
+    :raises ValidationFailedError: See :func:`~threetears.evals.analysis.service.record_arm_disposition`.
+    :raises ConflictError: The campaign changed while its readings were read.
+    """
+    if (made_by == "person") != (person is not None):
+        raise ValidationFailedError(
+            "a person's disposition names the person, and only a person's disposition names one",
+            remedy="record a person's disposition with person=<who decided>, or a model's with model=<its id>",
+        )
+    if made_by == "person":
+        assert person is not None
+        decided_by = attested_person(
+            host,
+            scope_id=scope_id,
+            collected_by=decided_by,
+            person=person,
+            operation=CAMPAIGN_DISPOSITION_ACTION,
+            what="arm disposition",
+            unchecked_remedy=(
+                "record the disposition as a model's (made_by=model, model=<its id>, on_behalf_of=<who it acted "
+                "for>); a host that relays people's decisions is built with attests_person=<its check>"
+            ),
+            refused_remedy="record the disposition as a caller the host attests for that person, or as a model's",
+        )
+    campaign = record_arm_disposition(
+        host,
+        campaign_id,
+        scope_id,
+        arm=arm,
+        disposition=disposition,
+        reason=reason,
+        decided_by=decided_by,
+        analysis_id=analysis_id,
+        made_by=made_by,
+        model=model,
+        on_behalf_of=on_behalf_of,
+    )
+    # Just recorded and re-read: the arm's one disposition is the one recorded last.
+    return ArmDispositionLine(campaign_id=campaign.id, disposition=campaign.dispositions[-1])
 
 
 def campaign_archive(host: EvalHost, campaign_id: str, scope_id: str, *, archived: bool) -> CampaignLine:
@@ -2880,6 +2976,8 @@ __all__ = [
     "campaign_archive",
     "campaign_create",
     "campaign_record",
+    "campaign_disposition",
+    "ArmDispositionLine",
     "campaign_runs_add",
     "campaign_runs_remove",
     "campaign_update",

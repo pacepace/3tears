@@ -1832,6 +1832,96 @@
    ],
    "type": "object"
   },
+  "DispositionRead": {
+   "additionalProperties": false,
+   "description": "What was decided about one arm, as the first screen reads it: the decision, why, who, and what moved since.",
+   "properties": {
+    "arm": {
+     "description": "The arm's id.",
+     "type": "string"
+    },
+    "disposition": {
+     "description": "What was decided: it goes on, it gets no further spend (its readings kept), or it was halted.",
+     "enum": [
+      "advanced",
+      "not_advanced",
+      "stopped"
+     ],
+     "type": "string"
+    },
+    "reason": {
+     "description": "Why, in the decider's words.",
+     "type": "string"
+    },
+    "decided_by": {
+     "description": "Who decided, as the recording surface knows them.",
+     "type": "string"
+    },
+    "decided_at": {
+     "description": "When it was recorded (ISO-8601).",
+     "type": "string"
+    },
+    "made_by": {
+     "anyOf": [
+      {
+       "enum": [
+        "person",
+        "model"
+       ],
+       "type": "string"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "default": null,
+     "description": "A person or a model; none where it recorded neither."
+    },
+    "model": {
+     "anyOf": [
+      {
+       "type": "string"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "default": null,
+     "description": "The model that decided, by id."
+    },
+    "on_behalf_of": {
+     "anyOf": [
+      {
+       "type": "string"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "default": null,
+     "description": "Who a model decided for."
+    },
+    "runs_joined_since": {
+     "description": "Runs that joined the evidence after the decision.",
+     "minimum": 0,
+     "type": "integer"
+    },
+    "identity_changed": {
+     "description": "Whether the evidence's fingerprint differs from the one the decision was read against.",
+     "type": "boolean"
+    }
+   },
+   "required": [
+    "arm",
+    "disposition",
+    "reason",
+    "decided_by",
+    "decided_at",
+    "runs_joined_since",
+    "identity_changed"
+   ],
+   "type": "object"
+  },
   "CaveatEntry": {
    "additionalProperties": false,
    "description": "One row of the one caveat list: a qualification of the answer, typed so code ranks it without reading a word.\n\nEvery first-screen qualification is one of these. ``against`` and ``criterion`` say what a caveat about an\ninstrument's check was checked against and on which criterion, which is what lets a check against people silence a\ncheck against a model, and what ranks a judge checked against a model only.",
@@ -2837,6 +2927,13 @@
      ],
      "default": null,
      "description": "The call, where one was made."
+    },
+    "dispositions": {
+     "description": "What was decided about each arm that has a decision recorded, in the order recorded.",
+     "items": {
+      "$ref": "#/$defs/DispositionRead"
+     },
+     "type": "array"
     },
     "steps": {
      "description": "What would change each reason shown, in their order; under a gate, what would lift it.",

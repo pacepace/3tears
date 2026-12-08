@@ -521,7 +521,11 @@ def _served(tool: MountedTool) -> list[str]:
 #: exploratory and control-run descriptions, campaign_create's and campaign_update's details, campaign_update's new
 #: ``campaign_arms`` parameter, and blind_read_create's detail. Diffed against the text served before: nothing else
 #: moved.
-_EVALS_BYTES = "27fa42a45701aeb118c1bcc556f438eed99f18606fc148761e2ba00e626edc59"
+#: The evals tool moved again when a campaign came to record what was decided about each arm (#1437): the new
+#: campaign_disposition action (its help page, its line in help and its parameters), and the descriptions of arm,
+#: made_by, call_model and on_behalf_of, which it shares with campaign_record and which now say "decision" where they
+#: said "call". Diffed against the text served before: nothing else moved.
+_EVALS_BYTES = "98ed76783d4067d255d9891a63a59395f8ed780786712f421e40fe06e18d5981"
 #: The editor's and the analyst's moved again when arms_compare's help came to say a paired row cites the cases its
 #: contrast's test read (``cases``), and when the figure-key grammar's line on money per reply came to say a bare key
 #: reads per 1,000 replies under a cent and in plain dollars from a cent up (one money form per figure type).

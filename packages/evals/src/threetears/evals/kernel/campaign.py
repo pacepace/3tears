@@ -28,7 +28,14 @@ from typing import Any, Literal, Self
 from pydantic import ConfigDict, Field, computed_field, field_validator, model_validator
 
 from threetears.evals.kernel.authored import Confidence
-from threetears.evals.kernel.declaration import Aspect, CampaignArm, CampaignCall, Floor, printed_aspect_name
+from threetears.evals.kernel.declaration import (
+    ArmDisposition,
+    Aspect,
+    CampaignArm,
+    CampaignCall,
+    Floor,
+    printed_aspect_name,
+)
 from threetears.evals.kernel.evidence_tiers import JudgedEvidenceTier, JudgedTierRule, weakest_judged_tier
 from threetears.evals.schema.values import SweepableValue
 from threetears.evals.kernel.identity import compute_variant_key
@@ -160,7 +167,9 @@ class EvalCampaign(DurableDocumentModel):
     **Floors warn and never block** (:class:`~threetears.evals.kernel.declaration.Floor`): each is a typed clause on
     one aspect, a broken one is the first thing the page says, and a broken one on an asked aspect caps the
     candidate's standing in code's dominance read. **The call** is what a person decided over the readings
-    (:class:`~threetears.evals.kernel.declaration.CampaignCall`), None until one is recorded.
+    (:class:`~threetears.evals.kernel.declaration.CampaignCall`), None until one is recorded. **A disposition** is what
+    was decided about one arm (:class:`~threetears.evals.kernel.declaration.ArmDisposition`: advanced, not advanced,
+    stopped), at most one per arm; none removes an arm from any reading.
 
     **Exploratory is derived, never stored**: a campaign none of whose aspects declares a design is exploratory, and
     its report says once that its readings confirm nothing.
@@ -245,6 +254,15 @@ class EvalCampaign(DurableDocumentModel):
         default=None,
         description="What a person decided over the campaign's readings. None = no call recorded yet.",
     )
+    # Written only when one is recorded, so a campaign holding none is stored as it was before the field.
+    dispositions: list[ArmDisposition] = Field(
+        default_factory=list,
+        exclude_if=lambda value: not value,
+        description=(
+            "What was decided about each arm (advanced, not advanced, stopped), at most one per arm by its variant "
+            "key, in the order recorded: a new one on an arm replaces that arm's earlier one. Empty = none recorded."
+        ),
+    )
     archived: bool = Field(default=False)
     # Written only when stamped, so a campaign created before looks were counted is stored as it was.
     looks_rule: int | None = Field(
@@ -316,6 +334,19 @@ class EvalCampaign(DurableDocumentModel):
                     )
                     raise ValueError(f"run {run_id!r} is held {where}; a run belongs to one aspect of a campaign")
                 holder[run_id] = aspect.label
+        return self
+
+    @model_validator(mode="after")
+    def _one_disposition_per_arm(self) -> Self:
+        """Each arm carries one disposition at most: a new one replaces the earlier, so two would disagree.
+
+        :return: The validated campaign.
+        :rtype: EvalCampaign
+        :raises ValueError: Two dispositions name one variant key.
+        """
+        keys = [disposition.variant_key for disposition in self.dispositions]
+        if repeated := sorted({key for key in keys if keys.count(key) > 1}):
+            raise ValueError(f"arm(s) {', '.join(repeated)} carry more than one disposition; an arm carries one")
         return self
 
     @model_validator(mode="after")

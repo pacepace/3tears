@@ -525,7 +525,10 @@ the claims and confidence that carry the call; a tradeoff may recommend none and
 names exactly one, that arm is the campaign's recommended variant. The person's decision is the **call**
 (`CampaignCall`, recorded by `campaign_record`): the arm, why, and each broken floor and missed bar it overrides by
 name. The call is read against code's readings, never the report, and is matched by variant key, since a derived
-arm's label can shift when a variant joins.
+arm's label can shift when a variant joins. A screen also records what was decided about each other arm, a
+**disposition** (`ArmDisposition`, recorded by `campaign_disposition`): advanced, not advanced or stopped, why, by whom,
+and the evidence it was read against, so the page flags one whose evidence moved after it. A disposition removes no
+arm from any reading.
 
 #### Control
 The arm every other arm in a campaign is tested against: usually what runs today. It is a variant, not a run,

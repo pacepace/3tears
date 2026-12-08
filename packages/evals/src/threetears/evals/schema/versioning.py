@@ -171,6 +171,8 @@ the document, so extending one is a major. Each, and why:
   semantics of an analysis design.
 - ``ArmRole`` — which arm of a campaign every other is read against; an arm of a role an older build cannot name
   would be read against nothing, or as the control.
+- ``ArmDisposition.disposition`` — what was decided about an arm; a decision an older build cannot name would print
+  as none, so a stopped arm would read as still in play.
 - The campaign's own rules — unique aspect labels, a run in one aspect at most, floors on its aspects and each key
   once, at most one control arm and it first — are closed the same way: a minor cannot relax one, since an older
   build refuses every document it would admit (a campaign holding a run in two aspects, which strata may want, is
@@ -1117,7 +1119,13 @@ DURABLE_SCHEMA_VERSION: int = 17
 #:   candidate against; nothing is tested against it, so an older build reading it as a plain candidate reads the
 #:   campaign as the same choice, its pages listing the arms by the labels this build names them by.
 #:   An older build that ignores this field reads the document correctly, and its writes leave it true.
-DURABLE_SCHEMA_MINOR: int = 15
+#: - **v17.16** — a campaign records what was decided about each arm: ``EvalCampaign.dispositions`` (default empty,
+#:   written only when one is recorded), each an ``ArmDisposition`` (the arm by label and variant key; ``advanced``,
+#:   ``not_advanced`` or ``stopped``; its reason; who decided, as a call records it; the campaign's runs and the
+#:   bundle's fingerprint at the time), one per arm at most. A disposition removes no arm from any reading, so an older
+#:   build reading none reads the same campaign and the same readings, its pages leaving the decisions unsaid.
+#:   An older build that ignores this field reads the document correctly, and its writes leave it true.
+DURABLE_SCHEMA_MINOR: int = 16
 """The durable minor this build writes; a read of its durable major at a newer minor keeps what it does not know."""
 
 
