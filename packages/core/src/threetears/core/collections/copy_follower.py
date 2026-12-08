@@ -6383,7 +6383,8 @@ class CopyFollower:
         stop: tuple[str, str, str, frozenset[str] | None] | None = None  # the epoch not had: file, why, its states
         # function-local: each epoch whose change holds rows of one state alone, known, and that state
         single: dict[str, str] = {}
-        for (epoch, leave), record in zip(due, records, strict=True):
+        behind = False  # the take stopped at a record naming no file with epochs of ``due`` after it untried
+        for place, ((epoch, leave), record) in enumerate(zip(due, records, strict=True)):
             held = state.files_heard[epoch]
             states = held.states
             if states is not None and len(states) == 1:
@@ -6398,6 +6399,7 @@ class CopyFollower:
                 # alone, so its keys are heard in order with the files'
                 if not files:
                     legacy = (epoch, text_key_batch([row.ids for row in record.rows]))
+                behind = place + (legacy is not None) < len(due)
                 break
             if record is None or record.delta_file is None:
                 # never read from L3: no record names a file, so the writer recovers the table (as a pass's wait)
@@ -6516,6 +6518,14 @@ class CopyFollower:
         if stop is not None and stop[0] in kept and state.full_after is None:
             epoch, file, why, states = stop
             self._wait_for_file(name, file, epoch, why, reach="keys", watch=why != "record_missing", scopes=states)
+        if behind and stop is None and taken:
+            # the take stopped at a record naming no file (one a table a pass) after taking changes, with changes of
+            # the table after it: the next pass takes the rest, poked as the bound's is. Why (reports pod tests,
+            # 2026-12-08, diagnosis-schema-change-settle-reads-more): nothing asked, and a copy with two or more such
+            # records stayed a change short until something outside woke it. Only when this take removed a change:
+            # with nothing heard, changes held only shrink, so this never loops; a take that removed none (a file
+            # waited for) asks for nothing (local run 18, diagnosis-copy-spins-past-bound-run18)
+            self._poked.due()
         self._say_held(name)
         count = 0 if heard is None else heard.num_rows
         added = heard if heard is not None and heard.num_rows else None

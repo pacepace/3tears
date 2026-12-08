@@ -9,6 +9,15 @@ packages (bumped in lock-step).
 This patch line (0.96.x) takes new public API by the project owner's standing decision for the line, which is why the
 API-growth version check is red on it.
 
+### core: a copy holding several records that name no file takes them all with no outside wake
+
+**Fixed:** a copy follower's pass takes at most one change record that names no file (an older writer's, mid-roll) a
+table, and that stop asked for no next pass. A copy with two or more queued on a table stayed a change short until
+something outside woke it (reports pod tests, 2026-12-08: the writer's copy held 2 of 3 runs while its test called it
+settled). Now a take that removed a change and stopped at such a record with more of the table after it asks for the
+next pass, as a pass past its bound does. A take that removed nothing (a file waited for) still asks for none, so it
+cannot loop. No API change. Consumers: nothing to do.
+
 ### core: asked states fold and publish in a round of their own, first
 
 **Fixed:** a copy's ask for some states joined the writer's next ordinary fold round and was published only at its
