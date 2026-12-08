@@ -782,6 +782,7 @@ module = [
     "packages.core.tests.unit.collections.test_copy_follower_finished_under_write",
     "packages.core.tests.unit.collections.test_copy_lookup_by_part",
     "packages.core.tests.unit.collections.test_copy_routes_keys_by_run_index",
+    "packages.core.tests.unit.collections.test_copy_follower_fixed_stages",
     "packages.core.tests.unit.shared_arrow.test_shared_arrow_parts_by_name",
     "packages.core.tests.unit.collections.test_volume_full_piece_writer",
     "packages.core.tests.unit.shared_arrow.jobs",
