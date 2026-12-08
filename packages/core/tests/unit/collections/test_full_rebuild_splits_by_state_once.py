@@ -10,13 +10,19 @@ for 3 states as for 51, never one a state. The parts are compared with what the 
 change, kept here as the reference) writes through the same ``write_full_part``: the same states, rows, fingerprints,
 and the files and pieces (their sizes, batches, rows in order and metadata; byte for byte but for the column
 tokens every write draws fresh), for many states, one state, no rows, and a state column holding nulls.
+
+The pass count sees only ``pyarrow.compute`` calls; a ``take`` over a table of many chunks passes over every chunk
+too (run 19, 2026-12-08: a take a state over lsf_projections' 12,613 chunks, each part ~0.85 s later). So the publish
+is also timed at the real number of chunks against one chunk a state, the same rows, and must cost about the same.
 """
 
 from __future__ import annotations
 
+import asyncio
 from pathlib import Path
 from typing import Any
 
+import numpy as np
 import pytest
 
 pa = pytest.importorskip("pyarrow")
@@ -30,6 +36,7 @@ from threetears.core.collections.delta_fold import FoldedTable, Folding, rebuild
 from threetears.core.collections.schema_backed import BIGINT_TYPE, STRING_TYPE, Column, TableSchema  # noqa: E402
 from threetears.core.collections.volume_fulls import FullPart, current_full_manifest, write_full_part  # noqa: E402
 from threetears.core.shared_arrow import COLUMN_TOKENS_KEY  # noqa: E402
+from threetears.core.testing.calibrate import best_cpu_seconds  # noqa: E402
 from threetears.core.testing.l1_tables import TEST_L1_TABLE  # noqa: E402
 
 _TOKEN = "inc:7"
@@ -271,3 +278,115 @@ def test_the_split_passes_over_the_table_do_not_grow_with_its_states(
     many = _passes(tmp_path / "many", 51, rows, monkeypatch)
     assert many == few, f"the split passes over the table {many} times for 51 states, {few} for 3: one a state"
     assert many <= 5, f"the split passes over the table {many} times"
+
+
+#: the chunks lsf_projections' rows are once the rebuild maps and joins its staged files (run 19, 2026-12-08): 12.57M
+#: rows read in pages of 999 rows (``DEFAULT_PAGE_SIZE``: the hub announced no reply cap), each page one write of its
+#: stream's file, so one chunk: 12,586 pages, and a short page where each stream's state ends. Measured on that shape
+#: staged as the rebuild stages it: 12,613
+_REAL_CHUNKS = 12_613
+#: the streams a big table's read is split into (run 19: lsf_projections read by 49)
+_STREAMS = 49
+#: the states of the chunk test
+_STATES = 51
+#: the rows a page of the chunk test: few, so that its publish is mostly the work a chunk costs, not a row
+_PAGE_ROWS = 2
+
+
+def _state_runs(state: int, rows: int) -> Any:
+    """one state's rows of the per-run table, in key order."""
+    serial = np.arange(rows, dtype=np.int64)
+    return pa.table(
+        {
+            "state": pa.array(np.full(rows, f"S{state:02d}"), pa.string()),
+            "race": pa.array(np.full(rows, "r0"), pa.string()),
+            "run": pa.array(serial),
+            "at": pa.array(serial + 1_000),
+            "votes": pa.array(serial * 3),
+        }
+    )
+
+
+def _staged_by_state(root: Path, sizes: list[int], page: int) -> tuple[str, ...]:
+    """rows of ``sizes[i]`` rows a state staged as a rebuild's read stages them: the states dealt in turn across
+    :data:`_STREAMS` streams, each stream's file its states' rows in key order, a write (a chunk once mapped) a page of
+    ``page`` rows."""
+    streams: list[list[int]] = [[] for _ in range(_STREAMS)]
+    for state in range(len(sizes)):
+        streams[state % _STREAMS].append(state)
+    schema = _state_runs(0, 0).schema
+    files = []
+    for number, states in enumerate(streams):
+        file = f".fulls/rebuild/runs-{number}.arrow"
+        (root / file).parent.mkdir(parents=True, exist_ok=True)
+        with pa.OSFile(str(root / file), "wb") as sink, pa_ipc.new_file(sink, schema) as writer:
+            for state in states:
+                for batch in _state_runs(state, sizes[state]).to_batches(max_chunksize=page):
+                    writer.write_batch(batch)
+        files.append(file)
+    return tuple(files)
+
+
+def _chunks(root: Path, files: tuple[str, ...]) -> int:
+    """the chunks the staged files are once mapped and joined, as ``rebuild_round`` maps and joins them."""
+    tables = []
+    for file in files:
+        with pa.memory_map(str(root / file)) as source:
+            tables.append(pa_ipc.open_file(source).read_all())
+    return int(pa.concat_tables(tables).column("state").num_chunks)
+
+
+def _staged_publishes(root: Path, page: int, publishes: int) -> list[tuple[Path, tuple[str, ...]]]:
+    """``publishes`` copies of the same rows, :data:`_STATES` states of whole pages, :data:`_REAL_CHUNKS` pages of
+    :data:`_PAGE_ROWS` rows in all, staged in pages of ``page`` rows: each copy a rebuild's to publish once (it deletes
+    what it staged)."""
+    sizes = [
+        (_REAL_CHUNKS // _STATES + (1 if state < _REAL_CHUNKS % _STATES else 0)) * _PAGE_ROWS
+        for state in range(_STATES)
+    ]
+    staged = []
+    for copy in range(publishes):
+        files = _staged_by_state(root / str(copy), sizes, page)
+        staged.append((root / str(copy), files))
+    return staged
+
+
+async def _publish_cpu_seconds(staged: list[tuple[Path, tuple[str, ...]]]) -> float:
+    """the CPU the fastest of the publishes of the staged copies spent (``best_cpu_seconds``: the first discarded),
+    each rebuild's whole publish on a thread, as the worker's thread runs it, never on the loop."""
+    table = _runs_table()
+    rows = _REAL_CHUNKS * _PAGE_ROWS
+    left = iter(staged)
+
+    def publish() -> None:
+        root, files = next(left)
+        outcome = rebuild_round(
+            str(root), 1, (table.plain(),), ((table.name, files, _TOKEN, rows),), None, (), (), (), "keep"
+        )
+        assert outcome[0] == "rebuilt", outcome
+
+    async def timed() -> None:
+        await asyncio.to_thread(publish)
+
+    return await best_cpu_seconds(timed, runs=len(staged) - 1)
+
+
+# times the publish on this host: run apart, never beside other work (tests/timing_suite.py)
+@pytest.mark.loop_timing
+async def test_a_states_part_costs_no_pass_over_the_tables_chunks(tmp_path: Path) -> None:
+    """Flips if publishing a rebuilt table passes over all its chunks once a state (run 19, 2026-12-08: each state's
+    rows one ``take`` over the whole table, lsf_projections' 12,613 chunks, a pass over every chunk of every column a
+    state; its publish 125.6 s to 157.3 s, every part ~0.85 s later whatever its rows). The same rows of 51 states,
+    staged as the rebuild stages them, at the real number of chunks against one page a state: the publish must cost
+    about the same. Measured 2026-12-08 (an M4 under macOS, load ~5), CPU seconds: a take a state, 12,613 chunks
+    1.22-1.28 s against 51 chunks' 0.53 s; gathered by group, 0.55 s against 0.49-0.55 s."""
+    runs = 4
+    many = await asyncio.to_thread(_staged_publishes, tmp_path / "many", _PAGE_ROWS, runs + 1)
+    few = await asyncio.to_thread(_staged_publishes, tmp_path / "few", _REAL_CHUNKS * _PAGE_ROWS, runs + 1)
+    assert _chunks(*many[0]) == _REAL_CHUNKS
+    assert _chunks(*few[0]) == _STATES
+    many_seconds = await _publish_cpu_seconds(many)
+    few_seconds = await _publish_cpu_seconds(few)
+    said = f"published in {_REAL_CHUNKS:,} chunks {many_seconds:.3f} s, in {_STATES} chunks {few_seconds:.3f} s"
+    print(said)
+    assert many_seconds <= 1.5 * few_seconds + 0.05, f"a state's part passes over the table's chunks: {said}"

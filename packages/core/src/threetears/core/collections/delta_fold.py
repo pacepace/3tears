@@ -520,6 +520,12 @@ _ROUND_RETRY_WAITS: Final = RETRY_WAITS
 #: ``<table>/v<term>-recovery-<hex>.arrow`` (decision 53)
 _RECOVERY_WRITE: Final = "recovery"
 
+#: how many groups a rebuilt table's states are gathered in for its parts (:func:`_by_state`): the rows a group's
+#: gather holds, about this share of the table's, against the passes over its chunks a table whose states are spread
+#: over every page costs, about one a group. Measured 2026-12-08 on the table :func:`_by_state` names: read by state,
+#: 4 groups 1.24 s and 506 MB, 8 groups 1.30 s and 305 MB, 16 groups 1.35 s and 262 MB; spread, 3.3 s, 3.3 s, 6.0 s
+_STATE_GROUPS: Final = 8
+
 #: where a rebuild's rows are written as they are read, under the fulls' directory: one file a stream of a table's read,
 #: removed once its parts are published (or the rebuild fails)
 _REBUILD_DIR: Final = ".fulls/rebuild"
@@ -5887,12 +5893,15 @@ def _parts_of_rows(root: Path, table: Folding, rows: Any, token: str) -> tuple[F
                     stored=table.stored,
                 )
             )
+        # a state's rows are a slice of its group's (``_by_state``): let them go before the next group is gathered
+        del held, kept
     return tuple(parts)
 
 
 def _by_state(table: Folding, rows: Any) -> Iterator[tuple[str | None, Any]]:
     """a table's rows split by state in one pass over the table, each state's rows in the order ``rows`` holds them,
-    the states in their names' order, one state's rows taken at a time (the whole table for a table with no scope).
+    the states in their names' order, a few states' rows gathered at a time (the whole table for a table with no
+    scope).
 
     Why one pass (run 18, 2026-12-08, a pod started with an empty folder: the whole rebuild's publish took 249 s in
     its worker, lsf_projections' ~126 s of it, the worker at 7.9 GiB): the split was one ``is_in`` and one whole-table
@@ -5905,6 +5914,31 @@ def _by_state(table: Folding, rows: Any) -> Iterator[tuple[str | None, Any]]:
     the split 3.3 s to 2.5 s, its Arrow memory over the table 798 MB (a copy of every row) to 315 MB (the row
     numbers, a state's rows). The parts are the same rows in the same order as the per-state filter gave
     (``test_full_rebuild_splits_by_state_once``).
+
+    Why the states are gathered a group at a time, from only the chunks their rows lie in (run 19, 2026-12-08, the same
+    start with the split above): the publish got slower, lsf_projections 125.6 s to 157.3 s, each of its 50
+    part-to-part gaps about 0.85 s longer whatever the state's size (4.5k rows +0.43 s, 756k rows +0.50 s). Each
+    state's rows were one ``rows.take`` over the whole table, and ``rows`` is the staged files mapped and joined: a
+    chunk a page of the read, 999 rows a page, about 12,600 chunks for 12.57M rows. Arrow's ``take`` over a column of
+    many chunks costs about 1.3 us a chunk whatever it takes (15 ms a column at 12,613 chunks), so each state paid a
+    pass over every chunk of every column again. Now a group of states, about :data:`_STATE_GROUPS` th of the rows
+    (or one state, when larger), is one ``take`` over a table of only the chunks its rows lie in, and each state is a
+    slice of that, never copied. A table read state by state (a state's rows a run of its stream's pages) costs work
+    in step with its rows; one whose states are spread over every page (a state column outside the key) costs a pass
+    over the chunks a group, :data:`_STATE_GROUPS` or so, never one a state.
+
+    Measured 2026-12-08 (an M4 under macOS, load ~5) on 12.57M rows of lsf_projections' kinds of columns, 51 states,
+    12,613 chunks of 999 rows in 50 files mapped as the rebuild maps them (1,441 MB in memory), laid out as the
+    rebuild reads them (each state a run of its stream's pages) and spread (every state in every page): the split's
+    seconds read by state / spread, and the Arrow pool's peak over the mapped table.
+
+    - the per-state filter (run 18): 3.6 s / 20.5 s, all before the first part; 1,461 / 2,034 MB.
+    - a take a state (run 19): 9.5 s / 14.1 s, 0.17-0.20 s a state whatever its rows; 444 MB.
+    - a take of only the chunks a state's rows lie in: 0.8 s / 12.0 s; 262 MB.
+    - each chunk taken, or sliced when its rows are a run, a state: 0.5 s / 18.9 s; 242 MB.
+    - one take of the whole table into state order, then slices: 0.9 s / 1.5 s; 1,752 MB.
+    - a group of states an eighth of the rows, one take of its chunks, then slices (this): 1.2 s / 3.7 s, under 1 ms
+      a state of under 50k rows; 305 / 482 MB.
 
     :param table: the table
     :ptype table: Folding
@@ -5931,11 +5965,52 @@ def _by_state(table: Folding, rows: Any) -> Iterator[tuple[str | None, Any]]:
     counts = pc.value_counts(of_row)
     del of_row
     held = dict(zip(counts.field("values").to_pylist(), counts.field("counts").to_pylist(), strict=True))
-    start = 0
-    for index, state in enumerate(states):
-        count = held.get(index, 0)
-        yield state, rows.take(order.slice(start, count))
-        start += count
+    sizes = [held.get(index, 0) for index in range(len(states))]
+    # the row numbers as numpy over the same buffer (never copied: a row number is far below 2**63), and the row each
+    # chunk of the table starts at, then its rows
+    numbers_in_order = order.to_numpy(zero_copy_only=True).view(np.int64)
+    batches = rows.to_batches()
+    starts = np.cumsum([0, *(batch.num_rows for batch in batches)], dtype=np.int64)
+    bound = -(-rows.num_rows // _STATE_GROUPS)
+    first = start = 0
+    while first < len(states):
+        last, total = first, 0
+        while last < len(states) and (last == first or total + sizes[last] <= bound):
+            total += sizes[last]
+            last += 1
+        gathered = _gathered(rows.schema, batches, starts, numbers_in_order[start : start + total])
+        at = 0
+        for index in range(first, last):
+            yield states[index], gathered.slice(at, sizes[index])
+            at += sizes[index]
+        # let the group go before the next is gathered: two held at once was 481 MB against 305 MB at 12.57M rows
+        del gathered
+        start += total
+        first = last
+
+
+def _gathered(schema: Any, batches: Sequence[Any], starts: Any, numbers: Any) -> Any:
+    """a table's rows at ``numbers``, in that order, taken from only the chunks they lie in (:func:`_by_state` says
+    why): the work grows with the rows and with the chunks they lie in, never with the rest of the table.
+
+    :param schema: the table's schema
+    :ptype schema: pyarrow.Schema
+    :param batches: the table's chunks, in order
+    :ptype batches: Sequence[pyarrow.RecordBatch]
+    :param starts: the row each chunk starts at, then the table's rows
+    :ptype starts: numpy.ndarray
+    :param numbers: the rows taken, each once
+    :ptype numbers: numpy.ndarray
+    :return: the rows, one chunk a column
+    :rtype: pyarrow.Table
+    """
+    chunk_of = np.searchsorted(starts, numbers, side="right") - 1
+    touched = np.unique(chunk_of)
+    lengths = starts[touched + 1] - starts[touched]
+    # where each touched chunk starts once they are joined, and so each row's number in the joined chunks
+    joined_at = np.cumsum(lengths) - lengths
+    local = numbers - starts[chunk_of] + joined_at[np.searchsorted(touched, chunk_of)]
+    return pa.Table.from_batches([batches[chunk] for chunk in touched], schema=schema).take(pa.array(local))
 
 
 def column_hooks(name: str) -> ColumnHooks:
