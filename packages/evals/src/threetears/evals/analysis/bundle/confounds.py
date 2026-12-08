@@ -93,8 +93,9 @@ def _world_confound_reason(matters: str) -> str:
 
 #: Why runs read under two definitions of a host measure, or under none recorded, cloud a comparison.
 _MEASURE_DEFINITIONS_CONFOUND = (
-    "the host's measures were not read under one recorded definition across these runs, so a difference in a host "
-    "measure may be the definition's and not the candidate's; such runs share no cell and no contrast"
+    "the host's measures were not read under one recorded definition across these runs, or their claims were not "
+    "cut into units one way, so a difference in a host measure or a claim reading may be the definition's and not the "
+    "candidate's; such runs share no cell and no contrast"
 )
 
 

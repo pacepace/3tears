@@ -61,6 +61,7 @@ from threetears.evals.kernel.scoring import (
     pass_hat_k_at,
     PassHatKCell,
     UnpooledReason,
+    claim_cuts,
     pass_hat_k_cell,
     pass_hat_k_cell_alone,
     pass_hat_k_cell_reason,
@@ -1250,6 +1251,9 @@ def _pass_hat_k_cells(
     for result in results:
         weight[result.eval_run_id] = weight.get(result.eval_run_id, 0) + 1
     holding = {result.eval_run_id for result in results if holds_host_measure(result.host_measures)}
+    by_run: dict[str, list[ResultView]] = {}
+    for result in results:
+        by_run.setdefault(result.eval_run_id, []).append(result)
     of_run = {
         run_id: pass_hat_k_cell(
             runs[run_id],
@@ -1257,6 +1261,7 @@ def _pass_hat_k_cells(
             served=served[run_id].served,
             served_unrecorded=served[run_id].unrecorded,
             holds_host_measures=run_id in holding,
+            claim_cuts=claim_cuts(by_run[run_id]),
         )
         for run_id in weight
     }

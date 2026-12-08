@@ -6,6 +6,20 @@ packages (bumped in lock-step).
 
 ## Unreleased
 
+### evals: runs counted under two claim cuts never pool (#1439)
+
+**Changed:** a claim tally records the cut its units were counted under (`ClaimTally.segmentation`, core minor 15.26),
+and the cut is part of the definitions a run's readings were read under: a campaign's cells, pass^k and every
+contrast keep runs under two cuts apart, as they keep two definitions of a host measure apart (cell model 16). This
+covers the engine's per-unit counts (`units`, `units_with_false`) and every reading a host derives from the criterion,
+so a host changing its cut raises no `definition_revision` by hand, and runs under a cut that did not move keep
+pooling. A two-run bisection names the cut, and a comparison set says the claims were cut two ways.
+
+**For hosts:** a tally stored before this release recorded no cut, so a run holding one pools with nothing until it
+is re-measured (`run_remeasure`), which records each cell's cut from its trace. Re-measure stored claim-graded runs
+once this lands. A stored call or disposition reads its evidence as moved, since every campaign bundle now carries
+cell model 16.
+
 ### evals: a campaign records what was decided about each arm, and flags a decision whose evidence moved (#1437)
 
 **Added:** `campaign_disposition` (op and action, write permission) records that an arm was `advanced`,

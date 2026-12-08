@@ -567,7 +567,15 @@ CORE_SCHEMA_VERSION: int = 15
 #:   at this minor under its newer-minor tolerance and keeps both fields; it never reads the new type (every read
 #:   selects by ``doc_type``), and its core reset and wipe do not reach it (a new doc type's two disclosed costs).
 #:   An older build that ignores this field reads the document correctly, and its writes leave it true.
-CORE_SCHEMA_MINOR: int = 25
+#: - **v15.26** — a claim tally records the cut its units were counted under: ``ClaimTally.segmentation`` (the name its
+#:   claim evidence records, or the cut a re-measure re-cut the cell into; default None, left out while unset, so a
+#:   tally stored before it is stored byte for byte as before). The cut is part of the definition of every per-unit
+#:   reading and of every reading a host derives from the criterion: a run's measure-definition level composes the cuts
+#:   its tallies hold, so runs counted under two cuts never pool, and a run holding a tally with no recorded cut pools
+#:   with nothing until a re-measure records it from the cell's trace. In no identity, key, label key or digest. An
+#:   older build reads such a result under its newer-minor tolerance and keeps the field, and pools it as it always did.
+#:   An older build that ignores this field reads the document correctly, and its writes leave it true.
+CORE_SCHEMA_MINOR: int = 26
 """The core minor this build writes; a read of this build's major at a newer minor keeps what it does not know."""
 
 #: The sentence every minor's ledger entry ends with, verbatim: what makes trusting a newer minor legitimate. When

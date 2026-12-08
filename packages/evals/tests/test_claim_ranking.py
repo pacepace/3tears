@@ -81,6 +81,8 @@ MEMORY = "memory-model"
 LOOKUP = "lookup-model"
 CASES = 12
 K = 2
+#: The cut every fresh cell's tally records, as a graded cell's does.
+_CUT = "answers"
 _SHA = "c" * 64
 
 
@@ -127,6 +129,7 @@ def _tally(
     asks = grounded is not None
     return ClaimTally(
         criterion_fingerprint=_SHA,
+        segmentation=_CUT,
         documents_declared=True,
         grounded=asks,
         units=units,
@@ -515,6 +518,7 @@ def test_an_even_pending_backlog_withholds_nothing() -> None:
 #: A cell whose candidate said nothing: no unit, no claim, no loss.
 _SILENT_TALLY = ClaimTally(
     criterion_fingerprint=_SHA,
+    segmentation=_CUT,
     documents_declared=True,
     grounded=True,
     units=0,
@@ -614,6 +618,7 @@ def _undeclared(share: int) -> Any:
         if not (case * K + k) % share:
             held["claim_tallies"][RULES] = ClaimTally(
                 criterion_fingerprint=_SHA,
+                segmentation=_CUT,
                 documents_declared=False,
                 grounded=True,
                 units=1,

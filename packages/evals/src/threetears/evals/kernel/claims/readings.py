@@ -710,7 +710,8 @@ def claim_tally(
       no claim, and carries no reading at all (:func:`claim_readings`).
     - **Units** are the evidence's distinct units, however many segments each spans; a unit holds a false claim when
       any of its segments holds an asserted contradicted world claim, read off the segment, which a claim's ``unit``
-      must agree with.
+      must agree with. The tally records the evidence's cut (``ClaimEvidence.segmentation``), since the units are
+      the cut's: tallies under two cuts are two definitions of every per-unit reading, and runs holding them never pool.
     - A **failed web step** costs only the web's decisions: the claims it left undecided read ``lost`` and count
       unverifiable, and the tally carries the grade's ``web_loss``, read off the stored grade so a tally recomputed
       from it keeps the loss.
@@ -800,6 +801,7 @@ def claim_tally(
         calls.setdefault(key, call)
     return ClaimTally(
         criterion_fingerprint=grade.criterion_fingerprint,
+        segmentation=evidence.segmentation,
         documents_declared=evidence.documents is not None,
         units=len({segment.unit for segment in evidence.segments if segment.unit is not None}),
         units_with_false=len(units_with_false),

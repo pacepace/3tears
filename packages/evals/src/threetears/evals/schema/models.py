@@ -6920,6 +6920,17 @@ class ClaimTally(CoreShapeModel):
     model_config = _CLAIM_RECORD
 
     criterion_fingerprint: str = Field(pattern=_SHA256_HEX, description="The criterion's definition it counts under.")
+    segmentation: str | None = Field(
+        default=None,
+        min_length=1,
+        exclude_if=lambda value: value is None,
+        description="The cut its counts were made under: the name its claim evidence records "
+        "(`ClaimEvidence.segmentation`), or the cut a re-measure re-cut the cell into. The cut decides how many units "
+        "the cell has and which unit each claim counts toward, so it is part of the definition of every per-unit "
+        "reading and of every reading a host derives from the criterion: runs whose tallies hold another cut are read "
+        "per definition and never pooled. None (left out): a tally stored before the cut was recorded, which pools "
+        "with nothing until a re-measure records it from the cell's trace.",
+    )
     documents_declared: bool = Field(description="The cell's evidence declared its documents (none, or some).")
     units: int = Field(
         ge=0, description="The cell's distinct units, the per-unit readings' denominator, never segments."

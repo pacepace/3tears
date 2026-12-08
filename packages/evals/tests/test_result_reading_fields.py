@@ -1661,12 +1661,12 @@ UNREAD: dict[str, dict[str, frozenset[str]]] = {
                 "usage[].cost_usd",
             }
         ),
-        # The regression watch reads host_measures (#1187): a history step between runs read under different definitions,
-        # or none recorded where a result holds a host measure, is a boundary with no verdict across it.
+        # The regression watch reads host_measures (#1187), and each claim tally's cut (#1439): a history step between
+        # runs read under different definitions, or none recorded where a result holds a host measure or a claim tally,
+        # is a boundary with no verdict across it.
         "regressed": frozenset(
             {
                 "claim_failures",
-                "claim_tallies",
                 "async_deliveries",
                 "async_deliveries[].model_copy()",
                 "async_deliveries[].substituted",

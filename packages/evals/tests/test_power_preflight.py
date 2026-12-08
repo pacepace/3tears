@@ -21,7 +21,7 @@ import asyncio
 import math
 import random
 import tracemalloc
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from dataclasses import replace
 from typing import Any
 
@@ -43,7 +43,7 @@ from threetears.evals.kernel import EvalStorage, ValidationFailedError
 from threetears.evals.kernel import storage as storage_module
 from threetears.evals.kernel.host import EvalHost
 from threetears.evals.kernel.result_condition import candidate_failure_cause, harness_faulted
-from threetears.evals.schema.models import EvalResult, EvalRun, RubricScore
+from threetears.evals.schema.models import ClaimTally, EvalResult, EvalRun, RubricScore
 from threetears.evals.ops import DetectableEffect, DetectableEffects, LaunchArguments, launch_estimate
 from threetears.evals.ops.lenses import (
     DETECTABLE_EFFECT_ASSUMPTIONS,
@@ -347,15 +347,18 @@ class TestTheEstimateReadsEarlierRuns:
 
 #: What the block adds to its assumptions where the earlier runs it pools were read under different definitions.
 _DEFINITIONS_POOLED = (
-    "; and its variance pools earlier runs read under different definitions of a host measure, or under none recorded"
+    "; and its variance pools earlier runs read under different definitions of a host measure or claim cuts, or under "
+    "none recorded"
 )
 
 
-def _over_definitions(*recorded: dict[str, str] | None) -> DetectableEffects:
+def _over_definitions(*recorded: dict[str, str] | None, cuts: Sequence[Sequence[str]] = ()) -> DetectableEffects:
     """The block planned from one earlier run per entry, each recording that definitions map (None: none), each
-    holding the host measure on two cases repeated twice."""
+    holding the host measure on two cases repeated twice; with ``cuts``, each run's results hold a claim tally, counted
+    under the run's cuts (by place) taken in turn."""
     host = _host()
     for index, definitions in enumerate(recorded):
+        counted = 0
         run = make_eval_run(
             id=f"run-{index}",
             scope_id=SCOPE,
@@ -378,8 +381,23 @@ def _over_definitions(*recorded: dict[str, str] | None) -> DetectableEffects:
                         test_case_id=case,
                         k_iteration=repeat,
                         host_measures={READING: float(repeat)},
+                        claim_tallies=(
+                            {
+                                "answer.claims": ClaimTally(
+                                    criterion_fingerprint="c" * 64,
+                                    segmentation=cuts[index][counted % len(cuts[index])],
+                                    documents_declared=False,
+                                    units=1,
+                                    units_with_false=0,
+                                    session_claims=0,
+                                )
+                            }
+                            if cuts
+                            else {}
+                        ),
                     )
                 )
+                counted += 1
     return detectable_effects(host, SCOPE, TEMPLATE, n_cases=10, k_runs=2, n_arms=2)
 
 
@@ -395,6 +413,18 @@ def test_the_block_says_its_variance_pools_definitions_only_where_the_runs_it_re
         assert _over_definitions(*alike).assumptions == DETECTABLE_EFFECT_ASSUMPTIONS, alike
     for apart in ((before, after), (before, None), (None, None)):
         assert _over_definitions(*apart).assumptions == DETECTABLE_EFFECT_ASSUMPTIONS + _DEFINITIONS_POOLED, apart
+
+
+def test_the_block_says_its_variance_pools_claim_cuts_where_the_runs_it_read_were_counted_under_two() -> None:
+    """A claim cut is part of the definitions the planning read pools (#1439): two runs recording one definitions map
+    whose claim tallies were counted under two cuts are pooled across definitions, and under one cut they are not. A
+    run whose later results alone were counted under another cut is read whole, never by its first result."""
+    defined = {READING: "a" * 64}
+    assert _over_definitions(defined, defined, cuts=(("v1",), ("v1",))).assumptions == DETECTABLE_EFFECT_ASSUMPTIONS
+    assert (
+        _over_definitions(defined, defined, cuts=(("v1",), ("v1", "v2"))).assumptions
+        == DETECTABLE_EFFECT_ASSUMPTIONS + _DEFINITIONS_POOLED
+    )
 
 
 def test_the_launch_estimate_prints_one_line_per_reading() -> None:

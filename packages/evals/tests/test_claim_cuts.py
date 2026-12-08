@@ -1,0 +1,215 @@
+"""#1439: a claim tally records the cut its units were counted under, and runs counted under two cuts never pool.
+
+The cut (``ClaimEvidence.segmentation``) decides how many units a cell has and which unit each claim counts toward, so
+it is part of the definition of every per-unit reading and of every reading a host derives from the criterion. It
+joins the measure-definition coordinate: a campaign, pass^k and a two-run bisection keep runs under two cuts apart, a
+run under one cut pools as it always did, and a run holding a tally stored before the cut was recorded pools with
+nothing (two silences are no match).
+"""
+
+from __future__ import annotations
+
+import uuid
+from collections.abc import Sequence
+
+from threetears.evals.analysis import AnalysisContextBundle, Cell, assemble_context_bundle
+from threetears.evals.analysis.lenses.comparison_sets import measure_definition_disclosure
+from threetears.evals.analysis.reads import bisect_runs
+from threetears.evals.kernel import ControlDeclaration, EvalStorage, SweptAxis, resolve_variant_identity
+from threetears.evals.kernel.scoring import (
+    PassHatKCell,
+    claim_cuts,
+    pass_hat_k_cell,
+    pass_hat_k_cell_alone,
+    pass_hat_k_cell_reason,
+)
+from threetears.evals.schema import ClaimTally, EvalResult, EvalRun, SweepableValue
+from threetears.evals.storage import InMemoryDocumentStore
+from packages.evals.tests.factories import make_campaign
+from packages.evals.tests.fixtures.toyhost.corpus import (
+    TOYHOST_SCOPE,
+    TOYHOST_SUBJECT,
+    toyhost_batch,
+    toyhost_measurements,
+)
+from packages.evals.tests.fixtures.toyhost.profile import toyhost_profile
+from packages.evals.tests.off_loop import off_loop
+from packages.evals.tests.v15_shapes import V15Design
+
+_CONTROL = "vendor/extractor-pinned"
+_CANDIDATE = "vendor/extractor-next"
+_CRITERION = "answer.claims"
+_NOW = toyhost_profile().measures.definition_digests()
+_DEFINITIONS = "measure_definitions"
+_CAMPAIGN_ID = "0b6f2d84-3c1e-4a57-9e2d-7f41c8a95e13"
+
+#: A cell's counts under the criterion, its cut set per run.
+_TALLY = ClaimTally(
+    criterion_fingerprint="c" * 64, documents_declared=False, units=2, units_with_false=0, session_claims=1
+)
+
+
+def _run(model: str, salt: str, cut: str | None) -> tuple[EvalRun, list[EvalResult]]:
+    """One toy batch asking for ``model``, every result's claim tally counted under ``cut`` (None: stored before the
+    cut was recorded), every candidate row naming ``model`` as what answered it."""
+    batch = toyhost_batch(
+        chunk_tokens=512,
+        retriever_top_k=3,
+        extraction_schema="v1",
+        ocr_engine_version="tess-5.3.1",
+        reviewer_pool="pool-a",
+    )
+    run = batch.model_copy(
+        update={
+            "id": str(uuid.uuid5(uuid.UUID(batch.id), salt)),
+            "candidate_model": model,
+            "measure_definitions": _NOW,
+            "template_digest": "d" * 64,
+            "context_key": "e" * 64,
+        }
+    )
+    results = [
+        result.model_copy(
+            update={
+                "usage": [
+                    row.model_copy(update={"served_model": model}) if row.role == "candidate" else row
+                    for row in result.usage
+                ],
+                "claim_tallies": {_CRITERION: _TALLY.model_copy(update={"segmentation": cut})},
+            }
+        )
+        for result in toyhost_measurements(
+            run, profile=toyhost_profile(), cost_usd=0.02, total_ms=900.0, field_accuracy=0.8
+        )
+    ]
+    return run, results
+
+
+def _stored(batches: Sequence[tuple[EvalRun, list[EvalResult]]]) -> EvalStorage:
+    """A store holding the batches and one campaign over them, the first batch its control."""
+
+    def write() -> EvalStorage:
+        storage = EvalStorage(InMemoryDocumentStore())
+        for batch, results in batches:
+            storage.save_eval_run(batch)
+            for result in results:
+                storage.save_eval_result(result)
+        control = batches[0][0]
+        storage.save_campaign(
+            make_campaign(
+                id=_CAMPAIGN_ID,
+                scope_id=TOYHOST_SCOPE,
+                name="claim cuts",
+                subject_id=TOYHOST_SUBJECT.subject_id,
+                subject_kind="extractor_config",
+                behavior="extract_invoice_fields",
+                template_id="",
+                run_ids=[batch.id for batch, _ in batches],
+                declared_design=V15Design(
+                    axes=[
+                        SweptAxis(
+                            axis_id="model",
+                            values=[SweepableValue.of(model, display=model) for model in (_CONTROL, _CANDIDATE)],
+                            rationale="which extractor model",
+                        )
+                    ],
+                    control=resolve_variant_identity(run=control, profile=toyhost_profile()).variant_key,
+                    held_fixed=ControlDeclaration(stimulus="controlled", apparatus="witnessed"),
+                    declared_at="2026-03-14T09:30:00+00:00",
+                ),
+                created_by="test:fixture",
+            )
+        )
+        return storage
+
+    return off_loop(write)
+
+
+def _bundle(storage: EvalStorage) -> AnalysisContextBundle:
+    def read() -> AnalysisContextBundle:
+        campaign = storage.load_campaign(_CAMPAIGN_ID, TOYHOST_SCOPE)
+        assert campaign is not None
+        return assemble_context_bundle(campaign, storage=storage, profile=toyhost_profile())
+
+    return off_loop(read)
+
+
+def _candidate_cells(bundle: AnalysisContextBundle) -> list[Cell]:
+    assert bundle.design.control_arm is not None
+    return [cell for cell in bundle.cells if cell.variant_key != bundle.design.control_arm.variant_key]
+
+
+# =============================================================================
+# A campaign's cells
+# =============================================================================
+
+
+def test_runs_of_one_arm_counted_under_one_cut_share_a_cell() -> None:
+    bundle = _bundle(
+        _stored([_run(_CONTROL, "control", "v2"), _run(_CANDIDATE, "a", "v2"), _run(_CANDIDATE, "b", "v2")])
+    )
+    (cell,) = _candidate_cells(bundle)
+    assert _DEFINITIONS not in cell.unknown_dimensions
+    assert bundle.refused_merges == []
+
+
+def test_runs_of_one_arm_counted_under_two_cuts_share_no_cell() -> None:
+    old, new = _run(_CANDIDATE, "old", "v1"), _run(_CANDIDATE, "new", "v2")
+    bundle = _bundle(_stored([_run(_CONTROL, "control", "v2"), old, new]))
+    cells = _candidate_cells(bundle)
+    assert sorted(tuple(cell.observation_ids) for cell in cells) == sorted(
+        tuple(sorted(result.id for result in results)) for _run_, results in (old, new)
+    ), "each run is a cell of its own"
+    (refused,) = bundle.refused_merges
+    assert (refused.reason, refused.dimensions) == ("apparatus_differs", [_DEFINITIONS])
+
+
+def test_runs_holding_tallies_stored_before_the_cut_was_recorded_pool_with_nothing() -> None:
+    bundle = _bundle(
+        _stored([_run(_CONTROL, "control", None), _run(_CANDIDATE, "a", None), _run(_CANDIDATE, "b", None)])
+    )
+    cells = _candidate_cells(bundle)
+    assert len(cells) == 2, "two silences are no match"
+    assert all(_DEFINITIONS in cell.unknown_dimensions for cell in cells)
+    (refused,) = bundle.refused_merges
+    assert (refused.reason, refused.dimensions) == ("apparatus_unknown", [_DEFINITIONS])
+
+
+# =============================================================================
+# pass^k, a two-run bisection and a comparison set's disclosure
+# =============================================================================
+
+
+def _cell(run: EvalRun, results: list[EvalResult]) -> PassHatKCell:
+    """The run's cell read as stamped (no host to re-derive its context)."""
+    return pass_hat_k_cell(run, None, served=(run.candidate_model,), claim_cuts=claim_cuts(results))
+
+
+def test_pass_hat_k_keeps_runs_under_two_cuts_apart_and_a_run_with_no_recorded_cut_alone() -> None:
+    v1, v2, v2_again, uncut = (
+        _run(_CANDIDATE, "v1", "v1"),
+        _run(_CANDIDATE, "v2", "v2"),
+        _run(_CANDIDATE, "v2-again", "v2"),
+        _run(_CANDIDATE, "uncut", None),
+    )
+    assert _cell(*v2) == _cell(*v2_again)
+    assert pass_hat_k_cell_reason(_cell(*v1), _cell(*v2)) == ("other_measure_definition", "measure_definitions")
+    assert pass_hat_k_cell_alone(_cell(*uncut)) == ("no_recorded_measure_definitions", "measure_definitions")
+
+
+def test_a_bisection_names_the_cut_as_what_differs() -> None:
+    (run_a, results_a), (run_b, results_b) = _run(_CANDIDATE, "a", "v1"), _run(_CANDIDATE, "b", "v2")
+    storage = _stored([(run_a, results_a), (run_b, results_b)])
+    found = off_loop(lambda: bisect_runs(storage, run_a.id, run_b.id, TOYHOST_SCOPE, profile=toyhost_profile()))
+    assert _DEFINITIONS in found["differs"]
+    shown = found["details"][_DEFINITIONS]
+    assert (shown["a"]["claim_cuts"], shown["b"]["claim_cuts"]) == ({_CRITERION: ["v1"]}, {_CRITERION: ["v2"]})
+
+
+def test_a_comparison_set_says_the_claims_were_cut_two_ways_and_names_an_unrecorded_cut() -> None:
+    runs = [_run(_CANDIDATE, "a", "v1"), _run(_CANDIDATE, "b", "v2"), _run(_CANDIDATE, "c", None)]
+    reading = measure_definition_disclosure([run for run, _ in runs], {run.id: results for run, results in runs})
+    assert reading.differ and reading.silent
+    assert reading.disclosure is not None
+    assert f"The claims of {_CRITERION} were cut into units in more than one way" in reading.disclosure
+    assert "stored before the cut they were counted under was recorded" in reading.disclosure

@@ -486,6 +486,7 @@ def _criterion() -> ClaimCriterion:
 def _tally(count: float) -> ClaimTally:
     return ClaimTally(
         criterion_fingerprint="c" * 64,
+        segmentation="drafts",
         documents_declared=False,
         units=2,
         units_with_false=0,

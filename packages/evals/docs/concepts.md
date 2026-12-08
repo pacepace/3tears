@@ -246,7 +246,11 @@ your statement of the model that answered them. An arm answered by one model thr
 alone, is one cell under the rig's own class. What each host measure counts is part of the rig: runs that recorded
 two definitions of a measure are under two classes, so they share no cell and no contrast, and a run whose results
 hold a host measure and that recorded no definition is a class of its own, compared with nothing until you state
-its definitions (`runs_attest`, coordinate `measure_definition`) or re-measure it. pass^k splits further: on the measurement context and
+its definitions (`runs_attest`, coordinate `measure_definition`) or re-measure it. The cut a claim criterion's
+tallies were counted under is part of the same definition (`ClaimTally.segmentation`): it decides how many units a
+cell has and which unit each claim counts toward, so runs counted under two cuts share no cell and no contrast, and a
+run holding a tally stored before its cut was recorded is compared with nothing until a re-measure records it.
+pass^k splits further: on the measurement context and
 the template revision (see [Measurement context](#measurement-context)).
 
 #### Apparatus settings
@@ -281,6 +285,12 @@ statement of the definitions such runs ran under, touching no result (`EvalRun.m
 and the run then joins the cell of the definitions it was read under, marked (`EvalRun.measure_remeasures`).
 Nothing is guessed: a stored value your reader does not answer refuses the run, and so does a moved measure that
 declares `shapes_run` (its definition decided what the run did).
+
+A claim criterion's readings are defined by the cut too: how your kind cut each output into segments and units, as
+its claim evidence names it (`ClaimEvidence.segmentation`). Every tally records the cut it was counted under
+(`ClaimTally.segmentation`), and a run's definitions are its recorded map together with the cuts its tallies hold. So
+changing your cut needs no `definition_revision` raised by hand: runs under the new cut stand apart from runs under the
+old one on their own, and runs under a cut that did not move (a second kind's) keep pooling.
 
 A contestant's pass^k pools per case over the runs of one pass^k cell (`PassHatKCell`): one context (read at
 today's identity version), one template revision (the template's id and the digest of what it measured that

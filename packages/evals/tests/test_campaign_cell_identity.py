@@ -416,8 +416,9 @@ def test_a_logged_output_carries_the_served_model_its_line_names(tmp_path: Path)
 
 
 def test_the_cell_model_moved_once_and_a_bundle_carries_it() -> None:
+    """15 for this issue's rules; 16 since a claim tally's cut joined the definitions coordinate (#1439)."""
     bundle = _bundle(_stored([_named(_CONTROL, "control", _NOW), _named(_CANDIDATE, "a", _NOW)]))
-    assert CELL_MODEL_VERSION == 15 and bundle.cell_model_version == 15
+    assert CELL_MODEL_VERSION == 16 and bundle.cell_model_version == 16
 
 
 def test_the_frontiers_cell_sentence_no_longer_says_a_campaigns_cells_pool_every_run_under_one_rig() -> None:
