@@ -3057,9 +3057,10 @@ async def test_each_change_held_carries_its_writes_version_with_no_extra_read_of
         await _until_current(follower)
         assert await _same_now(backend, l3)
         assert l3.statements == 0
-    # the same reads as the files of the older name, which the code before order B3 reads alike (6, 4): no read for a
-    # version, none of a change the write holds
-    assert counts["versioned"] == counts["older"] == (6, 4), f"knowing the versions read the log more: {counts}"
+    # the same reads as the files of the older name: no read for a version, none of a change the write holds. (5, 4)
+    # since a pass hands the records its take read to its merge (one read of the log a pass); (6, 4) before, when the
+    # merge read the same records again
+    assert counts["versioned"] == counts["older"] == (5, 4), f"knowing the versions read the log more: {counts}"
 
 
 async def test_an_older_writers_record_naming_no_file_is_held_with_no_version_and_still_applies(
@@ -3117,8 +3118,9 @@ async def test_a_change_heard_by_broadcast_learns_its_version_from_the_record_it
         pending = _pass_pending(caplog)
         assert follower.status().held_files == {_TABLE: 1}
         assert pending.get("file_versions") == [52, 52], f"the change left held did not learn its version: {pending}"
-        # the registry's walk reads the record once (the broadcast told its keys), the take once: no read of its own
-        assert log.change_reads == 2, f"the version was read apart from the take's one read: {log.change_reads}"
+        # the take reads the record once and hands it to the merge, which read it again before a pass kept its
+        # records in hand (2 then): no read for the version, none of its own
+        assert log.change_reads == 1, f"the version was read apart from the take's one read: {log.change_reads}"
         with backend.read_snapshot() as cursor:
             assert cursor.execute(
                 f"SELECT votes FROM {_TABLE} WHERE state = 'IL' AND geo_id = 2"  # noqa: S608
