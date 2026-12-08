@@ -15,7 +15,7 @@ import itertools
 import json
 import os
 import random
-from collections.abc import AsyncIterator, Iterator
+from collections.abc import AsyncIterator, Iterable, Iterator, Mapping
 from datetime import UTC, datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
@@ -1134,7 +1134,7 @@ async def test_the_live_chain_lists_the_newest_first_at_or_before_its_version(
     assert [(entry["from"], entry["to"]) for entry in three.live["files"] if entry["kind"] == "first"] == [("2", "2")]
 
 
-def _firsts_of(files: list[dict[str, Any]]) -> list[dict[str, Any]]:
+def _firsts_of(files: Iterable[Mapping[str, Any]]) -> list[Mapping[str, Any]]:
     """the first-view entries a chain's files name."""
     return [entry for entry in files if entry["kind"] == "first"]
 
