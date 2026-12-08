@@ -16,7 +16,7 @@ key and the server checks it against the body.
 
 from __future__ import annotations
 
-from collections.abc import AsyncIterator
+from collections.abc import AsyncGenerator, AsyncIterator
 from dataclasses import dataclass
 from datetime import timedelta
 from typing import Final, Protocol, runtime_checkable
@@ -112,7 +112,7 @@ class KvPrefixWatching(Protocol):
         prefix: str,
         heartbeat: timedelta = DEFAULT_KEY_WATCH_HEARTBEAT,
         retry: timedelta = DEFAULT_KEY_WATCH_RETRY,
-    ) -> AsyncIterator[KvKeyUpdate | None]:
+    ) -> AsyncGenerator[KvKeyUpdate | None]:
         """every key under ``prefix`` as it stands, ``None`` once caught up, then every later change, until the caller
         stops iterating (:meth:`threetears.nats.kv.NatsKvBucket.watch_prefix` says the whole of it).
 
@@ -122,7 +122,8 @@ class KvPrefixWatching(Protocol):
         :ptype heartbeat: timedelta
         :param retry: the pause after a consumer create failed
         :ptype retry: timedelta
-        :return: each key's updates, and ``None`` each time the watch has caught up with the prefix
-        :rtype: AsyncIterator[KvKeyUpdate | None]
+        :return: each key's updates, and ``None`` each time the watch has caught up with the prefix; an async
+            generator, so a follower closes it (``contextlib.aclosing``) when it stops
+        :rtype: AsyncGenerator[KvKeyUpdate | None]
         """
         ...
